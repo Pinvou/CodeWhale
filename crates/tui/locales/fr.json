@@ -480,6 +480,7 @@
   "CmdPluginDetailSchema": "Schéma :\n{schema}",
   "CmdPluginDetailApproval": "Approbation : {approval}",
   "CmdPluginDetailPath": "Chemin : {path}",
+  "MemorySensitiveNoteRefusal": "La note de mémoire a été refusée, car elle peut contenir des données sensibles comme des identifiants, jetons, mots de passe, numéros de téléphone ou d’identité. La mémoire est stockée en texte brut et incluse dans les prochaines invites. Reformulez l’information à conserver sans les valeurs sensibles ou utilisez un coffre d’identifiants dédié.",
   "CmdMemoryDescription": "Inspecter ou gérer le fichier de mémoire utilisateur persistante",
   "CmdModeDescription": "Changer les permissions ou ouvrir le sélecteur de mode",
   "CmdModelDescription": "Changer ou afficher le modèle actuel",

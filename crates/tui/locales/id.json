@@ -480,6 +480,7 @@
   "CmdPluginDetailSchema": "Skema:\n{schema}",
   "CmdPluginDetailApproval": "Persetujuan: {approval}",
   "CmdPluginDetailPath": "Jalur: {path}",
+  "MemorySensitiveNoteRefusal": "Catatan memori ditolak karena mungkin berisi data sensitif seperti kredensial, token, kata sandi, nomor telepon, atau nomor identitas. Memori disimpan sebagai teks biasa dan disertakan dalam prompt berikutnya. Tulis ulang informasi yang perlu disimpan tanpa nilai sensitif, atau gunakan penyimpanan kredensial khusus.",
   "CmdMemoryDescription": "Periksa atau kelola file memori pengguna persisten",
   "CmdModeDescription": "Ganti izin atau buka pemilih mode",
   "CmdModelDescription": "Ganti atau lihat model saat ini",

@@ -483,6 +483,7 @@
   "CmdPluginDetailSchema": "스키마:\n{schema}",
   "CmdPluginDetailApproval": "승인: {approval}",
   "CmdPluginDetailPath": "경로: {path}",
+  "MemorySensitiveNoteRefusal": "자격 증명, 토큰, 비밀번호, 전화번호, 신분증 번호 같은 민감한 데이터가 포함되어 있을 수 있어 메모 저장을 거부했습니다. 메모는 일반 텍스트로 저장되어 이후 프롬프트에 포함됩니다. 민감한 값을 제외하고 지속적으로 보관할 사실을 다시 작성하거나 전용 자격 증명 저장소를 사용하세요.",
   "CmdMemoryDescription": "영구 사용자 메모리 파일을 확인하거나 관리합니다",
   "CmdModeDescription": "권한 전환 또는 모드 선택기 열기",
   "CmdModelDescription": "현재 모델을 전환하거나 확인합니다",
