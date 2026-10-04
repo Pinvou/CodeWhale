@@ -75,11 +75,15 @@
 //!   case-insensitive — comparison is case-folded, so `~/.SSH/ID_RSA` is denied.
 //!   On Linux comparison is exact, matching the filesystem's own semantics.
 //! - **Boundaries are component-wise.** `~/.awsome/notes.md` is not under
-//!   `~/.aws`; a plain string `starts_with` would have said it was.
+//!   `~/.aws`; a plain string `starts_with` would have said it was. Containment
+//!   uses the shared exec-policy parser: an invalid deny comparison refuses the
+//!   read, while an invalid exemption comparison does not subtract a rule.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
+
+use codewhale_execpolicy::sensitive_paths::contains;
 
 /// Why a read was refused, so callers can render one clear message.
 ///
@@ -162,10 +166,10 @@ impl DenyRule {
             return false;
         };
         roots.iter().any(|root| {
-            path_is_within(path, root)
+            contains(root, path).unwrap_or(false)
                 || resolved
                     .as_deref()
-                    .is_some_and(|real| path_is_within(real, root))
+                    .is_some_and(|real| contains(root, real).unwrap_or(false))
         })
     }
 
@@ -536,7 +540,9 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
 }
 
 fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
-    let mut out: Vec<(PathBuf, &'static str)> = vec![
+    let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
+    #[cfg(not(windows))]
+    out.extend([
         (
             PathBuf::from("/etc/shadow"),
             "system password hashes (/etc/shadow)",
@@ -546,13 +552,12 @@ fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
             "sudoers policy (/etc/sudoers)",
         ),
         (PathBuf::from("/etc/ssh"), "system SSH host keys (/etc/ssh)"),
-    ];
-    if cfg!(target_os = "macos") {
-        out.push((
-            PathBuf::from("/Library/Keychains"),
-            "system keychain (/Library/Keychains)",
-        ));
-    }
+    ]);
+    #[cfg(target_os = "macos")]
+    out.push((
+        PathBuf::from("/Library/Keychains"),
+        "system keychain (/Library/Keychains)",
+    ));
     out
 }
 
@@ -685,33 +690,10 @@ fn fold_case_str(text: &str) -> String {
     }
 }
 
-fn fold_component(component: &std::ffi::OsStr) -> OsString {
-    match component.to_str() {
-        Some(text) => OsString::from(fold_case_str(text)),
-        None => component.to_os_string(),
-    }
-}
-
-/// True when `candidate` is `root` itself or lives beneath it.
-///
-/// Compared component by component, not by string prefix: `~/.awsome` must not
-/// match the `~/.aws` rule, and `starts_with` on the raw strings says it does.
-/// (`Path::starts_with` is already component-wise; the case folding is what
-/// forces the manual walk.)
+/// True when `candidate` is `root` itself or lives beneath it. An invalid
+/// comparison denies the read rather than treating an ambiguous path as safe.
 fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    let mut root_components = root.components().map(|c| fold_component(c.as_os_str()));
-    let mut candidate_components = candidate
-        .components()
-        .map(|c| fold_component(c.as_os_str()));
-
-    loop {
-        match (root_components.next(), candidate_components.next()) {
-            (None, _) => return true,
-            (Some(_), None) => return false,
-            (Some(r), Some(c)) if r == c => {}
-            (Some(_), Some(_)) => return false,
-        }
-    }
+    contains(root, candidate).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -731,6 +713,20 @@ mod tests {
         CWD_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn invalid_containment_fails_closed_without_applying_an_exemption() {
+        let unsupported = Path::new(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret");
+        let root = Path::new(r"C:\credential-store");
+        assert!(path_is_within(unsupported, root));
+
+        let rule = DenyRule::Subtree {
+            path: root.to_path_buf(),
+            resolved: None,
+            label: "test credential store",
+        };
+        assert!(!rule.is_within_any(&[unsupported.to_path_buf()]));
     }
 
     #[test]
@@ -1038,6 +1034,22 @@ mod tests {
                 "{ordinary} must stay readable — a coding agent has to read the source tree"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_defaults_do_not_deny_unrelated_drive_paths() {
+        let list = ReadDenylist::build(true, &[], &[]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for ordinary in ["main.rs", "Cargo.toml", "README.md"] {
+            let path = tmp.path().join(ordinary);
+            assert!(
+                list.check(&path).is_ok(),
+                "Windows defaults must not deny every ordinary path: {}",
+                path.display()
+            );
+        }
+        assert!(machine_wide_denied_subtrees().is_empty());
     }
 
     #[test]
