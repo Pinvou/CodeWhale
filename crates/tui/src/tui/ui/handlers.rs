@@ -109,37 +109,6 @@ pub(crate) fn handle_memory_quick_add(app: &mut App, input: &str, config: &Confi
     }
 }
 
-#[cfg(test)]
-mod memory_quick_add_tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn sensitive_refusal_uses_the_active_locale() {
-        let tmp = TempDir::new().unwrap();
-        let memory_path = tmp.path().join("memory").join("global").join("MEMORY.md");
-        let config = Config {
-            memory_path: Some(memory_path.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let mut app = crate::test_support::test_app_with_options(TuiOptions {
-            memory_path: memory_path.clone(),
-            ..crate::test_support::test_tui_options(tmp.path())
-        });
-        app.ui_locale = crate::localization::Locale::ZhHans;
-
-        handle_memory_quick_add(&mut app, "# `sk-live-abc123`", &config);
-
-        let expected = format!(
-            "memory: failed to write {}: {}",
-            memory_path.display(),
-            tr(app.ui_locale, MessageId::MemorySensitiveNoteRefusal)
-        );
-        assert_eq!(app.status_message.as_deref(), Some(expected.as_str()));
-        assert!(!memory_path.exists());
-    }
-}
-
 /// Route one terminal bracketed-paste event without exposing its contents.
 ///
 /// Keeping the routing in one function makes the credential and ordinary
@@ -2429,4 +2398,35 @@ pub(crate) fn handle_view_events_boxed<'a>(
         }
         Ok(false)
     })
+}
+
+#[cfg(test)]
+mod memory_quick_add_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sensitive_refusal_uses_the_active_locale() {
+        let tmp = TempDir::new().unwrap();
+        let memory_path = tmp.path().join("memory").join("global").join("MEMORY.md");
+        let config = Config {
+            memory_path: Some(memory_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut app = crate::test_support::test_app_with_options(TuiOptions {
+            memory_path: memory_path.clone(),
+            ..crate::test_support::test_tui_options(tmp.path())
+        });
+        app.ui_locale = crate::localization::Locale::ZhHans;
+
+        handle_memory_quick_add(&mut app, "# `sk-live-abc123`", &config);
+
+        let expected = format!(
+            "memory: failed to write {}: {}",
+            memory_path.display(),
+            tr(app.ui_locale, MessageId::MemorySensitiveNoteRefusal)
+        );
+        assert_eq!(app.status_message.as_deref(), Some(expected.as_str()));
+        assert!(!memory_path.exists());
+    }
 }
