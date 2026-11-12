@@ -100,7 +100,7 @@ workspace-confined `cd <dir>` segment — judged against what the real shell
 would resolve (globs are walked host-side; npm metadata reads stay pinned
 to the default registry; git reads run only in a repository the workspace
 itself links to). Read-only is transitive through any delegation chain:
-the clamp (`ChildAuthority::clamp` in `fleet/exact.rs`) intersects every
+the clamp (`ChildAuthority::clamp` in `fleet/role.rs`) intersects every
 field with the narrower side, the deny-list union means a descendant can
 never drop an ancestor's restriction, and `inherit_disallowed_tools: false`
 cannot drop a posture denial (`is_posture_denial`). This is pinned by
