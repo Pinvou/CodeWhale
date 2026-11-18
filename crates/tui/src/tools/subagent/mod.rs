@@ -7698,6 +7698,14 @@ impl SubAgentManager {
         };
         let runtime_profile = match options.preserve_runtime_profile.clone() {
             Some(preserved) => {
+                // A preserved record from the schema without the
+                // explicit-origin field carries ambiguous deny provenance:
+                // the conservative migration treats every ambiguous entry as
+                // operator-explicit, so a resume can never replace a fresh
+                // dual-stamped profile with an ambiguous one whose empty
+                // explicit set would let the bounded read-only bash
+                // carve-out override an untraceable restriction.
+                let preserved = preserved.with_ambiguous_denies_treated_explicit();
                 runtime.worker_profile = preserved.clone();
                 preserved
             }
