@@ -1633,6 +1633,7 @@ impl Engine {
         let mut mode = tool_policy.mode;
         let mut questions_allowed = tool_policy.allows_questions();
         let strict_tool_mode = tool_policy.strict_tool_mode;
+        let tool_schema_policy = tool_policy.tool_schema_policy;
         let mut tool_catalog = std::mem::take(&mut tool_policy.catalog);
         let mut active_tool_names = std::mem::take(&mut tool_policy.active_names);
         // A note parked by an earlier turn that never reached a tool result
@@ -2180,6 +2181,7 @@ impl Engine {
                 &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
                 &active_tool_names,
                 strict_tool_mode,
+                tool_schema_policy,
             );
 
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
