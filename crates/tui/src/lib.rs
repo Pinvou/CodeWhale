@@ -4037,6 +4037,15 @@ impl CredentialDiagnostic {
 }
 
 fn resolve_credential_diagnostic(config: &Config) -> CredentialDiagnostic {
+    // The credential the session will actually serve: the launch identity
+    // (settings `default_provider` re-point included) scopes the config
+    // before any provider read — the raw root's table named a route the
+    // session never uses and attributed its key state to the served line
+    // above it (round-22 residual).
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let config = &scoped;
     let provider = config.api_provider();
     let base_url = config.deepseek_base_url();
     let auth_mode = config.auth_mode_for_provider(provider);
@@ -4453,6 +4462,13 @@ fn doctor_api_key_providers() -> impl Iterator<Item = crate::config::ApiProvider
 /// OAuth connectivity is exercised by an ordinary user request instead;
 /// doctor limits itself to non-mutating readiness inspection.
 fn doctor_should_probe_auth(config: &Config) -> bool {
+    // The auth facts the served route speaks: scoped to the launch
+    // identity like the credential source line (round 24 — the raw root's
+    // table gated a probe decision the session may not serve).
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let config = &scoped;
     let provider = config.api_provider();
     if provider == crate::config::ApiProvider::OpenaiCodex
         && !config.provider_uses_custom_endpoint(provider)
@@ -4728,7 +4744,12 @@ async fn run_doctor(
         }
     }
     let tls_status = doctor_tls_status(config);
-    if !tls_status.certificate_verification {
+    // Round 23: the human branch keyed on `certificate_verification`, a
+    // field that is const `true` (verification cannot be disabled), so a
+    // configured `insecure_skip_tls_verify` was disclosed only in the JSON
+    // message while the client hard-refuses the insecure route. Key the
+    // human disclosure on the configured flag itself.
+    if tls_status.insecure_skip_tls_verify {
         println!("  ! {}", tls_status.message);
         println!("    Prefer SSL_CERT_FILE with a trusted custom CA bundle when possible.");
     }
@@ -4743,28 +4764,33 @@ async fn run_doctor(
         strict_icon, strict_tool_mode.message
     );
     if let Some(recommended) = strict_tool_mode.recommended_base_url.as_deref() {
-        println!(
-            "    Use the {} endpoint for DeepSeek strict schemas.",
-            crate::doctor::structural_url_authority(recommended)
-        );
+        println!("{}", strict_recommendation_line(recommended));
     }
     println!(
         "  · tool_schema_policy: {}",
         config.tool_schema_policy.unwrap_or_default().as_str()
     );
-    let capability = crate::config::provider_capability(config.api_provider(), &api_target.model);
+    // Round 23: the human alias line and the probe decision answer from
+    // the launch identity (the same scoping the JSON capability section
+    // uses), not from the raw root the session may not serve.
+    let (human_provider, human_identity, _human_model) = doctor_launch_surface(config);
+    let mut human_scoped = config.clone();
+    human_scoped.scope_to_provider_identity(&human_identity);
+    let capability = crate::config::provider_capability_with_wire(
+        human_provider,
+        &api_target.model,
+        human_scoped.provider_wire_dialect(human_provider),
+    );
     if let Some(alias) = capability.alias_deprecation.as_ref() {
         println!(
             "  ! model alias {} retires {}; switch to {}",
             alias.alias, alias.retirement_date, alias.replacement
         );
     }
-    let live_api_requested =
-        doctor_should_probe_api(config.api_provider(), &api_target.base_url, probes);
-    let endpoint_is_local = crate::config::provider_route_is_keyless_self_hosted(
-        config.api_provider(),
-        &api_target.base_url,
-    ) || crate::config::base_url_uses_local_host(&api_target.base_url);
+    let live_api_requested = doctor_should_probe_api(human_provider, &api_target.base_url, probes);
+    let endpoint_is_local =
+        crate::config::provider_route_is_keyless_self_hosted(human_provider, &api_target.base_url)
+            || crate::config::base_url_uses_local_host(&api_target.base_url);
     if doctor_should_probe_auth(config) && live_api_requested {
         print!("  {} Testing connection...", "·".dimmed());
         use std::io::Write;
@@ -4792,13 +4818,9 @@ async fn run_doctor(
                     "✗".truecolor(red_r, red_g, red_b)
                 );
                 if error_msg.contains("401") || error_msg.contains("Unauthorized") {
-                    println!(
-                        "    Invalid API key. Check `codewhale auth status`, DEEPSEEK_API_KEY, or config.toml"
-                    );
+                    println!("    {}", invalid_api_key_hint(human_provider));
                 } else if error_msg.contains("403") || error_msg.contains("Forbidden") {
-                    println!(
-                        "    API key lacks permissions. Verify key is active at platform.deepseek.com"
-                    );
+                    println!("    {}", forbidden_api_key_hint(human_provider));
                 } else if error_msg.contains("timeout") || error_msg.contains("Timeout") {
                     for line in doctor_timeout_recovery_lines(config) {
                         println!("    {line}");
@@ -4807,7 +4829,7 @@ async fn run_doctor(
                     println!("    DNS resolution failed. Check your network connection");
                 } else if error_msg.contains("connect") {
                     println!("    Connection failed. Check firewall settings or try again");
-                } else if crate::doctor::is_keyless_ds4_route(config) {
+                } else if crate::doctor::is_keyless_ds4_route(&human_scoped) {
                     println!("    {error_msg}");
                 } else {
                     println!(
@@ -6430,30 +6452,43 @@ fn doctor_runtime_telemetry(config: &Config) -> (bool, &'static str) {
     }
 }
 
-fn doctor_operate_fleet_report_json(config: &Config, workspace: &Path) -> serde_json::Value {
+fn doctor_operate_fleet_report_json(
+    config: &Config,
+    identity: &crate::config::ProviderIdentity,
+    workspace: &Path,
+) -> serde_json::Value {
     use serde_json::json;
 
-    let provider = config.api_provider();
+    // Round 29 (K2): identity-scoped like provider_model above — the
+    // subagent knobs answered the raw typing while the auth half and the
+    // capability block answered the launch identity.
+    let mut scoped_config = config.clone();
+    scoped_config.scope_to_provider_identity(identity);
+    let scoped_config = &scoped_config;
+    let provider = scoped_config.api_provider();
     // Doctor reports configured routing posture only. In particular it must
     // never consume an external-file grant merely to label Fleet readiness.
     let credential = resolve_credential_diagnostic(config);
     let has_credentials_or_local = credential.availability.certifies_ready();
-    let subagents_enabled = config.subagents_enabled_for_provider(provider);
+    let subagents_enabled = scoped_config.subagents_enabled_for_provider(provider);
     let disabled_reason = if subagents_enabled {
         None
     } else {
         Some(
-            config
+            scoped_config
                 .subagents_disabled_reason()
                 .unwrap_or("disabled for active provider"),
         )
     };
-    let max_subagents = config.max_subagents_for_provider(provider);
-    let launch_concurrency = config.launch_concurrency_for_provider(provider);
-    let max_admitted = config.max_admitted_subagents_for_provider(provider);
-    let max_spawn_depth = config.subagent_max_spawn_depth_for_provider(provider);
-    let roster =
-        crate::fleet::identity::load_effective_roster(&config.fleet_config(), workspace, None);
+    let max_subagents = scoped_config.max_subagents_for_provider(provider);
+    let launch_concurrency = scoped_config.launch_concurrency_for_provider(provider);
+    let max_admitted = scoped_config.max_admitted_subagents_for_provider(provider);
+    let max_spawn_depth = scoped_config.subagent_max_spawn_depth_for_provider(provider);
+    let roster = crate::fleet::identity::load_effective_roster(
+        &scoped_config.fleet_config(),
+        workspace,
+        None,
+    );
     let mut built_in_members = 0usize;
     let mut plugin_members = 0usize;
     let mut config_members = 0usize;
@@ -6499,7 +6534,7 @@ fn doctor_operate_fleet_report_json(config: &Config, workspace: &Path) -> serde_
     json!({
         "ready": has_credentials_or_local && runtime_ready && roster_ready,
         "provider": {
-            "id": config.provider_identity_for(provider),
+            "id": identity.key,
             "auth": {
                 "present_or_local": has_credentials_or_local,
                 "source": doctor_api_key_source_label(credential.source),
@@ -6538,11 +6573,24 @@ fn doctor_operate_fleet_report_json(config: &Config, workspace: &Path) -> serde_
     })
 }
 
-fn doctor_provider_model_report_json(config: &Config) -> serde_json::Value {
+fn doctor_provider_model_report_json(
+    config: &Config,
+    identity: &crate::config::ProviderIdentity,
+) -> serde_json::Value {
     use serde_json::json;
 
-    let provider = config.api_provider();
-    let credential = resolve_credential_diagnostic(config);
+    // Round 29 (K2): identity-scoped like the capability block (M10's
+    // rule). The raw root's provider/model fields answered the raw
+    // document while the same report's capability/route/strict sections
+    // answered the launch identity — a settings re-point produced
+    // `capability.resolved_provider: "ds4"` beside
+    // `provider_model.provider.id: "custom"` in one report (reproduced
+    // round 29). Scoping mirrors `provider_capability_report`.
+    let mut scoped_config = config.clone();
+    scoped_config.scope_to_provider_identity(identity);
+    let scoped_config = &scoped_config;
+    let provider = scoped_config.api_provider();
+    let credential = resolve_credential_diagnostic(scoped_config);
     let auth_present_or_local = credential.availability.certifies_ready();
     let credential_help = provider.credential_help();
     let credential_url = credential_help
@@ -6554,11 +6602,11 @@ fn doctor_provider_model_report_json(config: &Config) -> serde_json::Value {
 
     json!({
         "provider": {
-            "id": config.provider_identity_for(provider),
+            "id": identity.key,
             "display": provider.display_name(),
         },
         "model": {
-            "resolved": config.default_model(),
+            "resolved": scoped_config.default_model(),
         },
         "auth": {
             "present_or_local": auth_present_or_local,
@@ -6710,6 +6758,7 @@ fn doctor_external_credential_consent_json(config: &Config) -> serde_json::Value
 fn doctor_setup_report_json(config: &Config, workspace: &Path) -> serde_json::Value {
     use serde_json::json;
 
+    let identity = doctor_launch_identity(config);
     let (state, source) = doctor_setup_state(config, workspace);
     let (default_mode, default_mode_source) = doctor_runtime_default_mode();
     let (permission_posture, permission_posture_source) = doctor_runtime_permission_posture();
@@ -6817,8 +6866,8 @@ fn doctor_setup_report_json(config: &Config, workspace: &Path) -> serde_json::Va
                 "source": "workspace",
             },
         },
-        "provider_model": doctor_provider_model_report_json(config),
-        "operate_fleet": doctor_operate_fleet_report_json(config, workspace),
+        "provider_model": doctor_provider_model_report_json(config, &identity),
+        "operate_fleet": doctor_operate_fleet_report_json(config, &identity, workspace),
         "consistency": doctor_setup_consistency(&state, source),
         "next_actions": {
             "constitution": "/constitution",
@@ -7193,10 +7242,25 @@ fn run_doctor_context_json(config: &Config, workspace: &Path) -> Result<()> {
 fn provider_capability_report(config: &Config) -> serde_json::Value {
     use serde_json::json;
 
-    let provider = config.api_provider();
-    let configured_model = config.default_model();
-    let route_result =
-        crate::route_runtime::resolve_runtime_route(config, provider, Some(&configured_model));
+    // The capability the session will actually serve: resolved through the
+    // launch identity and the launch model chain, not the raw config root —
+    // the raw root named a provider no session serves and reported its
+    // capabilities on the served section's lines (round-22 residual).
+    let (provider, identity, configured_model) = doctor_launch_surface(config);
+    // Round 23 (M10): the dialect the client speaks resolves from the
+    // identity-scoped config — the client is built post-scope — so the
+    // capability read takes the identity's table, not the raw root's (the
+    // r22 identity edit made `provider` the launch provider while the
+    // dialect read stayed on the raw root: the two halves of the same
+    // section answered from different configs).
+    let mut scoped_config = config.clone();
+    scoped_config.scope_to_provider_identity(&identity);
+    let scoped_config = &scoped_config;
+    let route_result = crate::route_runtime::resolve_runtime_route_for_identity(
+        config,
+        &identity,
+        Some(&configured_model),
+    );
     let route_error = route_result
         .is_err()
         .then_some("route_resolution_failed_details_omitted");
@@ -7210,7 +7274,7 @@ fn provider_capability_report(config: &Config) -> serde_json::Value {
     let cap = crate::config::provider_capability_with_wire(
         provider,
         resolved_model,
-        config.provider_wire_dialect(provider),
+        scoped_config.provider_wire_dialect(provider),
     );
     let route_profile = route.as_ref().map(|route| {
         crate::model_profile::resolved_capability_profile_for_route(
@@ -7254,15 +7318,45 @@ fn provider_capability_report(config: &Config) -> serde_json::Value {
         .map_or(cap.cache_telemetry_supported, |profile| {
             profile.prompt_caching.is_supported()
         });
-    let request_payload_mode = route_profile
-        .as_ref()
-        .map_or(cap.request_payload_mode, |profile| {
-            profile.request_payload_mode
-        });
-    let alias_deprecation = config.active_deepseek_alias_deprecation();
+    // The payload mode the client actually speaks, in precedence order:
+    // a Custom table's wire override (the resolver honors it —
+    // `route_runtime.rs::custom_wire_override`), else the resolved
+    // endpoint's own protocol (a catalog model that resolves to the
+    // Responses endpoint speaks Responses even where the profile row says
+    // chat), else the catalog profile, else the compatibility matrix
+    // (round 23 — the profile used to override the wire-aware value
+    // unconditionally, reporting a dialect no live client spoke).
+    let wire_override_present = provider == crate::config::ApiProvider::Custom
+        && scoped_config.provider_wire_dialect(provider).is_some();
+    // Round 26: the endpoint-protocol arm is reachable again. The profile
+    // is `Some` exactly when the route is, so mapping the profile first
+    // made the protocol consultation below dead code on every successful
+    // resolution — a deepseek flash route reported the chat matrix while
+    // the client dispatched Responses (the same wrong-dialect shape the
+    // round-23 comment describes, reintroduced one arm over).
+    let request_payload_mode = if wire_override_present {
+        cap.request_payload_mode
+    } else {
+        match route.as_ref().map(|route| route.candidate.protocol()) {
+            Some(codewhale_config::provider::WireFormat::Responses) => {
+                crate::config::RequestPayloadMode::Responses
+            }
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages) => {
+                crate::config::RequestPayloadMode::AnthropicMessages
+            }
+            // A chat-protocol route (or a failed resolution, where no
+            // profile is resolvable either) refines through the catalog
+            // profile and falls back to the compatibility matrix.
+            _ => route_profile
+                .as_ref()
+                .map(|profile| profile.request_payload_mode)
+                .unwrap_or(cap.request_payload_mode),
+        }
+    };
+    let alias_deprecation = scoped_config.active_deepseek_alias_deprecation();
 
     json!({
-        "resolved_provider": config.provider_identity_for(provider),
+        "resolved_provider": identity.key,
         "resolved_model": resolved_model,
         "context_window": context_window,
         "context_window_source": context_window_source,
@@ -7279,10 +7373,14 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
     use serde_json::json;
 
     let target = doctor_api_target(config);
-    let provider = config.api_provider();
+    let (_provider, identity, _launch_model) = doctor_launch_surface(config);
+    let provider = identity.provider;
     let redacted_base_url = crate::doctor::structural_url_authority(&target.base_url);
-    let route_result =
-        crate::route_runtime::resolve_runtime_route(config, provider, Some(&target.model));
+    let route_result = crate::route_runtime::resolve_runtime_route_for_identity(
+        config,
+        &identity,
+        Some(&target.model),
+    );
     let route_error = route_result
         .is_err()
         .then_some("route_resolution_failed_details_omitted");
@@ -7308,11 +7406,37 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
     json!({
         "provider": target.provider,
         "provider_source": doctor_provider_source(config),
-        "provider_config_table": doctor_provider_config_table(config, provider),
+        // The table key follows the LAUNCH identity. Round 29 (K1): the
+        // legacy-root question keys on the identity's own `exact_id`
+        // (None exactly when the identity IS the literal root), not on
+        // the raw document — a settings re-point (`default_provider =
+        // "ds4"`) serves `providers.ds4` even while the raw config keeps
+        // the legacy literal custom shape, and keying on the raw
+        // document labeled the served table "root (legacy literal
+        // custom)" beside a base_url the same report resolved from
+        // providers.ds4 (reproduced round 29).
+        "provider_config_table": doctor_provider_config_table(&identity),
         "model": target.model,
         "route_identity": route_identity,
-        "wire_protocol": doctor_wire_protocol(provider),
+        // Resolved routes answer from the candidate's own protocol — the
+        // dispatch fact; the static composition is the fallback for a
+        // route that failed to resolve (round 26).
+        "wire_protocol": target
+            .wire_protocol
+            .unwrap_or_else(|| doctor_effective_wire_protocol(config, provider)),
         "base_url": {
+            // Names which URL this block answers from — the prepared
+            // route's endpoint when the launch route resolved, the
+            // configured value when it did not. The same config can
+            // classify differently across that boundary (the prepared
+            // config clears a stale foreign root the raw read still
+            // names), so the Err-state report marks its source instead of
+            // implying the two states answer identically.
+            "source": if target.resolution == DoctorModelResolution::Resolved {
+                "prepared_route"
+            } else {
+                "configured"
+            },
             "redacted": redacted_base_url,
             "class": doctor_base_url_class(provider, &target.base_url),
             "fingerprint": crate::utils::redacted_identifier_for_log(&target.base_url),
@@ -7327,18 +7451,40 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
     })
 }
 
-fn doctor_provider_config_table(config: &Config, provider: crate::config::ApiProvider) -> String {
-    if provider != crate::config::ApiProvider::Custom {
-        return provider_config_table_key(provider).to_string();
+fn doctor_provider_config_table(identity: &crate::config::ProviderIdentity) -> String {
+    if identity.provider != crate::config::ApiProvider::Custom {
+        return provider_config_table_key(identity.provider).to_string();
     }
-    if config.uses_legacy_literal_custom_route() {
-        "root (legacy literal custom)".to_string()
-    } else {
-        format!("providers.{}", config.provider_identity_for(provider))
+    match identity.exact_id {
+        Some(ref key) => format!("providers.{}", key),
+        None => "root (legacy literal custom)".to_string(),
     }
 }
 
 fn doctor_provider_source(config: &Config) -> &'static str {
+    // Which surface supplied the served provider: a settings
+    // `default_provider` re-point wins at launch (the `/model` →
+    // "Remember as my default" band), so a label that only inspects the
+    // raw document's `provider` field mislabels a settings-served route as
+    // `config` (round 23). The detection mirrors `doctor_launch_identity`'s
+    // precedence: explicit override > fleet > settings re-point > raw
+    // config > default.
+    if crate::config::explicit_launch_provider_override().is_some() {
+        return "override";
+    }
+    let settings_provider = crate::settings::Settings::load_persisted_read_only()
+        .ok()
+        .and_then(|launch_settings| launch_settings.default_provider)
+        .filter(|provider_str| config.resolve_provider_identity(provider_str).is_ok());
+    if !config.fleet_operator_route_applied
+        && let Some(settings_provider) = settings_provider
+        && config
+            .provider
+            .as_ref()
+            .is_none_or(|raw| raw.trim() != settings_provider)
+    {
+        return "settings";
+    }
     if config
         .provider
         .as_ref()
@@ -7350,18 +7496,37 @@ fn doctor_provider_source(config: &Config) -> &'static str {
     }
 }
 
-fn doctor_wire_protocol(provider: crate::config::ApiProvider) -> &'static str {
-    let policy = provider
-        .metadata()
-        .map(|metadata| metadata.wire_policy())
-        .unwrap_or(codewhale_config::provider::WirePolicy::Fixed(
-            codewhale_config::provider::WireFormat::ChatCompletions,
-        ));
-    match policy.fixed() {
-        Some(codewhale_config::provider::WireFormat::ChatCompletions) => "chat_completions",
-        Some(codewhale_config::provider::WireFormat::Responses) => "responses",
-        Some(codewhale_config::provider::WireFormat::AnthropicMessages) => "anthropic_messages",
-        None => "model_aware",
+/// The route report's wire line FALLBACK: the static wire composition,
+/// used only when no route resolved (an unresolved route has no candidate
+/// to bind, so there is no dispatch fact to report). A resolved route
+/// answers from [`DoctorApiTarget::wire_protocol`] — the same
+/// `candidate.protocol()` binding the client makes — because this
+/// composition reports `chat_completions` for a model-aware provider
+/// whose flash model dispatches Responses (round 26).
+fn doctor_effective_wire_protocol(
+    config: &Config,
+    provider: crate::config::ApiProvider,
+) -> &'static str {
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    wire_format_label(crate::client::provider_wire_format_for_config(
+        provider,
+        Some(&scoped),
+    ))
+}
+
+/// The report spelling for one wire format, shared by the resolved-route
+/// answer and the static fallback so the route report's own JSON vocabulary
+/// cannot drift. (The capability section of the same report serializes the
+/// identical enum as the variant name — `"Responses"`/`"AnthropicMessages"`
+/// — a case-map a cross-section consumer performs by hand; the shared
+/// helper scopes to the route report only.)
+fn wire_format_label(format: codewhale_config::provider::WireFormat) -> &'static str {
+    match format {
+        codewhale_config::provider::WireFormat::ChatCompletions => "chat_completions",
+        codewhale_config::provider::WireFormat::Responses => "responses",
+        codewhale_config::provider::WireFormat::AnthropicMessages => "anthropic_messages",
     }
 }
 
@@ -7386,6 +7551,14 @@ fn doctor_base_url_class(provider: crate::config::ApiProvider, base_url: &str) -
 }
 
 fn doctor_auth_scheme(config: &Config) -> &'static str {
+    // The scheme the SERVED route speaks: the launch identity scopes the
+    // config before any provider read, the same mechanism the credential
+    // source line beside this one uses (round 23 — the raw root's table
+    // answered `bearer`/`x-api-key` while the served route sent no auth).
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let config = &scoped;
     let provider = config.api_provider();
     if crate::config::auth_mode_disables_api_key(config.auth_mode_for_provider(provider).as_deref())
     {
@@ -7410,6 +7583,38 @@ fn doctor_auth_scheme(config: &Config) -> &'static str {
         "optional_bearer"
     } else {
         "bearer"
+    }
+}
+
+/// The 401 recovery hint for the SERVED provider: the DeepSeek-era
+/// wording named `DEEPSEEK_API_KEY` and this crate's console for every
+/// provider's 401 (round 24 — non-DeepSeek routes get a provider-neutral
+/// hint; the family keeps its specific one).
+fn invalid_api_key_hint(provider: crate::config::ApiProvider) -> &'static str {
+    if matches!(
+        provider,
+        crate::config::ApiProvider::Deepseek
+            | crate::config::ApiProvider::DeepseekCN
+            | crate::config::ApiProvider::DeepseekAnthropic
+    ) {
+        "Invalid API key. Check `codewhale auth status`, DEEPSEEK_API_KEY, or config.toml"
+    } else {
+        "Invalid or missing API key for this provider. Check `codewhale auth status` or config.toml"
+    }
+}
+
+/// The 403 recovery hint for the SERVED provider; see
+/// [`invalid_api_key_hint`].
+fn forbidden_api_key_hint(provider: crate::config::ApiProvider) -> &'static str {
+    if matches!(
+        provider,
+        crate::config::ApiProvider::Deepseek
+            | crate::config::ApiProvider::DeepseekCN
+            | crate::config::ApiProvider::DeepseekAnthropic
+    ) {
+        "API key lacks permissions. Verify key is active at platform.deepseek.com"
+    } else {
+        "API key lacks permissions for this provider. Verify the key's scopes or plan with the provider"
     }
 }
 
@@ -7489,6 +7694,23 @@ struct DoctorApiTarget {
     base_url: String,
     model: String,
     resolution: DoctorModelResolution,
+    /// The resolver's endpoint key for the resolved route (`Some` only when
+    /// `resolution` is `Resolved`). The Responses-dialect answer —
+    /// `strict: false` beside `tool_choice: "auto"` — is a wire fact keyed
+    /// on this, not on the URL. The Anthropic-forwarding answer keys on
+    /// provider typing instead (a `DeepseekAnthropic` route can never
+    /// resolve the Responses endpoint, so the two mechanisms never
+    /// disagree on a verdict).
+    endpoint_key: Option<String>,
+    /// The dialect the resolved route's candidate dispatches (`Some` only
+    /// when `resolution` is `Resolved`), from the same `candidate.protocol()`
+    /// binding the live client makes. Round 26: the route report answered
+    /// this line from the static wire composition instead, which reports
+    /// `chat_completions` for a model-aware provider whose flash model
+    /// dispatches Responses — contradicting the strict section of the same
+    /// run (`responses_dialect`) and the client. Unresolved routes keep
+    /// `None` and the report falls back to the static composition.
+    wire_protocol: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7500,27 +7722,175 @@ struct DoctorStrictToolModeStatus {
     recommended_base_url: Option<String>,
 }
 
-fn doctor_api_target(config: &Config) -> DoctorApiTarget {
+/// The provider identity a session launched now would serve: the config's
+/// active identity, re-pointed by the settings chain exactly as
+/// `doctor_launch_surface` does. Every doctor section that names a
+/// provider, an endpoint, a credential, or a capability resolves through
+/// this identity — the raw config root named routes no fresh session
+/// serves (the round-21/22 residual: the capability, route, TLS,
+/// credential, and live-probe sections keyed on the unscoped root while
+/// the api-target line answered from the identity).
+fn doctor_launch_identity(config: &Config) -> crate::config::ProviderIdentity {
+    // The persisted document the launch path normalizes (`init.rs` reads
+    // the same candidates with the same parser), loaded read-only: the
+    // doctor is a diagnostic and must not create or migrate a settings
+    // file. The launch read runs `apply_env_overrides` on its copy
+    // (`init.rs`); every field that function touches is UI state
+    // (motion, theme, frame rate), so the route-relevant settings here —
+    // `default_provider`, `default_model`, `provider_models` — are
+    // identical with or without it, and the read-only load skips it on
+    // purpose: a diagnostic must not mutate anything, even in memory.
+    let launch_settings = crate::settings::Settings::load_persisted_read_only()
+        .unwrap_or_else(|_| crate::settings::Settings::default());
     let provider = config.api_provider();
-    // Report the model through the same resolver the live client uses at
-    // session launch (`client.rs` → `resolve_runtime_route`), so doctor's
-    // answer matches what a session started now would actually serve —
-    // saved provider models, alias normalization, and roster preference
-    // included — instead of re-deriving a config default that can diverge
-    // from the engine (DGF-01, dogfood 2026-08-02).
-    let (model, resolution) =
-        match crate::route_runtime::resolve_runtime_route(config, provider, None) {
-            Ok(route) => (route.model.clone(), DoctorModelResolution::Resolved),
+    let mut identity = config
+        .active_provider_identity(provider)
+        .unwrap_or_else(|_| {
+            let key = config.provider_identity_for(provider);
+            let exact_id = (!(provider == crate::config::ApiProvider::Custom
+                && config.uses_legacy_literal_custom_route()))
+            .then(|| key.clone());
+            crate::config::ProviderIdentity {
+                provider,
+                key,
+                exact_id,
+                migrated_legacy_ollama_cloud_route: false,
+            }
+        });
+    // A startup provider saved from the route-save band replaces the config
+    // provider at launch; a one-launch CLI/env override wins over it.
+    if crate::config::explicit_launch_provider_override().is_none()
+        && !config.fleet_operator_route_applied
+        && let Some(ref provider_str) = launch_settings.default_provider
+        && let Ok(resolved) = config.resolve_provider_identity(provider_str)
+    {
+        identity = resolved;
+    }
+    identity
+}
+
+/// The launch surface a fresh session would serve: the provider re-point
+/// and the model chain the app's launch path applies (`tui/app/init.rs`),
+/// read from the same persisted settings a launch reads. The doctor
+/// predicts "what a session launched now would use", so a route remembered
+/// through `/model` → "remember as my default" — which writes
+/// settings.toml only, a document `Config` never loads — must key the
+/// verdict: answering from the config document alone reported a chat-model
+/// verdict for a launch that actually serves a `responses`-dialect model,
+/// the drift the round-18 selector fix closed for config.toml and this
+/// chain closes for the settings channel. Returns the launch provider, the
+/// full launch identity record (the route resolvers key on it — see
+/// `doctor_api_target`), and the launch model.
+fn doctor_launch_surface(
+    config: &Config,
+) -> (
+    crate::config::ApiProvider,
+    crate::config::ProviderIdentity,
+    String,
+) {
+    let identity = doctor_launch_identity(config);
+    let launch_settings = crate::settings::Settings::load_persisted_read_only()
+        .unwrap_or_else(|_| crate::settings::Settings::default());
+    let configured_model = config.default_model();
+    // The model chain: an explicit one-launch override wins outright, a
+    // fleet operator route keeps its own model, and otherwise the
+    // per-provider `/model` memory — then the DeepSeek-centric
+    // `settings.default_model` — wins over the config default, with the
+    // config file winning a case-only spelling disagreement.
+    let model = if let Some(override_model) = crate::config::explicit_launch_model_override() {
+        override_model
+    } else if config.fleet_operator_route_applied {
+        configured_model
+    } else {
+        launch_settings
+            .provider_models
+            .clone()
+            .unwrap_or_default()
+            .get(&identity.key)
+            .cloned()
+            .or_else(|| {
+                matches!(
+                    identity.provider,
+                    crate::config::ApiProvider::Deepseek | crate::config::ApiProvider::DeepseekCN
+                )
+                .then(|| launch_settings.default_model.clone())
+                .flatten()
+            })
+            .map(|remembered| {
+                crate::config::prefer_configured_model_spelling(&configured_model, remembered)
+            })
+            .unwrap_or(configured_model)
+    };
+    (identity.provider, identity, model)
+}
+
+fn doctor_api_target(config: &Config) -> DoctorApiTarget {
+    // Report the route through the same resolution the live client uses at
+    // session launch (`client.rs` → `resolve_runtime_route`) and the same
+    // launch surface the app derives (`doctor_launch_surface` above — the
+    // settings chain, not the config document alone), so the doctor's
+    // answer matches what a session started now would actually serve. A
+    // selector taken from the config document diverges from the live
+    // endpoint key exactly when the launch model maps to a different
+    // dialect — a settings-remembered `responses`-dialect model answered
+    // `ready` off the config default's chat descriptor.
+    let (_launch_provider, launch_identity, launch_model) = doctor_launch_surface(config);
+    // Resolve through the LAUNCH IDENTITY, not the provider typing: the
+    // provider-keyed resolver (`resolve_runtime_route`) re-derives the
+    // identity from the raw config root whenever the typing is `Custom`,
+    // discarding the re-point above — a settings `default_provider` that
+    // names a custom route would resolve this route from the raw root's
+    // table and name an endpoint no session can serve (the launch path
+    // scopes the config to the identity instead, `init.rs`
+    // `scope_to_provider_identity`). The identity-keyed resolver is what
+    // the launch path and the UI's own validation use.
+    let (model, resolution, endpoint_key, wire_protocol, base_url) =
+        match crate::route_runtime::resolve_runtime_route_for_identity(
+            config,
+            &launch_identity,
+            Some(&launch_model),
+        ) {
+            Ok(route) => (
+                route.model.clone(),
+                DoctorModelResolution::Resolved,
+                Some(route.candidate.endpoint().endpoint_key.clone()),
+                // The same protocol binding the live client makes
+                // (`client.rs` → `candidate.protocol()`), so the wire
+                // line names the dialect dispatch actually speaks —
+                // a model-aware provider's flash model dispatches
+                // Responses even where the static wire composition
+                // would answer `chat_completions`.
+                Some(wire_format_label(route.candidate.protocol())),
+                // The prepared route config is what a session actually
+                // serves from: `prepared_route_config` clears a legacy
+                // root `base_url` whose host belongs to another vendor, so
+                // a `deepseek` provider with a stale foreign root resolves
+                // to the default DeepSeek endpoint. Gating or displaying
+                // the raw config URL would contradict the wire on exactly
+                // that config shape.
+                route.config.deepseek_base_url(),
+            ),
             Err(_) => (
-                config.default_model(),
+                launch_model,
                 DoctorModelResolution::ConfiguredOnly,
+                None,
+                None,
+                // Nothing is servable in this state, so the configured URL
+                // is all there is to show — the prepared route config does
+                // not exist. The route report labels it (`route_error` and
+                // the base_url source marker below) so the same config is
+                // never classified one way here and the opposite way once
+                // resolution succeeds.
+                config.deepseek_base_url(),
             ),
         };
     DoctorApiTarget {
-        provider: config.provider_identity_for(provider),
-        base_url: config.deepseek_base_url(),
+        provider: launch_identity.key,
+        base_url,
         model,
         resolution,
+        endpoint_key,
+        wire_protocol,
     }
 }
 
@@ -7582,11 +7952,23 @@ fn doctor_strict_tool_mode_report_json(status: &DoctorStrictToolModeStatus) -> s
         "status": status.status,
         "function_strict_sent": status.function_strict_sent,
         "message": status.message,
-        "recommended_base_url": status
-            .recommended_base_url
-            .as_deref()
-            .map(crate::doctor::structural_url_authority),
+        // Verbatim, not authority-redacted: the recommendation is a
+        // built-in constant, and its `/beta` path is the whole point —
+        // the redacted `https://api.deepseek.com` is a URL where the
+        // chat wire still strips `function.strict`.
+        "recommended_base_url": status.recommended_base_url,
     })
+}
+
+/// The human-output recommendation line. The recommendation is a built-in
+/// constant, never a configured URL, so its path must survive verbatim
+/// here too: the authority-only redaction used for configured endpoints
+/// would render `https://api.deepseek.com/beta` as `https://api.deepseek.com`,
+/// and the bare host is exactly where the chat wire still strips
+/// `function.strict` — advice that lands the user straight back in the
+/// same verdict.
+fn strict_recommendation_line(recommended: &str) -> String {
+    format!("    Use the {recommended} endpoint for DeepSeek strict schemas.")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7598,8 +7980,16 @@ struct DoctorTlsStatus {
 }
 
 fn doctor_tls_status(config: &Config) -> DoctorTlsStatus {
-    let provider = config.provider_identity_for(config.api_provider());
-    let insecure_skip_tls_verify = config.insecure_skip_tls_verify();
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let provider = scoped.provider_identity_for(scoped.api_provider());
+    // The flag answers from the identity-scoped clone, not the raw root:
+    // the raw read named the served provider while judging a different
+    // table's flag (a warning contradicted by the same run's probe, or a
+    // clearance hiding a route the client bails on) — the same
+    // launch-scoping the provider name above already went through.
+    let insecure_skip_tls_verify = scoped.insecure_skip_tls_verify();
     let message = if insecure_skip_tls_verify {
         format!(
             "TLS certificate verification cannot be disabled for provider {provider}; use SSL_CERT_FILE with a trusted custom CA bundle"
@@ -7623,10 +8013,14 @@ enum DeepSeekBaseUrlKind {
 
 fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
     let normalized = base_url.trim_end_matches('/');
-    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta") {
+    if crate::config::DEEPSEEK_CANONICAL_BETA_URLS
+        .iter()
+        .any(|url| normalized.eq_ignore_ascii_case(url))
+    {
         Some(DeepSeekBaseUrlKind::Beta)
-    } else if normalized.eq_ignore_ascii_case("https://api.deepseek.com")
-        || normalized.eq_ignore_ascii_case("https://api.deepseek.com/v1")
+    } else if crate::config::DEEPSEEK_CANONICAL_NON_BETA_URLS
+        .iter()
+        .any(|url| normalized.eq_ignore_ascii_case(url))
     {
         Some(DeepSeekBaseUrlKind::NonBeta)
     } else {
@@ -7639,6 +8033,13 @@ fn recommended_strict_base_url(_config: &Config, _base_url: &str) -> &'static st
 }
 
 fn doctor_timeout_recovery_lines(config: &Config) -> Vec<String> {
+    // Round 24: provider facts in the recovery lines answer from the
+    // launch identity (the raw root's typing attributed its endpoint
+    // advice to a served route that may differ).
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let config = &scoped;
     let target = doctor_api_target(config);
     let mut lines = vec![format!(
         "Connection timed out while reaching {}.",
@@ -7883,6 +8284,14 @@ async fn test_api_connectivity(config: &Config) -> Result<()> {
     use crate::client::DeepSeekClient;
     use crate::models::{ContentBlock, Message, MessageRequest};
 
+    // Probe the route the session will actually serve: the launch identity
+    // scopes the config before the client resolves it — the raw root
+    // authenticated against a route no session uses and attributed the
+    // result to the served section above it (round-22 residual).
+    let identity = doctor_launch_identity(config);
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let config = &scoped;
     let client = DeepSeekClient::new(config)?;
     let model = client.model().to_string();
 
@@ -8156,9 +8565,9 @@ fn load_config_from_cli(cli: &Cli) -> Result<Config> {
 
 /// Explicit private diagnostic; ordinary doctor never enters this boundary.
 fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
-    let located = tracing::subscriber::with_default(
+    let receipt = tracing::subscriber::with_default(
         tracing::subscriber::NoSubscriber::default(),
-        || -> Result<serde_json::Value> {
+        || -> Result<String> {
             let mut config = load_config_from_cli(cli)?;
             let workspace = resolve_workspace(cli)?;
             // Interactive project overlays can select a different model/wire
@@ -8182,25 +8591,15 @@ fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
                 explicit_route,
                 false,
             )?;
-            let lossless_path = |path: std::path::PathBuf| -> Result<String> {
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
-            };
-            let (receipt, legacy_receipt) = crate::client::recovery_receipt_location(&config)?;
-            let mut report = serde_json::json!({ "receipt": lossless_path(receipt)? });
-            if let Some(legacy_receipt) = legacy_receipt {
-                report["legacy_receipt"] = serde_json::json!(lossless_path(legacy_receipt)?);
-            }
-            Ok(report)
+            crate::client::recovery_receipt_location(&config)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
         },
     );
-    located.map_or_else(
+    receipt.map_or_else(
         |_| serde_json::json!({"status": "unavailable"}),
-        |mut report| {
-            report["status"] = serde_json::json!("located");
-            report
-        },
+        |receipt| serde_json::json!({"status": "located", "receipt": receipt}),
     )
 }
 
@@ -14034,6 +14433,7 @@ mod doctor_endpoint_tests {
         assert!(status.recommended_base_url.is_none());
     }
 
+
     #[test]
     fn doctor_known_base_urls_are_ascii_case_insensitive() {
         assert!(doctor_xiaomi_mimo_base_url_uses_token_plan(
@@ -14062,6 +14462,15 @@ mod doctor_endpoint_tests {
         assert_eq!(status.status, "ready");
         assert!(status.function_strict_sent);
         assert!(status.message.contains("beta endpoint"));
+        // The arm is family-chat by construction, so the thinking-enabled
+        // `tool_choice` omission is unconditional here — the message must
+        // carry the same disclosure the sibling `fallback_non_beta` /
+        // `custom_endpoint` arms carry.
+        assert!(
+            status
+                .message
+                .contains("omitted on thinking-enabled requests")
+        );
         assert!(status.recommended_base_url.is_none());
     }
 
@@ -14098,6 +14507,19 @@ mod doctor_endpoint_tests {
     }
 
     #[test]
+    fn strict_tool_mode_doctor_recommendation_line_is_verbatim() {
+        // The human-output line shares the JSON surface's honesty duty: the
+        // recommendation is a built-in constant whose `/beta` path is the
+        // whole point, so re-introducing the authority redaction on the
+        // human path alone must fail here too.
+        let line = strict_recommendation_line(crate::config::DEFAULT_DEEPSEEK_BASE_URL);
+        assert!(
+            line.contains("https://api.deepseek.com/beta"),
+            "the human recommendation carries the full /beta path: {line}"
+        );
+    }
+
+    #[test]
     fn strict_tool_mode_doctor_warns_for_non_beta_deepseek_endpoint() {
         let config = Config {
             strict_tool_mode: Some(true),
@@ -14113,9 +14535,13 @@ mod doctor_endpoint_tests {
             status.recommended_base_url.as_deref(),
             Some(crate::config::DEFAULT_DEEPSEEK_BASE_URL)
         );
+        // The recommendation ships with its `/beta` path intact — the
+        // bare `https://api.deepseek.com` authority is exactly where the
+        // chat wire still strips `function.strict`, so a path-stripped
+        // recommendation would send the user back into this same verdict.
         assert_eq!(
             doctor_strict_tool_mode_report_json(&status)["recommended_base_url"],
-            "https://api.deepseek.com"
+            "https://api.deepseek.com/beta"
         );
     }
 
@@ -14148,6 +14574,64 @@ mod doctor_endpoint_tests {
         assert_eq!(status.status, "custom_endpoint");
         assert!(status.function_strict_sent);
         assert!(status.message.contains("custom endpoint"));
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_reports_explicit_beta_endpoint_as_strict() {
+        for base_url in [
+            "https://api.deepseek.com/beta",
+            "https://api.deepseek.com/beta/",
+            "HTTPS://API.DEEPSEEK.COM/BETA",
+        ] {
+            let config = Config {
+                strict_tool_mode: Some(true),
+                base_url: Some(base_url.to_string()),
+                ..Default::default()
+            };
+
+            let status = doctor_strict_tool_mode_status(&config);
+
+            assert!(status.enabled, "{base_url}");
+            assert_eq!(status.status, "ready", "{base_url}");
+            assert!(status.function_strict_sent, "{base_url}");
+            assert!(status.message.contains("beta endpoint"), "{base_url}");
+            assert!(status.recommended_base_url.is_none(), "{base_url}");
+            assert_eq!(
+                doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
+                true,
+                "{base_url}"
+            );
+        }
+    }
+
+
+
+
+
+
+
+    #[test]
+    fn strict_tool_mode_doctor_keeps_the_url_verdict_for_a_chat_surface_model() {
+        // Exact catalog rows stay authoritative: a model whose row resolves
+        // to the chat surface keeps the URL-kind verdict (`ready` on the
+        // beta endpoint) even though it is versioned.
+        let config = Config {
+            strict_tool_mode: Some(true),
+            providers: Some(crate::config::ProvidersConfig {
+                deepseek: crate::config::ProviderConfig {
+                    base_url: Some("https://api.deepseek.com/beta".to_string()),
+                    model: Some("deepseek-v4-pro".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert_eq!(status.status, "ready");
+        assert!(status.function_strict_sent);
     }
 
     #[test]
@@ -14651,8 +15135,9 @@ mod terminal_mode_tests {
         let config = custom_exec_config("custom-a");
         let workspace = tempfile::tempdir().expect("doctor workspace");
 
-        let operate = doctor_operate_fleet_report_json(&config, workspace.path());
-        let provider_model = doctor_provider_model_report_json(&config);
+        let identity = doctor_launch_identity(&config);
+        let operate = doctor_operate_fleet_report_json(&config, &identity, workspace.path());
+        let provider_model = doctor_provider_model_report_json(&config, &identity);
         let capability = provider_capability_report(&config);
         let route = doctor_route_report(&config);
 
@@ -14668,6 +15153,33 @@ mod terminal_mode_tests {
             "route": route,
         }))
         .expect("doctor JSON");
+        assert!(!serialized.contains("local-test-key"));
+    }
+
+    #[test]
+    fn doctor_route_report_names_the_root_for_the_legacy_literal_custom_route() {
+        // Round 27: the identity-keyed table label specialized on
+        // `provider == Custom` alone, so the legacy literal shape — root
+        // `base_url`/`api_key`, no `[providers.custom]` table — was told
+        // its session reads `providers.custom`, a table that does not
+        // exist, while the helper's honest branch sat unreachable behind
+        // the caller. The label falls through to the helper on that shape.
+        let config = Config {
+            provider: Some("custom".to_string()),
+            base_url: Some("https://gateway.example.com/v1".to_string()),
+            api_key: Some("local-test-key".to_string()),
+            ..Default::default()
+        };
+        assert!(config.uses_legacy_literal_custom_route());
+
+        let route = doctor_route_report(&config);
+
+        assert_eq!(route["provider"], "custom");
+        assert_eq!(
+            route["provider_config_table"],
+            "root (legacy literal custom)"
+        );
+        let serialized = serde_json::to_string(&route).expect("route JSON");
         assert!(!serialized.contains("local-test-key"));
     }
 
@@ -14695,7 +15207,11 @@ mod terminal_mode_tests {
         .expect("project builder");
         let _codewhale_home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", &home);
 
-        let operate = doctor_operate_fleet_report_json(&Config::default(), &workspace);
+        let operate = doctor_operate_fleet_report_json(
+            &Config::default(),
+            &doctor_launch_identity(&Config::default()),
+            &workspace,
+        );
         let layers = operate["roster"]["multi_layer"]
             .as_array()
             .expect("multi_layer array");
@@ -20029,4 +20545,492 @@ mod fork_session_tests {
             "the full-load form round-trips through the CLI fork"
         );
     }
+}
+
+/// Round-21 fixwave pin: the doctor resolves the route through the launch
+/// identity, not the raw config root.
+#[cfg(test)]
+mod strict_doctor_fixwave_r21 {
+    use super::*;
+
+    #[test]
+    fn strict_tool_mode_doctor_resolves_the_route_from_the_settings_repointed_identity() {
+        // A settings `default_provider` that names a custom route is
+        // exactly what `/model` → "Remember as my default" writes on a
+        // named route. The launch path scopes the config to that identity
+        // (`init.rs` `scope_to_provider_identity`), so the session serves
+        // the DS4-local table; the provider-KEYED resolver re-derives the
+        // identity from the raw config root (`beta-route`) and named the
+        // official beta endpoint with a `provider_mismatch` verdict — a
+        // route no session can serve, and an internally contradictory
+        // report (provider line: ds4). The doctor must resolve through
+        // the launch identity.
+        let _env_lock = crate::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let codewhale_home = tmp.path().join(".codewhale");
+        std::fs::create_dir_all(&codewhale_home).expect("codewhale home");
+        let _home =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+        std::fs::write(
+            codewhale_home.join("settings.toml"),
+            "default_provider = \"ds4\"\n",
+        )
+        .expect("plant remembered provider");
+
+        let config = Config {
+            provider: Some("beta-route".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                custom: std::collections::HashMap::from([
+                    (
+                        "ds4".to_string(),
+                        crate::config::ProviderConfig {
+                            kind: Some("openai-compatible".to_string()),
+                            base_url: Some("http://127.0.0.1:8000/v1".to_string()),
+                            model: Some("deepseek-v4-flash".to_string()),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "beta-route".to_string(),
+                        crate::config::ProviderConfig {
+                            kind: Some("openai-compatible".to_string()),
+                            base_url: Some("https://api.deepseek.com/beta".to_string()),
+                            model: Some("deepseek-chat".to_string()),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            }),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+
+        let target = doctor_api_target(&config);
+        assert_eq!(
+            target.provider, "ds4",
+            "the report's provider line is the launch identity: {:?}",
+            target
+        );
+        assert_eq!(
+            target.base_url, "http://127.0.0.1:8000/v1",
+            "the resolved URL is the launch identity's table, not the raw root's: {:?}",
+            target
+        );
+
+        let status = doctor_strict_tool_mode_status(&config);
+        assert_eq!(
+            status.status, "custom_endpoint",
+            "the verdict keys on the DS4-local launch route, not a provider mismatch: {}",
+            status.message
+        );
+        // The raw-flag contract applies on any route: nothing strips the
+        // flag on a custom endpoint, so the launch-scoped verdict reports
+        // it as sent.
+        assert!(status.function_strict_sent);
+    }
+}
+
+/// Round-22 fixwave pins: every doctor section that names a provider or an
+/// endpoint resolves through the launch identity (the capability/route/TLS/
+/// credential/live-probe residual the round-21 fix left on the raw root),
+/// and the tool_choice notes key on the effective wire dialect the client
+/// itself resolves.
+#[cfg(test)]
+mod strict_doctor_fixwave_r22 {
+    use super::*;
+
+    fn repoint_fixture() -> (
+        tempfile::TempDir,
+        Config,
+        crate::test_support::EnvVarGuard,
+        crate::test_support::TestEnvLock,
+    ) {
+        let env_lock = crate::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let codewhale_home = tmp.path().join(".codewhale");
+        std::fs::create_dir_all(&codewhale_home).expect("codewhale home");
+        let home =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+        std::fs::write(
+            codewhale_home.join("settings.toml"),
+            "default_provider = \"ds4\"\n",
+        )
+        .expect("plant remembered provider");
+        let config = Config {
+            provider: Some("beta-route".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                custom: std::collections::HashMap::from([
+                    (
+                        "ds4".to_string(),
+                        crate::config::ProviderConfig {
+                            kind: Some("openai-compatible".to_string()),
+                            base_url: Some("http://127.0.0.1:8000/v1".to_string()),
+                            model: Some("deepseek-v4-flash".to_string()),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "beta-route".to_string(),
+                        crate::config::ProviderConfig {
+                            kind: Some("openai-compatible".to_string()),
+                            base_url: Some("https://api.deepseek.com/beta".to_string()),
+                            model: Some("deepseek-chat".to_string()),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            }),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+        (tmp, config, home, env_lock)
+    }
+
+    #[test]
+    fn doctor_table_and_provider_model_labels_follow_the_identity_off_a_legacy_root() {
+        // Round 29 (K1+K2): the raw config keeps the legacy literal
+        // custom shape (provider = "custom", no providers.custom table,
+        // root base_url) while settings re-point the launch to
+        // providers.ds4. The session serves ds4 — the route report's own
+        // base_url resolved from ds4's table — but the table label keyed
+        // the legacy-root question on the RAW document and answered
+        // "root (legacy literal custom)", and the provider_model /
+        // operate_fleet blocks answered the raw provider/model fields:
+        // one internally contradictory report. Every block now answers
+        // the launch identity.
+        let _env_lock = crate::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let codewhale_home = tmp.path().join(".codewhale");
+        std::fs::create_dir_all(&codewhale_home).expect("codewhale home");
+        let _home =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+        std::fs::write(
+            codewhale_home.join("settings.toml"),
+            "default_provider = \"ds4\"\n",
+        )
+        .expect("plant remembered provider");
+        let config = Config {
+            provider: Some("custom".to_string()),
+            base_url: Some("https://legacy-root.example/v1".to_string()),
+            default_text_model: Some("gateway-model-x".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                custom: std::collections::HashMap::from([(
+                    "ds4".to_string(),
+                    crate::config::ProviderConfig {
+                        kind: Some("openai-compatible".to_string()),
+                        base_url: Some("http://127.0.0.1:8000/v1".to_string()),
+                        model: Some("deepseek-v4-flash".to_string()),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let identity = doctor_launch_identity(&config);
+        assert_eq!(identity.provider, crate::config::ApiProvider::Custom);
+        assert_eq!(
+            identity.key, "ds4",
+            "settings re-point wins the launch identity"
+        );
+
+        let route = doctor_route_report(&config);
+        assert_eq!(
+            route["provider_config_table"], "providers.ds4",
+            "the table label keys the legacy question on the identity: {}",
+            route
+        );
+        let provider_model = doctor_provider_model_report_json(&config, &identity);
+        assert_eq!(
+            provider_model["provider"]["id"], "ds4",
+            "the provider_model block names the launch identity: {}",
+            provider_model
+        );
+        assert_eq!(
+            provider_model["model"]["resolved"], "deepseek-v4-flash",
+            "the model reads the served table's chain: {}",
+            provider_model
+        );
+        let fleet = doctor_operate_fleet_report_json(&config, &identity, tmp.path());
+        assert_eq!(
+            fleet["provider"]["id"], "ds4",
+            "the operate_fleet block names the launch identity: {}",
+            fleet
+        );
+    }
+
+    #[test]
+    fn doctor_capability_and_route_reports_follow_the_launch_identity() {
+        let (_tmp, config, _home, _env_lock) = repoint_fixture();
+        // The launch identity is `ds4` (the settings re-point); the raw
+        // root names `beta-route`. The capability report used to answer
+        // `resolved_provider: beta-route` on the same run whose api-target
+        // line named ds4 — an internally contradictory report.
+        let capability = provider_capability_report(&config);
+        assert_eq!(
+            capability["resolved_provider"], "ds4",
+            "the capability report resolves the launch identity: {capability}"
+        );
+        let route = doctor_route_report(&config);
+        assert_eq!(
+            route["provider"], "ds4",
+            "the route report names the launch identity: {route}"
+        );
+        let table = route["provider_config_table"].as_str().unwrap_or_default();
+        assert!(
+            table.contains("ds4"),
+            "the route report names the served table: {route}"
+        );
+    }
+
+    #[test]
+    fn doctor_tls_and_credential_follow_the_launch_identity() {
+        let (_tmp, config, _home, _env_lock) = repoint_fixture();
+        let tls = doctor_tls_status(&config);
+        assert!(
+            tls.provider.contains("ds4"),
+            "the TLS line names the launch identity: {:?}",
+            tls.provider
+        );
+        let credential = resolve_credential_diagnostic(&config);
+        // The ds4 table is a local endpoint: its credential state is the
+        // served one (not required), not the raw root's beta-route state.
+        assert_eq!(
+            credential.availability,
+            CredentialAvailability::NotRequired,
+            "the credential line reads the served table: {:?}",
+            credential
+        );
+    }
+
+    #[test]
+    fn doctor_wire_override_keys_the_notes_on_the_effective_wire() {
+        // Round-23 REVERSAL of the round-22 pin: the route resolver builds
+        // a wire override for Custom tables only
+        // (`route_runtime.rs::custom_wire_override`), so a
+        // `wire = "anthropic"` on a FAMILY table is inert on every live
+        // dispatch path — the client speaks chat, strips `function.strict`
+        // on the canonical non-beta endpoint, and suppresses
+        // `tool_choice` on thinking-enabled requests. The round-22 pin
+        // asserted the Messages verdict here ("the client speaks the
+        // Anthropic Messages dialect"), which the round-23 live-dispatch
+        // probe proved false; the doctor now keys the notes on the dialect
+        // dispatch actually resolves. The Custom half of the override —
+        // the part the resolver honors — keeps the round-22 behavior
+        // (`strict_tool_mode_doctor_drops_the_thinking_clause_when_the_wire_overrides`).
+        let config = Config {
+            provider: Some("deepseek".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                deepseek: crate::config::ProviderConfig {
+                    base_url: Some("https://api.deepseek.com/beta".to_string()),
+                    wire: Some("anthropic".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+        let status = doctor_strict_tool_mode_status(&config);
+        // The explicit canonical-beta URL admits the pipeline. The family
+        // table's wire override stays inert, so the verdict and notes remain
+        // those of the chat dialect rather than the Messages dialect.
+        assert_eq!(status.status, "ready", "{:?}", status.status);
+        assert!(status.function_strict_sent);
+        assert!(
+            status.message.contains("omitted on"),
+            "the chat dialect suppresses tool_choice on thinking-enabled \
+             requests — the parenthetical the round-22 pin rejected for a \
+             dialect no live client spoke: {}",
+            status.message
+        );
+        assert!(
+            !status.message.contains("Anthropic wire forwards"),
+            "no Messages-dialect claim: the resolver honors the override \
+             for Custom tables only: {}",
+            status.message
+        );
+    }
+
+    fn responses_repoint_fixture() -> (
+        tempfile::TempDir,
+        Config,
+        crate::test_support::EnvVarGuard,
+        crate::test_support::TestEnvLock,
+    ) {
+        // The round-22 re-point fixture with the ds4 table speaking the
+        // Responses wire and carrying no auth: the shape the raw-root
+        // reads mislabeled (the raw root's chat table answered for a
+        // session whose wire is Responses and which sends no credentials).
+        let (tmp, mut config, home, env_lock) = repoint_fixture();
+        let ds4 = config
+            .providers
+            .as_mut()
+            .expect("fixture providers")
+            .custom
+            .get_mut("ds4")
+            .expect("fixture ds4 table");
+        ds4.wire = Some("responses".to_string());
+        ds4.auth_mode = Some("none".to_string());
+        (tmp, config, home, env_lock)
+    }
+
+    #[test]
+    fn doctor_tls_flag_answers_the_served_table_not_the_raw_root() {
+        // Round 27: the provider NAME answered the launch identity's scoped
+        // table while the flag read the raw root's active table — a
+        // `[providers.beta-route]` flag on a `ds4` launch warned about
+        // `ds4` carrying a flag `ds4` does not have (the exact
+        // sibling-drift class the wire line went through in round 26).
+        // Both halves now answer the scoped clone: the fixture's raw root
+        // is `beta-route` (whose table carries the flag) while the
+        // remembered launch provider is `ds4` (whose table is clean).
+        let (_tmp, mut config, _home, _env_lock) = repoint_fixture();
+        config
+            .providers
+            .as_mut()
+            .expect("fixture providers")
+            .custom
+            .get_mut("beta-route")
+            .expect("fixture beta-route table")
+            .insecure_skip_tls_verify = Some(true);
+
+        let status = doctor_tls_status(&config);
+
+        assert_eq!(status.provider, "ds4");
+        assert!(
+            !status.insecure_skip_tls_verify,
+            "the raw root's beta-route flag must not leak into the served \
+             provider's TLS verdict"
+        );
+        assert!(status.message.contains("enabled"));
+    }
+
+
+    #[test]
+    fn capability_payload_mode_names_the_session_wire() {
+        // Round 23 (M10): the capability section reports the payload the
+        // client actually speaks — the Custom table's wire override (the
+        // resolver honors it) — not the raw root's dialect or the catalog
+        // profile that used to override the wire-aware value.
+        let (_tmp, config, _home, _env_lock) = responses_repoint_fixture();
+        let report = provider_capability_report(&config);
+        assert_eq!(report["resolved_provider"], "ds4");
+        assert_eq!(
+            report["request_payload_mode"], "Responses",
+            "the ds4 table's wire override is what dispatch speaks: {}",
+            report
+        );
+    }
+
+    /// A built-in `deepseek` launch whose settings-remembered model is the
+    /// responses-endpoint offering: the model-aware dispatch lane the
+    /// round-26 doctor findings (wire line + payload mode) answer from.
+    /// No Custom table and no wire override — the divergence is between
+    /// the static wire composition and the resolved candidate.
+    fn flash_launch_fixture() -> (
+        tempfile::TempDir,
+        Config,
+        crate::test_support::EnvVarGuard,
+        crate::test_support::TestEnvLock,
+    ) {
+        let env_lock = crate::test_support::lock_test_env();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let codewhale_home = tmp.path().join(".codewhale");
+        std::fs::create_dir_all(&codewhale_home).expect("codewhale home");
+        let home =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+        std::fs::write(
+            codewhale_home.join("settings.toml"),
+            "default_provider = \"deepseek\"\ndefault_model = \"deepseek-v4-flash\"\n",
+        )
+        .expect("plant remembered launch model");
+        let config = Config {
+            provider: Some("deepseek".to_string()),
+            ..Default::default()
+        };
+        (tmp, config, home, env_lock)
+    }
+
+    #[test]
+    fn wire_protocol_answers_from_the_resolved_candidate_on_flash_routes() {
+        // Round 26 (M4): the route report's wire line answered from the
+        // static wire composition, which reports `chat_completions` for a
+        // model-aware provider — while the client binds
+        // `candidate.protocol()` and dispatches Responses for the flash
+        // offering, and the strict section of the same run answers
+        // `responses_dialect`. The line now reads the resolved candidate.
+        let (_tmp, config, _home, _env_lock) = flash_launch_fixture();
+        let report = doctor_route_report(&config);
+        assert_eq!(
+            report["wire_protocol"], "responses",
+            "the dispatch dialect the candidate binds is what the wire \
+             line reports: {}",
+            report
+        );
+    }
+
+    #[test]
+    fn capability_payload_mode_follows_the_endpoint_protocol_on_flash_routes() {
+        // Round 26 (M5): the payload-mode precedence consulted the
+        // endpoint protocol only where no profile resolved — but the
+        // profile is `Some` exactly when the route is, so the arm was dead
+        // and a flash route reported the chat matrix while the client
+        // speaks Responses. The protocol now wins over the profile.
+        let (_tmp, config, _home, _env_lock) = flash_launch_fixture();
+        let report = provider_capability_report(&config);
+        assert_eq!(
+            report["request_payload_mode"], "Responses",
+            "the resolved endpoint's protocol is what dispatch speaks: {}",
+            report
+        );
+    }
+
+    #[test]
+    fn route_auth_scheme_reads_the_served_table() {
+        // Round 23 (M11): the auth-scheme line answers from the launch
+        // identity like the credential source beside it — the raw root
+        // named `bearer` for a custom table while the served ds4 route
+        // sends no auth (`auth_mode = "none"`).
+        let (_tmp, config, _home, _env_lock) = responses_repoint_fixture();
+        let report = doctor_route_report(&config);
+        assert_eq!(report["provider"], "ds4");
+        assert_eq!(
+            report["auth"]["scheme"], "none",
+            "the served ds4 route sends no auth: {}",
+            report
+        );
+    }
+
+    #[test]
+    fn provider_source_names_the_settings_repoint() {
+        // Round 23: `provider_source` distinguishes a settings-served
+        // provider from one the raw config document supplied — the raw
+        // inspect-only label said `config` for a route settings chose.
+        let (_tmp, config, _home, _env_lock) = repoint_fixture();
+        let report = doctor_route_report(&config);
+        assert_eq!(report["provider"], "ds4");
+        assert_eq!(
+            report["provider_source"], "settings",
+            "the served provider came from settings.default_provider: {}",
+            report
+        );
+    }
+
+    #[test]
+    fn wire_protocol_names_the_session_dialect() {
+        // Round 23: the route report's wire line reports the dialect
+        // dispatch resolves (the Custom table's Responses override), not
+        // the static metadata policy's chat default.
+        let (_tmp, config, _home, _env_lock) = responses_repoint_fixture();
+        let report = doctor_route_report(&config);
+        assert_eq!(
+            report["wire_protocol"], "responses",
+            "the served route speaks the ds4 table's wire override: {}",
+            report
+        );
+    }
+
 }
