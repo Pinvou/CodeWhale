@@ -1121,3 +1121,12 @@ mod tests {
         assert!(err.ends_with('…'), "truncation is marked");
     }
 }
+
+#[test]
+fn purge_tool_ships_without_a_strict_flag_on_any_provider() {
+    let tool = build_purge_tool();
+    assert_eq!(
+        tool.strict, None,
+        "the ungated strict flag reached every provider"
+    );
+}
