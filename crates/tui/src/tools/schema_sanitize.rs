@@ -3772,6 +3772,21 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
         || pattern.contains("\\<")
         || pattern.contains("\\>")
         || has_tainted_repetition_brace(pattern)
+        // Round 33 (fresh r6 review): a capture name carrying `[` compiles
+        // and JUDGES here (regex-syntax's `is_capture_char` admits it)
+        // where Annex B's GroupName (`RegExpIdentifierName`, identifier
+        // chars only) rejects the spelling outright — the judge rendered
+        // verdicts for a pattern the wire cannot even build. The `.` and
+        // `]` spellings of the same family already abstain, but only by
+        // accident of the transforms below (`ecma_dot_exact_pattern`
+        // rewrites a class-external `.` to a class and escapes an
+        // outside-class `]`; either injects a `\` into the capture name,
+        // which the parser rejects) — that accident is pinned so a
+        // transform edit cannot silently reopen them. `(?P<` and the
+        // inline-flag spellings are screened one family up; the lookbehind
+        // prefixes error on this side and abstain through the compile
+        // failure.
+        || has_wire_illegal_capture_name(pattern)
     {
         return PatternCompileOutcome::Final(None);
     }
@@ -3790,15 +3805,21 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     }
     // Round 23: a static EXPANSION screen before compiling. The judge's
     // real cost is member length × NFA-program size, and the NFA's state
-    // count grows with the PRODUCT of nested bounded-repeat upper bounds —
-    // a 143-byte `(a{1,100}){1,100}`-family pattern compiled to a program
-    // whose per-member match cost measured ~340 ms recurring, ~87-99 s per
-    // node within the judge's own caps, immune to the compile budget (the
-    // cost recurs with the compile fully cached) and to the regex crate's
+    // count grows with the PRODUCT of nested bounded-repeat upper bounds.
+    // Round 33 cost truth-up (fresh r6 review): the historical "~340 ms
+    // recurring per member match" does NOT reproduce on the locked
+    // toolchain — `(a{1,100}){1,100}` (product exactly at the admitted
+    // 10,000 bound) measures 13.8 µs first touch, ~208 ns cached, and
+    // 40 µs worst adversarial 4 KB haystack on regex 1.13.2's lazy DFA,
+    // so per-member MATCH cost at the admitted boundary is µs-scale, not
+    // the seconds the old figure implied; no aggregate match-work budget
+    // is added on that evidence. What the screen remains load-bearing
+    // for is NFA PROGRAM SIZE (memory) and COMPILE cost — 11-15 ms
+    // measured for the hostile shapes, past the regex crate's
     // `size_limit`, which bounds the lazy DFA cache but not the NFA the
     // matcher simulates (probed: the hostile compile still succeeded at a
-    // 256 KiB size limit). The screen multiplies every `{n,m}` upper bound
-    // it can read cheaply from the source; past the bound the judge
+    // 256 KiB size limit). The screen multiplies every `{n,m}` upper
+    // bound it can read cheaply from the source; past the bound the judge
     // abstains — the pattern still ships and binds on the wire, the same
     // line the ECMA-only spellings draw, and nothing that ships changes.
     // The scan overestimates for alternation (which adds states rather
@@ -4025,7 +4046,25 @@ fn has_tainted_repetition_brace(pattern: &str) -> bool {
                 let mut cursor = index + 1;
                 let mut tainted = false;
                 while cursor < bytes.len() && bytes[cursor] != b'}' {
-                    if bytes[cursor].is_ascii_whitespace() {
+                    // Round 33 (fresh r6 review): regex-syntax's
+                    // `parse_decimal` skips UNICODE whitespace around the
+                    // counted bounds, so a raw NBSP/VT/U+3000 byte here
+                    // still builds a real repetition the wire reads as
+                    // literal text — and the non-ASCII spellings bypassed
+                    // the round-32 ASCII-whitespace screen while the
+                    // expansion screen's digit scan stopped at the same
+                    // byte. Taint ASCII whitespace (note `u8`
+                    // `is_ascii_whitespace` EXCLUDES the vertical tab,
+                    // 0x0B — one of the bypass characters), the vertical
+                    // tab, and any non-ASCII byte: a non-ASCII byte inside
+                    // braces is either Unicode whitespace (the bypass
+                    // above) or a byte the wire reads as literal
+                    // multi-byte text (where over-abstention is the
+                    // conservative direction).
+                    if bytes[cursor].is_ascii_whitespace()
+                        || bytes[cursor] == 0x0B
+                        || bytes[cursor] >= 0x80
+                    {
                         tainted = true;
                     }
                     cursor += 1;
@@ -4037,6 +4076,40 @@ fn has_tainted_repetition_brace(pattern: &str) -> bool {
             }
             _ => index += 1,
         }
+    }
+    false
+}
+
+/// Round 33 (fresh r6 review): a capture name carrying `[` compiles and
+/// judges here (regex-syntax's `is_capture_char` admits `_ . [ ]` and
+/// alphanumerics at non-first name positions) where Annex B's GroupName
+/// (`RegExpIdentifierName`) admits identifier chars only — `(?<n[m>x)` is
+/// a wire SyntaxError this side answers real verdicts for. Round 32's
+/// family-wide screen was dropped because its `.`/`]` entries did not
+/// discriminate: those two spellings fail to compile only through the
+/// `ecma_dot_exact_pattern` transform accidents (a `\` injected into the
+/// name), not through parser rejection — this screen covers the one
+/// spelling that actually compiles, and the accidents are pinned
+/// separately so a transform edit cannot reopen them.
+fn has_wire_illegal_capture_name(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut index = 0usize;
+    while index + 3 <= bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if &bytes[index..index + 3] == b"(?<" {
+            let mut cursor = index + 3;
+            while cursor < bytes.len() && bytes[cursor] != b'>' {
+                if bytes[cursor] == b'[' {
+                    return true;
+                }
+                cursor += 1;
+            }
+            index = cursor;
+        }
+        index += 1;
     }
     false
 }
@@ -4071,14 +4144,30 @@ fn has_stacked_quantifier(pattern: &str) -> bool {
         None,
         Quant,
         Lazy,
+        // Round 33 (fresh r6 review): an ASSERTION token (`^`, `$`, and
+        // the `\b`/`\B` word-boundary escapes). regex-syntax quantifies
+        // `Ast::Assertion` (its parser rejects only `Empty`/`Flags`), and
+        // the compiled matcher answers `is_match` true for arbitrary
+        // subjects — where Annex B has no production that quantifies an
+        // assertion, so `^*`, `$*`, `^{2}`, `${1,2}`, `a|^+`, `\b*` are
+        // all wire SyntaxErrors ("Nothing to repeat") this side compiles
+        // and judges. A quantifier in the assertion position stacks the
+        // same way a quantifier after a quantifier does.
+        Assertion,
     }
     let mut after = Adjacency::None;
     while index < bytes.len() {
         let byte = bytes[index];
         if byte == b'\\' {
-            // An escaped pair contributes a literal on both dialects.
+            // An escaped pair contributes a literal on both dialects —
+            // except `\b`/`\B`, which are word-boundary ASSERTIONS on both
+            // dialects (quantifying them is a wire SyntaxError too).
+            if bytes.get(index + 1) == Some(&b'b') || bytes.get(index + 1) == Some(&b'B') {
+                after = Adjacency::Assertion;
+            } else {
+                after = Adjacency::None;
+            }
             index += 2;
-            after = Adjacency::None;
             continue;
         }
         if in_class {
@@ -4134,6 +4223,9 @@ fn has_stacked_quantifier(pattern: &str) -> bool {
                     after = Adjacency::None;
                 }
             }
+            // An anchor is an assertion on both dialects (round 33): the
+            // token to its right is in the quantified-assertion position.
+            b'^' | b'$' => after = Adjacency::Assertion,
             _ => after = Adjacency::None,
         }
         index += 1;
@@ -21082,14 +21174,19 @@ mod strict_fixwave_r32 {
 
     #[test]
     fn drift_screens_screen_the_new_families() {
-        // Round 32 (fresh r4 review, live-proven): all three spellings
+        // Round 32 (fresh r4 review, live-proven): the first two spellings
         // compiled and JUDGED here pre-fix with wire-divergent semantics —
         // `^\<id$` accepted "id" (Rust word-boundary at position 0 vs the
         // wire's literal `<`), `^a{1, 2}$` accepted "aa" (Rust's parser
-        // skips whitespace inside the braces vs the wire's literal text),
-        // and `(?<n.m>x)` compiled where Annex B's GroupName rejects the
-        // name. Each must now screen to abstain like the drift families
-        // one family over (rounds 26-28).
+        // skips whitespace inside the braces vs the wire's literal text).
+        // Round 33 truth-up: the third r32 entry, `(?<n.m>x)`, was WRONG
+        // as stated — regex-syntax ADMITS `.` in capture names, and that
+        // spelling abstains only through the `ecma_dot_exact_pattern`
+        // transform injecting a `\` into the name (parser rejection of the
+        // `\`), which is why its screen entry did not discriminate and was
+        // dropped; the `[` spelling `(?<n[m>x)` — the one family member
+        // that genuinely compiled and judged — is screened and pinned in
+        // `strict_fixwave_r33`.
         for pattern in [r"\<id", "^a{1, 2}$"] {
             let obj = json!({"pattern": pattern});
             assert!(
@@ -21337,6 +21434,184 @@ mod strict_fixwave_r32 {
         assert!(
             oneof_node_defect(&branches, &Map::new(), "#", &mut walk).is_none(),
             "the scan must abstain past the pair-proof cap"
+        );
+    }
+}
+
+// Round 33 (fresh r6 review fixwave): the pattern-screen holes the
+// round-32 wave missed or regressed — quantified assertions (M7),
+// Unicode-whitespace brace bypasses (M8), and the `[` capture-name
+// spelling the round-32 screen drop re-exposed (r6 R6-MAJOR-1), plus the
+// shield pins for the `.`/`]` transform accidents the dropped screen's
+// entries had leaned on.
+#[cfg(test)]
+mod strict_fixwave_r33 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    #[test]
+    fn quantified_assertions_stack_like_quantifiers() {
+        // r5 M7 / r6 probe: `^*`, `$*`, `^{2}`, `${1,2}`, `a|^+` compile
+        // in the regex crate (its parser quantifies `Ast::Assertion`,
+        // rejecting only `Empty`/`Flags`) and answer `is_match` true for
+        // arbitrary subjects, while Annex B has no production that
+        // quantifies an assertion — every one is a wire SyntaxError
+        // ("Nothing to repeat") the judge rendered real verdicts for.
+        // The tracker used to reset to a fresh start after an assertion
+        // (`_ => Adjacency::None`), so none of these stacked.
+        for pattern in ["^*", "$*", "^*?", "a|^+", "^{2}", "${1,2}"] {
+            assert!(
+                has_stacked_quantifier(pattern),
+                "a quantifier in the assertion position must stack: {pattern}"
+            );
+        }
+        // Keep-sides: assertions NOT followed by a quantifier keep
+        // judging, and the group-wrapped spelling `(?:^)*` — legal with
+        // identical match behavior on both dialects — stays unscreened.
+        for pattern in ["^a", "a$b", "(?:^)*", "^a{2}$"] {
+            assert!(
+                !has_stacked_quantifier(pattern),
+                "the clean spelling must keep judging: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn quantified_assertion_patterns_abstain_like_the_drift_family() {
+        // End to end: the screened spelling abstains the compile (the
+        // wire never compiles it, so no judged verdict is reachable) and
+        // the pinned member clears on its own domain — the drift family's
+        // disclosed abstain-ship line (see the r33 design note on the
+        // unjudgeable-pattern caveat).
+        for pattern in ["^*", "^{2}", "a|^+"] {
+            let obj = json!({"pattern": pattern});
+            assert!(
+                compiled_documented_pattern(obj.as_object().unwrap()).is_none(),
+                "the quantified assertion must abstain: {pattern}"
+            );
+        }
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"s": {"type": "string", "pattern": "^*", "enum": ["x"]}},
+            "required": ["s"],
+            "additionalProperties": false
+        }));
+        assert!(
+            all && strict == Some(true),
+            "the screened pattern ships unjudged like the drift family"
+        );
+    }
+
+    #[test]
+    fn unicode_whitespace_braces_taint_like_ascii() {
+        // r5 M8 / r6 probe: regex-syntax's `parse_decimal` skips UNICODE
+        // whitespace around the counted bounds, so NBSP (U+00A0), VT
+        // (U+000B), and U+3000 all build real repetitions here the wire
+        // reads as literal text; the round-32 screen saw only ASCII
+        // whitespace, and the expansion screen's digit scan stopped at
+        // the same byte — `a{1,\u{00A0}99999}` counted zero expansion
+        // while building the ~10^5-state machine the ASCII spelling is
+        // screened for.
+        assert!(has_tainted_repetition_brace("a{2\u{00A0}}"));
+        assert!(has_tainted_repetition_brace("a{1,\u{000B}2}"));
+        assert!(has_tainted_repetition_brace("a{1,\u{3000}5}"));
+        assert!(has_tainted_repetition_brace("a{1,\u{00A0}99999}"));
+        // Keep-sides: a clean counted brace keeps judging; the ASCII
+        // whitespace taint keeps firing (round 32 behavior preserved).
+        assert!(!has_tainted_repetition_brace("a{2}"));
+        assert!(has_tainted_repetition_brace("a{1, 2}"));
+        // The judged verdict flips both ways post-fix: the counted
+        // reading the judge no longer renders, and the literal reading
+        // the wire actually applies — the literal member now clears and
+        // ships strict where pre-fix it failed the tool closed on the
+        // wrong verdict.
+        let counted = json!({"pattern": "a{2\u{00A0}}"});
+        assert!(
+            compiled_documented_pattern(counted.as_object().unwrap()).is_none(),
+            "the NBSP brace spelling must abstain"
+        );
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {
+                "s": {"type": "string",
+                      "pattern": "a{2\u{00A0}}",
+                      "enum": ["a{2\u{00A0}}"]}
+            },
+            "required": ["s"],
+            "additionalProperties": false
+        }));
+        assert!(
+            all && strict == Some(true),
+            "the wire-literal member is satisfiable and must ship strict unjudged"
+        );
+    }
+
+    #[test]
+    fn bracket_capture_names_screen_to_abstain() {
+        // r6 R6-MAJOR-1: `(?<n[m>x)` compiles and JUDGES here
+        // (regex-syntax's `is_capture_char` admits `[` at non-first name
+        // positions) where Annex B's GroupName admits identifier chars
+        // only — a wire SyntaxError the judge rendered real verdicts
+        // for. Round 32's family screen was dropped on the false premise
+        // that `.` fails to compile; this screen covers the one spelling
+        // that actually compiles, and the keep-side pin dropped with it
+        // is restored.
+        let rejected = json!({"pattern": "(?<n[m>x)"});
+        assert!(
+            compiled_documented_pattern(rejected.as_object().unwrap()).is_none(),
+            "the bracket capture name must abstain"
+        );
+        for pattern in ["(?<nx>x)", "^b$"] {
+            let obj = json!({"pattern": pattern});
+            assert!(
+                compiled_documented_pattern(obj.as_object().unwrap()).is_some(),
+                "the clean named group must keep judging: {pattern}"
+            );
+        }
+        // Accident shield: the `.` and `]` spellings abstain ONLY through
+        // the `ecma_dot_exact_pattern` transforms (a class-external `.`
+        // becomes a class, an outside-class `]` is escaped — either
+        // injects a `\` into the capture name, which the parser rejects).
+        // Pin the accident so an edit to the transform cannot silently
+        // reopen these as compiled-and-judged wire SyntaxErrors.
+        for pattern in ["(?<n.m>x)", "(?<n]m>x)"] {
+            let obj = json!({"pattern": pattern});
+            assert!(
+                compiled_documented_pattern(obj.as_object().unwrap()).is_none(),
+                "the transform-accident abstention must hold: {pattern}"
+            );
+        }
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"s": {"type": "string",
+                                 "pattern": "(?<n[m>x)",
+                                 "enum": ["x"]}},
+            "required": ["s"],
+            "additionalProperties": false
+        }));
+        assert!(
+            all && strict == Some(true),
+            "the screened pattern ships unjudged like the drift family"
         );
     }
 }
