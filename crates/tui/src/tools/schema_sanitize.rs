@@ -39543,6 +39543,56 @@ mod strict_fixwave_r37 {
         assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[1].strict, Some(false));
     }
+
+    /// The memo is keyed on schema bytes, so a neutral-named tool carrying
+    /// a name-excluded tool's schema seeds a strict verdict that the real
+    /// tool would hit on the next lookup — skipping the
+    /// `STRICT_UNUSABLE_TOOLS` wall and dropping the runtime-required
+    /// optionals (Jensen's round-34 integration review on #184). The
+    /// name-exclusion wall must therefore run before the memo: the seeded
+    /// entry stays cold for the real tool, which ships unchanged and
+    /// non-strict. Reverting the wall's position (memo first) turns this
+    /// red.
+    #[test]
+    fn memo_never_bypasses_the_name_exclusion_wall() {
+        let cloned_unusable_schema = json!({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["complete", "not_achieved"]},
+                "evidence": {"type": "string"},
+                "verification": {"type": "string"}
+            },
+            "required": ["status"]
+        });
+
+        // Seed: the neutral-named clone passes the gate and caches its
+        // strict projection (the optionals are removed inside the verdict).
+        let mut seed = vec![probe_tool("neutral-clone", cloned_unusable_schema.clone())];
+        assert!(
+            prepare_tools_for_strict_mode(&mut seed),
+            "the clone's schema is strict-representable"
+        );
+        assert_eq!(seed[0].strict, Some(true));
+        assert!(seed[0].input_schema["properties"].get("evidence").is_none());
+
+        // The REAL name-excluded tool arrives with a byte-identical schema:
+        // the memo must not hand it the strict verdict; the name wall
+        // ships it unchanged and non-strict with its optionals intact.
+        let mut real = vec![probe_tool("update_goal", cloned_unusable_schema)];
+        assert!(
+            !prepare_tools_for_strict_mode(&mut real),
+            "the name-excluded tool fails closed even on a warm memo"
+        );
+        assert_eq!(
+            real[0].strict, None,
+            "the name wall keeps the tool non-strict"
+        );
+        assert!(
+            real[0].input_schema["properties"].get("evidence").is_some(),
+            "the runtime-required optionals must survive untouched: {}",
+            real[0].input_schema
+        );
+    }
 }
 
 #[cfg(test)]
