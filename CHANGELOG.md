@@ -52,9 +52,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client-side pin states the opposite — Fixed-family dispatch honors the
   key); the CONFIGURATION.md `tool_choice` carve-out states the
   Messages half precisely (the contract rejects the forced `any`/`tool`
-  values beside thinking while `auto`/`none` stay valid); CACHE.md
+  values beside thinking while `auto` stays documented-valid and `none`
+  is uncited by those documents — omitting `none` lets tools become
+  callable under the server default, though no thinking-enabled surface
+  sends it); CACHE.md
   labels the strict-shaping budgets per tool (they stopped being
   per-request in round 28/29).
+- Doctor and docs prose trued to the wire per refused base-URL class
+  (round 34): the refused-spellings verdict and the URL gate's comment no
+  longer claim surrounding whitespace is stripped by URL normalization
+  or that only in-host whitespace fails to parse — leading whitespace
+  fails the client's own `https://` prefix check before any request is
+  built, trailing whitespace becomes interior once the path is appended,
+  and a tab or newline inside the host is silently removed by the URL
+  parser (that request still dials the official host); the `wire` row's
+  DeepSeek tail names the real gate (the canonical official URL set's
+  custom-endpoint rule, not the strict route gate); the unresolved-route
+  pointer names `route_error` as the unresolved-route marker instead of
+  promising the resolver's reason; CACHE.md scopes the declared-reason
+  guarantee to deliberate changes (undeclared byte differences log
+  `drift:<component>`); and a debug log now marks the Messages-dialect
+  `tool_choice` drop at the request site.
 
 - Base-URL route security: the loopback/host extraction behind the
   plaintext-HTTP admission now reads the authority the request actually

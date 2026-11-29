@@ -650,7 +650,11 @@ fn hosted_provider_does_not_probe_without_explicit_opt_in() {
 }
 #[test]
 fn resolve_api_key_source_does_not_clone_openai_codex_env_tokens() {
-    let _guard = crate::test_support::lock_test_env();
+    // Round 34: the report below derives a launch surface (a settings
+    // read), so the same seal the redaction-loop test carries applies —
+    // an ambient identity export or a real settings document must not
+    // re-point it.
+    let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
     let sentinel = "OPENAI-CODEX-ACCESS-TOKEN-SENTINEL";
     let _token = crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", sentinel);
     let _legacy_token = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
@@ -849,6 +853,9 @@ fn unavailable_sentinel_routes_stay_distinct_from_unknown_and_unprobed() {
     std::fs::create_dir_all(&workspace).expect("workspace");
     let _home =
         crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", temp.path().join("codewhale-home"));
+    // Round 34: the asserts below derive launch surfaces, so an ambient
+    // identity export must not re-point them past the sealed home.
+    let _ambient = crate::test_support::remove_ambient_launch_env();
 
     for sentinel in [crate::config::API_KEYRING_SENTINEL, "  __KEYRING__  "] {
         let mut custom = std::collections::HashMap::new();
@@ -1120,6 +1127,9 @@ fn credential_declarations_do_not_certify_setup_or_fleet_readiness() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
     let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", &codewhale_home);
+    // Round 34: the readiness asserts derive launch surfaces, so an
+    // ambient identity export must not re-point them past the sealed home.
+    let _ambient = crate::test_support::remove_ambient_launch_env();
     let _declared_value =
         crate::test_support::EnvVarGuard::set("TEST_DECLARED_API_KEY", "MUST-NOT-BE-READ");
 

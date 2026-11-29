@@ -127,9 +127,11 @@ holds per thread.) Catalogs within
 the compile budget (the default catalog is far below it) never see the
 boundary.
 
-Every prefix change the engine makes is declared with a reason string,
-and the gate accepts any declared string, re-pinning in place as
-`change:<reason>`. Two emitters feed it. The per-turn header policy diffs
+Every deliberate prefix change the engine makes is declared with a reason
+string, and the gate accepts any declared string, re-pinning in place as
+`change:<reason>`; a byte difference with no declared reason is logged as
+`drift:<component>` and never re-pins (the memo boundary above is the one
+disclosed exception). Two emitters feed it. The per-turn header policy diffs
 the explicit prompt inputs and names exactly what differed — `provider`,
 `model`, `route`, `mode`, `goal`, `translation`, `verbosity`, joined with
 `+` when several differ (`model+route`), and `system` for the launch pin

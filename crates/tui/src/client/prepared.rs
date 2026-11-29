@@ -1446,8 +1446,14 @@ mod dialect_seam_tests {
         );
     }
 
-    /// Every production Anthropic Messages route: native Anthropic, the
-    /// DeepSeek Messages route, and the MiniMax Messages route. Each shapes
+    /// The production Anthropic Messages lanes this seam suite covers:
+    /// native Anthropic, the DeepSeek Messages route, and the MiniMax
+    /// Messages route. The remaining Messages lanes (Model Studio's two
+    /// Anthropic offerings, OpenModel, and a Custom table with
+    /// `wire = "anthropic"`) bind the same `build_anthropic_body` with
+    /// the same provider-typed suppression gate — their expectations
+    /// match the native-Anthropic case — but they are not separately
+    /// exercised here.
     fn message(role: Role, text: &str) -> Message {
         Message {
             role,

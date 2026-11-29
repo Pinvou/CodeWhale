@@ -1038,9 +1038,14 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
     // `/beta` path (the spliced suffix is absorbed into the query), while
     // the gate and the doctor report no official-host treatment. Such a
     // URL degrades to out of scope, the same line the whitespace rejection
-    // draws (whose surrounding-whitespace half is likewise stripped by
-    // URL normalization before the request dials; only interior
-    // whitespace fails to parse at all).
+    // draws (whose whitespace half is wire-different, not "stripped": a
+    // query or fragment request still dials the official host on the
+    // configured path, leading
+    // whitespace fails the client's own `https://` prefix check before
+    // any request is built, trailing whitespace becomes interior once the
+    // path is appended, and inside the host only a space fails to parse —
+    // a tab or newline is silently removed by the URL parser and that
+    // request still dials the official host).
     if base_url.contains('?') || base_url.contains('#') {
         return false;
     }
