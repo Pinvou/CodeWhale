@@ -7981,6 +7981,23 @@ fn stop_reason_is_output_limit(stop_reason: Option<&str>) -> bool {
     )
 }
 
+/// Round-10 review: the engine-local superset spellings in this predicate
+/// are load-bearing for the closed-tool rescue (round-6/7) — a closed call
+/// also survives an unknown stop reason through the allow predicate's
+/// fall-through, so an outcome-level pin cannot see the spelling. This pin
+/// asserts the membership directly: deleting a spelling (the plausible
+/// "simplify the set" refactor) flips it.
+#[test]
+fn r10_superset_spellings_are_predicate_members() {
+    assert!(stop_reason_is_output_limit(Some("output_limit")));
+    assert!(stop_reason_is_output_limit(Some("max_completion_tokens")));
+    assert!(stop_reason_is_output_limit(Some("model_length")));
+    assert!(stop_reason_is_output_limit(Some("length")));
+    assert!(stop_reason_is_output_limit(Some("OUTPUT_LIMIT")));
+    assert!(!stop_reason_is_output_limit(Some("content_filter")));
+    assert!(!stop_reason_is_output_limit(None));
+}
+
 /// The clean-shape core shared by the truncated-response ladder and the
 /// closed-tool invalidation: an output-limit stop (shared `models.rs`
 /// spelling set) that arrived with no counted stream error, no saved stream

@@ -1805,6 +1805,12 @@ whole request rather than dropping the tool. Only a built-in tool can declare
 it, through its implementation; it is not a TOML key. The opt-out is
 provider-independent: with `strict_tool_mode = true`, a `strict: false` tool
 is exempt from the strict pass on every provider, not only on Moonshot.
+Note one deliberate conflict: strict mode sends `tool_choice: "required"` on
+every tool-bearing turn, and that value is refused locally on the legacy
+Moonshot K2 routes (`kimi-k2.6`, `kimi-k2.7-code[-highspeed]`, and the
+membership coding ids), so combining `strict_tool_mode = true` with such a
+route fails every tool-bearing turn until either the setting or the model
+changes (round-10 review; K3-series routes accept `required`).
 See [PROVIDERS.md](PROVIDERS.md#moonshotkimi-chat-completions-tool-schemas)
 and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 

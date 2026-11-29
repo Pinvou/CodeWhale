@@ -1797,10 +1797,13 @@ fn moonshot_response_tool_owners(
 /// OUTBOUND enforcement stays exact: the wire-name pattern, canonical decode,
 /// and owner-membership checks are strict, so an `Ok` resolution is the same
 /// identity the request offered. An `Err` is INBOUND resilience input — call
-/// sites treat it per-tool (keep the block with the RAW wire name; dispatch
-/// then produces the standard unknown-tool error the model can recover from),
-/// mirroring the malformed-arguments sentinel. They must never turn it into a
-/// whole-turn failure.
+/// sites treat it per-tool: the block is kept with the CANONICAL DECODED
+/// identity when the spelling decodes (dispatch then executes the denoted
+/// identity if it is active, or reports the standard unknown-tool error if
+/// not) and with the raw spelling only for a non-canonical one; storing the
+/// raw wire spelling would let it exact-match a different handler in the
+/// engine's registry lookup (round-10 review). They must never turn an `Err`
+/// into a whole-turn failure.
 fn moonshot_response_tool_name(
     wire: &str,
     owners: &std::collections::HashMap<String, String>,
@@ -1930,11 +1933,13 @@ fn apply_moonshot_history_tool_call_identities(
             } else {
                 // Unowned valid identity: a mint-shaped spelling whose owner
                 // dropped out, or a stale non-digit-led name from an earlier
-                // catalog. It re-encodes to itself, so leaving the name
-                // untouched is byte-identical — but it counts toward the same
-                // bounded pass-through warn as the missing/decode-fail/
-                // pattern classes so the pass-through never goes undiagnosed
-                // (round-4 review P3-10).
+                // catalog. Response names are stored canonically (the parse
+                // sites keep the decoded identity; round-10 review), so the
+                // untouched spelling already equals the identity's own wire
+                // form and leaving it is byte-identical to rewriting it — but
+                // it counts toward the same bounded pass-through warn as the
+                // missing/decode-fail/pattern classes so the pass-through
+                // never goes undiagnosed (round-4 review P3-10).
                 passed_through += 1;
                 continue;
             };
@@ -5666,11 +5671,19 @@ fn parse_chat_message_for_route_with_owners(
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
             // INBOUND resilience for a contract-violating model output is
-            // per-tool, mirroring the malformed-arguments sentinel above: an
-            // unowned or non-canonical name keeps its block with the RAW wire
-            // name so dispatch yields the standard unknown-tool error and the
-            // model can recover same-turn. OUTBOUND enforcement (our
-            // request's pattern/length/collision checks) stays strict in
+            // per-tool, mirroring the malformed-arguments sentinel above: a
+            // name this request's owner map cannot resolve keeps its block
+            // and the model can recover same-turn. The identity stored is the
+            // CANONICAL DECODE whenever the spelling decodes — keeping the
+            // raw wire spelling would let a dash-carrying raw twin
+            // (`foo--bar` is a legal registry identity whose own wire form is
+            // `foo----bar`) exact-match a different handler in the engine's
+            // registry lookup; the decoded identity is what base's dispatch
+            // saw, so a dropped-but-active tool still executes its denoted
+            // handler and a name that resolves to nothing reports the
+            // standard unknown-tool error (round-10 review). Only a
+            // non-canonical spelling keeps its raw form. OUTBOUND enforcement
+            // (our request's pattern/length/collision checks) stays strict in
             // `moonshot_response_tool_owners`; the early `?` here used to
             // fail the whole message parse instead.
             let name = if let Some(owners) = response_tool_owners {
@@ -5678,7 +5691,7 @@ fn parse_chat_message_for_route_with_owners(
                     Ok(name) => name,
                     Err(_) => {
                         unowned_response_tools += 1;
-                        name
+                        try_from_api_tool_name(&name).unwrap_or(name)
                     }
                 }
             } else {
@@ -6374,20 +6387,24 @@ fn parse_sse_chunk_with_reasoning_style_owners_counted(
                                 .map(str::to_string);
                             // INBOUND resilience for a contract-violating
                             // model output is per-tool, mirroring the
-                            // malformed-args sentinel: an unowned or
-                            // non-canonical name keeps its block with the RAW
-                            // wire name so dispatch yields the standard
-                            // unknown-tool error. The early Error event here
-                            // used to fail the whole turn (the engine turns
-                            // the first Error into a TurnFailure and drops
-                            // sibling calls). OUTBOUND enforcement stays
+                            // malformed-args sentinel: a name this request's
+                            // owner map cannot resolve keeps its block, and
+                            // the identity stored is the CANONICAL DECODE
+                            // whenever the spelling decodes — a raw
+                            // dash-carrying twin could otherwise exact-match
+                            // a different handler in the engine's registry
+                            // lookup (round-10 review; the blocking twin
+                            // carries the full note). The early Error event
+                            // here used to fail the whole turn (the engine
+                            // turns the first Error into a TurnFailure and
+                            // drops sibling calls). OUTBOUND enforcement stays
                             // strict in `moonshot_response_tool_owners`.
                             let name = if let Some(owners) = response_tool_owners {
                                 match moonshot_response_tool_name(&name, owners) {
                                     Ok(name) => name,
                                     Err(_) => {
                                         *moonshot_unowned_response_tools += 1;
-                                        name
+                                        try_from_api_tool_name(&name).unwrap_or(name)
                                     }
                                 }
                             } else {
@@ -10891,6 +10908,116 @@ mod alias_thinking_detection_tests {
             })
             .collect();
         assert_eq!(stops, [0, 1], "both tool blocks must close exactly once");
+    }
+
+    /// Round-10 review (thread r4728181982): a dash-carrying raw wire name
+    /// that misses the owner map must not reach dispatch verbatim —
+    /// `foo--bar` is a legal REGISTRY identity whose own wire spelling is
+    /// `foo----bar`, so storing the raw spelling let an unowned echo
+    /// exact-match a different handler. The block now carries the canonical
+    /// decode (`foo-bar`); only a non-canonical spelling keeps its raw form.
+    /// Base's dispatch saw exactly the decoded identity (it decoded
+    /// unconditionally), so this restores base-equivalent binding while
+    /// keeping the round-3 per-tool degrade.
+    #[test]
+    fn moonshot_owner_miss_stores_the_decoded_identity_not_the_raw_twin() {
+        // Only `foo--bar` is offered this request; its registry twin
+        // `foo-bar` was dropped (a schema failure or an MCP disconnect), so
+        // the owners map holds the surviving identity alone.
+        let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        request.tools = Some(vec![digit_led_name_probe_tool("foo--bar")]);
+        let wire = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("wire body");
+        let owners = super::moonshot_response_tool_owners(&wire.body, &wire.moonshot_mint_owners)
+            .expect("response owners");
+
+        // Blocking transport: the model echoes the DROPPED twin's wire
+        // spelling. The decoded identity is stored, not the raw spelling.
+        let payload = json!({
+            "id": "chatcmpl-twin",
+            "model": request.model,
+            "choices": [{"message": {"role": "assistant", "tool_calls": [
+                {"id": "call-twin", "function": {"name": "foo--bar", "arguments": "{}"}},
+                {"id": "call-raw", "function": {"name": "-xZZZZ-", "arguments": "{}"}}
+            ]}, "finish_reason": "tool_calls"}]
+        });
+        let parsed = super::parse_chat_message_for_route_with_owners(
+            &payload,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            Some(&owners),
+        )
+        .expect("an unowned echo must not fail the whole blocking response");
+        let names: Vec<_> = parsed
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::ToolUse { name, .. } => name.as_str(),
+                _ => panic!("unexpected block"),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["foo-bar", "-xZZZZ-"],
+            "the decodeable twin echo stores its canonical identity `foo-bar`; \
+             only the non-canonical spelling keeps its raw form"
+        );
+
+        // Streaming transport: the same echo in an SSE tool-call flow.
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call-twin", "function": {"name": "foo--bar", "arguments": "{}"}}
+        ]}}]});
+        let finish = json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
+        let mut unowned = 0usize;
+        let mut content_index = 0u32;
+        let mut text_started = false;
+        let mut thinking_started = false;
+        let mut tool_indices = std::collections::HashMap::new();
+        let mut reasoning_detail_buffers = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        for frame in [&chunk, &finish] {
+            events.extend(super::parse_sse_chunk_with_reasoning_style_owners_counted(
+                frame,
+                &mut content_index,
+                &mut text_started,
+                &mut thinking_started,
+                &mut tool_indices,
+                &mut reasoning_detail_buffers,
+                &mut super::ReasoningDetailsBuffer::default(),
+                false,
+                &mut super::InlineReasoningTagState::default(),
+                super::ReasoningStreamStyle::None,
+                Some(&owners),
+                &mut unowned,
+            ));
+        }
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, crate::models::StreamEvent::Error { .. })),
+            "the unowned twin echo must not fail the stream: {events:?}"
+        );
+        let streamed_names: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                crate::models::StreamEvent::ContentBlockStart {
+                    content_block: crate::models::ContentBlockStart::ToolUse { name, .. },
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            streamed_names,
+            ["foo-bar"],
+            "the streaming twin stores the same canonical identity"
+        );
+        assert_eq!(unowned, 1, "the stream counts its one unowned call once");
     }
 
     /// Replayed history names that cannot satisfy the final wire contract are
