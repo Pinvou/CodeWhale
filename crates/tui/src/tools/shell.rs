@@ -7777,12 +7777,15 @@ fn enforce_readonly_argv_operands(
 /// outright), and the shell expands it against the live working directory —
 /// including entries that are symlinks to files outside the workspace, which
 /// the literal check above never sees because the spelling `*` exists on no
-/// disk. Walk the pattern the way the shell does (component by component,
-/// `*` matching within one name, hidden entries only when the component asks
-/// for them, symlinked directories followed) and judge every match by its
-/// resolved location the moment it is produced. The matching folds case
-/// because the Windows lanes bind operands case-insensitively — see
-/// [`readonly_star_match`]. No match is inert: the shell
+/// disk. Walk the pattern component by component (`*` matching within one
+/// name, symlinked directories followed) and judge every match by its
+/// resolved location the moment it is produced. Hidden entries are
+/// candidates like any other entry, not a POSIX-only skip: the Windows lanes
+/// bind a leading dot as an ordinary name character, so a skip would omit
+/// entries the reader selects, and judging them on the POSIX lanes is the
+/// same fail-safe over-approximation as the case fold below. The matching
+/// folds case because the Windows lanes bind operands case-insensitively —
+/// see [`readonly_star_match`]. No match is inert: the shell
 /// either errors (zsh `nomatch`) or hands the literal spelling to a program
 /// that finds no file.
 ///

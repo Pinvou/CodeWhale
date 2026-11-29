@@ -3147,6 +3147,34 @@ fn readonly_glob_walk_deadline_magnitude_is_pinned() {
     );
 }
 
+/// The non-unix walk stores full path-text dedup keys where unix stores
+/// fixed-size `(dev, ino, remaining)` triples; the byte budget bounds that
+/// memory. The behavior itself is Windows-only and pinned by the Windows
+/// CI lanes; this constant pin keeps a silent raise (and the symlink-cycle
+/// memory it would buy back) visible on every host that compiles the unix
+/// suite.
+#[cfg(not(unix))]
+#[test]
+fn readonly_glob_entered_key_budget_magnitude_is_pinned() {
+    assert_eq!(
+        super::MAX_READONLY_GLOB_ENTERED_KEY_BYTES,
+        8 * 1024 * 1024,
+        "the non-unix re-entry key budget regressed — deep wide trees at the node cap hold key text proportional to it"
+    );
+}
+
+/// One `git ls-files --stage` listing during filter discovery is bounded by
+/// a read cap; a silent raise re-opens the truncated-index trust the cap
+/// exists to prevent, so the magnitude is pinned like the walk deadline's.
+#[test]
+fn readonly_git_index_scan_cap_magnitude_is_pinned() {
+    assert_eq!(
+        super::READONLY_GIT_INDEX_SCAN_CAP,
+        16 * 1024 * 1024,
+        "the git index scan cap regressed — the discovery trusts a bounded listing, not a truncated one"
+    );
+}
+
 #[test]
 fn readonly_glob_walk_refuses_once_its_deadline_has_passed() {
     let workspace = tempdir().expect("workspace");
@@ -5348,7 +5376,10 @@ fn readonly_glob_walk_is_bounded_by_the_match_and_node_caps() {
     // The node budget still refuses when the deduplicated walk is genuinely
     // wide: 2000 sibling self-linked directories are each entered once per
     // resolvable remaining pattern length (the kernel caps symlink chains),
-    // together past the node cap.
+    // together past the node cap. The pattern stays at or under the
+    // 32-component cap — a deeper spelling would refuse at that earlier
+    // wall and never reach the walk, masking this budget (28 stars: 30
+    // components; 2000 x 28 re-entries = 56 000 > 50 000).
     let fan = workspace.path().join("fan");
     std::fs::create_dir(&fan).expect("fan dir");
     for level in 0..2000 {
@@ -5356,11 +5387,40 @@ fn readonly_glob_walk_is_bounded_by_the_match_and_node_caps() {
         std::fs::create_dir(&leaf).expect("fan leaf");
         std::os::unix::fs::symlink(".", leaf.join("s")).expect("self link");
     }
-    let chained = format!("cat fan/{}", vec!["*"; 40].join("/")) + "/zz";
+    let chained = format!("cat fan/{}", vec!["*"; 28].join("/")) + "/zz";
     let error = enforce_readonly_workspace_operands(&chained, &roots, workspace.path())
         .expect_err("a walk past the node budget must be refused")
         .to_string();
     assert!(error.contains("glob_too_broad"), "{error}");
+}
+
+/// The component cap refuses before any walk: a 33-component operand whose
+/// full expansion would admit is refused at the gate entry, and dropping
+/// the cap lets the walk complete and admit — reddening this pin.
+#[test]
+fn readonly_glob_operand_over_the_component_cap_refuses_before_the_walk() {
+    let workspace = tempdir().expect("workspace");
+    let mut dir = workspace.path().to_path_buf();
+    for level in 0..32 {
+        dir = dir.join(format!("d{level:02}"));
+        std::fs::create_dir(&dir).expect("nested dir");
+    }
+    std::fs::write(dir.join("xfile.txt"), "inside").expect("leaf file");
+    let roots = [workspace.path().to_path_buf()];
+    let operand = format!("cat {}/x*", {
+        let mut path = String::new();
+        for level in 0..32 {
+            path.push_str(&format!("d{level:02}/"));
+        }
+        path
+    });
+    let error = enforce_readonly_workspace_operands(&operand, &roots, workspace.path())
+        .expect_err("a 33-component operand must refuse at the component cap")
+        .to_string();
+    assert!(
+        error.contains("names more than"),
+        "the refusal must come from the component cap: {error}"
+    );
 }
 
 /// The glob caps bound the whole command, not one operand: with a fresh
@@ -10604,14 +10664,21 @@ fn write_stdin_to_a_child_that_stops_consuming_errors_instead_of_wedging() {
             // deadline worker was observed starving past 30 s — while a
             // broken-mechanism mutant (deadline removed) never returns and
             // trips the outer hang guard instead.
-            // Further writes are refused by the stall flag without waiting.
-            let started = std::time::Instant::now();
-            let again = manager.write_stdin(&task_id, "y", false);
-            if again.is_ok() {
-                return Err("the stalled task must refuse further writes".to_string());
-            }
-            if started.elapsed() > std::time::Duration::from_millis(500) {
-                return Err("the stall refusal must not wait on another write".to_string());
+            // Further writes are refused by the stall flag without waiting:
+            // the refusal names the EARLIER write, while a fresh deadline's
+            // message names the write itself — so a mutant that waits on the
+            // deadline a second time reddens here on the message instead of
+            // a fixed clock bound, the same load-fragility discipline the
+            // comment above spells out.
+            let again = manager
+                .write_stdin(&task_id, "y", false)
+                .err()
+                .ok_or_else(|| "the stalled task must refuse further writes".to_string())?
+                .to_string();
+            if !again.contains("an earlier write") {
+                return Err(format!(
+                    "the stall refusal must come from the stall flag without a second deadline wait: {again}"
+                ));
             }
             // A close after the stall must not claim the end-of-file the
             // abandoned writer never delivered: the post-close refusal must
@@ -12194,8 +12261,9 @@ fn readonly_operand_gate_judges_git_stage_globs_at_the_shell_expansion_cwd() {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    // The hostile retarget: a hidden repository (hidden entries never match
-    // `*`) whose stage-root walk is clean.
+    // The hostile retarget: a hidden repository whose entries the
+    // stage-root walk judges like any candidate — they all resolve inside,
+    // so the walk stays clean.
     let repo = workspace.path().join(".r");
     std::fs::create_dir(&repo).expect("hidden repo dir");
     git(&["init", "-q", "."], &repo);
@@ -12269,8 +12337,10 @@ async fn readonly_shell_lane_git_stage_glob_judges_the_shell_expansion_base() {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    // The hostile repository lives hidden at the workspace root, so `*`
-    // never matches into it and its stage-root walk is clean.
+    // The hostile repository lives hidden at the workspace root. The
+    // wildcard judges its hidden name like any entry now, but every
+    // expansion resolves inside the workspace, so the stage-root walk is
+    // clean.
     let repo = workspace.path().join(".r");
     std::fs::create_dir(&repo).expect("hidden repo dir");
     git(&["init", "-q", "."], &repo);
@@ -13278,6 +13348,29 @@ fn readonly_git_discovery_refuses_when_the_aggregate_budget_is_spent() {
         repos_remaining,
         super::MAX_READONLY_GIT_REPOS_SCANNED,
         "the deadline refusal must not spend a repo slot"
+    );
+
+    // The repos-scanned cap refuses with its own message: one call at the
+    // cap's spent boundary pins the seam the deadline leg above uses, so a
+    // dropped cap check (or an off-by-one in the slot accounting) reddens
+    // without a 33-repository fixture.
+    let mut pins = Vec::new();
+    let mut scanned = std::collections::HashSet::new();
+    let mut repos_remaining = 0usize;
+    let error = super::scan_readonly_repository_at(
+        repo.path(),
+        &mut pins,
+        &mut scanned,
+        &mut repos_remaining,
+        &roots,
+        None,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    )
+    .expect_err("a spent repo budget must refuse before any child runs")
+    .to_string();
+    assert!(
+        error.contains("reach more repositories than the lane scans"),
+        "the refusal must name the repos-scanned cap: {error}"
     );
 }
 
