@@ -5992,15 +5992,15 @@ fn wrapper_witness(
                 if !value_clears_side(value, alternative, alternative_judgment, &mut work) {
                     return false;
                 }
-                if let (Some(sibling), Some(judgment)) = (sibling, sibling_judgment.as_ref()) {
-                    if !value_clears_side(value, sibling, judgment, &mut work) {
-                        return false;
-                    }
+                if let (Some(sibling), Some(judgment)) = (sibling, sibling_judgment.as_ref())
+                    && !value_clears_side(value, sibling, judgment, &mut work)
+                {
+                    return false;
                 }
-                if let Some(judgment) = other_judgment.as_ref() {
-                    if !value_clears_side(value, other, judgment, &mut work) {
-                        return false;
-                    }
+                if let Some(judgment) = other_judgment.as_ref()
+                    && !value_clears_side(value, other, judgment, &mut work)
+                {
+                    return false;
                 }
                 true
             });
@@ -6094,15 +6094,15 @@ fn schema_pair_satisfiable(
     // share every match). The cost: a satisfiable PIN-FREE pair of
     // equivalent-but-differently-spelled patterns loses strict
     // (fail-closed availability, never callable-by-nothing).
-    if let (Some(pa), Some(pb)) = (a.get("pattern"), b.get("pattern")) {
-        if pa != pb {
-            let side_pinned = |side: &Value| {
-                side.as_object()
-                    .is_some_and(|o| o.contains_key("enum") || o.contains_key("const"))
-            };
-            if !(side_pinned(a) || side_pinned(b)) {
-                return false;
-            }
+    if let (Some(pa), Some(pb)) = (a.get("pattern"), b.get("pattern"))
+        && pa != pb
+    {
+        let side_pinned = |side: &Value| {
+            side.as_object()
+                .is_some_and(|o| o.contains_key("enum") || o.contains_key("const"))
+        };
+        if !(side_pinned(a) || side_pinned(b)) {
+            return false;
         }
     }
     // Cycle bounds: see the doc comment. Both sit far above anything a
@@ -22901,7 +22901,10 @@ mod strict_fixwave_r37 {
             "required": ["a"],
             "dependencies": {"a": {"required": ["b"]}}
         }));
-        assert!(!all && strict == None, "the schema form stays fail-closed");
+        assert!(
+            !all && strict.is_none(),
+            "the schema form stays fail-closed"
+        );
     }
 
     #[test]
