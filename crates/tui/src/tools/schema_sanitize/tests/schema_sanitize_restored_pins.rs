@@ -26,11 +26,14 @@
 // FIDELITY NOTES (round-23 verification, static — cargo not run, per lane
 // instructions):
 // - The xAI pass and the required-context/instance-scope machinery are
-//   code-identical between base and head (`sanitize_for_xai_parameters` and
-//   every helper through `oneof_node_defect`, `sanitize` itself), and no
-//   fixture below routes through the head-side collapse collision guards
-//   (verified per fixture: every single-element and nullable-union fixture
-//   here lacks parent/branch key collisions, so the guards are inert).
+//   code-identical between base and head for `sanitize_for_xai_parameters`
+//   and `sanitize` themselves; `oneof_node_defect` is NOT (rounds 31-32
+//   added the branch cap and the pair-proof budget ticks inside its body)
+//   but every fixture below routes under those caps, so the behavior is
+//   fixture-identical. No fixture routes through the head-side collapse
+//   collision guards (verified per fixture: every single-element and
+//   nullable-union fixture here lacks parent/branch key collisions, so
+//   the guards are inert).
 // - `sanitize_for_anthropic_messages` at head enriches the note (group-name
 //   lists, the STRICT_NOTE_MAX_GROUPS cap with a counted remainder, and the
 //   may/must verb). Every specific-note fixture in the restored anthropic

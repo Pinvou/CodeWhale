@@ -10,7 +10,16 @@
 //!
 //! 1. Sort every `"required"` array alphabetically.
 //! 2. Sort every `"dependentRequired"` sub-array alphabetically.
-//! 3. Recurse into all nested objects and arrays.
+//! 3. Sort every draft-7 `"dependencies"` NAME-TABLE sub-array
+//!    alphabetically (round 32: array-form `dependencies` is
+//!    `dependentRequired` semantics, and its entries arrived in authored
+//!    order).
+//! 4. Recurse into all nested objects and arrays.
+//!
+//! EXCLUSION (round 32): the literal-keyed values — `enum` members,
+//! `const`, `default`, `examples`, a non-standard `example` — are INSTANCE
+//! DATA the tool can receive, so their subtrees ship byte-for-byte and are
+//! never key-rebuilt or array-sorted; see `INSTANCE_DATA_KEYS` below.
 //!
 //! `serde_json::Value::Object` uses `IndexMap` when `preserve_order` is
 //! enabled (which this crate does). We therefore rebuild the map with sorted
@@ -23,7 +32,8 @@ use serde_json::Value;
 /// After canonicalization, two schemas that are semantically equivalent
 /// (same keys, same `required` set, same `dependentRequired` sets) will
 /// serialize to byte-identical JSON regardless of the original field or
-/// array order.
+/// array order — EXCEPT inside the literal-keyed instance-data values the
+/// module doc's exclusion names, which keep their authored bytes.
 pub fn canonicalize_schema(value: &mut Value) {
     match value {
         Value::Object(map) => {

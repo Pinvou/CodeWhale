@@ -3988,6 +3988,15 @@ fn pair_budget_remaining_for_test() -> usize {
 /// spellings draw. Compilation is hoisted to the caller (the enum arm
 /// judges every member against one node pattern), so a hostile schema
 /// pays one compile per node, not one per member.
+///
+/// Considered and rejected: the `jsonschema-regex` crate (in the graph
+/// only as a transitive dependency of `jsonschema`) exposes a single
+/// best-effort ECMA→Rust `to_rust_regex` translator that returns the
+/// UNTRANSLATED pattern on lookaround and offers neither a match-work
+/// bound nor a divergence signal — used naively it produces exactly the
+/// silent divergence this layer's abstain-on-divergence policy exists to
+/// prevent. The judges need bounded MATCH semantics with an explicit
+/// abstain verdict, which the bespoke screens + budgets below provide.
 fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex> {
     let pattern = obj.get("pattern").and_then(Value::as_str)?;
     COMPILED_PATTERNS.with(|cache| {
@@ -5858,30 +5867,6 @@ fn pinned_object_value_compatible_with(
     })
 }
 
-/// Whether SOME value can satisfy two schema nodes at once — the pair a
-/// union instance must satisfy jointly. Only provable contradictions
-/// return `false`: the gate's charter fails closed exactly where no
-/// instance exists and ships everywhere a sloppily-narrowed but usable
-/// branch remains, so an unjudgeable combination (unknown type spellings,
-/// a `format` the loose judge accepts, differing `pattern`s whose common
-/// matches were not chased) is compatible by default. The families are
-/// the ones the gate already judges per node — declared types, pinned
-/// values (`const`/`enum`) against the other side's type, bounds, and
-/// string constraints, and the numeric windows — applied recursively
-/// through `properties` and array `items`, where the same conjunction
-/// recurs. A side that stands for a definition — a `$ref` chain — is
-/// judged as the schema it names: the property-level sibling of the
-/// branch-level resolution the coverage judge applies one level up.
-/// The recursion is bounded twice (`STRICT_PAIR_JUDGE_MAX_DEPTH` and
-/// `STRICT_PAIR_JUDGE_CALL_BUDGET`): a hostile document can close a
-/// semantic cycle through ancestor `$ref`s no individual chain walk can
-/// see. The depth bound keeps the stack finite; the call budget keeps the
-/// total work finite — a depth bound alone turns the cycle's crash into a
-/// wedge, because the abstention at the cap unwinds as `true`, and each
-/// unwound level then fires its sibling/properties recursion, giving the
-/// unwinding an exponential call tree (probed: unbounded depth aborts the
-/// process on stack overflow; depth cap alone hangs the request). Past
-/// either bound the judge fails closed where a judged constraint is
 /// The wrapper arm's joint witness: whether SOME alternative satisfies
 /// `alternative ∧ sibling ∧ other` far enough to call the pair
 /// satisfiable. Round 32 (fresh r4 review, live-proven): pairwise
@@ -6046,8 +6031,34 @@ fn wrapper_witness(
             })
     })
 }
-/// present (round 23) — the same hostile-input line the hop, member, and
-/// alternative caps draw beside judged constraints.
+/// Whether SOME value can satisfy two schema nodes at once — the pair a
+/// union instance must satisfy jointly. Only provable contradictions
+/// return `false`: the gate's charter fails closed exactly where no
+/// instance exists and ships everywhere a sloppily-narrowed but usable
+/// branch remains, so an unjudgeable combination (unknown type spellings,
+/// a `format` the loose judge accepts) is compatible by default — the
+/// round-33 pattern-vs-pattern refusal one arm below closes the
+/// "differing `pattern`s" blind spot this paragraph used to disclose as
+/// compatible. The families are the ones the gate already judges per
+/// node — declared types, pinned values (`const`/`enum`) against the
+/// other side's type, bounds, and string constraints, and the numeric
+/// windows — applied recursively through `properties` and array `items`,
+/// where the same conjunction recurs. A side that stands for a
+/// definition — a `$ref` chain — is judged as the schema it names: the
+/// property-level sibling of the branch-level resolution the coverage
+/// judge applies one level up. The recursion is bounded twice
+/// (`STRICT_PAIR_JUDGE_MAX_DEPTH` and `STRICT_PAIR_JUDGE_CALL_BUDGET`):
+/// a hostile document can close a semantic cycle through ancestor
+/// `$ref`s no individual chain walk can see. The depth bound keeps the
+/// stack finite; the call budget keeps the total work finite — a depth
+/// bound alone turns the cycle's crash into a wedge, because the
+/// abstention at the cap unwinds as `true`, and each unwound level then
+/// fires its sibling/properties recursion, giving the unwinding an
+/// exponential call tree (probed: unbounded depth aborts the process on
+/// stack overflow; depth cap alone hangs the request). Past either bound
+/// the judge fails closed where a judged constraint is present (round
+/// 23) — the same hostile-input line the hop, member, and alternative
+/// caps draw beside judged constraints.
 fn schema_pair_satisfiable(
     a: &Value,
     b: &Value,
