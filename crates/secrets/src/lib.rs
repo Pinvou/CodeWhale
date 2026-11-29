@@ -133,8 +133,10 @@ impl From<serde_json::Error> for SecretsError {
 }
 
 /// The serde_json error category as a plain name; the category type's shape
-/// is a dependency detail the log contract does not need.
-fn json_error_category(err: &serde_json::Error) -> &'static str {
+/// is a dependency detail the log contract does not need. Shared with the
+/// account-session record parse, whose error variant carries the same
+/// payload-free category/line/column shape.
+pub(crate) fn json_error_category(err: &serde_json::Error) -> &'static str {
     match err.classify() {
         serde_json::error::Category::Io => "io",
         serde_json::error::Category::Syntax => "syntax",
