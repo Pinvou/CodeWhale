@@ -154,10 +154,7 @@ fn sanitize_in_instance(
             _ => enclosing_properties.to_vec(),
         };
         for (key, v) in obj.iter_mut() {
-            if matches!(
-                key.as_str(),
-                "oneOf" | "anyOf" | "allOf" | "then" | "else"
-            ) {
+            if matches!(key.as_str(), "oneOf" | "anyOf" | "allOf" | "then" | "else") {
                 sanitize_in_instance(v, &local_properties, allow_required_prune);
             } else if key == "not" || key == "if" {
                 // Round 33 (fresh r6 review): the prune never fires beneath
@@ -2043,10 +2040,9 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
         if members.len() > XAI_PINNED_SET_MEMBER_CAP {
             return None;
         }
-        if members
-            .iter()
-            .any(|member| serde_json::to_vec(member).is_ok_and(|bytes| bytes.len() > ENUM_PAIR_MEMBER_BYTES_CAP))
-        {
+        if members.iter().any(|member| {
+            serde_json::to_vec(member).is_ok_and(|bytes| bytes.len() > ENUM_PAIR_MEMBER_BYTES_CAP)
+        }) {
             return None;
         }
     }
@@ -3779,7 +3775,10 @@ fn is_null_type(v: &Value) -> bool {
 /// member cap, abstain (the merge proceeds as before — the hostile-size
 /// direction stays on the old behavior rather than paying a quadratic
 /// compare on the generic lane).
-fn pinned_value_sets_disjoint(parent: &Map<String, Value>, survivor: Option<&Map<String, Value>>) -> bool {
+fn pinned_value_sets_disjoint(
+    parent: &Map<String, Value>,
+    survivor: Option<&Map<String, Value>>,
+) -> bool {
     const PIN_COMPARE_MEMBER_CAP: usize = 256;
     fn pins(obj: &Map<String, Value>) -> Option<Vec<&Value>> {
         if let Some(members) = obj.get("enum").and_then(Value::as_array) {
@@ -5941,27 +5940,24 @@ fn wrapper_witness(
     }
     let sibling_judgment = sibling.and_then(side_judgment);
     let other_judgment = side_judgment(other);
-    let value_clears_side = |value: &Value,
-                             side: &Value,
-                             side_judgment: &SideJudgment,
-                             work: &mut usize|
-     -> bool {
-        *work += 1;
-        if *work > WITNESS_WORK_CAP {
-            return false;
-        }
-        let Some(side_obj) = side.as_object() else {
-            return false;
+    let value_clears_side =
+        |value: &Value, side: &Value, side_judgment: &SideJudgment, work: &mut usize| -> bool {
+            *work += 1;
+            if *work > WITNESS_WORK_CAP {
+                return false;
+            }
+            let Some(side_obj) = side.as_object() else {
+                return false;
+            };
+            let (side_pattern, side_patterns) = side_judgment;
+            value_clears_bounds_with(value, side_obj, side_pattern.as_ref())
+                && pinned_object_value_compatible_with(
+                    value,
+                    side_obj,
+                    side_patterns,
+                    PINNED_OBJECT_JUDGE_DEPTH,
+                )
         };
-        let (side_pattern, side_patterns) = side_judgment;
-        value_clears_bounds_with(value, side_obj, side_pattern.as_ref())
-            && pinned_object_value_compatible_with(
-                value,
-                side_obj,
-                side_patterns,
-                PINNED_OBJECT_JUDGE_DEPTH,
-            )
-    };
     alternatives.iter().any(|alternative| {
         let alternative_judgment = side_judgment(alternative);
         // The FIRST pinned side among {alternative, sibling, other} owns
@@ -22667,7 +22663,10 @@ mod strict_fixwave_r36 {
             "required": ["cfg"],
             "enum": [{"cfg": {"a": "x", "b": "z"}}]
         }));
-        assert!(all && strict == Some(true), "the admitted pin keeps shipping");
+        assert!(
+            all && strict == Some(true),
+            "the admitted pin keeps shipping"
+        );
     }
 
     #[test]
@@ -22736,7 +22735,10 @@ mod strict_fixwave_r36 {
             },
             "required": ["s"]
         }));
-        assert!(all && strict == Some(true), "the pinned pair keeps shipping");
+        assert!(
+            all && strict == Some(true),
+            "the pinned pair keeps shipping"
+        );
     }
 
     #[test]
@@ -22818,7 +22820,10 @@ mod strict_fixwave_r36 {
             "properties": {"n": {"type": "integer", "minimum": 10, "maximum": 11}},
             "required": ["n"]
         }));
-        assert!(all && strict == Some(true), "the window without a multiple ships");
+        assert!(
+            all && strict == Some(true),
+            "the window without a multiple ships"
+        );
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"n": {
@@ -22826,7 +22831,10 @@ mod strict_fixwave_r36 {
             }},
             "required": ["n"]
         }));
-        assert!(all && strict == Some(true), "the real-valued window abstains");
+        assert!(
+            all && strict == Some(true),
+            "the real-valued window abstains"
+        );
     }
 }
 
@@ -22911,7 +22919,8 @@ mod strict_fixwave_r37 {
             pinned_value_set(&many).is_none(),
             "a set past the member cap abstains"
         );
-        let big_member = json!({"enum": ["x", {"pad": "y".repeat(ENUM_PAIR_MEMBER_BYTES_CAP + 1)}]});
+        let big_member =
+            json!({"enum": ["x", {"pad": "y".repeat(ENUM_PAIR_MEMBER_BYTES_CAP + 1)}]});
         assert!(
             pinned_value_set(&big_member).is_none(),
             "a member past the byte cap abstains the set"
