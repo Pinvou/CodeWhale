@@ -2515,6 +2515,16 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     if has_strict_incompatible_composition(&normalized, &normalized, true) {
         return None;
     }
+    // Round 33 (fresh r6 review, live-proven): a pin-free node's numeric
+    // window is judged nowhere — satisfiability checks fire only where
+    // enum/const members exist to enumerate, so `{"type":"integer",
+    // "minimum":10, "maximum":11, "multipleOf":0.3}` (provably empty
+    // under the judge's own model) shipped strict callable by nothing.
+    // The window is judgeable directly; an unsatisfiable one fails the
+    // tool closed like every other judged-unsatisfiable shape.
+    if has_unsatisfiable_bare_numeric_window(&normalized) {
+        return None;
+    }
     removed_optionals.sort();
     removed_optionals.dedup();
     Some((normalized, removed_optionals, widened_consts, narrowed_maps))
@@ -5651,12 +5661,25 @@ fn pinned_object_value_compatible_with(
                         return false;
                     }
                     let nested_patterns = compiled_property_patterns(property_schema);
+                    // Round 33 (fresh r6 review, live-proven): the
+                    // recursion used to REPLACE the leaf judgment, and
+                    // the leaf is what chases the property schema's own
+                    // `anyOf` — a property schema declaring both a
+                    // `properties` map and a wrapper branch never had the
+                    // wrapper consulted, so an exact-object pin whose
+                    // member violated the branch shipped strict callable
+                    // by nothing. Both judgments now conjunct: each
+                    // returns true only where ITS arms prove no
+                    // contradiction, so the conjunction fails exactly the
+                    // dead shapes (the leaf's bounds/type/pin arms agree
+                    // with the recursion's on every keep-side —
+                    // mutation-verified).
                     return pinned_object_value_compatible_with(
                         member_value,
                         property_schema,
                         &nested_patterns,
                         depth - 1,
-                    );
+                    ) && value_clears_bounds_with(member_value, property_schema, None);
                 }
                 // The map was built from this same `other` side's property
                 // schemas, and the arm above already checked the schema is an
@@ -5850,6 +5873,36 @@ fn schema_pair_satisfiable(
     {
         return false;
     }
+    // Round 33 (fresh r6 review, live-proven): two differing patterns on
+    // one pair are UNJUDGEABLE here — the judge has no intersection
+    // chase, and its disclosed blind spot ("differing `pattern`s whose
+    // common matches were not chased … compatible by default", the doc
+    // above) is exactly what the composition-twin arm composed into a
+    // positive certification: `anyOf:[{pattern:^a$},{pattern:^c$}]`
+    // beside a node `pattern:^b$` passed every pairwise verdict and
+    // shipped strict on an empty language, and the coverage arm counted
+    // a `^a$` node property as covered by a `^b$` branch property the
+    // same way. Where this pair verdict CERTIFIES coverage or
+    // composition satisfiability, an unprovable pair must refuse — the
+    // same line the wrapper arm's string-domain screen draws. A side
+    // carrying pins makes the pair judgeable again (the enum arms
+    // enumerate the pinned language through the full funnel, exact in
+    // both directions), so only the pin-free pair refuses. Equal
+    // pattern spellings keep abstaining compatible (identical strings
+    // share every match). The cost: a satisfiable PIN-FREE pair of
+    // equivalent-but-differently-spelled patterns loses strict
+    // (fail-closed availability, never callable-by-nothing).
+    if let (Some(pa), Some(pb)) = (a.get("pattern"), b.get("pattern")) {
+        if pa != pb {
+            let side_pinned = |side: &Value| {
+                side.as_object()
+                    .is_some_and(|o| o.contains_key("enum") || o.contains_key("const"))
+            };
+            if !(side_pinned(a) || side_pinned(b)) {
+                return false;
+            }
+        }
+    }
     // Cycle bounds: see the doc comment. Both sit far above anything a
     // non-cyclic document reaches, so the only shapes they turn away are
     // hostile cycles. Exhaustion used to abstain compatible-by-default —
@@ -5972,6 +6025,23 @@ fn schema_pair_satisfiable(
         let Some(sibling) = sibling else {
             return true;
         };
+        // Round 33 (fresh r6 review, live-proven — r5 M10): the pair
+        // below is (wrapper-sans-anyOf, other) — BOTH sides typeless when
+        // the forcing lives in the branches, so its own numeric arm
+        // declines the crossing and `anyOf:[{$ref:w},{$ref:w}],
+        // minimum:20` beside w's `maximum:10` shipped strict with an
+        // empty numeric domain. When the wrapper's branches FORCE a
+        // numeric domain, the sibling and other windows range over that
+        // domain, so the crossing is judged here directly.
+        if matches!(
+            branch_forces_numeric_checked(wrapper, root, 4),
+            NumericForcing::Forces
+        ) && let (Some(sibling_obj), Some(other_obj)) = (sibling.as_object(), other.as_object())
+            && (numeric_windows_cross(sibling_obj, other_obj)
+                || numeric_windows_cross(other_obj, sibling_obj))
+        {
+            return false;
+        }
         return schema_pair_satisfiable(&sibling, other, root, depth + 1, budget);
     }
     // Declared types: two disjoint string spellings admit no common value
@@ -6162,12 +6232,41 @@ fn schema_pair_satisfiable(
     // string-pinned enums beside them) are satisfied by that string; a
     // crossing arm that ignored the domain failed the whole union closed
     // for nothing. The same domain line the per-node crossing arm draws.
-    let numeric_forced = [a_obj, b_obj].iter().any(|obj| {
-        matches!(
-            obj.get("type").and_then(Value::as_str),
-            Some("number" | "integer")
-        )
+    // Round 33 (fresh r6 review, live-proven): a side FORCES numeric
+    // through its wrapper branches too — `anyOf:[{$ref:w},{$ref:w}]` with
+    // `minimum:20` beside the wrapper's `maximum:10` answered satisfiable
+    // because neither RAW side carried `"type"`, while the branches force
+    // number/integer through their definitions. The forcing check reads
+    // the same branch-resolution the composition arm's bounds judgment
+    // uses; `Unknown` (unresolvable ref, depth exhaustion) abstains the
+    // forcing — the crossing stays declined there, the conservative
+    // direction for the pair verdict itself.
+    let window_bounds_present = [a_obj, b_obj].iter().any(|obj| {
+        obj.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+            )
+        })
     });
+    let numeric_forced = window_bounds_present
+        && [a_obj, b_obj].iter().any(|obj| {
+            matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("number" | "integer")
+            ) || obj
+                .get("anyOf")
+                .and_then(Value::as_array)
+                .is_some_and(|branches| {
+                    !branches.is_empty()
+                        && branches.iter().all(|branch| {
+                            matches!(
+                                branch_forces_numeric_checked(branch, root, 4),
+                                NumericForcing::Forces
+                            )
+                        })
+                })
+        });
     !(numeric_forced
         && (numeric_windows_cross(a_obj, b_obj) || numeric_windows_cross(b_obj, a_obj)))
 }
@@ -6395,6 +6494,78 @@ fn numeric_bounds_contradiction(obj: &Map<String, Value>) -> bool {
         .and_then(Value::as_f64)
         .is_some_and(|multiple| multiple == 0.0);
     crossed || zero_multiple
+}
+
+/// Round 33 (fresh r6 review): whether any node's PLAIN numeric window is
+/// provably empty under the judge's own multipleOf model —
+/// `minimum`/`maximum` both present, no pins (a pinned node is judged
+/// exactly by the enum arms), and no integer in the (bounded) window
+/// satisfies `multipleOf`. The judge's exact integral arm decides each
+/// candidate; an undecidable candidate anywhere abstains the whole
+/// judgment (the pass answers false — the pre-fix behavior — rather than
+/// guessing). Windows are closed bounds for the scan; a span past
+/// `WINDOW_SCAN_SPAN` abstains, keeping the loop finite and tiny.
+fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
+    const WINDOW_SCAN_SPAN: i128 = 1024;
+    fn node_window_empty(obj: &Map<String, Value>) -> bool {
+        // Integer-typed nodes only: a `number`-typed (or typeless) node
+        // admits non-integers, and no bounded scan of integers proves a
+        // real-valued window empty.
+        if obj.get("type").and_then(Value::as_str) != Some("integer") {
+            return false;
+        }
+        if obj.contains_key("enum") || obj.contains_key("const") || obj.contains_key("anyOf") {
+            return false;
+        }
+        let Some(minimum) = obj.get("minimum").and_then(bounds_number) else {
+            return false;
+        };
+        let Some(maximum) = obj.get("maximum").and_then(bounds_number) else {
+            return false;
+        };
+        let Some(multiple) = obj.get("multipleOf").and_then(Value::as_f64) else {
+            return false;
+        };
+        if minimum > maximum {
+            // The crossed-window case is `numeric_bounds_contradiction`'s
+            // finding; nothing to add here.
+            return false;
+        }
+        if multiple <= 0.0 {
+            // Zero/negative is the zero-multiple pass's finding.
+            return false;
+        }
+        if maximum - minimum >= WINDOW_SCAN_SPAN {
+            return false;
+        }
+        let mut point = minimum;
+        while point <= maximum {
+            match fractional_multiple_verdict(point, point as f64, multiple) {
+                Some(true) => return false,
+                Some(false) => {}
+                // An undecidable candidate (subnormal multiple, 2^53-zone
+                // disagreement): the honest verdict abstains.
+                None => return false,
+            }
+            point += 1;
+        }
+        true
+    }
+
+    fn walk(value: &Value) -> bool {
+        if let Some(obj) = value.as_object() {
+            if node_window_empty(obj) {
+                return true;
+            }
+            return obj.values().any(walk);
+        }
+        if let Some(arr) = value.as_array() {
+            return arr.iter().any(walk);
+        }
+        false
+    }
+
+    walk(schema)
 }
 
 fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
@@ -22202,5 +22373,253 @@ mod strict_fixwave_r35 {
             schema["properties"].get("tags").is_some(),
             "the closure-free flatten lands: {schema}"
         );
+    }
+}
+
+// Round 33 (fresh r6 review fixwave): the judge holes — the pinned-object
+// recursion's skipped anyOf chase (R6-MAJOR-2), the plain pair path's
+// pattern blindness the composition-twin and coverage arms certified
+// through (R6-3/R6-10), numeric forcing through bare-$ref wrapper
+// branches (r5 M10), and the pin-free numeric window (R6-MAJOR-4).
+#[cfg(test)]
+mod strict_fixwave_r36 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    #[test]
+    fn object_pin_recursion_chases_the_property_anyof() {
+        // r6 R6-MAJOR-2 (live-proven, mutant-locus verified): the property
+        // schema carries properties + required + additionalProperties:false
+        // PLUS an anyOf branch whose `b` enum the pin's `z` violates. The
+        // recursion used to replace the leaf judgment and the branch was
+        // never read — strict shipped callable by nothing.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"cfg": {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"}, "b": {"type": "string"}
+                },
+                "required": ["a", "b"],
+                "additionalProperties": false,
+                "anyOf": [{
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"}, "b": {"enum": ["y"]}
+                    },
+                    "required": ["a", "b"],
+                    "additionalProperties": false
+                }]
+            }},
+            "required": ["cfg"],
+            "enum": [{"cfg": {"a": "x", "b": "z"}}]
+        }));
+        assert!(
+            !all,
+            "the pin violates the property's own wrapper branch: fail closed"
+        );
+        assert_eq!(strict, None);
+        // Keep-side: the admitted pin keeps shipping strict.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"cfg": {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"}, "b": {"enum": ["y", "z"]}
+                },
+                "required": ["a", "b"],
+                "additionalProperties": false,
+                "anyOf": [{
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"}, "b": {"enum": ["y", "z"]}
+                    },
+                    "required": ["a", "b"],
+                    "additionalProperties": false
+                }]
+            }},
+            "required": ["cfg"],
+            "enum": [{"cfg": {"a": "x", "b": "z"}}]
+        }));
+        assert!(all && strict == Some(true), "the admitted pin keeps shipping");
+    }
+
+    #[test]
+    fn pinfree_pattern_pairs_refuse() {
+        // r6 R6-MAJOR-3 (live-proven): the composition-twin arm composed
+        // pairwise verdicts over pattern sides the plain pair path never
+        // intersects — `^b$ ∧ (^a$ ∨ ^c$) = ∅` shipped strict. The plain
+        // pair now refuses differing pin-free patterns; the coverage arm
+        // (R6-MAJOR-10) refuses through the same verdict.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"s": {
+                "anyOf": [
+                    {"type": "string", "pattern": "^a$"},
+                    {"type": "string", "pattern": "^c$"}
+                ],
+                "pattern": "^b$"
+            }},
+            "required": ["s"],
+            "additionalProperties": false
+        }));
+        assert!(!all, "the jointly-empty pattern trio must fail closed");
+        assert_eq!(strict, None);
+        // Positive control (the r32 N1c shape): the same disjoint union
+        // WITHOUT the sibling pattern is satisfiable and keeps shipping.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"s": {
+                "anyOf": [
+                    {"type": "string", "pattern": "^a$"},
+                    {"type": "string", "pattern": "^c$"}
+                ]
+            }},
+            "required": ["s"],
+            "additionalProperties": false
+        }));
+        assert!(all && strict == Some(true), "the satisfiable union ships");
+        // Coverage blindness: a ^a$ node property is not "covered" by a
+        // ^b$ branch property anymore.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"w": {
+                "type": "object",
+                "properties": {"p": {"type": "string", "pattern": "^a$"}},
+                "required": ["p"],
+                "anyOf": [{
+                    "type": "object",
+                    "properties": {"p": {"type": "string", "pattern": "^b$"}},
+                    "required": ["p"]
+                }]
+            }},
+            "required": ["w"],
+            "additionalProperties": false
+        }));
+        assert!(!all, "pattern-vs-pattern coverage must fail closed");
+        assert_eq!(strict, None);
+        // Keep-side (the r32 mutation-verified member scan): pins make the
+        // pair judgeable — "ba" clears both sides and the union ships.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {
+                "s": {
+                    "anyOf": [{"enum": ["ab", "ba"], "pattern": "^b"}],
+                    "pattern": "^ba$"
+                }
+            },
+            "required": ["s"]
+        }));
+        assert!(all && strict == Some(true), "the pinned pair keeps shipping");
+    }
+
+    #[test]
+    fn numeric_forcing_reads_through_ref_wrapper_branches() {
+        // r5 M10 (live-proven at two rounds): the crossing lives between
+        // the node's minimum:20 and the wrapper definition's maximum:10,
+        // with neither RAW side declaring a type — the forcing check now
+        // reads the branches' definitions, so the crossing fires and the
+        // pair refuses.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "anyOf": [
+                    {"$ref": "#/$defs/w"},
+                    {"$ref": "#/$defs/w"}
+                ],
+                "minimum": 20
+            }},
+            "required": ["n"],
+            "$defs": {"w": {
+                "anyOf": [
+                    {"type": "number", "minimum": 0},
+                    {"type": "integer", "minimum": 0}
+                ],
+                "maximum": 10
+            }}
+        }));
+        assert!(!all, "the crossed numeric windows must fail closed");
+        assert_eq!(strict, None);
+        // Keep-side: the same wrapper with an uncrossed window ships.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "anyOf": [
+                    {"$ref": "#/$defs/w"},
+                    {"$ref": "#/$defs/w"}
+                ],
+                "minimum": 5
+            }},
+            "required": ["n"],
+            "$defs": {"w": {
+                "anyOf": [
+                    {"type": "number", "minimum": 0},
+                    {"type": "integer", "minimum": 0}
+                ],
+                "maximum": 10
+            }}
+        }));
+        assert!(all && strict == Some(true), "the uncrossed window ships");
+    }
+
+    #[test]
+    fn bare_numeric_windows_judge_satisfiability() {
+        // r6 R6-MAJOR-4 (live-proven): no pins to enumerate, no arm judged
+        // the window — an integer window no member satisfies shipped
+        // strict callable by nothing. The bounded integer scan decides it.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer", "minimum": 10, "maximum": 11, "multipleOf": 0.3
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "the provably-empty window must fail closed");
+        assert_eq!(strict, None);
+        // Keep-sides: a window the multiple admits ships; a window without
+        // a multiple ships; a number-typed window abstains (the scan is
+        // integer-only — the honest line).
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer", "minimum": 10, "maximum": 11, "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        }));
+        assert!(all && strict == Some(true), "10 clears the 0.5 multiple");
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": 10, "maximum": 11}},
+            "required": ["n"]
+        }));
+        assert!(all && strict == Some(true), "the window without a multiple ships");
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number", "minimum": 10, "maximum": 11, "multipleOf": 0.3
+            }},
+            "required": ["n"]
+        }));
+        assert!(all && strict == Some(true), "the real-valued window abstains");
     }
 }
