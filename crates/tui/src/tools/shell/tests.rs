@@ -3061,8 +3061,16 @@ fn readonly_glob_walk_judges_the_short_name_alias_candidate() {
     std::fs::write(workspace.path().join("notes.doc"), "inside").expect("inside file");
     std::fs::create_dir(workspace.path().join("notes-dir")).expect("inside dir");
     junction("inside-link.docx", &workspace.path().join("notes-dir"));
-    let alias = super::readonly_windows_short_name(&workspace.path().join("inside-link.docx"))
-        .expect("this volume must generate an 8.3 alias for the fixture — the alias pin skips loudly where 8.3 name creation is disabled");
+    let Some(alias) =
+        super::readonly_windows_short_name(&workspace.path().join("inside-link.docx"))
+    else {
+        // A volume with 8.3 name creation disabled is a supported config,
+        // not a failure: the alias-bound candidate cannot be constructed
+        // here, so the skip advertised in this test's doc is implemented
+        // loudly instead of panicking on missing fixture preconditions.
+        eprintln!("skipping: this volume does not generate 8.3 aliases");
+        return;
+    };
     assert!(
         alias.to_uppercase().contains('~'),
         "the fixture's alias must be a generated short name: {alias}"
