@@ -1424,10 +1424,19 @@ pub fn apply_exec_hardening(
     // deny-list so it is enforced at run time even for `Inherited` tool profiles,
     // which `filter_tool_profile` cannot narrow at spec time. Union with any
     // already-inherited entries (deny never relaxes). The subprocess Fleet exec
-    // path separately passes `--disallowed-tools` on the CLI.
+    // path separately passes `--disallowed-tools` on the CLI. These rules are
+    // operator asks (`[fleet.exec]` config), so they are booked into the
+    // explicit provenance ledger too: a persisted profile whose mixed ledger
+    // holds them must never read as clamp-owned authority the bounded
+    // carve-outs may lift.
     for rule in &exec.disallowed_tools {
         if !spec.runtime_profile.denied_tools.contains(rule) {
             spec.runtime_profile.denied_tools.push(rule.clone());
+        }
+        if !spec.runtime_profile.explicit_denied_tools.contains(rule) {
+            spec.runtime_profile
+                .explicit_denied_tools
+                .push(rule.clone());
         }
     }
 
@@ -4453,6 +4462,46 @@ mod tests {
             AgentWorkerToolProfile::Explicit(
                 vec!["read_file".to_string(), "git_diff".to_string(),]
             )
+        );
+    }
+
+    #[test]
+    fn exec_hardening_books_operator_denies_as_explicit_provenance() {
+        // `[fleet.exec] disallowed_tools` is an operator ask, so the hardened
+        // profile must record it in the explicit provenance ledger as well as
+        // the enforced one: a persisted spec whose mixed ledger carried the
+        // rule unstamped would otherwise read as clamp-owned authority the
+        // bounded carve-outs may lift.
+        let spec = AgentWorkerSpec {
+            worker_id: "w1".to_string(),
+            run_id: "r1".to_string(),
+            parent_run_id: None,
+            session_name: None,
+            objective: "test".to_string(),
+            role: None,
+            agent_type: FleetRole::Worker,
+            model: "auto".to_string(),
+            workspace: std::path::PathBuf::from("/tmp"),
+            git_branch: None,
+            context_mode: "fresh".to_string(),
+            fork_context: false,
+            tool_profile: AgentWorkerToolProfile::Inherited,
+            runtime_profile: WorkerRuntimeProfile::for_role(FleetRole::Worker),
+            max_steps: 1000,
+            spawn_depth: 0,
+            max_spawn_depth: 0,
+            child_route: None,
+            launch_manifest: None,
+        };
+        let exec = codewhale_config::FleetExecConfig {
+            disallowed_tools: vec!["exec_shell".to_string(), "terminal/*".to_string()],
+            ..Default::default()
+        };
+        let hardened = apply_exec_hardening(spec, &exec);
+        assert_eq!(
+            hardened.runtime_profile.explicit_denied_tools,
+            vec!["exec_shell".to_string(), "terminal/*".to_string()],
+            "operator exec denies must keep their explicit provenance"
         );
     }
 
