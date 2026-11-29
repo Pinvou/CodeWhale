@@ -3025,6 +3025,76 @@ fn readonly_glob_refuses_fold_sensitive_patterns_and_judges_fold_sensitive_names
         .expect("caseless operands and names keep the textual path");
 }
 
+/// The Windows lanes bind wildcard operands through FindFirstFile, which
+/// matches the pattern against the entry's 8.3 short-name alias as well as
+/// its long name ("the search includes the long and short file names"): a
+/// `*.doc` probe binds a `payload.docx` junction through `PAYLOAD~1.DOC`,
+/// and the walker must judge that candidate by its resolved location like
+/// any other. An alias-bound candidate resolving inside stays admitted —
+/// the alias comparison judges, it does not refuse. Skipped loudly on
+/// volumes whose 8.3 name creation is disabled: the invariant needs a real
+/// generated alias to bite.
+#[cfg(windows)]
+#[test]
+fn readonly_glob_walk_judges_the_short_name_alias_candidate() {
+    use std::process::Command;
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "secret").expect("outside file");
+    // The canonicalized root, like every production caller: Windows temp
+    // roots can carry 8.3 components themselves (RUNNER~1), and a raw
+    // spelling would make every in-workspace resolution look aliased.
+    let roots = [workspace
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.path().to_path_buf())];
+    let junction = |name: &str, target: &std::path::Path| {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(workspace.path().join(name))
+            .arg(target)
+            .status()
+            .expect("cmd runs");
+        assert!(
+            status.success(),
+            "junction {name} creation failed: {status}"
+        );
+    };
+
+    // Phase A — an alias-bound candidate resolving inside stays admitted:
+    // a long-named inside file (long-name match) plus a junction onto an
+    // inside directory (alias match only) both judge inside.
+    std::fs::write(workspace.path().join("notes.doc"), "inside").expect("inside file");
+    std::fs::create_dir(workspace.path().join("notes-dir")).expect("inside dir");
+    junction("inside-link.docx", &workspace.path().join("notes-dir"));
+    let alias = super::readonly_windows_short_name(&workspace.path().join("inside-link.docx"))
+        .expect("this volume must generate an 8.3 alias for the fixture — the alias pin skips loudly where 8.3 name creation is disabled");
+    assert!(
+        alias.to_uppercase().contains('~'),
+        "the fixture's alias must be a generated short name: {alias}"
+    );
+    enforce_readonly_workspace_operands("cat *.doc", &roots, workspace.path())
+        .expect("an alias-bound candidate resolving inside stays admitted");
+
+    // Phase B — the same probe with an outside-resolving alias candidate
+    // refuses through its resolved location: FindFirstFile would bind the
+    // junction via its alias while the long-name comparison rejected it.
+    junction("payload.docx", outside.path());
+    let payload_alias = super::readonly_windows_short_name(&workspace.path().join("payload.docx"))
+        .expect("the outside junction's alias must be generated like the inside one's");
+    assert!(
+        payload_alias.to_uppercase().contains('~'),
+        "the outside junction needs a real generated alias: {payload_alias}"
+    );
+    let error = enforce_readonly_workspace_operands("cat *.doc", &roots, workspace.path())
+        .expect_err("the alias-bound outside candidate must be judged and refuse")
+        .to_string();
+    assert!(
+        error.contains("operand.outside_workspace"),
+        "the alias-bound junction must refuse through its resolved location: {error}"
+    );
+}
+
 /// The gh stage exemption is literal-operand-only: a `*` after the program
 /// word would let the shell expand a workspace entry into a
 /// `HOST/OWNER/REPO` position at runtime, past the host the network policy

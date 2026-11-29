@@ -4925,7 +4925,11 @@ fn readonly_compound_refused_by_shell_kind(
     // spell a name the gate never judged. Nothing in the admitted grammar
     // needs a literal apostrophe, so any occurrence refuses on the Windows
     // lanes; POSIX shells and the tokenizer agree on the concatenation, so
-    // those lanes stay clean.
+    // those lanes stay clean. The double-quote twin (`""`, read as a
+    // literal `"` by PowerShell and collapsed by cmd's CRT while shlex
+    // concatenates) needs no wall only because `"` is a reserved character
+    // in Windows file names, so the divergent spelling can never name an
+    // existing entry.
     if (kind.is_powershell() || matches!(kind, crate::shell_dispatcher::ShellKind::Cmd))
         && command.contains("''")
     {
@@ -8158,13 +8162,10 @@ fn collect_readonly_glob_matches(
         // safe over-approximation as the trailing-slash one below (a command
         // the POSIX shells would run inertly refuses when a hidden candidate
         // resolves outside).
-        let matched = name.to_str().is_none_or(|name| {
-            readonly_chars_case_fold_sensitive(name) || readonly_star_match(component, name)
-        });
-        if !matched {
+        let next = base.join(&name);
+        if !readonly_entry_matches(component, &name, &next) {
             continue;
         }
-        let next = base.join(&name);
         if rest.is_empty() {
             // Every matching entry is judged, even where a trailing-slash
             // pattern (`x*/`) means the shells keep only directories: a
@@ -8215,6 +8216,76 @@ fn readonly_star_match(pattern: &str, name: &str) -> bool {
         }
     }
     rest.ends_with(last)
+}
+
+/// Whether a directory entry is a candidate the walker must judge: the
+/// pattern matched the entry's long name (case-folded; non-UTF-8 and
+/// fold-sensitive names judge unconditionally), or — Windows only — the
+/// pattern matched the entry's 8.3 short-name alias.
+fn readonly_entry_matches(component: &str, name: &std::ffi::OsStr, full: &std::path::Path) -> bool {
+    let long_matched = name.to_str().is_none_or(|name| {
+        readonly_chars_case_fold_sensitive(name) || readonly_star_match(component, name)
+    });
+    long_matched || readonly_short_name_matches(component, full)
+}
+
+/// The long-name comparison decided `false`; decide from the entry's 8.3
+/// short-name alias. Non-Windows filesystems have no alias layer, so there
+/// is nothing further to match.
+#[cfg(not(windows))]
+fn readonly_short_name_matches(_component: &str, _full: &std::path::Path) -> bool {
+    false
+}
+
+/// The Windows lanes bind wildcard operands through FindFirstFile and the
+/// provider matcher, which match the pattern against the entry's 8.3
+/// short-name alias as well as its long name — "the search includes the
+/// long and short file names" — so a probe like `*.doc` binds
+/// `payload.docx` through `PAYLOAD~1.DOC` while the long-name comparison
+/// rejects it, and the skipped entry's resolved location never crossed the
+/// containment check. The alias comparison folds case and treats a
+/// fold-sensitive alias like a fold-sensitive long name: judged, not
+/// trusted to a textual comparison. A missing, equal, or failed alias
+/// reports no match and the long-name decision stands unchanged.
+#[cfg(windows)]
+fn readonly_short_name_matches(component: &str, full: &std::path::Path) -> bool {
+    let Some(short) = readonly_windows_short_name(full) else {
+        return false;
+    };
+    readonly_chars_case_fold_sensitive(&short) || readonly_star_match(component, &short)
+}
+
+/// The entry's 8.3 short name, when the volume generated one. `None` when
+/// the API fails, the path carries no final component, or the alias is not
+/// distinct from the long name — then the long-name comparison already
+/// covered every spelling the binder could use.
+#[cfg(windows)]
+fn readonly_windows_short_name(path: &std::path::Path) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and stays valid for the duration of
+    // the call; the null output buffer asks Windows for the required UTF-16
+    // length.
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    // SAFETY: `buffer` is writable for exactly the length Windows requested.
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), needed) };
+    if written == 0 || written as usize >= buffer.len() {
+        return None;
+    }
+    let short = OsString::from_wide(&buffer[..written as usize]);
+    let short_name = std::path::Path::new(&short)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    (short_name != file_name).then_some(short_name)
 }
 
 /// Whether the text carries a character whose match needs case folding and
