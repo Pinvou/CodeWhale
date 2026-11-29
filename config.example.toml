@@ -39,12 +39,10 @@ base_url = "https://api.deepseek.com/beta"
 # http_headers = { "X-Model-Provider-Id" = "your-model-provider" }
 
 # DeepSeek beta strict tool schema mode (default: false). Only effective on
-# official DeepSeek-family routes (provider-typed deepseek / deepseek-cn /
-# deepseek-anthropic on the official api.deepseek.com hosts, any path — the
-# gate is broader than the canonical URL lists — plus the legacy
-# api.deepseeki.com alias); there it sets `tool_choice: "required"`, omitted
-# on thinking-enabled DeepSeek-dialect requests (chat and Anthropic-Messages
-# alike, where the wire rejects the forced combination), and forced to
+# provider-typed deepseek / deepseek-cn canonical /beta Chat Completions
+# routes on api.deepseek.com or the legacy api.deepseeki.com alias; there it
+# sets `tool_choice: "required"`, omitted on thinking-enabled DeepSeek chat
+# requests where the wire rejects the forced combination, and forced to
 # `auto` on routes whose model resolves to the Responses endpoint (that wire
 # hardcodes `strict: false` per tool); and it reshapes tool schemas to the
 # strict contract (optional parameters are removed and reported in the

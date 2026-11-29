@@ -202,8 +202,10 @@ pub(crate) fn guarded_environment_provides_state_paths() -> bool {
 /// into the process environment re-points the identity no matter how empty
 /// the sealed home is (round 33).
 ///
-/// Elements drop in order — home guard, ambient guards, env lock — so the
-/// lock is still held while every variable is restored.
+/// Elements drop in declaration order — temp dir, home guard, ambient
+/// guards, env lock — so every variable is restored while the lock is
+/// still held (the temp directory is deleted first, under that lock,
+/// before `CODEWHALE_HOME` points anywhere else).
 pub(crate) fn sealed_empty_settings_env() -> (
     tempfile::TempDir,
     EnvVarGuard,
@@ -224,7 +226,12 @@ pub(crate) fn sealed_empty_settings_env() -> (
 /// settings tests need these gone alongside the empty home: an ambient
 /// `CODEWHALE_MODEL` or a `CODEWHALE_CONFIG_PATH` pointing at a real
 /// document re-points the launch identity through a channel the empty home
-/// does not cover (round 33).
+/// does not cover (round 33), and the base-URL overrides are the same
+/// channel one field over — `CODEWHALE_BASE_URL`/`DEEPSEEK_BASE_URL` feed
+/// the DeepSeek-family root and `OLLAMA_BASE_URL` the legacy cloud and
+/// local routes, so an ambient export re-points the served endpoint (and,
+/// on a local-route test, flips local-runtime credential answers) with
+/// the home sealed (round 34).
 pub(crate) fn remove_ambient_launch_env() -> Vec<EnvVarGuard> {
     [
         "CODEWHALE_PROVIDER",
@@ -233,6 +240,9 @@ pub(crate) fn remove_ambient_launch_env() -> Vec<EnvVarGuard> {
         "DEEPSEEK_MODEL",
         "CODEWHALE_CONFIG_PATH",
         "DEEPSEEK_CONFIG_PATH",
+        "CODEWHALE_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+        "OLLAMA_BASE_URL",
     ]
     .iter()
     .map(|key| EnvVarGuard::remove(key))

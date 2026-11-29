@@ -304,6 +304,16 @@ impl DeepSeekClient {
                 .is_some_and(|kind| kind != "disabled");
             if !(is_deepseek && thinking_on_wire) {
                 body["tool_choice"] = anthropic_tool_choice(tool_choice);
+            } else {
+                // The drop is otherwise invisible (round 34): the
+                // config-time disclosures state the policy, but a request
+                // whose forced choice silently became the server default
+                // had no at-the-drop signal — the same visibility the
+                // strict pipeline's other fail-open path logs.
+                tracing::debug!(
+                    tool_choice = %tool_choice,
+                    "thinking on the wire: omitting tool_choice on the DeepSeek Messages dialect (the provider documents reject the forced choices beside thinking); the server default applies"
+                );
             }
         }
         // Anthropic documents `redacted_thinking.data` as opaque encrypted
@@ -1451,7 +1461,11 @@ mod tests {
         // Round 28: the Messages dialect mirrors the chat dialect's
         // thinking suppression — DeepSeek's Anthropic-API documents reject
         // the FORCED choices beside thinking (`any`/`tool` return 400 in
-        // thinking mode; `auto`/`none` stay valid), and the strict
+        // thinking mode; `auto` stays documented-valid, and `none` is
+        // uncited by those documents — omitting `none` lets tools become
+        // callable under the server default, though no thinking-enabled
+        // surface sends it),
+        // and the strict
         // surface's `{"type":"any"}` shipped beside `thinking` on a
         // DeepseekAnthropic route was a 400 every turn. Thinking OFF keeps
         // `required` (the strict gate's contract). The MiniMax contrast
@@ -1502,6 +1516,43 @@ mod tests {
             body.get("tool_choice").is_some(),
             "non-DeepSeek providers keep tool_choice beside thinking: {}",
             body
+        );
+    }
+
+    #[test]
+    fn deepseek_anthropic_tool_choice_fate_follows_the_wire_thinking_state() {
+        // Round 34: the suppression keys on the FINAL wire thinking state,
+        // not on the effort spelling, and it applies to every tool_choice
+        // value — the `required` fates live in
+        // `deepseek_anthropic_omits_tool_choice_while_thinking_is_on_the_wire`,
+        // this locks the rest of the fate matrix. `auto` omitted is
+        // behavior-neutral (the server default is auto); `none` omitted is
+        // the semantic change now named in CONFIGURATION.md's carve-out
+        // (tools become callable); a
+        // thinking-off request ships the mapped value verbatim.
+        let client = deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL);
+
+        for choice in ["auto", "none"] {
+            let mut on = request_with("deepseek-v4-pro", Some("high"), None, None);
+            on.tool_choice = Some(serde_json::json!(choice));
+            let body = client.build_anthropic_body(&on, true);
+            assert!(
+                body.get("thinking").is_some(),
+                "the fixture must carry thinking on the wire: {body}"
+            );
+            assert!(
+                body.get("tool_choice").is_none(),
+                "thinking on the wire suppresses {choice} too: {body}"
+            );
+        }
+
+        let mut off = request_with("deepseek-v4-pro", Some("off"), None, None);
+        off.tool_choice = Some(serde_json::json!("none"));
+        let body = client.build_anthropic_body(&off, true);
+        assert_eq!(
+            body.get("tool_choice"),
+            Some(&serde_json::json!({ "type": "none" })),
+            "thinking-off ships the mapped choice verbatim: {body}"
         );
     }
 

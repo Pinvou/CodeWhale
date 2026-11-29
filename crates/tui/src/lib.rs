@@ -4834,13 +4834,17 @@ async fn run_doctor(
                 if error_msg.starts_with(ROUTE_RESOLUTION_FAILURE_PREFIX) {
                     // The resolver's own message can embed a configured URL,
                     // which may carry credential material — name the state
-                    // and where the redacted reason lives instead (round
+                    // and where the redacted marker lives instead (round
                     // 33; the raw reason previously fell through to the
-                    // canned arm because it matched no transport substring).
+                    // canned arm because it matched no transport
+                    // substring. Round 34: the JSON key holds the fixed
+                    // `route_resolution_failed_details_omitted` marker,
+                    // not the resolver's reason — the pointer must not
+                    // promise a reason it does not carry).
                     println!(
                         "    The configured route could not be resolved; run \
-                         `codewhale doctor --json` and read `route_error` \
-                         for the resolver's reason."
+                         `codewhale doctor --json` and read `route_error`, \
+                         which marks the unresolved-route state."
                     );
                 } else if error_msg.contains("401") || error_msg.contains("Unauthorized") {
                     println!("    {}", invalid_api_key_hint(human_provider));
@@ -7582,12 +7586,19 @@ fn doctor_provider_source_for(
     // route). Round 31: an earlier
     // draft of this note claimed re-spellings record no provenance change;
     // the code has always recorded `settings` for them, matching init.
+    // Round 34: the settings side is trimmed before the compare, so the
+    // comparison runs in the resolver's own whitespace domain — a
+    // hand-edited padded settings value answers exactly like its trimmed
+    // spelling (the launch resolves through the same trim) instead of
+    // flipping to `settings` on padding alone.
     if crate::config::explicit_launch_provider_override().is_some() {
         return "override";
     }
     let settings_provider = settings
         .default_provider
         .clone()
+        .map(|provider_str| provider_str.trim().to_string())
+        .filter(|provider_str| !provider_str.is_empty())
         .filter(|provider_str| config.resolve_provider_identity(provider_str).is_ok());
     if !config.fleet_operator_route_applied
         && let Some(settings_provider) = settings_provider
@@ -7833,7 +7844,9 @@ struct DoctorStrictToolModeStatus {
 /// derivation through the api target, the probe gates, the timeout lines,
 /// and the connectivity probe (round 33 — those sites used to re-derive,
 /// each with a fresh settings load). The setup section still derives its
-/// own credential facts before the surface exists, so a run performs a
+/// own credential facts separately — on the human path before this
+/// surface exists, in the JSON setup report on its own even when a run
+/// surface is in hand — so a run performs a
 /// small constant number of settings loads, not literally one. Each
 /// section used to repeat the load-derive-clone sequence — sixteen
 /// settings reads per JSON report at its worst (round 32) — and the
@@ -7944,8 +7957,11 @@ fn doctor_api_target(config: &Config) -> DoctorApiTarget {
 }
 
 /// [`doctor_api_target`] for a caller that already derived the launch
-/// surface — the strict-status and route-report sections resolve the same
-/// surface twice per report otherwise (round 30).
+/// surface — the strict-status and route-report sections would otherwise
+/// each re-derive the launch surface (a settings load) per call (round
+/// 30). The route resolution itself still runs per section by design;
+/// every call shares the same threaded identity and model, so the
+/// repeated resolutions cannot part ways.
 fn doctor_api_target_for_surface(
     config: &Config,
     launch_identity: &crate::config::ProviderIdentity,
@@ -8837,6 +8853,7 @@ fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
                 false,
             )?;
             crate::client::recovery_receipt_location(&config)?
+                .0
                 .into_os_string()
                 .into_string()
                 .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
@@ -14898,7 +14915,8 @@ mod doctor_endpoint_tests {
         // the DNS/`resolve` arm and printed misleading DNS advice. The
         // failure now carries a prefix the report keys on; the raw reason
         // stays out of the human output (it can embed a configured URL),
-        // while `doctor --json` keeps `route_error`.
+        // while `doctor --json` marks the state via its `route_error` key
+        // (the fixed redaction marker, not the reason itself).
         let _sealed = crate::test_support::sealed_empty_settings_env();
         let codewhale_home = _sealed.0.path().join(".codewhale");
         std::fs::write(
@@ -14971,6 +14989,12 @@ mod doctor_endpoint_tests {
             DOCTOR_ROUTE_SCOPE_BOUNDARY.contains("project config overlay"),
             "the overlay half is named: {DOCTOR_ROUTE_SCOPE_BOUNDARY}"
         );
+        // Round 34: the embedding itself is pinned at the process level in
+        // the integration suite
+        // (`tests/integration/diagnostic_read_only.rs::doctor_json_names_the_route_scope_boundary`)
+        // — the boundary key lives on the top-level `doctor --json` report,
+        // which this crate's tests cannot build without running the
+        // binary, so a surface dropping the interpolation fails there.
     }
 
     #[test]
@@ -21344,6 +21368,11 @@ mod strict_doctor_fixwave_r22 {
         std::fs::create_dir_all(&codewhale_home).expect("codewhale home");
         let _home =
             crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+        // Round 34: the launch chain reads the ambient provider/model
+        // overrides unconditionally, so an ambient export would skip the
+        // settings re-point this fixture plants (the same exposure
+        // `repoint_fixture` seals one module over).
+        let _ambient = crate::test_support::remove_ambient_launch_env();
         std::fs::write(
             codewhale_home.join("settings.toml"),
             "default_provider = \"ds4\"\n\n[provider_models]\nds4 = \"remembered-model\"\n",
@@ -21416,6 +21445,10 @@ mod strict_doctor_fixwave_r22 {
         std::fs::create_dir_all(&codewhale_home).expect("codewhale home");
         let _home =
             crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", codewhale_home.as_os_str());
+        // Round 34: an ambient provider override would skip the settings
+        // re-point this fixture plants (same exposure as the sibling
+        // fixtures).
+        let _ambient = crate::test_support::remove_ambient_launch_env();
         std::fs::write(
             codewhale_home.join("settings.toml"),
             "default_provider = \"ds4\"\n",
@@ -21509,9 +21542,9 @@ mod strict_doctor_fixwave_r22 {
             "the route report names the launch identity: {route}"
         );
         let table = route["provider_config_table"].as_str().unwrap_or_default();
-        assert!(
-            table.contains("ds4"),
-            "the route report names the served table: {route}"
+        assert_eq!(
+            table, "providers.ds4",
+            "the route report names the served table exactly: {route}"
         );
     }
 
@@ -21520,9 +21553,9 @@ mod strict_doctor_fixwave_r22 {
         let fixture = repoint_fixture();
         let config = &fixture.config;
         let tls = doctor_tls_status(config);
-        assert!(
-            tls.provider.contains("ds4"),
-            "the TLS line names the launch identity: {:?}",
+        assert_eq!(
+            tls.provider, "ds4",
+            "the TLS line names the launch identity exactly: {:?}",
             tls.provider
         );
         let credential = resolve_credential_diagnostic(config);
@@ -21551,6 +21584,10 @@ mod strict_doctor_fixwave_r22 {
         // dispatch actually resolves. The Custom half of the override —
         // the part the resolver honors — keeps the round-22 behavior
         // (`strict_tool_mode_doctor_drops_the_thinking_clause_when_the_wire_overrides`).
+        // Round 34: the verdict derives a launch surface (a settings read),
+        // so the wave's standard seal applies — an ambient identity export
+        // or a real settings document must not re-point the derivation.
+        let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
         let config = Config {
             provider: Some("deepseek".to_string()),
             providers: Some(crate::config::ProvidersConfig {
