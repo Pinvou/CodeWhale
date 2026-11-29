@@ -3397,6 +3397,17 @@ fn collapse_nullable_unions(schema: &mut Value) {
             _ => None,
         };
         if let Some(survivor) = collapse {
+            // Round 33 (fresh r6 review): a DEAD survivor branch is not
+            // harmless dead weight under this merge — `{"enum":[null],
+            // "anyOf":[null-branch, {"const":"hi"}]}` admits exactly null
+            // (the survivor's `"hi"` fails the parent's enum), and the
+            // merged shape (`enum` rejects "hi", `const` rejects null)
+            // admits NOTHING, silently. When both sides pin value sets
+            // and the sets are disjoint, the languages are disjoint and
+            // the merge is not lossless — keep the authored union.
+            if pinned_value_sets_disjoint(obj, survivor.as_object()) {
+                continue;
+            }
             // Merging the survivor's keys over the parent is only honest
             // when nothing is lost: a key both sides carry with differing
             // values means the parent's constraint and the branch's
@@ -3454,13 +3465,43 @@ fn is_empty_container(value: &Value) -> bool {
 
 /// Whether a parent-side keyword value collides with a branch value
 /// being merged in. An empty parent container asserts nothing — EXCEPT
-/// beside an authored schema-form `additionalProperties: false`, where
-/// `properties: {}` asserts the empty language: no key is admitted, and
-/// merging a branch's members over it silently widened an intentionally
-/// unsatisfiable schema into a satisfiable one (round 29 — the
-/// boolean-spelled `allOf: [false]` was already kept for exactly this
-/// reason; the map spelling had the hole).
+/// the constraining-literal and closure families below.
+///
+/// Round 33 (fresh r6 review) — the closure-escape rule now fires
+/// REGARDLESS of whether the parent itself carries the merging key: the
+/// round-31/32 checks lived inside the parent-carries-an-empty-value
+/// branch, so a parent that had the closure but not the merging key
+/// (`{"additionalProperties": {"type": "number"}, "anyOf": [...]}` with
+/// no `properties`) merged a branch's `properties` into the closure's
+/// scope and re-scoped it — the authored schema rejected `{"tags": []}`,
+/// the merged shape accepted it. `patternProperties` joins `properties`
+/// as a feeder of the same evaluated set. The identical-value
+/// short-circuit is preserved (an identical merge adds no evaluated
+/// members).
 fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &Value) -> bool {
+    // The closure-escape rule: merging feeder keys into a node that
+    // carries a schema-form or bool-false closure moves keys INTO the
+    // closure's evaluated set, silently re-scoping it. `true` constrains
+    // nothing and stays mergeable.
+    let closure_escape = match key {
+        "properties" | "patternProperties" => {
+            matches!(
+                obj.get("additionalProperties"),
+                Some(Value::Bool(false)) | Some(Value::Object(_))
+            ) || matches!(
+                obj.get("unevaluatedProperties"),
+                Some(Value::Bool(false)) | Some(Value::Object(_))
+            )
+        }
+        "items" | "prefixItems" => matches!(
+            obj.get("unevaluatedItems"),
+            Some(Value::Bool(false)) | Some(Value::Object(_))
+        ),
+        _ => false,
+    };
+    if closure_escape && obj.get(key) != Some(branch_value) {
+        return true;
+    }
     obj.get(key).is_some_and(|parent| {
         if parent == branch_value {
             return false;
@@ -3514,7 +3555,31 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
                     }
                     _ => {}
                 }
-                return false;
+                // Round 33: an empty OBJECT parent is not automatically
+                // inert — fall through to the constraining-literal checks
+                // below (`const: {}`, `not: {}`, counted `contains: {}`).
+            }
+            // Round 33 (fresh r6 review): the remaining empty-literal
+            // families are CONSTRAINING, not inert — the "empty container
+            // asserts nothing" doctrine is false for them. `const: {}` /
+            // `const: []` pin the exact empty value (nothing else
+            // satisfies it); `not: {}` is the FALSE schema (every
+            // instance invalid) whose merge open admitted values the
+            // authored schema rejected; draft-7 `items: []` is the empty
+            // tuple (only `[]` admitted); `contains: {}` beside
+            // min/maxContains quantifies the element language the merge
+            // replaces — the merged `contains` language silently narrowed
+            // what the counts range over. (`contains: {}` WITHOUT counts
+            // stays mergeable: both spellings require ≥1 element, so the
+            // branch's value is strictly more specific and the merge is
+            // lossless — the r6 probe found no widening direction there.)
+            if matches!(key, "const" | "not" | "items") {
+                return true;
+            }
+            if key == "contains"
+                && (obj.contains_key("minContains") || obj.contains_key("maxContains"))
+            {
+                return true;
             }
             return matches!(key, "enum" | "anyOf" | "oneOf");
         }
@@ -3527,6 +3592,39 @@ fn is_null_type(v: &Value) -> bool {
         .and_then(|o| o.get("type"))
         .and_then(|t| t.as_str())
         == Some("null")
+}
+
+/// Round 33 (fresh r6 review): whether the parent's and the survivor
+/// branch's pinned value sets (`enum` members, or a `const`) are provably
+/// disjoint — in which case the languages are disjoint and the nullable
+/// merge would ship a schema that admits nothing. The judge's exact
+/// pinned-value equality decides membership (integer-exact at 2^53,
+/// float-spellings unified). Sides without pins, or with pins past the
+/// member cap, abstain (the merge proceeds as before — the hostile-size
+/// direction stays on the old behavior rather than paying a quadratic
+/// compare on the generic lane).
+fn pinned_value_sets_disjoint(parent: &Map<String, Value>, survivor: Option<&Map<String, Value>>) -> bool {
+    const PIN_COMPARE_MEMBER_CAP: usize = 256;
+    fn pins(obj: &Map<String, Value>) -> Option<Vec<&Value>> {
+        if let Some(members) = obj.get("enum").and_then(Value::as_array) {
+            if members.len() > PIN_COMPARE_MEMBER_CAP {
+                return None;
+            }
+            return Some(members.iter().collect());
+        }
+        obj.get("const").map(|c| vec![c])
+    }
+    let Some(survivor) = survivor else {
+        return false;
+    };
+    match (pins(parent), pins(survivor)) {
+        (Some(parent_pins), Some(survivor_pins)) => !parent_pins.iter().any(|p| {
+            survivor_pins
+                .iter()
+                .any(|s| pinned_values_equal_depth(p, s, 8))
+        }),
+        _ => false,
+    }
 }
 
 /// Whether `value` can satisfy a schema whose single-string `type` is
@@ -7263,6 +7361,23 @@ fn required_name_set(obj: &Map<String, Value>) -> std::collections::HashSet<Stri
 }
 
 fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
+    // Round 33 (fresh r6 review): when the root carries a closure, a
+    // branch key merged into `properties` becomes EVALUATED and escapes
+    // the closure — the authored `unevaluatedProperties: false` root
+    // rejected every keyed object, the flattened shape admitted the
+    // branch's property objects. The closure's verdict is preserved by
+    // NOT merging keys the root's evaluated set does not already admit:
+    // a key absent from root `properties` stays unevaluated (forbidden
+    // by bool-false / constrained by the schema form), which is exactly
+    // the authored language bound. Keys the root already declares keep
+    // the root's schema (first-wins, unchanged).
+    let root_carries_closure = matches!(
+        obj.get("additionalProperties"),
+        Some(Value::Bool(false)) | Some(Value::Object(_))
+    ) || matches!(
+        obj.get("unevaluatedProperties"),
+        Some(Value::Bool(false)) | Some(Value::Object(_))
+    );
     let mut merged = Map::new();
     for key in ["oneOf", "anyOf", "allOf"] {
         let Some(items) = obj.get(key).and_then(Value::as_array) else {
@@ -7284,6 +7399,9 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
 
     let properties = ensure_properties_object(obj);
     for (name, schema) in merged {
+        if root_carries_closure && !properties.contains_key(&name) {
+            continue;
+        }
         properties.entry(name).or_insert(schema);
     }
 }
@@ -21863,6 +21981,226 @@ mod strict_fixwave_r34 {
             schema["dependencies"]["c"],
             json!(["b"]),
             "the array-form dependency entry stays byte-for-byte: {schema}"
+        );
+    }
+}
+
+// Round 33 (fresh r6 review fixwave): the nullable-collapse collision
+// rule closes the constraining-literal family (M1), fires the closure
+// rule regardless of whether the parent carries the merging key (M2) and
+// for the patternProperties feeder (M3), refuses provably-disjoint
+// pinned languages (R6-MAJOR-7), and the Responses flatten preserves the
+// closure's verdict instead of letting merged keys escape it
+// (R6-MAJOR-8).
+#[cfg(test)]
+mod strict_fixwave_r35 {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn constraining_empty_literals_collide() {
+        // r5 M1: `const: {}` pins the exact empty value; the authored
+        // union admitted NOTHING, the merged shape admitted "hi" and
+        // null. Same doctrine family: `not: {}` (the false schema),
+        // draft-7 `items: []` (the empty tuple).
+        for (parent_key, parent_value, label) in [
+            ("const", json!({}), "const {}"),
+            ("const", json!([]), "const []"),
+            ("not", json!({}), "not {}"),
+            ("items", json!([]), "items []"),
+        ] {
+            let mut schema = json!({
+                "type": "object",
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "string", "const": "hi"}
+                ]
+            });
+            schema[parent_key] = parent_value;
+            sanitize(&mut schema);
+            assert!(
+                schema.get("anyOf").is_some(),
+                "the authored union must stay for {label}: {schema}"
+            );
+            assert!(
+                schema.get("nullable").is_none(),
+                "no collapse annotation may land for {label}: {schema}"
+            );
+        }
+        // Keep-side (the r6 refutation): `contains: {}` WITHOUT counts is
+        // genuinely inert (both spellings require ≥1 element) and keeps
+        // merging.
+        let mut schema = json!({
+            "type": "array",
+            "contains": {},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "contains": {"type": "string"}}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_none() && schema["nullable"] == json!(true),
+            "the count-free contains merge stays lossless: {schema}"
+        );
+        // The narrowing direction: `contains: {}` + minContains quantifies
+        // the element language — the merge replaced "≥2 elements, ≥1
+        // string" with "≥2 strings" silently.
+        let mut schema = json!({
+            "type": "array",
+            "contains": {},
+            "minContains": 2,
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "contains": {"type": "string"}}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_some(),
+            "the counted contains merge must keep the authored union: {schema}"
+        );
+    }
+
+    #[test]
+    fn closure_rule_fires_without_the_merging_key() {
+        // r5 M2: the parent carries the closure but NOT `properties` —
+        // the r31/r32 checks never fired there and `{"tags": []}` flipped
+        // rejected→accepted. The unified rule keys on the branch feeder.
+        for closure in [
+            ("additionalProperties", json!({"type": "number"})),
+            ("additionalProperties", json!(false)),
+            ("unevaluatedProperties", json!({"type": "number"})),
+            ("unevaluatedProperties", json!(false)),
+        ] {
+            let mut schema = json!({
+                "type": "object",
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "object", "properties": {"tags": {"type": "array"}},
+                     "required": ["tags"]}
+                ]
+            });
+            schema[closure.0] = closure.1;
+            sanitize(&mut schema);
+            assert!(
+                schema.get("anyOf").is_some(),
+                "the {} closure must keep the union: {schema}",
+                closure.0
+            );
+        }
+        // r5 M3: `patternProperties` feeds the same evaluated set.
+        let mut schema = json!({
+            "type": "object",
+            "patternProperties": {"^t": {"type": "string"}},
+            "additionalProperties": {"type": "number"},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "properties": {"tags": {"type": "array"}},
+                 "required": ["tags"]}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_some(),
+            "the patternProperties feeder must keep the union: {schema}"
+        );
+        // Keep-side: `true` constrains nothing and stays mergeable.
+        let mut schema = json!({
+            "type": "object",
+            "additionalProperties": true,
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "properties": {"tags": {"type": "array"}}}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_none() && schema["nullable"] == json!(true),
+            "the true-form closure keeps merging: {schema}"
+        );
+        // Keep-side: the documented lossless collapse (injected empty
+        // properties, no closure) is untouched.
+        let mut schema = json!({
+            "type": "object",
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "properties": {"tags": {"type": "array"}}}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_none() && schema["nullable"] == json!(true),
+            "the closure-free merge stays lossless: {schema}"
+        );
+    }
+
+    #[test]
+    fn dead_survivor_branches_keep_the_union() {
+        // r6 R6-MAJOR-7: the survivor's const "hi" fails the parent's
+        // enum [null] — the merged shape admitted NOTHING. The pinned
+        // sets are disjoint, so the union stays.
+        let mut schema = json!({
+            "enum": [null],
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "const": "hi"}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_some(),
+            "disjoint pinned languages must keep the authored union: {schema}"
+        );
+        // Keep-side: intersecting pins still merge (the enum admits the
+        // survivor's const).
+        let mut schema = json!({
+            "enum": [null, "hi"],
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "const": "hi"}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_none() && schema["nullable"] == json!(true),
+            "intersecting pins keep the lossless merge: {schema}"
+        );
+    }
+
+    #[test]
+    fn responses_flatten_preserves_the_closure_verdict() {
+        // r6 R6-MAJOR-8: with a kept union (the closure collision above),
+        // the Responses flatten used to merge branch properties into the
+        // root map anyway — keys became evaluated and escaped the
+        // closure. The closure's verdict is preserved: keys the root's
+        // evaluated set does not admit stay unmerged.
+        let mut schema = json!({
+            "type": "object",
+            "unevaluatedProperties": false,
+            "oneOf": [
+                {"type": "object", "properties": {"tags": {"type": "array"}},
+                 "required": ["tags"]}
+            ]
+        });
+        let note = sanitize_for_responses(&mut schema);
+        let _ = note;
+        assert!(
+            schema["properties"].get("tags").is_none(),
+            "the branch key must not enter the closure's evaluated set: {schema}"
+        );
+        // Keep-side: without a closure the flatten lands as before.
+        let mut schema = json!({
+            "type": "object",
+            "oneOf": [
+                {"type": "object", "properties": {"tags": {"type": "array"}},
+                 "required": ["tags"]}
+            ]
+        });
+        let _ = sanitize_for_responses(&mut schema);
+        assert!(
+            schema["properties"].get("tags").is_some(),
+            "the closure-free flatten lands: {schema}"
         );
     }
 }
