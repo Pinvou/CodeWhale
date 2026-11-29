@@ -3335,10 +3335,10 @@ pub struct Config {
     /// only when the route itself is out of scope. (The child sub-agent
     /// surface requests with `auto`, thinking-mode chat requests may drop
     /// `tool_choice` entirely, and the `/preview-request` surface keys on
-    /// the bare flag at this layer — pre-existing surfaces this field does
-    /// not change. The schema-reshaping contract already exists and is
-    /// flag-gated today; only the route-gated wiring of it lands with the
-    /// stack's later layers.)
+    /// the route-gated verdict the engine preview builds (this field does
+    /// not change those surfaces). The schema-reshaping contract and its
+    /// route-gated wiring both exist in this stack's engine and subagent
+    /// layers; the doctor's route report is the doctor layer's.)
     pub strict_tool_mode: Option<bool>,
     /// Additional user-owned system-prompt sources concatenated in declared
     /// order (#454). Paths are expanded via `expand_path` so `~` and env vars
