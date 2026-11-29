@@ -4827,9 +4827,9 @@ fn branch_carries_null_family(branch: &Value) -> bool {
     {
         return true;
     }
-    for container in ["properties", "$defs", "definitions", "$def"] {
+    for container in STRICT_NAME_MAP_KEYS {
         if obj
-            .get(container)
+            .get(*container)
             .and_then(Value::as_object)
             .is_some_and(|named| named.values().any(branch_carries_null_family))
         {
@@ -4949,9 +4949,9 @@ fn branch_shape_unrepresentable(branch: &Value) -> bool {
     {
         return true;
     }
-    for container in ["properties", "$defs", "definitions", "$def"] {
+    for container in STRICT_NAME_MAP_KEYS {
         if obj
-            .get(container)
+            .get(*container)
             .and_then(Value::as_object)
             .is_some_and(|named| named.values().any(branch_shape_unrepresentable))
         {
