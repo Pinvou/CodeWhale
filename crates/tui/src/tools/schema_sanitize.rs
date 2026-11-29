@@ -60,11 +60,19 @@ use crate::models::Tool;
 /// Applies a sequence of normalisations chosen to be semantics-preserving:
 /// - Collapse `{"anyOf":[X, {"type":"null"}]}` → `X ∪ {"nullable": true}`
 /// - Inject `"properties": {}` on bare-object schemas
-/// - Prune dangling `required` entries
+/// - Prune dangling `required` entries — only where the dangling-name bet
+///   is sound (round 33, fresh r6 review): same-instance object scopes at
+///   the bet's founding depth, never inside a `not`/`if` body (where
+///   emptiness inverts semantics: `not:{}` is the false schema, `if:{}`
+///   matches everything) and never inside a different-instance applicator
+///   body (`items`, `contains`, `prefixItems`, `additionalItems`,
+///   `additionalProperties`, `unevaluated*`, `propertyNames`,
+///   definition bodies), where a `required` name is the only way to say
+///   "the element/value has this key" and pruning it silently widens
 /// - Collapse single-element `oneOf` / `allOf` / `anyOf`
 /// - Walk recursively through all subschemas
 pub fn sanitize(schema: &mut Value) {
-    sanitize_in_instance(schema, &[]);
+    sanitize_in_instance(schema, &[], true);
 }
 
 /// Sanitize a schema for one JSON instance scope.
@@ -78,9 +86,29 @@ pub fn sanitize(schema: &mut Value) {
 /// semantics would reject every instance (all-empty branches match
 /// everything, so exactly-one-match is unsatisfiable). Every other keyword
 /// (`properties.*`, `items`, `additionalProperties`, ...) validates a
-/// different instance, so the context resets there and only genuinely
-/// dangling names are pruned.
-fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
+/// different instance, so the context resets there.
+///
+/// `allow_required_prune` gates the dangling-name prune (round 33, fresh
+/// r6 review). The prune embodies the module's founding bet — a `required`
+/// name that resolves against no declared property is authoring junk —
+/// and that bet is only sound where a `required` list is a constraint on
+/// an object whose declared names are the resolution universe: object
+/// scopes reached through the same-instance path. Under `not`/`if` the
+/// prune is semantics-INVERTING (an emptied `not` body is the false
+/// schema — every instance invalid; an emptied `if` body matches
+/// everything, so `then` applies universally), and under a
+/// different-instance applicator (`items`, `contains`, `additional*`,
+/// `unevaluated*`, `prefixItems` elements, definition bodies) a
+/// `required` name binds to the element/value instance, where an
+/// undeclared name is meaningful constraint, not junk — pruning both
+/// silently widened shipped schemas on every lane. Both families keep
+/// their authored `required` verbatim now; the bet keeps firing at
+/// same-instance object scopes.
+fn sanitize_in_instance(
+    schema: &mut Value,
+    enclosing_properties: &[String],
+    allow_required_prune: bool,
+) {
     // Whether THIS schema declared a properties map before the injection
     // pass: capture AFTER the nullable-union collapse (a merged arm's map —
     // even an explicitly empty one — is the schema's own declaration,
@@ -94,7 +122,9 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
         .as_object()
         .is_some_and(|obj| obj.contains_key("properties"));
     inject_properties_on_bare_objects(schema);
-    prune_dangling_required(schema, enclosing_properties, declared_properties);
+    if allow_required_prune {
+        prune_dangling_required(schema, enclosing_properties, declared_properties);
+    }
     collapse_single_element_unions(schema);
     // Recurse into all sub-schemas
     if let Some(obj) = schema.as_object_mut() {
@@ -126,9 +156,23 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
         for (key, v) in obj.iter_mut() {
             if matches!(
                 key.as_str(),
-                "oneOf" | "anyOf" | "allOf" | "not" | "if" | "then" | "else"
+                "oneOf" | "anyOf" | "allOf" | "then" | "else"
             ) {
-                sanitize_in_instance(v, &local_properties);
+                sanitize_in_instance(v, &local_properties, allow_required_prune);
+            } else if key == "not" || key == "if" {
+                // Round 33 (fresh r6 review): the prune never fires beneath
+                // a negation or a condition. Inside `not`, emptiness
+                // inverts: `not:{required:["legacy"]}` pruned to `not:{}`
+                // is the FALSE schema — the property it guards admits
+                // nothing — where the authored form is "instances that lack
+                // `legacy`". Inside `if`, an emptied body matches
+                // everything, silently promoting a conditional `then` to an
+                // unconditional one (valid→invalid flip). Both guts ship on
+                // the default lane and the Anthropic lane (root `not` ships
+                // verbatim per the restored pins); Moonshot is the only
+                // lane that fails closed. The authored names survive
+                // verbatim now.
+                sanitize_in_instance(v, &local_properties, false);
             } else if key == "dependentSchemas" {
                 // Draft 2020-12: each dependentSchemas value applies to the
                 // SAME instance as the object schema holding it, so a
@@ -142,7 +186,27 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
                 // scopes, so the reset applies inside the map's values only.
                 if let Some(dep_map) = v.as_object_mut() {
                     for (_name, dep) in dep_map.iter_mut() {
-                        sanitize_in_instance(dep, &local_properties);
+                        sanitize_in_instance(dep, &local_properties, allow_required_prune);
+                    }
+                }
+            } else if key == "dependencies" {
+                // Round 33 (fresh r6 review): draft-7's spelling of the
+                // same conditional-requirement semantics, which the walk
+                // used to hand to the generic arm — its schema-form bodies
+                // were pruned against a hard-coded empty context
+                // (`dependencies:{"a":{"required":["b"]}}` shipped
+                // `{"a":{}}`, silently admitting `{a:"x"}` without `b`)
+                // while the 2020-12 spelling above got the same-instance
+                // arm. Object values are same-instance dependency schemas
+                // and resolve against this scope; array values are
+                // property-NAME lists (instance data) and skip the walk
+                // the way literal-keyed values do.
+                if let Some(dep_map) = v.as_object_mut() {
+                    for (_name, dep) in dep_map.iter_mut() {
+                        if dep.is_array() {
+                            continue;
+                        }
+                        sanitize_in_instance(dep, &local_properties, allow_required_prune);
                     }
                 }
             } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
@@ -170,15 +234,51 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
                 // the contract accepts (review 5986025535). Walk each VALUE
                 // as a schema node in its own right; the empty context
                 // matches the previous treatment of property subtrees.
+                //
+                // Round 33 (fresh r6 review): the dangling-name prune stays
+                // ON for `properties`/`patternProperties` values — those
+                // object schemas are the bet's founding provenance (the
+                // Pydantic junk shapes) and the restored pins freeze that
+                // resolution — but OFF for `$defs`/`definitions`/`$def`
+                // bodies: a definition schema is a constraint CARRIER
+                // referenced by `$ref` from elsewhere, so a bare
+                // `{type:"object", required:["id"]}` definition pruned to
+                // `{type:"object"}` silently dropped the referenced
+                // contract everywhere the reference lands.
                 if let Some(name_map) = v.as_object_mut() {
                     for (_name, prop_schema) in name_map.iter_mut() {
-                        sanitize_in_instance(prop_schema, &[]);
+                        sanitize_in_instance(
+                            prop_schema,
+                            &[],
+                            matches!(key.as_str(), "properties" | "patternProperties"),
+                        );
                     }
                 } else {
-                    sanitize_in_instance(v, &[]);
+                    sanitize_in_instance(
+                        v,
+                        &[],
+                        matches!(key.as_str(), "properties" | "patternProperties"),
+                    );
                 }
             } else {
-                sanitize_in_instance(v, &[]);
+                // Round 33 (fresh r6 review): every remaining keyword value
+                // validates a DIFFERENT instance (`items`, `contains`,
+                // `prefixItems`/`additionalItems` elements,
+                // `additionalProperties`, `unevaluatedItems`,
+                // `unevaluatedProperties`, `propertyNames`, ...). A
+                // `required` name there is the only way to say "the
+                // element/value is an object with this key" —
+                // `items:{type:"object", required:["id"]}` pruned to
+                // `items:{type:"object"}` silently admitted `[1, 2]` where
+                // the authored contract demanded keyed objects, on every
+                // lane, with no note. The prune is disabled for the whole
+                // subtree: authored constraints survive verbatim, which is
+                // the semantics-preserving direction (an unresolvable name
+                // under an element instance may be junk, but it may also
+                // be the element's only constraint — the founding bet's
+                // Pydantic-provenance evidence covers object scopes, not
+                // element schemas).
+                sanitize_in_instance(v, &[], false);
             }
         }
     } else if let Some(arr) = schema.as_array_mut() {
@@ -188,7 +288,7 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
         // properties. Non-composition arrays enter with an empty context
         // and keep it.
         for v in arr.iter_mut() {
-            sanitize_in_instance(v, enclosing_properties);
+            sanitize_in_instance(v, enclosing_properties, allow_required_prune);
         }
     }
 }
@@ -21612,6 +21712,157 @@ mod strict_fixwave_r33 {
         assert!(
             all && strict == Some(true),
             "the screened pattern ships unjudged like the drift family"
+        );
+    }
+}
+
+// Round 33 (fresh r6 review fixwave): the required-prune scope — the
+// dangling-name bet no longer fires beneath not/if (semantics-inverting
+// there), inside different-instance applicator bodies (silent widening),
+// or inside definition bodies (constraint carriers) — and draft-7
+// `dependencies` gets the same-instance arm its 2020-12 sibling had.
+#[cfg(test)]
+mod strict_fixwave_r34 {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn required_survives_inside_not_and_if_bodies() {
+        // r5 M5 / r6 probe: `not:{required:["legacy"]}` pruned to `not:{}`
+        // is the FALSE schema — the property it guards admits nothing;
+        // `if:{}` matches everything, promoting `then` to unconditional.
+        // Both must keep their authored names verbatim.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"x": {"not": {"required": ["legacy"]}}},
+            "required": ["x"]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["properties"]["x"]["not"],
+            json!({"required": ["legacy"]}),
+            "the negated body must keep its authored names: {schema}"
+        );
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "if": {"properties": {"mode": {"const": "rw"}}, "required": ["confirm"]},
+            "then": {"required": ["confirm"]}
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["if"]["required"],
+            json!(["confirm"]),
+            "the conditional body must keep its names so then stays conditional: {schema}"
+        );
+        // Keep-side (the founding bet, unchanged): an undeclared name in a
+        // plain composition branch still prunes.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"patch": {"type": "string"}},
+            "oneOf": [{"required": ["ghost"]}, {"type": "string"}]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["oneOf"][0],
+            json!({}),
+            "the bet keeps firing for same-instance object scopes: {schema}"
+        );
+    }
+
+    #[test]
+    fn required_survives_inside_different_instance_applicators() {
+        // r6 R6-MAJOR-6: `items:{required:["id"]}` → `items:{}` admitted
+        // `[1, 2]` where the authored contract demanded keyed objects;
+        // contains/prefixItems/additionalItems/propertyNames share the
+        // fix. Every element-instance constraint survives verbatim.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "rows": {"type": "array", "items": {"type": "object", "required": ["id"]}},
+                "tags": {"type": "array", "contains": {"type": "string", "minLength": 1}},
+                "pair": {"type": "array", "prefixItems": [
+                    {"type": "object", "required": ["k"]}, {"type": "number"}
+                ]},
+                "extra": {"type": "object",
+                          "properties": {"a": {"type": "string"}},
+                          "additionalProperties": {"type": "object", "required": ["v"]}},
+                "keys": {"type": "object", "propertyNames": {"pattern": "^[a-z]+$"}}
+            },
+            "required": ["rows", "tags", "pair", "extra", "keys"]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["properties"]["rows"]["items"],
+            json!({"type": "object", "required": ["id"]}),
+            "the item constraint survives verbatim: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["tags"]["contains"],
+            json!({"type": "string", "minLength": 1}),
+            "the contains constraint survives verbatim: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["pair"]["prefixItems"][0],
+            json!({"type": "object", "required": ["k"]}),
+            "the prefixItems element constraint survives verbatim: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["extra"]["additionalProperties"],
+            json!({"type": "object", "required": ["v"]}),
+            "the additionalProperties constraint survives verbatim: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["keys"]["propertyNames"],
+            json!({"pattern": "^[a-z]+$"}),
+            "propertyNames keeps walking untouched: {schema}"
+        );
+    }
+
+    #[test]
+    fn definition_bodies_keep_their_required_names() {
+        // r6 walk-lane finding: a `$defs` body is a constraint carrier —
+        // a bare `{type:"object", required:["id"]}` definition pruned to
+        // `{type:"object"}` dropped the referenced contract everywhere
+        // the `$ref` lands.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"leaf": {"$ref": "#/$defs/leaf"}},
+            "$defs": {"leaf": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+            "required": ["leaf"]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["$defs"]["leaf"]["required"],
+            json!(["id"]),
+            "the referenced contract must survive verbatim: {schema}"
+        );
+    }
+
+    #[test]
+    fn draft7_dependencies_bodies_keep_their_names() {
+        // r5 M4: the draft-7 spelling was denied the same-instance arm
+        // its 2020-12 sibling had — schema-form bodies pruned against a
+        // hard-coded empty context (`{"a":{"required":["b"]}}` shipped
+        // `{"a":{}}`, silently admitting `{a:"x"}` without `b`). Array
+        // values are property-name lists (instance data) and keep
+        // shipping byte-for-byte.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "required": ["a"],
+            "dependencies": {"a": {"required": ["b"]}, "c": ["b"]}
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["dependencies"]["a"],
+            json!({"required": ["b"]}),
+            "the schema-form dependency body keeps its names: {schema}"
+        );
+        assert_eq!(
+            schema["dependencies"]["c"],
+            json!(["b"]),
+            "the array-form dependency entry stays byte-for-byte: {schema}"
         );
     }
 }
