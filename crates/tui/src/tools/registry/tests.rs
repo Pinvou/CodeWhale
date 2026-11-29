@@ -2245,6 +2245,63 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
     // The Moonshot projection gates, parameterized by the surface under
     // test so the read-only builders below run through exactly the same
     // checks as the full catalog.
+    fn collect_unknown_relaxed_keywords(
+        schema: &serde_json::Value,
+        reviewed: &[&str],
+        unknown: &mut Vec<String>,
+    ) {
+        match schema {
+            serde_json::Value::Object(obj) => {
+                for (key, value) in obj {
+                    match key.as_str() {
+                        // A name→schema map: the entry keys are field names,
+                        // never keywords — walk only the VALUES as schema
+                        // nodes (the position-aware dispatch the production
+                        // walks use).
+                        "properties" | "$defs" | "definitions" | "patternProperties" => {
+                            if let Some(name_map) = value.as_object() {
+                                for (_name, prop_schema) in name_map {
+                                    collect_unknown_relaxed_keywords(
+                                        prop_schema,
+                                        reviewed,
+                                        unknown,
+                                    );
+                                }
+                            } else {
+                                collect_unknown_relaxed_keywords(value, reviewed, unknown);
+                            }
+                        }
+                        // Each dependentSchemas value is a schema node; its
+                        // keys are field names.
+                        "dependentSchemas" | "dependentRequired" => {
+                            if let Some(name_map) = value.as_object() {
+                                for (_name, dep_schema) in name_map {
+                                    collect_unknown_relaxed_keywords(dep_schema, reviewed, unknown);
+                                }
+                            }
+                        }
+                        // Instance data, not schema: a literal JSON value the
+                        // tool can receive. Its shape is not a schema.
+                        "default" | "enum" | "const" | "examples" => {}
+                        _ => {
+                            if !crate::tools::schema_sanitize::mfjs_keyword_is_supported(key)
+                                && !reviewed.contains(&key.as_str())
+                            {
+                                unknown.push(key.clone());
+                            }
+                            collect_unknown_relaxed_keywords(value, reviewed, unknown);
+                        }
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_unknown_relaxed_keywords(item, reviewed, unknown);
+                }
+            }
+            _ => {}
+        }
+    }
     let projection_gates = |surface: &str, tools: &[crate::models::Tool]| {
         let mut dropped: Vec<String> = Vec::new();
         let mut relaxed_gate_failures: Vec<String> = Vec::new();
@@ -2270,6 +2327,61 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
                     relaxed_gate_failures.push(format!(
                         "  {surface}/{}: schema does not prove a JSON object root",
                         tool.name
+                    ));
+                }
+                // Keyword-drift gate (round-10 review): the relaxed schema
+                // ships verbatim, so any keyword outside the MFJS whitelist —
+                // or outside the per-tool reviewed set of walle default-level
+                // keywords this catalog deliberately carries (`oneOf`,
+                // `const`, `dependentSchemas` on the named five tools) —
+                // moves the tool further outside the vendor's documented
+                // MFJS contract with no CI signal. A new keyword must be
+                // added here consciously, next to the live-smoke caveat in
+                // the PR body.
+                const RELAXED_REVIEWED_KEYWORDS: &[&str] = &[
+                    // The five walle-default-flagged keywords this catalog
+                    // deliberately carries on the named relaxed tools
+                    // (round-9 P2-7; merge-gating disclosure in the PR body):
+                    // the vendor's own static checker flags these at its
+                    // default level, so their presence is the residual the
+                    // live smoke settles.
+                    "oneOf",
+                    "const",
+                    "dependentSchemas",
+                    // Keywords walle's default level accepts (its
+                    // `SupportedKeywords`/bounds set) but the MFJS
+                    // specification's narrower whitelist does not: present in
+                    // shipped relaxed schemas, accepted per the vendor source.
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
+                    "minLength",
+                    "maxLength",
+                    "minItems",
+                    "maxItems",
+                    "minProperties",
+                    "maxProperties",
+                    "pattern",
+                    "format",
+                    "title",
+                    "$comment",
+                    "$id",
+                    "$schema",
+                    "prefixItems",
+                ];
+                let mut unknown_keywords = Vec::new();
+                collect_unknown_relaxed_keywords(
+                    &tool.input_schema,
+                    RELAXED_REVIEWED_KEYWORDS,
+                    &mut unknown_keywords,
+                );
+                if !unknown_keywords.is_empty() {
+                    relaxed_gate_failures.push(format!(
+                        "  {surface}/{}: relaxed schema carries keywords outside the MFJS \
+                         whitelist and the reviewed relaxed set: {}",
+                        tool.name,
+                        unknown_keywords.join(", ")
                     ));
                 }
                 continue;

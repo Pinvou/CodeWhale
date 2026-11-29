@@ -2756,11 +2756,22 @@ impl DeepSeekClient {
         let (request, request_route_limits) =
             self.bind_request_to_protocol(self.prepare_model_bound_request(request))?;
         let mut request = clamp_output_cap(request, request_route_limits);
-        if self.is_local_ds4_model(&request.model)
-            && let Some(tools) = request.tools.as_mut()
-        {
-            for tool in tools {
-                tool.strict = None;
+        if let Some(tools) = request.tools.as_mut() {
+            // Normalize explicit relaxed tools BEFORE the local-DS4 flag
+            // clear: the per-request normalization is keyed on
+            // `tool.strict == Some(false)`, and the DS4 dialect cannot
+            // receive the `strict` key — clearing first used to ship the raw
+            // declared schema on this lane where every other generic lane
+            // ships the normalized one (round-10 review).
+            if self.is_local_ds4_model(&request.model) {
+                for tool in tools.iter_mut() {
+                    if let Some(normalized) = normalized_explicit_non_strict_tool(tool) {
+                        *tool = normalized;
+                    }
+                }
+                for tool in tools.iter_mut() {
+                    tool.strict = None;
+                }
             }
         }
         let requested_effort = request.reasoning_effort.clone();
@@ -5672,6 +5683,10 @@ pub(crate) fn chat_messages_for_test(messages: &[crate::models::Message]) -> Vec
 }
 
 pub(crate) use chat::{CacheWarmupKey, PromptInspection};
+// Re-exported for the registry-side pins that drive the full Moonshot wire
+// from an assembled catalog (round-10 review).
+#[cfg(test)]
+pub(crate) use chat::build_chat_wire_body;
 pub(crate) use prepared::{
     CallerStreamMode, EndpointIdentity, PreparedOutboundRequest, RouteShape, WireBodyView,
     WireDialect, canonical_json,
