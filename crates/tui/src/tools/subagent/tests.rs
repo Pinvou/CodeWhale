@@ -2959,23 +2959,28 @@ fn bare_string_disallowed_tools_is_refused_not_dropped() {
     );
 }
 #[test]
-fn disallowed_tools_authority_provenance_is_parsed_not_assumed() {
+fn authority_provenance_is_never_parsed_from_model_input() {
     // The exact-Fleet Workflow path forwards its DERIVED ChildAuthority
     // clamp through the same `disallowed_tools` key a caller uses for
     // genuine restrictions (review 5911268495). Provenance decides which
     // bookkeeping the spawn merge performs — an authority rule recorded as
     // caller-explicit would let the carve-out override veto the clamp
     // itself and erase the bounded surface (canonical `bash` on an
-    // inspection role) that the authority deliberately kept — so the
-    // marker must be an explicit parsed field: set by the workflow path,
-    // absent (false) for every interactive caller.
-    let workflow = parse_spawn_request(&json!({
+    // inspection role) that the authority deliberately kept. That marker is
+    // therefore a host-side stamp applied at the spawn boundary, never a
+    // parsed key: a spawn request cannot mint its own provenance, so an
+    // input spelling of the flag is inert and the deny list keeps caller
+    // provenance.
+    let spoofed = parse_spawn_request(&json!({
         "prompt": "do a thing",
         "disallowed_tools": ["exec_shell", "terminal/*"],
         "disallowed_tools_from_authority": true,
     }))
-    .expect("the workflow path's marked spawn parses");
-    assert!(workflow.disallowed_tools_from_authority);
+    .expect("the request parses; the flag key is simply not input");
+    assert!(
+        !spoofed.disallowed_tools_from_authority,
+        "an input spelling must not stamp authority provenance on the request"
+    );
 
     let caller = parse_spawn_request(&json!({
         "prompt": "do a thing",
@@ -12952,6 +12957,7 @@ async fn rate_limit_pause_blocks_subagent_spawn() {
         json!({"prompt": "inspect the retry gate"}),
         Arc::clone(&manager),
         runtime,
+        false,
     )
     .await
     .expect_err("active provider rate-limit pause must refuse new sub-agent work");
@@ -21461,6 +21467,78 @@ fn test_disallowed_tools_opt_out_keeps_explicit_caller_deny() {
         "write_file denied by caller's explicit list"
     );
     assert!(registry.is_tool_allowed("read_file"));
+}
+
+#[test]
+fn opt_out_spawn_keeps_posture_shaped_operator_deny_provenance_and_the_lane_closed() {
+    // The engine seeds the session's `--disallowed-tools` into BOTH ledgers
+    // at the spawn sites. The opt-out (`inherit_disallowed_tools: false`)
+    // drops the inherited PREFERENCE denies, but an operator rule that
+    // shape-matches an enforced ceiling — `bash` against the raw-shell
+    // denylist — survives the retain as a posture denial, and it must keep
+    // its operator provenance too: the bounded read-only lane consults only
+    // the explicit ledger, so dropping the twin here would reopen the lane
+    // over a rule the operator is still enforcing.
+    let tmp = tempdir().expect("tempdir");
+    let mut profile = WorkerRuntimeProfile::for_role(FleetRole::Verifier);
+    profile.shell = crate::worker_profile::ShellPolicy::ReadOnly;
+    // What the parent runtime hands the spawn: the operator deny plus a
+    // preference deny the opt-out is allowed to drop.
+    profile.denied_tools = vec!["bash".to_string(), "read_file".to_string()];
+    profile.explicit_denied_tools = vec!["bash".to_string(), "read_file".to_string()];
+    let request = parse_spawn_request(&json!({
+        "prompt": "verify the diff",
+        "type": "test",
+        "inherit_disallowed_tools": false
+    }))
+    .expect("parse");
+    assert!(!request.inherit_disallowed_tools, "the opt-out must be set");
+
+    merge_spawn_deny_lists(&mut profile, &request);
+
+    assert_eq!(
+        profile.denied_tools,
+        vec!["bash".to_string()],
+        "the posture-shaped operator rule keeps its enforcement; the preference deny is dropped"
+    );
+    assert_eq!(
+        profile.explicit_denied_tools,
+        vec!["bash".to_string()],
+        "the retained rule keeps its operator provenance"
+    );
+
+    // End to end at the registry the child actually runs: the lane must stay
+    // closed — bash absent from the model-visible catalog and refused at
+    // dispatch — while the dropped preference deny really is dropped.
+    let mut runtime =
+        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
+    runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime.allow_shell = true;
+    runtime.worker_profile = profile;
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        FleetRole::Verifier,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+    let names: Vec<String> = registry
+        .tools_for_model(&FleetRole::Verifier)
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name == "bash"),
+        "the opt-out must not reopen the probe lane over the retained operator rule: {names:?}"
+    );
+    assert!(
+        !registry.is_tool_allowed("bash"),
+        "dispatch authorization must refuse bash under the retained operator rule"
+    );
+    assert!(
+        registry.is_tool_allowed("read_file"),
+        "the dropped preference deny must not survive the opt-out"
+    );
 }
 
 // === parse_spawn_request disallowed_tools ===
