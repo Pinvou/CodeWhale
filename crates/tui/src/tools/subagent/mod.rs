@@ -10238,7 +10238,8 @@ impl ToolSpec for AgentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let (snapshot, _spawn_metadata) =
-            spawn_subagent_from_input(input, self.manager.clone(), self.runtime.clone()).await?;
+            spawn_subagent_from_input(input, self.manager.clone(), self.runtime.clone(), false)
+                .await?;
         let worker_record = {
             let manager = self.manager.read().await;
             manager.get_worker_record_for_session(&context.state_namespace, &snapshot.agent_id)
@@ -10795,14 +10796,86 @@ fn rederive_sandbox_policy_roots(context: &mut ToolContext) {
     }
 }
 
+/// #4042: merge the parent runtime's inherited deny-list with the caller's
+/// explicit `disallowed_tools` on the resolved child profile.
+/// `background_runtime()` already cloned the parent's
+/// `worker_profile.denied_tools` (the session `--disallowed-tools`), so by
+/// default the child inherits it. `inherit_disallowed_tools: false` drops
+/// *only* the inherited list; an explicit caller `disallowed_tools` always
+/// applies (union, deny never relaxes).
+fn merge_spawn_deny_lists(worker_profile: &mut WorkerRuntimeProfile, spawn_request: &SpawnRequest) {
+    if !spawn_request.inherit_disallowed_tools {
+        // Drops the *preference* half of the inherited list only. A rule that
+        // expresses an enforced ceiling survives, because a child that could
+        // clear it would be widening its parent's network/write/execution
+        // envelope by asking — see `crate::fleet::role::is_posture_denial`.
+        worker_profile
+            .denied_tools
+            .retain(|rule| is_posture_denial(rule));
+        // The dropped preferences were the inherited operator rules; their
+        // explicit-bookkeeping twins go with them, so the child's explicit
+        // set holds exactly the caller's list below — except a twin whose
+        // rule survived the retain above: it keeps its enforcement as a
+        // posture denial, so it keeps its operator provenance too and the
+        // bounded read-only lane stays closed for it. An automatic clamp rule
+        // is never booked in this ledger (the spawn merge only ever books
+        // caller denies), so nothing clamp-owned is retained here; the
+        // schema-1 promotion deliberately treats ambiguous entries as
+        // operator-explicit and stamps the record, which this retain
+        // preserves.
+        worker_profile
+            .explicit_denied_tools
+            .retain(|rule| is_posture_denial(rule));
+    }
+    if let Some(ref caller_deny) = spawn_request.disallowed_tools {
+        for tool in caller_deny {
+            if !worker_profile
+                .denied_tools
+                .iter()
+                .any(|existing| existing == tool)
+            {
+                worker_profile.denied_tools.push(tool.clone());
+            }
+            // Bookkeep the caller's provenance even when the rule string was
+            // already present (e.g. the role clamp installed the same
+            // `Bash` rule): the carve-outs override the clamp's automatic
+            // denial, never the caller's. Authority-derived rules — the
+            // exact-Fleet Workflow path forwarding its derived
+            // `ChildAuthority` clamp — are NOT caller restrictions: the
+            // bounded surfaces that authority deliberately kept (canonical
+            // `bash` on an inspection role) must stay liftable by the
+            // carve-outs, so they bypass this bookkeeping (review
+            // 5911268495).
+            if !spawn_request.disallowed_tools_from_authority
+                && !worker_profile
+                    .explicit_denied_tools
+                    .iter()
+                    .any(|existing| existing == tool)
+            {
+                worker_profile.explicit_denied_tools.push(tool.clone());
+            }
+        }
+    }
+}
+
 async fn spawn_subagent_from_input(
     input: Value,
     manager: SharedSubAgentManager,
     mut runtime: SubAgentRuntime,
+    authority_origin_denies: bool,
 ) -> Result<(SubAgentResult, WorkflowTaskSpawnMetadata), ToolError> {
     apply_session_spawn_defaults(&mut runtime);
     refresh_spawn_route_sources(&mut runtime);
     let mut spawn_request = parse_spawn_request(&input)?;
+    // Authority provenance rides the call boundary, not the model-facing
+    // input: only the exact-Fleet Workflow path stamps its derived clamp as
+    // authority-derived, so a spawn request cannot re-label its own caller
+    // denies as liftable by the bounded carve-outs.
+    spawn_request.disallowed_tools_from_authority = authority_origin_denies
+        && spawn_request
+            .disallowed_tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty());
     let requested_route = RequestedChildRoute {
         requested_type: spawn_request.agent_type.as_str().to_string(),
         requested_profile: spawn_request.profile.clone(),
@@ -10949,55 +11022,7 @@ async fn spawn_subagent_from_input(
     // so by default the child inherits it. `inherit_disallowed_tools: false`
     // drops *only* the inherited list; an explicit caller `disallowed_tools`
     // always applies (union, deny never relaxes).
-    if !spawn_request.inherit_disallowed_tools {
-        // Drops the *preference* half of the inherited list only. A rule that
-        // expresses an enforced ceiling survives, because a child that could
-        // clear it would be widening its parent's network/write/execution
-        // envelope by asking — see `crate::fleet::role::is_posture_denial`.
-        child_runtime
-            .worker_profile
-            .denied_tools
-            .retain(|rule| is_posture_denial(rule));
-        // The dropped preferences were the inherited operator rules; their
-        // explicit-bookkeeping twins go with them, so the child's explicit
-        // set holds exactly the caller's list below. An automatic clamp rule
-        // keeps its enforcement regardless.
-        child_runtime.worker_profile.explicit_denied_tools.clear();
-    }
-    if let Some(ref caller_deny) = spawn_request.disallowed_tools {
-        for tool in caller_deny {
-            if !child_runtime
-                .worker_profile
-                .denied_tools
-                .iter()
-                .any(|existing| existing == tool)
-            {
-                child_runtime.worker_profile.denied_tools.push(tool.clone());
-            }
-            // Bookkeep the caller's provenance even when the rule string was
-            // already present (e.g. the role clamp installed the same
-            // `Bash` rule): the carve-outs override the clamp's automatic
-            // denial, never the caller's. Authority-derived rules — the
-            // exact-Fleet Workflow path forwarding its derived
-            // `ChildAuthority` clamp — are NOT caller restrictions: the
-            // bounded surfaces that authority deliberately kept (canonical
-            // `bash` on an inspection role) must stay liftable by the
-            // carve-outs, so they bypass this bookkeeping (review
-            // 5911268495).
-            if !spawn_request.disallowed_tools_from_authority
-                && !child_runtime
-                    .worker_profile
-                    .explicit_denied_tools
-                    .iter()
-                    .any(|existing| existing == tool)
-            {
-                child_runtime
-                    .worker_profile
-                    .explicit_denied_tools
-                    .push(tool.clone());
-            }
-        }
-    }
+    merge_spawn_deny_lists(&mut child_runtime.worker_profile, &spawn_request);
     apply_spawn_write_authority(&mut child_runtime, &spawn_request);
     let write_capable = spawn_request_is_write_capable(&spawn_request);
     let write_claim = write_capable.then(|| WriteScopeClaim {
@@ -11383,13 +11408,14 @@ pub(crate) async fn spawn_workflow_task(
     // `network_tool = false`) reaches the child as a deny list, which the child
     // registry applies to both the model-visible surface and the call guard.
     // These rules are the derived `ChildAuthority` clamp, NOT caller
-    // restrictions: the provenance marker keeps them out of the child's
-    // explicit-bookkeeping set, whose carve-out override must stay able to
-    // lift a clamp-shaped denial for a bounded surface while never lifting
-    // a genuine caller deny (review 5911268495).
+    // restrictions: the provenance flag — stamped on the parsed request at
+    // the `spawn_subagent_from_input` boundary, never read from the input —
+    // keeps them out of the child's explicit-bookkeeping set, whose
+    // carve-out override must stay able to lift a clamp-shaped denial for a
+    // bounded surface while never lifting a genuine caller deny (review
+    // 5911268495).
     if !request.disallowed_tools.is_empty() {
         input["disallowed_tools"] = json!(request.disallowed_tools);
-        input["disallowed_tools_from_authority"] = json!(true);
     }
     if let Some(value) = request.max_depth {
         input["max_depth"] = json!(value);
@@ -11419,7 +11445,7 @@ pub(crate) async fn spawn_workflow_task(
     // Suggest-level file edits for write-capable roles. Shell / network / MCP
     // still require parent auto-approve (or fail closed).
     runtime.accept_edits = true;
-    let (result, mut metadata) = spawn_subagent_from_input(input, manager, runtime).await?;
+    let (result, mut metadata) = spawn_subagent_from_input(input, manager, runtime, true).await?;
     // Prefer the identity values the driver stamped; fall back to task options.
     let workflow_task_label = identity
         .workflow_task_label
@@ -14455,11 +14481,12 @@ fn parse_spawn_request(input: &Value) -> Result<SpawnRequest, ToolError> {
 
     // #4042: optional caller-supplied tool deny-list (unioned with the parent's
     // inherited deny-list) and the inheritance opt-out flag (default inherits).
+    // The authority-origin provenance flag is deliberately NOT read here: it
+    // is a host-side marker the exact-Fleet Workflow path stamps onto the
+    // parsed request struct, never a model-facing key — an input spelling
+    // could otherwise re-label a caller deny as clamp-owned and let the
+    // bounded lane lift it.
     let disallowed_tools = parse_disallowed_tools(input)?;
-    let disallowed_tools_from_authority = input
-        .get("disallowed_tools_from_authority")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let inherit_disallowed_tools = parse_optional_bool(
         input,
         &["inherit_disallowed_tools", "inheritDisallowedTools"],
@@ -14588,7 +14615,8 @@ fn parse_spawn_request(input: &Value) -> Result<SpawnRequest, ToolError> {
         max_steps,
         wall_time,
         disallowed_tools,
-        disallowed_tools_from_authority,
+        // Authority provenance is a host-side stamp, never parsed input.
+        disallowed_tools_from_authority: false,
         inherit_disallowed_tools,
         write_authority,
         expected_artifact,
