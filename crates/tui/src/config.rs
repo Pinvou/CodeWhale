@@ -1109,11 +1109,10 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 
 /// Whether the DeepSeek strict tool pipeline (schema reshaping plus
 /// `tool_choice: "required"`) acts on a route: the user flag AND the
-/// official-route gate. The engine turn-surface build, the child sub-agent
-/// surface, and the doctor are all meant to answer through this one
-/// predicate — at this layer the predicate and its pins land first, and
-/// their call sites land with this stack's engine, subagent, and doctor
-/// layers — so there is no second
+/// official-route gate. The engine turn-surface build and the child
+/// sub-agent surface both answer through this one predicate (their call
+/// sites landed with the split's engine and subagent layers); the doctor
+/// is the remaining surface — so there is no second
 /// composition to drift. The surfaces still choose their own
 /// ARGUMENTS: the engine feeds the session provider with the resolved
 /// route's URL, the child feeds its own config's provider and URL (the
