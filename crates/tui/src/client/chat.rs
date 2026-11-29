@@ -1671,8 +1671,15 @@ fn prefix_digit_led_tool_names_for_moonshot(
             name.clone()
         };
         if !moonshot_wire_name_is_valid(&final_name) {
+            // The failing spelling is untrusted catalog content and can be
+            // arbitrarily long; the projection-warning sanitizer bounds it
+            // for the log (round-11 review).
+            let shown =
+                crate::core::events::bounded_tool_projection_warning_names(std::slice::from_ref(&name))
+                .pop()
+                .unwrap_or_else(|| "<unnamed>".to_string());
             tracing::warn!(
-                tool = %name,
+                tool = %shown,
                 wire_length = final_name.len(),
                 "dropping Moonshot tool from this request: final wire name violates ^[a-zA-Z_][a-zA-Z0-9-_]{{0,127}}$"
             );
@@ -1745,9 +1752,23 @@ fn drop_duplicate_moonshot_decoded_identities(
             .find(|(_, minted)| minted.as_str() == name.as_str())
             .map(|(registry, _)| registry.clone())
             .unwrap_or_else(|| decoded.clone());
+        // A decoded identity can carry control characters the codec
+        // faithfully restored from a hostile wire name; the projection-
+        // warning sanitizer bounds both spellings for the log (round-11
+        // review).
+        let (shown_registry, shown_decoded) = {
+            let bounded = crate::core::events::bounded_tool_projection_warning_names(&[
+                registry.clone(),
+                decoded.clone(),
+            ]);
+            (
+                bounded.first().cloned().unwrap_or_else(|| "<unnamed>".to_string()),
+                bounded.get(1).cloned().unwrap_or_else(|| "<unnamed>".to_string()),
+            )
+        };
         tracing::warn!(
-            tool = %registry,
-            decoded_identity = %decoded,
+            tool = %shown_registry,
+            decoded_identity = %shown_decoded,
             "dropping Moonshot tool from this request: another tool already owns this decoded identity"
         );
         dropped.push(registry);
@@ -1881,13 +1902,16 @@ fn apply_moonshot_history_tool_call_identities(
     };
     // History tool-call names that this request cannot resolve to an owner
     // are inert context: the provider accepts replayed names outside the
-    // offered set (the pre-canonical releases replayed every history name
-    // untouched), and dispatch keys on RESPONSE spellings, never on replayed
-    // history. Failing the whole request build here used to wedge the
+    // offered set (the build this PR started from replayed every
+    // non-digit-led history name untouched and re-minted the digit-led class
+    // unconditionally), and dispatch keys on RESPONSE spellings, never on
+    // replayed history. Failing the whole request build here would wedge the
     // session permanently whenever the tool set changed between turns — an
     // MCP disconnect, a new collision, or a schema drop would leave every
-    // later request unbuildable until history was cleared by hand (review
-    // 6061318874). Pass unownable names through untouched and say so once.
+    // later request unbuildable until history was cleared by hand. The
+    // fallible `bail!`s that risk came from THIS PR's own intermediate
+    // rounds (review 6061318874); the pre-PR build never failed here. Pass
+    // unownable names through untouched and say so once.
     let mut passed_through = 0usize;
     for message in messages {
         let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
@@ -5615,11 +5639,15 @@ fn parse_chat_message_for_route_with_owners(
     // malformed-arguments sentinel philosophy).
     let mut unowned_response_tools = 0usize;
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in tool_calls {
+        for (call_index, call) in tool_calls.iter().enumerate() {
+            // The streaming twin already gives an id-less call a
+            // per-block fallback id; a constant `"tool_call"` here made
+            // two id-less calls in one blocking response collide, routing
+            // both tool results to the first block (round-11 review).
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or("tool_call")
+                .unwrap_or(&format!("tool_call_{call_index}"))
                 .to_string();
             let function = call.get("function");
             let name = tool_name_or_fallback(
@@ -10081,6 +10109,36 @@ mod alias_thinking_detection_tests {
         }
     }
 
+    // Round-11 review (test teeth): "reasoning_effort is removed on every
+    // legacy route" was only observable through the explicit-`off` path —
+    // every existing legacy-route test sends effort None or "off", so
+    // moving the `remove` below the off early-return stayed green while a
+    // `high` selection leaked the generic field onto a route whose contract
+    // omits it. This pin sends a concrete tier and asserts the field never
+    // reaches the wire, on every legacy id.
+    #[test]
+    fn legacy_routes_strip_a_concrete_reasoning_effort_selection() {
+        for model in [
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+        ] {
+            let mut request = sampling_probe_request(model);
+            request.reasoning_effort = Some("high".to_string());
+            let body = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("legacy route {model} must build: {error}"));
+            assert!(
+                body.body.get("reasoning_effort").is_none(),
+                "{model}: the legacy route must not carry a reasoning_effort field"
+            );
+        }
+    }
+
     #[test]
     fn moonshot_replay_rewrites_owned_and_passes_through_unowned_identities() {
         use crate::models::{ContentBlock, Message, Role};
@@ -11024,14 +11082,16 @@ mod alias_thinking_detection_tests {
     /// INBOUND-resilient per call: an over-length name passes through
     /// untouched (end-to-end through the request builder), a call missing its
     /// name is skipped, and a mixed owned/stale history is handled in one
-    /// request — none of them bails the whole build the way the old
-    /// `bail!`s did.
+    /// request — none of them bails the whole build the way this PR's own
+    /// intermediate-round `bail!`s did (the pre-PR build never failed the
+    /// history-replay pass; it re-minted digit-led names unconditionally).
     #[test]
     fn moonshot_history_passes_through_contract_violating_and_missing_names() {
         use crate::models::{ContentBlock, Message, Role};
 
         // End-to-end: a replayed name that decodes but exceeds the documented
-        // 128-character wire contract used to bail the whole request build.
+        // 128-character wire contract passes through instead of failing the
+        // request build (the intermediate-round bail! is gone).
         let long_name = "a".repeat(130);
         let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
         request.tools = Some(vec![digit_led_name_probe_tool("3d_render")]);

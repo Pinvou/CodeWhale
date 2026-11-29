@@ -671,7 +671,10 @@ fn known_pricing_for_model(model_lower: &str) -> Option<ModelPricing> {
         // 2026-09-09 UTC+8 is not the durable row.
         "z-ai/glm-5.3-flash" | "glm-5.3-flash" => Some(usd_only_pricing(0.03, 0.15, 0.50)),
         // Moonshot K2.7 Code cache-read rate per
-        // https://platform.kimi.ai/docs/pricing/chat-k27-code
+        // https://platform.kimi.ai/docs/pricing/chat (the per-model
+        // chat-k27-code URL the 2026-08-17 sweep cited is gone from the docs
+        // index; the figures re-verified against the unified K2-series table,
+        // 2026-11-29).
         "moonshotai/kimi-k2.7-code" | "kimi-k2.7-code" => Some(usd_only_pricing(0.19, 0.95, 4.00)),
         // Moonshot K2.7 Code high-speed tier (same model, ~2x rates), per the
         // same page (re-verified 2026-08-17: cache-hit 0.38 / cache-miss 1.90
@@ -680,10 +683,21 @@ fn known_pricing_for_model(model_lower: &str) -> Option<ModelPricing> {
             Some(usd_only_pricing(0.38, 1.90, 8.00))
         }
         // Moonshot K3 direct pay-as-you-go platform rate (re-verified
-        // 2026-08-17): cache-hit 0.30 / cache-miss 3.00 / output 15.00 per 1M,
-        // https://platform.kimi.ai/docs/pricing/chat-k3. The Kimi Code
+        // 2026-08-17, and again against the unified table on 2026-11-29):
+        // cache-hit 0.30 / cache-miss 3.00 / output 15.00 per 1M,
+        // https://platform.kimi.ai/docs/pricing/chat. The Kimi Code
         // membership id `k3` is quota-billed and deliberately has no row.
         "moonshotai/kimi-k3" | "kimi-k3" => Some(usd_only_pricing(0.30, 3.00, 15.00)),
+        // Moonshot K3.1 direct pay-as-you-go rates, recorded 2026-11-29
+        // against https://platform.kimi.ai/docs/pricing/chat (¥13/¥68 and
+        // ¥26/¥136 per MTok on the China platform): cache-hit 0.20 /
+        // cache-miss 2.00 / output 10.00 for kimi-k3.1-pro, and 0.20 / 4.00 /
+        // 20.00 for the highspeed variant. The membership `k3.1-pro`
+        // spellings stay quota-billed with no row.
+        "moonshotai/kimi-k3.1-pro" | "kimi-k3.1-pro" => Some(usd_only_pricing(0.20, 2.00, 10.00)),
+        "moonshotai/kimi-k3.1-pro-highspeed" | "kimi-k3.1-pro-highspeed" => {
+            Some(usd_only_pricing(0.20, 4.00, 20.00))
+        }
         // MiniMax-M3 uses the lower standard tier for metadata-only lookups;
         // cost estimation selects the correct tier from total input usage.
         "minimax-m3" => Some(minimax_m3_standard_pricing(false)),
@@ -3377,6 +3391,12 @@ mod tests {
             ("moonshotai/kimi-k2.7-code-highspeed", 0.38, 1.90, 8.00),
             ("kimi-k3", 0.30, 3.00, 15.00),
             ("moonshotai/kimi-k3", 0.30, 3.00, 15.00),
+            // K3.1 rows recorded 2026-11-29 (pricing/chat; the earlier
+            // "no per-token pricing" disclosure became false).
+            ("kimi-k3.1-pro", 0.20, 2.00, 10.00),
+            ("moonshotai/kimi-k3.1-pro", 0.20, 2.00, 10.00),
+            ("kimi-k3.1-pro-highspeed", 0.20, 4.00, 20.00),
+            ("moonshotai/kimi-k3.1-pro-highspeed", 0.20, 4.00, 20.00),
             ("z-ai/glm-5.1", 0.26, 1.40, 4.40),
             ("glm-5.2", 0.26, 1.40, 4.40),
             ("z-ai/glm-5.2", 0.26, 1.40, 4.40),

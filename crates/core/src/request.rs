@@ -291,6 +291,14 @@ pub struct Tool {
     ///   sends `strict: true` for it; the flag itself reaches the wire only
     ///   where the dialect has a non-strict entry (Moonshot Chat
     ///   Completions).
+    ///
+    /// For `Some(true)` the flag itself also reaches lanes that carry it:
+    /// Anthropic Messages emits `strict: true` for a `Some(true)` tool, and
+    /// generic OpenAI-compatible Chat lanes keep the field for a `Some(true)`
+    /// tool (it is stripped only for `Some(false)` and when the DeepSeek
+    /// base URL has no strict entry), so a user opt-in transmits the flag to
+    /// those endpoints, not only to Moonshot (round-11 review corrects the
+    /// earlier "Moonshot-only wire" wording).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

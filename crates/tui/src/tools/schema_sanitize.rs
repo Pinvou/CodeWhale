@@ -543,7 +543,8 @@ fn strip_annotation_keywords(value: &mut Value) {
                 match key.as_str() {
                     // Name → schema maps: the keys are field names, never
                     // schema keywords; only the values are schemas.
-                    "properties" | "$defs" | "patternProperties" | "dependentSchemas" => {
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" => {
                         if let Some(map) = child.as_object_mut() {
                             for subschema in map.values_mut() {
                                 strip_annotation_keywords(subschema);
@@ -669,7 +670,8 @@ impl DefectWalk {
                     match key.as_str() {
                         // Name → schema maps: field names are not schemas, so
                         // the map is never read as a union-bearing node.
-                        "properties" | "$defs" | "patternProperties" | "dependentSchemas" => {
+                        "properties" | "$defs" | "definitions" | "patternProperties"
+                        | "dependentSchemas" => {
                             if let Some(map) = child.as_object() {
                                 for subschema in map.values() {
                                     if let Some(reason) =
@@ -3791,11 +3793,16 @@ mod tests {
             (
                 "kimi",
                 (|schema: &mut Value| {
-                    // Overdepth input trips the entry-point depth guard, so
-                    // the result is `Ok` here; the pointer table only needs
-                    // the fail-closed "no mutation" behavior under test.
+                    // The `Ok` here is NOT the depth guard firing: the deep
+                    // content sits under `default`, which the kimi walk never
+                    // visits, so this arm only pins the fail-closed "no
+                    // mutation" behavior of the pointer-table fixture. The
+                    // guard's own teeth live in
+                    // `overdepth_guard_bites_on_content_the_walks_actually_visit`,
+                    // which puts the depth on a visited path (round-10
+                    // review corrects this message's earlier claim).
                     sanitize_for_kimi(schema)
-                        .expect("overdepth input must take the guard's silent Ok path");
+                        .expect("the kimi entry point must stay fail-closed on overdepth input");
                 }) as fn(&mut Value),
             ),
         ] {
@@ -8215,10 +8222,10 @@ fn sanitize_kimi_node(
                 if dead.len() == branches.len() {
                     return Err(KimiParameterSchemaError::ContradictoryParentUnion);
                 }
-                let mut next_dead = dead.into_iter();
+                let dead_indices: std::collections::HashSet<usize> = dead.iter().copied().collect();
                 let mut index = 0usize;
                 branches.retain(|_branch| {
-                    let keep = next_dead.next() != Some(index);
+                    let keep = !dead_indices.contains(&index);
                     index += 1;
                     keep
                 });
@@ -9112,8 +9119,11 @@ const KIMI_MAX_ENUM_ARM_COMPARISONS: usize = 100_000;
 
 /// Distribute a node-level `enum` across the branches: each admitting
 /// branch carries the values its type admits, and a branch admitting no
-/// value is dropped exactly. Returns whether every value was admitted by at
-/// least one surviving branch and at least one branch survives.
+/// value is dropped exactly. A node value admitted by no branch was already
+/// unsatisfiable under the original schema and drops from the distributed
+/// form exactly. Returns whether at least one node value survives on at
+/// least one surviving branch — the all-values-dead case keeps the
+/// fail-closed decline, since no MFJS wire form expresses "never valid".
 ///
 /// Admission is recorded as value indices first and cloned only once the
 /// whole pass has stayed inside [`MFJS_MAX_TOTAL_ENUM_VALUES`], so the
@@ -9137,6 +9147,7 @@ fn distribute_enum_across_branches(
     // admits, so each value is cloned at most once per admitting branch.
     let mut admitted: Vec<Vec<usize>> = vec![Vec::new(); branches.len()];
     let mut admitted_total = 0usize;
+    let mut dead_values = 0usize;
     for (value_index, value) in values.iter().enumerate() {
         let mut value_admitted = false;
         for (index, branch) in branches.iter().enumerate() {
@@ -9149,9 +9160,21 @@ fn distribute_enum_across_branches(
                 admitted[index].push(value_index);
             }
         }
+        // A node value no branch admits was already unsatisfiable under the
+        // ORIGINAL schema — a union requires a live branch beside the node
+        // `enum`, so no instance can be that value. Dropping it from the
+        // distributed form is the exact intersection, not a widening; the
+        // previous early decline dropped the whole tool although the exact
+        // form existed (round-11 review).
         if !value_admitted {
-            return Ok(false);
+            dead_values += 1;
         }
+    }
+    if dead_values == values.len() {
+        // Every node value is unsatisfiable: the original schema admits no
+        // instance at all, and no MFJS wire form expresses "never valid"
+        // exactly — keep the fail-closed decline.
+        return Ok(false);
     }
     let mut kept = Vec::new();
     for (branch, subset) in branches.iter().zip(admitted) {
@@ -9169,7 +9192,7 @@ fn distribute_enum_across_branches(
         // form at all, so the whole distribution declines and the node-level
         // `enum` fails the union-sibling whitelist exactly as before.
         let branch_type = branch_obj.get("type").and_then(Value::as_str);
-        if let Some("boolean") = branch_type {
+        if branch_type == Some("boolean") {
             return Ok(false);
         }
         let subset_values: Vec<Value> = subset
@@ -9261,8 +9284,9 @@ pub(crate) const MFJS_SUPPORTED_KEYWORDS: &[&str] = &[
 ];
 
 /// Whether one keyword is inside the MFJS validator's supported set.
-/// Test-only today: the registry oracle's keyword-drift gate is its only
-/// caller.
+/// Test-only: production reads [`MFJS_SUPPORTED_KEYWORDS`] directly in
+/// [`validate_mfjs_parameters`]; the predicate exists for the registry
+/// oracle's relaxed-arm keyword-drift gate.
 #[cfg(test)]
 pub(crate) fn mfjs_keyword_is_supported(keyword: &str) -> bool {
     MFJS_SUPPORTED_KEYWORDS.contains(&keyword)
@@ -13291,8 +13315,14 @@ mod r7_instance_data_pins {
         assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
     }
 
+    /// Round-11 behavior change: an enum value no branch admits was already
+    /// unsatisfiable under the ORIGINAL schema (a union requires a live
+    /// branch beside the node `enum`), so the exact distributed form drops
+    /// it and ships the admitted subset instead of failing the whole tool
+    /// closed (the r7 pin expected the old decline; the all-dead case keeps
+    /// it — see `enum_distribution_still_declines_when_every_node_value_is_dead`).
     #[test]
-    fn kimi_lane_enum_with_an_unadmitted_value_stays_fail_closed() {
+    fn kimi_lane_drops_an_unadmitted_enum_value_and_ships_the_subset() {
         let mut schema = json!({
             "type": "object",
             "properties": {
@@ -13302,9 +13332,14 @@ mod r7_instance_data_pins {
                 }
             }
         });
-        let error = sanitize_for_kimi_parameters(&mut schema)
-            .expect_err("an enum value no branch admits must keep the node-level rejection");
-        assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("the admitted subset distributes; the unsatisfiable value drops");
+        assert_eq!(
+            schema["properties"]["v"],
+            json!({"anyOf": [{"type": "string", "enum": ["a"]}]}),
+            "`true` admits nowhere and was never producible; `a` ships exactly, \
+             and the null branch (admitting no enum member) drops with it"
+        );
     }
 
     #[test]
@@ -13799,7 +13834,7 @@ mod r7_instance_data_pins {
 mod review_wave_tests {
     use super::{
         KimiParameterSchemaError, sanitize, sanitize_for_kimi_parameters, sanitize_for_responses,
-        sanitize_for_strict, strict_schema_supported,
+        sanitize_for_strict, strict_schema_supported, strip_annotation_keywords,
     };
     use serde_json::{Value, json};
 
@@ -14185,6 +14220,55 @@ mod review_wave_tests {
         );
     }
 
+    // Round-11 review: `strip_annotation_keywords` and the union-defect walk
+    // omitted `definitions` from their name-map arms, so on the xAI
+    // rehearsal clone a draft-07 `definitions` ENTRY named `title` was
+    // deleted as if the key were the annotation keyword — the reference
+    // target vanished from the decision copy and `oneof_semantic_defect`
+    // judged a mangled tree. The entry is a schema; its name is a field
+    // name.
+    #[test]
+    fn annotation_strip_keeps_a_definitions_entry_named_title() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"w": {"$ref": "#/definitions/widget"}},
+            "definitions": {
+                "title": {"type": "string"},
+                "widget": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                    "title": "inner"
+                }
+            }
+        });
+        strip_annotation_keywords(&mut schema);
+        let definitions = schema
+            .get("definitions")
+            .and_then(Value::as_object)
+            .expect("definitions stays in place");
+        assert!(
+            definitions.contains_key("title"),
+            "a definitions ENTRY named `title` is a schema reference target, \
+             not the annotation keyword"
+        );
+        assert!(
+            definitions.contains_key("widget"),
+            "the referenced entry stays"
+        );
+        // The annotation INSIDE the entry is still stripped correctly.
+        assert!(
+            definitions
+                .get("widget")
+                .and_then(|w| w.get("title"))
+                .is_none(),
+            "the keyword position loses its annotation as before"
+        );
+        assert!(
+            schema["definitions"]["title"].get("type").is_some(),
+            "the entry's own schema survives untouched"
+        );
+    }
+
     // Round-10 P2-1 third walk: dependent keywords under a property named
     // `default` were no longer stripped on the Responses/xAI lanes and the
     // disclosure note was dropped.
@@ -14294,6 +14378,54 @@ mod review_wave_tests {
         assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
     }
 
+    /// A node value that NO branch admits was already unsatisfiable under
+    /// the original schema (a union requires a live branch beside the node
+    /// `enum`), so the exact distributed form drops that value and ships the
+    /// admitted subset instead of declining the whole tool. `green` is on
+    /// the arm but not on the node, so the arm's subset is `["red"]` alone.
+    #[test]
+    fn enum_distribution_drops_a_node_value_no_branch_admits() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"enum": ["red", "green"]}, {"type": "number"}],
+                    "enum": ["red", "blue", 7]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect("the admitted subset distributes; the unsatisfiable value drops");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [
+                {"type": "string", "enum": ["red"]},
+                {"type": "number", "enum": [7]}
+            ]}),
+            "blue admits nowhere and was never producible; `red` and `7` ship \
+             exactly as the original intersection"
+        );
+    }
+
+    /// The conservative anchor for the same rule: when EVERY node value
+    /// admits nowhere, the schema admits no instance at all and no MFJS
+    /// wire form expresses "never valid" — the decline stays.
+    #[test]
+    fn enum_distribution_still_declines_when_every_node_value_is_dead() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"type": "number"}],
+                    "enum": ["red", "blue"]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect_err("all-dead node values have no exact wire form");
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
     // Round-10 P2-6: type-less `enum` never gained a type although the
     // `const` path infers one — Pydantic v2 emits untyped enums for plain
     // Python Enums.
@@ -14394,6 +14526,35 @@ mod review_wave_tests {
                      diagnosis",
         );
         assert_eq!(err, KimiParameterSchemaError::ContradictoryParentUnion);
+    }
+
+    /// The dead branch is not always the first one: a contradiction in a
+    /// LATER branch must drop exactly that branch while earlier live
+    /// siblings survive (this is the shape an index-tracking removal gets
+    /// wrong if it consumes its dead list one element per branch instead of
+    /// checking membership).
+    #[test]
+    fn untyped_parent_union_drops_a_later_dead_branch_and_ships() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]},
+                        {"type": "string"}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the middle dead branch drops exactly; siblings 0 and 2 stay live");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "null"}, {"type": "string"}]}),
+            "only the branch whose own subtree is unsatisfiable drops; the \
+             first and last branches ship untouched"
+        );
     }
 
     // Round-10 P3: `{const: null}` has the exact supported spelling
