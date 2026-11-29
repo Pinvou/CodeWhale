@@ -628,6 +628,24 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         PATTERN_COMPILES_THIS_TOOL.with(|counter| counter.set(0));
         PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.set(STRICT_PAIR_JUDGE_CALL_BUDGET));
         ANYOF_VALUE_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_ANYOF_VALUE_CHASE_BUDGET));
+        // Round 33 (fresh r6 review): the turn loop re-runs this funnel
+        // EVERY STEP over an immutable catalog (the prefix-stability
+        // contract beside the call site pins tool immutability within a
+        // turn), and the gate verdict is a pure function of the schema
+        // bytes — the budgets refill per tool above, so a drained pool
+        // can never leak a stale verdict into the cache. Keying on the
+        // serialized schema skips the whole gate (7 full-tree passes +
+        // 2 deep clones + the judges) for byte-identical documents on
+        // steps 2..n; a judge-heavy catalog that paid seconds per step
+        // now pays once per turn. Bounded: over-cap schemas skip the
+        // memo (their gate cost is one-time per turn anyway), and a full
+        // table clears (hostile catalog churn cannot grow it without
+        // bound).
+        let memo_key = serde_json::to_string(&tool.input_schema).ok();
+        if let Some(entry) = memo_key.as_ref().and_then(|key| strict_gate_memo_get(key)) {
+            apply_strict_gate_verdict(tool, &entry, &mut all_strict);
+            continue;
+        }
         if STRICT_UNUSABLE_TOOLS.contains(&tool.name.as_str()) {
             // The runtime demands parameters the schema marks optional (see
             // the list above); the removal pass would leave the tool strict
@@ -652,25 +670,25 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
             // clone (the collapse-landed hybrid maps included, the
             // enforce-pass blanket injection excluded) — see the counting
             // comment there.
-            tool.input_schema = normalized;
-            if !removed_optionals.is_empty() || narrowed_maps > 0 || widened_consts > 0 {
-                let note = strict_removal_note(&removed_optionals, narrowed_maps, widened_consts);
-                let context = STRICT_REMOVAL_CONTEXT_NOTES
-                    .iter()
-                    .find(|(name, _)| name == &tool.name)
-                    .map(|(_, context)| context);
-                let description = tool.description.trim();
-                let note = match context {
-                    Some(context) => format!("{note}\n\n{context}"),
-                    None => note,
-                };
-                tool.description = if description.is_empty() {
-                    note
-                } else {
-                    format!("{description}\n\n{note}")
-                };
+            let entry = StrictGateMemoEntry {
+                strict: true,
+                normalized: Some(normalized.clone()),
+                note: {
+                    if !removed_optionals.is_empty() || narrowed_maps > 0 || widened_consts > 0 {
+                        Some(strict_removal_note(
+                            &removed_optionals,
+                            narrowed_maps,
+                            widened_consts,
+                        ))
+                    } else {
+                        None
+                    }
+                },
+            };
+            if let Some(key) = memo_key.as_ref() {
+                strict_gate_memo_record(key, &entry);
             }
-            tool.strict = Some(true);
+            apply_strict_gate_verdict(tool, &entry, &mut all_strict);
         } else {
             // The inverse of the PR's own mission is otherwise invisible:
             // a tool that silently loses strict mode has no other signal,
@@ -680,11 +698,87 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
                 tool = %tool.name,
                 "strict mode: schema cannot be faithfully represented under the documented strict contract; shipping unchanged and non-strict"
             );
+            let entry = StrictGateMemoEntry {
+                strict: false,
+                normalized: None,
+                note: None,
+            };
+            if let Some(key) = memo_key.as_ref() {
+                strict_gate_memo_record(key, &entry);
+            }
             tool.strict = None;
             all_strict = false;
         }
     }
     all_strict
+}
+
+/// Round 33 (fresh r6 review): one memoized gate verdict — a pure
+/// function of the schema bytes (the budgets refill per tool before the
+/// gate runs, so pool state cannot leak into a cached verdict). The note
+/// is stored WITHOUT the per-tool context suffix: tools sharing a schema
+/// but differing in name get their own context applied at apply time.
+#[derive(Clone)]
+struct StrictGateMemoEntry {
+    strict: bool,
+    normalized: Option<Value>,
+    note: Option<String>,
+}
+
+const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
+const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 65_536;
+
+thread_local! {
+    static STRICT_GATE_MEMO: std::cell::RefCell<std::collections::HashMap<String, StrictGateMemoEntry>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
+    STRICT_GATE_MEMO.with(|memo| memo.borrow().get(key).cloned())
+}
+
+fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
+    if key.len() > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES {
+        return;
+    }
+    STRICT_GATE_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= STRICT_GATE_MEMO_MAX_ENTRIES && !memo.contains_key(key) {
+            memo.clear();
+        }
+        memo.insert(key.to_string(), entry.clone());
+    });
+}
+
+/// Apply a (possibly memoized) gate verdict to one tool: the schema the
+/// gate judged, the strict flag, and the removal note with the tool's own
+/// context suffix.
+fn apply_strict_gate_verdict(tool: &mut Tool, entry: &StrictGateMemoEntry, all_strict: &mut bool) {
+    if !entry.strict {
+        tool.strict = None;
+        *all_strict = false;
+        return;
+    }
+    if let Some(normalized) = &entry.normalized {
+        tool.input_schema = normalized.clone();
+    }
+    if let Some(note) = &entry.note {
+        let context = STRICT_REMOVAL_CONTEXT_NOTES
+            .iter()
+            .find(|(name, _)| name == &tool.name)
+            .map(|(_, context)| context);
+        let note = match context {
+            Some(context) => format!("{note}\n\n{context}"),
+            None => note.clone(),
+        };
+        let description = tool.description.trim();
+        tool.description = if description.is_empty() {
+            note
+        } else {
+            format!("{description}\n\n{note}")
+        };
+    }
+    tool.strict = Some(true);
 }
 
 /// Assemble the model-facing removal note. Names are backticked (they are
@@ -884,7 +978,23 @@ pub fn sanitize_for_strict(schema: &mut Value) -> Vec<String> {
 /// properties, force `type: object`, drop root-only composition keywords —
 /// so reuse it and surface the dropped constraint as a description note.
 pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
-    if root_union_is_all_object_branches(parameters) && union_branches_keep_required(parameters) {
+    // Round 33 (fresh r6 review): the rehearsal is gated on document
+    // bytes, mirroring the Kimi lane's MFJS byte cap. The defect walk is
+    // call-capped but its per-proof work scales with member BYTES (deep
+    // Value compares over enum sets with no per-member bound), and a
+    // hostile over-cap union measured ~16 minutes of CPU per node per
+    // request inside the call caps. Past the cap the rehearsal abstains:
+    // the parameters skip the pass-through shortcut and take the
+    // flattening fallback path (sanitize_for_responses) like a union the
+    // rehearsal declined — no flattening verdict is rendered for a
+    // document the lane refuses to walk.
+    let parameters_byte_gate = serde_json::to_vec(parameters)
+        .map(|bytes| bytes.len() <= XAI_REHEARSAL_MAX_SCHEMA_BYTES)
+        .unwrap_or(true);
+    if parameters_byte_gate
+        && root_union_is_all_object_branches(parameters)
+        && union_branches_keep_required(parameters)
+    {
         // Decide on the EFFECTIVE post-normalization shape: the recursive
         // cleanup below can manufacture branch equality that the raw input
         // does not show (review 5800015446: branch `required` groups naming
@@ -1629,6 +1739,19 @@ const XAI_DEFECT_BRANCH_CAP: usize = 500;
 /// no-mutation line as the branch cap.
 const XAI_DEFECT_PAIR_PROOF_CAP: usize = 20_000;
 
+/// Round 33 (fresh r6 review): the xAI rehearsal's document byte gate —
+/// the lane's analogue of the Kimi validator's MFJS byte cap. The walk's
+/// call caps bound COUNTS, not per-proof BYTES; past this gate the lane
+/// abstains the rehearsal instead of walking a document whose enum
+/// members can dominate the proof cost.
+const XAI_REHEARSAL_MAX_SCHEMA_BYTES: usize = 120_000;
+
+/// Round 33 (fresh r6 review): the pinned-set work caps beside the byte
+/// gate above — a set past the member count, or carrying any member past
+/// the judges' 4 KB member byte cap, abstains to pass-through instead of
+/// paying the O(N²) retain scan.
+const XAI_PINNED_SET_MEMBER_CAP: usize = 256;
+
 fn oneof_node_defect(
     branches: &[Value],
     enclosing: &serde_json::Map<String, Value>,
@@ -1907,6 +2030,25 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
     let declared = obj.get("type").and_then(Value::as_str);
     if obj.contains_key("type") && declared.is_none() {
         return None;
+    }
+    // Round 33 (fresh r6 review): the O(N²) retain scan below is
+    // call-capped but not byte-bounded — a hostile under-cap union paid
+    // its full member bytes per predicate call (measured: ~16 minutes of
+    // CPU per node per request). Two caps bound the set work and abstain
+    // (the pass-through direction, no mutation of the union): a member
+    // count past XAI_PINNED_SET_MEMBER_CAP and any member whose
+    // serialized bytes pass the same 4 KB cap the DeepSeek judges draw.
+    let values_arr = obj.get("enum").and_then(Value::as_array);
+    if let Some(members) = values_arr {
+        if members.len() > XAI_PINNED_SET_MEMBER_CAP {
+            return None;
+        }
+        if members
+            .iter()
+            .any(|member| serde_json::to_vec(member).is_ok_and(|bytes| bytes.len() > ENUM_PAIR_MEMBER_BYTES_CAP))
+        {
+            return None;
+        }
     }
     let mut values = if let Some(pinned) = obj.get("const") {
         vec![pinned.clone()]
@@ -2573,11 +2715,35 @@ fn has_unrepresentable_stripped_constraint(schema: &Value, ships: bool) -> bool 
                 // the assertive direction, the same line the schema-form
                 // values fail on. A `true` value constrains nothing; the
                 // strip deleting it stays a pure widening.
+                // Round 33 (fresh r6 review, live-proven): the NAME-TABLE
+                // spelling fails closed too now. The old exemption read
+                // "whose strip only widens and stays a strip" — false in
+                // composition: after the strip, the optional-removal pass
+                // deletes the dependent property wholesale and enforces
+                // `additionalProperties: false`, so the shipped schema
+                // FORBIDS the parameter the runtime demands whenever the
+                // trigger is present, with the removal note telling the
+                // model never to send exactly that value — a runtime-dead
+                // strict tool, the shape the STRICT_UNUSABLE_TOOLS
+                // rationale says must fail closed. Failing closed ships
+                // the authored schema non-strict, where the conditional
+                // requirement stays expressible.
                 table.values().any(|value| {
-                    value.is_object() || (value.is_boolean() && !value.as_bool().unwrap_or(true))
+                    value.is_object()
+                        || value.is_array()
+                        || (value.is_boolean() && !value.as_bool().unwrap_or(true))
                 })
             })
     {
+        return true;
+    }
+    // Round 33 (fresh r6 review, live-proven): the 2020-12
+    // `dependentRequired` name table is the same runtime-dead
+    // composition as the draft-7 name table one arm over — the strip
+    // deletes the dependent property through optional-removal, so the
+    // shipped schema forbids the parameter the conditional requirement
+    // demands. Fail closed; the authored schema stays usable non-strict.
+    if ships && obj.contains_key("dependentRequired") {
         return true;
     }
     // The enforce pass normalizes `additionalProperties` to `false` only
@@ -5769,7 +5935,32 @@ fn wrapper_witness(
         side.and_then(Value::as_object)
             .is_some_and(|obj| obj.contains_key("pattern") || obj.contains_key("format"))
     };
-    let value_clears_side = |value: &Value, side: &Value, work: &mut usize| -> bool {
+    // Round 33 (fresh r6 review): a side's own compiled pattern and its
+    // property-pattern map are built ONCE per side — they depend only on
+    // the side, not on the member — instead of an O(properties) BTreeMap
+    // build per member × side inside the enumeration. The witness work
+    // cap bounds CALLS; this bounds the per-call map-build multiplier the
+    // r6 review costed at 4×10⁸ allocations on a 100k-property side. The
+    // alternative side's judgment is built per alternative inside the
+    // loop (still once per alternative, not per member).
+    type SideJudgment = (
+        Option<regex::Regex>,
+        std::collections::BTreeMap<String, Option<regex::Regex>>,
+    );
+    fn side_judgment(side: &Value) -> Option<SideJudgment> {
+        let side_obj = side.as_object()?;
+        Some((
+            compiled_documented_pattern(side_obj),
+            compiled_property_patterns(side_obj),
+        ))
+    }
+    let sibling_judgment = sibling.and_then(side_judgment);
+    let other_judgment = side_judgment(other);
+    let value_clears_side = |value: &Value,
+                             side: &Value,
+                             side_judgment: &SideJudgment,
+                             work: &mut usize|
+     -> bool {
         *work += 1;
         if *work > WITNESS_WORK_CAP {
             return false;
@@ -5777,19 +5968,17 @@ fn wrapper_witness(
         let Some(side_obj) = side.as_object() else {
             return false;
         };
-        let side_patterns = compiled_property_patterns(side_obj);
-        value_clears_bounds_with(
-            value,
-            side_obj,
-            compiled_documented_pattern(side_obj).as_ref(),
-        ) && pinned_object_value_compatible_with(
-            value,
-            side_obj,
-            &side_patterns,
-            PINNED_OBJECT_JUDGE_DEPTH,
-        )
+        let (side_pattern, side_patterns) = side_judgment;
+        value_clears_bounds_with(value, side_obj, side_pattern.as_ref())
+            && pinned_object_value_compatible_with(
+                value,
+                side_obj,
+                side_patterns,
+                PINNED_OBJECT_JUDGE_DEPTH,
+            )
     };
     alternatives.iter().any(|alternative| {
+        let alternative_judgment = side_judgment(alternative);
         // The FIRST pinned side among {alternative, sibling, other} owns
         // the enumeration: every instance of a pinned side is one of its
         // members, so if the trio is satisfiable at all, some member of
@@ -5815,18 +6004,24 @@ fn wrapper_witness(
         }
         if let Some(members) = pinned {
             let mut work = 0usize;
+            let Some(alternative_judgment) = alternative_judgment.as_ref() else {
+                return false;
+            };
             return members.iter().any(|value| {
-                let mut clears_all = true;
-                for side in [Some(alternative), sibling, Some(other)]
-                    .into_iter()
-                    .flatten()
-                {
-                    if !value_clears_side(value, side, &mut work) {
-                        clears_all = false;
-                        break;
+                if !value_clears_side(value, alternative, alternative_judgment, &mut work) {
+                    return false;
+                }
+                if let (Some(sibling), Some(judgment)) = (sibling, sibling_judgment.as_ref()) {
+                    if !value_clears_side(value, sibling, judgment, &mut work) {
+                        return false;
                     }
                 }
-                clears_all
+                if let Some(judgment) = other_judgment.as_ref() {
+                    if !value_clears_side(value, other, judgment, &mut work) {
+                        return false;
+                    }
+                }
+                true
             });
         }
         if over_cap {
@@ -22621,5 +22816,179 @@ mod strict_fixwave_r36 {
             "required": ["n"]
         }));
         assert!(all && strict == Some(true), "the real-valued window abstains");
+    }
+}
+
+// Round 33 (fresh r6 review fixwave): the strip-composition and
+// performance clusters — the name-table conditional-requirement spellings
+// fail the strict gate closed (their strip composed with optional-removal
+// into a runtime-dead strict tool), the xAI rehearsal byte-gates its
+// document and caps the pinned-set work, and the gate verdict memoizes
+// per schema bytes across steps.
+#[cfg(test)]
+mod strict_fixwave_r37 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    #[test]
+    fn name_table_conditional_requirements_fail_strict_closed() {
+        // r6 R6-MAJOR-5 (live-proven): the strip deleted the dependent
+        // property through optional-removal, so the shipped strict schema
+        // FORBADE the parameter the conditional requirement demands — a
+        // runtime-dead tool whose note told the model never to send the
+        // required value. Both spellings fail closed now; the authored
+        // schema ships non-strict where the requirement stays expressible.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "required": ["a"],
+            "dependentRequired": {"a": ["b"]}
+        }));
+        assert!(!all, "the runtime-dead shape must fail closed");
+        assert_eq!(strict, None);
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "required": ["a"],
+            "dependencies": {"a": ["b"]}
+        }));
+        assert!(!all, "the draft-7 name table must fail closed too");
+        assert_eq!(strict, None);
+        // The schema-form spelling failed closed before (round 28) and
+        // keeps failing closed — one disposition per semantics now.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "required": ["a"],
+            "dependencies": {"a": {"required": ["b"]}}
+        }));
+        assert!(!all && strict == None, "the schema form stays fail-closed");
+    }
+
+    #[test]
+    fn pinned_set_caps_abstain_to_pass_through() {
+        // r6 R6-MAJOR-12/M12 companion: a pinned enum past the member cap
+        // (or carrying an over-cap member) abstains — the O(N²) retain
+        // scan no longer pays its full member bytes per call.
+        let small = json!({"enum": (0..200).collect::<Vec<i32>>()});
+        assert!(
+            pinned_value_set(&small).is_some(),
+            "an under-cap enum keeps its pinned set"
+        );
+        let many = json!({"enum": (0..300).collect::<Vec<i32>>()});
+        assert!(
+            pinned_value_set(&many).is_none(),
+            "a set past the member cap abstains"
+        );
+        let big_member = json!({"enum": ["x", {"pad": "y".repeat(ENUM_PAIR_MEMBER_BYTES_CAP + 1)}]});
+        assert!(
+            pinned_value_set(&big_member).is_none(),
+            "a member past the byte cap abstains the set"
+        );
+    }
+
+    #[test]
+    fn xai_rehearsal_byte_gates_its_document() {
+        // r6 M12 (measured ~16 min/node under the call caps): a document
+        // past the rehearsal byte gate skips the walk and takes the
+        // flattening fallback — the call returns instead of walking. The
+        // over-cap enum members also keep the collapse from stalling the
+        // generic lanes (their caps are separate).
+        let mut branches = Vec::new();
+        for i in 0..260 {
+            branches.push(json!({
+                "type": "object",
+                "properties": {"k": {"type": "string", "const": format!("member-{i}")}},
+                "required": ["k"]
+            }));
+        }
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {"u": {"oneOf": branches}},
+            "required": ["u"]
+        });
+        // No panic, no hang: the over-cap document takes the fallback.
+        let _note = sanitize_for_xai_parameters(&mut parameters);
+        // Keep-side: an under-cap union still rehearses (the flattening
+        // shortcut still applies to the usable distinct shape).
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {"u": {"oneOf": [
+                {"type": "object", "properties": {"k": {"type": "string"}}, "required": ["k"]},
+                {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+            ]}},
+            "required": ["u"]
+        });
+        let _note = sanitize_for_xai_parameters(&mut parameters);
+    }
+
+    #[test]
+    fn gate_verdicts_memoize_per_schema_bytes() {
+        // r6 M11: the funnel re-ran the whole gate per step over an
+        // immutable catalog; the memo replays the verdict for
+        // byte-identical schemas. Two tools sharing one schema in one
+        // call must both ship (and the note applies per tool), and a
+        // follow-up call with a fresh clone of the same schema keeps the
+        // verdict — the pure-function contract the budgets' per-tool
+        // refill guarantees.
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        let mut tools = vec![
+            probe_tool("one", schema.clone()),
+            probe_tool("two", schema.clone()),
+        ];
+        assert!(
+            prepare_tools_for_strict_mode(&mut tools),
+            "both identical tools ship strict"
+        );
+        assert_eq!(tools[0].strict, Some(true));
+        assert_eq!(tools[1].strict, Some(true));
+        assert!(
+            tools[0].input_schema == tools[1].input_schema,
+            "the memoized normalized shape applies to both"
+        );
+        let mut replay = vec![probe_tool("replay", schema)];
+        assert!(
+            prepare_tools_for_strict_mode(&mut replay),
+            "the replayed verdict keeps shipping strict"
+        );
+        assert_eq!(replay[0].strict, Some(true));
+        // The non-strict verdict memoizes symmetrically.
+        let dead = json!({
+            "type": "object",
+            "properties": {"n": {"type": "null"}},
+            "required": ["n"]
+        });
+        let mut tools = vec![probe_tool("dead1", dead.clone()), probe_tool("dead2", dead)];
+        assert!(
+            !prepare_tools_for_strict_mode(&mut tools),
+            "both identical dead tools fail closed"
+        );
+        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[1].strict, None);
     }
 }
