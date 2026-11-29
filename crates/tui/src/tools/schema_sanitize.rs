@@ -8222,6 +8222,13 @@ fn sanitize_kimi_node(
                 if dead.len() == branches.len() {
                     return Err(KimiParameterSchemaError::ContradictoryParentUnion);
                 }
+                // Set membership, not iterator consumption: the first
+                // revision advanced a `Vec::into_iter` inside the closure, so
+                // every comparison consumed the next dead index — a dead
+                // branch at any position after 0 kept itself (and a mixed
+                // dead list both kept dead branches and dropped live ones).
+                // `dead` is ascending by construction (the loop pushes in
+                // enumeration order).
                 let dead_indices: std::collections::HashSet<usize> = dead.iter().copied().collect();
                 let mut index = 0usize;
                 branches.retain(|_branch| {
@@ -14505,6 +14512,58 @@ mod review_wave_tests {
             "the dead branch drops exactly; the surviving bare null union is \
              validator-legal (the shared singleton collapse already ran \
              before the drop)"
+        );
+    }
+
+    #[test]
+    fn untyped_parent_union_drops_a_dead_branch_at_a_later_position() {
+        // Round-10 follow-up: the drop bookkeeping must not depend on the
+        // dead branch's position — the first revision advanced an iterator
+        // inside the retain closure, so a dead branch after position 0 kept
+        // itself (a mixed dead list also dropped live siblings). The exact
+        // surviving form is `{anyOf:[{type:"null"}]}`.
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the dead branch at position 1 drops; the null branch stays live");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "null"}]})
+        );
+    }
+
+    #[test]
+    fn untyped_parent_union_drops_one_live_and_one_dead_branch_in_order() {
+        // Three branches, dead at positions 0 and 2: the surviving middle
+        // branch must be exactly what ships, and neither dead sibling may
+        // survive.
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]},
+                        {"type": "string"},
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the live middle branch survives the two dead siblings");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "string"}]}),
+            "the live middle branch survives alone (the shared singleton              collapse already ran before the drop, so the surviving bare              union ships — validator-legal)"
         );
     }
 
