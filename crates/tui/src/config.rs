@@ -3159,8 +3159,10 @@ pub struct Config {
     pub notes_path: Option<String>,
     pub memory_path: Option<String>,
     /// When true, set `tool_choice: "required"` and opt compatible function
-    /// schemas into DeepSeek beta strict mode. Schemas with root alternatives
-    /// stay non-strict to avoid changing optional/one-of tool semantics.
+    /// schemas into strict mode. Schemas with root alternatives stay
+    /// non-strict to avoid changing optional/one-of tool semantics, and a
+    /// tool that declares `strict: false` is exempt on every provider: it
+    /// keeps its declared schema and is never sent as strict.
     pub strict_tool_mode: Option<bool>,
     /// Additional user-owned system-prompt sources concatenated in declared
     /// order (#454). Paths are expanded via `expand_path` so `~` and env vars

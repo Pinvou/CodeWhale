@@ -2242,40 +2242,106 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         .filter(|tool| tool.strict == Some(false))
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
-    let mut dropped: Vec<String> = Vec::new();
-    let mut relaxed_gate_failures: Vec<String> = Vec::new();
-    for tool in &tools {
-        if tool.strict == Some(false) {
-            // P3-3b pin: the Moonshot wire drops a `strict: false` tool whose
-            // schema fails either relaxed gate (chat.rs
-            // `sanitize_moonshot_chat_tools`), so every relaxed-declared
-            // built-in must pass both — the local resource budgets and the
-            // object-root proof — or the catalog silently shrinks at runtime
-            // with no CI signal. Each failure names the tool.
+    // The Moonshot projection gates, parameterized by the surface under
+    // test so the read-only builders below run through exactly the same
+    // checks as the full catalog.
+    let projection_gates = |surface: &str, tools: &[crate::models::Tool]| {
+        let mut dropped: Vec<String> = Vec::new();
+        let mut relaxed_gate_failures: Vec<String> = Vec::new();
+        for tool in tools {
+            if tool.strict == Some(false) {
+                // P3-3b pin: the Moonshot wire drops a `strict: false` tool
+                // whose schema fails either relaxed gate (chat.rs
+                // `sanitize_moonshot_chat_tools`), so every relaxed-declared
+                // built-in must pass both — the local resource budgets and
+                // the object-root proof — or the catalog silently shrinks at
+                // runtime with no CI signal. Each failure names the tool.
+                if let Err(error) =
+                    crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
+                        &tool.input_schema,
+                    )
+                {
+                    relaxed_gate_failures.push(format!(
+                        "  {surface}/{}: relaxed resource budgets exceeded: {error}",
+                        tool.name
+                    ));
+                }
+                if !crate::client::moonshot_parameters_prove_object(&tool.input_schema) {
+                    relaxed_gate_failures.push(format!(
+                        "  {surface}/{}: schema does not prove a JSON object root",
+                        tool.name
+                    ));
+                }
+                continue;
+            }
+            let mut schema = tool.input_schema.clone();
             if let Err(error) =
-                crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
-                    &tool.input_schema,
-                )
+                crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut schema)
             {
-                relaxed_gate_failures.push(format!(
-                    "  {}: relaxed resource budgets exceeded: {error}",
-                    tool.name
-                ));
+                dropped.push(format!("  {surface}/{}: {error}", tool.name));
             }
-            if !crate::client::moonshot_parameters_prove_object(&tool.input_schema) {
-                relaxed_gate_failures.push(format!(
-                    "  {}: schema does not prove a JSON object root",
-                    tool.name
-                ));
-            }
-            continue;
         }
-        let mut schema = tool.input_schema.clone();
-        if let Err(error) = crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut schema)
-        {
-            dropped.push(format!("  {}: {error}", tool.name));
+        (dropped, relaxed_gate_failures)
+    };
+    let (mut dropped, mut relaxed_gate_failures) = projection_gates("full surface", &tools);
+
+    // Plan-mode and read-only production surfaces register DIFFERENT schemas
+    // under the same names (`TasksTool::read_only`, `BashTool::read_only`,
+    // `FileTool::read_only`), and production reaches them through
+    // `with_agent_tools_policy` / `with_agent_runtime_surface`. The oracle
+    // previously assembled only the full-surface variants, so a schema change
+    // on a read-only builder had no Moonshot-projection coverage (round-9
+    // review P2-8). Each read-only builder is assembled in isolation — its
+    // exact contribution stays pinned instead of blending into the chain —
+    // and runs through the same gates.
+    let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+    let mut read_only_task_names = Vec::new();
+    for (surface, read_only, expected_names) in [
+        (
+            "read-only file tools",
+            ToolRegistryBuilder::new().with_read_only_file_tools(),
+            None,
+        ),
+        (
+            "read-only shell tool",
+            ToolRegistryBuilder::new().with_read_only_shell_tool(),
+            None,
+        ),
+        (
+            "read-only task tools",
+            ToolRegistryBuilder::new().with_runtime_read_only_task_tools(),
+            Some(&["automation", "github", "send_later", "tasks"]),
+        ),
+    ] {
+        let surface_tools = read_only.build(context.clone()).to_api_tools();
+        let mut names = surface_tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert!(
+            !names.is_empty(),
+            "{surface}: the builder must contribute model-visible tools"
+        );
+        if let Some(expected) = expected_names {
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(
+                names, expected,
+                "{surface}: the builder must contribute exactly its tools"
+            );
+            read_only_task_names = names.clone();
         }
+        let (surface_dropped, surface_relaxed) = projection_gates(surface, &surface_tools);
+        dropped.extend(surface_dropped);
+        relaxed_gate_failures.extend(surface_relaxed);
     }
+    assert!(
+        read_only_task_names
+            .iter()
+            .all(|name| registry.contains(name)),
+        "the read-only task tools replace their full-surface namesakes in production"
+    );
     assert!(
         dropped.is_empty(),
         "built-ins the Moonshot projection drops (declare `strict: false` on the ToolSpec or make the schema MFJS-compatible):\n{}",
@@ -2286,6 +2352,63 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         "`strict: false` built-ins the Moonshot wire would drop (fix the schema budgets/object root or return the tool to the strict lane):\n{}",
         relaxed_gate_failures.join("\n")
     );
+
+    // The production composites may only register tools this oracle has
+    // gated: every model-visible tool of the read-policy agent surface and
+    // of `with_agent_runtime_surface` must appear in the catalog above with
+    // an identical schema and strict declaration, so a builder added to a
+    // composite can never bypass coverage.
+    let todo_list =
+        std::sync::Arc::new(tokio::sync::Mutex::new(crate::tools::todo::TodoList::new()));
+    let plan_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::tools::plan::PlanState::default(),
+    ));
+    for (surface, composite) in [
+        (
+            "with_agent_tools_policy(ReadOnly)",
+            ToolRegistryBuilder::new()
+                .with_agent_tools_policy(crate::worker_profile::ShellPolicy::ReadOnly),
+        ),
+        (
+            "with_agent_runtime_surface",
+            ToolRegistryBuilder::new().with_agent_runtime_surface(
+                None,
+                "kimi-k3".to_string(),
+                crate::tools::registry::AgentToolSurfaceOptions::new(
+                    crate::worker_profile::ShellPolicy::ReadOnly,
+                ),
+                todo_list,
+                plan_state,
+            ),
+        ),
+    ] {
+        for tool in composite
+            .build(crate::tools::spec::ToolContext::new(
+                tmp.path().to_path_buf(),
+            ))
+            .to_api_tools()
+        {
+            let gated = tools
+                .iter()
+                .find(|candidate| candidate.name == tool.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{surface} registers `{}`, which the oracle catalog does not gate",
+                        tool.name
+                    )
+                });
+            assert_eq!(
+                gated.input_schema, tool.input_schema,
+                "{surface}: `{}` must reach the model with the gated schema",
+                tool.name
+            );
+            assert_eq!(
+                gated.strict, tool.strict,
+                "{surface}: `{}` must keep the gated strict declaration",
+                tool.name
+            );
+        }
+    }
     // P3-4 pin: the relaxed lane is EXACTLY the set of builder-registered
     // built-ins that declare `strict: false`. The previous 9-name allowlist
     // plus a `>= 15` count left the remaining relaxed tools protected only
