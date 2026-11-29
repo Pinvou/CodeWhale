@@ -3326,7 +3326,9 @@ pub struct Config {
     /// alternatives, required nullables (`nullable` / null-type union
     /// branches), or tools whose runtime demands schema-optional parameters
     /// (`update_goal`, `send_later`, `agents/message`, `agents/followup`,
-    /// `agent`, `Web`) — stay non-strict: they keep their original schema.
+    /// `agent`, `Web`) — stay non-strict: they keep their original schema,
+    /// and a tool that declares `strict: false` is exempt on every
+    /// provider: it keeps its declared schema and is never sent as strict.
     /// `tool_choice` is to follow the route gate on the parent turn
     /// surface, not per-tool outcomes: it stays `required` on an in-scope
     /// route even when some tools fail closed, and falls back to `auto`

@@ -3798,6 +3798,54 @@ mod tests {
     }
 
     #[test]
+    fn overdepth_guard_bites_on_content_the_walks_actually_visit() {
+        // Round-9 review P2-8: the pointer-table fixture above nests its
+        // deep content under `default`, which no walk visits, so removing
+        // the depth guard left it green. This fixture puts the depth on the
+        // visited path (`anyOf` arms) and ends in a node each walk rewrites.
+        // The legal-depth control proves the walks really do rewrite it, so
+        // "unchanged" for the over-depth twin can only mean the guard fired.
+        let chain = |levels: usize| {
+            let mut node = json!({
+                "type": "string",
+                "anyOf": [{"type": "string"}, {"type": "integer"}]
+            });
+            for _ in 0..levels {
+                node = json!({"anyOf": [node]});
+            }
+            node
+        };
+        for (name, entry) in [
+            ("generic", sanitize as fn(&mut Value)),
+            ("strict", sanitize_for_strict as fn(&mut Value)),
+        ] {
+            let mut control = chain(8);
+            entry(&mut control);
+            assert_ne!(
+                control,
+                chain(8),
+                "{name}: the control shape must be rewritten when visited"
+            );
+            let mut over = chain(MFJS_MAX_STRUCTURAL_DEPTH + 1);
+            assert!(!schema_within_structural_depth_limit(&over));
+            let before = over.clone();
+            entry(&mut over);
+            assert_eq!(over, before, "{name}: overdepth input stays unchanged");
+        }
+        let mut control = chain(8);
+        sanitize_for_kimi(&mut control).expect("legal depth sanitizes");
+        assert_ne!(
+            control,
+            chain(8),
+            "kimi: the control shape must be rewritten when visited"
+        );
+        let mut over = chain(MFJS_MAX_STRUCTURAL_DEPTH + 1);
+        let before = over.clone();
+        sanitize_for_kimi(&mut over).expect("overdepth input takes the guard's silent Ok path");
+        assert_eq!(over, before, "kimi: overdepth input stays unchanged");
+    }
+
+    #[test]
     fn branch_with_local_properties_keeps_strictly_local_required_resolution() {
         // A branch declaring its own `properties` (the self-contained
         // alternative shape) resolves `required` locally exactly as before:
@@ -8430,6 +8478,17 @@ fn sanitize_kimi_parameters_candidate(
         return Err(KimiParameterSchemaError::RootMustBeObject);
     }
 
+    // Annotations go first. Every structural pass below judges or merges
+    // around a node's siblings: the union-node whitelist in
+    // `normalize_kimi_compatibility` refused a retained union that carried a
+    // `title`, and the nullable/single-branch collapses merge a branch's
+    // keys into its parent — so an annotation reaching those passes dropped
+    // every Python-SDK/Pydantic tool with an optional or union parameter,
+    // whose generated schemas stamp `title` on every node (round-9 review
+    // P1-1). Only annotations are removed: bounds and dependent keywords are
+    // real constraints, so they remain for validation to reject rather than
+    // being stripped into a wider schema.
+    strip_mfjs_advisory_keywords(parameters);
     inline_internal_kimi_root_ref(parameters)?;
     // Root composition is not rejected here: `normalize_kimi_compatibility`
     // first collapses exact singleton unions onto their branch (an
@@ -8439,11 +8498,6 @@ fn sanitize_kimi_parameters_candidate(
     // 4689524141).
     normalize_kimi_compatibility(parameters, true)?;
     sanitize_for_kimi(parameters)?;
-
-    // Only annotations are removed. Bounds and dependent keywords are real
-    // constraints, so they remain for validation to reject rather than being
-    // stripped into a wider schema.
-    strip_mfjs_advisory_keywords(parameters);
     remove_empty_mfjs_items_schemas(parameters);
 
     let Some(root) = parameters.as_object_mut() else {
@@ -8502,10 +8556,16 @@ fn contains_dependent_keywords(schema: &Value) -> bool {
 /// `default`, `enum`, or `const`.
 ///
 /// The traversal matches `remove_empty_mfjs_items_schemas`: property values,
-/// `$defs` entries, `anyOf` branches, object-form `additionalProperties`, and
-/// `items` are the schema-value positions. `oneOf`/`allOf` need no visit:
-/// this runs after `normalize_kimi_compatibility`, which has already
-/// converted or rejected every such node.
+/// `$defs` entries, `anyOf`/`oneOf`/`allOf` branches, object-form
+/// `additionalProperties`, and `items` are the schema-value positions.
+/// `oneOf`/`allOf` branches are visited because this runs before
+/// `normalize_kimi_compatibility`, whose nullable and single-branch
+/// collapses merge such a branch's keys into its parent: an annotation
+/// inside the branch would otherwise survive the merge to the validator.
+/// Schema values under keywords MFJS rejects outright (`contains`,
+/// `prefixItems`, `patternProperties`, `not`, `if`/`then`/`else`,
+/// `propertyNames`, `unevaluatedProperties`, `unevaluatedItems`) need no
+/// visit: the keyword itself fails closed at validation.
 fn strip_mfjs_advisory_keywords(value: &mut Value) {
     const ADVISORY_KEYWORDS: [&str; 3] = ["title", "$comment", "$id"];
     let Some(obj) = value.as_object_mut() else {
@@ -8521,9 +8581,11 @@ fn strip_mfjs_advisory_keywords(value: &mut Value) {
             strip_mfjs_advisory_keywords(child);
         }
     }
-    if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
-        for branch in branches.iter_mut() {
-            strip_mfjs_advisory_keywords(branch);
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = obj.get_mut(keyword).and_then(Value::as_array_mut) {
+            for branch in branches.iter_mut() {
+                strip_mfjs_advisory_keywords(branch);
+            }
         }
     }
     if let Some(additional) = obj.get_mut("additionalProperties")
@@ -8780,7 +8842,7 @@ fn normalize_kimi_compatibility(
         // shipped exactly this distributed form by flattening first).
         // Instance data nothing admits stays on the node for the sibling
         // whitelist to reject, exactly as before (fail-closed).
-        distribute_kimi_union_instance_data(obj);
+        distribute_kimi_union_instance_data(obj)?;
         if obj.keys().any(|key| {
             !matches!(key.as_str(), "anyOf" | "type" | "description")
                 && !(is_root && key == "$defs")
@@ -8805,24 +8867,50 @@ fn normalize_kimi_compatibility(
 /// branches, and unprovable type forms cannot take the distribution and
 /// stay as-is; if that leaves any value or key undistributed, the key stays
 /// on the node for the union-sibling whitelist to reject — the same
-/// fail-closed outcome as before this helper existed (round-7 review).
-fn distribute_kimi_union_instance_data(obj: &mut serde_json::Map<String, Value>) {
-    if let Some(value) = obj.get("default").cloned() {
-        let branches = obj.get_mut("anyOf").and_then(Value::as_array_mut);
-        if let Some(branches) = branches
-            && distribute_single_instance_value(branches, "default", &value)
-        {
-            obj.remove("default");
-        }
+/// fail-closed outcome as before this helper existed (round-7 review). An
+/// arm that pins its own instances (`enum`/`const`) admits exactly its
+/// members (round-9 review P2-1).
+///
+/// Fails with `ResourceLimitExceeded` as soon as the distributed form is
+/// provably over a validator budget: more branches than the union limit, or
+/// more enum members than the document-wide total. `validate_mfjs_parameters`
+/// rejects exactly those documents, so the verdict is unchanged and only the
+/// work is saved — the enum pass used to materialise `values × arms` before
+/// any budget could object, seconds of CPU for a 31 KB schema and quadratic
+/// from there (round-9 review P1-2).
+fn distribute_kimi_union_instance_data(
+    obj: &mut serde_json::Map<String, Value>,
+) -> Result<(), KimiParameterSchemaError> {
+    let node_default = obj.get("default").cloned();
+    let node_enum = obj.get("enum").and_then(Value::as_array).cloned();
+    if node_enum
+        .as_ref()
+        .is_some_and(|values| values.len() > MFJS_MAX_TOTAL_ENUM_VALUES)
+    {
+        // Every value lands on at least one surviving branch, so the
+        // distributed form carries at least this many enum members.
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
-    if let Some(Value::Array(values)) = obj.get("enum").cloned() {
-        let branches = obj.get_mut("anyOf").and_then(Value::as_array_mut);
-        if let Some(branches) = branches
-            && distribute_enum_across_branches(branches, &values)
-        {
-            obj.remove("enum");
-        }
+    // The caller has already established a non-empty `anyOf` array.
+    let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
+    let default_distributed = node_default
+        .is_some_and(|value| distribute_single_instance_value(branches, "default", &value));
+    let enum_distributed = match node_enum {
+        Some(values) => distribute_enum_across_branches(branches, &values)?,
+        None => false,
+    };
+    if default_distributed {
+        obj.remove("default");
+    }
+    if enum_distributed {
+        obj.remove("enum");
+    }
+    Ok(())
 }
 
 /// Whether one branch provably admits an instance value for distribution.
@@ -8830,14 +8918,25 @@ fn branch_admits_instance(branch: &Value, value: &Value) -> bool {
     let Some(branch_obj) = branch.as_object() else {
         return false;
     };
-    if branch_obj.contains_key("const")
-        || branch_obj.contains_key("enum")
-        || branch_obj.contains_key("$ref")
+    if branch_obj.contains_key("$ref")
         || branch_obj.contains_key("anyOf")
         || branch_obj.contains_key("oneOf")
         || branch_obj.contains_key("allOf")
     {
         return false;
+    }
+    // An arm that already pins its instances admits exactly its members:
+    // `Optional[Literal["a"]] = "a"` and `z.enum([...]).nullable().default(x)`
+    // ship as `anyOf:[{type,enum,default},{type:null}]` — the wire form base
+    // flattened them into — instead of being dropped with the default
+    // stranded on the node.
+    if let Some(members) = branch_obj.get("enum").and_then(Value::as_array) {
+        return members
+            .iter()
+            .any(|member| schema_value_equal(member, value));
+    }
+    if let Some(constant) = branch_obj.get("const") {
+        return schema_value_equal(constant, value);
     }
     match branch_obj.get("type") {
         None => true,
@@ -8852,59 +8951,98 @@ fn branch_admits_instance(branch: &Value, value: &Value) -> bool {
 }
 
 /// Annotate every admitting branch with one instance-data value. Returns
-/// whether at least one branch admitted it.
+/// whether at least one branch admitted it. An arm that declares its own
+/// `default` keeps it: both are annotations, and the arm's is the more
+/// specific declaration.
 fn distribute_single_instance_value(branches: &mut [Value], key: &str, value: &Value) -> bool {
     let mut distributed = false;
     for branch in branches.iter_mut() {
         if branch_admits_instance(branch, value)
             && let Some(branch_obj) = branch.as_object_mut()
         {
-            branch_obj.insert(key.to_string(), value.clone());
+            branch_obj
+                .entry(key.to_string())
+                .or_insert_with(|| value.clone());
             distributed = true;
         }
     }
     distributed
 }
 
+/// Ceiling for the enum-arm membership scans of one enum distribution:
+/// `values × arm members` comparisons, judged up front. Past it the node
+/// keeps its `enum` and fails the union-sibling whitelist, exactly the
+/// outcome such a document had before enum arms were admitted.
+const KIMI_MAX_ENUM_ARM_COMPARISONS: usize = 100_000;
+
 /// Distribute a node-level `enum` across the branches: each admitting
 /// branch carries the values its type admits, and a branch admitting no
 /// value is dropped exactly. Returns whether every value was admitted by at
 /// least one surviving branch and at least one branch survives.
-fn distribute_enum_across_branches(branches: &mut Vec<Value>, values: &[Value]) -> bool {
-    let mut per_branch: Vec<Option<Vec<Value>>> = Vec::with_capacity(branches.len());
-    for _ in branches.iter() {
-        per_branch.push(None);
+///
+/// Admission is recorded as value indices first and cloned only once the
+/// whole pass has stayed inside [`MFJS_MAX_TOTAL_ENUM_VALUES`], so the
+/// product of values and arms is never materialised for a document the
+/// validator rejects anyway.
+fn distribute_enum_across_branches(
+    branches: &mut Vec<Value>,
+    values: &[Value],
+) -> Result<bool, KimiParameterSchemaError> {
+    // Enum arms are scanned per value; bound that product up front instead
+    // of discovering it inside the loop.
+    let arm_members: usize = branches
+        .iter()
+        .filter_map(|branch| branch.get("enum").and_then(Value::as_array))
+        .map(Vec::len)
+        .sum();
+    if values.len().saturating_mul(arm_members) > KIMI_MAX_ENUM_ARM_COMPARISONS {
+        return Ok(false);
     }
-    for value in values {
-        let mut admitted = false;
+    // `admitted[index]` lists the indices of `values` that branch `index`
+    // admits, so each value is cloned at most once per admitting branch.
+    let mut admitted: Vec<Vec<usize>> = vec![Vec::new(); branches.len()];
+    let mut admitted_total = 0usize;
+    for (value_index, value) in values.iter().enumerate() {
+        let mut value_admitted = false;
         for (index, branch) in branches.iter().enumerate() {
             if branch_admits_instance(branch, value) {
-                admitted = true;
-                per_branch[index]
-                    .get_or_insert_with(Vec::new)
-                    .push(value.clone());
+                value_admitted = true;
+                admitted_total += 1;
+                if admitted_total > MFJS_MAX_TOTAL_ENUM_VALUES {
+                    return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+                }
+                admitted[index].push(value_index);
             }
         }
-        if !admitted {
-            return false;
+        if !value_admitted {
+            return Ok(false);
         }
     }
     let mut kept = Vec::new();
-    for (branch, subset) in branches.drain(..).zip(per_branch) {
-        if let Some(values) = subset {
-            let mut branch_obj = match branch.as_object() {
-                Some(branch_obj) => branch_obj.clone(),
-                None => return false,
-            };
-            branch_obj.insert("enum".to_string(), Value::Array(values));
-            kept.push(Value::Object(branch_obj));
+    for (branch, subset) in branches.iter().zip(admitted) {
+        if subset.is_empty() {
+            continue;
         }
+        let Some(branch_obj) = branch.as_object() else {
+            return Ok(false);
+        };
+        let mut branch_obj = branch_obj.clone();
+        branch_obj.insert(
+            "enum".to_string(),
+            Value::Array(
+                subset
+                    .into_iter()
+                    .map(|index| values[index].clone())
+                    .collect(),
+            ),
+        );
+        kept.push(Value::Object(branch_obj));
     }
     if kept.is_empty() {
-        return false;
+        return Ok(false);
     }
     *branches = kept;
-    true
+    Ok(true)
 }
 
 fn normalize_kimi_child_schemas(schema: &mut Value) -> Result<(), KimiParameterSchemaError> {
@@ -9135,7 +9273,10 @@ impl<'a> MfjsValidationState<'a> {
                 .as_object()
                 .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
             for (name, definition) in definitions {
-                if name.is_empty() || name.contains('/') {
+                if name.is_empty()
+                    || name.contains('/')
+                    || !mfjs_definition_keys_are_addressable(definition)
+                {
                     return Err(KimiParameterSchemaError::InvalidKeywordValue);
                 }
                 self.validate_schema(definition, false, false, 0, structural_depth + 1)?;
@@ -9393,6 +9534,23 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
         .filter(|target| target.is_object())
 }
 
+/// walle's `validateNoSlashInKeys`: inside a `$defs` entry, every object
+/// key at any nesting — through object values and array elements, literal
+/// instance data included — must be slash-free, because a JSON Pointer
+/// segment cannot address a key that carries `/`. The entry budget has
+/// already bounded the depth, so the recursion is stack-safe. Checking only
+/// the entry's own keys let a definition-local property such as
+/// `"text/html"` ship on a document the server rejects (round-9 review).
+fn mfjs_definition_keys_are_addressable(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj
+            .iter()
+            .all(|(key, child)| !key.contains('/') && mfjs_definition_keys_are_addressable(child)),
+        Value::Array(items) => items.iter().all(mfjs_definition_keys_are_addressable),
+        _ => true,
+    }
+}
+
 /// Termination is a pure function of the node: the walk only descends into
 /// schemas a finite instance is actually forced through (required object
 /// properties, arrays with a positive `minItems`), so an untainted verdict
@@ -9419,6 +9577,17 @@ fn mfjs_schema_can_terminate(
     if structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
+    // Every call is charged, reference hops and memo hits included. The
+    // memo makes a state's subtree cost once; what it did not bound was the
+    // fan-out in front of it — a re-walked node with hundreds of `$ref`
+    // children spent one uncharged hop per child per visit, so a ~20 KB
+    // document ran millions of calls against a 100,000 budget (round-9
+    // review P2-2). Each per-branch `visiting_refs` clone precedes exactly
+    // one charged call, so charging calls bounds the clones too.
+    state.work += 1;
+    if state.work > MFJS_MAX_EXPANDED_STATES {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     let obj = schema
         .as_object()
         .ok_or(KimiParameterSchemaError::InvalidSchemaNode)?;
@@ -9439,10 +9608,6 @@ fn mfjs_schema_can_terminate(
     let key = (schema as *const Value as usize, structural_depth);
     if let Some(cached) = state.memo.get(&key) {
         return Ok(*cached);
-    }
-    state.work += 1;
-    if state.work > MFJS_MAX_EXPANDED_STATES {
-        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
 
     let guards_before = state.cycle_guard_hits;
@@ -9561,6 +9726,14 @@ fn validate_mfjs_expanded_depth(
     if property_depth > MFJS_MAX_OBJECT_DEPTH || structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
+    // Charged on entry, before the reference arm: like the termination walk,
+    // an uncharged hop per `$ref` child let a re-walked node spend an
+    // unbounded number of calls in front of the budget (round-9 review
+    // P2-2).
+    state.work += 1;
+    if state.work > MFJS_MAX_EXPANDED_STATES {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     let obj = schema
         .as_object()
         .ok_or(KimiParameterSchemaError::InvalidSchemaNode)?;
@@ -9594,10 +9767,6 @@ fn validate_mfjs_expanded_depth(
     );
     if !state.completed.insert(state_key) {
         return Ok(());
-    }
-    state.work += 1;
-    if state.work > MFJS_MAX_EXPANDED_STATES {
-        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
 
     let guards_before = state.cycle_guard_hits;
@@ -12966,6 +13135,468 @@ mod r7_instance_data_pins {
             ]}),
             "the null default rides the admitting null branch"
         );
+    }
+
+    /// The production pipeline for a registry tool: the shared registry
+    /// normalization every provider lane applies, then the Moonshot strict
+    /// projection. Returns the schema that would reach the wire.
+    fn strict_lane(mut schema: Value) -> Result<Value, KimiParameterSchemaError> {
+        sanitize(&mut schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut schema);
+        sanitize_for_kimi_parameters(&mut schema).map(|()| schema)
+    }
+
+    // Round-9 review P1-1: generated schemas stamp `title` on every node,
+    // and the union-node whitelist ran before the annotation strip — so
+    // every Python-SDK/Pydantic tool with an optional or union parameter was
+    // dropped with `InvalidKeywordValue` while the hand-written round-7
+    // fixtures (no `title`) stayed green. The fixtures below are the shapes
+    // the generators really emit.
+    #[test]
+    fn kimi_lane_ships_pydantic_v2_optional_and_union_properties() {
+        // Pydantic v2 `model_json_schema()` for
+        // `class Args(BaseModel): path: str; limit: int | None = None;
+        //  items: list[str] | None = None`.
+        let wire = strict_lane(json!({
+            "properties": {
+                "path": {"type": "string", "title": "Path"},
+                "limit": {
+                    "anyOf": [{"type": "integer"}, {"type": "null"}],
+                    "default": null,
+                    "title": "Limit"
+                },
+                "items": {
+                    "anyOf": [
+                        {"items": {"type": "string"}, "type": "array"},
+                        {"type": "null"}
+                    ],
+                    "default": null,
+                    "title": "Items"
+                }
+            },
+            "required": ["path"],
+            "title": "Args",
+            "type": "object"
+        }))
+        .expect("a Pydantic args model must ship");
+        assert_eq!(
+            wire,
+            json!({
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"anyOf": [
+                        {"type": "integer"},
+                        {"type": "null", "default": null}
+                    ]},
+                    "items": {"anyOf": [
+                        {"items": {"type": "string"}, "type": "array"},
+                        {"type": "null", "default": null}
+                    ]}
+                },
+                "required": ["path"],
+                "type": "object"
+            }),
+            "annotations are gone and each null default rides the null branch"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_strips_annotations_inside_oneof_branches_before_the_collapse() {
+        // The nullable collapse merges a branch's keys into its parent, so
+        // the strip has to reach `oneOf`/`allOf` branches too.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"mode": {
+                "oneOf": [{"type": "string", "title": "Mode"}, {"type": "null"}],
+                "title": "Mode"
+            }}
+        });
+        sanitize_for_kimi_parameters(&mut schema).expect("an annotated nullable union ships");
+        assert_eq!(
+            schema["properties"]["mode"],
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+            "the annotation inside the branch must not survive to the validator"
+        );
+    }
+
+    // Round-9 review P2-1: an arm that pins its own instances never admitted
+    // them, so the node-level default stayed beside the union and the
+    // whitelist dropped the tool. Base shipped all of these shapes.
+    #[test]
+    fn kimi_lane_lets_enum_and_const_arms_admit_their_own_members() {
+        let enum_arm = json!({
+            "anyOf": [{"type": "string", "enum": ["fast", "slow"]}, {"type": "null"}],
+            "default": "fast"
+        });
+        // Pydantic v2 for `Optional[Literal["a"]] = "a"`.
+        let const_arm = json!({
+            "anyOf": [{"type": "string", "const": "a"}, {"type": "null"}],
+            "default": "a"
+        });
+        let shipped_const = json!({"anyOf": [
+            {"type": "string", "enum": ["a"], "default": "a"},
+            {"type": "null"}
+        ]});
+        for (label, schema, expected) in [
+            (
+                "zod enum",
+                json!({"type": "object", "properties": {"mode": enum_arm.clone()}}),
+                json!({"type": "object", "properties": {"mode": {"anyOf": [
+                    {"type": "string", "enum": ["fast", "slow"], "default": "fast"},
+                    {"type": "null"}
+                ]}}}),
+            ),
+            (
+                "pydantic literal",
+                json!({"type": "object", "properties": {"mode": const_arm.clone()}}),
+                json!({"type": "object", "properties": {"mode": shipped_const.clone()}}),
+            ),
+            (
+                "nested under items",
+                json!({"type": "object", "properties": {
+                    "modes": {"type": "array", "items": const_arm.clone()}
+                }}),
+                json!({"type": "object", "properties": {
+                    "modes": {"type": "array", "items": shipped_const.clone()}
+                }}),
+            ),
+            (
+                "typed parent",
+                json!({"type": "object", "properties": {"mode": {
+                    "type": "string",
+                    "anyOf": [{"enum": ["a"]}, {"enum": ["b"]}],
+                    "default": "a"
+                }}}),
+                json!({"type": "object", "properties": {"mode": {"anyOf": [
+                    {"type": "string", "enum": ["a"], "default": "a"},
+                    {"type": "string", "enum": ["b"]}
+                ]}}}),
+            ),
+            // An arm's own `default` is the more specific declaration and
+            // is kept; the node-level one still leaves the node.
+            (
+                "arm keeps its own default",
+                json!({"type": "object", "properties": {"mode": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["fast", "slow"], "default": "slow"},
+                        {"type": "null"}
+                    ],
+                    "default": "fast"
+                }}}),
+                json!({"type": "object", "properties": {"mode": {"anyOf": [
+                    {"type": "string", "enum": ["fast", "slow"], "default": "slow"},
+                    {"type": "null"}
+                ]}}}),
+            ),
+        ] {
+            let wire = strict_lane(schema).unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(wire, expected, "{label}");
+        }
+    }
+
+    // Round-9 review P1-2: the enum pass cloned `values × arms` in full
+    // before any budget could object — 3 s of CPU for a 31 KB schema and
+    // quadratic from there — although every verdict was
+    // `ResourceLimitExceeded`.
+    #[test]
+    fn kimi_lane_bounds_enum_distribution_before_materialising_the_product() {
+        let union = |arms: usize, values: usize| {
+            let branches = (0..arms).map(|_| json!({})).collect::<Vec<_>>();
+            let enum_values = (0..values).map(|value| json!(value)).collect::<Vec<_>>();
+            json!({
+                "type": "object",
+                "properties": {"x": {"anyOf": branches, "enum": enum_values}}
+            })
+        };
+        let started = std::time::Instant::now();
+        for (label, mut schema) in [
+            ("4,000 type-less arms", union(4_000, 4_000)),
+            ("1,001 values", union(2_000, 1_001)),
+            ("501 arms", union(501, 2)),
+            ("1,500 admitted members", union(500, 3)),
+        ] {
+            let error = sanitize_for_kimi_parameters(&mut schema).expect_err(label);
+            assert_eq!(
+                error,
+                KimiParameterSchemaError::ResourceLimitExceeded,
+                "{label}"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the rejection must not build the product first"
+        );
+        // The budget counts admitted members, not the raw product: 600
+        // values over two typed branches stay inside it and ship.
+        let typed_values: Vec<Value> = (0..300)
+            .map(|n| json!(format!("v{n}")))
+            .chain((0..300).map(|n| json!(n)))
+            .collect();
+        let mut typed = json!({
+            "type": "object",
+            "properties": {"x": {
+                "anyOf": [{"type": "string"}, {"type": "integer"}],
+                "enum": typed_values
+            }}
+        });
+        sanitize_for_kimi_parameters(&mut typed)
+            .expect("a product over the budget whose admitted total is not must still ship");
+        assert_eq!(
+            typed["properties"]["x"]["anyOf"][0]["enum"]
+                .as_array()
+                .map(Vec::len),
+            Some(300)
+        );
+        assert_eq!(
+            typed["properties"]["x"]["anyOf"][1]["enum"]
+                .as_array()
+                .map(Vec::len),
+            Some(300)
+        );
+        // A past-ceiling enum-arm scan keeps the node-level `enum`, so the
+        // union-sibling whitelist rejects exactly as before enum arms were
+        // admitted.
+        let arm_members: Vec<Value> = (0..200).map(|n| json!(format!("s{n}"))).collect();
+        let node_values: Vec<Value> = (0..600).map(|n| json!(n)).collect();
+        let mut wide_arms = json!({
+            "type": "object",
+            "properties": {"x": {
+                "anyOf": [{"type": "string", "enum": arm_members}, {"type": "integer"}],
+                "enum": node_values
+            }}
+        });
+        let error = sanitize_for_kimi_parameters(&mut wide_arms)
+            .expect_err("a 120,000-comparison membership scan declines instead of running");
+        assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    // Round-9 review P2-2: both walks returned from the `$ref` arm before
+    // the counter, so a re-walked node with a wide `$ref` fan-out spent an
+    // unbounded number of uncharged calls in front of the 100,000 budget —
+    // millions of calls, seconds of CPU, on a document that then shipped.
+    // Each shape below ships at head in seconds; charging every call has to
+    // reject it fast instead.
+    #[test]
+    fn mfjs_walks_charge_every_call_so_a_tainted_ref_fan_out_is_bounded() {
+        const LEVELS: usize = 13;
+        const FAN_OUT: usize = 300;
+        let hub_properties = |back: Option<&str>| {
+            let mut properties = serde_json::Map::new();
+            for index in 0..FAN_OUT {
+                properties.insert(format!("p{index}"), json!({"$ref": "#/$defs/T"}));
+            }
+            if let Some(back) = back {
+                properties.insert("back".to_string(), json!({"$ref": back}));
+            }
+            properties
+        };
+        let levels = |last_target: &str, required: bool| {
+            (0..LEVELS)
+                .map(|level| {
+                    let target = if level + 1 == LEVELS {
+                        last_target.to_string()
+                    } else {
+                        format!("#/$defs/L{}", level + 1)
+                    };
+                    let mut node = json!({
+                        "type": "object",
+                        "properties": {"p": {"$ref": target}, "q": {"$ref": target}}
+                    });
+                    if required {
+                        node["required"] = json!(["p", "q"]);
+                    }
+                    (format!("L{level}"), node)
+                })
+                .collect::<serde_json::Map<String, Value>>()
+        };
+
+        // Termination walk: the diamond runs through REQUIRED properties,
+        // and the hub's first `anyOf` arm re-enters the active `L0`, so the
+        // cycle guard taints every state on every path and none memoizes.
+        let mut termination = levels("#/$defs/H", true);
+        termination.insert("T".into(), json!({"type": "string"}));
+        let mut required = Vec::new();
+        for index in 0..FAN_OUT {
+            required.push(json!(format!("p{index}")));
+        }
+        let fan_out = hub_properties(None);
+        termination.insert(
+            "H".into(),
+            json!({
+                "anyOf": [
+                    {"$ref": "#/$defs/L0"},
+                    {"type": "object", "required": required, "properties": fan_out}
+                ]
+            }),
+        );
+        let termination_doc = json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/L0"}, "h": {"$ref": "#/$defs/H"}},
+            "$defs": Value::Object(termination)
+        });
+
+        // Expanded walk: every property is optional, so the termination
+        // walk is trivial; the hub's `back` property re-enters the active
+        // `L0` and taints the same diamond for this walk.
+        let mut expanded = levels("#/$defs/H", false);
+        expanded.insert("T".into(), json!({"type": "string"}));
+        let fan_out_with_back = hub_properties(Some("#/$defs/L0"));
+        expanded.insert(
+            "H".into(),
+            json!({"type": "object", "properties": fan_out_with_back}),
+        );
+        let expanded_doc = json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/L0"}, "h": {"$ref": "#/$defs/H"}},
+            "$defs": Value::Object(expanded)
+        });
+
+        for (label, document) in [("termination", termination_doc), ("expanded", expanded_doc)] {
+            assert!(
+                schema_within_mfjs_local_budgets(&document),
+                "{label}: the fixture must stay inside the entry budgets"
+            );
+            let started = std::time::Instant::now();
+            let error = validate_mfjs_parameters(&document).expect_err(&format!(
+                "{label}: a multi-million-call document is over the walk budget"
+            ));
+            assert_eq!(
+                error,
+                KimiParameterSchemaError::ResourceLimitExceeded,
+                "{label}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{label}: the budget must cut the walk off, not run it out"
+            );
+        }
+    }
+
+    // Round-9 review P2-8: deleting `contains_dependent_keywords` and its
+    // call left the whole suite green.
+    #[test]
+    fn kimi_lane_rejects_dependent_keywords_wherever_they_appear() {
+        for (label, node) in [
+            (
+                "on a property",
+                json!({
+                    "type": "object",
+                    "properties": {"outer": {
+                        "type": "object",
+                        "dependentRequired": {"a": ["b"]},
+                        "properties": {"a": {"type": "string"}}
+                    }}
+                }),
+            ),
+            (
+                "two levels down",
+                json!({
+                    "type": "object",
+                    "properties": {"outer": {"type": "object", "properties": {"inner": {
+                        "type": "object",
+                        "dependentSchemas": {"a": {"required": ["b"]}}
+                    }}}}
+                }),
+            ),
+            (
+                "inside an anyOf arm",
+                json!({
+                    "type": "object",
+                    "properties": {"v": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "object", "dependentSchemas": {"a": {}}}
+                    ]}}
+                }),
+            ),
+            (
+                "under items",
+                json!({
+                    "type": "object",
+                    "properties": {"v": {"type": "array", "items": {
+                        "type": "object",
+                        "dependentRequired": {"a": ["b"]}
+                    }}}
+                }),
+            ),
+            // Beside a root `$ref` the dependent keyword is what is reported,
+            // not the root-reference rule: the guard runs before any other
+            // candidate pass, so the diagnosis does not depend on where in
+            // the document the keyword sits.
+            (
+                "beside a root $ref",
+                json!({
+                    "$ref": "#/$defs/X",
+                    "dependentSchemas": {"a": {"required": ["b"]}},
+                    "$defs": {"X": {"type": "object", "properties": {"a": {"type": "string"}}}}
+                }),
+            ),
+        ] {
+            let mut schema = node.clone();
+            let error = sanitize_for_kimi_parameters(&mut schema)
+                .expect_err(&format!("{label}: dependent keywords are unsupported"));
+            assert_eq!(
+                error,
+                KimiParameterSchemaError::UnsupportedKeyword,
+                "{label}"
+            );
+            assert_eq!(
+                schema, node,
+                "{label}: a rejected candidate leaves the input untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_lane_reads_neither_instance_data_nor_names_as_dependent_keywords() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "dependentRequired": {"type": "string", "default": "x"},
+                "dependentSchemas": {"type": "string"},
+                "payload": {"type": "object", "default": {
+                    "dependentRequired": {"a": ["b"]},
+                    "dependentSchemas": {"x": {}}
+                }},
+                "tag": {"type": "string", "enum": ["dependentRequired", "dependentSchemas"]}
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("literals and property names are not keyword occurrences");
+        assert_eq!(
+            schema["properties"]["payload"]["default"],
+            json!({"dependentRequired": {"a": ["b"]}, "dependentSchemas": {"x": {}}})
+        );
+    }
+
+    // Round-9 review P2-9: walle's `validateNoSlashInKeys` walks every dict
+    // and list inside a `$defs` entry, literal instance data included; the
+    // local check looked only at the entry's own name.
+    #[test]
+    fn mfjs_defs_entries_reject_slash_keys_at_every_depth() {
+        for definition in [
+            json!({"type": "object", "properties": {"text/html": {"type": "string"}}}),
+            json!({"type": "object", "properties": {"mime": {
+                "type": "string",
+                "default": {"text/html": "x"}
+            }}}),
+            json!({"anyOf": [{"type": "object", "properties": {"a/b": {"type": "string"}}}, {"type": "null"}]}),
+        ] {
+            let document = json!({
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/D"}},
+                "$defs": {"D": definition}
+            });
+            let error = validate_mfjs_parameters(&document)
+                .expect_err("a slash key inside a definition is not addressable");
+            assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+        }
+        // The rule is definition-local: outside `$defs` the same key keeps
+        // its pre-existing verdict.
+        validate_mfjs_parameters(&json!({
+            "type": "object",
+            "properties": {"text/html": {"type": "string"}}
+        }))
+        .expect("a slash key outside $defs is unaffected");
     }
 }
 // NOTE: appended inside the file's existing test module boundary is not

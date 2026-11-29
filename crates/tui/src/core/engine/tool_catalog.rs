@@ -915,6 +915,14 @@ pub(super) fn mode_visible_catalog(
 ///
 /// Shared by [`ToolSurfacePolicy`] and the per-step rebuild inside the turn
 /// loop, so activating a deferred tool mid-turn goes through one code path.
+///
+/// An explicit `strict: false` on a tool is a provider-independent opt-out
+/// from strict schema handling. Under `strict_tool_mode` the strict pass
+/// rewrites every strict-eligible schema into the strict subset and marks it
+/// `strict: true`; a relaxed tool is swapped out of that pass and restored
+/// verbatim behind its flag — on every provider, not only on Moonshot, whose
+/// Chat lane is the only one that transmits the flag. The other lanes strip
+/// it and ship the tool non-strict.
 pub(crate) fn active_tools_for_request(
     catalog: &[Tool],
     active: &HashSet<String>,

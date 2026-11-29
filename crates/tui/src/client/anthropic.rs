@@ -1284,6 +1284,57 @@ mod tests {
         assert_eq!(body["tools"][0]["strict"], json!(true));
     }
 
+    #[test]
+    fn explicit_non_strict_is_normalized_on_every_verbatim_lane() {
+        // The genuine-Anthropic lane re-sanitizes every tool, so the test
+        // above cannot tell the explicit relaxed pass from that pass
+        // (round-9 review P2-8). On the verbatim lanes the relaxed
+        // normalization is the ONLY pass: without it the declared schema
+        // would ship raw.
+        let tool = Tool {
+            tool_type: None,
+            name: "relaxed".to_string(),
+            description: "Relaxed fixture".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "mode": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                },
+                "required": ["path", "ghost"]
+            }),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: Some(false),
+            cache_control: None,
+        };
+        let mut expected = tool.input_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut expected);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut expected);
+        assert_ne!(
+            expected, tool.input_schema,
+            "the fixture must be rewritten by the generic baseline"
+        );
+        for client in [
+            deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL),
+            minimax_test_client(),
+            modelstudio_test_client(crate::config::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL),
+            openmodel_test_client(),
+        ] {
+            let mut request = request_with("claude-sonnet-4-6", None, None, None);
+            request.tools = Some(vec![tool.clone()]);
+
+            let body = client.build_anthropic_body(&request, true);
+
+            assert!(body["tools"][0].get("strict").is_none());
+            assert_eq!(
+                body["tools"][0]["input_schema"], expected,
+                "an explicit relaxed tool ships the generic baseline, not the raw schema"
+            );
+        }
+    }
+
     fn root_union_tool(name: &str, description: &str) -> Tool {
         Tool {
             tool_type: None,
