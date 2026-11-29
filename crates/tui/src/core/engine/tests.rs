@@ -38157,10 +38157,12 @@ async fn streaming_malformed_sibling_does_not_discard_the_valid_sibling() {
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the valid sibling must actually execute: {result:?}"
-                );
+                // The not-executed sweep also arrives as an `Ok` receipt, so
+                // `is_ok()` alone cannot tell execution from the degrade
+                // ladder — assert the successful-result shape explicitly
+                // (round-11 review; same teeth as round-9 P2-8's
+                // `assert_tool_executed`).
+                assert_tool_executed(result, "the valid sibling must execute");
                 valid_sibling_ran = true;
             }
             Event::ToolCallComplete { name, result, .. } if name == "File" => {
@@ -38277,10 +38279,12 @@ async fn moonshot_ghost_tool_name_gets_standard_receipt_and_same_turn_recovery()
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the valid sibling must actually execute: {result:?}"
-                );
+                // The not-executed sweep also arrives as an `Ok` receipt, so
+                // `is_ok()` alone cannot tell execution from the degrade
+                // ladder — assert the successful-result shape explicitly
+                // (round-11 review; same teeth as round-9 P2-8's
+                // `assert_tool_executed`).
+                assert_tool_executed(result, "the valid sibling must execute");
                 valid_sibling_ran = true;
             }
             Event::ToolCallComplete { name, result, .. } if name == "ghost_tool" => {
