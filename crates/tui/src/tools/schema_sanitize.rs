@@ -22375,21 +22375,50 @@ mod strict_fixwave_r35 {
         // r5 M1: `const: {}` pins the exact empty value; the authored
         // union admitted NOTHING, the merged shape admitted "hi" and
         // null. Same doctrine family: `not: {}` (the false schema),
-        // draft-7 `items: []` (the empty tuple).
-        for (parent_key, parent_value, label) in [
-            ("const", json!({}), "const {}"),
-            ("const", json!([]), "const []"),
-            ("not", json!({}), "not {}"),
-            ("items", json!([]), "items []"),
+        // draft-7 `items: []` (the empty tuple). No ROOT type: a root
+        // `"type": "object"` collides with the survivor's
+        // `"type": "string"` trivially and the fixture would pass for
+        // the wrong reason (the round-33 mutation check caught exactly
+        // that). Discrimination note: the const legs are ALSO caught by
+        // the disjoint-pinned-languages rule (the parent's const pin
+        // `[{}]` vs the survivor's `["hi"]`) — defense in depth; the
+        // not/items legs are caught ONLY by the constraining-literal
+        // rule and are this pin's discriminating cases.
+        // The survivor carries the SAME key the parent constrains with an
+        // empty literal: the merge overwrites the parent's constraining
+        // value with the survivor's (the r6 probe's widening spelling).
+        // A parent-side not:{} beside a survivor LACKING not keeps the
+        // honest empty language and is NOT a widening (the collapse's
+        // lane analysis) — so no fixture here.
+        for (parent_key, parent_value, survivor_extra, label) in [
+            ("const", json!({}), json!({"const": "hi"}), "const {}"),
+            ("const", json!([]), json!({"const": "hi"}), "const []"),
+            (
+                "not",
+                json!({}),
+                json!({"not": {"required": ["x"]}}),
+                "not {}",
+            ),
+            (
+                "items",
+                json!([]),
+                json!({"items": {"type": "string"}}),
+                "items []",
+            ),
         ] {
             let mut schema = json!({
-                "type": "object",
                 "anyOf": [
                     {"type": "null"},
-                    {"type": "string", "const": "hi"}
+                    {
+                        "type": "string",
+                        "const": "hi"
+                    }
                 ]
             });
             schema[parent_key] = parent_value;
+            for (k, v) in survivor_extra.as_object().unwrap() {
+                schema["anyOf"][1][k] = v.clone();
+            }
             sanitize(&mut schema);
             assert!(
                 schema.get("anyOf").is_some(),
