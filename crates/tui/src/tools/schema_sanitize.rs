@@ -39899,6 +39899,103 @@ mod strict_fixwave_r38 {
         assert_eq!(strict, Some(false));
     }
 
+    // Review P2 on the merged round-34 tree: a window narrower than the
+    // step can still hold a nonzero multiple — the width bounds how many
+    // multiples fit, never which values are multiples. The exact split
+    // keys on step magnitude; these controls pin both sides of it.
+    #[test]
+    fn narrow_windows_judge_nonzero_multiples_exactly() {
+        // [5, 5] with multipleOf 5: the single point is a legal multiple
+        // (the old width shortcut called this window empty).
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 5,
+                "multipleOf": 5
+            }},
+            "required": ["n"]
+        }));
+        assert!(all, "a degenerate window on its own multiple stays strict");
+        assert_eq!(strict, Some(true));
+        // [10, 11] with multipleOf 5: 10 lies inside.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 11,
+                "multipleOf": 5
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all,
+            "a narrow window holding a nonzero multiple stays strict"
+        );
+        assert_eq!(strict, Some(true));
+        // [1e20, 1e20] with multipleOf 1e20: the magnitude-range huge
+        // step has an in-window nonzero multiple the width shortcut also
+        // misread as empty.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 1e20,
+                "maximum": 1e20,
+                "multipleOf": 1e20
+            }},
+            "required": ["n"]
+        }));
+        assert!(all, "a magnitude-range huge multiple stays strict");
+        assert_eq!(strict, Some(true));
+        // [8, 10] with multipleOf 7: narrower than the step and holding
+        // no multiple of it — the bounded scan decides this empty, so the
+        // corrected split must not over-accept.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 8,
+                "maximum": 10,
+                "multipleOf": 7
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "a narrow window without any multiple fails closed");
+        assert_eq!(strict, None);
+        // Beyond-i128 steps keep the order-only refusal, with and without
+        // zero in the window.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5,
+                "multipleOf": 1e300
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all,
+            "zero is a multiple of everything, so [0, 5] stays strict"
+        );
+        assert_eq!(strict, Some(true));
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": -5,
+                "maximum": -1,
+                "multipleOf": 1e300
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "a negative window under a beyond-i128 step is empty");
+        assert_eq!(strict, None);
+    }
+
     // Round 34 (fresh r7 review, live-proven M-10): literal-keyed
     // instance data is DATA the tool can receive — the walk no longer
     // judges an enum member shaped like a constraint object.
