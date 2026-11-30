@@ -221,7 +221,7 @@ impl ToolSpec for WebSearchTool {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of results to return (default: 10, max: 25)"
+                    "description": "Maximum number of results to return (default: 10, max: 25; the Tavily provider caps its own responses at 20 and returns fewer without notice — prefer another engine when the full 25 matters)"
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -406,7 +406,6 @@ impl WebSearchTool {
         Ok((parse_searxng_results(&parsed, max_results), host))
     }
 
-    /// Search via Tavily AI Search API (<https://tavily.com>).
     /// The request body for one Tavily search. The provider documents
     /// `max_results` as 1-20 while the tool's generic contract admits up to
     /// [`MAX_SEARCH_RESULTS`], so counts above the provider cap are clamped
@@ -421,6 +420,7 @@ impl WebSearchTool {
         })
     }
 
+    /// Search via Tavily AI Search API (<https://tavily.com>).
     async fn run_tavily_search(
         &self,
         query: &str,
