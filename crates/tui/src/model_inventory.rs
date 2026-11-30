@@ -53,7 +53,7 @@ pub(crate) struct ModelInventory {
     pub(crate) router_model: String,
     /// Thinking tier for the classifier call (None = off) (#auto.router).
     pub(crate) router_thinking: Option<String>,
-    /// Classifier call timeout in seconds (default 4; clamped at config load).
+    /// Classifier call timeout in seconds (default 15; clamped at config load).
     pub(crate) router_timeout_secs: u64,
     /// Whether an explicit legacy `[auto.router]` classifier route is
     /// configured. Absent configuration means legacy Auto stays local/free —
