@@ -3053,6 +3053,21 @@ mod tests {
             "a still-live automation reports an empty archive even though the records are on disk"
         );
 
+        // Dropping the search bit as well makes the definition merely
+        // unreadable rather than confirmed-absent: the gate has to fail the
+        // read on that indeterminate state instead of treating it as "the
+        // automation is gone" and serving the history.
+        perms.set_mode(0o333);
+        fs::set_permissions(&automations_dir, perms.clone()).expect("drop search bit");
+        let err = manager
+            .list_archived_runs(&created.id)
+            .expect_err("an indeterminate definition check must fail the read");
+        assert!(
+            err.to_string()
+                .contains("Failed to check live definition"),
+            "unexpected error: {err}"
+        );
+
         perms.set_mode(0o755);
         fs::set_permissions(&automations_dir, perms).expect("restore write bit");
         manager
