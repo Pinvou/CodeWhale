@@ -3644,6 +3644,28 @@ fn routed_usage_append_is_bounded_and_idempotent_for_every_delivery_path() {
         "the audited per-turn routed-usage cap"
     );
     assert_eq!(turn.routed_usage_dropped_records, extra as u64);
+    // Direction pin: the cap must evict the OLDEST records (indexes 0..30)
+    // and keep the newest billing detail — `remove(0)` → `pop()` (keep the
+    // oldest, silently drop the newest acks) leaves every count above
+    // identical, so only the surviving head's content catches it.
+    assert_eq!(
+        turn.routed_usage[0].usage.input_tokens, extra as u32,
+        "the first survivor must be record #30: the cap evicts from the front"
+    );
+    assert_eq!(
+        turn.routed_usage[1].usage.input_tokens,
+        extra as u32 + 1,
+        "the second survivor must be record #31"
+    );
+    assert_eq!(
+        turn.routed_usage
+            .last()
+            .expect("non-empty")
+            .usage
+            .input_tokens,
+        MAX_ROUTED_USAGE_RECORDS_PER_TURN as u32 + extra as u32 - 1,
+        "the newest record must stay at the tail"
+    );
     assert_eq!(
         turn.routed_usage_source_ids.len(),
         MAX_ROUTED_USAGE_RECORDS_PER_TURN + extra
@@ -4610,6 +4632,114 @@ fn routed_usage_staging_batches_disk_writes_and_stays_read_coherent() {
             .routed_usage
             .len(),
         ROUTED_USAGE_FLUSH_BATCH + 1
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `remove_turn` must serialize with the staged-append machinery and clear
+/// both staged-state maps for the dying turn: its slow path loads the turn
+/// file before inserting a stage entry, so a remove that left a stage entry
+/// behind would leave a phantom record that `load_turn` serves until process
+/// end — with the file gone and nothing able to persist it. Deleting either
+/// `lock().remove(...)` line from `remove_turn` turns this red (the staged
+/// record stays readable after the removal), and dropping the
+/// `turn_mutation` hold breaks the source pin that guards the ordering.
+#[test]
+fn remove_turn_clears_staged_and_parked_usage_state() {
+    let dir = test_runtime_dir();
+    let store = RuntimeThreadStore::open(dir.clone()).expect("open store");
+    let turn = sample_turn("thr_rmstage", "turn_rmstage", RuntimeTurnStatus::InProgress);
+    store.save_turn(&turn).expect("persist base turn");
+
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+
+    // A staged entry for the live turn…
+    assert!(
+        store
+            .append_routed_usage_staged(
+                &turn.id,
+                "sink:response:0",
+                crate::cost_status::EffectiveRouteUsage {
+                    route,
+                    usage: Usage {
+                        input_tokens: 11,
+                        ..Usage::default()
+                    },
+                },
+            )
+            .expect("staged append")
+    );
+    assert_eq!(
+        store
+            .load_turn(&turn.id)
+            .expect("staged form readable before removal")
+            .routed_usage
+            .len(),
+        1
+    );
+    // …and a parked queue for a settled turn whose file is unreadable —
+    // planted directly, matching the state `append_routed_usage_staged`
+    // parks when the read fails.
+    let parked_turn_id = "turn_rmstage_parked";
+    store.settled_pending.lock().insert(
+        parked_turn_id.to_string(),
+        vec![PendingRoutedUsage {
+            source_id: "sink:response:parked".to_string(),
+            usage: crate::cost_status::EffectiveRouteUsage {
+                route: crate::cost_status::EffectiveRouteEnvelope::capture(
+                    None,
+                    ApiProvider::Deepseek,
+                    "deepseek-primary",
+                    "deepseek-v4-flash",
+                    Some(ApiProvider::Deepseek.default_base_url()),
+                    Utc::now(),
+                ),
+                usage: Usage {
+                    input_tokens: 12,
+                    ..Usage::default()
+                },
+            },
+        }],
+    );
+
+    store.remove_turn(&turn.id).expect("remove the turn");
+    assert!(
+        store.load_turn(&turn.id).is_err(),
+        "the turn file must be gone after removal"
+    );
+    assert!(
+        store.routed_usage_staged.lock().get(&turn.id).is_none(),
+        "removal must drop the stage entry — a phantom record would be \
+         served by load_turn until process end"
+    );
+    assert!(
+        store.settled_pending.lock().get(&turn.id).is_none(),
+        "removal must drop any parked queue for the removed turn"
+    );
+
+    // The parked queue of a DIFFERENT, still-live turn id must survive the
+    // removal (the maps are keyed per turn).
+    assert!(
+        store.settled_pending.lock().get(parked_turn_id).is_some(),
+        "removal must only clear the removed turn's own parked queue"
+    );
+    // Ordering pin: the state clears only under the same `turn_mutation` the
+    // staged append takes — without that hold, a concurrent slow-path append
+    // could re-insert a stage entry after these removes.
+    let src = include_str!("../runtime_threads.rs");
+    assert!(
+        src.contains(
+            "let _turn_mutation = self.turn_mutation.lock();\n        self.routed_usage_staged.lock().remove(turn_id);"
+        ),
+        "remove_turn must hold turn_mutation while clearing the staged state"
     );
 
     let _ = std::fs::remove_dir_all(dir);
