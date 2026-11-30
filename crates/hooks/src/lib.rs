@@ -117,7 +117,15 @@ pub trait HookSink: Send + Sync {
 
     /// Short sink kind used by failure logs, so a dispatcher with several
     /// sinks can tell which one is failing.
-    fn name(&self) -> &'static str;
+    ///
+    /// The default keeps custom [`HookSink`] implementations that predate
+    /// this diagnostic source-compatible: they implement only
+    /// [`HookSink::emit`] and keep compiling, and the dispatcher labels
+    /// them generically in failure logs unless the sink overrides this
+    /// (every in-tree sink does).
+    fn name(&self) -> &'static str {
+        "custom-sink"
+    }
 }
 
 /// A [`HookSink`] that prints each event as a single JSON line to stdout.
@@ -419,6 +427,24 @@ impl HookDispatcher {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    // Review P2 (retained across 6106155985/6106322274): the diagnostic
+    // `name` must not be a required method — public `HookSink` consumers
+    // implementing only `emit` were valid before it and must keep
+    // compiling, receiving the generic label unless they override it.
+    struct EmitOnlyCustomSink;
+
+    #[async_trait]
+    impl HookSink for EmitOnlyCustomSink {
+        async fn emit(&self, _event: &HookEvent) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn emit_only_custom_sink_keeps_compiling_with_default_name() {
+        assert_eq!(EmitOnlyCustomSink.name(), "custom-sink");
+    }
     #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(unix)]
