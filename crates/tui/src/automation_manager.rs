@@ -1281,13 +1281,26 @@ impl AutomationManager {
     /// the live paths, so a failed removal can leave records behind for a
     /// still-live automation. Hiding them here keeps the documented contract
     /// (a live automation lists an empty archive) without giving up the
-    /// write-first crash safety of the delete flow. The gate intentionally
-    /// lives in this read path only — `read_archive_entries` is shared with
-    /// the retention sweep inside the delete flow, where the live definition
-    /// exists by definition.
+    /// write-first crash safety of the delete flow. The absence check must
+    /// *confirm* the definition is gone — [`Path::exists`] would also report
+    /// false when the definition merely cannot be stat'ed, so an unreadable
+    /// but live definition has to fail the read instead of leaking the saved
+    /// history. The gate intentionally lives in this read path only —
+    /// `read_archive_entries` is shared with the retention sweep inside the
+    /// delete flow, where the live definition exists by definition.
     pub fn list_archived_runs(&self, automation_id: &str) -> Result<Vec<AutomationRunRecord>> {
-        if self.automation_path(automation_id)?.exists() {
-            return Ok(Vec::new());
+        match fs::metadata(self.automation_path(automation_id)?) {
+            // Live definition: the archive is not served while it exists.
+            Ok(_) => return Ok(Vec::new()),
+            // Confirmed absent: the history belongs to a deleted automation.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            // Indeterminate: refuse to serve rather than leak on a
+            // definition that may still be live.
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to check live definition for archive of automation {automation_id}")
+                })
+            }
         }
         Ok(self
             .read_archive_entries(automation_id)?
