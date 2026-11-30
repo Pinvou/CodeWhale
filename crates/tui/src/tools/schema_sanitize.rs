@@ -192,9 +192,22 @@ fn sanitize_in_instance(
                 // argument with no `confirm` at all (review 5910284697).
                 // The name keys route instances; they are not schema
                 // scopes, so the reset applies inside the map's values only.
+                // Round 35 (fresh r8 review, live-proven): the bodies join
+                // the conditional-prune ban (the round-33 `then`/`else`
+                // rationale applies verbatim — these ARE if/then bodies,
+                // and an emptied body applies over a larger instance set
+                // than authored). The prune still fired here at the root,
+                // where the inherited flag is `true`:
+                // `dependentSchemas:{"a":{"required":["confirm"]}}` beside
+                // properties `{a}` shipped `{"a":{}}` — the conditional
+                // requirement vanished with no note on every lane that
+                // ships the keyword verbatim. The founding bet still fires
+                // wherever the prune is allowed at all (plain same-instance
+                // composition branches); beneath a condition nothing
+                // prunes.
                 if let Some(dep_map) = v.as_object_mut() {
                     for (_name, dep) in dep_map.iter_mut() {
-                        sanitize_in_instance(dep, &local_properties, allow_required_prune);
+                        sanitize_in_instance(dep, &local_properties, false);
                     }
                 }
             } else if key == "dependencies" {
@@ -208,13 +221,16 @@ fn sanitize_in_instance(
                 // arm. Object values are same-instance dependency schemas
                 // and resolve against this scope; array values are
                 // property-NAME lists (instance data) and skip the walk
-                // the way literal-keyed values do.
+                // the way literal-keyed values do. Round 35: the schema
+                // bodies join the conditional-prune ban beside their
+                // 2020-12 sibling above — the same dangling name the
+                // `if`/`then` bodies keep, this spelling keeps too.
                 if let Some(dep_map) = v.as_object_mut() {
                     for (_name, dep) in dep_map.iter_mut() {
                         if dep.is_array() {
                             continue;
                         }
-                        sanitize_in_instance(dep, &local_properties, allow_required_prune);
+                        sanitize_in_instance(dep, &local_properties, false);
                     }
                 }
             } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
@@ -231,6 +247,11 @@ fn sanitize_in_instance(
                 // covers the same corruption for defaults and examples.
             } else if matches!(
                 key.as_str(),
+                // Deliberate superset of `STRICT_NAME_MAP_KEYS` (which
+                // omits `patternProperties` — the enforce pass deletes it
+                // before its own walk): round 35 annotation, fresh r8
+                // review, for the "single copy" reading of the constant's
+                // doc.
                 "properties" | "patternProperties" | "$defs" | "definitions" | "$def"
             ) {
                 // A name→schema map: the keys route names and are never
@@ -666,9 +687,11 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // clones + the judges) for byte-identical documents on steps
         // 2..n; a judge-heavy catalog that paid seconds per step now
         // pays once per turn. Bounded: over-cap schemas skip the memo
-        // (their gate cost is one-time per turn anyway), and a full
-        // table clears (hostile catalog churn cannot grow it without
-        // bound).
+        // and re-pay the full gate every step (record refuses the
+        // over-cap key, so no entry ever exists to hit — the "one-time
+        // per turn" reading this comment used to carry was wrong), and a
+        // full table clears (hostile catalog churn cannot grow it
+        // without bound).
         let memo_key = serde_json::to_string(&tool.input_schema).ok();
         // Round 34 (fresh r7 review, live-proven): the name disposition is a
         // function of the tool NAME, not the schema bytes, so it runs AHEAD
@@ -774,8 +797,11 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
 /// therefore not recorded in the gate memo at all: the next call re-judges
 /// against the warm pool, where strictly more patterns judge, so verdicts
 /// converge monotonically toward the budget-independent answer and the
-/// disclosed retry contract holds. (The witness work cap is per-call state
-/// and needs no guard here.)
+/// disclosed retry contract holds — per THREAD: the budgets and the memo
+/// are thread-local, so a turn whose steps migrate workers can see
+/// step-to-step divergence until each worker warms (the prefix-stability
+/// check flags the drift; no memo entry is corrupted). (The witness work
+/// cap is per-call state and needs no guard here.)
 fn strict_gate_budgets_drained() -> bool {
     PATTERN_COMPILES_THIS_TOOL.with(|counter| counter.get()) >= STRICT_PATTERN_COMPILE_BUDGET
         || PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.get()) == 0
@@ -795,6 +821,11 @@ struct StrictGateMemoEntry {
 }
 
 const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
+/// Round 35 truth-up (fresh r8 review): this caps the serialized KEY
+/// (the authored schema bytes), not the entry — the entry's normalized
+/// clone is the reshaped form of that same bounded input, so the bound
+/// carries to the value's order, but the "64 KB entry cap" reading
+/// understated the footprint.
 const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 65_536;
 
 thread_local! {
@@ -1140,8 +1171,15 @@ impl DefectWalk {
                         // node, so a definition literally named `oneOf`
                         // fired R2 on its VALUE and a definition named
                         // `title`/`examples` went invisible to the walk.
+                        // Round 35 (fresh r8 review): draft-7's
+                        // `dependencies` joins the family — the generic
+                        // arm read the table itself as a schema node, so
+                        // an entry NAMED `oneOf` fed its value to the
+                        // union-defect walk as branches (the same
+                        // wrong-diagnosis class the round-31 fix closed
+                        // for the other map spellings).
                         "properties" | "$defs" | "definitions" | "$def" | "patternProperties"
-                        | "dependentSchemas" => {
+                        | "dependentSchemas" | "dependencies" => {
                             if let Some(map) = child.as_object() {
                                 for subschema in map.values() {
                                     if let Some(reason) =
@@ -1832,8 +1870,12 @@ const XAI_REHEARSAL_MAX_SCHEMA_BYTES: usize = 120_000;
 
 /// Round 33 (fresh r6 review): the pinned-set work caps beside the byte
 /// gate above — a set past the member count, or carrying any member past
-/// the judges' 4 KB member byte cap, abstains to pass-through instead of
-/// paying the O(N²) retain scan.
+/// the judges' 4 KB member byte cap, declines the set (None) instead of
+/// paying the O(N²) retain scan. Round 35 truth-up (fresh r8 review):
+/// "abstains to pass-through" overstated — the decline is FAIL-SAFE, not
+/// pass-through: the witness/coverage callers treat None as "no
+/// exemption" and route the union to the flattening fallback, which
+/// mutates (see the trued comment in `pinned_value_set`).
 const XAI_PINNED_SET_MEMBER_CAP: usize = 256;
 
 fn oneof_node_defect(
@@ -1950,7 +1992,7 @@ fn oneof_node_defect(
     }
     if non_discriminating >= 2 {
         return Some(format!(
-            "R2 {non_discriminating} non-discriminating branches at {path}"
+            "R2 non-discriminating branches (early exit at {non_discriminating}) at {path}"
         ));
     }
     // R2 (shared surviving group, review 5811598796): object branches whose
@@ -2309,8 +2351,11 @@ fn strip_annotation_keywords(value: &mut Value) {
                     // `example` to match the DefectWalk's instance-data
                     // line — annotations inside literal data must not be
                     // stripped from the clone.
+                    // Round 35: `dependencies` joins the family beside
+                    // its siblings — an entry NAMED `title` was deleted
+                    // from the rehearsal clone by the generic arm.
                     "properties" | "$defs" | "definitions" | "$def" | "patternProperties"
-                    | "dependentSchemas" => {
+                    | "dependentSchemas" | "dependencies" => {
                         if let Some(map) = child.as_object_mut() {
                             for subschema in map.values_mut() {
                                 strip_annotation_keywords(subschema);
@@ -2616,12 +2661,34 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
 /// Returns a short description note when root composition constraints with
 /// meaningful `required` groups are dropped.
 pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
-    let constraint_note = schema
+    let dependent_note = drop_dependent_keywords(schema);
+    // The composition note is computed on the AUTHORED shape — the group
+    // labels must name the parameter groups the model was offered, and
+    // the composition-branch prune runs inside `sanitize` below (an
+    // authored branch whose names are dangling loses them before a
+    // post-sanitize read could label them; the hostile-label pins freeze
+    // exactly that coverage).
+    let authored_note = schema
         .as_object()
         .and_then(root_composition_constraint_note);
-    let dependent_note = drop_dependent_keywords(schema);
+    let mut constraint_note = authored_note;
 
     sanitize(schema);
+
+    // Round 35 (fresh r8 review): a union the nullable collapse erased
+    // LOSSLESSLY (`anyOf:[{type:null},{type:string}]` →
+    // `{type:string, nullable:true}`) still produced "top-level `anyOf`
+    // … was removed" — a model-facing false statement about a shape
+    // whose composition no longer exists. When the collapse left no root
+    // composition behind, there is nothing for the flatten below to
+    // remove and the note is dropped; when a union survives (the
+    // collision families), the flatten removes it and the authored note
+    // describes exactly that.
+    if !schema.as_object().is_some_and(|obj| {
+        obj.contains_key("oneOf") || obj.contains_key("anyOf") || obj.contains_key("allOf")
+    }) {
+        constraint_note = None;
+    }
 
     if !schema.is_object() {
         *schema = Value::Object(Map::new());
@@ -2636,13 +2703,31 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
     obj.remove("oneOf");
     obj.remove("anyOf");
     obj.remove("allOf");
+    // Round 35 (fresh r8 review, live-proven): a root `enum`/`not` was
+    // deleted silently — a constrained root (`enum:[{…}]`, `not:{…}`)
+    // shipped an admit-anything object schema with NO note, while every
+    // other removal on this lane discloses through the composition-note
+    // channel. These keywords are REJECTED by the endpoint (not ignored
+    // — the strip is forced, like the composition removals), so the
+    // authored tool would hard-fail and the shipped shape carries a
+    // different contract: the removal joins the note.
+    let root_enum_not_note = if obj.contains_key("enum") || obj.contains_key("not") {
+        Some(
+            "A top-level `enum`/`not` constraint is not supported by this API and was removed; \
+             the remaining schema applies."
+                .to_string(),
+        )
+    } else {
+        None
+    };
     obj.remove("enum");
     obj.remove("not");
     ensure_properties_object(obj);
     // The map here is derived from the merged composition arms — the
     // schema's own post-collapse declaration — so it keeps local authority.
     prune_dangling_required(schema, &[], true);
-    combine_constraint_notes(constraint_note, dependent_note)
+    let note = combine_constraint_notes(constraint_note, dependent_note);
+    combine_constraint_notes(note, root_enum_not_note)
 }
 
 /// Judge whether a tool's schema can serve the strict flag, and hand back
@@ -2896,15 +2981,10 @@ fn has_unrepresentable_stripped_constraint(schema: &Value, ships: bool) -> bool 
             // `anyOf` collapses into the node first and stays covered.
             //
             // Round 34 (fresh r7 review): a typeless `enum`/`const` node
-            // is the fourth carrier — the node admits no array instance
-            // (its language is the pinned values), the shapeless arm
-            // below exempts enum/const-carrying maps, and `$ref`+`items`
-            // is already covered by the ref-sibling rule, so the
-            // enum/const spelling was the residual: `{"enum":["a"],
-            // "items":{"type":"string"}}` shipped `items` verbatim beside
-            // a node that can never bind it.
             || (obj.get("type").is_none() && obj.contains_key("anyOf"))
-            // Round 34 (fresh r7 review): a typeless `enum`/`const` node is
+            // Round 34 (fresh r7 review; round 35 dropped the duplicated
+            // first copy of this paragraph, which lacked the keep-side
+            // sentence): a typeless `enum`/`const` node is
             // the fourth carrier — the node admits no array instance, the
             // shapeless arm below exempts enum/const-carrying maps, and
             // `$ref`+`items` is already covered by the ref-sibling rule,
@@ -3298,9 +3378,11 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                 // is bounded by the same caps the pair judge draws (256
                 // members, 4 KB serialized): an unbounded member scan per
                 // object node per request let a hostile enum park
-                // seconds of regex compiles on the per-request path, so
-                // past the caps the judgment abstains compatible — the
-                // same hostile-input line the pair judge draws. Within
+                // seconds of regex compiles on the per-request path. The
+                // arm below draws the round-23 line — past the caps the
+                // judgment abstains compatible ONLY on a bare oversized
+                // enum, and fails CLOSED beside a judged constraint the
+                // skipped scan would have read. Within
                 // the caps the property patterns compile once per node,
                 // not once per member.
                 if !enum_members_within_judge_cap(members) {
@@ -3806,6 +3888,16 @@ fn is_empty_container(value: &Value) -> bool {
 /// short-circuit is preserved (an identical merge adds no evaluated
 /// members).
 fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &Value) -> bool {
+    // Draft position (round 35, fresh r8 review): this rule reads
+    // draft-7-style evaluation (a merged branch key joins the parent's
+    // closure's evaluated set), while the Responses flatten's round-34
+    // restoration reads 2019-09/2020-12 in-place evaluation (branch
+    // properties count for both closure spellings). The collapse errs
+    // safe — an over-collision keeps the authored union (availability
+    // only, never widening); the flatten's reading is the one the
+    // shipped lanes validate under. The two passes deliberately disagree
+    // in the safe direction; noted here so the next reader does not
+    // reconcile them by accident.
     // The closure-escape rule: merging feeder keys into a node that
     // carries a schema-form or bool-false closure moves keys INTO the
     // closure's evaluated set, silently re-scoping it. `true` constrains
@@ -3828,6 +3920,31 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     };
     if closure_escape && obj.get(key) != Some(branch_value) {
         return true;
+    }
+    // Round 35 (fresh r8 review, live-proven): merging a string-domain
+    // constraint beside a DIFFERENT one needs the intersection chase the
+    // judge does not have — `anyOf:[{type:string,pattern:"^a$"}]`
+    // collapsing into a node `format:"uuid"` produced a single bare node
+    // carrying both constraints, which the funnel judged (no pins, no
+    // pair left to refuse) and shipped `strict: true` on `^a$ ∧ uuid` =
+    // ∅. When the incoming key is a string domain and the node already
+    // carries a differing domain (other mechanism, other spelling, or an
+    // extra domain), the collapse keeps the union and the composition
+    // arm's refusal takes over. Identical spellings merge (they share
+    // their language — the r33 keep-side).
+    if matches!(key, "pattern" | "format") {
+        let incoming_conflicts = obj.keys().any(|k| {
+            if !matches!(k.as_str(), "pattern" | "format") {
+                return false;
+            }
+            if k.as_str() == key {
+                return obj.get(k) != Some(branch_value);
+            }
+            true
+        });
+        if incoming_conflicts {
+            return true;
+        }
     }
     obj.get(key).is_some_and(|parent| {
         if parent == branch_value {
@@ -3980,14 +4097,18 @@ fn pinned_value_sets_disjoint(
 /// sets still silently narrow — the survivor's `const`/`type`/bounds
 /// reject parent members the authored union admitted. Losslessness
 /// constraints through the same funnel the pair judge's member scan
-/// runs (declared type, own pins, bounds+pattern, object shape) — and
-/// the check narrows to the members that can actually be lost: the merge
-/// re-admits null only past the survivor's merged-in constraints, so
-/// every NULL parent member must clear the survivor, while a non-null
-/// member either clears the survivor (kept) or already cleared neither
-/// branch (dead in the authored union — nothing alive is lost). Any
-/// unenumerable pin set or undecided survivor constraint keeps the
-/// authored union — the conservative direction, never a needless merge.
+/// runs (declared type, own pins, bounds+pattern, object shape). Every
+/// parent pinned member is tested, not only the null-looking ones — the
+/// "narrows to the members that can actually be lost" reading this doc
+/// used to carry overstated the mechanism (round 35, fresh r8 review); a
+/// non-null member that clears the survivor keeps the merge green, and
+/// one that does not refuses it even if the authored union may already
+/// have been dead there — stricter than the narrow reading, safe in both
+/// directions. A parent that pins nothing still owes the guard the NULL
+/// member itself (the null branch's whole language): the early-out
+/// below tests it against the survivor's own pins. Any unenumerable pin
+/// set or undecided survivor constraint keeps the authored union — the
+/// conservative direction, never a needless merge.
 fn parent_pinned_members_survive(parent: &Map<String, Value>, survivor: &Value) -> bool {
     // Keys the funnel below cannot decide: a survivor carrying any of
     // them could narrow the parent's members in ways no check here
@@ -4029,10 +4150,49 @@ fn parent_pinned_members_survive(parent: &Map<String, Value>, survivor: &Value) 
     let Some(survivor_obj) = survivor.as_object() else {
         return false;
     };
-    // A parent that pins nothing cannot lose a pinned member: the merge
-    // is lossless by default (the plain nullable collapse's keep-side).
+    // A parent that pins nothing cannot lose more than the NULL member:
+    // the language the null branch contributes is exactly `{null}`, and
+    // the merged shape re-admits it past the survivor's `type` through
+    // the `nullable: true` this collapse ships — but NOT past the
+    // survivor's own `enum`/`const` pins, which reject null regardless
+    // of the nullable spelling. Round 35 (fresh r8 review, live-proven):
+    // the guard used to return true here outright, so
+    // `{"anyOf":[{"type":"null"},{"type":"string","enum":["a","b"]}]}`
+    // merged into a shape whose enum rejects null — every null call died
+    // silently; a `not:{}` survivor even shipped callable by nothing on
+    // the generic lanes. The other judged constraints do not bind null
+    // (patterns bind strings, bounds bind numbers, object shapes bind
+    // objects), so the survivor's pins are the whole check; an
+    // undecidable survivor key refuses below. The plain nullable
+    // collapse's keep-side (`{type:string}` survivor, pins that admit
+    // null) stays a merge.
     if !(parent.contains_key("enum") || parent.contains_key("const")) {
-        return true;
+        // Null instances bind only the SCHEMA-subschema keys — a `not` or
+        // a nested composition can reject null outright. The
+        // instance-scoped keys (minItems/contains/propertyNames/
+        // minProperties/format/unevaluated*/dependent*/content*) scope to
+        // strings, numbers, arrays, and objects, and never bind a null —
+        // refusing on those broke the lossless count-free-`contains`
+        // keep-side the r35 pins freeze.
+        const SURVIVOR_NULL_SUBSCHEMA_KEYS: &[&str] = &[
+            "allOf",
+            "oneOf",
+            "anyOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "$ref",
+            "$id",
+            "$dynamicRef",
+        ];
+        if survivor_obj
+            .keys()
+            .any(|key| SURVIVOR_NULL_SUBSCHEMA_KEYS.contains(&key.as_str()))
+        {
+            return false;
+        }
+        return value_satisfies_target_value_pins(&Value::Null, survivor_obj);
     }
     // The parent's own pins, under the same caps the pinned-set machinery
     // draws: an unenumerable parent language is a merge this guard cannot
@@ -4531,8 +4691,25 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
                 cursor += 1;
                 let high = parse_repeat_bound(bytes, &mut cursor);
                 // `{n,}` repeats n copies plus a star — the NFA size
-                // tracks the lower bound, not infinity.
-                high.or(lower)
+                // tracks the lower bound, not infinity. Round 35 (fresh
+                // r8 review, probe-verified): the STAR WRAP is a real
+                // state multiplier when these spellings NEST — `{2,}`
+                // builds 3 expanded copies per level (two `{2}` copies
+                // plus the star's), not 2, so a product count of `lower`
+                // per level undercounted compounded nesting by
+                // ((n+1)/n)^depth: the 65-byte shape
+                // `((((((((a{1,38}){2,}){2,})…)` counted
+                // 38 × 2⁸ = 9,728 (admitted, just under the bound) while
+                // building ≈38 × 3⁸ ≈ 250k NFA states — ~25× past the
+                // bound, MB-scale program, ~100 ms compile (still bounded
+                // by the crate's own 10 MB `size_limit`, so the cost is
+                // bounded, not unbounded — the count is about truth, not
+                // safety). Counting `n + 1` per open-ended level tracks
+                // the wrap; the single-level cost truth above is
+                // unchanged (a{1,100} counts 101, still µs-scale to run).
+                // The wrap multiplier lands on the OPEN-ENDED spelling
+                // only; a bounded `{n,m}` keeps its exact upper bound.
+                high.or_else(|| lower.map(|bound| bound.saturating_add(1)))
             } else {
                 lower
             };
@@ -4783,20 +4960,45 @@ fn has_tainted_repetition_brace(pattern: &str) -> bool {
 fn has_wire_illegal_capture_name(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     let mut index = 0usize;
-    while index + 3 <= bytes.len() {
+    let mut inside_name = false;
+    while index < bytes.len() {
         if bytes[index] == b'\\' {
             index += 2;
+            inside_name = false;
             continue;
         }
-        if &bytes[index..index + 3] == b"(?<" {
-            let mut cursor = index + 3;
-            while cursor < bytes.len() && bytes[cursor] != b'>' {
-                if bytes[cursor] == b'[' {
-                    return true;
-                }
-                cursor += 1;
+        if index + 3 <= bytes.len() && &bytes[index..index + 3] == b"(?<" {
+            inside_name = true;
+            index += 3;
+            continue;
+        }
+        if inside_name {
+            if bytes[index] == b'>' {
+                inside_name = false;
+            } else if bytes[index] == b'[' {
+                return true;
+            } else if bytes[index] >= 0x80 {
+                // Round 35 (fresh r8 review, live-proven): `[` is not the
+                // only wire-illegal spelling that compiles here.
+                // regex-syntax admits any `char::is_alphanumeric()` name
+                // char, while ECMA's GroupName demands
+                // ID_Start/ID_Continue — a superscript digit (`²`,
+                // category No) passes this side's parser, compiles, and
+                // the judge renders real verdicts, while every ECMA
+                // engine SyntaxErrors the pattern and the strict endpoint
+                // rejects the tool: strict shipped callable by nothing
+                // (`(?<a²>x)` end-to-end through the gate). Drawing the
+                // byte-exact ID tables in-repo is heavy, so the screen
+                // takes the conservative whole line: any NON-ASCII byte
+                // inside a capture name abstains the pattern.
+                // ECMA-legal unicode identifier captures lose their
+                // judging (the abstain-ship line the drift screens draw —
+                // the pattern still ships and binds on the wire); the
+                // wire-illegal families — non-ASCII digits,
+                // superscripts, marks in first position — all lose the
+                // false verdicts. ASCII names (`(?<nx>x)`) keep judging.
+                return true;
             }
-            index = cursor;
         }
         index += 1;
     }
@@ -4849,12 +5051,22 @@ fn has_stacked_quantifier(pattern: &str) -> bool {
         let byte = bytes[index];
         if byte == b'\\' {
             // An escaped pair contributes a literal on both dialects —
-            // except `\b`/`\B`, which are word-boundary ASSERTIONS on both
-            // dialects (quantifying them is a wire SyntaxError too).
-            if bytes.get(index + 1) == Some(&b'b') || bytes.get(index + 1) == Some(&b'B') {
-                after = Adjacency::Assertion;
-            } else {
-                after = Adjacency::None;
+            // except `\b`/`\B` OUTSIDE a class, which are word-boundary
+            // ASSERTIONS on both dialects (quantifying them is a wire
+            // SyntaxError too). Round 35 (fresh r8 review): the escape
+            // check used to run before the in-class arm, so `[\b]*` set
+            // the assertion adjacency from class content and the closing
+            // `]` never cleared it — the trailing `*` screened a pattern
+            // that is the backspace CLASS on both dialects (ECMA
+            // ClassEscape `b` = U+0008; the regex crate agrees) and
+            // legal-plus-identical on both sides. Class content sets no
+            // adjacency.
+            if !in_class {
+                if bytes.get(index + 1) == Some(&b'b') || bytes.get(index + 1) == Some(&b'B') {
+                    after = Adjacency::Assertion;
+                } else {
+                    after = Adjacency::None;
+                }
             }
             index += 2;
             continue;
@@ -4896,13 +5108,17 @@ fn has_stacked_quantifier(pattern: &str) -> bool {
             // A counted group after a quantifier or a lazy suffix stacks
             // (`a{2}{3}` re-quantifies here, SyntaxError on the wire).
             // Round 34 (fresh r7 review, live-proven): a LITERAL brace in
-            // a quantified position (`^{a}`, `a*{`) is body text on both
-            // dialects — this arm returned true for every brace in a
-            // quantified position and abstained legal literal spellings
-            // (over-abstain only, the safe direction, but the legal
-            // patterns lost their judging for nothing). Only a valid
-            // `{n[,m]}` spelling stacks; a literal or invalid brace falls
-            // through to the ordinary brace handling one arm down.
+            // a quantified position (`^{a}`, `a*{`) must not screen.
+            // Round 35 truth-up (fresh r8 review): "body text on both
+            // dialects" overstated — regex-syntax 0.8.12 has NO literal
+            // fallback for a brace (parse_counted_repetition errors on
+            // `DecimalEmpty`/`RepetitionCountUnclosed`), so those
+            // spellings abstain at COMPILE on this side either way; the
+            // screen's output for them coincides with the compile
+            // failure. Only a valid `{n[,m]}` spelling stacks; a literal
+            // or invalid brace falls through to the ordinary brace
+            // handling one arm down, and abstains honestly at
+            // `Regex::new`.
             b'{' if after != Adjacency::None => {
                 let mut cursor = index + 1;
                 while cursor < bytes.len()
@@ -5684,6 +5900,65 @@ fn value_clears_bounds_with(
 /// validators compute on the member's own parsed float; a divergence
 /// (the representation-error zone) returns `None` — abstain, keep the
 /// disclosed shipping line.
+/// Round 35 (fresh r8 review): the bounded integer-window scan span, now
+/// shared by the bare-window pass and the pair judge's crossing test (the
+/// joint-window multipleOf scan). A window wider than this abstains —
+/// the loop stays finite and tiny.
+const WINDOW_SCAN_SPAN: i128 = 1024;
+
+/// Whether any integer in `[lower, upper]` is a wire multiple of EVERY
+/// multiple in `multiples`, decided by a bounded scan (callers keep the
+/// span under `WINDOW_SCAN_SPAN`). Some(true) = an admitted candidate
+/// exists (the window is satisfiable beside the multiples), Some(false)
+/// = every candidate is provably a non-multiple (the window is
+/// provably empty beside them), None = an undecidable candidate abstains
+/// (subnormal multiple, 2^53-zone disagreement).
+///
+/// Round 35 (fresh r8 review, live-proven): a nonzero candidate smaller
+/// in magnitude than a multiple cannot be a multiple of it (|k·m| >= |m|
+/// for every nonzero integer k), and 0 is a multiple of everything —
+/// both decidable here without the exact machinery, whose shift bound
+/// abstained exactly on the huge-multiple shapes the window pass exists
+/// to judge. This replaces the round-34 span shortcut, whose
+/// `{0}`-candidate premise was false: the window [10, 12] with
+/// `multipleOf: 3` (span 2 < 3) holds the multiple 12, and the shortcut
+/// declared the satisfiable window empty (`[3, 3] x 3`, `[10, 10] x
+/// 0.5`, `[4, 6] x 5` were all refused too).
+fn window_admits_all_wire_multiples(lower: i128, upper: i128, multiples: &[f64]) -> Option<bool> {
+    let mut point = lower;
+    loop {
+        if point == 0 {
+            return Some(true);
+        }
+        let mut admitted = true;
+        for multiple in multiples {
+            if multiple.abs() > (point as f64).abs() {
+                // This multiple exceeds the candidate's magnitude: the
+                // point is a provable non-multiple of it.
+                admitted = false;
+                break;
+            }
+            match fractional_multiple_verdict(point, point as f64, *multiple) {
+                Some(true) => {}
+                Some(false) => {
+                    admitted = false;
+                    break;
+                }
+                // An undecidable candidate: the honest verdict abstains.
+                None => return None,
+            }
+        }
+        if admitted {
+            return Some(true);
+        }
+        if point == upper {
+            break;
+        }
+        point = point.checked_add(1)?;
+    }
+    Some(false)
+}
+
 fn fractional_multiple_verdict(integral: i128, member: f64, multiple: f64) -> Option<bool> {
     if !multiple.is_finite() || multiple <= 0.0 {
         return Some(false);
@@ -5840,7 +6115,7 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
     };
     // The instance is the `const` when one is present (the const/enum
     // cross-check owns disagreement above), else one of the `enum`
-    // members; no pins impose nothing here.
+    // members; no node pins leaves the node→branch half vacuous.
     let pin_values: Vec<&Value> = if let Some(const_value) = obj.get("const") {
         vec![const_value]
     } else if let Some(members) = obj.get("enum").and_then(Value::as_array) {
@@ -5849,21 +6124,57 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
         }
         members.iter().collect()
     } else {
-        return true;
+        Vec::new()
     };
     let branch_patterns = compiled_property_patterns(target_obj);
-    pin_values.iter().any(|value| {
-        value_clears_bounds_with(
-            value,
-            target_obj,
-            compiled_documented_pattern(target_obj).as_ref(),
-        ) && pinned_object_value_compatible_with(
-            value,
-            target_obj,
-            &branch_patterns,
-            PINNED_OBJECT_JUDGE_DEPTH,
-        )
-    })
+    let node_half = pin_values.is_empty()
+        || pin_values.iter().any(|value| {
+            value_clears_bounds_with(
+                value,
+                target_obj,
+                compiled_documented_pattern(target_obj).as_ref(),
+            ) && pinned_object_value_compatible_with(
+                value,
+                target_obj,
+                &branch_patterns,
+                PINNED_OBJECT_JUDGE_DEPTH,
+            )
+        });
+    if !node_half {
+        return false;
+    }
+    // Round 35 (fresh r8 review, live-proven): the converse half. The
+    // node→branch scan alone certified coverage from "some node member
+    // clears the branch" while the BRANCH's own pinned language was
+    // never tested against the node's judged shape — a branch
+    // `enum:[{"a":"y"}]` beside node properties `{"a":{"const":"x"}}`
+    // certified (the pin-free node took the old early-true) and the
+    // union shipped `strict: true` on a language the node's own const
+    // rejects: callable by nothing. Coverage exists only where some
+    // branch pinned member also clears the node through the same
+    // member-scan funnel (bounds + pattern + object shape); a branch
+    // that pins nothing leaves this half vacuous.
+    let node_patterns = compiled_property_patterns(obj);
+    let branch_pin_values: Vec<&Value> = if let Some(const_value) = target_obj.get("const") {
+        vec![const_value]
+    } else if let Some(members) = target_obj.get("enum").and_then(Value::as_array) {
+        if !enum_members_within_judge_cap(members) {
+            return false;
+        }
+        members.iter().collect()
+    } else {
+        Vec::new()
+    };
+    branch_pin_values.is_empty()
+        || branch_pin_values.iter().any(|value| {
+            value_clears_bounds_with(value, obj, compiled_documented_pattern(obj).as_ref())
+                && pinned_object_value_compatible_with(
+                    value,
+                    obj,
+                    &node_patterns,
+                    PINNED_OBJECT_JUDGE_DEPTH,
+                )
+        })
 }
 
 /// Serialized byte length of `value`, an UPPER bound that stops counting
@@ -5885,11 +6196,22 @@ fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize) {
         Value::Number(n) => *total += n.to_string().len(),
         Value::String(s) => {
             *total += s.len() + 2;
-            *total += s
-                .bytes()
-                .filter(|&b| b < 0x20 || b == b'"' || b == b'\\')
-                .count()
-                * 6;
+            // Round 35 (fresh r8 review): the escape over-charge scan ran
+            // even once the cap was already blown — a single multi-MB
+            // string member paid its full O(len) byte walk at every
+            // budgeted probe call, exactly the shape the "first
+            // oversized member costs O(cap), not its own full size"
+            // comments were written against. The scan only refines the
+            // count while it can still matter; past the cap the caller's
+            // early-exit owns the verdict and the direction is unchanged
+            // (over-charge stays the conservative side).
+            if *total <= cap {
+                *total += s
+                    .bytes()
+                    .filter(|&b| b < 0x20 || b == b'"' || b == b'\\')
+                    .count()
+                    * 6;
+            }
         }
         Value::Array(items) => {
             *total += 2 + items.len().saturating_sub(1);
@@ -6174,12 +6496,25 @@ fn pinned_object_value_compatible_with(
                     // dead shapes (the leaf's bounds/type/pin arms agree
                     // with the recursion's on every keep-side —
                     // mutation-verified).
+                    // Round 35 (fresh r8 review, latent-trap pin): the
+                    // leaf conjunct used to pass `None` for the property
+                    // schema's own `pattern`, harmless today only because
+                    // this arm is reachable solely when `member_value` is
+                    // an object and patterns bind strings. The hoisted
+                    // judgment passes the schema's own compiled pattern,
+                    // so the conjunct stays complete by construction, not
+                    // by type disjointness.
+                    let own_pattern = compiled_documented_pattern(property_schema);
                     return pinned_object_value_compatible_with(
                         member_value,
                         property_schema,
                         &nested_patterns,
                         depth - 1,
-                    ) && value_clears_bounds_with(member_value, property_schema, None);
+                    ) && value_clears_bounds_with(
+                        member_value,
+                        property_schema,
+                        own_pattern.as_ref(),
+                    );
                 }
                 // The map was built from this same `other` side's property
                 // schemas, and the arm above already checked the schema is an
@@ -6389,14 +6724,46 @@ fn wrapper_witness(
 /// verdict certifies, the pair refuses. A side carrying `enum`/`const`
 /// keeps the exact member-scan path (the r32-mutation-verified
 /// keep-side), and identical spellings keep abstaining compatible.
-fn pair_sides_carry_differing_pinfree_patterns(a: &Value, b: &Value) -> bool {
-    let Some(pa) = a.get("pattern") else {
+/// Round 35 (fresh r8 review, live-proven): the round-33 refusal covered
+/// the pattern dimension only. The format dimension composes the same
+/// way: `anyOf:[{type:string,format:email}, …]` beside a node
+/// `format:"uuid"` certified every pairwise verdict compatible and
+/// shipped `strict: true` on a language the funnel's own format oracle
+/// rejects (email ∧ uuid = ∅ — no string passes both judges), and
+/// `pattern:"^a$"` beside `format:"uuid"` died the same death across
+/// mechanisms. A pair of sides each carrying string-domain constraints
+/// (top-level `pattern`/`format` — the same family the wrapper arm's
+/// ≥2-domain screen counts) is unjudgeable here unless the constraints
+/// are PROVABLY the same: identical spellings of the same mechanism
+/// share their language; everything else (different spelling, different
+/// mechanism, an extra domain on one side) needs an intersection chase
+/// the judge does not have. A side carrying pins keeps the member-scan
+/// path (exact in both directions); the keep-side cost is the round-33
+/// one — a satisfiable pin-free pair of equivalent-but-differently-
+/// spelled domains loses strict (fail-closed availability, never
+/// callable-by-nothing).
+fn pair_sides_carry_unjudgeable_string_domains(a: &Value, b: &Value) -> bool {
+    fn domains(side: &Value) -> Option<Vec<(&str, &Value)>> {
+        let obj = side.as_object()?;
+        let mut found = Vec::new();
+        if let Some(p) = obj.get("pattern") {
+            found.push(("pattern", p));
+        }
+        if let Some(f) = obj.get("format") {
+            found.push(("format", f));
+        }
+        if found.is_empty() { None } else { Some(found) }
+    }
+    let (Some(side_domains), Some(other_domains)) = (domains(a), domains(b)) else {
         return false;
     };
-    let Some(pb) = b.get("pattern") else {
-        return false;
-    };
-    if pa == pb {
+    let provably_same = side_domains.len() == other_domains.len()
+        && side_domains.iter().zip(other_domains.iter()).all(
+            |((mechanism_a, value_a), (mechanism_b, value_b))| {
+                mechanism_a == mechanism_b && value_a == value_b
+            },
+        );
+    if provably_same {
         return false;
     }
     let side_pinned = |side: &Value| {
@@ -6444,7 +6811,13 @@ fn schema_pair_satisfiable(
     // pattern spellings keep abstaining compatible (identical strings
     // share every match). The cost: a satisfiable PIN-FREE pair of
     // equivalent-but-differently-spelled patterns loses strict
-    // (fail-closed availability, never callable-by-nothing).
+    // (fail-closed availability, never callable-by-nothing). Round 35
+    // (fresh r8 review, live-proven): the refusal widened from the
+    // pattern dimension to the whole top-level string-domain family —
+    // the format dimension composed the same hole
+    // (`format:email` branches beside a `format:uuid` node shipped
+    // strict callable by nothing, as did a `^a$` branch beside the uuid
+    // node); see the predicate's doc for the provably-same keep-side.
     // Round 34 (fresh r7 review, live-proven): the refusal runs on the
     // RAW sides here AND on the RESOLVED sides below (after the
     // `resolved_branch_definition` swap) — a bare-`$ref` side's patterns
@@ -6452,7 +6825,7 @@ fn schema_pair_satisfiable(
     // pattern-carrying definitions sail through and ship `strict: true`
     // on a jointly-empty language through the exact certification path
     // `$ref` spellings take.
-    if pair_sides_carry_differing_pinfree_patterns(a, b) {
+    if pair_sides_carry_unjudgeable_string_domains(a, b) {
         return false;
     }
     // Cycle bounds: see the doc comment. Both sit far above anything a
@@ -6501,7 +6874,7 @@ fn schema_pair_satisfiable(
     // keep the member-scan path (exact in both directions), and the
     // depth/budget arm above already fails constrained sides closed on
     // exhaustion.
-    if pair_sides_carry_differing_pinfree_patterns(a, b) {
+    if pair_sides_carry_unjudgeable_string_domains(a, b) {
         return false;
     }
     let (Some(a_obj), Some(b_obj)) = (a.as_object(), b.as_object()) else {
@@ -6852,30 +7225,6 @@ fn declared_types_disjoint(a: &str, b: &str) -> bool {
     )
 }
 
-/// Whether the documented numeric bounds of the two sides admit no common
-/// number: the lower edges and upper edges combine per side — the stricter
-/// of the two spellings when a node carries both forms — and the windows
-/// cross when the combined lower edge sits past the combined upper edge
-/// (inclusive/exclusive forms compare exactly at the boundary).
-/// Fractional/integer intersections are not chased here — the same
-/// disclosed line the per-node crossing arm draws.
-/// Whether one node's own documented numeric bounds mutually admit no
-/// value: `minimum: 10` beside `maximum: 5`, either exclusive spelling
-/// crossing the opposing bound, and `multipleOf: 0` (no number is a
-/// multiple of zero). The typed-bounds gate arm shares this with the
-/// typeless-composition arm, which applies it when every branch of the
-/// node's own `anyOf` forces a numeric instance — the domain qualification
-/// the typed arm gets from its declared type.
-/// Whether one `anyOf` branch admits only numeric instances: a direct
-/// `number`/`integer` `type`, a numeric `const` pin, an `enum` whose every
-/// member is numeric, a `$ref` resolved (within the hop budget) to any of
-/// those, or a nested `anyOf` whose every branch forces numeric. The
-/// typeless-composition arm keys its within-node crossing/zero-multiple
-/// judgment on this predicate, and a branch that forces numeric through a
-/// member pin rather than a declared `type` string is exactly as unable to
-/// hold a value outside the bounds' domain — the direct-type-only check let
-/// an `enum:[1,2]` branch beside `multipleOf: 0` (or crossed bounds) ship a
-/// union no instance satisfies.
 /// Whether a schema node admits only numeric instances. Tri-state since
 /// round 23: `Unknown` marks a judgment the hop or depth budget exhausted
 /// — a still-`$ref` node after the deref budget, a nested-union chain
@@ -7000,6 +7349,16 @@ fn bounds_number(value: &Value) -> Option<i128> {
         })
 }
 
+/// Whether one node's own documented numeric bounds mutually admit no
+/// value: `minimum: 10` beside `maximum: 5`, either exclusive spelling
+/// crossing the opposing bound, and `multipleOf: 0` (no number is a
+/// multiple of zero). The typed-bounds gate arm shares this with the
+/// typeless-composition arm, which applies it when every branch of the
+/// node's own `anyOf` forces a numeric instance — the domain qualification
+/// the typed arm gets from its declared type.
+/// (Round 35 doc repair, fresh r8 review: this block sat glued onto the
+/// `NumericForcing` enum's doc beside the windows-cross contract and a
+/// verbatim duplicate of `branch_forces_numeric_checked`'s own doc.)
 fn numeric_bounds_contradiction(obj: &Map<String, Value>) -> bool {
     // Each opposing pair crosses when the stricter comparison says so.
     // Round 23: the comparison is EXACT-FIRST — when both bounds of a pair
@@ -7069,8 +7428,6 @@ fn numeric_bounds_contradiction(obj: &Map<String, Value>) -> bool {
 /// guessing). Windows are closed bounds for the scan; a span past
 /// `WINDOW_SCAN_SPAN` abstains, keeping the loop finite and tiny.
 fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
-    const WINDOW_SCAN_SPAN: i128 = 1024;
-
     // The first integer INSIDE the window at the lower edge, across both
     // spellings (the stricter/larger of the pair when both bind). An
     // integral bound is exact through `bounds_number`; a fractional bound
@@ -7139,8 +7496,19 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
     fn node_window_empty(obj: &Map<String, Value>) -> bool {
         // Integer-typed nodes only: a `number`-typed (or typeless) node
         // admits non-integers, and no bounded scan of integers proves a
-        // real-valued window empty.
-        if obj.get("type").and_then(Value::as_str) != Some("integer") {
+        // real-valued window empty. Round 35 (fresh r8 review): the
+        // single-member array spelling `["integer"]` is the same
+        // declaration and joins the gate; wider arrays (integer+null,
+        // integer+number) keep abstaining — null instances ignore bounds
+        // and real instances make the scan unprovable.
+        let declares_integer_only = match obj.get("type") {
+            Some(Value::String(spelling)) => spelling == "integer",
+            Some(Value::Array(spellings)) => {
+                spellings.len() == 1 && spellings[0].as_str().is_some_and(|s| s == "integer")
+            }
+            _ => false,
+        };
+        if !declares_integer_only {
             return false;
         }
         if obj.contains_key("enum") || obj.contains_key("const") || obj.contains_key("anyOf") {
@@ -7188,34 +7556,21 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
         if span >= WINDOW_SCAN_SPAN {
             return false;
         }
-        // Round 34 (fresh r7 review, live-proven): a `multipleOf` whose
-        // magnitude exceeds the window's span leaves the candidate set
-        // `{0}` — every other multiple lies outside the window — and 0
-        // is a multiple of everything, so the window is provably empty
-        // exactly when 0 lies outside it. This closes the huge-multiple
-        // case (`multipleOf: 1e300` over [1, 5]) the old scan abstained
-        // into callable-by-nothing.
-        if multiple.abs() > span as f64 {
-            return !(0 >= lower && 0 <= upper);
-        }
-        let mut point = lower;
-        loop {
-            match fractional_multiple_verdict(point, point as f64, multiple) {
-                Some(true) => return false,
-                Some(false) => {}
-                // An undecidable candidate (subnormal multiple, 2^53-zone
-                // disagreement): the honest verdict abstains.
-                None => return false,
-            }
-            if point == upper {
-                break;
-            }
-            point = match point.checked_add(1) {
-                Some(next) => next,
-                None => return false,
-            };
-        }
-        true
+        // Round 35 (fresh r8 review, live-proven): the scan is the shared
+        // `window_admits_all_wire_multiples` helper — its decidable fast
+        // path for candidates smaller than the multiple replaced the
+        // round-34 span shortcut, whose `{0}`-candidate premise was false
+        // (the window [10, 12] with `multipleOf: 3`, span 2 < 3, holds
+        // the multiple 12; `[3, 3] x 3`, `[10, 10] x 0.5`, `[4, 6] x 5`
+        // were all refused too — satisfiable windows read as empty).
+        // Only Some(false) is emptiness: Some(true) found a multiple and
+        // None (undecidable) abstains, the honest verdict — the first
+        // cut of this wiring mapped None to empty and refused satisfiable
+        // windows whose scan hit the machinery's shift bound.
+        matches!(
+            window_admits_all_wire_multiples(lower, upper, &[multiple]),
+            Some(false)
+        )
     }
 
     fn walk(value: &Value) -> bool {
@@ -7233,6 +7588,9 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
             // keywords; the same line every sibling walker draws) — and
             // only keys in genuine keyword position take the literal skip.
             for (key, value) in obj {
+                // Deliberate superset of `STRICT_NAME_MAP_KEYS` (+ the
+                // dependent tables): round 35 annotation, fresh r8
+                // review, beside the constant's "single copy" doc.
                 if matches!(
                     key.as_str(),
                     "properties"
@@ -7255,6 +7613,23 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
                 if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
                     continue;
                 }
+                // Round 35 (fresh r8 review): annotation keys, `x-`
+                // extension keys, and `additionalItems` are not live
+                // constraint positions on the shipped subset —
+                // `title`/`description` values are never schemas in any
+                // draft this module reads, an `x-` key is the extension
+                // convention (unknown keywords are ignored per 2020-12
+                // §6.1.1... they ship verbatim unjudged), and
+                // `additionalItems` ships verbatim unjudged (it is in
+                // neither the unrepresentable family nor the widening
+                // strip), so a constraint-shaped object there failed a
+                // satisfiable tool closed for a position the wire never
+                // reads — the M-10 sibling the round-34 fix left live.
+                if matches!(key.as_str(), "title" | "description" | "additionalItems")
+                    || key.as_str().starts_with("x-")
+                {
+                    continue;
+                }
                 if walk(value) {
                     return true;
                 }
@@ -7270,6 +7645,19 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
     walk(schema)
 }
 
+/// Whether the documented numeric bounds of the two sides admit no common
+/// number: the lower edges and upper edges combine per side — the stricter
+/// of the two spellings when a node carries both forms — and the windows
+/// cross when the combined lower edge sits past the combined upper edge
+/// (inclusive/exclusive forms compare exactly at the boundary).
+/// Fractional/integer intersections are not chased here — the same
+/// disclosed line the per-node crossing arm draws (round 35 adds the
+/// joint-window `multipleOf` scan below; the fractional-EDGE joint
+/// window still abstains).
+/// (Round 35 doc repair, fresh r8 review: this block sat glued onto the
+/// `NumericForcing` enum's doc since the round-23 doc surgery — the
+/// stranded-foreign-paragraph class the round-30/31/33 doc waves
+/// believed finished.)
 fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     // One edge per side, combined from both documented spellings: the
     // window's true boundary is the stricter of `minimum`/`exclusiveMinimum`
@@ -7352,6 +7740,57 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
             (None, None) => None,
         }
     };
+    // Round 35 (fresh r8 review, live-proven): the crossing test read
+    // bounds only, so a `multipleOf` composed with the joint window into
+    // callable-by-nothing: `anyOf:[{type:number,multipleOf:1e300},
+    // {multipleOf:2e300}]` beside a node `integer [1, 5]` certified
+    // satisfiable pairwise (each side witnesses fine; neither the bare
+    // window pass — anyOf-bearing nodes self-exempt — nor this crossing
+    // ever scanned the joint window) and shipped `strict: true` on a
+    // language the wire admits nothing of; `[1, 1] x 2` behind an anyOf
+    // died identically. The same bounded scan the bare-window pass runs
+    // now decides the JOINT window: the tighter of both sides' exact
+    // integer edges against every side's positive finite `multipleOf`.
+    // Exact edges only — a projected (fractional) edge keeps the pair on
+    // the disclosed abstain. The call sites probe both argument orders,
+    // so the joint window is order-independent by construction. An
+    // admitted candidate keeps the pair uncrossed; an undecidable one
+    // abstains (the honest verdict); an all-non-multiple scan is the
+    // crossing.
+    let multiples: Vec<f64> = [a, b]
+        .iter()
+        .filter_map(|obj| obj.get("multipleOf"))
+        .filter_map(Value::as_f64)
+        .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
+        .collect();
+    let lower = match (
+        edge(a, "minimum", "exclusiveMinimum", i128::max, f64::max).and_then(|e| e.exact),
+        edge(b, "minimum", "exclusiveMinimum", i128::max, f64::max).and_then(|e| e.exact),
+    ) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    };
+    let upper = match (
+        edge(a, "maximum", "exclusiveMaximum", i128::min, f64::min).and_then(|e| e.exact),
+        edge(b, "maximum", "exclusiveMaximum", i128::min, f64::min).and_then(|e| e.exact),
+    ) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    };
+    if !multiples.is_empty()
+        && let (Some(lower), Some(upper)) = (lower, upper)
+        && upper
+            .checked_sub(lower)
+            .is_some_and(|span| span < WINDOW_SCAN_SPAN)
+        && window_admits_all_wire_multiples(lower, upper, &multiples) == Some(false)
+    {
+        return true;
+    }
+
     let (Some(a_lower), Some(b_upper)) = (
         edge(a, "minimum", "exclusiveMinimum", i128::max, f64::max),
         edge(b, "maximum", "exclusiveMaximum", i128::min, f64::min),
@@ -7371,7 +7810,12 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
     // differ by less than one ulp and cross. Both edges projected and tied
     // is a genuine equality — no exact spelling is in play — and stays
     // uncrossed.
-    a_lower.projected == b_upper.projected && (a_lower.exact.is_some() || b_upper.exact.is_some())
+    if a_lower.projected == b_upper.projected
+        && (a_lower.exact.is_some() || b_upper.exact.is_some())
+    {
+        return true;
+    }
+    false
 }
 
 /// Whether an `anyOf` branch is a schema the strict documents describe: a
@@ -8249,9 +8693,13 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
     // exactly-one unions on a wire that rejects root compositions — the
     // irreducible loss is the union's cross-branch exclusion — and the
     // FIRST-WINS merge below ships each branch's property schema
-    // verbatim, so the per-branch contracts survive and only the
-    // exactly-one does not (the group notes beside the call sites
-    // disclose exactly that). The round-33 constraining-literal
+    // verbatim — the first branch that declares a name wins it, so a
+    // LATER branch's differing schema for the same name is dropped and
+    // only the exactly-one cross-branch exclusion is lost (the group
+    // notes beside the call sites disclose the exactly-one cost; the
+    // per-key first-wins loss rides the same disclosure, and
+    // round 35's fresh review flagged the old "per-branch contracts
+    // survive" sentence as overstating exactly this). The round-33 constraining-literal
     // collisions live in the collapse, where they belong (verified
     // closed by the round-7 matrix); a branch property carrying one
     // lands in the root map still constraining. Keys the root already
@@ -8441,9 +8889,26 @@ fn strip_dependent_keywords(schema: &mut Value) -> bool {
                 if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
                     continue;
                 }
+                // Round 35 (fresh r8 review): `dependencies` joins the
+                // name-map family — the generic arm treated the table's
+                // property-NAME keys as keyword position, so a
+                // `dependencies` entry keyed `dependentRequired` lost
+                // that entry to the removal loop while its siblings
+                // shipped (the conditional note claiming the shipped
+                // shape "cannot express conditional requirements" was
+                // then false of what actually ships).
+                // Deliberate superset of `STRICT_NAME_MAP_KEYS`
+                // (+ `dependencies`): round 35 annotation, fresh r8
+                // review — `patternProperties` ships here on the lanes
+                // that never run the enforce delete.
                 if matches!(
                     key.as_str(),
-                    "properties" | "patternProperties" | "$defs" | "definitions" | "$def"
+                    "properties"
+                        | "patternProperties"
+                        | "$defs"
+                        | "definitions"
+                        | "$def"
+                        | "dependencies"
                 ) {
                     if let Some(name_map) = value.as_object_mut() {
                         dropped |= name_map.values_mut().any(strip_dependent_keywords);
@@ -8544,6 +9009,8 @@ pub enum KimiParameterSchemaError {
     ResourceLimitExceeded,
     #[error("Moonshot function parameters contain a non-terminating MFJS reference")]
     NonTerminatingReference,
+    #[error("Moonshot function parameters root reference conflicts with a root sibling constraint")]
+    RootReferenceConflict,
 }
 
 enum MfjsLiteralKind {
@@ -8592,9 +9059,31 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
 
     let mut inlined = resolved;
     for (key, value) in document_root {
-        if key != "$ref" {
-            inlined.insert(key.clone(), value.clone());
+        if key == "$ref" {
+            continue;
         }
+        // Round 35 (fresh r8 review, live-proven): the insert-over let a
+        // root sibling silently REPLACE the definition's same-named
+        // constraint — `properties`/`required` root siblings erased the
+        // definition's `mode` enum and its requiredness, and the merged
+        // shape still validated (`required` ⊆ `properties`) while
+        // admitting arguments the authored conjunct forbids. `$ref`
+        // beside siblings is conjunctive on this pipeline's own doctrine
+        // (2020-12; the round-27 comment at the sanitize gate states
+        // "the definition's constraints conjunct on the wire"), so a
+        // sibling key the definition also carries with a DIFFERENT value
+        // cannot merge by replacement in either direction without losing
+        // a contract: the reshape refuses and the tool drops closed.
+        // Identical values keep merging, and keys the definition does
+        // not carry inline as before (the annotation-sibling pin's
+        // shape).
+        if inlined
+            .get(key.as_str())
+            .is_some_and(|defined| defined != value)
+        {
+            return Err(KimiParameterSchemaError::RootReferenceConflict);
+        }
+        inlined.insert(key.clone(), value.clone());
     }
     *parameters = Value::Object(inlined);
     Ok(())
@@ -8713,28 +9202,49 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
 /// `anyOf` or `oneOf` array — pure schemas without conditional alternatives
 /// are left untouched.
 pub fn sanitize_for_kimi(schema: &mut serde_json::Value) {
-    if let Some(obj) = schema.as_object_mut() {
+    // Round 35 (fresh r8 review, live-proven): the type push below skips
+    // `$ref` branches on the premise that the definition carries the
+    // type. That premise is now CHECKED against the document's own
+    // `$defs` instead of assumed: the walk reads a name→definition-type
+    // snapshot of the root map (types are small strings; the owned copy
+    // avoids aliasing the mutable tree during recursion). Top-level
+    // `$defs` pointers only — a deeper pointer shape cannot resolve here
+    // and takes the fail-closed route like an unresolvable name.
+    let mut definition_types = std::collections::BTreeMap::new();
+    if let Some(defs) = schema.get("$defs").and_then(Value::as_object) {
+        for (name, definition) in defs {
+            definition_types.insert(name.clone(), definition.get("type").cloned());
+        }
+    }
+    sanitize_for_kimi_walk(schema, &definition_types);
+}
+
+fn sanitize_for_kimi_walk(
+    value: &mut Value,
+    definition_types: &std::collections::BTreeMap<String, Option<Value>>,
+) {
+    if let Some(obj) = value.as_object_mut() {
         // Recurse first so a type injected into this object's alternatives is
         // not immediately removed again by processing that freshly-mutated item.
         for map_key in ["properties", "$defs"] {
             if let Some(children) = obj.get_mut(map_key).and_then(Value::as_object_mut) {
                 for child in children.values_mut() {
-                    sanitize_for_kimi(child);
+                    sanitize_for_kimi_walk(child, definition_types);
                 }
             }
         }
         if let Some(items) = obj.get_mut("items") {
-            sanitize_for_kimi(items);
+            sanitize_for_kimi_walk(items, definition_types);
         }
         if let Some(additional) = obj.get_mut("additionalProperties")
             && additional.is_object()
         {
-            sanitize_for_kimi(additional);
+            sanitize_for_kimi_walk(additional, definition_types);
         }
         for union_key in ["anyOf", "oneOf"] {
             if let Some(branches) = obj.get_mut(union_key).and_then(Value::as_array_mut) {
                 for branch in branches {
-                    sanitize_for_kimi(branch);
+                    sanitize_for_kimi_walk(branch, definition_types);
                 }
             }
         }
@@ -8750,14 +9260,25 @@ pub fn sanitize_for_kimi(schema: &mut serde_json::Value) {
         // `InvalidReference` and dropped the whole tool) and branches
         // that are themselves unions (same whitelist failure, and the
         // parent's type cannot distribute into a nested union's own
-        // branches). The collapse pass deliberately preserves
-        // `$ref | null` unions FOR this validator — the very shapes this
-        // push destroyed. A `$ref` branch carries its type inside its
-        // definition, so skipping it ships the intended semantics; a
-        // nested-union branch would silently lose the type, so the
-        // parent's type is RESTORED there and the validator fails the
-        // tool closed honestly (the same drop as before, without the
-        // corrupted shape).
+        // branches).
+        //
+        // Round 35 (fresh r8 review, live-proven): the two remaining SKIP
+        // routes silently dropped the parent's conjunct. The parent type
+        // is not decoration — the authored language is
+        // `type ∧ (b1 ∪ … ∪ bn)`, and shipping the union without the
+        // type widened: all-branch-already-typed shapes
+        // (`{"type":"object","anyOf":[{"type":"string"},{"type":"null"}]}`,
+        // authored empty) shipped the bare union, and `$ref` branches
+        // whose definition carries a DIFFERENT type — or none — shipped
+        // `integer ∪ null` for `string ∧ (integer ∪ null)`. The conjunct
+        // survives a skip only when the branch already carries the SAME
+        // type, or when a `$ref` branch's definition provably does (read
+        // from the document's `$defs` snapshot). Everything else — a
+        // differently-typed branch, a typeless definition, a deeper or
+        // dangling pointer — RESTORES the parent type, and
+        // `validate_mfjs_parameters` fails the tool closed honestly
+        // (`type` beside a union is outside the MFJS sibling whitelist),
+        // the same drop the nested-union route takes.
         let should_push =
             obj.contains_key("type") && (obj.contains_key("anyOf") || obj.contains_key("oneOf"));
         if should_push && let Some(type_val) = obj.remove("type") {
@@ -8772,7 +9293,20 @@ pub fn sanitize_for_kimi(schema: &mut serde_json::Value) {
                             union_branch_left_untyped = true;
                             continue;
                         }
-                        if item_obj.contains_key("$ref") || item_obj.contains_key("type") {
+                        if let Some(pointer) = item_obj.get("$ref").and_then(Value::as_str) {
+                            let resolves_to_same_type = pointer
+                                .strip_prefix("#/$defs/")
+                                .and_then(|name| definition_types.get(name))
+                                .is_some_and(|def_type| def_type == &Some(type_val.clone()));
+                            if !resolves_to_same_type {
+                                union_branch_left_untyped = true;
+                            }
+                            continue;
+                        }
+                        if item_obj.contains_key("type") {
+                            if item_obj.get("type") != Some(&type_val) {
+                                union_branch_left_untyped = true;
+                            }
                             continue;
                         }
                         item_obj.insert("type".to_string(), type_val.clone());
@@ -14900,7 +15434,7 @@ mod tests {
         );
         assert!(
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
-            "past the member cap with a judged constraint present the tool              fails closed instead of shipping the disjoint pair strict"
+            "past the member cap with a judged constraint present the tool fails closed instead of shipping the disjoint pair strict"
         );
         assert_eq!(tool.strict, None);
     }
@@ -15590,7 +16124,7 @@ mod tests {
             assert_eq!(
                 prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
                 should_ship,
-                "{count}-member disjoint enums: judged below the cap,                  fail-closed past it"
+                "{count}-member disjoint enums: judged below the cap, fail-closed past it"
             );
         }
     }
@@ -16340,7 +16874,7 @@ mod tests {
         let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
         assert!(
             !schema_pair_satisfiable(&a, &b, &Value::Null, 0, &mut budget),
-            "an enum pair past the serialized-size cap with declared types              present fails closed"
+            "an enum pair past the serialized-size cap with declared types present fails closed"
         );
         // Small disjoint enums stay inside both caps and still fail.
         let small_a = json!({"type": "string", "enum": ["x"]});
@@ -16680,6 +17214,18 @@ fn sanitize_kimi_parameters_candidate(
     Ok(constraint_note)
 }
 
+/// Normalize a Kimi parameters document for MFJS validation: translate
+/// nested `oneOf` unions to `anyOf` (the wire's sibling whitelist accepts
+/// only `anyOf`; round 35 disclosure, fresh r8 review — the translation
+/// silently widens an overlapping-branch union from exactly-one to
+/// at-least-one, pinned as intended by
+/// `kimi_parameters_converts_nested_oneof_to_supported_anyof`; the
+/// `ConflictingNestedUnion` guard covers only the both-keywords spelling),
+/// then repair empty `items` nodes.
+/// (Round 35 doc repair, fresh r8 review: the "Drop every empty `items`…"
+/// block below sat glued onto THIS item while its owner —
+/// `remove_empty_mfjs_items_schemas`, whose body comment's "provenance
+/// below" pointer it also orphaned — carried a different doc.)
 /// Drop every empty `items` schema node (`"items": {}`) from a Kimi
 /// parameters document.
 ///
@@ -17091,8 +17637,11 @@ fn mfjs_keyword_allowed_for_type(keyword: &str, schema_type: &str, is_root: bool
     // The specification's per-type keyword placement, exactly. `title`, the
     // min/max bound keywords, and `$id` are not listed in the specification
     // and no longer appear anywhere on the wire (the sanitizer strips the
-    // advisory ones); only a direct unsanitized validation call can see them
-    // here, and they fail closed like any other unlisted keyword.
+    // advisory ones), and they fail closed like any other unlisted keyword.
+    // (Round 35, fresh r8 review: the old "only a direct unsanitized
+    // validation call can see them here" sentence was the same false
+    // reachability round 34 trued twice elsewhere — the only production
+    // caller runs post-sanitize, so the arm is defense in depth.)
     //
     // `default` is the one keyword the specification deliberately keeps
     // type-free: "default 字段为目标输出提供一个默认值……这儿不做类型检查，
@@ -17335,6 +17884,13 @@ mod kimi_tests {
 
     #[test]
     fn kimi_sanitize_pushes_type_into_anyof_items() {
+        // Round-35 re-cut (fresh r8 review): the branches here already
+        // carry types DIFFERENT from the parent's — the authored conjunct
+        // (object ∧ (string ∪ null)) is empty, and the old contract
+        // silently dropped the parent type and shipped the bare union
+        // (widening). The push now restores the parent type and
+        // `validate_mfjs_parameters` fails the tool closed honestly; a
+        // typeless branch still receives the push (the second shape).
         let mut schema = json!({
             "type": "object",
             "properties": {
@@ -17349,13 +17905,54 @@ mod kimi_tests {
         });
         sanitize_for_kimi(&mut schema);
         let handle = &schema["properties"]["handle"];
-        assert!(
-            !handle.as_object().unwrap().contains_key("type"),
-            "root type should be removed"
+        assert_eq!(
+            handle["type"],
+            json!("object"),
+            "the parent type is restored when no branch can carry it: {handle}"
         );
-        let any_of = handle["anyOf"].as_array().unwrap();
-        assert_eq!(any_of[0]["type"], "string");
-        assert_eq!(any_of[1]["type"], "null");
+        let mut schema2 = json!({
+            "type": "object",
+            "properties": {
+                "handle": {
+                    "type": "object",
+                    "anyOf": [
+                        {"properties": {"x": {"type": "string"}}},
+                        {"type": "null"}
+                    ]
+                }
+            }
+        });
+        // The null branch still differs from the parent's type — the
+        // honest restore applies there too; the typeless shape below
+        // shows the push itself is alive.
+        sanitize_for_kimi(&mut schema2);
+        assert_eq!(
+            schema2["properties"]["handle"]["type"],
+            json!("object"),
+            "the differently-typed sibling still restores: {schema2}"
+        );
+        let mut schema3 = json!({
+            "type": "object",
+            "properties": {
+                "handle": {
+                    "type": "object",
+                    "anyOf": [{"properties": {"x": {"type": "string"}}}]
+                }
+            }
+        });
+        sanitize_for_kimi(&mut schema3);
+        assert!(
+            !schema3["properties"]["handle"]
+                .as_object()
+                .unwrap()
+                .contains_key("type"),
+            "a pushable-only shape still loses the parent type: {schema3}"
+        );
+        assert_eq!(
+            schema3["properties"]["handle"]["anyOf"][0]["type"],
+            json!("object"),
+            "the push lands on the typeless branch: {schema3}"
+        );
     }
 
     #[test]
@@ -20544,7 +21141,7 @@ mod strict_fixwave_r27 {
         let bare = bare_ref.as_object().expect("map");
         assert!(
             !value_clears_bounds_with(&json!(1), bare, None),
-            "a bare $ref refuses to clear pinned members (round 29): the              judge carries no document root, so the target's constraints              ride the wire unjudged — clearing against the empty local              keyword set advertised values the wire's conjunct rejects.              The round-27 line ('imposes no member constraint') encoded              the pre-E3 funnel; the bare ref itself still SHIPS at the              node level, pinned in strict_fixwave_r29."
+            "a bare $ref refuses to clear pinned members (round 29): the judge carries no document root, so the target's constraints              ride the wire unjudged — clearing against the empty local              keyword set advertised values the wire's conjunct rejects.              The round-27 line ('imposes no member constraint') encoded              the pre-E3 funnel; the bare ref itself still SHIPS at the              node level, pinned in strict_fixwave_r29."
         );
     }
 
@@ -21695,7 +22292,7 @@ mod strict_fixwave_r30 {
         let (all, strict) = verdict(admitting);
         assert!(
             !all,
-            "the funnel cannot resolve the ref alternative and the boolean              sibling refuses the string pin: the tool ships non-strict ({all})"
+            "the funnel cannot resolve the ref alternative and the boolean sibling refuses the string pin: the tool ships non-strict ({all})"
         );
         assert_eq!(strict, None);
         let refusing = json!({
@@ -23636,7 +24233,20 @@ mod strict_fixwave_r37 {
             ]}},
             "required": ["u"]
         });
-        let _note = sanitize_for_xai_parameters(&mut parameters);
+        // Round 35 (fresh r8 review): the keep-side leg used to assert
+        // nothing — an over-aggressive gate (gating at 0 bytes,
+        // flattening everything) stayed green. The under-cap union must
+        // still REHEARSE: the union ships and the flattening fallback
+        // does not run.
+        let keep_note = sanitize_for_xai_parameters(&mut parameters);
+        assert!(
+            parameters["properties"]["u"].get("oneOf").is_some(),
+            "the under-cap union still rehearses instead of flattening: {parameters}"
+        );
+        assert!(
+            keep_note.is_none(),
+            "a rehearsed distinct union emits no flattening note: {keep_note:?}"
+        );
     }
 
     #[test]
@@ -24097,5 +24707,617 @@ mod strict_fixwave_r38 {
             "the plural sentence renders: {}",
             tool.description
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r39 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    // Round 35 (fresh r8 review, live-proven): the round-34 span shortcut
+    // declared the candidate set `{0}` whenever |multiple| exceeded the
+    // span — but a shorter-than-m window can hold a NONZERO multiple
+    // ([10, 12] x 3 holds 12). Satisfiable windows shipped non-strict.
+    // The shared scan's decidable fast path replaces the shortcut.
+    #[test]
+    fn window_scans_find_the_nonzero_multiple_the_span_shortcut_missed() {
+        // [10, 12] x 3: span 2 < 3, and 12 = 4 * 3 is inside.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": 10, "maximum": 12, "multipleOf": 3}},
+            "required": ["n"]
+        }));
+        assert!(all, "the [10,12]x3 window holds 12: {strict:?}");
+        assert_eq!(strict, Some(true));
+        // [3, 3] x 3 and [10, 10] x 0.5: span 0, both hold the point.
+        let (all2, strict2) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": 3, "maximum": 3, "multipleOf": 3}},
+            "required": ["n"]
+        }));
+        assert!(all2, "the [3,3]x3 window holds 3: {strict2:?}");
+        let (all3, strict3) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": 10, "maximum": 10, "multipleOf": 0.5}},
+            "required": ["n"]
+        }));
+        assert!(all3, "10 is a wire multiple of 0.5: {strict3:?}");
+        // Keep-sides: genuinely-empty windows still fail closed — the
+        // huge-multiple control and a negative window with no multiple.
+        let (all4, strict4) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 5, "multipleOf": 1e300}},
+            "required": ["n"]
+        }));
+        assert!(!all4, "no k*1e300 lies in [1,5]");
+        assert_eq!(strict4, None);
+        let (all5, _strict5) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": -4, "maximum": -2, "multipleOf": 5}},
+            "required": ["n"]
+        }));
+        assert!(!all5, "no multiple of 5 lies in [-4,-2]");
+    }
+
+    // Round 35 (fresh r8 review, live-proven): the conditional name-table
+    // bodies joined the prune ban — a dangling name in a
+    // dependentSchemas/dependencies body kept its requirement instead of
+    // pruning into a vacuous `{}`.
+    #[test]
+    fn conditional_name_table_bodies_keep_their_dangling_names() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "dependentSchemas": {"a": {"required": ["confirm"]}}
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["dependentSchemas"]["a"]["required"],
+            json!(["confirm"]),
+            "the 2020-12 conditional body keeps its constraint: {schema}"
+        );
+        let mut schema2 = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "dependencies": {"a": {"required": ["confirm"]}}
+        });
+        sanitize(&mut schema2);
+        assert_eq!(
+            schema2["dependencies"]["a"]["required"],
+            json!(["confirm"]),
+            "the draft-7 conditional body keeps its constraint: {schema2}"
+        );
+        // Keep-side: the founding bet still fires in plain same-instance
+        // composition branches (pinned beside the r38 conditional-bodies
+        // pin's oneOf leg).
+        let mut schema3 = json!({
+            "type": "object",
+            "properties": {"patch": {"type": "string"}},
+            "oneOf": [{"required": ["ghost"]}, {"type": "string"}]
+        });
+        sanitize(&mut schema3);
+        assert_eq!(schema3["oneOf"][0], json!({}));
+    }
+
+    // Round 35 (fresh r8 review, live-proven): a pin-free parent's null
+    // branch language is exactly `{null}` — the merge may claim
+    // losslessness only when the survivor's own pins admit null.
+    #[test]
+    fn pin_free_parent_collapse_owes_the_null_member_the_survivor() {
+        // The survivor's enum rejects null: the merge dies silently
+        // before (every null call lost).
+        let mut schema = json!({
+            "anyOf": [{"type": "null"}, {"type": "string", "enum": ["a", "b"]}]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_some(),
+            "a null-rejecting survivor keeps the union: {schema}"
+        );
+        // A `not:{}` survivor shipped callable by nothing before.
+        let mut schema2 = json!({
+            "anyOf": [{"type": "null"}, {"type": "string", "not": {}}]
+        });
+        sanitize(&mut schema2);
+        assert!(
+            schema2.get("anyOf").is_some(),
+            "an undecidable survivor keeps the union: {schema2}"
+        );
+        // An empty intersection (enum [1,2] inside [5,5]) shipped
+        // admit-nothing before.
+        let mut schema3 = json!({
+            "minimum": 5,
+            "maximum": 5,
+            "anyOf": [{"type": "null"}, {"type": "integer", "enum": [1, 2]}]
+        });
+        sanitize(&mut schema3);
+        assert!(
+            schema3.get("anyOf").is_some(),
+            "an empty-intersection survivor keeps the union: {schema3}"
+        );
+        // Keep-sides: the plain nullable collapse still merges, and a
+        // survivor whose pins admit null merges losslessly.
+        let mut plain = json!({
+            "anyOf": [{"type": "null"}, {"type": "string"}]
+        });
+        sanitize(&mut plain);
+        assert!(
+            plain.get("anyOf").is_none(),
+            "the plain nullable collapse still lands: {plain}"
+        );
+        assert_eq!(plain["nullable"], json!(true));
+        let mut admitting = json!({
+            "anyOf": [{"type": "null"}, {"type": "string", "enum": ["a", null]}]
+        });
+        sanitize(&mut admitting);
+        assert!(
+            admitting.get("anyOf").is_none(),
+            "a null-admitting survivor merges losslessly: {admitting}"
+        );
+    }
+
+    // Round 35 (fresh r8 review, live-proven): the Kimi type push now
+    // checks the conjunct it drops. A branch already carrying a DIFFERENT
+    // type (or a `$ref` whose definition carries a different type or
+    // none) restores the parent type — the validator fails the tool
+    // closed honestly instead of shipping the widened union.
+    #[test]
+    fn kimi_type_push_restores_the_parent_type_when_no_branch_can_carry_it() {
+        // All branches already typed with a different type: the authored
+        // conjunct is empty; the push used to ship the bare union.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"node": {
+                "type": "object",
+                "anyOf": [{"type": "string"}, {"type": "null"}]
+            }},
+            "required": ["node"]
+        });
+        sanitize_for_kimi(&mut schema);
+        assert_eq!(
+            schema["properties"]["node"]["type"],
+            json!("object"),
+            "the parent type is restored for the honest fail-closed shape: {schema}"
+        );
+        // A `$ref` whose definition carries no type: the premise "the
+        // type lives in the definition" is checked, not assumed.
+        let mut schema2 = json!({
+            "type": "object",
+            "properties": {"node": {
+                "type": "object",
+                "anyOf": [{"$ref": "#/$defs/w"}, {"type": "null"}]
+            }},
+            "required": ["node"],
+            "$defs": {"w": {"description": "no type here"}}
+        });
+        sanitize_for_kimi(&mut schema2);
+        assert_eq!(
+            schema2["properties"]["node"]["type"],
+            json!("object"),
+            "a typeless definition cannot carry the conjunct: {schema2}"
+        );
+    }
+
+    #[test]
+    fn kimi_type_push_still_ships_when_the_conjunct_survives_the_skips() {
+        // A `$ref` whose definition carries the SAME type: the skip is
+        // conjunctive-safe and ships (the documented flow).
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"node": {
+                "type": "object",
+                "anyOf": [{"$ref": "#/$defs/w"}]
+            }},
+            "required": ["node"],
+            "$defs": {"w": {"type": "object", "properties": {"x": {"type": "string"}}}}
+        });
+        sanitize_for_kimi(&mut schema);
+        assert!(
+            schema["properties"]["node"].get("type").is_none(),
+            "the resolvable same-type ref skips honestly: {schema}"
+        );
+        // A typeless branch still receives the push.
+        let mut schema2 = json!({
+            "type": "object",
+            "properties": {"node": {
+                "type": "object",
+                "anyOf": [{"properties": {"x": {"type": "string"}}}]
+            }},
+            "required": ["node"]
+        });
+        sanitize_for_kimi(&mut schema2);
+        assert_eq!(
+            schema2["properties"]["node"]["anyOf"][0]["type"],
+            json!("object"),
+            "the push still lands on a typeless branch: {schema2}"
+        );
+    }
+
+    // Round 35 (fresh r8 review, live-proven): a root sibling that
+    // conflicts with the definition's own constraint refuses the inline
+    // instead of silently replacing it.
+    #[test]
+    fn root_ref_inline_refuses_a_conflicting_sibling() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "$ref": "#/$defs/Base",
+            "$defs": {"Base": {
+                "type": "object",
+                "properties": {"mode": {"type": "string", "enum": ["a", "b"]}},
+                "required": ["mode"]
+            }}
+        });
+        let outcome = sanitize_kimi_parameters_candidate(&mut schema);
+        assert!(
+            outcome.is_err(),
+            "a conflicting sibling cannot merge by replacement: {schema}"
+        );
+        // Keep-side: the annotation-sibling inline still lands (the
+        // round-27 pin carries it; a byte-identical-value sibling merges).
+        let mut schema2 = json!({
+            "description": "outer",
+            "type": "object",
+            "$ref": "#/$defs/Base",
+            "$defs": {"Base": {"type": "object", "description": "outer"}}
+        });
+        let outcome2 = sanitize_kimi_parameters_candidate(&mut schema2);
+        assert!(outcome2.is_ok(), "identical values merge: {schema2}");
+    }
+
+    // Round 35 (fresh r8 review, live-proven): `[` was not the only
+    // wire-illegal capture-name spelling that compiles here — regex-syntax
+    // admits any alphanumeric name char, ECMA demands ID_Start/ID_Continue,
+    // and `(?<a²>x)` judged real verdicts under a pattern every ECMA engine
+    // SyntaxErrors. Non-ASCII name bytes now screen; ASCII names keep
+    // judging.
+    #[test]
+    fn non_ascii_capture_names_screen_and_ascii_names_keep_judging() {
+        assert!(has_wire_illegal_capture_name("(?<a\u{00b2}>x)"));
+        assert!(has_wire_illegal_capture_name("(?<\u{0301}a>x)"));
+        assert!(!has_wire_illegal_capture_name("(?<nx>x)"));
+        assert!(!has_wire_illegal_capture_name("a[²]b"));
+        // End-to-end: the screened spelling no longer renders verdicts.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"s": {"type": "string", "pattern": "(?<a\u{00b2}>x)"}},
+            "required": ["s"]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["properties"]["s"]["pattern"],
+            json!("(?<a\u{00b2}>x)"),
+            "the screened pattern ships verbatim: {schema}"
+        );
+    }
+
+    // Round 35 (fresh r8 review, live-proven): the format dimension
+    // composed the pattern dimension's r33 hole — `format:email` branches
+    // beside a `format:uuid` node (and a `^a$` branch beside it) certified
+    // satisfiable pairwise and shipped strict on a language the funnel's
+    // own oracle rejects.
+    #[test]
+    fn cross_mechanism_and_cross_spelling_string_domains_refuse_the_pair() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"u": {
+                "anyOf": [
+                    {"type": "string", "format": "email"},
+                    {"type": "string", "format": "email"}
+                ],
+                "format": "uuid"
+            }},
+            "required": ["u"]
+        }));
+        assert!(!all, "email branches ∧ uuid node is empty");
+        assert_eq!(strict, None);
+        let (all2, strict2) = verdict(json!({
+            "type": "object",
+            "properties": {"u": {
+                "anyOf": [{"type": "string", "pattern": "^a$"}],
+                "format": "uuid"
+            }},
+            "required": ["u"]
+        }));
+        assert!(!all2, "^a$ ∧ uuid is empty");
+        assert_eq!(strict2, None);
+        // Keep-sides: identical spellings share their language and stay
+        // compatible; a pinned side keeps the member-scan path.
+        let (all3, strict3) = verdict(json!({
+            "type": "object",
+            "properties": {"u": {
+                "anyOf": [{"type": "string", "format": "email"}],
+                "format": "email"
+            }},
+            "required": ["u"]
+        }));
+        assert!(
+            all3,
+            "identical email spellings share every match: {strict3:?}"
+        );
+        assert_eq!(strict3, Some(true));
+    }
+
+    // Round 35 (fresh r8 review, live-proven): the coverage arm certified
+    // from the node→branch half alone — a branch pin the node's property
+    // schemas reject certified coverage and shipped strict callable by
+    // nothing. The branch's own pinned members now clear the node through
+    // the same member-scan funnel.
+    #[test]
+    fn coverage_tests_the_branch_pins_against_the_node_shape() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"u": {
+                "type": "object",
+                "properties": {"a": {"const": "x"}},
+                "required": ["a"],
+                "anyOf": [{"type": "object", "properties": {"a": {"type": "string"}},
+                           "required": ["a"], "enum": [{"a": "y"}]}]
+            }},
+            "required": ["u"]
+        }));
+        assert!(!all, "the branch pin {{a:y}} clears no node shape");
+        assert_eq!(strict, None);
+        // Keep-side: a branch pin that clears the node still covers.
+        let (all2, strict2) = verdict(json!({
+            "type": "object",
+            "properties": {"u": {
+                "type": "object",
+                "properties": {"a": {"const": "x"}},
+                "required": ["a"],
+                "anyOf": [{"type": "object", "properties": {"a": {"type": "string"}},
+                           "required": ["a"], "enum": [{"a": "x"}]}]
+            }},
+            "required": ["u"]
+        }));
+        assert!(
+            all2,
+            "the branch pin {{a:x}} clears the node const: {strict2:?}"
+        );
+    }
+
+    // Round 35 (fresh r8 review, live-proven): the pair judge's crossing
+    // test read bounds only, so a `multipleOf` behind an anyOf composed
+    // with the joint window into callable-by-nothing.
+    #[test]
+    fn the_joint_window_scans_either_side_multiple() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "anyOf": [
+                    {"type": "number", "multipleOf": 1e300},
+                    {"type": "number", "multipleOf": 2e300}
+                ],
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(!all, "no integer in [1,5] is a multiple of 1e300 or 2e300");
+        assert_eq!(strict, None);
+        let (all2, strict2) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "anyOf": [{"type": "number"}, {"type": "integer"}],
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1,
+                "multipleOf": 2
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(!all2, "1 is odd: the [1,1]x2 window behind anyOf is empty");
+        assert_eq!(strict2, None);
+        // Keep-side: a satisfiable joint window ships strict.
+        let (all3, strict3) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "anyOf": [{"type": "number", "multipleOf": 1}, {"type": "integer"}],
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(
+            all3,
+            "every integer in [1,5] is a multiple of 1: {strict3:?}"
+        );
+        assert_eq!(strict3, Some(true));
+    }
+
+    // Round 35 (fresh r8 review): the in-class `\b` escape no longer sets
+    // the assertion adjacency — `[\b]*` is the backspace CLASS on both
+    // dialects and keeps judging; the outside spellings still screen.
+    #[test]
+    fn class_backspace_does_not_poison_the_adjacency_state() {
+        assert!(!has_stacked_quantifier("[\\b]*"));
+        assert!(!has_stacked_quantifier("[a\\b]{2}"));
+        assert!(has_stacked_quantifier("^*"));
+        assert!(has_stacked_quantifier("\\b*"));
+    }
+
+    // Round 35 (fresh r8 review, probe-verified): the expansion screen's
+    // open-ended counting tracks the star wrap — nested `{2,}` levels
+    // compound by n+1 per level, so the 65-byte shape that counted
+    // 38 x 2^8 = 9,728 while building ~250k states now screens; the
+    // bounded boundary pin (product exactly 10,000) stays admitted.
+    #[test]
+    fn nested_open_ended_repetition_counts_the_star_wrap() {
+        let nested = "((((((((a{1,38}){2,}){2,}){2,}){2,}){2,}){2,}){2,}){2,}";
+        assert!(
+            compiled_documented_pattern(
+                &json!({ "pattern": nested }).as_object().cloned().unwrap()
+            )
+            .is_none(),
+            "the nested open-ended shape screens past the bound"
+        );
+        let shallow = "(a{1,38}){2,}";
+        assert!(
+            compiled_documented_pattern(
+                &json!({ "pattern": shallow }).as_object().cloned().unwrap()
+            )
+            .is_some(),
+            "39 x 3 stays admitted"
+        );
+    }
+
+    // Round 35 (fresh r8 review): the window walk skips annotation keys
+    // and `additionalItems` — constraint-shaped objects there are not
+    // live positions on the shipped subset.
+    #[test]
+    fn window_walk_skips_annotation_and_dead_positions() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "additionalProperties": false,
+            "x-note": {"type": "integer", "minimum": 10.1, "maximum": 10.9, "multipleOf": 2}
+        }));
+        assert!(
+            all,
+            "an extension key is not a live constraint position: {strict:?}"
+        );
+        assert_eq!(strict, Some(true));
+        let (all2, _strict2) = verdict(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "additionalProperties": false,
+            "additionalItems": {"type": "integer", "minimum": 10.1, "maximum": 10.9, "multipleOf": 2}
+        }));
+        assert!(
+            all2,
+            "additionalItems ships unjudged, so its body is not walked"
+        );
+    }
+
+    // Round 35 (fresh r8 review): the single-member array spelling
+    // declares integer exactly like the string spelling.
+    #[test]
+    fn the_array_integer_spelling_joins_the_window_gate() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": ["integer"],
+                "minimum": 10.5,
+                "maximum": 10.9,
+                "multipleOf": 2
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "no integer lies in [10.5, 10.9]");
+        assert_eq!(strict, None);
+        // A real-admitting window declines the scan: the gate leaves a
+        // number-typed node alone and the tool ships strict.
+        let (all2, strict2) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 10.5,
+                "maximum": 10.9,
+                "multipleOf": 2
+            }},
+            "required": ["n"]
+        }));
+        assert!(all2, "a number-typed window abstains the scan: {strict2:?}");
+        assert_eq!(strict2, Some(true));
+        // The ["integer","null"] spelling fails closed via the null
+        // family (the strict subset cannot represent null instances) —
+        // a different wall than this gate.
+        let (_all3, strict3) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": ["integer", "null"],
+                "minimum": 10.5,
+                "maximum": 10.9,
+                "multipleOf": 2
+            }},
+            "required": ["n"]
+        }));
+        assert_eq!(strict3, None, "the null family fails the union closed");
+    }
+
+    // Round 35 (fresh r8 review, live-proven): a root `enum`/`not` was
+    // deleted silently on the Responses lane; the removal joins the note.
+    #[test]
+    fn responses_root_enum_and_not_removals_disclose() {
+        let mut schema = json!({
+            "type": "object",
+            "enum": [{"a": 1}],
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let note = sanitize_for_responses(&mut schema);
+        assert!(
+            note.as_deref()
+                .is_some_and(|text| text.contains("`enum`/`not` constraint")),
+            "the root-enum removal discloses: {note:?}"
+        );
+        let mut schema2 = json!({
+            "not": {"type": "string"},
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let note2 = sanitize_for_responses(&mut schema2);
+        assert!(note2.is_some(), "the root-not removal discloses: {note2:?}");
+        // Keep-side: an unconstrained root emits no such note.
+        let mut schema3 = json!({
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let note3 = sanitize_for_responses(&mut schema3);
+        assert!(
+            note3.is_none(),
+            "an unconstrained root stays silent: {note3:?}"
+        );
+    }
+
+    // Round 35 (fresh r8 review): the composition note no longer fires
+    // for a union the nullable collapse erased losslessly.
+    #[test]
+    fn the_composition_note_reads_the_post_collapse_shape() {
+        let mut schema = json!({
+            "anyOf": [{"type": "null"}, {"type": "string"}]
+        });
+        let note = sanitize_for_responses(&mut schema);
+        assert!(
+            note.is_none(),
+            "a losslessly-collapsed union emits no removal note: {note:?}"
+        );
+        // The lane still forces its root-object contract; the note is the
+        // only thing this fix changes.
+        assert_eq!(schema["type"], json!("object"));
+        assert!(schema.get("anyOf").is_none());
     }
 }
