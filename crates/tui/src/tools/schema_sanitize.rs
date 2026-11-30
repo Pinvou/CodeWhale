@@ -8851,15 +8851,34 @@ fn normalize_kimi_compatibility(
     }
 
     if let Some(constant) = obj.remove("const") {
-        // `{const: null}` translates onto the exact supported spelling
-        // `{type: "null"}` — the bare null node ships elsewhere (union
-        // branches), so this is a translation, not a widening (round-10
-        // review). No enum landing: a `null` enum member would fail the
-        // validator's enum/type rule.
+        // `{const: null}` binds the instance to the null value. With no
+        // declared type the exact supported spelling is `{type: "null"}` —
+        // the bare null node ships elsewhere (union branches), so that is
+        // a translation, not a widening (round-10 review). No enum
+        // landing: a `null` enum member would fail the validator's
+        // enum/type rule.
         if constant.is_null() {
-            if !obj.contains_key("type") {
-                obj.insert("type".to_string(), Value::String("null".to_string()));
+            // With a declared type the pair stays satisfiable only through
+            // a null member: `type: "null"` is already exact, a type array
+            // containing null narrows onto the same exact spelling, and
+            // any other declared type makes the pair unsatisfiable —
+            // dropping the const there would ship the bare declared type
+            // and widen the author's impossible pin (`{type: "object",
+            // const: null}` becoming an ordinary object schema admitting
+            // `{}`, round-12 review). Contradictions fail closed like a
+            // bool const.
+            let satisfiable_with_null = match obj.get("type") {
+                None => true,
+                Some(Value::String(schema_type)) => schema_type == "null",
+                Some(Value::Array(types)) => {
+                    types.iter().any(|value| value.as_str() == Some("null"))
+                }
+                Some(_) => false,
+            };
+            if !satisfiable_with_null {
+                return Err(KimiParameterSchemaError::UnsupportedConstLiteral);
             }
+            obj.insert("type".to_string(), Value::String("null".to_string()));
         } else {
             // A string/number const translates onto the MFJS-supported enum
             // landing verbatim. A bool const has no supported equivalent: its
@@ -14634,6 +14653,67 @@ mod review_wave_tests {
             "required": ["kind"]
         }))
         .expect_err("a boolean const has no exact MFJS spelling");
+        assert_eq!(err, KimiParameterSchemaError::UnsupportedConstLiteral);
+    }
+
+    // Round-12 review P2: `{const: null}` with a declared type keeps the
+    // constraint intersection. `type: "null"` is already exact, a type
+    // array admitting null narrows onto the same exact spelling, and any
+    // other declared type makes the pair unsatisfiable — which must fail
+    // closed instead of silently shipping the bare declared type (the
+    // round-12 witness shipped an ordinary object schema admitting `{}`).
+    #[test]
+    fn typed_null_const_preserves_the_constraint_intersection() {
+        // `type: "null"` plus the const agree exactly.
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {"kind": {"type": "null", "const": serde_json::Value::Null}},
+            "required": ["kind"]
+        }))
+        .expect("null type and null const agree exactly");
+        assert_eq!(wire["properties"]["kind"], json!({"type": "null"}));
+        // Any other declared type: unsatisfiable, fail closed. The
+        // object-shaped and string-shaped witnesses both lose their
+        // impossible null constraint if the const is dropped.
+        for (declared, why) in [
+            (
+                "object",
+                "an object child under a null const is unsatisfiable",
+            ),
+            (
+                "string",
+                "a string child under a null const is unsatisfiable",
+            ),
+        ] {
+            let mut typed = json!({
+                "type": "object",
+                "properties": {"kind": {"type": declared, "const": serde_json::Value::Null}},
+                "required": ["kind"]
+            });
+            let err = sanitize_for_kimi_parameters(&mut typed).unwrap_err();
+            assert_eq!(
+                err,
+                KimiParameterSchemaError::UnsupportedConstLiteral,
+                "{why}: {err:?}"
+            );
+        }
+        // A type array admitting null narrows onto the exact spelling
+        // (the array survives the entry point into this pass).
+        let mut admitting = json!({
+            "type": "object",
+            "properties": {"kind": {"type": ["string", "null"], "const": serde_json::Value::Null}},
+            "required": ["kind"]
+        });
+        sanitize_for_kimi_parameters(&mut admitting)
+            .expect("the null member is the only live intersection");
+        assert_eq!(admitting["properties"]["kind"], json!({"type": "null"}));
+        // And an array without a null member is the same contradiction.
+        let mut refusing = json!({
+            "type": "object",
+            "properties": {"kind": {"type": ["string", "integer"], "const": serde_json::Value::Null}},
+            "required": ["kind"]
+        });
+        let err = sanitize_for_kimi_parameters(&mut refusing).unwrap_err();
         assert_eq!(err, KimiParameterSchemaError::UnsupportedConstLiteral);
     }
 
