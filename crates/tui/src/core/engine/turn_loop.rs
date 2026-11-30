@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::dispatch::{
-    bounded_raw_arguments_excerpt, malformed_tool_arguments_error,
-    normalize_schema_json_containers, parse_completed_tool_input_for_provider,
+    bounded_raw_arguments_excerpt, normalize_schema_json_containers,
+    parse_completed_tool_input_for_provider,
 };
 use super::*;
 use crate::core::authority::{ToolPermission, resolve_tool_permission};
@@ -7898,6 +7898,13 @@ fn resolve_tool_definition<'a>(
             .find(|def| def.name.as_str() == tool_name.as_str());
     }
 
+    // This reservation also covers a registry tool literally NAMED
+    // `_<digit>…` (e.g. an MCP server exposing `_9foo`): active in the
+    // catalog but not offered this request, it stays un-dispatchable on
+    // Moonshot where every other dropped-but-active name still resolves
+    // below — the `_<digit>` namespace belongs to mints, and a raw
+    // spelling that looks like one must not answer for it
+    // (round-13 review documents the exception).
     if moonshot_wire
         && tool_def.is_none()
         && tool_name.len() > 1
@@ -7989,11 +7996,27 @@ fn stop_reason_is_output_limit(stop_reason: Option<&str>) -> bool {
 /// "simplify the set" refactor) flips it.
 #[test]
 fn r10_superset_spellings_are_predicate_members() {
-    assert!(stop_reason_is_output_limit(Some("output_limit")));
-    assert!(stop_reason_is_output_limit(Some("max_completion_tokens")));
-    assert!(stop_reason_is_output_limit(Some("model_length")));
-    assert!(stop_reason_is_output_limit(Some("length")));
-    assert!(stop_reason_is_output_limit(Some("OUTPUT_LIMIT")));
+    // Every member of the production list, not a sample (round-13 review:
+    // `max_tokens`/`max_output_tokens` were deletable with the pin green),
+    // plus the trim/case normalization the predicate applies.
+    for spelling in [
+        "length",
+        "max_tokens",
+        "max_output_tokens",
+        "model_length",
+        "output_limit",
+        "max_completion_tokens",
+    ] {
+        assert!(
+            stop_reason_is_output_limit(Some(spelling)),
+            "{spelling} must stay a predicate member"
+        );
+        let shouted = spelling.to_ascii_uppercase();
+        assert!(
+            stop_reason_is_output_limit(Some(&format!("  {shouted} "))),
+            "{spelling} must survive case and padding normalization"
+        );
+    }
     assert!(!stop_reason_is_output_limit(Some("content_filter")));
     assert!(!stop_reason_is_output_limit(None));
 }
@@ -8225,9 +8248,14 @@ fn finalize_stream_tool_arguments(provider: ApiProvider, tool_state: &mut ToolUs
         if provider == ApiProvider::Moonshot {
             // An empty buffer is structurally malformed for Moonshot's
             // object gate; construct the error directly instead of asserting
-            // the parser's behavior with an unreachable `expect_err`.
-            tool_state.input_parse_error =
-                Some(malformed_tool_arguments_error(&tool_state.input_buffer));
+            // the parser's behavior with an unreachable `expect_err`. The
+            // wording matches the same gate's non-object message so one
+            // failure class carries one model-facing diagnosis
+            // (round-13 review).
+            tool_state.input_parse_error = Some(format!(
+                "malformed tool arguments from model: expected a JSON object, got {}",
+                bounded_raw_arguments_excerpt(&tool_state.input_buffer)
+            ));
             tool_state.input = malformed_tool_arguments_input(&tool_state.input_buffer);
         }
         return;

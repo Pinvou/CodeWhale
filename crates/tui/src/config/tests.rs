@@ -6456,6 +6456,7 @@ fn normalize_model_scenario() {
     {
         for (alias, expected) in [
             ("kimi", DEFAULT_MOONSHOT_MODEL),
+            ("kimi-k2", DEFAULT_MOONSHOT_MODEL),
             ("kimi-k2.7", MOONSHOT_KIMI_K2_7_CODE_MODEL),
             ("kimi-k2.7-code", MOONSHOT_KIMI_K2_7_CODE_MODEL),
             ("kimi-code", DEFAULT_MOONSHOT_MODEL),
@@ -10302,10 +10303,17 @@ fn moonshot_bracketed_alias_remediation_is_endpoint_aware() -> Result<()> {
     let error = Config::load(None, None).expect_err("k3[1m] is not an API id");
     let message = error.to_string();
     assert!(message.contains("model = \"kimi-k3\""), "{message}");
-    assert!(
-        !message.contains("model = \"k3\"."),
-        "direct remediation must not suggest the membership id: {message}"
-    );
+    // Full-id negatives (round-13 review): the trailing-period anchor could
+    // only false-negative — a regression suggesting `k3` mid-sentence (or
+    // the K3.1 membership spellings) matched neither pattern and slipped
+    // through. Pin the whole membership id set instead.
+    for membership_id in ["k3", "k3-256k", "k3.1-pro", "k3.1-pro-highspeed"] {
+        assert!(
+            !message.contains(&format!("model = \"{membership_id}\"")),
+            "direct remediation must not suggest the membership id \
+             {membership_id}: {message}"
+        );
+    }
 
     // A custom Moonshot-compatible gateway keeps the documented pass-through
     // for the bracketed spellings: only the canonical product endpoints

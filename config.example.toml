@@ -290,13 +290,22 @@ allow_shell = true
 approval_policy = "on-request" # on-request | untrusted | never
 sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-access | external-sandbox
 
-# Opt every strict-eligible tool into the stricter Moonshot/DeepSeek tool
-# schema handling (round-10 disclosure; default false). A tool that declares
+# Opt every strict-eligible tool into the stricter tool schema handling
+# across providers (default false). A tool that declares
 # `strict: false` in its implementation opts out on EVERY provider, not only
 # on Moonshot. Note the deliberate conflict: with this on, every tool-bearing
 # turn sends `tool_choice: "required"`, which the legacy Moonshot K2 routes
 # refuse locally — pair this setting with a K3-series model.
 # strict_tool_mode = false
+
+# Kill switch for the Moonshot relaxed tool lane (Moonshot only, default
+# false). When true, tools declaring `strict: false` lose the relaxed lane
+# and run through the same strict sanitizer as every other tool, so a schema
+# the strict intersection cannot represent drops per-tool and no complex
+# schema ships on the wire at all. Turn this on if a Moonshot-compatible
+# endpoint rejects the relaxed lane's complex schemas with a whole-request
+# error.
+# moonshot_strict_tool_elimination = false
 
 # Whether a workspace-write sandbox also lets shell commands reach the
 # network. Default false: being allowed to edit this repository is not a

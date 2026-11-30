@@ -375,6 +375,12 @@ pub struct DeepSeekClient {
     /// resolution as the Codex bearer token.
     pub(super) codex_account_id: Option<String>,
     wire_format: WireFormat,
+    /// Frozen kill switch for the Moonshot relaxed tool lane
+    /// (`moonshot_strict_tool_elimination`): when true, explicit
+    /// `strict: false` tools are sanitized strictly and dropped per-tool
+    /// instead of shipping the relaxed verbatim schema. Route facts travel
+    /// frozen with the client like `route_limits`.
+    moonshot_strict_tool_elimination: bool,
     auth_disabled: bool,
     retry: RetryPolicy,
     /// Auxiliary inspection calls use the normal bounded retry schedule but
@@ -1104,6 +1110,7 @@ impl Clone for DeepSeekClient {
             route_limits: self.route_limits,
             codex_account_id: self.codex_account_id.clone(),
             wire_format: self.wire_format,
+            moonshot_strict_tool_elimination: self.moonshot_strict_tool_elimination,
             auth_disabled: self.auth_disabled,
             retry: self.retry.clone(),
             isolated_request_state: self.isolated_request_state,
@@ -2104,6 +2111,9 @@ impl DeepSeekClient {
             route_limits,
             codex_account_id,
             wire_format,
+            moonshot_strict_tool_elimination: config
+                .moonshot_strict_tool_elimination
+                .unwrap_or(false),
             auth_disabled,
             retry,
             isolated_request_state: false,
@@ -3114,11 +3124,12 @@ impl DeepSeekClient {
         match self.wire_format {
             WireFormat::ChatCompletions => {
                 let chat_shape_provider = self.chat_shape_provider(&request.model);
-                let wire = chat::build_chat_wire_body(
+                let wire = chat::build_chat_wire_body_with_policy(
                     &request,
                     chat_shape_provider,
                     &self.base_url,
                     stream,
+                    self.moonshot_strict_tool_elimination,
                 )?;
                 let url = chat_completions_url(
                     self.chat_transport_base_url(),

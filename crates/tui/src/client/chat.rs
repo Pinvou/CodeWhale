@@ -1533,7 +1533,10 @@ pub(crate) fn moonshot_parameters_prove_object(schema: &Value) -> bool {
 /// safety net.
 ///
 /// Returns the names of the dropped tools, in catalog order.
-fn sanitize_moonshot_chat_tools(chat_tools: &mut Vec<Value>) -> Vec<String> {
+fn sanitize_moonshot_chat_tools(
+    chat_tools: &mut Vec<Value>,
+    moonshot_strict_tool_elimination: bool,
+) -> Vec<String> {
     let mut dropped = Vec::new();
     chat_tools.retain_mut(|tool| {
         let Some(function) = tool
@@ -1543,7 +1546,13 @@ fn sanitize_moonshot_chat_tools(chat_tools: &mut Vec<Value>) -> Vec<String> {
         else {
             return true;
         };
-        if function.get("strict").and_then(Value::as_bool) == Some(false) {
+        // The kill switch falls through to the strict sanitizer below: the
+        // tool's own `strict: false` declaration still reaches the wire on
+        // survivors, but its schema is strict-clean, so nothing
+        // MFJS-hostile ships.
+        if !moonshot_strict_tool_elimination
+            && function.get("strict").and_then(Value::as_bool) == Some(false)
+        {
             if function.get("parameters").is_some_and(|parameters| {
                 crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(parameters)
                     .is_ok()
@@ -1938,6 +1947,18 @@ fn apply_moonshot_history_tool_call_identities(
                 continue;
             };
             let digit_led = decoded.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            // ASSUMPTION (recorded round-13): the digit-led pass-through
+            // below ships a history `function.name` that violates this PR's
+            // own outbound wire pattern (`3d_render` starts with a digit).
+            // The base build never sent that shape, and no vendor receipt
+            // proves the endpoint tolerates pattern-violating HISTORY names
+            // — the live evidence covers ownership tolerance of valid
+            // spellings only. The pass-through is deliberate (re-minting
+            // could rename an inert history twin into a live identity), and
+            // dispatch keys on response spellings, never on replayed
+            // history, so the local turn cannot wedge; the residual risk is
+            // a provider-side 400 on the replayed request if the vendor
+            // validates history names against the same pattern.
             if !digit_led && !moonshot_wire_name_is_valid(&name) {
                 // A contract-violating replayed name stays untouched: it is
                 // inert history the provider already accepted once, and a
@@ -2025,11 +2046,32 @@ pub(crate) struct ChatWireBody {
 /// `stream` selects the streaming shape (`stream` + `stream_options`). The
 /// replay sanitizer also runs on supported Moonshot blocking requests so both
 /// transports honor the same final effective thinking state.
+/// Test seam defaulting the Moonshot relaxed tool lane to shipping. The
+/// production build path always goes through
+/// [`build_chat_wire_body_with_policy`] with the client-frozen policy.
+#[cfg(test)]
 pub(crate) fn build_chat_wire_body(
     request: &MessageRequest,
     provider: ApiProvider,
     base_url: &str,
     stream: bool,
+) -> Result<ChatWireBody> {
+    build_chat_wire_body_with_policy(request, provider, base_url, stream, false)
+}
+
+/// Build the Chat wire body with the Moonshot tool-lane policy explicit.
+/// With `moonshot_strict_tool_elimination` set, tools declaring
+/// `strict: false` lose the relaxed lane: their schemas run through the
+/// same strict sanitizer as every other tool and a schema the strict
+/// intersection cannot represent drops per-tool — no complex schema ships,
+/// so the relaxed lane's whole-request-400 residual cannot fire
+/// (round-10 review disposition, round-13 wave).
+pub(crate) fn build_chat_wire_body_with_policy(
+    request: &MessageRequest,
+    provider: ApiProvider,
+    base_url: &str,
+    stream: bool,
+    moonshot_strict_tool_elimination: bool,
 ) -> Result<ChatWireBody> {
     let messages =
         build_chat_messages_for_request_and_provider_and_route(request, provider, base_url);
@@ -2110,7 +2152,8 @@ pub(crate) fn build_chat_wire_body(
             // advertised (review thread on 5896144003) — while the registry
             // capture above keeps a schema-dropped sibling from lending its
             // spelling to a survivor (review 5910671961).
-            omitted_tool_names = sanitize_moonshot_chat_tools(&mut chat_tools);
+            omitted_tool_names =
+                sanitize_moonshot_chat_tools(&mut chat_tools, moonshot_strict_tool_elimination);
             moonshot_offered_registry_names = chat_tools
                 .iter()
                 .filter_map(|tool| {
@@ -2416,7 +2459,7 @@ impl DeepSeekClient {
                 };
                 if unowned > 0 {
                     crate::logging::warn(format!(
-                        "Moonshot response contains {unowned} tool call(s) naming tools this request did not offer; carried verbatim so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)"
+                        "Moonshot response contains {unowned} tool call(s) naming tools this request did not offer; the block is carried with its canonical identity so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)"
                     ));
                 }
                 return Ok(cached);
@@ -2840,7 +2883,7 @@ impl DeepSeekClient {
             // explains the unknown-tool errors the turn will carry.
             if moonshot_unowned_response_tools > 0 {
                 crate::logging::warn(format!(
-                    "Moonshot stream contains {} tool call(s) naming tools this request did not offer; carried verbatim so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)",
+                    "Moonshot stream contains {} tool call(s) naming tools this request did not offer; the block is carried with its canonical identity so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)",
                     moonshot_unowned_response_tools
                 ));
             }
@@ -5736,7 +5779,7 @@ fn parse_chat_message_for_route_with_owners(
     }
     if unowned_response_tools > 0 {
         crate::logging::warn(format!(
-            "Moonshot response contains {unowned_response_tools} tool call(s) naming tools this request did not offer; carried verbatim so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)"
+            "Moonshot response contains {unowned_response_tools} tool call(s) naming tools this request did not offer; the block is carried with its canonical identity so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)"
         ));
     }
 
@@ -10408,21 +10451,29 @@ mod alias_thinking_detection_tests {
             }
         }
 
-        let mut request = sampling_probe_request(crate::config::KIMI_CODE_HIGHSPEED_MODEL);
-        request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
-        request.tool_choice = Some(json!("required"));
-        let error = crate::client::chat::build_chat_wire_body(
-            &request,
-            ApiProvider::Moonshot,
-            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
-            false,
-        )
-        .err()
-        .expect("the K2.7 membership highspeed id still rejects required");
-        assert!(
-            error.to_string().contains("will not be weakened"),
-            "{error}"
-        );
+        // Round-13 coverage: the membership DEFAULT id (`kimi-for-coding`)
+        // is the route `strict_tool_mode`'s auto-`required` hits on every
+        // tool-bearing turn — the exact conflict the CONFIGURATION
+        // disclosure describes — and both membership legacy ids keep the
+        // K2 restriction, refusing exactly like the direct K2 ids.
+        for model in [
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+            crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+        ] {
+            let mut request = sampling_probe_request(model);
+            request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+            request.tool_choice = Some(json!("required"));
+            let error = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                false,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{model} must refuse required"));
+            let error = error.to_string();
+            assert!(error.contains("will not be weakened"), "{model}: {error}");
+        }
     }
 
     #[test]
@@ -10522,6 +10573,98 @@ mod alias_thinking_detection_tests {
         );
     }
 
+    // Round-10 review disposition, landed in round 13: the kill switch
+    // restores per-tool strict elimination. With
+    // `moonshot_strict_tool_elimination` on, an explicit `strict: false`
+    // tool loses the relaxed lane — its schema runs through the strict
+    // sanitizer and a schema the strict intersection cannot represent
+    // drops per-tool (recorded in `omitted_tool_names` like a schema
+    // drop), so the relaxed lane's whole-request-400 residual cannot fire.
+    #[test]
+    fn moonshot_strict_elimination_drops_relaxed_builtins_per_tool() {
+        let mut request = sampling_probe_request(crate::config::KIMI_CODE_K3_MODEL);
+        let mut relaxed = digit_led_name_probe_tool("relaxed_one_of");
+        relaxed.strict = Some(false);
+        relaxed.input_schema = json!({
+            "type": "object",
+            "properties": {"patch": {"type": "string"}},
+            "oneOf": [{"required": ["patch"]}, {"required": ["replace"]}]
+        });
+        let mut clean = digit_led_name_probe_tool("probe");
+        clean.input_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        request.tools = Some(vec![relaxed, clean]);
+
+        let body = crate::client::chat::build_chat_wire_body_with_policy(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+            true,
+        )
+        .expect(
+            "the incompatible relaxed tool drops per-tool; the clean \
+                 sibling survives",
+        );
+        assert_eq!(
+            body.omitted_tool_names,
+            vec!["relaxed_one_of".to_string()],
+            "the eliminated relaxed tool surfaces in the drop receipt"
+        );
+        let tools = body.body["tools"].as_array().expect("the clean tool ships");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], json!("probe"));
+        assert_ne!(
+            tools[0]["function"]["strict"],
+            json!(false),
+            "no eliminated tool may still carry the relaxed flag on the wire"
+        );
+    }
+
+    #[test]
+    fn moonshot_strict_elimination_sanitizes_a_surviving_relaxed_tool() {
+        // A `strict: false` tool whose schema IS MFJS-representable
+        // survives elimination, but it ships the STRICT-SANITIZED schema
+        // (annotations stripped), not the declared verbatim form — and it
+        // keeps its own non-strict declaration on the wire.
+        let mut request = sampling_probe_request(crate::config::KIMI_CODE_K3_MODEL);
+        let mut relaxed = digit_led_name_probe_tool("probe");
+        relaxed.strict = Some(false);
+        relaxed.input_schema = json!({
+            "type": "object",
+            "title": "Probe",
+            "properties": {"path": {"type": "string", "title": "Path"}},
+            "required": ["path"]
+        });
+        request.tools = Some(vec![relaxed]);
+
+        let body = crate::client::chat::build_chat_wire_body_with_policy(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+            true,
+        )
+        .expect("a strict-representable relaxed tool survives elimination");
+        let function = &body.body["tools"][0]["function"];
+        assert_eq!(
+            function["strict"],
+            json!(false),
+            "the tool's own non-strict declaration stays on the wire"
+        );
+        assert!(
+            function["parameters"].get("title").is_none(),
+            "the schema must be the strict-sanitized form, not the declared \
+             verbatim form: {}",
+            function["parameters"]
+        );
+        assert_eq!(function["parameters"]["type"], json!("object"));
+        assert_eq!(function["parameters"]["required"], json!(["path"]));
+    }
+
     #[test]
     fn moonshot_named_choice_is_rejected_when_thinking_is_active() {
         for (base_url, model) in [
@@ -10557,7 +10700,7 @@ mod alias_thinking_detection_tests {
             let mut request = sampling_probe_request(model);
             request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
             request.tool_choice = Some(json!({"type": "tool", "name": "probe"}));
-            crate::client::chat::build_chat_wire_body(
+            let error = crate::client::chat::build_chat_wire_body(
                 &request,
                 ApiProvider::Moonshot,
                 base_url,
@@ -10565,6 +10708,15 @@ mod alias_thinking_detection_tests {
             )
             .err()
             .expect("always-thinking models cannot express named choice");
+            // Content discrimination (round-13 review): polarity alone
+            // cannot tell a thinking-keyed refusal from an unrelated build
+            // failure on these routes, so pin the actual diagnosis like the
+            // sibling loop below does.
+            let error = error.to_string();
+            assert!(
+                error.contains("thinking is enabled"),
+                "named choice must be refused by the effective-thinking predicate, not an unrelated failure: {error}"
+            );
         }
 
         for (base_url, model) in [

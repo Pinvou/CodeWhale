@@ -776,6 +776,15 @@ fn synthesized_interpreter_tool_schemas_pass_the_moonshot_strict_gate() {
             },
         );
     };
+    // Floor (round-13 review): with neither interpreter the two arms below
+    // both skip and the pin runs zero assertions — a hostile keyword added
+    // to either synthesized schema would pass CI on exactly the machine
+    // that could have caught it.
+    assert!(
+        crate::dependencies::resolve_python_interpreter().is_some()
+            || crate::dependencies::resolve_node().is_some(),
+        "this pin needs at least one interpreter on the host to exercise a          synthesized schema; without one it asserts nothing"
+    );
     if crate::dependencies::resolve_python_interpreter().is_some() {
         let code_execution = catalog
             .iter()
