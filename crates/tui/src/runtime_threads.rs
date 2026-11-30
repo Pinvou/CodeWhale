@@ -93,9 +93,9 @@ pub(crate) const MAX_ROUTED_USAGE_RECORDS_PER_TURN: usize = 2_048;
 /// readers stay coherent; the turn settlement save persists any residue.
 /// Disclosed trade: up to one batch (`ROUTED_USAGE_FLUSH_BATCH`, ~5 KB) of
 /// billing detail that per-record saves would have written can be lost —
-/// by a process crash, and also on graceful exit when a record arrives via
-/// a still-registered terminal-turn sink after that turn's settlement save
-/// (nothing flushes it, since a terminal turn runs no further saves).
+/// by a process crash, or on exit when a record arrives after settlement,
+/// the settled write-through fails (parking it in the stage), and the
+/// last lease is still held at exit so the retire-hook flush never runs.
 /// While writes succeed, at most `BATCH - 1` records are staged between
 /// flushes, but the batch flush itself persists the staged form only after
 /// the append that filled it, so a crash mid-flush loses the whole batch.
@@ -1099,7 +1099,11 @@ pub struct RuntimeThreadStore {
     /// retry ownership as failed writes (review 6024797269): the sink is
     /// acknowledged, so no journal fallback fires, and the next successful
     /// read — a later append or the retirement flush — merges them into the
-    /// turn and persists them. In-memory only, safe for the same reason as
+    /// turn and persists them. If the turn file never becomes readable again
+    /// in this process (e.g. deleted externally while a detached child's
+    /// lease is still held), the queue stays resident until exit; that
+    /// residue is bounded by the acked records' unique source ids and is not
+    /// a leak. In-memory only, safe for the same reason as
     /// [`Self::settled_turns`]: within a live process the queue keeps the
     /// records durable across storage recovery, and after a restart the
     /// records were never persisted anywhere, so there is no acked record a
@@ -1587,10 +1591,17 @@ impl RuntimeThreadStore {
             // resident stage entry holds them; the staged form keeps them
             // retryable (the next flush or append retries it).
             if merged_pending {
+                use std::collections::hash_map::Entry;
                 let mut staged = self.routed_usage_staged.lock();
-                staged
-                    .entry(turn_id.to_string())
-                    .or_insert(StagedRoutedUsage { turn, pending: 1 });
+                match staged.entry(turn_id.to_string()) {
+                    Entry::Occupied(mut existing) => {
+                        existing.get_mut().turn = turn;
+                        existing.get_mut().pending += 1;
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(StagedRoutedUsage { turn, pending: 1 });
+                    }
+                }
             }
             return Err(err);
         }
@@ -1629,8 +1640,6 @@ impl RuntimeThreadStore {
     /// `Ok(false)` when its `source_id` fingerprint was already present (an
     /// exactly-once re-delivery); the per-turn cap evicts the oldest record
     /// instead of rejecting.
-    /// Takes `turn_mutation` itself — callers must not already hold it
-    /// (parking_lot guards are not reentrant).
     /// Takes `turn_mutation` itself — callers must not already hold it
     /// (parking_lot guards are not reentrant).
     pub fn append_routed_usage_staged(
