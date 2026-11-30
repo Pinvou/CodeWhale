@@ -12453,3 +12453,46 @@ fn sanitize_belt_drop_receipts_are_surfaced_on_every_api_face() {
         "every sanitize_workspace_roots call site must surface its receipt"
     );
 }
+
+/// Serve mode's only retention executor is the periodic janitor: the HTTP
+/// session routes persist through `save_session_edit` (no retention side
+/// effect), and a `codewhale serve` process has no autosave actor, boot
+/// janitor, exec persist, or prune route. One tick must therefore enforce
+/// the non-archived cap exactly like the TUI janitor.
+#[tokio::test(flavor = "current_thread")]
+async fn serve_retention_tick_enforces_the_session_cap() {
+    let tmp = tempfile::tempdir().expect("temporary root");
+    let sessions_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    let manager = crate::session_manager::SessionManager::new(sessions_dir.clone())
+        .expect("open the session store");
+    let total = crate::session_manager::MAX_SESSIONS + 5;
+    for _ in 0..total {
+        let session =
+            crate::session_manager::create_saved_session(&[], "local-model", tmp.path(), 0, None);
+        manager
+            .save_session_edit(&session)
+            .expect("seed a session record");
+    }
+    retention_janitor_tick(&sessions_dir).await;
+    let remaining = manager.list_sessions().expect("list after tick");
+    assert_eq!(
+        remaining.len(),
+        crate::session_manager::MAX_SESSIONS,
+        "the serve-mode janitor must cut the non-archived set to the cap"
+    );
+}
+
+/// The janitor task must terminate on cancel instead of outliving the
+/// server shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn serve_retention_janitor_stops_on_cancel() {
+    let tmp = tempfile::tempdir().expect("temporary root");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_server_retention_janitor(tmp.path().to_path_buf(), cancel.clone());
+    cancel.cancel();
+    tokio::time::timeout(ci_scaled(Duration::from_secs(5)), handle)
+        .await
+        .expect("janitor task must exit after cancel")
+        .expect("janitor task must not panic");
+}

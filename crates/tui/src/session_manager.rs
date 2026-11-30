@@ -30,7 +30,7 @@ use uuid::Uuid;
 /// Maximum number of non-archived sessions the retention janitor keeps.
 /// Archived sessions are exempt: archiving is a deliberate user action, so the
 /// retention cap must not silently destroy what the user explicitly put away.
-const MAX_SESSIONS: usize = 1_000;
+pub(crate) const MAX_SESSIONS: usize = 1_000;
 /// Minimum wall-clock spacing between retention-janitor runs triggered by
 /// [`SessionManager::save_session`]. The janitor's scan reads every record
 /// file, and the archived set (exempt from [`MAX_SESSIONS`]) grows that set
@@ -40,8 +40,8 @@ const MAX_SESSIONS: usize = 1_000;
 /// [`SessionManager::save_session_edit`] and never reach this janitor at
 /// all. Sixty seconds keeps retention prompt (it is best-effort pruning,
 /// not a correctness bound) while making the per-save cost `O(1)` in save
-/// frequency.
-const JANITOR_MIN_INTERVAL_SECS: i64 = 60;
+/// frequency. The serve-mode HTTP janitor shares this cadence.
+pub(crate) const JANITOR_MIN_INTERVAL_SECS: i64 = 60;
 /// Maximum session title length, in `char`s. Matches the bound the session
 /// picker's rename prompt has always enforced.
 pub const MAX_SESSION_TITLE_CHARS: usize = 100;
@@ -1259,7 +1259,10 @@ impl SessionManager {
     /// run the full O(records) scan synchronously on the caller's thread
     /// every time. Retention stays enforced by the per-turn autosave actor
     /// (throttled), the boot janitor, `codewhale exec`'s one-shot persist,
-    /// and explicit `/sessions prune`.
+    /// explicit `/sessions prune`, and the serve-mode HTTP janitor
+    /// (`runtime_api::spawn_server_retention_janitor` — the only executor in
+    /// a `codewhale serve` process, which has no actor, boot janitor, exec
+    /// persist, or prune route).
     ///
     /// This split is the load-bearing guard of the retention design: any
     /// recurring save that constructs a fresh [`SessionManager`] per call
@@ -2089,6 +2092,17 @@ impl SessionManager {
     /// active session. A just-resumed session's `updated_at` is stale until
     /// its first post-resume save, so an age prune could otherwise delete the
     /// live session out from under the TUI.
+    ///
+    /// The whole pass runs under the store-scoped retention gate, so it
+    /// serializes with gated archive saves: a record the user archives in
+    /// another process either lands before the listing (and is then deleted
+    /// by age like any other record) or after the pass completes (and
+    /// survives). Without the gate, a prune running from a stale listing
+    /// could delete a just-acknowledged archive by its stale id — the same
+    /// cross-process race the gate closes for the cap path. Note the
+    /// deliberate opposite policy to [`MAX_SESSIONS`]: an age prune deletes
+    /// archived records too (`/sessions prune <days>` is the user's
+    /// reclaim-by-age path, and the cap exempts exactly those records).
     pub fn prune_sessions_older_than_keeping(
         &self,
         max_age: std::time::Duration,
@@ -2096,6 +2110,8 @@ impl SessionManager {
     ) -> std::io::Result<usize> {
         let cutoff = Utc::now()
             - chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::days(365 * 10));
+        let mut retention_store_lock = self.open_retention_store_lock()?;
+        let _retention_gate = retention_store_lock.write()?;
         let sessions = self.list_sessions()?;
         let mut pruned = 0usize;
         for session in sessions {
