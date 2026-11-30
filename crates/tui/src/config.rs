@@ -1122,6 +1122,16 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// strips reshaping or downgrades `tool_choice`), and the doctor's route
 /// report names which surface it answered from — but "the surfaces can
 /// never disagree" holds for the predicate, not for the arguments.
+///
+/// Round 35 disclosure (fresh r8 review): the admitted provider family
+/// includes `DeepseekAnthropic`, so on the official Anthropic-compat
+/// endpoint this predicate admits the pipeline and the reshaped schemas
+/// ship `strict: true` on the Anthropic Messages wire — the same vendor
+/// host, but a lane where neither the beta routing nor the client's
+/// non-beta `function.strict` strip applies (only the beta Chat
+/// endpoints document strict mode). The two official lanes therefore
+/// apply different strict-field dispositions; disclosed here rather
+/// than defended.
 pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
     flag && route_is_official_deepseek_family(provider, base_url)
 }
