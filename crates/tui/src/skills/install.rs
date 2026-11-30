@@ -1908,12 +1908,17 @@ mod tests {
         let max_size: u64 = 4096;
         let compressed_cap: u64 = max_size * 4; // 16 KiB
 
-        // Listener serving two shapes. Shape 2 streams 1 MiB — far beyond
-        // loopback socket buffers — and reports how many 16 KiB chunks the
-        // client let it write. Under the bounded reader the client hangs up
-        // right after the cap, so the server must observe a mid-flight write
-        // failure; a post-buffer reader (the pre-fix shape) consumes every
-        // byte first, so all chunks would land.
+        // Listener serving two shapes. Shape 2 keeps streaming 16 KiB chunks
+        // until its write fails or a bound far above any kernel socket
+        // buffer is reached, and reports (write_failed, delivered). Under
+        // the bounded reader the client stops reading at the cap and drops
+        // the connection, so the server's writes fill the socket buffer and
+        // then fail on the reset — a mid-flight write failure with only a
+        // fraction delivered. A post-buffer reader (the pre-fix shape)
+        // consumes every byte, so the write never fails and the bound is
+        // reached. The 32 MiB bound exceeds every default loopback buffer
+        // ceiling (Linux tcp_rmem/wmem autotune maxes are a few MiB), so
+        // the outcome does not depend on platform buffer sizing.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1940,15 +1945,17 @@ mod tests {
             let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", "");
             let _ = sock.write_all(head.as_bytes()).await;
             let chunk = vec![b'b'; 16 * 1024];
-            let total_chunks = 64; // 1 MiB ≫ socket buffers
+            let chunk_bound = 2048; // 32 MiB ≫ any loopback kernel buffer
             let mut delivered = 0usize;
-            for _ in 0..total_chunks {
+            let mut write_failed = false;
+            for _ in 0..chunk_bound {
                 if sock.write_all(&chunk).await.is_err() {
-                    break; // the client's cap aborted the read
+                    write_failed = true; // the client's cap aborted the read
+                    break;
                 }
                 delivered += 1;
             }
-            delivered
+            (write_failed, delivered)
         });
 
         // Shape 1: the declared oversize is refused before any body byte.
@@ -1962,9 +1969,10 @@ mod tests {
         );
 
         // Shape 2: a streamed oversize aborts at the cap, not after — the
-        // client must disconnect while the server is still writing (a
-        // post-buffer revert delivers all chunks before erroring, so this
-        // pair of assertions is what makes the receipt-bound property red).
+        // client must stop reading and drop the connection while the server
+        // is still writing, which surfaces as the server's write failing
+        // with only a fraction of the bound delivered (a post-buffer revert
+        // consumes everything, so the write never fails).
         let error = match download_with_cap(&format!("http://{addr}/streamed"), max_size).await {
             Err(error) => error,
             Ok(_) => panic!("a streamed oversize must abort at the cap"),
@@ -1973,10 +1981,16 @@ mod tests {
             error.to_string().contains("exceeds compressed size cap"),
             "receipt-bound refusal: {error:#}"
         );
-        let delivered = server.await.expect("server task");
+        let (write_failed, delivered) = server.await.expect("server task");
         assert!(
-            delivered < 64,
-            "the client must abort the read at the cap; the server delivered {delivered}/64 chunks, which means the whole body was buffered"
+            write_failed,
+            "the client must abort the read and drop the connection at the cap; the server wrote \
+             all {delivered} bounded chunks without a write failure, which means the whole body \
+             was buffered"
+        );
+        assert!(
+            delivered < 2048,
+            "the write must fail before the 32 MiB bound; delivered {delivered}/2048 chunks"
         );
     }
 }
