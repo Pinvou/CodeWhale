@@ -9,7 +9,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::{Builder as TempDirBuilder, tempdir};
 mod identity_selection;
-
 mod launch_receipt;
 mod operation_identity;
 mod terminal_parent_mail;
@@ -8331,9 +8330,14 @@ fn verifier_roster_description_states_the_bounded_contract() {
         description.contains("unless a read-only-shell parent clamped its shell authority"),
         "roster description must condition the gates on shell authority — a clamped child keeps probes and loses gates: {description}"
     );
+    assert!(
+        description.contains("a shell-less parent leaves neither"),
+        "roster description must state the shell-less shape — a shell-less parent loses both the gates and the probes: {description}"
+    );
     // The Agent-tool `type` description carries the same truth, briefly —
-    // including the two clauses the model needs before picking: the gates
-    // clamp under a read-only-shell parent, and custom commands are refused.
+    // including the three clauses the model needs before picking: the gates
+    // clamp under a read-only-shell parent, a shell-less parent leaves
+    // neither, and custom commands are refused.
     assert!(
         SUBAGENT_TYPE_DESCRIPTION.contains("test: runs the built-in verification gates"),
         "type description must match the roster: {SUBAGENT_TYPE_DESCRIPTION}"
@@ -8346,6 +8350,10 @@ fn verifier_roster_description_states_the_bounded_contract() {
         SUBAGENT_TYPE_DESCRIPTION
             .contains("a read-only-shell parent clamps the gates (probes remain)"),
         "type description must condition the gates on the parent shell: {SUBAGENT_TYPE_DESCRIPTION}"
+    );
+    assert!(
+        SUBAGENT_TYPE_DESCRIPTION.contains("a shell-less parent leaves neither"),
+        "type description must state the shell-less shape — neither gates nor probes: {SUBAGENT_TYPE_DESCRIPTION}"
     );
     // The fleet roster slot blurb is the third roster surface a model reads
     // (built-in members feed `AgentProfile.description`); it must not
