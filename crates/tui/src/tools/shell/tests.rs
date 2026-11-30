@@ -10437,6 +10437,17 @@ async fn inline_stdin_payload_over_the_cap_refuses() {
         output.content
     );
 }
+/// The payload size the stalled-write fixtures write against a child that
+/// never reads. Must exceed every default pipe capacity so the write
+/// genuinely blocks: Linux allocates 16 pages per pipe, and on the largest
+/// supported page size (64 KiB) that is a 1 MiB buffer — a 200/256 KiB
+/// payload fits inside it and completes without the child reading, which
+/// silently defeats the deadline pin on such kernels. 2 MiB clears that
+/// bound with margin on every platform (macOS defaults to 64 KiB, most
+/// Linux configs to 64 KiB–1 MiB).
+#[cfg(unix)]
+const STALL_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+
 /// Runs a stdin scenario on a worker thread behind a 60 s outer guard. The
 /// scenario's own deadline machinery is what should finish it; a mechanism
 /// regression that never returns trips this guard instead (the join can
@@ -10721,7 +10732,7 @@ fn write_stdin_to_a_child_that_stops_consuming_errors_instead_of_wedging() {
                 .ok_or_else(|| "background execution should return task_id".to_string())?;
             // Far past any pipe buffer on any platform: the write cannot
             // complete unless the child reads, and it never does.
-            let payload = "x".repeat(200 * 1024);
+            let payload = "x".repeat(STALL_PAYLOAD_BYTES);
             let started = std::time::Instant::now();
             let error = manager
                 .write_stdin(&task_id, &payload, false)
@@ -11852,7 +11863,7 @@ fn interact_write_to_a_stalled_tty_command_is_bounded() {
             );
             // Far past any line-discipline input buffer: the write cannot
             // complete unless the child reads, and it never does.
-            let payload = "x".repeat(200 * 1024);
+            let payload = "x".repeat(STALL_PAYLOAD_BYTES);
             let started = std::time::Instant::now();
             let error = manager
                 .write_stdin(&task_id, &payload, false)
@@ -11937,7 +11948,7 @@ fn close_stdin_on_a_stalled_terminal_task_is_bounded_and_claims_no_eof() {
                 "raw mode must be established before the stalled write: {:?}",
                 manager.inspect_job(&task_id).expect("inspect job").snapshot
             );
-            let payload = "x".repeat(200 * 1024);
+            let payload = "x".repeat(STALL_PAYLOAD_BYTES);
             let error = manager
                 .write_stdin(&task_id, &payload, false)
                 .err()
@@ -12726,7 +12737,7 @@ fn bounded_stdin_write_owned_returns_the_writer_and_times_out_clean() {
         .spawn()
         .expect("sleep spawns");
     let stdin = child.stdin.take().expect("stdin piped");
-    let payload = vec![b'x'; 256 * 1024]; // well past the 64 KiB pipe buffer
+    let payload = vec![b'x'; STALL_PAYLOAD_BYTES];
     let started = std::time::Instant::now();
     let (returned, result) =
         super::bounded_stdin_write_owned(super::StdinWriter::Pipe(stdin), payload)
