@@ -34190,8 +34190,9 @@ async fn a_booting_turn_keeps_an_already_declared_surface_reason() {
 
 // === Toolbox eviction note channels ===
 //
-// The bounded conversation toolbox reports bounds-driven evictions to the
-// model through the recorded tool result. These tests pin each channel's
+// The conversation toolbox reports revalidation/serde-failure evictions to
+// the model through the recorded tool result (the fork's size bounds are
+// sentinel-disabled, so bounds-driven eviction cannot fire). These tests pin each channel's
 // wiring: the hydration note parked on the session must ride the batch's
 // first recorded result (or its error), and the retrieval/refresh evictions
 // must ride the triggering result. A regression that drops the take, skips
