@@ -628,21 +628,34 @@ mod tests {
     /// detached walk stops promptly instead of consuming a blocking worker
     /// and file IO for its natural lifetime — and the caller's own token must
     /// stay untouched: cancelling it would abort the whole turn and misreport
-    /// the timeout as a user stop.
+    /// the timeout as a user stop. Both directions are pinned: the shared
+    /// flag asserts the stand-in walk actually observed the cancellation
+    /// (deleting the timeout arm's `walk.cancel()` leaves this red — the
+    /// walk would run to its own 5s deadline), and the caller token stays
+    /// live.
     #[tokio::test]
     async fn test_file_search_timeout_cancels_the_detached_walk() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let caller_token = CancellationToken::new();
+        let walk_stopped = Arc::new(AtomicBool::new(false));
+        let stopped_for_closure = Arc::clone(&walk_stopped);
         let err = run_blocking_file_search(
             Duration::from_millis(20),
             Some(caller_token.clone()),
             move |walk_cancel| {
                 // Stand in for a long walk that only ends early when cancelled.
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                if let Some(walk_token) = walk_cancel {
+                let stopped = if let Some(walk_token) = walk_cancel {
                     while !walk_token.is_cancelled() && std::time::Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                }
+                    walk_token.is_cancelled()
+                } else {
+                    false
+                };
+                stopped_for_closure.store(stopped, Ordering::SeqCst);
                 Ok(Vec::new())
             },
         )
@@ -656,6 +669,14 @@ mod tests {
         assert!(
             !caller_token.is_cancelled(),
             "the timeout is walk-local: cancelling the caller's per-turn token would abort the turn"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !walk_stopped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            walk_stopped.load(Ordering::SeqCst),
+            "the timeout must signal the walk-local token so the detached walk stops"
         );
     }
 
