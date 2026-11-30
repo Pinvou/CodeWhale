@@ -1908,7 +1908,12 @@ mod tests {
         let max_size: u64 = 4096;
         let compressed_cap: u64 = max_size * 4; // 16 KiB
 
-        // Listener serving two shapes.
+        // Listener serving two shapes. Shape 2 streams 1 MiB — far beyond
+        // loopback socket buffers — and reports how many 16 KiB chunks the
+        // client let it write. Under the bounded reader the client hangs up
+        // right after the cap, so the server must observe a mid-flight write
+        // failure; a post-buffer reader (the pre-fix shape) consumes every
+        // byte first, so all chunks would land.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1935,11 +1940,15 @@ mod tests {
             let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", "");
             let _ = sock.write_all(head.as_bytes()).await;
             let chunk = vec![b'b'; 16 * 1024];
-            for _ in 0..8 {
+            let total_chunks = 64; // 1 MiB ≫ socket buffers
+            let mut delivered = 0usize;
+            for _ in 0..total_chunks {
                 if sock.write_all(&chunk).await.is_err() {
                     break; // the client's cap aborted the read
                 }
+                delivered += 1;
             }
+            delivered
         });
 
         // Shape 1: the declared oversize is refused before any body byte.
@@ -1952,7 +1961,10 @@ mod tests {
             "declared-size refusal: {error:#}"
         );
 
-        // Shape 2: a streamed oversize aborts at the cap, not after.
+        // Shape 2: a streamed oversize aborts at the cap, not after — the
+        // client must disconnect while the server is still writing (a
+        // post-buffer revert delivers all chunks before erroring, so this
+        // pair of assertions is what makes the receipt-bound property red).
         let error = match download_with_cap(&format!("http://{addr}/streamed"), max_size).await {
             Err(error) => error,
             Ok(_) => panic!("a streamed oversize must abort at the cap"),
@@ -1961,7 +1973,10 @@ mod tests {
             error.to_string().contains("exceeds compressed size cap"),
             "receipt-bound refusal: {error:#}"
         );
-
-        let _ = server.await;
+        let delivered = server.await.expect("server task");
+        assert!(
+            delivered < 64,
+            "the client must abort the read at the cap; the server delivered {delivered}/64 chunks, which means the whole body was buffered"
+        );
     }
 }
