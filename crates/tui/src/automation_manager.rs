@@ -2975,6 +2975,88 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn failed_delete_hides_archive_from_the_still_live_automation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+
+        let created = manager
+            .create_automation(CreateAutomationRequest {
+                name: "Survive a failed delete".to_string(),
+                prompt: "prompt".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=1".to_string(),
+                cwds: Vec::new(),
+                model: None,
+                model_provider: None,
+                model_provider_id: None,
+                mode: None,
+                allow_shell: None,
+                trust_mode: None,
+                auto_approve: None,
+                delivery_mode: None,
+                status: Some(AutomationStatus::Active),
+            })
+            .expect("create");
+        let now = Utc::now();
+        let mut completed = run_created_at(&created, now);
+        completed.status = AutomationRunStatus::Completed;
+        completed.ended_at = Some(now);
+        manager.save_run(&completed).expect("save run");
+
+        // Force the live-definition removal to fail after the archive write:
+        // dropping the write bit on the automations dir makes remove_file
+        // fail with EACCES while every earlier step of the delete flow (the
+        // definition read, the run listing and the archive writes, which
+        // live outside that dir) still succeeds. Removing a directory entry
+        // needs write permission on the containing dir on unix, so this is
+        // the exact failure window; forcing the same failure on Windows uses
+        // a different mechanism (a read-only file), so the window itself is
+        // only pinned here. The gate under test is platform-independent.
+        let automations_dir = tempdir.path().join("automations");
+        let mut perms = fs::metadata(&automations_dir)
+            .expect("automations dir metadata")
+            .permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&automations_dir, perms.clone()).expect("drop write bit");
+
+        let err = manager
+            .delete_automation(&created.id)
+            .expect_err("removal must fail while the automations dir is unwritable");
+        assert!(
+            err.to_string().contains("Failed to delete automation"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            manager.get_automation(&created.id).is_ok(),
+            "the definition must still be live after the failed delete"
+        );
+        assert!(
+            manager
+                .list_archived_runs(&created.id)
+                .expect("archived runs")
+                .is_empty(),
+            "a still-live automation reports an empty archive even though the records are on disk"
+        );
+
+        perms.set_mode(0o755);
+        fs::set_permissions(&automations_dir, perms).expect("restore write bit");
+        manager
+            .delete_automation(&created.id)
+            .expect("retry after the failure is resolved");
+        assert!(manager.get_automation(&created.id).is_err());
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "the gate hides nothing once the live definition is actually gone"
+        );
+    }
+
+    #[test]
     fn delete_refuses_automation_with_active_run() {
         for status in [AutomationRunStatus::Queued, AutomationRunStatus::Running] {
             let tempdir = tempfile::tempdir().expect("tempdir");
