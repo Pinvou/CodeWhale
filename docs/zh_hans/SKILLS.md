@@ -138,7 +138,7 @@ Codewhale 以两个紧凑层级呈现其随附 skills，这样 agentic 工作流
 | 单一别名所有者 | 不得有两个内置 skills 声称同一别名。 |
 | 无重复条目 | 每个规范名称最多渲染一行目录；别名渲染零行。 |
 | 预算余量 | 随附包单独渲染时低于 `MAX_AVAILABLE_SKILLS_CHARS`（2 400 字符），且**没有**"additional skills omitted"行，因此用户 skills 永远不会被静默挤掉。 |
-| 无上下文污染 | 描述保持单行，并在进入提示前被截断到 `MAX_SKILL_DESCRIPTION_CHARS`（280）。 |
+| 无上下文污染 | 描述保持单行，并在进入提示前被截断到 `MAX_SKILL_DESCRIPTION_CHARS`（400）。 |
 
 ### 区域感知的路由元数据
 
