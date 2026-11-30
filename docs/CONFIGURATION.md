@@ -1810,7 +1810,14 @@ every tool-bearing turn, and that value is refused locally on the legacy
 Moonshot K2 routes (`kimi-k2.6`, `kimi-k2.7-code[-highspeed]`, and the
 membership coding ids), so combining `strict_tool_mode = true` with such a
 route fails every tool-bearing turn until either the setting or the model
-changes (round-10 review; K3-series routes accept `required`).
+changes; K3-series routes accept `required`.
+The relaxed lane carries a residual risk: if Moonshot's server rejects a
+keyword the local object proof accepted, the whole request fails. The
+`moonshot_strict_tool_elimination` key (Moonshot-scoped, default false) is
+the kill switch for that exposure: with it on, tools declaring
+`strict: false` lose the relaxed lane and run through the same strict
+sanitizer as every other tool, so a schema the strict intersection cannot
+represent drops per-tool and no complex schema ships at all.
 See [PROVIDERS.md](PROVIDERS.md#moonshotkimi-chat-completions-tool-schemas)
 and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 

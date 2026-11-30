@@ -468,9 +468,11 @@ fn responses_always_disables_strict_and_normalizes_explicit_non_strict_tools() {
     apply_patch.strict = Some(false);
     apply_patch.input_schema = json!({
         "type": "object",
+        "required": ["replace", "patch", "mode"],
         "properties": {
             "patch": {"type": "string"},
-            "replace": {"type": "array"}
+            "replace": {"type": "array"},
+            "mode": {"type": "string"}
         },
         "oneOf": [
             {"required": ["patch"]},
@@ -488,6 +490,18 @@ fn responses_always_disables_strict_and_normalizes_explicit_non_strict_tools() {
     assert_ne!(
         non_strict_body["tools"][0]["parameters"],
         apply_patch.input_schema
+    );
+    // Teeth against a mirror-pin regression (round-13 review): the fixture's
+    // multi-element `required` is unsorted, and ONLY the explicit
+    // normalization sorts it — `sanitize_for_responses` alone on the raw
+    // schema would ship the declared order. If the production path ever
+    // stops normalizing explicit relaxed tools on this lane, the shipped
+    // order diverges from `expected` and this assertion fails even though
+    // the mirrored computation above stays identical.
+    assert_eq!(
+        non_strict_body["tools"][0]["parameters"]["required"],
+        json!(["mode", "patch", "replace"]),
+        "the wire must carry the canonicalized required order, proving the          explicit normalization ran on this lane"
     );
 
     let mut strict_tool = tools[0].clone();

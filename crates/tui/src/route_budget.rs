@@ -324,7 +324,7 @@ pub(crate) fn effective_max_output_tokens_for_route(
     // conservative static model rows. Automatic request sizing still goes
     // through effective_max_output_tokens.
     let compatibility_source = if route_cap == Some(crate::models::DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
-        && (model.eq_ignore_ascii_case("kimi-k3")
+        && (model.trim().eq_ignore_ascii_case("kimi-k3")
             || crate::config::is_kimi_k31_model_spelling(model))
     {
         OutputCeilingSource::Documented(crate::models::DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)

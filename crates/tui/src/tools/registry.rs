@@ -1649,6 +1649,33 @@ mod raw_budget_tests {
     use super::*;
 
     #[test]
+    fn relaxed_budget_gate_walks_a_property_named_enum() {
+        // Round-13 review: the relaxed gates' position-aware dispatch had
+        // no direct pin — the keyword-drift oracle walks with its own
+        // test-local dispatch, so a production dispatch regression (map
+        // values skipped when the property NAME collides with an
+        // instance-data keyword) would ship unpoliced. A violation only
+        // the walk can see — more `anyOf` branches than
+        // MFJS_MAX_ANY_OF_ITEMS, nested under a property literally named
+        // `enum`, so neither the entry byte/depth budgets nor a name-keyed
+        // skip can account for it — must still fail the gate.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "enum": {"anyOf": (0..501).map(|_| json!({})).collect::<Vec<_>>()}
+            }
+        });
+        let error = crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
+            &schema,
+        )
+        .expect_err("the 501-branch union under properties.enum must be                      seen by the gate's map-value dispatch");
+        assert_eq!(
+            error,
+            crate::tools::schema_sanitize::KimiParameterSchemaError::ResourceLimitExceeded
+        );
+    }
+
+    #[test]
     fn large_schema_still_runs_shared_normalization() {
         let schema = json!({
             "type": "object",

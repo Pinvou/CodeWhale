@@ -965,7 +965,13 @@ dependent keywords. A `strict:false` schema whose root cannot prove an object
 is dropped with a warning rather than being guessed into a different shape.
 A keyword the local object proof accepts can still be rejected by Moonshot's
 server; on the relaxed lane that rejection fails the whole request rather than
-dropping the tool.
+dropping the tool. The `moonshot_strict_tool_elimination` config key
+(Moonshot-scoped, default false) is the kill switch for that exposure: with
+it on, tools declaring `strict: false` lose the relaxed lane and run through
+the same strict sanitizer as every other tool — a schema the strict
+intersection cannot represent drops per-tool, and a `strict: false` tool
+whose schema IS representable ships the strict-sanitized form with its own
+non-strict declaration intact.
 
 ## `strict: false` tools on every provider
 

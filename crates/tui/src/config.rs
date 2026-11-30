@@ -3164,6 +3164,15 @@ pub struct Config {
     /// tool that declares `strict: false` is exempt on every provider: it
     /// keeps its declared schema and is never sent as strict.
     pub strict_tool_mode: Option<bool>,
+    /// Kill switch for the Moonshot relaxed tool lane (round-10 review
+    /// disposition): when true, tools declaring `strict: false` lose the
+    /// relaxed lane on Moonshot Chat Completions and run through the same
+    /// strict sanitizer as every other tool, so a schema the strict
+    /// intersection cannot represent drops per-tool and no complex schema
+    /// ships on the wire at all — the whole-request-400 residual of the
+    /// relaxed lane cannot fire. Moonshot-scoped; ignored on every other
+    /// provider. Default false (the relaxed lane ships).
+    pub moonshot_strict_tool_elimination: Option<bool>,
     /// Additional user-owned system-prompt sources concatenated in declared
     /// order (#454). Paths are expanded via `expand_path` so `~` and env vars
     /// work. Project-scope config is not allowed to set this field; the TUI
@@ -11071,6 +11080,9 @@ fn merge_config(base: Config, override_cfg: Config) -> Config {
         workflow: override_cfg.workflow.or(base.workflow),
         subagents: override_cfg.subagents.or(base.subagents),
         strict_tool_mode: override_cfg.strict_tool_mode.or(base.strict_tool_mode),
+        moonshot_strict_tool_elimination: override_cfg
+            .moonshot_strict_tool_elimination
+            .or(base.moonshot_strict_tool_elimination),
         runtime_api: override_cfg.runtime_api.or(base.runtime_api),
         workshop: override_cfg.workshop.or(base.workshop),
         exec_policy_engine: override_cfg.exec_policy_engine,

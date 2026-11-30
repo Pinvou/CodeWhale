@@ -4052,7 +4052,9 @@ mod tests {
 
     #[test]
     fn kimi_k2_7_code_highspeed_matches_published_rates() {
-        // https://platform.kimi.ai/docs/pricing/chat-k27-code (2026-08-17).
+        // https://platform.kimi.ai/docs/pricing/chat (the per-model
+        // chat-k27-code URL is gone from the docs index; re-verified
+        // 2026-11-29).
         let now = Utc::now();
         let pricing =
             provider_owned_hand_pricing_at(ApiProvider::Moonshot, "kimi-k2.7-code-highspeed", now)

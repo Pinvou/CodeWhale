@@ -248,7 +248,9 @@ fn known_context_window_for_model(model_lower: &str) -> Option<u32> {
         "k3.1-pro" | "k3.1-pro-highspeed" => Some(KIMI_CODE_K3_CONTEXT_WINDOW_TOKENS),
         // `kimi-k2.7-code-highspeed` is the same model on the direct
         // platform's high-speed tier (262,144 context), per
-        // https://platform.kimi.ai/docs/pricing/chat-k27-code (2026-08-17).
+        // https://platform.kimi.ai/docs/pricing/chat (the per-model
+        // chat-k27-code URL is gone from the docs index; re-verified
+        // 2026-11-29).
         "moonshotai/kimi-k2.7-code"
         | "moonshotai/kimi-k2.7-code-highspeed"
         | "moonshotai/kimi-k2.6"
@@ -1117,8 +1119,8 @@ mod tests {
 
     #[test]
     fn kimi_k2_7_code_highspeed_shares_the_k2_7_code_limits() {
-        // https://platform.kimi.ai/docs/pricing/chat-k27-code (2026-08-17):
-        // same model as kimi-k2.7-code, 262,144 context.
+        // https://platform.kimi.ai/docs/pricing/chat (re-verified
+        // 2026-11-29): same model as kimi-k2.7-code, 262,144 context.
         for model in [
             "kimi-k2.7-code-highspeed",
             "moonshotai/kimi-k2.7-code-highspeed",

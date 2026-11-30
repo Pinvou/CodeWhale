@@ -78,8 +78,10 @@ fn catalog_family_candidates(
             Some("trinity-mini".to_string())
         }
         // Keys are exact wire ids (`lower == …`), so kimi-k3 never spills onto
-        // kimi-k3.1-pro and friends. K3.1 stays unmapped on purpose: its
-        // pricing is unknown, so single-tier fallback is the conservative call.
+        // kimi-k3.1-pro and friends. K3.1 stays unmapped on purpose: the
+        // vendor roster documents no same-family cheaper sibling for it (the
+        // only cheaper Moonshot ids are the retired K2 generation), so
+        // single-tier fallback is the conservative call.
         ApiProvider::Moonshot if matches!(lower.as_str(), "kimi-k2.7-code" | "kimi-k3") => {
             Some("kimi-k2.6".to_string())
         }
@@ -2427,7 +2429,8 @@ mod tests {
     fn moonshot_kimi_k3_1_pro_has_no_cheap_tier_mapping() {
         use crate::config::ApiProvider;
 
-        // K3.1 pricing is unknown, so the mapping stays conservative:
+        // K3.1 documents pricing (pricing.rs carries its USD rows) but no
+        // same-family cheaper sibling, so the mapping stays conservative:
         // kimi-k3.1-pro resolves single-tier (cheap = None) instead of
         // guessing the K3 cheap tier applies. Exact-id keys make this the
         // natural behavior — no prefix leakage from the kimi-k3 entry.
