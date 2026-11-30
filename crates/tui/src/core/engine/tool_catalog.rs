@@ -1943,7 +1943,9 @@ fn plan_visibility_keeps_work_catalog_available() {
         ["read"]
     );
     let mut active = HashSet::from(["bash".to_string(), "read".to_string()]);
-    let request = active_tools_for_request(&plan, &active, true).expect("read remains available");
+    let request =
+        active_tools_for_request(&plan, &active, true, crate::config::ToolSchemaPolicy::Auto)
+            .expect("read remains available");
     assert_eq!(
         request.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
         ["read"]
@@ -1986,6 +1988,8 @@ fn plan_visibility_keeps_work_catalog_available() {
         json!([])
     );
 
-    let request = active_tools_for_request(&work, &active, true).expect("Work tools");
+    let request =
+        active_tools_for_request(&work, &active, true, crate::config::ToolSchemaPolicy::Auto)
+            .expect("Work tools");
     assert!(request.iter().any(|tool| tool.name == "bash"));
 }
