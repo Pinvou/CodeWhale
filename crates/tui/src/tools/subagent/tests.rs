@@ -21541,6 +21541,150 @@ fn opt_out_spawn_keeps_posture_shaped_operator_deny_provenance_and_the_lane_clos
     );
 }
 
+#[test]
+fn caller_deny_books_explicit_provenance_and_closes_the_lane_end_to_end() {
+    // A caller deny (`disallowed_tools` on the spawn input) is an operator
+    // restriction, not a clamp rule. The booking into the explicit ledger is
+    // what keeps the bounded read-only lane closed over it, because that
+    // lane consults only the explicit ledger: dropping the booking — or
+    // stamping the request as authority-derived — reopens the lane over a
+    // deny the caller asked for. This is the fail-open direction the
+    // provenance contract exists to hold shut.
+    let tmp = tempdir().expect("tempdir");
+    let mut profile = WorkerRuntimeProfile::for_role(FleetRole::Verifier);
+    profile.shell = crate::worker_profile::ShellPolicy::ReadOnly;
+
+    let request = parse_spawn_request(&json!({
+        "prompt": "verify the diff",
+        "type": "test",
+        "disallowed_tools": ["bash"]
+    }))
+    .expect("parse");
+    assert!(
+        !request.disallowed_tools_from_authority,
+        "the parse must never read the provenance key from model input"
+    );
+
+    merge_spawn_deny_lists(&mut profile, &request);
+
+    assert_eq!(
+        profile.explicit_denied_tools,
+        vec!["bash".to_string()],
+        "the caller deny must carry operator provenance"
+    );
+    assert_eq!(
+        profile.denied_tools,
+        vec!["bash".to_string()],
+        "the caller deny keeps its enforcement"
+    );
+
+    // End to end at the registry the child runs: the lane stays closed —
+    // bash absent from the model-visible catalog and refused at dispatch —
+    // while every other tool keeps working.
+    let mut runtime =
+        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
+    runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime.allow_shell = true;
+    runtime.worker_profile = profile;
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        FleetRole::Verifier,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+    let names: Vec<String> = registry
+        .tools_for_model(&FleetRole::Verifier)
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name == "bash"),
+        "a caller deny must close the probe lane at catalog admission: {names:?}"
+    );
+    assert!(
+        !registry.is_tool_allowed("bash"),
+        "dispatch authorization must refuse bash under the caller deny"
+    );
+    assert!(
+        registry.is_tool_allowed("read_file"),
+        "the caller deny must not spill over unrelated tools"
+    );
+}
+
+#[test]
+fn workflow_authority_stamp_keeps_the_clamped_bash_surface_liftable() {
+    // The exact-Fleet Workflow path forwards its derived `ChildAuthority`
+    // clamp as authority-derived denies (`disallowed_tools_from_authority`).
+    // Those must NOT book into the explicit ledger: the bounded surfaces
+    // the authority deliberately kept — canonical classifier-bounded `bash`
+    // on an inspection role — stay liftable by the carve-outs, while the
+    // legacy `Bash` spelling the clamp names stays refused. Booking the
+    // clamp rule as operator provenance (reverting the authority bypass or
+    // flipping the workflow call site's stamp) closes the lane for every
+    // workflow child and reddens this pin.
+    let tmp = tempdir().expect("tempdir");
+    let mut profile = WorkerRuntimeProfile::for_role(FleetRole::Verifier);
+    profile.shell = crate::worker_profile::ShellPolicy::ReadOnly;
+
+    let mut request = parse_spawn_request(&json!({
+        "prompt": "inspect the worktree",
+        "type": "test",
+        "disallowed_tools": ["Bash"]
+    }))
+    .expect("parse");
+    // What `spawn_subagent_from_input` stamps for the exact-Fleet Workflow
+    // path (its `authority_origin_denies` boundary argument is `true`
+    // there, and the parsed deny list is non-empty).
+    request.disallowed_tools_from_authority = true;
+
+    merge_spawn_deny_lists(&mut profile, &request);
+
+    assert_eq!(
+        profile.denied_tools,
+        vec!["Bash".to_string()],
+        "the authority-derived clamp rule keeps its enforcement"
+    );
+    assert!(
+        profile.explicit_denied_tools.is_empty(),
+        "an authority-derived clamp rule must not book operator provenance: {:?}",
+        profile.explicit_denied_tools
+    );
+
+    // End to end at the registry: the legacy spelling the clamp names is
+    // refused, but the canonical bounded lane the authority kept stays open
+    // at catalog and dispatch.
+    let mut runtime =
+        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
+    runtime.context = ToolContext::new(tmp.path().to_path_buf());
+    runtime.allow_shell = true;
+    runtime.worker_profile = profile;
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        FleetRole::Verifier,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    );
+    assert!(
+        !registry.is_tool_allowed("Bash"),
+        "the clamp's legacy spelling stays refused"
+    );
+    let names: Vec<String> = registry
+        .tools_for_model(&FleetRole::Verifier)
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "bash"),
+        "the authority stamp must keep the clamped lane liftable at catalog admission: {names:?}"
+    );
+    assert!(
+        registry.is_tool_allowed("bash"),
+        "the authority stamp must keep the clamped lane liftable at dispatch"
+    );
+}
+
 // === parse_spawn_request disallowed_tools ===
 #[test]
 fn test_parse_spawn_request_reads_disallowed_tools() {

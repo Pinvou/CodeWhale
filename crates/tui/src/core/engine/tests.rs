@@ -8105,6 +8105,43 @@ fn deterministic_engine_config(workspace: &Path) -> EngineConfig {
 }
 
 #[test]
+fn off_turn_subagent_runtime_seeds_both_operator_deny_ledgers() {
+    // #4042 stamps the session's `--disallowed-tools` onto the parent
+    // runtime so every model-spawned sub-agent inherits the deny list. The
+    // stamp must land in BOTH ledgers: `denied_tools` enforces, and
+    // `explicit_denied_tools` carries the operator provenance the bounded
+    // read-only lane consults. Dropping the explicit twin here would reopen
+    // the classifier-bounded lane over a deny the operator is still
+    // enforcing — the seeding-side shape of the round-4 opt-out bug — so
+    // each ledger assignment is its own load-bearing line and this pin
+    // holds both.
+    let workspace = tempdir().expect("tempdir");
+    let mut config = deterministic_engine_config(workspace.path());
+    config.disallowed_tools = Some(vec!["bash".to_string(), "write_file".to_string()]);
+    // The off-turn runtime keys on the concrete route client, so the
+    // fixture goes through the constructor's own client setup rather than
+    // injecting a model client.
+    let api_config = Config {
+        api_key: Some("operator-deny-seed-fixture".to_string()),
+        ..Config::default()
+    };
+    let (engine, _handle) = Engine::new(config, &api_config);
+
+    let runtime = engine
+        .off_turn_subagent_runtime()
+        .expect("the fixture client must yield an off-turn sub-agent runtime");
+    let expected = vec!["bash".to_string(), "write_file".to_string()];
+    assert_eq!(
+        runtime.worker_profile.denied_tools, expected,
+        "the enforced ledger must carry the operator denies"
+    );
+    assert_eq!(
+        runtime.worker_profile.explicit_denied_tools, expected,
+        "the explicit provenance ledger must carry the operator denies: the bounded lane consults only this book"
+    );
+}
+
+#[test]
 fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
     let mut state = SteerControlState::default();
     let target = state.begin_turn();
