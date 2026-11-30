@@ -7876,6 +7876,7 @@ mod tests {
                 "plain_strict_eligible".to_string(),
             ]),
             true,
+            crate::config::ToolSchemaPolicy::Auto,
         )
         .expect("a non-empty catalog yields a request tool list");
         let relaxed = active
