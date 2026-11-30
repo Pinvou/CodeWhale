@@ -760,11 +760,23 @@ fn reconcile_codex_recovery_deadline(
             parse_recovery_deadline(&bytes).map_err(anyhow::Error::msg)?,
         ))
     };
-    let legacy = legacy_key
-        .map(read)
-        .transpose()?
-        .flatten()
-        .filter(|deadline| *deadline > chrono::Utc::now());
+    let legacy = match legacy_key.map(read).transpose() {
+        Ok(legacy) => legacy
+            .flatten()
+            .filter(|deadline| *deadline > chrono::Utc::now()),
+        Err(error) => {
+            // After migration the account receipt is the authoritative copy;
+            // the legacy file is a spent migration source and is never
+            // deleted. Once an active account deadline exists, an unreadable
+            // or invalid legacy receipt must not wedge dispatch or the
+            // pre-refresh migration. Keep reporting it while no active
+            // account deadline exists, so storage repair stays actionable.
+            match read(key) {
+                Ok(Some(current)) if current > chrono::Utc::now() => None,
+                _ => return Err(error),
+            }
+        }
+    };
     let Some(incoming) = legacy.max(new_deadline) else {
         return read(key);
     };
@@ -1769,6 +1781,10 @@ impl DeepSeekClient {
             // working. Only when no env token exists does the custom endpoint
             // fall back to the generic provider-scoped key resolver.
             match config.codex_credentials(|previous| {
+                // This hook runs only for owned credentials and only before
+                // their bearer rotates; it mirrors the account-scope gates of
+                // `trusted_codex_account_scope` for that one source and
+                // additionally skips alternate issuers and disabled auth.
                 if !previous.uses_official_codex_issuer()
                     || config.model_http_policy.is_some()
                     || auth_disabled
@@ -1855,7 +1871,7 @@ impl DeepSeekClient {
             &base_url,
             &effective_headers,
             codex_account_id.as_deref(),
-            trusted_codex_account && config.model_http_policy.is_none(),
+            trusted_codex_account_scope(trusted_codex_account, config),
         )?;
         let account_scoped = legacy_quota_key.is_some();
         let storage = if account_scoped {
@@ -2320,6 +2336,19 @@ impl DeepSeekClient {
     }
 }
 
+/// Version tag for the account-scoped receipt key recipe. The legacy
+/// credential key stays byte-compatible with older releases; only this
+/// account recipe is versioned.
+const CODEX_OAUTH_ACCOUNT_SCOPE_V1: &str = "codex-oauth-account-v1";
+
+/// Dispatch and the private doctor locator must agree on when an account
+/// scope may be selected. The pre-refresh migration derives the same gate per
+/// credential source inside `Config::codex_credentials`; its owned-store hook
+/// additionally skips alternate issuers and disabled auth before migrating.
+fn trusted_codex_account_scope(trusted_codex_account: bool, config: &Config) -> bool {
+    trusted_codex_account && config.model_http_policy.is_none()
+}
+
 /// One scope recipe for dispatch and the explicit, private doctor locator.
 fn recovery_scope_keys(
     base_url: &str,
@@ -2365,7 +2394,7 @@ fn recovery_scope_keys(
         && quota_headers.remove(AUTHORIZATION.as_str()).is_some()
     {
         let account_key = crate::hashing::sha256_hex(&serde_json::to_vec(&(
-            "codex-oauth-account-v1",
+            CODEX_OAUTH_ACCOUNT_SCOPE_V1,
             &quota_endpoint,
             &quota_headers,
         ))?);
@@ -2383,10 +2412,15 @@ fn recovery_storage_directory(config: &Config) -> Option<std::path::PathBuf> {
     })
 }
 
-/// Locate only the currently selected route. Never construct a client, register
-/// quota state, load a receipt, refresh OAuth, or contact a provider. The result
-/// is private correlation metadata and belongs only in explicit local output.
-pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::PathBuf> {
+/// Locate only the currently selected route: the account receipt and, when it
+/// exists on disk, the selected bearer's legacy receipt — either file can be
+/// the one that needs inspection or repair. Never construct a client, register
+/// quota state, load a receipt's content, refresh OAuth, or contact a provider.
+/// The result is private correlation metadata and belongs only in explicit
+/// local output.
+pub(crate) fn recovery_receipt_location(
+    config: &Config,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     let mut config = config.clone();
     let provider = config.api_provider();
     let (base_url, wire_format) = if provider.metadata().is_some_and(|metadata| {
@@ -2450,20 +2484,22 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
         &base_url,
         &headers,
         account_id.as_deref(),
-        trusted_codex_account && config.model_http_policy.is_none(),
+        trusted_codex_account_scope(trusted_codex_account, &config),
     )?;
     let directory =
         recovery_storage_directory(&config).context("Recovery storage location is unavailable")?;
     let receipt = directory.join(format!("{key}.json"));
-    if let Some(legacy_key) = legacy_key
-        && !receipt.try_exists()?
-    {
-        let legacy_receipt = directory.join(format!("{legacy_key}.json"));
-        if legacy_receipt.try_exists()? {
-            return Ok(legacy_receipt);
+    let legacy_receipt = match legacy_key {
+        Some(legacy_key) => {
+            let legacy_receipt = directory.join(format!("{legacy_key}.json"));
+            // Errors here are the same unreadable-storage conditions the
+            // repair workflow addresses; surfacing them keeps the locator
+            // consistent with the dispatch read it mirrors.
+            legacy_receipt.try_exists()?.then_some(legacy_receipt)
         }
-    }
-    Ok(receipt)
+        None => None,
+    };
+    Ok((receipt, legacy_receipt))
 }
 
 fn build_default_headers(
@@ -3679,7 +3715,9 @@ impl DeepSeekClient {
             reconcile_codex_recovery_deadline(&directory, &key, Some(&legacy), None)
         })
         .await
-        .map_err(|_| anyhow::anyhow!(RECOVERY_READ_ERROR))??;
+        .map_err(|error| {
+            anyhow::anyhow!("Provider recovery task failed ({error}); {RECOVERY_READ_ERROR}")
+        })??;
         if let Some(deadline) = deadline {
             self.shared_quota.extend_pause(deadline);
         }

@@ -159,7 +159,13 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
     let old_bytes = serde_json::to_vec(&deadline).unwrap();
     std::fs::write(&old_path, &old_bytes).unwrap();
-    assert_eq!(recovery_receipt_location(&config).unwrap(), old_path);
+    // The account receipt is the canonical location even before its first
+    // migration; the available legacy receipt is reported alongside it.
+    let account_path = directory.path().join(format!("{key}.json"));
+    assert_eq!(
+        recovery_receipt_location(&config).unwrap(),
+        (account_path.clone(), Some(old_path.clone())),
+    );
     assert!(
         first
             .provider_quota_pause_remaining()
@@ -167,10 +173,15 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
             .unwrap()
             .is_some()
     );
-    let new_path = directory.path().join(format!("{key}.json"));
+    let new_path = account_path;
     assert!(first.shared_quota.remaining().unwrap() > Duration::from_secs(3595));
     assert_eq!(std::fs::read(&old_path).unwrap(), old_bytes);
-    assert_eq!(recovery_receipt_location(&config).unwrap(), new_path);
+    // Both receipt files exist after the dispatch migration; the locator
+    // reports the account receipt and keeps the legacy path available for
+    // repair workflows.
+    let (located, legacy_located) = recovery_receipt_location(&config).unwrap();
+    assert_eq!(located, new_path);
+    assert_eq!(legacy_located.as_deref(), Some(old_path.as_path()));
     first.shared_quota.refused().await;
     let first_capacity = first
         .shared_quota
@@ -206,7 +217,7 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
             .capacity(),
         first_capacity
     );
-    assert_eq!(recovery_receipt_location(&config).unwrap(), new_path);
+    assert_eq!(recovery_receipt_location(&config).unwrap().0, new_path);
     assert!(
         rotated
             .provider_quota_pause_remaining()
@@ -255,6 +266,198 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     let other_account = DeepSeekClient::new(&config).unwrap();
     assert_ne!(other_account.shared_quota.key, key);
     assert!(other_account.shared_quota.remaining().is_none());
+}
+
+// A migrated account receipt is the authoritative deadline copy; the legacy
+// receipt is a spent migration source that nothing deletes.
+#[test]
+fn forkguard_rate_limit_corrupt_legacy_receipt_yields_to_live_account_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = format!("account-{}", uuid::Uuid::new_v4().simple());
+    let legacy = format!("legacy-{}", uuid::Uuid::new_v4().simple());
+    let key_receipt = directory.path().join(format!("{key}.json"));
+    let legacy_receipt = directory.path().join(format!("{legacy}.json"));
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+    std::fs::write(&key_receipt, serde_json::to_vec(&deadline).unwrap()).unwrap();
+    std::fs::write(&legacy_receipt, b"damaged legacy fixture").unwrap();
+    // Dispatch and the pre-refresh migration must not wedge on the spent
+    // legacy file while the account receipt holds an active deadline.
+    assert_eq!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, Some(&legacy), None).unwrap(),
+        Some(deadline),
+    );
+    assert_eq!(
+        std::fs::read(&legacy_receipt).unwrap(),
+        b"damaged legacy fixture"
+    );
+    // Without an active account deadline the corrupt legacy receipt still
+    // fails loudly so storage repair stays actionable.
+    let expired = chrono::Utc::now() - chrono::Duration::hours(1);
+    std::fs::write(&key_receipt, serde_json::to_vec(&expired).unwrap()).unwrap();
+    assert!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, Some(&legacy), None).is_err()
+    );
+    std::fs::remove_file(&key_receipt).unwrap();
+    assert!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, Some(&legacy), None).is_err()
+    );
+}
+
+#[derive(Debug)]
+struct ScopeGateNoPolicy;
+
+impl crate::config::ModelHttpPolicy for ScopeGateNoPolicy {
+    fn configure(
+        &self,
+        builder: reqwest::ClientBuilder,
+        _base_url: &str,
+    ) -> anyhow::Result<reqwest::ClientBuilder> {
+        Ok(builder)
+    }
+}
+
+// The pre-refresh migration only runs for an owned, official-issuer,
+// header-representable bearer without a host HTTP policy. Every other gate
+// keeps the saved files untouched at the refresh boundary.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn forkguard_rate_limit_pre_refresh_migration_respects_scope_gates() {
+    let _env = crate::test_support::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set(
+        "CODEWHALE_HOME",
+        home.path().canonicalize().unwrap(),
+    );
+    let _access = crate::test_support::EnvVarGuard::remove("OPENAI_CODEX_ACCESS_TOKEN");
+    let _legacy_access = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
+    let storage = home.path().join("rate-limit-recovery");
+    std::fs::create_dir(&storage).unwrap();
+    let endpoint = crate::config::DEFAULT_OPENAI_CODEX_BASE_URL;
+    let official_issuer = crate::oauth::CHATGPT_OAUTH_ISSUER;
+    let client_id = crate::oauth::CHATGPT_OAUTH_CLIENT_ID;
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+
+    for (label, issuer, http_policy, old_token) in [
+        (
+            "alternate issuer",
+            "https://issuer.example.invalid/oauth",
+            false,
+            "old-access-fixture",
+        ),
+        (
+            "model http policy",
+            official_issuer,
+            true,
+            "old-access-fixture",
+        ),
+        (
+            "unusable bearer",
+            official_issuer,
+            false,
+            "old\naccess-fixture",
+        ),
+    ] {
+        let account = uuid::Uuid::new_v4().simple().to_string();
+        let generation = format!("chatgpt-auth-{account}.json");
+        let mut config = Config {
+            provider: Some(ApiProvider::OpenaiCodex.as_str().to_owned()),
+            rate_limit_recovery_dir: Some(storage.clone()),
+            ..Config::default()
+        };
+        if http_policy {
+            config.model_http_policy = Some(std::sync::Arc::new(ScopeGateNoPolicy));
+        }
+        config.mark_codewhale_owned_chatgpt_oauth(generation.clone());
+        config
+            .provider_config_for_mut(ApiProvider::OpenaiCodex)
+            .base_url = Some(endpoint.to_owned());
+        let scope = format!("{issuer}::{client_id}");
+        let stale = json!({(&scope): {
+            "access_token": old_token,
+            "refresh_token": "old-refresh-fixture",
+            "expires_at": "2000-01-01T00:00:00Z",
+            "account_id": account,
+            "oidc_issuer": issuer,
+            "oidc_client_id": client_id,
+        }});
+        codewhale_config::with_xai_oauth_lifecycle_lock(|store| {
+            store.write(&generation, &serde_json::to_vec(&stale)?, false)
+        })
+        .unwrap();
+
+        // A live legacy deadline exists for the variants that can still
+        // locate their bearer; an unusable bearer never had a dispatch scope.
+        let legacy_receipt = if old_token.contains('\n') {
+            None
+        } else {
+            let headers = build_default_headers(
+                old_token,
+                &config.http_headers(),
+                ApiProvider::OpenaiCodex,
+                endpoint,
+                WireFormat::Responses,
+                false,
+            )
+            .unwrap();
+            // The migration source is the legacy credential key (`.1`); the
+            // account key (`.0`) must stay absent until a gate allows the copy.
+            let (_, legacy_key) =
+                recovery_scope_keys(endpoint, &headers, Some(&account), true).unwrap();
+            let legacy_receipt = storage.join(format!("{}.json", legacy_key.unwrap()));
+            std::fs::write(&legacy_receipt, serde_json::to_vec(&deadline).unwrap()).unwrap();
+            Some(legacy_receipt)
+        };
+        let before_files: std::collections::BTreeSet<std::path::PathBuf> =
+            std::fs::read_dir(&storage)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+        let fixture_label = label.to_owned();
+        let fixture_storage = storage.clone();
+        let new_token = "refreshed-access-fixture";
+        let client = crate::oauth::with_test_oauth_form(
+            move |url, form| {
+                assert_eq!(url, format!("{issuer}/oauth/token"));
+                assert!(form.contains(&("grant_type", "refresh_token")));
+                assert!(form.contains(&("refresh_token", "old-refresh-fixture")));
+                let now_files: std::collections::BTreeSet<std::path::PathBuf> =
+                    std::fs::read_dir(&fixture_storage)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .collect();
+                assert_eq!(
+                    now_files, before_files,
+                    "{fixture_label}: pre-refresh migration ran despite its scope gate"
+                );
+                Ok((200, json!({"access_token":new_token,"refresh_token":"next-refresh-fixture","expires_in":3600}).to_string()))
+            },
+            || DeepSeekClient::new(&config),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client.api_key, new_token,
+            "{label}: client did not use the refreshed fixture bearer"
+        );
+        if let Some(legacy_receipt) = legacy_receipt {
+            // The gate keeps the credential-bound scope: no continuity across
+            // the rotation and the legacy file stays exactly as written.
+            assert!(!client.shared_quota.account_scoped, "{label}");
+            assert_eq!(
+                std::fs::read(&legacy_receipt).unwrap(),
+                serde_json::to_vec(&deadline).unwrap()
+            );
+        } else {
+            // The unusable bearer still rotates into an account scope for the
+            // refreshed bearer; its lost legacy scope is disclosed upstream.
+            assert!(client.shared_quota.account_scoped, "{label}");
+        }
+        assert_eq!(
+            client.provider_quota_pause_remaining().await.unwrap(),
+            None,
+            "{label}: gated migration must not restore the legacy deadline"
+        );
+    }
 }
 
 // Credential environment is process-wide; keep this fixture on one runtime.
@@ -310,9 +513,9 @@ async fn forkguard_recovery_locator_matches_writer_without_changing_saved_state(
     let first_touch = *first.shared_quota.last_used.lock().unwrap();
     let second_touch = *second.shared_quota.last_used.lock().unwrap();
     let second_deadline = *second.shared_quota.pause.lock().unwrap();
-    assert_eq!(recovery_receipt_location(&config).unwrap(), first_path);
+    assert_eq!(recovery_receipt_location(&config).unwrap().0, first_path);
     assert_eq!(
-        recovery_receipt_location(&other_config).unwrap(),
+        recovery_receipt_location(&other_config).unwrap().0,
         second_path
     );
     assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes);
@@ -333,7 +536,8 @@ async fn forkguard_recovery_locator_matches_writer_without_changing_saved_state(
     let _account =
         crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCOUNT_ID", "locator-codex-account-a");
     let account_a = DeepSeekClient::new(&codex).unwrap();
-    let path_a = recovery_receipt_location(&codex).unwrap();
+    let (path_a, legacy_a) = recovery_receipt_location(&codex).unwrap();
+    assert_eq!(legacy_a, None);
     assert_eq!(
         path_a.file_stem().unwrap().to_str().unwrap(),
         account_a.shared_quota.key
@@ -341,7 +545,8 @@ async fn forkguard_recovery_locator_matches_writer_without_changing_saved_state(
     let _account_b =
         crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCOUNT_ID", "locator-codex-account-b");
     let account_b = DeepSeekClient::new(&codex).unwrap();
-    let path_b = recovery_receipt_location(&codex).unwrap();
+    let (path_b, legacy_b) = recovery_receipt_location(&codex).unwrap();
+    assert_eq!(legacy_b, None);
     assert_eq!(
         path_b.file_stem().unwrap().to_str().unwrap(),
         account_b.shared_quota.key

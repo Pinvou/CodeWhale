@@ -8148,9 +8148,9 @@ fn load_config_from_cli(cli: &Cli) -> Result<Config> {
 
 /// Explicit private diagnostic; ordinary doctor never enters this boundary.
 fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
-    let receipt = tracing::subscriber::with_default(
+    let located = tracing::subscriber::with_default(
         tracing::subscriber::NoSubscriber::default(),
-        || -> Result<String> {
+        || -> Result<serde_json::Value> {
             let mut config = load_config_from_cli(cli)?;
             let workspace = resolve_workspace(cli)?;
             // Interactive project overlays can select a different model/wire
@@ -8174,15 +8174,25 @@ fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
                 explicit_route,
                 false,
             )?;
-            crate::client::recovery_receipt_location(&config)?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
+            let lossless_path = |path: std::path::PathBuf| -> Result<String> {
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
+            };
+            let (receipt, legacy_receipt) = crate::client::recovery_receipt_location(&config)?;
+            let mut report = serde_json::json!({ "receipt": lossless_path(receipt)? });
+            if let Some(legacy_receipt) = legacy_receipt {
+                report["legacy_receipt"] = serde_json::json!(lossless_path(legacy_receipt)?);
+            }
+            Ok(report)
         },
     );
-    receipt.map_or_else(
+    located.map_or_else(
         |_| serde_json::json!({"status": "unavailable"}),
-        |receipt| serde_json::json!({"status": "located", "receipt": receipt}),
+        |mut report| {
+            report["status"] = serde_json::json!("located");
+            report
+        },
     )
 }
 
