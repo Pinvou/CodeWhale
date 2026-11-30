@@ -8165,10 +8165,10 @@ fn collect_readonly_glob_matches(
         // safe over-approximation as the trailing-slash one below (a command
         // the POSIX shells would run inertly refuses when a hidden candidate
         // resolves outside).
-        let next = base.join(&name);
-        if !readonly_entry_matches(component, &name, &next) {
+        if !readonly_entry_matches(component, &name, base) {
             continue;
         }
+        let next = base.join(&name);
         if rest.is_empty() {
             // Every matching entry is judged, even where a trailing-slash
             // pattern (`x*/`) means the shells keep only directories: a
@@ -8201,8 +8201,13 @@ fn collect_readonly_glob_matches(
 /// one is judged without a textual comparison (see
 /// [`readonly_chars_case_fold_sensitive`]).
 fn readonly_star_match(pattern: &str, name: &str) -> bool {
-    let pattern = pattern.to_lowercase();
-    let name = name.to_lowercase();
+    // Both sides are ASCII-or-caseless by the time this runs (the operand
+    // gate refuses cased non-ASCII and fold-sensitive entry names judge
+    // without a textual comparison), so the documented ASCII one-to-one
+    // fold is the whole fold — no Unicode table walk, no allocation
+    // difference for the caseless non-ASCII characters that pass through.
+    let pattern = pattern.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
     let mut pieces = pattern.split('*');
     let first = pieces.next().unwrap_or("");
     let Some(mut rest) = name.strip_prefix(first) else {
@@ -8223,33 +8228,76 @@ fn readonly_star_match(pattern: &str, name: &str) -> bool {
 
 /// Whether a directory entry is a candidate the walker must judge: the
 /// pattern matched the entry's long name (case-folded; non-UTF-8 and
-/// fold-sensitive names judge unconditionally), or — Windows only — the
-/// pattern matched the entry's 8.3 short-name alias.
-fn readonly_entry_matches(component: &str, name: &std::ffi::OsStr, full: &std::path::Path) -> bool {
-    let long_matched = name.to_str().is_none_or(|name| {
+/// fold-sensitive names judge unconditionally), the pattern can still bind
+/// the entry through the DOS empty-extension rule (a dot-bearing wildcard
+/// pattern matches extensionless names on the Windows lanes), or — Windows
+/// only — the pattern matched the entry's 8.3 short-name alias. `base` is
+/// the directory being read; the alias lookup needs the entry's full path,
+/// so it is constructed only when the earlier comparisons already decided
+/// `false` (the join is a per-entry allocation the non-Windows path never
+/// needs).
+fn readonly_entry_matches(component: &str, name: &std::ffi::OsStr, base: &std::path::Path) -> bool {
+    let name_text = name.to_str();
+    let long_matched = name_text.is_none_or(|name| {
         readonly_chars_case_fold_sensitive(name) || readonly_star_match(component, name)
     });
-    long_matched || readonly_short_name_matches(component, full)
+    if long_matched {
+        return true;
+    }
+    if readonly_pattern_binds_empty_extension(component)
+        && name_text.is_none_or(|name| !name.contains('.'))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return readonly_short_name_matches(component, &base.join(name));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        false
+    }
 }
 
-/// The long-name comparison decided `false`; decide from the entry's 8.3
-/// short-name alias. Non-Windows filesystems have no alias layer, so there
-/// is nothing further to match.
-#[cfg(not(windows))]
-fn readonly_short_name_matches(_component: &str, _full: &std::path::Path) -> bool {
-    false
+/// Whether the wildcard pattern component can bind a name that carries no
+/// dot at all. The Windows lanes match wildcards through FindFirstFile and
+/// the provider matcher, which treat a name without a dot as name plus an
+/// empty extension, so a pattern whose last dot is followed by a wildcard
+/// (or by nothing) binds extensionless entries the plain textual match
+/// rejects: `*.*` matches `Makefile` and `link`, `l*.*` matches `link`,
+/// and a trailing-dot spelling like `x*.` matches every extensionless name.
+/// Such an entry is judged at its resolved location like any other
+/// candidate — on the POSIX lanes, where the textual match is the truth,
+/// that is the same safe over-approximation as the hidden-entry and
+/// case-fold ones (an inert POSIX read refuses when the extra candidate
+/// resolves outside). A pattern whose last dot is followed by concrete
+/// extension text (`*.txt`) cannot bind an empty extension under either
+/// dot-splitting convention, so the common dotted-operand spellings keep
+/// the plain textual candidate set. Only walked components reach this
+/// check: the walker handles components without a `*` through the direct
+/// literal path, never through here.
+fn readonly_pattern_binds_empty_extension(component: &str) -> bool {
+    let Some(dot) = component.rfind('.') else {
+        return false;
+    };
+    let extension = &component[dot + 1..];
+    extension.is_empty() || extension.contains('*')
 }
 
-/// The Windows lanes bind wildcard operands through FindFirstFile and the
-/// provider matcher, which match the pattern against the entry's 8.3
-/// short-name alias as well as its long name — "the search includes the
-/// long and short file names" — so a probe like `*.doc` binds
-/// `payload.docx` through `PAYLOAD~1.DOC` while the long-name comparison
-/// rejects it, and the skipped entry's resolved location never crossed the
-/// containment check. The alias comparison folds case and treats a
-/// fold-sensitive alias like a fold-sensitive long name: judged, not
-/// trusted to a textual comparison. A missing, equal, or failed alias
-/// reports no match and the long-name decision stands unchanged.
+/// The long-name comparison and the empty-extension rule decided `false`;
+/// decide from the entry's 8.3 short-name alias. The Windows lanes bind
+/// wildcard operands through FindFirstFile and the provider matcher, which
+/// match the pattern against the entry's 8.3 short-name alias as well as
+/// its long name — "the search includes the long and short file names" —
+/// so a probe like `*.doc` binds `payload.docx` through `PAYLOAD~1.DOC`
+/// while the long-name comparison rejects it, and the skipped entry's
+/// resolved location never crossed the containment check. The alias
+/// comparison folds case and treats a fold-sensitive alias like a
+/// fold-sensitive long name: judged, not trusted to a textual comparison.
+/// A missing, equal, or failed alias reports no match and the earlier
+/// decisions stand unchanged. Windows-only: non-Windows filesystems have
+/// no alias layer, so `readonly_entry_matches` returns `false` directly.
 #[cfg(windows)]
 fn readonly_short_name_matches(component: &str, full: &std::path::Path) -> bool {
     let Some(short) = readonly_windows_short_name(full) else {
