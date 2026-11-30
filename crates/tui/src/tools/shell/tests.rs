@@ -5343,6 +5343,78 @@ fn readonly_glob_walker_judges_the_dot_and_dotdot_candidates() {
     }
 }
 
+/// A dot-bearing wildcard pattern binds extensionless names on the Windows
+/// lanes: FindFirstFile and the provider matcher treat a name without a dot
+/// as name plus an empty extension, so `*.*` matches `Makefile`, `l*.*`
+/// matches `link`, and a trailing-dot spelling matches every extensionless
+/// entry — a binding the plain textual match rejects, which would let the
+/// probe reach past a skipped outside-resolving entry unjudged. The walker
+/// therefore judges extensionless entries whenever the pattern's last dot
+/// is followed by a wildcard or nothing; on the POSIX lanes (where the
+/// textual match is the truth) that is the same safe over-approximation as
+/// the hidden-entry and case-fold candidates, and a pattern whose last dot
+/// is followed by concrete extension text (`*.txt`) keeps the plain
+/// textual candidate set.
+#[cfg(unix)]
+#[test]
+fn readonly_glob_walk_judges_the_dos_empty_extension_candidates() {
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "secret").expect("outside file");
+    std::fs::write(workspace.path().join("notes.txt"), "inside").expect("dotted inside file");
+    let roots = [workspace.path().to_path_buf()];
+
+    // The hole: an extensionless outside symlink is invisible to the
+    // textual `*.*` comparison, but the Windows lanes bind it through the
+    // empty-extension rule.
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        workspace.path().join("Makefile"),
+    )
+    .expect("extensionless outside symlink");
+    let error = enforce_readonly_workspace_operands("cat *.*", &roots, workspace.path())
+        .expect_err("the empty-extension rule binds `Makefile`; it must be judged")
+        .to_string();
+    assert!(error.contains("operand.outside_workspace"), "{error}");
+    // The trailing-dot spelling binds extensionless names too.
+    let error = enforce_readonly_workspace_operands("cat l*.", &roots, workspace.path())
+        .expect_err("a trailing-dot pattern binds extensionless entries as well")
+        .to_string();
+    assert!(error.contains("operand.outside_workspace"), "{error}");
+    // `.*` follows the same over-approximation: the extensionless entry in
+    // a named subdirectory is judged there (at the root the `..` synthesis
+    // would refuse this command independently of the rule, so the
+    // subdirectory is where this leg discriminates).
+    let sub = workspace.path().join("sub");
+    std::fs::create_dir(&sub).expect("sub dir");
+    std::fs::write(sub.join("keep.txt"), "inside").expect("sub dotted inside file");
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), sub.join("Makefile"))
+        .expect("extensionless outside symlink in sub");
+    let error = enforce_readonly_workspace_operands("cat sub/.*", &roots, workspace.path())
+        .expect_err("`.*` judges the extensionless candidate in sub")
+        .to_string();
+    assert!(error.contains("operand.outside_workspace"), "{error}");
+    std::fs::remove_file(workspace.path().join("Makefile")).expect("remove outside link");
+
+    // Control: the same extensionless entry resolving inside stays
+    // admitted, so the rule judges and does not blanket-refuse.
+    std::fs::write(workspace.path().join("Makefile"), "inside").expect("inside Makefile");
+    enforce_readonly_workspace_operands("cat *.*", &roots, workspace.path())
+        .expect("an extensionless candidate resolving inside stays admitted");
+    // Precision control: a pattern whose last dot is followed by concrete
+    // extension text cannot bind an empty extension under either dot-split
+    // convention, so the common dotted spellings keep the textual candidate
+    // set and an extensionless outside symlink does not refuse them.
+    std::fs::remove_file(workspace.path().join("Makefile")).expect("remove inside file");
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        workspace.path().join("Makefile"),
+    )
+    .expect("extensionless outside symlink again");
+    enforce_readonly_workspace_operands("cat *.txt", &roots, workspace.path())
+        .expect("a concrete-extension pattern keeps the textual candidate set");
+}
+
 /// The walk runs in the host before any child exists to time out, so both of
 /// its bounds refuse instead of exploring: more matches than the cap, or a
 /// symlink cycle that a deep pattern re-enters at every level without ever
