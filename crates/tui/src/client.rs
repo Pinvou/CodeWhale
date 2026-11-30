@@ -306,6 +306,7 @@ pub struct DeepSeekClient {
     rate_limiter: Arc<AsyncMutex<TokenBucket>>,
     request_concurrency: Option<ProviderConcurrencyLimiter>,
     shared_quota: Arc<SharedQuota>,
+    legacy_quota_key: Option<String>,
     operation_permit: Arc<std::sync::Mutex<std::sync::Weak<ProviderRequestPermit>>>,
     path_suffix: Option<String>,
     /// Unit tests keep the semantic route exact while sending the actual
@@ -436,6 +437,7 @@ struct TokenBucket {
 
 struct SharedQuota {
     key: String,
+    account_scoped: bool,
     last_used: std::sync::Mutex<Instant>,
     storage: Option<std::path::PathBuf>,
     pause: std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>,
@@ -450,8 +452,10 @@ struct SharedQuota {
 const QUOTA_SCOPE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_QUOTA_SCOPES: usize = 65_536;
 
-fn quota_registry() -> &'static std::sync::Mutex<HashMap<String, Arc<SharedQuota>>> {
-    static QUOTAS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<SharedQuota>>>> =
+type QuotaRegistry = HashMap<(String, Option<std::path::PathBuf>), Arc<SharedQuota>>;
+
+fn quota_registry() -> &'static std::sync::Mutex<QuotaRegistry> {
+    static QUOTAS: std::sync::OnceLock<std::sync::Mutex<QuotaRegistry>> =
         std::sync::OnceLock::new();
     QUOTAS.get_or_init(Default::default)
 }
@@ -460,7 +464,16 @@ fn shared_quota(
     key: String,
     limit: Option<usize>,
     storage: Option<std::path::PathBuf>,
+    account_scoped: bool,
 ) -> Result<Arc<SharedQuota>> {
+    // Account identity survives credential rotation. Keep separately chosen
+    // receipt directories from becoming aliases of the first client built.
+    let storage_scope = if account_scoped {
+        storage.clone()
+    } else {
+        None
+    };
+    let registry_key = (key.clone(), storage_scope);
     let mut quotas = quota_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -477,7 +490,7 @@ fn shared_quota(
                 < QUOTA_SCOPE_RETENTION
             || quota.remaining().is_some()
     });
-    if let Some(quota) = quotas.get(&key) {
+    if let Some(quota) = quotas.get(&registry_key) {
         quota.touch();
         if let (Some(limiter), Some(limit)) = (quota.concurrency.as_ref(), limit) {
             limiter.restrict(limit);
@@ -490,6 +503,7 @@ fn shared_quota(
     );
     let quota = Arc::new(SharedQuota {
         key: key.clone(),
+        account_scoped,
         last_used: std::sync::Mutex::new(Instant::now()),
         storage,
         pause: std::sync::Mutex::new(None),
@@ -500,7 +514,7 @@ fn shared_quota(
         episode: std::sync::Mutex::new((None, 0, 0)),
         adaptive: AsyncMutex::new(()),
     });
-    quotas.insert(key, quota.clone());
+    quotas.insert(registry_key, quota.clone());
     Ok(quota)
 }
 
@@ -512,11 +526,14 @@ impl SharedQuota {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
     }
     fn pause(&self, delay: Duration) {
-        self.touch();
         let deadline = chrono::Duration::from_std(delay)
             .ok()
             .and_then(|d| chrono::Utc::now().checked_add_signed(d))
             .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        self.extend_pause(deadline);
+    }
+    fn extend_pause(&self, deadline: chrono::DateTime<chrono::Utc>) {
+        self.touch();
         let mut pause = self
             .pause
             .lock()
@@ -532,26 +549,27 @@ impl SharedQuota {
     }
     async fn initialize(&self) -> Result<()> {
         self.touch();
-        self.loaded.get_or_try_init(|| async {
-            if cfg!(test) && self.storage.is_none() { return Ok::<(), String>(()); }
-            let storage = self.storage.clone().or_else(|| codewhale_paths::codewhale_home().ok().flatten().map(|p| p.join("rate-limit-recovery")));
-            let Some(storage) = storage else { return Ok(()); };
-            let path = storage.join(format!("{}.json", self.key));
-            let file = match tokio::fs::File::open(&path).await {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(_) => return Err("Cannot read saved provider recovery deadline; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".into()),
-            };
-            let mut limited = tokio::io::AsyncReadExt::take(file, 4097);
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut bytes).await
-                .map_err(|_| "Cannot read saved provider recovery deadline; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".to_owned())?;
-            if bytes.len() > 4096 { return Err("Saved provider recovery deadline is invalid; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".into()); }
-            let reset: chrono::DateTime<chrono::Utc> = serde_json::from_slice(&bytes)
-                .map_err(|_| "Saved provider recovery deadline is invalid; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".to_owned())?;
-            if let Ok(delay) = (reset - chrono::Utc::now()).to_std() { self.pause(delay); }
-            Ok(())
-        }).await.map(|_| ()).map_err(anyhow::Error::msg)
+        self.loaded
+            .get_or_try_init(|| async {
+                if cfg!(test) && self.storage.is_none() {
+                    return Ok::<(), String>(());
+                }
+                let Some(storage) = self.storage.clone().or_else(|| {
+                    codewhale_paths::codewhale_home()
+                        .ok()
+                        .flatten()
+                        .map(|path| path.join("rate-limit-recovery"))
+                }) else {
+                    return Ok(());
+                };
+                if let Some(deadline) = read_recovery_deadline(&storage, &self.key).await? {
+                    self.extend_pause(deadline);
+                }
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
     }
     async fn persist(&self) -> std::result::Result<(), String> {
         if cfg!(test) && self.storage.is_none() {
@@ -573,6 +591,23 @@ impl SharedQuota {
         }) else {
             return Ok(());
         };
+        if self.account_scoped {
+            let key = self.key.clone();
+            match tokio::task::spawn_blocking(move || {
+                reconcile_codex_recovery_deadline(&dir, &key, None, Some(reset))
+            })
+            .await
+            {
+                Ok(Ok(deadline)) => {
+                    if let Some(deadline) = deadline {
+                        self.extend_pause(deadline);
+                    }
+                    return Ok(());
+                }
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err(RECOVERY_WRITE_ERROR.into()),
+            }
+        }
         let temporary = dir.join(format!("{}.{}.tmp", self.key, uuid::Uuid::new_v4()));
         let result = async {
             tokio::fs::create_dir_all(&dir).await?;
@@ -591,7 +626,7 @@ impl SharedQuota {
             logging::warn(
                 "Could not persist provider recovery deadline; in-memory pause remains active",
             );
-            return Err("Provider recovery deadline could not be saved; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".into());
+            return Err(RECOVERY_WRITE_ERROR.into());
         }
         Ok(())
     }
@@ -666,6 +701,98 @@ impl SharedQuota {
         let mut bucket = self.limiter.lock().await;
         bucket.refill_per_sec = (bucket.refill_per_sec + 1.0).min(bucket.normal_refill_per_sec);
     }
+}
+
+const RECOVERY_READ_ERROR: &str = "Cannot read saved provider recovery deadline; repair local recovery storage before continuing; see docs/rate-limit-recovery.md";
+const RECOVERY_INVALID_ERROR: &str = "Saved provider recovery deadline is invalid; repair local recovery storage before continuing; see docs/rate-limit-recovery.md";
+const RECOVERY_WRITE_ERROR: &str = "Provider recovery deadline could not be saved; repair local recovery storage before continuing; see docs/rate-limit-recovery.md";
+
+async fn read_recovery_deadline(
+    storage: &std::path::Path,
+    key: &str,
+) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let file = match tokio::fs::File::open(storage.join(format!("{key}.json"))).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(RECOVERY_READ_ERROR.into()),
+    };
+    let mut limited = tokio::io::AsyncReadExt::take(file, 4097);
+    let mut bytes = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut bytes)
+        .await
+        .map_err(|_| RECOVERY_READ_ERROR.to_owned())?;
+    parse_recovery_deadline(&bytes)
+        .map(Some)
+        .map_err(str::to_owned)
+}
+
+fn parse_recovery_deadline(
+    bytes: &[u8],
+) -> std::result::Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    if bytes.len() > 4096 {
+        return Err(RECOVERY_INVALID_ERROR);
+    }
+    serde_json::from_slice(bytes).map_err(|_| RECOVERY_INVALID_ERROR)
+}
+
+// The legacy writer does not share this lock. Read its atomically replaced
+// receipt while the old bearer is still available. All account-scoped writers
+// serialize the read/compare/replace so they can never shorten a saved deadline.
+fn reconcile_codex_recovery_deadline(
+    directory: &std::path::Path,
+    key: &str,
+    legacy_key: Option<&str>,
+    new_deadline: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    use std::io::{Read as _, Write as _};
+
+    let read = |key: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let file = match std::fs::File::open(directory.join(format!("{key}.json"))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => anyhow::bail!(RECOVERY_READ_ERROR),
+        };
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| anyhow::anyhow!(RECOVERY_READ_ERROR))?;
+        Ok(Some(
+            parse_recovery_deadline(&bytes).map_err(anyhow::Error::msg)?,
+        ))
+    };
+    let legacy = legacy_key
+        .map(read)
+        .transpose()?
+        .flatten()
+        .filter(|deadline| *deadline > chrono::Utc::now());
+    let Some(incoming) = legacy.max(new_deadline) else {
+        return read(key);
+    };
+
+    let write_error = |_| anyhow::anyhow!(RECOVERY_WRITE_ERROR);
+    std::fs::create_dir_all(directory).map_err(write_error)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(format!("{key}.lock")))
+        .map_err(write_error)?;
+    let mut lock = fd_lock::RwLock::new(lock_file);
+    let _guard = lock.write().map_err(write_error)?;
+    let current = read(key)?;
+    if current.is_some_and(|current| current >= incoming) {
+        return Ok(current);
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(write_error)?;
+    temporary
+        .write_all(&serde_json::to_vec(&incoming)?)
+        .map_err(write_error)?;
+    temporary.as_file().sync_all().map_err(write_error)?;
+    temporary
+        .persist(directory.join(format!("{key}.json")))
+        .map_err(|_| anyhow::anyhow!(RECOVERY_WRITE_ERROR))?;
+    Ok(Some(incoming))
 }
 
 #[derive(Debug, Clone)]
@@ -890,6 +1017,7 @@ impl Clone for DeepSeekClient {
             rate_limiter: self.rate_limiter.clone(),
             request_concurrency: self.request_concurrency.clone(),
             shared_quota: self.shared_quota.clone(),
+            legacy_quota_key: self.legacy_quota_key.clone(),
             operation_permit: self.operation_permit.clone(),
             path_suffix: self.path_suffix.clone(),
             #[cfg(test)]
@@ -1611,10 +1739,27 @@ impl DeepSeekClient {
         if api_provider == ApiProvider::OpencodeGo {
             validate_route(api_provider, &default_model).map_err(anyhow::Error::msg)?;
         }
-        let (api_key, codex_account_id) = if let Some(api_key) = exact_api_key {
+        validate_base_url_security(&base_url)?;
+        let http_headers = config.http_headers();
+        let auth_disabled =
+            auth_mode_disables_api_key(config.auth_mode_for_provider(api_provider).as_deref());
+        let build_headers = |key: &str| {
+            build_default_headers(
+                key,
+                &http_headers,
+                api_provider,
+                &base_url,
+                wire_format,
+                auth_disabled,
+            )
+        };
+        let recovery_directory = || recovery_storage_directory(config);
+        let (api_key, codex_account_id, trusted_codex_account) = if let Some(api_key) =
+            exact_api_key
+        {
             // A dedicated auxiliary endpoint owns this already-resolved key.
             // Re-reading main CLI overrides here could cross a credential boundary.
-            (api_key.to_owned(), None)
+            (api_key.to_owned(), None, false)
         } else if api_provider == ApiProvider::OpenaiCodex {
             // The official endpoint requires Codex OAuth credentials. A custom
             // endpoint prefers its own configured key, but an explicit
@@ -1623,25 +1768,48 @@ impl DeepSeekClient {
             // grant), so existing token-plus-custom-base-url setups keep
             // working. Only when no env token exists does the custom endpoint
             // fall back to the generic provider-scoped key resolver.
-            match config.codex_credentials() {
-                Ok(credentials) => (credentials.access_token, credentials.account_id),
+            match config.codex_credentials(|previous| {
+                if !previous.uses_official_codex_issuer()
+                    || config.model_http_policy.is_some()
+                    || auth_disabled
+                {
+                    return Ok(());
+                }
+                // The owned OAuth store holds the selected-generation lock.
+                // Save its legacy deadline before rotating away the bearer
+                // that is required to locate that receipt.
+                // Unusable old credentials never had a dispatch scope.
+                if HeaderValue::from_str(previous.access_token.trim()).is_err() {
+                    return Ok(());
+                }
+                let headers = build_headers(&previous.access_token)?;
+                let (key, legacy) =
+                    recovery_scope_keys(&base_url, &headers, previous.account_id.as_deref(), true)?;
+                if let (Some(directory), Some(legacy)) = (recovery_directory(), legacy) {
+                    reconcile_codex_recovery_deadline(&directory, &key, Some(&legacy), None)?;
+                }
+                Ok(())
+            }) {
+                Ok((credentials, trusted_account)) => (
+                    credentials.access_token,
+                    credentials.account_id,
+                    trusted_account,
+                ),
                 Err(error) => {
                     if config.provider_uses_custom_endpoint(ApiProvider::OpenaiCodex) {
-                        (config.deepseek_api_key()?, None)
+                        (config.deepseek_api_key()?, None, false)
                     } else {
                         return Err(error);
                     }
                 }
             }
         } else {
-            (config.deepseek_api_key()?, None)
+            (config.deepseek_api_key()?, None, false)
         };
         let model_bound_secret_values =
             Arc::new(configured_model_bound_secret_values(config, &api_key));
-        validate_base_url_security(&base_url)?;
         let retry = config.retry_policy();
         let stream_idle_timeout = Duration::from_secs(config.stream_chunk_timeout_secs());
-        let http_headers = config.http_headers();
         let sorted_headers: std::collections::BTreeMap<_, _> = http_headers.iter().collect();
         let operation_route_identity = crate::hashing::sha256_hex(&serde_json::to_vec(&(
             &provider_identity,
@@ -1673,8 +1841,6 @@ impl DeepSeekClient {
                     .any(|name| name.eq_ignore_ascii_case("idempotency-key")),
             "Static Idempotency-Key conflicts with host operation idempotency"
         );
-        let auth_disabled =
-            auth_mode_disables_api_key(config.auth_mode_for_provider(api_provider).as_deref());
         let insecure_skip_tls_verify = config.insecure_skip_tls_verify();
         let path_suffix = config
             .provider_config_for(api_provider)
@@ -1684,20 +1850,24 @@ impl DeepSeekClient {
             .and_then(|p| p.reasoning_stream_style.clone());
         let request_concurrency_limit = config.provider_max_concurrency(api_provider);
         // All models on a credential share a conservative quota group until a provider declares finer groups.
-        let effective_headers = build_default_headers(
-            &api_key,
-            &http_headers,
-            api_provider,
+        let effective_headers = build_headers(&api_key)?;
+        let (quota_key, legacy_quota_key) = recovery_scope_keys(
             &base_url,
-            wire_format,
-            auth_disabled,
+            &effective_headers,
+            codex_account_id.as_deref(),
+            trusted_codex_account && config.model_http_policy.is_none(),
         )?;
-        let quota_key =
-            recovery_scope_key(&base_url, &effective_headers, codex_account_id.as_deref())?;
+        let account_scoped = legacy_quota_key.is_some();
+        let storage = if account_scoped {
+            recovery_directory()
+        } else {
+            config.rate_limit_recovery_dir.clone()
+        };
         let shared_quota = shared_quota(
             quota_key,
             request_concurrency_limit,
-            config.rate_limit_recovery_dir.clone(),
+            storage,
+            account_scoped,
         )?;
 
         logging::info(format!("API provider: {}", api_provider.as_str()));
@@ -1794,6 +1964,7 @@ impl DeepSeekClient {
             rate_limiter: shared_quota.limiter.clone(),
             request_concurrency: shared_quota.concurrency.clone(),
             shared_quota,
+            legacy_quota_key,
             operation_permit: Arc::default(),
             path_suffix,
             #[cfg(test)]
@@ -2150,11 +2321,12 @@ impl DeepSeekClient {
 }
 
 /// One scope recipe for dispatch and the explicit, private doctor locator.
-fn recovery_scope_key(
+fn recovery_scope_keys(
     base_url: &str,
     effective_headers: &HeaderMap,
     codex_account_id: Option<&str>,
-) -> Result<String> {
+    trusted_codex_account: bool,
+) -> Result<(String, Option<String>)> {
     let mut quota_headers = std::collections::BTreeMap::<String, Vec<u8>>::new();
     for (name, value) in effective_headers {
         let name = name.as_str();
@@ -2183,10 +2355,32 @@ fn recovery_scope_key(
         .to_string()
         .trim_end_matches('/')
         .to_owned();
-    Ok(crate::hashing::sha256_hex(&serde_json::to_vec(&(
-        &quota_endpoint,
-        &quota_headers,
-    ))?))
+    let credential_key =
+        crate::hashing::sha256_hex(&serde_json::to_vec(&(&quota_endpoint, &quota_headers))?);
+    if trusted_codex_account
+        && quota_endpoint == crate::config::DEFAULT_OPENAI_CODEX_BASE_URL
+        && codex_account_id.is_some_and(|account| !account.trim().is_empty())
+        && !effective_headers.contains_key("chatgpt-account-id")
+        && !effective_headers.contains_key("host")
+        && quota_headers.remove(AUTHORIZATION.as_str()).is_some()
+    {
+        let account_key = crate::hashing::sha256_hex(&serde_json::to_vec(&(
+            "codex-oauth-account-v1",
+            &quota_endpoint,
+            &quota_headers,
+        ))?);
+        return Ok((account_key, Some(credential_key)));
+    }
+    Ok((credential_key, None))
+}
+
+fn recovery_storage_directory(config: &Config) -> Option<std::path::PathBuf> {
+    config.rate_limit_recovery_dir.clone().or_else(|| {
+        codewhale_paths::codewhale_home()
+            .ok()
+            .flatten()
+            .map(|home| home.join("rate-limit-recovery"))
+    })
 }
 
 /// Locate only the currently selected route. Never construct a client, register
@@ -2211,11 +2405,11 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
         )
     };
     validate_base_url_security(&base_url)?;
-    let (api_key, account_id) = if provider == ApiProvider::OpenaiCodex {
+    let (api_key, account_id, trusted_codex_account) = if provider == ApiProvider::OpenaiCodex {
         if let Some(credentials) = crate::oauth::credentials_from_env() {
-            (credentials.access_token, credentials.account_id)
+            (credentials.access_token, credentials.account_id, false)
         } else if config.provider_uses_custom_endpoint(provider) {
-            (config.deepseek_api_key_read_only()?, None)
+            (config.deepseek_api_key_read_only()?, None, false)
         } else {
             // The runtime may refresh owned OAuth even when credentials_valid
             // is true. Do not enter that lifecycle from a read-only diagnostic.
@@ -2230,7 +2424,7 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
                 &path,
             )?;
             let credentials = crate::oauth::get_credentials(&grant)?;
-            (credentials.access_token, credentials.account_id)
+            (credentials.access_token, credentials.account_id, true)
         }
     } else {
         anyhow::ensure!(
@@ -2242,7 +2436,7 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
                     .is_some_and(crate::oauth::auth_mode_uses_xai_oauth),
             "Owned OAuth scope cannot be located without entering its credential lifecycle"
         );
-        (config.deepseek_api_key_read_only()?, None)
+        (config.deepseek_api_key_read_only()?, None, false)
     };
     let headers = build_default_headers(
         &api_key,
@@ -2252,16 +2446,24 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
         wire_format,
         auth_mode_disables_api_key(config.auth_mode_for_provider(provider).as_deref()),
     )?;
-    let key = recovery_scope_key(&base_url, &headers, account_id.as_deref())?;
-    let directory = config.rate_limit_recovery_dir.clone().or_else(|| {
-        codewhale_paths::codewhale_home()
-            .ok()
-            .flatten()
-            .map(|home| home.join("rate-limit-recovery"))
-    });
-    Ok(directory
-        .context("Recovery storage location is unavailable")?
-        .join(format!("{key}.json")))
+    let (key, legacy_key) = recovery_scope_keys(
+        &base_url,
+        &headers,
+        account_id.as_deref(),
+        trusted_codex_account && config.model_http_policy.is_none(),
+    )?;
+    let directory =
+        recovery_storage_directory(&config).context("Recovery storage location is unavailable")?;
+    let receipt = directory.join(format!("{key}.json"));
+    if let Some(legacy_key) = legacy_key
+        && !receipt.try_exists()?
+    {
+        let legacy_receipt = directory.join(format!("{legacy_key}.json"));
+        if legacy_receipt.try_exists()? {
+            return Ok(legacy_receipt);
+        }
+    }
+    Ok(receipt)
 }
 
 fn build_default_headers(
@@ -3463,8 +3665,29 @@ impl DeepSeekClient {
         }
     }
 
+    async fn initialize_quota(&self) -> Result<()> {
+        let (Some(directory), Some(legacy)) = (&self.shared_quota.storage, &self.legacy_quota_key)
+        else {
+            return self.shared_quota.initialize().await;
+        };
+        let directory = directory.clone();
+        let key = self.shared_quota.key.clone();
+        let legacy = legacy.clone();
+        // Both a newer process and a legacy writer using this bearer can have
+        // changed their receipt since the last dispatch.
+        let deadline = tokio::task::spawn_blocking(move || {
+            reconcile_codex_recovery_deadline(&directory, &key, Some(&legacy), None)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!(RECOVERY_READ_ERROR))??;
+        if let Some(deadline) = deadline {
+            self.shared_quota.extend_pause(deadline);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn provider_quota_pause_remaining(&self) -> Result<Option<Duration>> {
-        self.shared_quota.initialize().await?;
+        self.initialize_quota().await?;
         Ok(self.shared_quota.remaining())
     }
 
@@ -3689,7 +3912,7 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        self.shared_quota.initialize().await?;
+        self.initialize_quota().await?;
         let operation_recovery = match self.operation_id {
             Some(id) => self.recovery_for_operation(id)?,
             None => crate::llm_client::rate_limit::operation(),

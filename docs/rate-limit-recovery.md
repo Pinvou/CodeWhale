@@ -59,6 +59,16 @@ Each `<opaque-scope-key>.json` contains one JSON UTC timestamp, not a credential
 or a conversation. The key distinguishes effective endpoint and credential
 scopes; treat it and its directory as private metadata.
 
+On the default Codex endpoint, stored OAuth with a known account ID keeps one
+quota scope across bearer refreshes. Process-token overrides, custom routes,
+alternate owned OAuth issuers, authority or account header overrides, and host
+HTTP policies keep credential-specific scopes. Before dispatch, the client
+copies a later, active deadline from the receipt for its bearer and
+keeps the original file. CodeWhale performs this step before refreshing its own
+OAuth credentials. If an external application has already replaced a bearer,
+CodeWhale cannot identify a legacy receipt tied to that missing bearer.
+Operation routing remains credential-bound.
+
 ## Inspecting and repairing saved state
 
 A long deadline is deliberately preserved across later calls and restarts.
@@ -73,6 +83,12 @@ privately. Confirm the provider's reset/account status and the scope that is
 affected before changing any deadline. Do not copy credentials, scope keys or
 private absolute paths into public reports. A valid future reset should be
 waited out, even if it exceeds the automatic recovery budget.
+
+Removing an account-scoped receipt can cause an active legacy receipt for the
+available bearer to be copied again. When the account receipt is absent, the
+diagnostic for a supported read-only route locates its available legacy receipt
+if present. Keep both receipt types private and verify the provider reset
+before changing either.
 
 To locate the receipt for the current CLI configuration and selected Fleet
 operator, explicitly run:
@@ -104,6 +120,8 @@ Managed OAuth that may enter a refresh lifecycle is not resolved: owned ChatGPT
 credentials and official xAI OAuth routes can therefore be unavailable. Codex
 process-token overrides and explicitly consented, valid external Codex
 credentials remain supported. No new credential access consent is granted.
+For a consented external Codex credential, the locator can report the current
+bearer's older receipt when the account receipt has not yet been created.
 
 This describes a fresh CLI credential snapshot, not every historical account,
 an already-running host's frozen route, or an independently configured auxiliary
@@ -121,19 +139,26 @@ be invalid, an operator can recover deliberately:
 2. Preserve a private backup of the specific affected receipt. Correct storage
    permissions or availability first. Replace invalid content with the verified
    provider reset time as a JSON UTC timestamp; only remove the specific receipt
-   when deliberately discarding that saved minimum is justified. Removing it
-   permits the next call to learn quota state again and can cause an early 429.
-   Do not delete all scopes or guess a provider reset time.
-3. Restart those clients and make a new manual call. Loading can be retried after
-   a failed read; a successful previous load is cached in the current client.
+   when deliberately discarding that saved minimum is justified. Do not delete
+   all scopes or guess a provider reset time.
+3. If you backed up and moved out an account receipt, keep the clients stopped.
+   For a supported route, run the same diagnostic again to locate the available
+   legacy receipt. Back up and repair that file only if the same verification
+   justifies it. The diagnostic can still be unavailable for owned OAuth, so
+   avoid guessing an older receipt's scope. A live legacy deadline can be
+   restored at the next call.
+   Restore a valid account receipt that was moved only for diagnosis.
+4. Restart the clients and make a new manual call. Removing a saved minimum
+   can cause an early 429. Loading can be retried after a failed read.
 
 Saving writes a unique temporary receipt, checks the asynchronous write,
 synchronizes the file, closes it and renames it over the saved receipt. A save
 failure keeps the in-memory pause and reports an error; it does not promise
-that the new minimum survived a restart. Cancellation or interruption can leave
-an orphan `<opaque-scope-key>.<unique-id>.tmp`; such files are not loaded as
-receipts. Inspect them only after stopping the owning clients. File sync before
-rename improves file-data persistence, but there is no directory sync or claim
+that the new minimum survived a restart. Account-scoped writers serialize updates
+and keep the later deadline. Interruption can leave an orphan temporary file.
+Temporary files are never loaded as receipts. Inspect them only after stopping
+the owning clients. File sync before rename improves file-data persistence,
+but there is no directory sync or claim
 of complete power-loss durability on every filesystem.
 
 Local loopback and storage tests do not establish live-provider behavior,

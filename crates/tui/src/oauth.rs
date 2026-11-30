@@ -1660,6 +1660,13 @@ pub struct OwnedOAuthCredentials {
     pub client_id: String,
 }
 
+impl OwnedOAuthCredentials {
+    pub(crate) fn uses_official_codex_issuer(&self) -> bool {
+        reqwest::Url::parse(&self.issuer)
+            .is_ok_and(|url| url.as_str().strip_suffix('/') == Some(CHATGPT_OAUTH_ISSUER))
+    }
+}
+
 /// Receipt for a committed Codewhale-owned OAuth generation.
 pub struct OAuthActivation {
     #[allow(dead_code)]
@@ -2151,19 +2158,25 @@ pub fn get_xai_access_token(config: &Config) -> Result<String> {
     Ok(get_xai_credentials(config)?.access_token)
 }
 
-/// Load ChatGPT owned credentials from the configured generation,
-/// refreshing through the seam when stale.
-pub fn get_owned_credentials(
-    provider: OAuthProvider,
+/// Load owned ChatGPT credentials and process the previous bearer before any
+/// refresh replaces it in the selected generation.
+pub(crate) fn get_owned_codex_credentials_before_refresh(
     config: &Config,
+    before_refresh: impl FnOnce(&OwnedOAuthCredentials) -> Result<()>,
 ) -> Result<OwnedOAuthCredentials> {
-    get_owned_credentials_with(provider, config, &ReqwestOAuthFormClient)
+    get_owned_credentials_with_pre_refresh(
+        OAuthProvider::Chatgpt,
+        config,
+        &ReqwestOAuthFormClient,
+        before_refresh,
+    )
 }
 
-fn get_owned_credentials_with(
+fn get_owned_credentials_with_pre_refresh(
     provider: OAuthProvider,
     config: &Config,
     client: &dyn OAuthFormClient,
+    before_refresh: impl FnOnce(&OwnedOAuthCredentials) -> Result<()>,
 ) -> Result<OwnedOAuthCredentials> {
     let Some(path) = configured_owned_auth_file_path(provider, config)? else {
         bail!(
@@ -2176,9 +2189,15 @@ fn get_owned_credentials_with(
         .and_then(|name| name.to_str())
         .context("Codewhale-owned OAuth path must have a UTF-8 basename")?;
     codewhale_config::with_xai_oauth_lifecycle_lock(|store| {
-        get_owned_credentials_locked(provider, store, name, |issuer, client_id, refresh| {
-            refresh_for_provider(provider, client, issuer, client_id, refresh)
-        })
+        get_owned_credentials_locked(
+            provider,
+            store,
+            name,
+            before_refresh,
+            |issuer, client_id, refresh| {
+                refresh_for_provider(provider, client, issuer, client_id, refresh)
+            },
+        )
     })
 }
 
@@ -2197,15 +2216,21 @@ fn get_owned_credentials_at(provider: OAuthProvider, path: &Path) -> Result<Owne
         "Codewhale-owned OAuth path has an invalid basename"
     );
     codewhale_config::with_xai_oauth_lifecycle_lock(|store| {
-        get_owned_credentials_locked(provider, store, name, |issuer, client_id, refresh| {
-            refresh_for_provider(
-                provider,
-                &ReqwestOAuthFormClient,
-                issuer,
-                client_id,
-                refresh,
-            )
-        })
+        get_owned_credentials_locked(
+            provider,
+            store,
+            name,
+            |_| Ok(()),
+            |issuer, client_id, refresh| {
+                refresh_for_provider(
+                    provider,
+                    &ReqwestOAuthFormClient,
+                    issuer,
+                    client_id,
+                    refresh,
+                )
+            },
+        )
     })
 }
 
@@ -2213,6 +2238,7 @@ fn get_owned_credentials_locked<F>(
     provider: OAuthProvider,
     store: &codewhale_config::XaiOAuthCredentialStore,
     name: &str,
+    before_refresh: impl FnOnce(&OwnedOAuthCredentials) -> Result<()>,
     refresh_access: F,
 ) -> Result<OwnedOAuthCredentials>
 where
@@ -2260,6 +2286,9 @@ where
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| client_id_from_scope(provider, &scope));
 
+    if let Some(token) = entry.access_token.clone().filter(|t| !t.trim().is_empty()) {
+        before_refresh(&credentials_from_entry(provider, &scope, &entry, token))?;
+    }
     let refreshed = refresh_access(&issuer, &client_id, refresh)?;
     apply_token_response(provider, &mut entry, &issuer, &client_id, &refreshed)?;
     file.insert(scope.clone(), entry.clone());
@@ -4189,9 +4218,13 @@ mod tests {
             store.write(generation, stored.as_bytes(), false)?;
             // A fresh stored token must be used as-is: refreshing here would
             // mean an existing login stopped working offline.
-            get_owned_credentials_locked(OAuthProvider::Xai, store, generation, |_, _, _| {
-                panic!("a fresh stored token must not be refreshed")
-            })
+            get_owned_credentials_locked(
+                OAuthProvider::Xai,
+                store,
+                generation,
+                |_| Ok(()),
+                |_, _, _| panic!("a fresh stored token must not be refreshed"),
+            )
         })
         .expect("read back a credential stored in the current format");
 
@@ -4324,6 +4357,7 @@ mod tests {
                     OAuthProvider::Xai,
                     store,
                     &first_generation,
+                    |_| Ok(()),
                     |_, _, refresh| {
                         assert_eq!(refresh, "initial-refresh");
                         first_refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4354,6 +4388,7 @@ mod tests {
                     OAuthProvider::Xai,
                     store,
                     &second_generation,
+                    |_| Ok(()),
                     |_, _, _| {
                         second_refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         bail!("second refresh must observe the first thread's committed token")
@@ -4408,6 +4443,7 @@ mod tests {
                     OAuthProvider::Xai,
                     store,
                     &refresh_generation,
+                    |_| Ok(()),
                     |_, _, _| {
                         entered_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
@@ -5313,6 +5349,7 @@ consent_version = 1
                 "access_token": stale,
                 "refresh_token": "refresh-old",
                 "expires_at": "2000-01-01T00:00:00Z",
+                "account_id": "acct-7",
                 "oidc_issuer": CHATGPT_OAUTH_ISSUER,
                 "oidc_client_id": CHATGPT_OAUTH_CLIENT_ID,
                 "originator": CHATGPT_OAUTH_ORIGINATOR
@@ -5336,9 +5373,40 @@ consent_version = 1
             })
             .to_string(),
         )]);
-        let refreshed =
-            get_owned_credentials_with(OAuthProvider::Chatgpt, &config, &mock).expect("refresh");
+        let result = get_owned_credentials_with_pre_refresh(
+            OAuthProvider::Chatgpt,
+            &config,
+            &mock,
+            |previous| {
+                assert_eq!(previous.access_token, stale);
+                assert_eq!(previous.account_id.as_deref(), Some("acct-7"));
+                assert!(previous.uses_official_codex_issuer());
+                bail!("receipt migration blocked refresh")
+            },
+        );
+        assert_eq!(
+            result
+                .err()
+                .expect("pre-refresh callback should fail")
+                .to_string(),
+            "receipt migration blocked refresh"
+        );
+        let refreshed = get_owned_credentials_with_pre_refresh(
+            OAuthProvider::Chatgpt,
+            &config,
+            &mock,
+            |previous| {
+                assert_eq!(previous.access_token, stale);
+                assert_eq!(previous.account_id.as_deref(), Some("acct-7"));
+                Ok(())
+            },
+        )
+        .expect("refresh after the previous credential is processed");
         assert_eq!(refreshed.access_token, "access-2");
+        assert!(refreshed.uses_official_codex_issuer());
+        let mut alternate_issuer = refreshed.clone();
+        alternate_issuer.issuer = "https://issuer.example.invalid".into();
+        assert!(!alternate_issuer.uses_official_codex_issuer());
         let stored = codewhale_config::with_xai_oauth_lifecycle_lock(|store| {
             store.read_to_string(&generation)
         })
