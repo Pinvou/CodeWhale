@@ -798,7 +798,7 @@ fn bundled_asset_yields_real_chat_offerings_for_key_models() {
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(modalities, ["text", "image"], "{model}");
+        assert_eq!(modalities, ["text", "image", "video"], "{model}");
     }
 
     let minimax_m3 = find(&rows, "minimax-anthropic", "MiniMax-M3");
@@ -951,6 +951,24 @@ fn bundled_asset_pricing_is_honest() {
         !glm53_flash.default_for_provider,
         "GLM-5.3-Flash is a picker row, not the Z.ai default"
     );
+
+    // Direct Moonshot K3.1 rows ship the vendor's published USD PAYG rates,
+    // recorded 2026-11-29 against platform.kimi.ai/docs/pricing/chat (the
+    // earlier "no per-token pricing yet" disclosure became false). The
+    // membership `k3.1-pro` spellings stay quota-billed and unpriced.
+    let k31_pro = find(&rows, "moonshot", "kimi-k3.1-pro");
+    let cost = k31_pro.cost.as_ref().expect("kimi-k3.1-pro is priced");
+    assert_eq!(cost.input, Some(2.00));
+    assert_eq!(cost.output, Some(10.00));
+    assert_eq!(cost.cache_read, Some(0.20));
+    let k31_hs = find(&rows, "moonshot", "kimi-k3.1-pro-highspeed");
+    let cost = k31_hs
+        .cost
+        .as_ref()
+        .expect("kimi-k3.1-pro-highspeed is priced");
+    assert_eq!(cost.input, Some(4.00));
+    assert_eq!(cost.output, Some(20.00));
+    assert_eq!(cost.cache_read, Some(0.20));
 
     // OpenRouter qwen3.8-flash lists durable (non-promo) rates on models.dev
     // as of 2026-08-26. Unlike GLM-5.3-Flash's explicit 50% promo, this row

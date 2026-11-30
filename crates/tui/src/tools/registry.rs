@@ -1719,4 +1719,85 @@ mod raw_budget_tests {
             "an over-budget schema must ship verbatim: the registry-level guard skips both sanitize and canonicalize, so every nested required array stays unsorted"
         );
     }
+
+    #[test]
+    fn hostile_mcp_schema_degrades_per_tool_on_the_moonshot_wire() {
+        // Round-10 review: the subagent MCP surface (`with_mcp_tools`) is
+        // runtime data the catalog oracle cannot statically walk, so this pin
+        // proves the ADAPTER path degrades per-tool: one MCP tool whose
+        // schema the strict projection cannot represent (a root `oneOf` of
+        // required groups — the apply_patch shape before its relaxed opt-in)
+        // drops from the Moonshot request with the standard omitted receipt,
+        // while a healthy sibling ships and the request build succeeds. The
+        // failure class to guard is a whole-request build failure or a
+        // silently shrunk, receipt-less catalog.
+        let hostile = json!({
+            "type": "object",
+            "oneOf": [
+                {"type": "object", "required": ["patch"]},
+                {"type": "object", "required": ["replace"]}
+            ]
+        });
+        let healthy = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        let mut registry =
+            ToolRegistry::new(ToolContext::new(tempdir().unwrap().path().to_path_buf()));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "mcp__hostile",
+            hostile,
+        ));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "mcp__healthy",
+            healthy,
+        ));
+
+        let active = registry.to_api_tools();
+        let request = crate::models::MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
+            messages: vec![crate::models::Message {
+                role: crate::models::Role::User,
+                content: vec![crate::models::ContentBlock::Text {
+                    text: "probe".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let wire = crate::client::build_chat_wire_body(
+            &request,
+            crate::config::ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("one hostile MCP schema must not fail the whole request build");
+
+        let names: Vec<&str> = wire.body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["mcp__healthy"],
+            "the hostile MCP tool drops per-tool and the healthy sibling ships"
+        );
+        assert_eq!(
+            wire.omitted_tool_names,
+            vec!["mcp__hostile".to_string()],
+            "the standard omitted-tool receipt names the dropped MCP tool"
+        );
+    }
 }

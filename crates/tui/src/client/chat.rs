@@ -2,7 +2,7 @@
 //!
 //! This is the production code path. Streaming (`create_message_stream`),
 //! request building (`build_chat_messages*`), and SSE parsing
-//! (`parse_sse_chunk_with_reasoning_style_and_owners`) all live here.
+//! (`parse_sse_data_frame_counted`) all live here.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -596,10 +596,11 @@ fn modelstudio_reasoning_effort_for_model(effort: &str) -> Option<&'static str> 
     }
 }
 
-/// K2.6/K2.7 direct and the membership coding ids share only an enabled
-/// thinking control with the always-thinking K3 family. Do not use K2.6's
-/// disabled form, K2.8's off route, or an adjustable-effort field that the
-/// membership highspeed model cannot express.
+/// The legacy K2 routes: direct `kimi-k2.6` / `kimi-k2.7-code[-highspeed]`
+/// and the membership `kimi-for-coding[-highspeed]` ids. `reasoning_effort`
+/// is removed on every one of them. An explicit `off` is then spelled per
+/// route — see [`is_moonshot_legacy_disableable_thinking_route`] for the
+/// routes that can actually turn thinking off.
 fn is_moonshot_legacy_reasoning_route(provider: ApiProvider, base_url: &str, model: &str) -> bool {
     let direct_legacy = provider == ApiProvider::Moonshot
         && moonshot_base_url_is_exact_direct_platform(base_url)
@@ -638,16 +639,20 @@ fn apply_moonshot_legacy_reasoning_controls(
         return;
     }
     if is_moonshot_legacy_disableable_thinking_route(provider, base_url, model) {
-        // Direct `kimi-k2.6` documents `thinking.type: "disabled"` and
-        // membership `kimi-for-coding` (K2.8 Preview) serves disabled-thinking
-        // requests without thinking: an explicit off must disable thinking,
-        // not silently do the opposite (review 4689524097).
+        // Direct `kimi-k2.6` documents `thinking.type: "disabled"`. The
+        // membership `kimi-for-coding` (K2.8 Preview) and
+        // `kimi-for-coding-highspeed` (K2.7 Code Highspeed) ids serve
+        // disabled-thinking requests without thinking — the Kimi Code model
+        // table routes them to K2.8 Preview: an explicit off must disable
+        // thinking, not silently do the opposite (review 4689524097; the
+        // highspeed id was wrongly grouped with the direct fixed-thinking
+        // ids, round-9 review P2-5).
         body["thinking"] = json!({ "type": "disabled" });
         return;
     }
-    // The remaining legacy ids are the fixed-thinking K2.7/highspeed family:
-    // they accept only `enabled`, so an explicit off keeps the only
-    // representable spelling.
+    // The remaining legacy ids are the DIRECT fixed-thinking K2.7 family:
+    // the platform documents `thinking.type: "enabled"` as its only value,
+    // so an explicit off keeps the only representable spelling.
     body["thinking"] = json!({ "type": "enabled" });
 }
 
@@ -1160,21 +1165,6 @@ fn mirror_minimax_reasoning_details_for_body(
     mirror_minimax_reasoning_details_for_messages(messages);
 }
 
-/// Sanitize every Moonshot chat tool in place, dropping only the tools whose
-/// parameters cannot pass MFJS compatibility validation.
-///
-/// Per-tool degradation: a single incompatible tool (e.g. a third-party MCP
-/// server whose schema uses keywords outside the MFJS whitelist) is excluded
-/// from this request with a warning instead of failing the whole request
-/// before transport. The tool name is safe to log — it is already visible in
-/// the UI — while the error's `Display` deliberately carries no schema values.
-///
-/// One pipeline serves every Moonshot route: the wire contract is the MFJS
-/// specification's supported set, uniform across the platform and Kimi Code
-/// endpoints. The per-tool drop plus its projection warning stays the final
-/// safety net.
-///
-/// Returns the names of the dropped tools, in catalog order.
 #[derive(Clone, Copy)]
 enum ObjectComposition<'a> {
     AllOf(&'a [Value]),
@@ -1528,6 +1518,21 @@ pub(crate) fn moonshot_parameters_prove_object(schema: &Value) -> bool {
     result.unwrap_or(false)
 }
 
+/// Sanitize every Moonshot chat tool in place, dropping only the tools whose
+/// parameters cannot pass MFJS compatibility validation.
+///
+/// Per-tool degradation: a single incompatible tool (e.g. a third-party MCP
+/// server whose schema uses keywords outside the MFJS whitelist) is excluded
+/// from this request with a warning instead of failing the whole request
+/// before transport. The tool name is safe to log — it is already visible in
+/// the UI — while the error's `Display` deliberately carries no schema values.
+///
+/// One pipeline serves every Moonshot route: the wire contract is the MFJS
+/// specification's supported set, uniform across the platform and Kimi Code
+/// endpoints. The per-tool drop plus its projection warning stays the final
+/// safety net.
+///
+/// Returns the names of the dropped tools, in catalog order.
 fn sanitize_moonshot_chat_tools(chat_tools: &mut Vec<Value>) -> Vec<String> {
     let mut dropped = Vec::new();
     chat_tools.retain_mut(|tool| {
@@ -1585,6 +1590,20 @@ fn sanitize_moonshot_chat_tools(chat_tools: &mut Vec<Value>) -> Vec<String> {
     dropped
 }
 
+/// The documented Kimi function-call `name` pattern,
+/// `^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$`, checked exactly.
+fn moonshot_wire_name_is_valid(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes
+            .first()
+            .is_some_and(|first| first.is_ascii_alphabetic() || *first == b'_')
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-'))
+}
+
 /// Give digit-led API tool names the `_` prefix the Kimi wire requires.
 ///
 /// Kimi's function-call `name` pattern is `^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$`
@@ -1608,18 +1627,6 @@ fn sanitize_moonshot_chat_tools(chat_tools: &mut Vec<Value>) -> Vec<String> {
 /// valid tool. Returns the dropped tools' REGISTRY spellings plus the
 /// surviving mint spellings (registry -> wire), which the forced-choice
 /// check uses to tell a shadowed name from a live one.
-fn moonshot_wire_name_is_valid(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes
-            .first()
-            .is_some_and(|first| first.is_ascii_alphabetic() || *first == b'_')
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-'))
-}
-
 fn prefix_digit_led_tool_names_for_moonshot(
     chat_tools: &mut Vec<Value>,
     registry_names: &[String],
@@ -1664,8 +1671,15 @@ fn prefix_digit_led_tool_names_for_moonshot(
             name.clone()
         };
         if !moonshot_wire_name_is_valid(&final_name) {
+            // The failing spelling is untrusted catalog content and can be
+            // arbitrarily long; the projection-warning sanitizer bounds it
+            // for the log (round-11 review).
+            let shown =
+                crate::core::events::bounded_tool_projection_warning_names(std::slice::from_ref(&name))
+                .pop()
+                .unwrap_or_else(|| "<unnamed>".to_string());
             tracing::warn!(
-                tool = %name,
+                tool = %shown,
                 wire_length = final_name.len(),
                 "dropping Moonshot tool from this request: final wire name violates ^[a-zA-Z_][a-zA-Z0-9-_]{{0,127}}$"
             );
@@ -1738,9 +1752,23 @@ fn drop_duplicate_moonshot_decoded_identities(
             .find(|(_, minted)| minted.as_str() == name.as_str())
             .map(|(registry, _)| registry.clone())
             .unwrap_or_else(|| decoded.clone());
+        // A decoded identity can carry control characters the codec
+        // faithfully restored from a hostile wire name; the projection-
+        // warning sanitizer bounds both spellings for the log (round-11
+        // review).
+        let (shown_registry, shown_decoded) = {
+            let bounded = crate::core::events::bounded_tool_projection_warning_names(&[
+                registry.clone(),
+                decoded.clone(),
+            ]);
+            (
+                bounded.first().cloned().unwrap_or_else(|| "<unnamed>".to_string()),
+                bounded.get(1).cloned().unwrap_or_else(|| "<unnamed>".to_string()),
+            )
+        };
         tracing::warn!(
-            tool = %registry,
-            decoded_identity = %decoded,
+            tool = %shown_registry,
+            decoded_identity = %shown_decoded,
             "dropping Moonshot tool from this request: another tool already owns this decoded identity"
         );
         dropped.push(registry);
@@ -1790,10 +1818,13 @@ fn moonshot_response_tool_owners(
 /// OUTBOUND enforcement stays exact: the wire-name pattern, canonical decode,
 /// and owner-membership checks are strict, so an `Ok` resolution is the same
 /// identity the request offered. An `Err` is INBOUND resilience input — call
-/// sites treat it per-tool (keep the block with the RAW wire name; dispatch
-/// then produces the standard unknown-tool error the model can recover from),
-/// mirroring the malformed-arguments sentinel. They must never turn it into a
-/// whole-turn failure.
+/// sites treat it per-tool: the block is kept with the CANONICAL DECODED
+/// identity when the spelling decodes (dispatch then executes the denoted
+/// identity if it is active, or reports the standard unknown-tool error if
+/// not) and with the raw spelling only for a non-canonical one; storing the
+/// raw wire spelling would let it exact-match a different handler in the
+/// engine's registry lookup (round-10 review). They must never turn an `Err`
+/// into a whole-turn failure.
 fn moonshot_response_tool_name(
     wire: &str,
     owners: &std::collections::HashMap<String, String>,
@@ -1871,13 +1902,16 @@ fn apply_moonshot_history_tool_call_identities(
     };
     // History tool-call names that this request cannot resolve to an owner
     // are inert context: the provider accepts replayed names outside the
-    // offered set (the pre-canonical releases replayed every history name
-    // untouched), and dispatch keys on RESPONSE spellings, never on replayed
-    // history. Failing the whole request build here used to wedge the
+    // offered set (the build this PR started from replayed every
+    // non-digit-led history name untouched and re-minted the digit-led class
+    // unconditionally), and dispatch keys on RESPONSE spellings, never on
+    // replayed history. Failing the whole request build here would wedge the
     // session permanently whenever the tool set changed between turns — an
     // MCP disconnect, a new collision, or a schema drop would leave every
-    // later request unbuildable until history was cleared by hand (review
-    // 6061318874). Pass unownable names through untouched and say so once.
+    // later request unbuildable until history was cleared by hand. The
+    // fallible `bail!`s that risk came from THIS PR's own intermediate
+    // rounds (review 6061318874); the pre-PR build never failed here. Pass
+    // unownable names through untouched and say so once.
     let mut passed_through = 0usize;
     for message in messages {
         let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
@@ -1923,11 +1957,13 @@ fn apply_moonshot_history_tool_call_identities(
             } else {
                 // Unowned valid identity: a mint-shaped spelling whose owner
                 // dropped out, or a stale non-digit-led name from an earlier
-                // catalog. It re-encodes to itself, so leaving the name
-                // untouched is byte-identical — but it counts toward the same
-                // bounded pass-through warn as the missing/decode-fail/
-                // pattern classes so the pass-through never goes undiagnosed
-                // (round-4 review P3-10).
+                // catalog. Response names are stored canonically (the parse
+                // sites keep the decoded identity; round-10 review), so the
+                // untouched spelling already equals the identity's own wire
+                // form and leaving it is byte-identical to rewriting it — but
+                // it counts toward the same bounded pass-through warn as the
+                // missing/decode-fail/pattern classes so the pass-through
+                // never goes undiagnosed (round-4 review P3-10).
                 passed_through += 1;
                 continue;
             };
@@ -2164,15 +2200,6 @@ pub(crate) fn build_chat_wire_body(
             body["tools"] = json!(chat_tools);
         }
     }
-    if let Some(choice) = request.tool_choice.as_ref() {
-        validate_moonshot_tool_choice(
-            provider,
-            base_url,
-            &model,
-            request.reasoning_effort.as_deref(),
-            choice,
-        )?;
-    }
     if should_send_tool_choice_for_chat(provider, request.reasoning_effort.as_deref())
         && let Some(choice) = request.tool_choice.as_ref()
         && let Some(mut mapped) = map_tool_choice_for_chat(
@@ -2268,6 +2295,19 @@ pub(crate) fn build_chat_wire_body(
             }
         }
         if body.get("tools").is_some() {
+            // Validated where it is put on the wire: a request whose tools
+            // were all dropped carries no `tool_choice` to refuse.
+            // `strict_tool_mode` passes `required` on every tool-bearing
+            // turn, so refusing it for a tool-less body failed legacy routes
+            // locally where base simply sent the request without the field
+            // (round-9 review).
+            validate_moonshot_tool_choice(
+                provider,
+                base_url,
+                &model,
+                request.reasoning_effort.as_deref(),
+                choice,
+            )?;
             body["tool_choice"] = mapped;
         }
     }
@@ -2376,7 +2416,7 @@ impl DeepSeekClient {
                 };
                 if unowned > 0 {
                     crate::logging::warn(format!(
-                        "Moonshot response contains {unowned} tool call(s) for tools not offered by this request; carried verbatim so a tool-executing consumer reports each as an unknown-tool error"
+                        "Moonshot response contains {unowned} tool call(s) naming tools this request did not offer; carried verbatim so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)"
                     ));
                 }
                 return Ok(cached);
@@ -2800,11 +2840,24 @@ impl DeepSeekClient {
             // explains the unknown-tool errors the turn will carry.
             if moonshot_unowned_response_tools > 0 {
                 crate::logging::warn(format!(
-                    "Moonshot stream contains {} tool call(s) for tools not offered by this request; passed to dispatch as unknown-tool errors",
+                    "Moonshot stream contains {} tool call(s) naming tools this request did not offer; carried verbatim so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)",
                     moonshot_unowned_response_tools
                 ));
             }
 
+            // Close any open blocks — content_index points to the
+            // currently active open block (it is only incremented
+            // *after* a block is closed, not when opened). The text/thinking
+            // stop goes first, in the same order as the `finish_reason`
+            // handler below: the engine routes a text/thinking stop through
+            // one "current block kind" slot, so with trailing text after a
+            // tool call a tool stop emitted first consumed the Text kind and
+            // attributed the completion to the tool's index, leaving the
+            // trailing text block incomplete (round-9 review P2-3). Tool
+            // stops are routed by index and do not depend on the slot.
+            if thinking_started || text_started {
+                yield Ok(StreamEvent::ContentBlockStop { index: content_index });
+            }
             // Direct [DONE] has no finish_reason to drain tool_indices. Close
             // each open tool exactly once only with terminal proof; a bare EOF
             // must leave it open so the engine cannot execute partial input.
@@ -2814,12 +2867,6 @@ impl DeepSeekClient {
                 for tool_block_index in open_tool_indices {
                     yield Ok(StreamEvent::ContentBlockStop { index: tool_block_index });
                 }
-            }
-            // Close any open blocks — content_index points to the
-            // currently active open block (it is only incremented
-            // *after* a block is closed, not when opened).
-            if thinking_started || text_started {
-                yield Ok(StreamEvent::ContentBlockStop { index: content_index });
             }
 
             release_stream_buffer(byte_buf);
@@ -4366,6 +4413,12 @@ fn moonshot_route_supports_required_tool_choice(
 /// K3-series routes: `strict_tool_mode` itself emits `required`, so rejecting
 /// it there fails every strict tool-bearing K3 turn locally before transport
 /// (review 4689524065).
+///
+/// On the membership K2 ids (`kimi-for-coding[-highspeed]`) it is refused on
+/// the direct-platform K2 rows alone: no Kimi Code page documents
+/// `tool_choice`, and `kimi-for-coding` is the membership default, so this
+/// is a deliberate conservative carry-over, not a vendor rule — only a live
+/// membership probe can widen it (round-9 review P2-5).
 fn validate_moonshot_tool_choice(
     provider: ApiProvider,
     base_url: &str,
@@ -4415,11 +4468,12 @@ fn validate_moonshot_tool_choice(
 
 /// Whether thinking is ACTIVE on this exact Moonshot route after request
 /// shaping — the fact the named-choice restriction actually keys on. The
-/// fixed-thinking K2.7/highspeed and K3-family routes think regardless; on
-/// the disableable legacy routes (`kimi-k2.6` direct, membership
-/// `kimi-for-coding` = K2.8 Preview) an explicit `off` effort disables
-/// thinking while an omitted effort leaves the provider's default-on in
-/// control (review 4689524097).
+/// fixed-thinking direct K2.7 and K3-family routes think regardless; on the
+/// disableable legacy routes (direct `kimi-k2.6`, membership
+/// `kimi-for-coding` = K2.8 Preview and `kimi-for-coding-highspeed` = K2.7
+/// Code Highspeed) an explicit `off` effort disables thinking while an
+/// omitted effort leaves the provider's default-on in control (review
+/// 4689524097).
 fn moonshot_route_effective_thinking(
     provider: ApiProvider,
     base_url: &str,
@@ -4434,14 +4488,8 @@ fn moonshot_route_effective_thinking(
         ]
         .iter()
         .any(|id| model.trim().eq_ignore_ascii_case(id));
-    let membership_k27_highspeed = provider == ApiProvider::Moonshot
-        && moonshot_base_url_is_exact_kimi_code(base_url)
-        && model
-            .trim()
-            .eq_ignore_ascii_case(crate::config::KIMI_CODE_HIGHSPEED_MODEL);
-    let fixed_thinking = direct_k27
-        || membership_k27_highspeed
-        || moonshot_route_supports_required_tool_choice(provider, base_url, model);
+    let fixed_thinking =
+        direct_k27 || moonshot_route_supports_required_tool_choice(provider, base_url, model);
     if fixed_thinking {
         return true;
     }
@@ -4458,10 +4506,12 @@ fn moonshot_route_effective_thinking(
 
 /// The legacy Moonshot routes whose thinking control can actually turn
 /// thinking OFF: direct `kimi-k2.6` (documented `thinking.type: "disabled"`)
-/// and membership `kimi-for-coding` (K2.8 Preview — the Kimi Code model table
-/// serves requests with thinking disabled without thinking). The fixed
-/// thinking K2.7/highspeed ids are deliberately absent: they have no off
-/// form, so an explicit off there keeps the legacy normalization.
+/// and both membership coding ids — `kimi-for-coding` (K2.8 Preview) and
+/// `kimi-for-coding-highspeed` (K2.7 Code Highspeed) — for which the Kimi
+/// Code model table says requests with thinking disabled are served by K2.8
+/// Preview without thinking. The DIRECT fixed-thinking K2.7 ids are
+/// deliberately absent: the platform documents no off form for them, so an
+/// explicit off there keeps the legacy normalization.
 fn is_moonshot_legacy_disableable_thinking_route(
     provider: ApiProvider,
     base_url: &str,
@@ -4472,12 +4522,15 @@ fn is_moonshot_legacy_disableable_thinking_route(
         && model
             .trim()
             .eq_ignore_ascii_case(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
-    let membership_k28 = provider == ApiProvider::Moonshot
+    let membership_coding = provider == ApiProvider::Moonshot
         && moonshot_base_url_is_exact_kimi_code(base_url)
-        && model
-            .trim()
-            .eq_ignore_ascii_case(crate::config::DEFAULT_KIMI_CODE_MODEL);
-    direct_k26 || membership_k28
+        && [
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+            crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+        ]
+        .iter()
+        .any(|id| model.trim().eq_ignore_ascii_case(id));
+    direct_k26 || membership_coding
 }
 
 /// Map a request tool choice onto the Chat Completions wire. On routes where
@@ -5451,11 +5504,15 @@ fn parse_chat_message_for_route_with_owners(
     // malformed-arguments sentinel philosophy).
     let mut unowned_response_tools = 0usize;
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in tool_calls {
+        for (call_index, call) in tool_calls.iter().enumerate() {
+            // The streaming twin already gives an id-less call a
+            // per-block fallback id; a constant `"tool_call"` here made
+            // two id-less calls in one blocking response collide, routing
+            // both tool results to the first block (round-11 review).
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or("tool_call")
+                .unwrap_or(&format!("tool_call_{call_index}"))
                 .to_string();
             let function = call.get("function");
             let name = tool_name_or_fallback(
@@ -5507,11 +5564,19 @@ fn parse_chat_message_for_route_with_owners(
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
             // INBOUND resilience for a contract-violating model output is
-            // per-tool, mirroring the malformed-arguments sentinel above: an
-            // unowned or non-canonical name keeps its block with the RAW wire
-            // name so dispatch yields the standard unknown-tool error and the
-            // model can recover same-turn. OUTBOUND enforcement (our
-            // request's pattern/length/collision checks) stays strict in
+            // per-tool, mirroring the malformed-arguments sentinel above: a
+            // name this request's owner map cannot resolve keeps its block
+            // and the model can recover same-turn. The identity stored is the
+            // CANONICAL DECODE whenever the spelling decodes — keeping the
+            // raw wire spelling would let a dash-carrying raw twin
+            // (`foo--bar` is a legal registry identity whose own wire form is
+            // `foo----bar`) exact-match a different handler in the engine's
+            // registry lookup; the decoded identity is what base's dispatch
+            // saw, so a dropped-but-active tool still executes its denoted
+            // handler and a name that resolves to nothing reports the
+            // standard unknown-tool error (round-10 review). Only a
+            // non-canonical spelling keeps its raw form. OUTBOUND enforcement
+            // (our request's pattern/length/collision checks) stays strict in
             // `moonshot_response_tool_owners`; the early `?` here used to
             // fail the whole message parse instead.
             let name = if let Some(owners) = response_tool_owners {
@@ -5519,7 +5584,7 @@ fn parse_chat_message_for_route_with_owners(
                     Ok(name) => name,
                     Err(_) => {
                         unowned_response_tools += 1;
-                        name
+                        try_from_api_tool_name(&name).unwrap_or(name)
                     }
                 }
             } else {
@@ -5536,7 +5601,7 @@ fn parse_chat_message_for_route_with_owners(
     }
     if unowned_response_tools > 0 {
         crate::logging::warn(format!(
-            "Moonshot response contains {unowned_response_tools} tool call(s) for tools not offered by this request; carried verbatim so a tool-executing consumer reports each as an unknown-tool error"
+            "Moonshot response contains {unowned_response_tools} tool call(s) naming tools this request did not offer; carried verbatim so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)"
         ));
     }
 
@@ -5803,12 +5868,6 @@ fn parse_sse_data_frame_counted(
     SseDataFrame::Events(events)
 }
 
-/// Parse a single SSE chunk from the Chat Completions streaming API into
-/// our internal `StreamEvent` representation.
-///
-/// The parameters are the per-stream parse threads themselves (`&mut` state
-/// plus two route flags); threading them through a struct would only move
-/// the same count behind a field access, so the lint is allowed explicitly.
 /// Bound an in-band provider error frame's message text to the HTTP-status
 /// error-body budget: the frame is provider-controlled and previously
 /// flowed into logs, the error event, and the saved turn outcome unbounded,
@@ -5825,6 +5884,12 @@ fn bounded_frame_message(message: &str) -> String {
     bounded
 }
 
+/// Parse a single SSE chunk from the Chat Completions streaming API into
+/// our internal `StreamEvent` representation.
+///
+/// The parameters are the per-stream parse threads themselves (`&mut` state
+/// plus two route flags); threading them through a struct would only move
+/// the same count behind a field access, so the lint is allowed explicitly.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_sse_chunk(
@@ -6215,20 +6280,24 @@ fn parse_sse_chunk_with_reasoning_style_owners_counted(
                                 .map(str::to_string);
                             // INBOUND resilience for a contract-violating
                             // model output is per-tool, mirroring the
-                            // malformed-args sentinel: an unowned or
-                            // non-canonical name keeps its block with the RAW
-                            // wire name so dispatch yields the standard
-                            // unknown-tool error. The early Error event here
-                            // used to fail the whole turn (the engine turns
-                            // the first Error into a TurnFailure and drops
-                            // sibling calls). OUTBOUND enforcement stays
+                            // malformed-args sentinel: a name this request's
+                            // owner map cannot resolve keeps its block, and
+                            // the identity stored is the CANONICAL DECODE
+                            // whenever the spelling decodes — a raw
+                            // dash-carrying twin could otherwise exact-match
+                            // a different handler in the engine's registry
+                            // lookup (round-10 review; the blocking twin
+                            // carries the full note). The early Error event
+                            // here used to fail the whole turn (the engine
+                            // turns the first Error into a TurnFailure and
+                            // drops sibling calls). OUTBOUND enforcement stays
                             // strict in `moonshot_response_tool_owners`.
                             let name = if let Some(owners) = response_tool_owners {
                                 match moonshot_response_tool_name(&name, owners) {
                                     Ok(name) => name,
                                     Err(_) => {
                                         *moonshot_unowned_response_tools += 1;
-                                        name
+                                        try_from_api_tool_name(&name).unwrap_or(name)
                                     }
                                 }
                             } else {
@@ -9905,6 +9974,36 @@ mod alias_thinking_detection_tests {
         }
     }
 
+    // Round-11 review (test teeth): "reasoning_effort is removed on every
+    // legacy route" was only observable through the explicit-`off` path —
+    // every existing legacy-route test sends effort None or "off", so
+    // moving the `remove` below the off early-return stayed green while a
+    // `high` selection leaked the generic field onto a route whose contract
+    // omits it. This pin sends a concrete tier and asserts the field never
+    // reaches the wire, on every legacy id.
+    #[test]
+    fn legacy_routes_strip_a_concrete_reasoning_effort_selection() {
+        for model in [
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+        ] {
+            let mut request = sampling_probe_request(model);
+            request.reasoning_effort = Some("high".to_string());
+            let body = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("legacy route {model} must build: {error}"));
+            assert!(
+                body.body.get("reasoning_effort").is_none(),
+                "{model}: the legacy route must not carry a reasoning_effort field"
+            );
+        }
+    }
+
     #[test]
     fn moonshot_replay_rewrites_owned_and_passes_through_unowned_identities() {
         use crate::models::{ContentBlock, Message, Role};
@@ -10082,6 +10181,57 @@ mod alias_thinking_detection_tests {
         )
         .expect("other providers keep their existing mapping");
         assert_eq!(body.body["tool_choice"], json!("auto"));
+    }
+
+    #[test]
+    fn tool_choice_is_refused_only_when_it_would_reach_the_wire() {
+        // Round-9 review (P3, routes): `strict_tool_mode` passes `required`
+        // on every tool-bearing turn. When the strict projection drops every
+        // tool of a legacy route's request, the body carries neither `tools`
+        // nor `tool_choice`; refusing the choice there failed the request
+        // locally where base simply sent it without the field.
+        for model in [
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+        ] {
+            let mut request = sampling_probe_request(model);
+            let mut dropped = digit_led_name_probe_tool("probe");
+            // A bound is outside the strict intersection: the tool is
+            // dropped individually and the body ends up tool-less.
+            dropped.input_schema = json!({
+                "type": "object",
+                "properties": {"path": {"type": "string", "minLength": 1}},
+                "required": ["path"]
+            });
+            request.tools = Some(vec![dropped]);
+            request.tool_choice = Some(json!("required"));
+            let body = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                false,
+            )
+            .expect("a tool-less body carries no tool_choice to refuse");
+            assert!(body.body.get("tools").is_none(), "{model}");
+            assert!(body.body.get("tool_choice").is_none(), "{model}");
+            assert_eq!(body.omitted_tool_names, ["probe"], "{model}");
+
+            // Control: the same choice beside a surviving tool is still
+            // refused on this route rather than weakened to `auto`.
+            request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+            let error = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                false,
+            )
+            .err()
+            .expect("forced semantics must not degrade to auto");
+            assert!(
+                error.to_string().contains("will not be weakened"),
+                "{model}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -10683,18 +10833,130 @@ mod alias_thinking_detection_tests {
         assert_eq!(stops, [0, 1], "both tool blocks must close exactly once");
     }
 
+    /// Round-10 review (thread r4728181982): a dash-carrying raw wire name
+    /// that misses the owner map must not reach dispatch verbatim —
+    /// `foo--bar` is a legal REGISTRY identity whose own wire spelling is
+    /// `foo----bar`, so storing the raw spelling let an unowned echo
+    /// exact-match a different handler. The block now carries the canonical
+    /// decode (`foo-bar`); only a non-canonical spelling keeps its raw form.
+    /// Base's dispatch saw exactly the decoded identity (it decoded
+    /// unconditionally), so this restores base-equivalent binding while
+    /// keeping the round-3 per-tool degrade.
+    #[test]
+    fn moonshot_owner_miss_stores_the_decoded_identity_not_the_raw_twin() {
+        // Only `foo--bar` is offered this request; its registry twin
+        // `foo-bar` was dropped (a schema failure or an MCP disconnect), so
+        // the owners map holds the surviving identity alone.
+        let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        request.tools = Some(vec![digit_led_name_probe_tool("foo--bar")]);
+        let wire = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("wire body");
+        let owners = super::moonshot_response_tool_owners(&wire.body, &wire.moonshot_mint_owners)
+            .expect("response owners");
+
+        // Blocking transport: the model echoes the DROPPED twin's wire
+        // spelling. The decoded identity is stored, not the raw spelling.
+        let payload = json!({
+            "id": "chatcmpl-twin",
+            "model": request.model,
+            "choices": [{"message": {"role": "assistant", "tool_calls": [
+                {"id": "call-twin", "function": {"name": "foo--bar", "arguments": "{}"}},
+                {"id": "call-raw", "function": {"name": "-xZZZZ-", "arguments": "{}"}}
+            ]}, "finish_reason": "tool_calls"}]
+        });
+        let parsed = super::parse_chat_message_for_route_with_owners(
+            &payload,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            Some(&owners),
+        )
+        .expect("an unowned echo must not fail the whole blocking response");
+        let names: Vec<_> = parsed
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::ToolUse { name, .. } => name.as_str(),
+                _ => panic!("unexpected block"),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["foo-bar", "-xZZZZ-"],
+            "the decodeable twin echo stores its canonical identity `foo-bar`; \
+             only the non-canonical spelling keeps its raw form"
+        );
+
+        // Streaming transport: the same echo in an SSE tool-call flow.
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call-twin", "function": {"name": "foo--bar", "arguments": "{}"}}
+        ]}}]});
+        let finish = json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
+        let mut unowned = 0usize;
+        let mut content_index = 0u32;
+        let mut text_started = false;
+        let mut thinking_started = false;
+        let mut tool_indices = std::collections::HashMap::new();
+        let mut reasoning_detail_buffers = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        for frame in [&chunk, &finish] {
+            events.extend(super::parse_sse_chunk_with_reasoning_style_owners_counted(
+                frame,
+                &mut content_index,
+                &mut text_started,
+                &mut thinking_started,
+                &mut tool_indices,
+                &mut reasoning_detail_buffers,
+                &mut super::ReasoningDetailsBuffer::default(),
+                false,
+                &mut super::InlineReasoningTagState::default(),
+                super::ReasoningStreamStyle::None,
+                Some(&owners),
+                &mut unowned,
+            ));
+        }
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, crate::models::StreamEvent::Error { .. })),
+            "the unowned twin echo must not fail the stream: {events:?}"
+        );
+        let streamed_names: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                crate::models::StreamEvent::ContentBlockStart {
+                    content_block: crate::models::ContentBlockStart::ToolUse { name, .. },
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            streamed_names,
+            ["foo-bar"],
+            "the streaming twin stores the same canonical identity"
+        );
+        assert_eq!(unowned, 1, "the stream counts its one unowned call once");
+    }
+
     /// Replayed history names that cannot satisfy the final wire contract are
     /// INBOUND-resilient per call: an over-length name passes through
     /// untouched (end-to-end through the request builder), a call missing its
     /// name is skipped, and a mixed owned/stale history is handled in one
-    /// request — none of them bails the whole build the way the old
-    /// `bail!`s did.
+    /// request — none of them bails the whole build the way this PR's own
+    /// intermediate-round `bail!`s did (the pre-PR build never failed the
+    /// history-replay pass; it re-minted digit-led names unconditionally).
     #[test]
     fn moonshot_history_passes_through_contract_violating_and_missing_names() {
         use crate::models::{ContentBlock, Message, Role};
 
         // End-to-end: a replayed name that decodes but exceeds the documented
-        // 128-character wire contract used to bail the whole request build.
+        // 128-character wire contract passes through instead of failing the
+        // request build (the intermediate-round bail! is gone).
         let long_name = "a".repeat(130);
         let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
         request.tools = Some(vec![digit_led_name_probe_tool("3d_render")]);

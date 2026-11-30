@@ -491,7 +491,9 @@ pub struct EngineConfig {
     /// construction; the engine never touches disk for it.
     pub locale_tag: String,
     /// When true, force `tool_choice: "required"` and opt compatible function
-    /// schemas into DeepSeek beta strict mode.
+    /// schemas into strict mode. A tool that declares `strict: false` is
+    /// exempt on every provider: it keeps its declared schema and is never
+    /// sent as strict.
     pub strict_tool_mode: bool,
     /// Provider-neutral tool schema projection, independent of `tool_choice`.
     pub tool_schema_policy: crate::config::ToolSchemaPolicy,

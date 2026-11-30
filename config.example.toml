@@ -65,7 +65,11 @@ base_url = "https://api.deepseek.com/beta"
 #   step-3.7-flash                — default direct StepFun / StepFlash model ID
 #   kimi-k3                         — default direct Moonshot K3 model ID (1M context)
 #   kimi-k3.1-pro[-highspeed]       — direct Moonshot K3.1 model IDs (1M context)
+#   kimi-k2.6                       — previous-generation direct Moonshot model ID
 #   kimi-k2.7-code[-highspeed]      — previous-generation direct Moonshot/Kimi model IDs
+#   (vendor note, recorded 2026-11-29: the K2 series is closed to newly
+#   registered accounts since 2026-10-31 and the vendor plans full K2
+#   retirement by the end of 2026-12 — pick a K3-series id for new setups)
 #   k3                              — Kimi Code membership K3 API model ID
 #   k3.1-pro[-highspeed]            — Kimi Code membership K3.1 API model IDs
 #   kimi-for-coding                 — Kimi Code membership K2.8 Preview compatibility ID
@@ -288,6 +292,14 @@ memory_path = "~/.codewhale/memory.md"
 allow_shell = true
 approval_policy = "on-request" # on-request | untrusted | never
 sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-access | external-sandbox
+
+# Opt every strict-eligible tool into the stricter Moonshot/DeepSeek tool
+# schema handling (round-10 disclosure; default false). A tool that declares
+# `strict: false` in its implementation opts out on EVERY provider, not only
+# on Moonshot. Note the deliberate conflict: with this on, every tool-bearing
+# turn sends `tool_choice: "required"`, which the legacy Moonshot K2 routes
+# refuse locally — pair this setting with a K3-series model.
+# strict_tool_mode = false
 
 # Whether a workspace-write sandbox also lets shell commands reach the
 # network. Default false: being allowed to edit this repository is not a
@@ -674,17 +686,19 @@ max_subagents = 10 # optional (default 64, clamped to 1-128)
 # Direct K3/K3.1 is always-thinking: off -> low, medium -> high, max stays max.
 # Exact direct K3/K3.1 routes send top-level reasoning_effort and
 # max_completion_tokens, and omit temperature/top_p. Direct
-# kimi-k2.7-code[-highspeed] legacy off -> thinking enabled without an
-# adjustable effort field; direct kimi-k2.6 legacy off -> thinking disabled.
+# kimi-k2.7-code[-highspeed] legacy off -> thinking enabled (the platform
+# documents enabled as the only thinking.type accepted) without an adjustable
+# effort field; direct kimi-k2.6 legacy off -> thinking disabled.
 # K3 quickstart: https://platform.kimi.ai/docs/guide/kimi-k3-quickstart.
 # Kimi Code membership path (key: https://www.kimi.com/code/console):
 # api_key = "YOUR_KIMI_CODE_API_KEY"
 # base_url = "https://api.kimi.com/coding/v1" # or https://api.kimi.ai/coding/v1
 # model = "k3"                              # or k3.1-pro[-highspeed]
 # K3/K3.1 membership uses nested thinking.effort; off -> enabled/low.
-# Legacy kimi-for-coding off -> thinking disabled (vendor documents the
-# disabled form for K2.6; membership serving is observed disabled);
-# kimi-for-coding-highspeed off -> enabled without an effort field.
+# Legacy kimi-for-coding and kimi-for-coding-highspeed off -> thinking
+# disabled (the Kimi Code model table serves both without thinking on K2.8
+# Preview, so highspeed off trades the high-speed model for a non-thinking
+# one); no adjustable effort field on either.
 # Dispatched auto selects a concrete tier; only an omitted reasoning setting
 # leaves the provider default in control.
 # Moderato plans are capped at 262144; Allegretto and above unlock up to 1048576.
@@ -693,6 +707,8 @@ max_subagents = 10 # optional (default 64, clamped to 1-128)
 # Alternatively use model = "k3-256k" with context_window = 262144 for the fixed 256K route.
 # Omit context_window to keep Codewhale's safe 262144-token bare-k3 baseline.
 # `k3[1m]` is a Claude Code-only convention, not an API model ID; Codewhale rejects it.
+# The same rejection covers the K3.1 spellings: `k3.1-pro[1m]` is also
+# Claude Code-only and fails on both endpoints with naming guidance.
 # Kimi Code K2.8 Preview remains available to all members as model = "kimi-for-coding".
 # Kimi OAuth is not supported. Legacy auth_mode = "kimi_oauth" fails closed
 # to the API-key guidance above without probing Kimi CLI credential files.

@@ -2242,40 +2242,218 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         .filter(|tool| tool.strict == Some(false))
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
-    let mut dropped: Vec<String> = Vec::new();
-    let mut relaxed_gate_failures: Vec<String> = Vec::new();
-    for tool in &tools {
-        if tool.strict == Some(false) {
-            // P3-3b pin: the Moonshot wire drops a `strict: false` tool whose
-            // schema fails either relaxed gate (chat.rs
-            // `sanitize_moonshot_chat_tools`), so every relaxed-declared
-            // built-in must pass both — the local resource budgets and the
-            // object-root proof — or the catalog silently shrinks at runtime
-            // with no CI signal. Each failure names the tool.
-            if let Err(error) =
-                crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
-                    &tool.input_schema,
-                )
-            {
-                relaxed_gate_failures.push(format!(
-                    "  {}: relaxed resource budgets exceeded: {error}",
-                    tool.name
-                ));
+    // The Moonshot projection gates, parameterized by the surface under
+    // test so the read-only builders below run through exactly the same
+    // checks as the full catalog.
+    fn collect_unknown_relaxed_keywords(
+        schema: &serde_json::Value,
+        reviewed: &[&str],
+        unknown: &mut Vec<String>,
+    ) {
+        match schema {
+            serde_json::Value::Object(obj) => {
+                for (key, value) in obj {
+                    match key.as_str() {
+                        // A name→schema map: the entry keys are field names,
+                        // never keywords — walk only the VALUES as schema
+                        // nodes (the position-aware dispatch the production
+                        // walks use).
+                        "properties" | "$defs" | "definitions" | "patternProperties" => {
+                            if let Some(name_map) = value.as_object() {
+                                for (_name, prop_schema) in name_map {
+                                    collect_unknown_relaxed_keywords(
+                                        prop_schema,
+                                        reviewed,
+                                        unknown,
+                                    );
+                                }
+                            } else {
+                                collect_unknown_relaxed_keywords(value, reviewed, unknown);
+                            }
+                        }
+                        // Each dependentSchemas value is a schema node; its
+                        // keys are field names.
+                        "dependentSchemas" | "dependentRequired" => {
+                            if let Some(name_map) = value.as_object() {
+                                for (_name, dep_schema) in name_map {
+                                    collect_unknown_relaxed_keywords(dep_schema, reviewed, unknown);
+                                }
+                            }
+                        }
+                        // Instance data, not schema: a literal JSON value the
+                        // tool can receive. Its shape is not a schema.
+                        "default" | "enum" | "const" | "examples" => {}
+                        _ => {
+                            if !crate::tools::schema_sanitize::mfjs_keyword_is_supported(key)
+                                && !reviewed.contains(&key.as_str())
+                            {
+                                unknown.push(key.clone());
+                            }
+                            collect_unknown_relaxed_keywords(value, reviewed, unknown);
+                        }
+                    }
+                }
             }
-            if !crate::client::moonshot_parameters_prove_object(&tool.input_schema) {
-                relaxed_gate_failures.push(format!(
-                    "  {}: schema does not prove a JSON object root",
-                    tool.name
-                ));
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_unknown_relaxed_keywords(item, reviewed, unknown);
+                }
             }
-            continue;
-        }
-        let mut schema = tool.input_schema.clone();
-        if let Err(error) = crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut schema)
-        {
-            dropped.push(format!("  {}: {error}", tool.name));
+            _ => {}
         }
     }
+    let projection_gates = |surface: &str, tools: &[crate::models::Tool]| {
+        let mut dropped: Vec<String> = Vec::new();
+        let mut relaxed_gate_failures: Vec<String> = Vec::new();
+        for tool in tools {
+            if tool.strict == Some(false) {
+                // P3-3b pin: the Moonshot wire drops a `strict: false` tool
+                // whose schema fails either relaxed gate (chat.rs
+                // `sanitize_moonshot_chat_tools`), so every relaxed-declared
+                // built-in must pass both — the local resource budgets and
+                // the object-root proof — or the catalog silently shrinks at
+                // runtime with no CI signal. Each failure names the tool.
+                if let Err(error) =
+                    crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
+                        &tool.input_schema,
+                    )
+                {
+                    relaxed_gate_failures.push(format!(
+                        "  {surface}/{}: relaxed resource budgets exceeded: {error}",
+                        tool.name
+                    ));
+                }
+                if !crate::client::moonshot_parameters_prove_object(&tool.input_schema) {
+                    relaxed_gate_failures.push(format!(
+                        "  {surface}/{}: schema does not prove a JSON object root",
+                        tool.name
+                    ));
+                }
+                // Keyword-drift gate (round-10 review): the relaxed schema
+                // ships verbatim, so any keyword outside the MFJS whitelist —
+                // or outside the per-tool reviewed set of walle default-level
+                // keywords this catalog deliberately carries (`oneOf`,
+                // `const`, `dependentSchemas` on the named five tools) —
+                // moves the tool further outside the vendor's documented
+                // MFJS contract with no CI signal. A new keyword must be
+                // added here consciously, next to the live-smoke caveat in
+                // the PR body.
+                const RELAXED_REVIEWED_KEYWORDS: &[&str] = &[
+                    // The five walle-default-flagged keywords this catalog
+                    // deliberately carries on the named relaxed tools
+                    // (round-9 P2-7; merge-gating disclosure in the PR body):
+                    // the vendor's own static checker flags these at its
+                    // default level, so their presence is the residual the
+                    // live smoke settles.
+                    "oneOf",
+                    "const",
+                    "dependentSchemas",
+                    // Keywords walle's default level accepts (its
+                    // `SupportedKeywords`/bounds set) but the MFJS
+                    // specification's narrower whitelist does not: present in
+                    // shipped relaxed schemas, accepted per the vendor source.
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
+                    "minLength",
+                    "maxLength",
+                    "minItems",
+                    "maxItems",
+                    "minProperties",
+                    "maxProperties",
+                    "pattern",
+                    "format",
+                    "title",
+                    "$comment",
+                    "$id",
+                    "$schema",
+                    "prefixItems",
+                ];
+                let mut unknown_keywords = Vec::new();
+                collect_unknown_relaxed_keywords(
+                    &tool.input_schema,
+                    RELAXED_REVIEWED_KEYWORDS,
+                    &mut unknown_keywords,
+                );
+                if !unknown_keywords.is_empty() {
+                    relaxed_gate_failures.push(format!(
+                        "  {surface}/{}: relaxed schema carries keywords outside the MFJS \
+                         whitelist and the reviewed relaxed set: {}",
+                        tool.name,
+                        unknown_keywords.join(", ")
+                    ));
+                }
+                continue;
+            }
+            let mut schema = tool.input_schema.clone();
+            if let Err(error) =
+                crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut schema)
+            {
+                dropped.push(format!("  {surface}/{}: {error}", tool.name));
+            }
+        }
+        (dropped, relaxed_gate_failures)
+    };
+    let (mut dropped, mut relaxed_gate_failures) = projection_gates("full surface", &tools);
+
+    // Plan-mode and read-only production surfaces register DIFFERENT schemas
+    // under the same names (`TasksTool::read_only`, `BashTool::read_only`,
+    // `FileTool::read_only`), and production reaches them through
+    // `with_agent_tools_policy` / `with_agent_runtime_surface`. The oracle
+    // previously assembled only the full-surface variants, so a schema change
+    // on a read-only builder had no Moonshot-projection coverage (round-9
+    // review P2-8). Each read-only builder is assembled in isolation — its
+    // exact contribution stays pinned instead of blending into the chain —
+    // and runs through the same gates.
+    let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+    let mut read_only_task_names = Vec::new();
+    for (surface, read_only, expected_names) in [
+        (
+            "read-only file tools",
+            ToolRegistryBuilder::new().with_read_only_file_tools(),
+            None,
+        ),
+        (
+            "read-only shell tool",
+            ToolRegistryBuilder::new().with_read_only_shell_tool(),
+            None,
+        ),
+        (
+            "read-only task tools",
+            ToolRegistryBuilder::new().with_runtime_read_only_task_tools(),
+            Some(&["automation", "github", "send_later", "tasks"]),
+        ),
+    ] {
+        let surface_tools = read_only.build(context.clone()).to_api_tools();
+        let mut names = surface_tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert!(
+            !names.is_empty(),
+            "{surface}: the builder must contribute model-visible tools"
+        );
+        if let Some(expected) = expected_names {
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(
+                names, expected,
+                "{surface}: the builder must contribute exactly its tools"
+            );
+            read_only_task_names = names.clone();
+        }
+        let (surface_dropped, surface_relaxed) = projection_gates(surface, &surface_tools);
+        dropped.extend(surface_dropped);
+        relaxed_gate_failures.extend(surface_relaxed);
+    }
+    assert!(
+        read_only_task_names
+            .iter()
+            .all(|name| registry.contains(name)),
+        "the read-only task tools replace their full-surface namesakes in production"
+    );
     assert!(
         dropped.is_empty(),
         "built-ins the Moonshot projection drops (declare `strict: false` on the ToolSpec or make the schema MFJS-compatible):\n{}",
@@ -2286,6 +2464,63 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         "`strict: false` built-ins the Moonshot wire would drop (fix the schema budgets/object root or return the tool to the strict lane):\n{}",
         relaxed_gate_failures.join("\n")
     );
+
+    // The production composites may only register tools this oracle has
+    // gated: every model-visible tool of the read-policy agent surface and
+    // of `with_agent_runtime_surface` must appear in the catalog above with
+    // an identical schema and strict declaration, so a builder added to a
+    // composite can never bypass coverage.
+    let todo_list =
+        std::sync::Arc::new(tokio::sync::Mutex::new(crate::tools::todo::TodoList::new()));
+    let plan_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::tools::plan::PlanState::default(),
+    ));
+    for (surface, composite) in [
+        (
+            "with_agent_tools_policy(ReadOnly)",
+            ToolRegistryBuilder::new()
+                .with_agent_tools_policy(crate::worker_profile::ShellPolicy::ReadOnly),
+        ),
+        (
+            "with_agent_runtime_surface",
+            ToolRegistryBuilder::new().with_agent_runtime_surface(
+                None,
+                "kimi-k3".to_string(),
+                crate::tools::registry::AgentToolSurfaceOptions::new(
+                    crate::worker_profile::ShellPolicy::ReadOnly,
+                ),
+                todo_list,
+                plan_state,
+            ),
+        ),
+    ] {
+        for tool in composite
+            .build(crate::tools::spec::ToolContext::new(
+                tmp.path().to_path_buf(),
+            ))
+            .to_api_tools()
+        {
+            let gated = tools
+                .iter()
+                .find(|candidate| candidate.name == tool.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{surface} registers `{}`, which the oracle catalog does not gate",
+                        tool.name
+                    )
+                });
+            assert_eq!(
+                gated.input_schema, tool.input_schema,
+                "{surface}: `{}` must reach the model with the gated schema",
+                tool.name
+            );
+            assert_eq!(
+                gated.strict, tool.strict,
+                "{surface}: `{}` must keep the gated strict declaration",
+                tool.name
+            );
+        }
+    }
     // P3-4 pin: the relaxed lane is EXACTLY the set of builder-registered
     // built-ins that declare `strict: false`. The previous 9-name allowlist
     // plus a `>= 15` count left the remaining relaxed tools protected only
@@ -2323,4 +2558,806 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         relaxed_names, expected_relaxed,
         "the Moonshot relaxed lane must carry exactly the built-ins that declare `strict: false` (22 builder-registered tools)",
     );
+}
+
+#[test]
+fn relaxed_walle_flagged_builtins_ship_wire_exact_schemas() {
+    // Round-10 P2-3 companion pin: the five relaxed built-ins whose schemas
+    // carry walle default-level keywords (`agent`, `apply_patch`, `Web`,
+    // `handle_read`, `finance`) ship VERBATIM on the Moonshot wire, so their
+    // exact shipped form is pinned here. Any drift in these declared schemas
+    // — a new keyword, a changed shape, a reordered constraint — fails this
+    // snapshot and must be a conscious decision recorded next to the
+    // live-smoke caveat in the PR body. The keyword-drift gate above catches
+    // NEW keywords; these byte-exact snapshots catch CHANGED ones.
+    let tmp = tempdir().expect("tempdir");
+    let runtime = {
+        let client_config = crate::config::Config {
+            api_key: Some("test-key".to_string()),
+            ..crate::config::Config::default()
+        };
+        let client =
+            crate::client::DeepSeekClient::new(&client_config).expect("stub client constructs");
+        let manager = std::sync::Arc::new(tokio::sync::RwLock::new(
+            crate::tools::subagent::SubAgentManager::new(tmp.path().to_path_buf(), 4),
+        ));
+        let runtime_context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        crate::tools::subagent::SubAgentRuntime::new(
+            client,
+            "kimi-k3".to_string(),
+            runtime_context,
+            false,
+            None,
+            manager,
+        )
+    };
+    let registry = ToolRegistryBuilder::new()
+        .with_file_tools()
+        .with_shell_tools()
+        .with_terminal_tools()
+        .with_search_tools()
+        .with_git_tools()
+        .with_git_history_tools()
+        .with_web_tools()
+        .with_finance_tool()
+        .with_patch_tools()
+        .with_revert_turn_tool()
+        .with_user_input_tool()
+        .with_tool_result_retrieval_tool()
+        .with_handle_tools()
+        .with_lsp_tool()
+        .with_native_memory_tools()
+        .with_note_tool()
+        .with_remember_tool()
+        .with_todo_tool(std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::tools::todo::TodoList::new(),
+        )))
+        .with_plan_tool(std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::tools::plan::PlanState::default(),
+        )))
+        .with_goal_tools(std::sync::Arc::new(std::sync::Mutex::new(
+            crate::tools::goal::GoalState::default(),
+        )))
+        .with_runtime_task_tools()
+        .with_runtime_task_shell_tools()
+        .with_diagnostics_tool()
+        .with_validation_tools()
+        .with_test_runner_tool()
+        .with_project_tools()
+        .with_skill_tools()
+        .with_subagent_tools(runtime.manager.clone(), runtime)
+        .build(crate::tools::spec::ToolContext::new(
+            tmp.path().to_path_buf(),
+        ));
+    let flagged = ["agent", "apply_patch", "Web", "handle_read", "finance"];
+    let tools: Vec<_> = registry
+        .to_api_tools()
+        .into_iter()
+        .filter(|tool| flagged.contains(&tool.name.as_str()))
+        .collect();
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["Web", "agent", "apply_patch", "finance", "handle_read"],
+        "the five walle-flagged relaxed built-ins must all register"
+    );
+    let request = crate::models::MessageRequest {
+        model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
+        messages: vec![crate::models::Message {
+            role: crate::models::Role::User,
+            content: vec![crate::models::ContentBlock::Text {
+                text: "probe".to_string(),
+                cache_control: None,
+            }],
+        }],
+        max_tokens: 64,
+        system: None,
+        tools: Some(tools),
+        tool_choice: None,
+        metadata: None,
+        thinking: None,
+        reasoning_effort: None,
+        stream: None,
+        temperature: None,
+        top_p: None,
+    };
+    let wire = crate::client::build_chat_wire_body(
+        &request,
+        crate::config::ApiProvider::Moonshot,
+        crate::config::DEFAULT_MOONSHOT_BASE_URL,
+        false,
+    )
+    .expect("the flagged relaxed built-ins must not fail the request build");
+    assert!(
+        wire.omitted_tool_names.is_empty(),
+        "no flagged tool may drop: {:?}",
+        wire.omitted_tool_names
+    );
+    for name in flagged {
+        let tool = wire.body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["function"]["name"] == json!(name))
+            .unwrap_or_else(|| panic!("{name} must ship on the Moonshot wire"));
+        assert_eq!(
+            tool["function"]["strict"],
+            json!(false),
+            "{name} must ship with its explicit relaxed flag"
+        );
+        let expected = match name {
+            "agent" => agent_relaxed_wire_parameters(),
+            "apply_patch" => apply_patch_relaxed_wire_parameters(),
+            "Web" => web_relaxed_wire_parameters(),
+            "handle_read" => handle_read_relaxed_wire_parameters(),
+            "finance" => finance_relaxed_wire_parameters(),
+            _ => unreachable!("fixture list"),
+        };
+        assert_eq!(
+            tool["function"]["parameters"], expected,
+            "{name} must ship its declared relaxed schema byte-exactly"
+        );
+    }
+}
+
+// --- Wire-exact snapshots for the five walle-flagged relaxed built-ins ---
+
+fn agent_relaxed_wire_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": json!({
+            "action": json!({
+                "type": "string",
+                "enum": json!([
+                    "start",
+                    "roster",
+                    "status",
+                    "peek",
+                    "message",
+                    "followup",
+                    "interrupt",
+                    "wait",
+                    "claim",
+                    "cancel"
+                ]),
+                "description": "start launches a turn-owned worker and returns immediately. roster lists the Fleet roles plus any host-presented prompt-only profiles, with descriptions; profile_query filters host profiles by keyword. status/peek inspect running or retained workers. message queues a note without waking a running child. followup delivers queued notes and wakes a running child for its next user-provenance model turn. interrupt stops the current turn while preserving the child checkpoint. wait only observes; see until. claim widens your own enforced write scope (see write_roots). cancel permanently cancels a running child."
+            }),
+            "until": json!({
+                "type": "string",
+                "enum": json!([
+                    "completion",
+                    "all",
+                    "activity"
+                ]),
+                "description": "For action=wait. A wait blocks until one child settles or the timeout (default 30s, max 120s; set with timeout_secs) elapses; on timeout the receipt reports timed_out=true with any already-settled children, and full results still arrive as completion sentinels. completion (default) returns when any one child settles. all returns only once every child running at call time has settled, with each outcome — the fan-out join: start the batch, make one wait with a timeout_secs sized for the batch, then synthesize. activity also returns on progress."
+            }),
+            "timeout_secs": json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 120,
+                "description": "For action=wait: seconds to block before the receipt returns timed_out=true. Default 30, max 120. Size it to the batch instead of repeating short waits — a fan-out of research children typically needs the maximum."
+            }),
+            "agent_id": json!({
+                "type": "string",
+                "description": "Durable agent id for any action except start and unscoped status/wait. Exact IDs stay fixed even when a name is reused. Unambiguous ordinary legacy names are accepted; use name for explicit name selection."
+            }),
+            "message": json!({
+                "type": "string",
+                "description": "Parent note for action=message or action=followup. message queues only; followup also wakes a running child."
+            }),
+            "name": json!({
+                "type": "string",
+                "description": "For action=start, optional reusable session name. For targeted actions, explicitly select the current holder of this name, including an id-shaped name. agent_id/id takes precedence if also supplied."
+            }),
+            "prompt": json!({
+                "type": "string",
+                "description": "The focused task to give the worker. By default the child sees only this prompt, not your conversation — include every fact and path it needs. A read-only role needs no write scope; a write-capable role defaults to the parent workspace unless narrowed with write_roots."
+            }),
+            "detached": json!({
+                "type": "boolean",
+                "description": "False (default): the turn owns this child's non-detached subtree; the parent gets one chance to join before resumable parking. true: detached work outlives the turn; inspect or cancel it with agent(action=cancel)."
+            }),
+            "type": json!({
+                "type": "string",
+                "enum": json!([
+                    "general",
+                    "explore",
+                    "planner",
+                    "reviewer",
+                    "implement",
+                    "test",
+                    "advisor",
+                    "custom"
+                ]),
+                "description": "Fleet role for this delegated worker. general: full tool access for multi-step tasks; write-capable, so it claims the parent workspace unless write_roots narrows it — parallel generals without disjoint write_roots contend, so prefer a read-only role for research fan-outs. explore: fast read-only exploration. planner: grounded strategy with read-only probes. reviewer: reads and grades code. implement: lands focused code changes; write-capable under the same workspace-claim rules as general, so parallel implements need disjoint write_roots or worktree=true. test: runs tests/validation gates and reports evidence. advisor: read-only high-reasoning counsel for judgement calls and design critique. custom: the tools listed in allowed_tools on the parent's posture; without an explicit write authority it starts read-only and never contends. Legacy aliases remain accepted at deserialization boundaries."
+            }),
+            "profile": json!({
+                "type": "string",
+                "description": "Optional Fleet selector. Use a role from action=roster or an exact prompt-only profile id explicitly presented by the embedding host; unknown and ambient saved-profile values are refused. The resolved role supplies the child's posture. No per-call model override is advertised on this surface (parse-accepted for compatibility)."
+            }),
+            "profile_query": json!({
+                "type": "string",
+                "description": "For action=roster, optional case-insensitive keyword filter over host-presented profile ids and descriptions. The host-profile listing is capped and unpaged, so search a large pool with this filter; matches are reported with host_profile_count and host_profiles_truncated."
+            }),
+            "worktree": json!({
+                "type": "boolean",
+                "description": "When true, create a fresh git worktree and branch for this child before it starts. Use for parallel edit tasks that must not collide with the parent checkout."
+            }),
+            "write_roots": json!({
+                "type": "array",
+                "items": json!({
+                    "type": "string"
+                }),
+                "description": "Repo-relative paths (files or directory trees) a write-capable agent may mutate. On action=start: the scope this child claims, defaulting to the parent workspace ('.') when omitted. On action=claim: the paths to add to your own enforced scope, which you must do before mutating anything outside it. Paths outside the parent workspace are refused."
+            }),
+            "resume_from": json!({
+                "type": "string",
+                "description": "Settled child's issued agent_id or unambiguous ordinary session name to continue. For an id-shaped session name, use that child's actual issued agent_id from its receipt; this field has no explicit name selector, and missing issued ids never fall back to names. The source must not be running. Its full transcript is loaded and prepended as the new child's context (fork_context=true), continuing the transcript lineage under a new role or profile (e.g. explore → implement → test). Mutually exclusive with fork_context=false. Cross-workspace or missing sources are rejected with a clear error."
+            })
+        }),
+        "dependentSchemas": json!({
+            "action": json!({
+                "anyOf": json!([
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "start"
+                            }),
+                            "prompt": json!({})
+                        }),
+                        "required": json!([
+                            "prompt"
+                        ])
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "roster"
+                            }),
+                            "profile_query": json!({})
+                        })
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "status"
+                            })
+                        })
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "peek"
+                            })
+                        }),
+                        "anyOf": json!([
+                            json!({
+                                "properties": json!({
+                                    "agent_id": json!({})
+                                }),
+                                "required": json!([
+                                    "agent_id"
+                                ])
+                            }),
+                            json!({
+                                "properties": json!({
+                                    "name": json!({})
+                                }),
+                                "required": json!([
+                                    "name"
+                                ])
+                            })
+                        ])
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "message"
+                            }),
+                            "message": json!({})
+                        }),
+                        "required": json!([
+                            "message"
+                        ]),
+                        "anyOf": json!([
+                            json!({
+                                "properties": json!({
+                                    "agent_id": json!({})
+                                }),
+                                "required": json!([
+                                    "agent_id"
+                                ])
+                            }),
+                            json!({
+                                "properties": json!({
+                                    "name": json!({})
+                                }),
+                                "required": json!([
+                                    "name"
+                                ])
+                            })
+                        ])
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "followup"
+                            }),
+                            "message": json!({})
+                        }),
+                        "required": json!([
+                            "message"
+                        ]),
+                        "anyOf": json!([
+                            json!({
+                                "properties": json!({
+                                    "agent_id": json!({})
+                                }),
+                                "required": json!([
+                                    "agent_id"
+                                ])
+                            }),
+                            json!({
+                                "properties": json!({
+                                    "name": json!({})
+                                }),
+                                "required": json!([
+                                    "name"
+                                ])
+                            })
+                        ])
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "interrupt"
+                            })
+                        }),
+                        "anyOf": json!([
+                            json!({
+                                "properties": json!({
+                                    "agent_id": json!({})
+                                }),
+                                "required": json!([
+                                    "agent_id"
+                                ])
+                            }),
+                            json!({
+                                "properties": json!({
+                                    "name": json!({})
+                                }),
+                                "required": json!([
+                                    "name"
+                                ])
+                            })
+                        ])
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "wait"
+                            })
+                        })
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "claim"
+                            })
+                        })
+                    }),
+                    json!({
+                        "properties": json!({
+                            "action": json!({
+                                "const": "cancel"
+                            })
+                        }),
+                        "anyOf": json!([
+                            json!({
+                                "properties": json!({
+                                    "agent_id": json!({})
+                                }),
+                                "required": json!([
+                                    "agent_id"
+                                ])
+                            }),
+                            json!({
+                                "properties": json!({
+                                    "name": json!({})
+                                }),
+                                "required": json!([
+                                    "name"
+                                ])
+                            })
+                        ])
+                    })
+                ])
+            })
+        }),
+        "required": json!([
+            "action"
+        ])
+    })
+}
+
+fn apply_patch_relaxed_wire_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": json!({
+            "path": json!({
+                "type": "string",
+                "description": "Path to the file to patch (relative to workspace)"
+            }),
+            "patch": json!({
+                "type": "string",
+                "description": "Unified diff patch content"
+            }),
+            "replace": json!({
+                "type": "array",
+                "description": "Optional full file replacements (path + content).",
+                "items": json!({
+                    "type": "object",
+                    "properties": json!({
+                        "path": json!({
+                            "type": "string"
+                        }),
+                        "content": json!({
+                            "type": "string"
+                        })
+                    }),
+                    "required": json!([
+                        "path",
+                        "content"
+                    ])
+                })
+            }),
+            "changes": json!({
+                "type": "array",
+                "description": "Deprecated compatibility alias for `replace` (full file replacements by path + content).",
+                "items": json!({
+                    "type": "object",
+                    "properties": json!({
+                        "path": json!({
+                            "type": "string"
+                        }),
+                        "content": json!({
+                            "type": "string"
+                        })
+                    }),
+                    "required": json!([
+                        "path",
+                        "content"
+                    ])
+                })
+            }),
+            "fuzz": json!({
+                "type": "integer",
+                "description": "Maximum fuzz factor (default: 3; hard cap 50)"
+            }),
+            "create_if_missing": json!({
+                "type": "boolean",
+                "description": "Create the file if it doesn't exist (for new file patches)"
+            }),
+            "expected_hash": json!({
+                "type": "string",
+                "description": "Optional sha256:<hex> of the complete target file bytes; a mismatch refuses the patch without writing. Compute it over the complete file bytes yourself, for example with `bash`: `sha256sum <path>`; `read` does not report a hash. For unified-diff `patch` input this verifies the `path` argument when given, otherwise the first file the patch touches; with `replace` the `path` argument is ignored and the first file in the `replace` array is checked. Other files in a multi-file patch are not hash-checked."
+            })
+        }),
+        "oneOf": json!([
+            json!({
+                "required": json!([
+                    "patch"
+                ])
+            }),
+            json!({
+                "required": json!([
+                    "replace"
+                ])
+            }),
+            json!({
+                "required": json!([
+                    "changes"
+                ])
+            })
+        ])
+    })
+}
+
+fn web_relaxed_wire_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": json!({
+            "action": json!({
+                "type": "string",
+                "enum": json!([
+                    "search",
+                    "fetch",
+                    "wait"
+                ]),
+                "description": "Action to perform"
+            }),
+            "query": json!({
+                "type": "string",
+                "description": "Search query (action=search)"
+            }),
+            "q": json!({
+                "type": "string",
+                "description": "Search query alias (action=search)"
+            }),
+            "search_query": json!({
+                "type": "array",
+                "description": "Advanced search query array (action=search)",
+                "items": json!({
+                    "type": "object",
+                    "properties": json!({
+                        "q": json!({
+                            "type": "string"
+                        }),
+                        "query": json!({
+                            "type": "string"
+                        }),
+                        "max_results": json!({
+                            "type": "integer"
+                        }),
+                        "recency": json!({
+                            "oneOf": json!([
+                                json!({
+                                    "type": "string",
+                                    "enum": json!([
+                                        "day",
+                                        "week",
+                                        "month",
+                                        "year"
+                                    ])
+                                }),
+                                json!({
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 3650
+                                })
+                            ])
+                        }),
+                        "domains": json!({
+                            "type": "array",
+                            "items": json!({
+                                "type": "string"
+                            })
+                        }),
+                        "locale": json!({
+                            "type": "string",
+                            "description": "BCP 47-style result locale tag such as zh-CN or ja-JP"
+                        })
+                    })
+                })
+            }),
+            "max_results": json!({
+                "type": "integer",
+                "description": "Maximum search results (action=search; 1-10, default 5)"
+            }),
+            "timeout_ms": json!({
+                "type": "integer",
+                "description": "Timeout in milliseconds (action=search, fetch, or wait; default 15000 for search and fetch, 30000 for wait; hard-caps at 60000 for search, 300000 for fetch, and 120000 for wait)"
+            }),
+            "recency": json!({
+                "oneOf": json!([
+                    json!({
+                        "type": "string",
+                        "enum": json!([
+                            "day",
+                            "week",
+                            "month",
+                            "year"
+                        ])
+                    }),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3650
+                    })
+                ]),
+                "description": "Requested freshness window (action=search)"
+            }),
+            "domains": json!({
+                "type": "array",
+                "items": json!({
+                    "type": "string"
+                }),
+                "description": "Restrict search results to domains (action=search)"
+            }),
+            "locale": json!({
+                "type": "string",
+                "description": "Requested result locale as a BCP 47-style tag such as zh-CN or ja-JP (action=search); malformed values are ignored and backends that cannot honor the region report it as degraded"
+            }),
+            "url": json!({
+                "type": "string",
+                "description": "URL to fetch (action=fetch) or healthcheck URL (action=wait). Loopback and private-address targets are refused for fetch; only action=wait may reach loopback."
+            }),
+            "format": json!({
+                "type": "string",
+                "enum": json!([
+                    "text",
+                    "markdown",
+                    "raw"
+                ]),
+                "description": "Post-processing for fetched response (action=fetch)"
+            }),
+            "max_bytes": json!({
+                "type": "integer",
+                "description": "Truncate fetched response after this many bytes (action=fetch)"
+            }),
+            "fields": json!({
+                "type": "array",
+                "items": json!({
+                    "type": "string"
+                }),
+                "description": "Optional JSONPath projections for JSON responses (action=fetch). Supports $, .field, [index], [*], and ['field']; for example $.items[*].name. Recursive descent (..) and filters are not supported; returns matches under fields."
+            }),
+            "host": json!({
+                "type": "string",
+                "description": "Loopback host to poll (action=wait)"
+            }),
+            "port": json!({
+                "type": "integer",
+                "description": "TCP port to wait for (action=wait). action=wait requires `port`; the `url` port must match and the host must be loopback."
+            }),
+            "poll_interval_ms": json!({
+                "type": "integer",
+                "description": "Delay between readiness probes in milliseconds (action=wait)"
+            })
+        }),
+        "required": json!([
+            "action"
+        ])
+    })
+}
+
+fn handle_read_relaxed_wire_parameters() -> Value {
+    json!({
+        "type": "object",
+        "required": json!([
+            "handle"
+        ]),
+        "properties": json!({
+            "handle": json!({
+                "description": "A var_handle object, or a compact `session_id/name` string. Not an `art_...`, `call_...`, SHA, or file path ref.",
+                "oneOf": json!([
+                    json!({
+                        "type": "object",
+                        "required": json!([
+                            "kind",
+                            "session_id",
+                            "name",
+                            "type",
+                            "length",
+                            "repr_preview",
+                            "sha256"
+                        ]),
+                        "properties": json!({
+                            "kind": json!({
+                                "type": "string",
+                                "const": "var_handle"
+                            }),
+                            "session_id": json!({
+                                "type": "string"
+                            }),
+                            "name": json!({
+                                "type": "string"
+                            }),
+                            "type": json!({
+                                "type": "string"
+                            }),
+                            "length": json!({
+                                "type": "integer"
+                            }),
+                            "repr_preview": json!({
+                                "type": "string"
+                            }),
+                            "sha256": json!({
+                                "type": "string"
+                            })
+                        })
+                    }),
+                    json!({
+                        "type": "string"
+                    })
+                ])
+            }),
+            "slice": json!({
+                "type": "object",
+                "description": "Zero-based half-open slice over chars or lines.",
+                "properties": json!({
+                    "start": json!({
+                        "type": "integer",
+                        "minimum": 0
+                    }),
+                    "end": json!({
+                        "type": "integer",
+                        "minimum": 0
+                    }),
+                    "unit": json!({
+                        "type": "string",
+                        "enum": json!([
+                            "chars",
+                            "lines"
+                        ]),
+                        "default": "chars"
+                    })
+                })
+            }),
+            "range": json!({
+                "type": "object",
+                "description": "One-based inclusive line range.",
+                "required": json!([
+                    "start",
+                    "end"
+                ]),
+                "properties": json!({
+                    "start": json!({
+                        "type": "integer",
+                        "minimum": 1
+                    }),
+                    "end": json!({
+                        "type": "integer",
+                        "minimum": 1
+                    })
+                })
+            }),
+            "count": json!({
+                "type": "boolean",
+                "description": "Return counts for the handle payload."
+            }),
+            "jsonpath": json!({
+                "type": "string",
+                "description": "Small JSONPath subset: $, .field, [index], [*], and ['field']."
+            }),
+            "introspect": json!({
+                "type": "boolean",
+                "description": "Return supported projections, size hints, and copy-pasteable examples for this handle."
+            }),
+            "max_chars": json!({
+                "type": "integer",
+                "description": "Maximum characters to return in this projection. Defaults to 12000; hard-capped at 50000."
+            })
+        })
+    })
+}
+
+fn finance_relaxed_wire_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": json!({
+            "ticker": json!({
+                "type": "string",
+                "description": "Ticker symbol to look up (for example: AAPL, SPY, BTC)."
+            }),
+            "symbol": json!({
+                "type": "string",
+                "description": "Alias for ticker."
+            }),
+            "type": json!({
+                "type": "string",
+                "description": "Optional asset type hint. A bare `BTC` is always resolved to `BTC-USD`; `crypto` appends -USD to any other bare symbol; other values are accepted and ignored."
+            }),
+            "market": json!({
+                "type": "string",
+                "description": "Optional market hint retained for compatibility with finance-style tool calls."
+            }),
+            "timeout_ms": json!({
+                "type": "integer",
+                "description": "Request timeout in milliseconds (default: 10000, max: 60000)."
+            })
+        }),
+        "anyOf": json!([
+            json!({
+                "required": json!([
+                    "ticker"
+                ])
+            }),
+            json!({
+                "required": json!([
+                    "symbol"
+                ])
+            })
+        ]),
+        "additionalProperties": false
+    })
 }

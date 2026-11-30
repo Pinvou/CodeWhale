@@ -9978,7 +9978,14 @@ async fn moonshot_unclosed_tool_blocks_fail_closed_and_replay_raw_arguments() {
                 _ => None,
             })
             .expect("raw_arguments object on the next replay");
-        assert!(replayed.is_object(), "{replayed}");
+        // The sentinel must carry the ORIGINAL raw buffer verbatim so a
+        // follow-up turn can re-parse it; pin the exact payload, not just
+        // the key's presence.
+        assert_eq!(
+            replayed.get("raw_arguments"),
+            Some(&json!(arguments)),
+            "sentinel must replay the original raw buffer verbatim: {replayed}"
+        );
         handle.send(Op::Shutdown).await.expect("shutdown engine");
         task.await.expect("engine task");
     }
@@ -10353,10 +10360,7 @@ async fn clean_length_still_executes_a_closed_complete_tool_call() {
         match event {
             Event::ToolCallStarted { name, .. } if name == "tool_search" => started = true,
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the clean-length call must execute: {result:?}"
-                );
+                assert_tool_executed(result, "the clean-length call");
                 completed_ok = true;
             }
             Event::TurnComplete { .. } => break,
@@ -10425,10 +10429,7 @@ async fn clean_model_length_stop_still_executes_a_closed_complete_tool_call() {
         match event {
             Event::ToolCallStarted { name, .. } if name == "tool_search" => started = true,
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the clean model_length call must execute: {result:?}"
-                );
+                assert_tool_executed(result, "the clean model_length call");
                 completed_ok = true;
             }
             Event::TurnComplete { .. } => break,
@@ -10587,10 +10588,7 @@ async fn clean_output_limit_superset_stop_keeps_a_closed_call_executable() {
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the clean output_limit closed call must execute: {result:?}"
-                );
+                assert_tool_executed(result, "the clean output_limit call");
                 completed_ok = true;
             }
             Event::TurnComplete { .. } => break,
@@ -10729,10 +10727,7 @@ async fn fallback_text_tool_call_survives_a_clean_output_limit_stop() {
                 started = true;
             }
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the clean-length fallback call must execute: {result:?}"
-                );
+                assert_tool_executed(result, "the clean-length fallback call");
                 completed_ok = true;
             }
             Event::TurnComplete { .. } => break,
@@ -10812,10 +10807,7 @@ async fn transparent_retry_does_not_inherit_the_dead_stream_stop_reason() {
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the clean retried call must execute: {result:?}"
-                );
+                assert_tool_executed(result, "the clean retried call");
                 completed_ok = true;
             }
             Event::TurnComplete { .. } => break,
@@ -10835,6 +10827,125 @@ async fn transparent_retry_does_not_inherit_the_dead_stream_stop_reason() {
     );
     handle.send(Op::Shutdown).await.expect("shutdown engine");
     task.await.expect("engine task");
+}
+
+/// The receipt of a call that really ran: an `Ok` whose `ToolResult` is a
+/// success. A blocked call arrives as `Err`, and a tool that ran into its
+/// own failure arrives as `Ok` with `success: false` — a "must execute" pin
+/// has to rule the second shape out explicitly (round-9 review P2-8: the
+/// positive pins accepted any `Ok`).
+fn assert_tool_executed(result: Result<ToolResult, ToolError>, label: &str) {
+    let result = result.unwrap_or_else(|error| panic!("{label}: must execute, got {error}"));
+    assert!(
+        result.success,
+        "{label}: the tool must run to a successful result, got: {}",
+        result.content
+    );
+}
+
+// Round-9 review P2-3: the Chat end-of-stream drain closed tool blocks
+// before the trailing text block, while the engine routes a text stop
+// through one "current block kind" slot. A stream ending on `[DONE]`
+// without `finish_reason`, with text after a tool call, therefore
+// attributed the text completion to the tool's index and left the trailing
+// text block incomplete. Base routed it correctly.
+#[tokio::test]
+async fn chat_done_drain_closes_trailing_text_before_the_open_tool_block() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let workspace = tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    let tool_then_text_sse = concat!(
+        "data: {\"id\":\"chatcmpl-trailing-text\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_trailing_text\",",
+        "\"type\":\"function\",\"function\":{\"name\":\"tool_search\",",
+        "\"arguments\":\"{\\\"query\\\":\\\"read\\\"}\"}}]},",
+        "\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-trailing-text\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"content\":\"tail\"},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let followup_sse = concat!(
+        "data: {\"id\":\"chatcmpl-after-tool\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("tool_call_id"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(followup_sse),
+        )
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(tool_then_text_sse),
+        )
+        .expect(1)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let config = Config {
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("{}/v1", server.uri())),
+        ..Config::default()
+    };
+    let (engine, handle) = Engine::new(deterministic_engine_config(workspace.path()), &config);
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "Exercise a tool call followed by trailing text.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send trailing-text trajectory");
+
+    let mut completed_text_indices = Vec::new();
+    let mut tool_completions = 0;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the trailing-text turn")
+    {
+        match event {
+            Event::MessageComplete { index } => completed_text_indices.push(index),
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                tool_completions += 1;
+                assert_tool_executed(result, "the drained trailing-text call");
+            }
+            Event::TurnComplete { status, error, .. } => {
+                assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(rx);
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+    assert_eq!(
+        tool_completions, 1,
+        "the drained tool block closes exactly once"
+    );
+    // Turn 1: the tool block is index 0 and the trailing text block index 1;
+    // turn 2: a plain text reply at index 0. With the tool stop emitted first
+    // the first completion was attributed to index 0 (the tool's).
+    assert_eq!(
+        completed_text_indices,
+        [1, 0],
+        "the trailing text block must complete under its own index"
+    );
 }
 
 #[tokio::test]
@@ -38203,10 +38314,12 @@ async fn streaming_malformed_sibling_does_not_discard_the_valid_sibling() {
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the valid sibling must actually execute: {result:?}"
-                );
+                // The not-executed sweep also arrives as an `Ok` receipt, so
+                // `is_ok()` alone cannot tell execution from the degrade
+                // ladder — assert the successful-result shape explicitly
+                // (round-11 review; same teeth as round-9 P2-8's
+                // `assert_tool_executed`).
+                assert_tool_executed(result, "the valid sibling must execute");
                 valid_sibling_ran = true;
             }
             Event::ToolCallComplete { name, result, .. } if name == "File" => {
@@ -38323,10 +38436,12 @@ async fn moonshot_ghost_tool_name_gets_standard_receipt_and_same_turn_recovery()
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
-                assert!(
-                    result.is_ok(),
-                    "the valid sibling must actually execute: {result:?}"
-                );
+                // The not-executed sweep also arrives as an `Ok` receipt, so
+                // `is_ok()` alone cannot tell execution from the degrade
+                // ladder — assert the successful-result shape explicitly
+                // (round-11 review; same teeth as round-9 P2-8's
+                // `assert_tool_executed`).
+                assert_tool_executed(result, "the valid sibling must execute");
                 valid_sibling_ran = true;
             }
             Event::ToolCallComplete { name, result, .. } if name == "ghost_tool" => {

@@ -4032,6 +4032,12 @@ impl Engine {
             {
                 blocked_error = Some(ToolError::invalid_input(error));
             }
+            // Partial-feedback recovery: a call whose argument stream died
+            // keeps the partial input it received, and the schema failure of
+            // that input is what the model is told, so the ordinary
+            // tool-feedback loop lets it redo the call; the stream error is
+            // surfaced once that loop ends (pinned end-to-end by
+            // `partial_input_engine_network_error_preserves_partial_tool_feedback`).
             if incomplete_stream_input
                 && let Some(error) =
                     incomplete_stream_missing_field(tool_registry, &tool_name, &tool_input)
@@ -7968,6 +7974,23 @@ fn stop_reason_is_output_limit(stop_reason: Option<&str>) -> bool {
     )
 }
 
+/// Round-10 review: the engine-local superset spellings in this predicate
+/// are load-bearing for the closed-tool rescue (round-6/7) — a closed call
+/// also survives an unknown stop reason through the allow predicate's
+/// fall-through, so an outcome-level pin cannot see the spelling. This pin
+/// asserts the membership directly: deleting a spelling (the plausible
+/// "simplify the set" refactor) flips it.
+#[test]
+fn r10_superset_spellings_are_predicate_members() {
+    assert!(stop_reason_is_output_limit(Some("output_limit")));
+    assert!(stop_reason_is_output_limit(Some("max_completion_tokens")));
+    assert!(stop_reason_is_output_limit(Some("model_length")));
+    assert!(stop_reason_is_output_limit(Some("length")));
+    assert!(stop_reason_is_output_limit(Some("OUTPUT_LIMIT")));
+    assert!(!stop_reason_is_output_limit(Some("content_filter")));
+    assert!(!stop_reason_is_output_limit(None));
+}
+
 /// The clean-shape core shared by the truncated-response ladder and the
 /// closed-tool invalidation: an output-limit stop (shared `models.rs`
 /// spelling set) that arrived with no counted stream error, no saved stream
@@ -8143,16 +8166,15 @@ fn repair_schema_lookup_name<'a>(
         .unwrap_or(received)
 }
 
-/// The schema-directed argument repair seam (`run_turn`): each tool call's
-/// input is normalized against the schema of the tool that **this request
-/// owns** for the received spelling — not against whatever namesake happens
-/// to sit in the full catalog (review 5931088224: repairing against a
-/// deferred twin corrupts the owner's argument before the ownership map
-/// restores the execution name, and the rewritten value reaches assistant
-/// history).
+/// The parse error recorded for a tool call whose argument stream ended
+/// without terminal proof: the input is whatever arrived and must not
+/// execute.
 const INCOMPLETE_STREAM_TOOL_INPUT_ERROR: &str =
     "malformed tool arguments from model: stream ended without normal completion";
 
+/// The schema failure of a partial input: the first required field the
+/// received arguments lack, looked up against the schema of the tool this
+/// call resolves to. Feeds partial-feedback recovery (see the call site).
 fn incomplete_stream_missing_field(
     registry: Option<&crate::tools::ToolRegistry>,
     tool_name: &str,
@@ -8230,6 +8252,13 @@ fn reject_non_object_moonshot_tool_inputs(provider: ApiProvider, tool_uses: &mut
     }
 }
 
+/// The schema-directed argument repair seam (`run_turn`): each tool call's
+/// input is normalized against the schema of the tool that **this request
+/// owns** for the received spelling — not against whatever namesake happens
+/// to sit in the full catalog (review 5931088224: repairing against a
+/// deferred twin corrupts the owner's argument before the ownership map
+/// restores the execution name, and the rewritten value reaches assistant
+/// history).
 fn repair_tool_arguments_with_request_owned_schemas(
     tool_uses: &mut [ToolUseState],
     tool_catalog: &[Tool],

@@ -2756,11 +2756,22 @@ impl DeepSeekClient {
         let (request, request_route_limits) =
             self.bind_request_to_protocol(self.prepare_model_bound_request(request))?;
         let mut request = clamp_output_cap(request, request_route_limits);
-        if self.is_local_ds4_model(&request.model)
-            && let Some(tools) = request.tools.as_mut()
-        {
-            for tool in tools {
-                tool.strict = None;
+        if let Some(tools) = request.tools.as_mut() {
+            // Normalize explicit relaxed tools BEFORE the local-DS4 flag
+            // clear: the per-request normalization is keyed on
+            // `tool.strict == Some(false)`, and the DS4 dialect cannot
+            // receive the `strict` key — clearing first used to ship the raw
+            // declared schema on this lane where every other generic lane
+            // ships the normalized one (round-10 review).
+            if self.is_local_ds4_model(&request.model) {
+                for tool in tools.iter_mut() {
+                    if let Some(normalized) = normalized_explicit_non_strict_tool(tool) {
+                        *tool = normalized;
+                    }
+                }
+                for tool in tools.iter_mut() {
+                    tool.strict = None;
+                }
             }
         }
         let requested_effort = request.reasoning_effort.clone();
@@ -5672,6 +5683,10 @@ pub(crate) fn chat_messages_for_test(messages: &[crate::models::Message]) -> Vec
 }
 
 pub(crate) use chat::{CacheWarmupKey, PromptInspection};
+// Re-exported for the registry-side pins that drive the full Moonshot wire
+// from an assembled catalog (round-10 review).
+#[cfg(test)]
+pub(crate) use chat::build_chat_wire_body;
 pub(crate) use prepared::{
     CallerStreamMode, EndpointIdentity, PreparedOutboundRequest, RouteShape, WireBodyView,
     WireDialect, canonical_json,
@@ -7489,8 +7504,11 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_off_replays_reasoning_with_effective_enabled_thinking() {
-        // Fixed-thinking legacy ids have no off form: the route shaper sends
-        // `thinking: enabled` and replay follows that effective state.
+        // The DIRECT fixed-thinking legacy ids have no off form: the route
+        // shaper sends `thinking: enabled` and replay follows that effective
+        // state. The membership highspeed id is not one of them — the Kimi
+        // Code table serves its disabled-thinking requests without thinking —
+        // so it sits in the disableable loop below (round-9 review P2-5).
         for (base_url, model) in [
             (
                 crate::config::DEFAULT_MOONSHOT_BASE_URL,
@@ -7499,10 +7517,6 @@ mod tests {
             (
                 crate::config::DEFAULT_MOONSHOT_BASE_URL,
                 crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
-            ),
-            (
-                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
-                crate::config::KIMI_CODE_HIGHSPEED_MODEL,
             ),
         ] {
             for streaming in [false, true] {
@@ -7556,10 +7570,12 @@ mod tests {
             }
         }
 
-        // The disableable legacy ids (direct kimi-k2.6, membership
-        // kimi-for-coding = K2.8 Preview) genuinely turn thinking off for an
-        // explicit off (review 4689524097), so the wire says `disabled` and
-        // the disabled-thinking replay gate strips the trace.
+        // The disableable legacy ids (direct kimi-k2.6; membership
+        // kimi-for-coding = K2.8 Preview and kimi-for-coding-highspeed = K2.7
+        // Code Highspeed) genuinely turn thinking off for an explicit off
+        // (review 4689524097; round-9 review P2-5 for the highspeed id), so
+        // the wire says `disabled` and the disabled-thinking replay gate
+        // strips the trace.
         for (base_url, model) in [
             (
                 crate::config::DEFAULT_MOONSHOT_BASE_URL,
@@ -7568,6 +7584,10 @@ mod tests {
             (
                 crate::config::DEFAULT_KIMI_CODE_BASE_URL,
                 crate::config::DEFAULT_KIMI_CODE_MODEL,
+            ),
+            (
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                crate::config::KIMI_CODE_HIGHSPEED_MODEL,
             ),
         ] {
             for streaming in [false, true] {
@@ -7818,6 +7838,130 @@ mod tests {
         )
         .expect("DeepSeek strict:true projection");
         assert_eq!(deepseek.body["tools"][0]["function"]["strict"], json!(true));
+    }
+
+    // Round-9 review: `strict: false` is a provider-independent opt-out from
+    // strict schema handling, not a Moonshot-only marker. Under
+    // `strict_tool_mode` a strict-ELIGIBLE relaxed tool (bounds and a nested
+    // union both pass the strict gate) must stay out of the strict pass on
+    // every lane: the engine keeps its schema verbatim behind the flag, the
+    // Moonshot lane transmits the flag, and every other Chat lane strips it
+    // and never sends `strict: true` for it — while an undeclared tool on
+    // the same request still goes strict.
+    #[test]
+    fn strict_false_opts_out_of_strict_mode_on_every_provider() {
+        let relaxed_schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 64},
+                "target": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+            },
+            "required": ["query"]
+        });
+        let plain_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        let mut relaxed = test_tool("relaxed_strict_eligible");
+        relaxed.strict = Some(false);
+        relaxed.input_schema = relaxed_schema.clone();
+        let mut plain = test_tool("plain_strict_eligible");
+        plain.input_schema = plain_schema.clone();
+        let catalog = vec![relaxed, plain];
+        let active = crate::core::engine::tool_catalog::active_tools_for_request(
+            &catalog,
+            &std::collections::HashSet::from([
+                "relaxed_strict_eligible".to_string(),
+                "plain_strict_eligible".to_string(),
+            ]),
+            true,
+        )
+        .expect("a non-empty catalog yields a request tool list");
+        let relaxed = active
+            .iter()
+            .find(|tool| tool.name == "relaxed_strict_eligible")
+            .expect("the relaxed tool stays on the request");
+        let plain = active
+            .iter()
+            .find(|tool| tool.name == "plain_strict_eligible")
+            .expect("the plain tool stays on the request");
+        // The engine stage is provider-agnostic.
+        assert_eq!(plain.strict, Some(true));
+        assert_eq!(plain.input_schema["additionalProperties"], json!(false));
+        assert_eq!(relaxed.strict, Some(false));
+        assert_eq!(relaxed.input_schema, relaxed_schema);
+
+        let request = MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K3_MODEL.to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "search".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let mut normalized = relaxed_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut normalized);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized);
+        let wire_function = |body: &Value, name: &str| {
+            body["tools"]
+                .as_array()
+                .and_then(|tools| {
+                    tools
+                        .iter()
+                        .find(|tool| tool["function"]["name"] == json!(name))
+                })
+                .map(|tool| tool["function"].clone())
+                .unwrap_or_else(|| panic!("{name} must be on the wire: {body}"))
+        };
+        for (provider, base_url, label) in [
+            (ApiProvider::Openai, "https://api.openai.com/v1", "OpenAI"),
+            (
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                "DeepSeek beta",
+            ),
+        ] {
+            let wire = build_chat_wire_body(&request, provider, base_url, false)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let relaxed = wire_function(&wire.body, "relaxed_strict_eligible");
+            assert!(relaxed.get("strict").is_none(), "{label}: {relaxed}");
+            assert_eq!(
+                relaxed["parameters"], normalized,
+                "{label}: the bounds survive"
+            );
+            let plain = wire_function(&wire.body, "plain_strict_eligible");
+            assert_eq!(plain["strict"], json!(true), "{label}");
+            assert_eq!(
+                plain["parameters"]["additionalProperties"],
+                json!(false),
+                "{label}"
+            );
+        }
+        let moonshot = build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("Moonshot relaxed-lane projection");
+        let relaxed = wire_function(&moonshot.body, "relaxed_strict_eligible");
+        assert_eq!(relaxed["strict"], json!(false));
+        assert_eq!(relaxed["parameters"], relaxed_schema);
+        let plain = wire_function(&moonshot.body, "plain_strict_eligible");
+        assert_eq!(plain["strict"], json!(true));
     }
 
     #[test]
