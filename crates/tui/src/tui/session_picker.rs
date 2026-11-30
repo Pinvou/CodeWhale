@@ -505,10 +505,14 @@ impl SessionPickerView {
             );
             return ViewAction::None;
         }
-        // Update our local metadata cache.
+        // Update our local metadata cache. The cached preview leads with the
+        // title heading, so the persisted rename must drop the stale entry —
+        // otherwise `refresh_preview` keeps serving the old title from the
+        // cache even though the row and the store both carry the new one.
         if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == session.id) {
             meta.title = new_title.to_string();
         }
+        self.preview_cache.remove(&session.id);
         self.apply_sort_and_filter();
         self.refresh_preview();
         self.status =
