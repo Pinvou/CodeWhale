@@ -2542,6 +2542,46 @@ mod tests {
     }
 
     #[test]
+    fn file_store_set_refusal_leaves_an_existing_store_byte_intact() {
+        // The refusal must run on the serialized in-memory body BEFORE any
+        // filesystem write: an over-cap `set` against a populated store must
+        // neither truncate, partially rewrite, nor leave a temp file behind.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("secrets.json");
+        let store = FileKeyringStore::new(path.clone());
+        store.set("existing", "sk-keep").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let huge = "x".repeat((FILE_BLOB_READ_LIMIT as usize) + 1024);
+        let err = store.set("deepseek", &huge).unwrap_err();
+        assert!(
+            matches!(err, SecretsError::SecretsFileTooLarge { .. }),
+            "oversized set must fail with the explicit cap error; got: {err}"
+        );
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before, after,
+            "a refused over-cap set must not touch the existing store bytes"
+        );
+        assert_eq!(
+            store.get("existing").unwrap(),
+            Some("sk-keep".to_string()),
+            "the pre-existing entry must stay readable after the refusal"
+        );
+        // No temp-file residue next to the store.
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "secrets.json")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a refused set must not leave temp files behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
     fn file_store_get_refuses_an_oversized_blob_with_the_explicit_error() {
         // The load side of the 16 MiB mirror: a store file that grew past
         // the cap by any means (hand-merge, older version, external writer)
