@@ -378,6 +378,25 @@ mod tests {
         assert_eq!(MAX_OUTPUT_CHARS, 100_000, "the audited inline output cap");
     }
 
+    /// The shared async runner must keep `Git::command`'s `GIT_OPTIONAL_LOCKS=0`
+    /// guard: the tokio builder default does not set it, and dropping the line
+    /// would silently reintroduce the `.git/index.lock` collision with the
+    /// user's own git work (#5617) — the std-path guard test in
+    /// `dependencies.rs` cannot see this builder. Source pin (the env var is
+    /// only observable on a spawned child).
+    #[test]
+    fn git_async_runner_keeps_the_optional_locks_guard() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tools/git.rs"));
+        assert!(
+            src.contains("cmd.env(\"GIT_OPTIONAL_LOCKS\", \"0\");"),
+            "run_git_command must set GIT_OPTIONAL_LOCKS=0 on the async path (#5617)"
+        );
+        assert!(
+            src.contains("cmd.stdin(Stdio::null());"),
+            "run_git_command must keep the null stdin of the sync output() path"
+        );
+    }
+
     fn git_available() -> bool {
         crate::dependencies::Git::available()
     }
