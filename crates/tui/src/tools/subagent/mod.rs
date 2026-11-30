@@ -1816,9 +1816,11 @@ struct SpawnRequest {
     /// inherited deny-list. Deny always wins over allow (#4042).
     disallowed_tools: Option<Vec<String>>,
     /// True when `disallowed_tools` carries AUTOMATIC authority-derived
-    /// clamp rules (the exact-Fleet Workflow path supplies the derived
-    /// `ChildAuthority` deny list here) rather than genuine caller or
-    /// operator restrictions. Provenance matters: the carve-out override
+    /// clamp rules rather than genuine caller or operator restrictions.
+    /// The flag never rides the model-facing input: the parse hardcodes
+    /// `false`, and only the exact-Fleet Workflow call of
+    /// `spawn_subagent_from_input` stamps `true` for its derived
+    /// `ChildAuthority` deny list at the call boundary. Provenance matters: the carve-out override
     /// reads the explicit-bookkeeping set to decide which denials a
     /// bounded surface may lift, so an automatic clamp recorded as
     /// explicit would let that override veto the clamp itself and erase
@@ -1826,8 +1828,11 @@ struct SpawnRequest {
     /// 5911268495).
     disallowed_tools_from_authority: bool,
     /// When true (default), the child inherits the parent runtime's
-    /// `disallowed_tools`. Set `false` to start the child with a clean slate
-    /// (only the explicit `disallowed_tools` above, if any, then apply).
+    /// `disallowed_tools`. Set `false` to drop the inherited PREFERENCE
+    /// denies: rules that shape-match an enforced ceiling survive as
+    /// posture denials (in both ledgers, so their operator provenance
+    /// survives with them), and the caller's own `disallowed_tools` list
+    /// still applies on top.
     inherit_disallowed_tools: bool,
     /// Declared child write authority. Not schema decoration: `ReadOnly`
     /// narrows the child worker profile's write permission before spawn, so a
@@ -10829,13 +10834,7 @@ fn merge_spawn_deny_lists(worker_profile: &mut WorkerRuntimeProfile, spawn_reque
     }
     if let Some(ref caller_deny) = spawn_request.disallowed_tools {
         for tool in caller_deny {
-            if !worker_profile
-                .denied_tools
-                .iter()
-                .any(|existing| existing == tool)
-            {
-                worker_profile.denied_tools.push(tool.clone());
-            }
+            crate::worker_profile::push_if_absent(&mut worker_profile.denied_tools, tool);
             // Bookkeep the caller's provenance even when the rule string was
             // already present (e.g. the role clamp installed the same
             // `Bash` rule): the carve-outs override the clamp's automatic
@@ -10846,13 +10845,11 @@ fn merge_spawn_deny_lists(worker_profile: &mut WorkerRuntimeProfile, spawn_reque
             // `bash` on an inspection role) must stay liftable by the
             // carve-outs, so they bypass this bookkeeping (review
             // 5911268495).
-            if !spawn_request.disallowed_tools_from_authority
-                && !worker_profile
-                    .explicit_denied_tools
-                    .iter()
-                    .any(|existing| existing == tool)
-            {
-                worker_profile.explicit_denied_tools.push(tool.clone());
+            if !spawn_request.disallowed_tools_from_authority {
+                crate::worker_profile::push_if_absent(
+                    &mut worker_profile.explicit_denied_tools,
+                    tool,
+                );
             }
         }
     }
@@ -17121,6 +17118,11 @@ impl SubAgentToolRegistry {
         matches!(self.runtime_profile.shell, ShellPolicy::Full)
             || (self.parent_shell_authority
                 && matches!(self.agent_type, FleetRole::Verifier)
+                // Defensive: under the constructor's capture-before-narrowing
+                // ordering a recorded grant implies the pre-narrowing shell
+                // was `Full`, so the narrowed profile is `ReadOnly`, never
+                // `None`. The conjunct keeps the carve-out closed if that
+                // construction ordering ever changes.
                 && !matches!(self.runtime_profile.shell, ShellPolicy::None))
     }
 

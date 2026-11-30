@@ -314,6 +314,7 @@ impl WorkerRuntimeProfile {
     /// code) skips the migration entirely: its empty explicit set is
     /// meaningful provenance — clamp/authority rules stay liftable by the
     /// carve-outs exactly as they were before the save (review 6033553944).
+    #[must_use]
     pub fn with_ambiguous_denies_treated_explicit(mut self) -> Self {
         if self.explicit_denies_persisted {
             return self;
@@ -335,6 +336,17 @@ impl WorkerRuntimeProfile {
         self
     }
 
+    /// Seed both deny ledgers from the operator's session deny list
+    /// (#4042). The twin must land in BOTH books: `denied_tools` enforces,
+    /// and `explicit_denied_tools` carries the operator provenance the
+    /// bounded read-only lane consults — dropping the explicit half reopens
+    /// the lane over a deny the operator is still enforcing.
+    pub fn seed_operator_denies(&mut self, operator_denies: Option<&[String]>) {
+        let denies = operator_denies.unwrap_or(&[]).to_vec();
+        self.denied_tools = denies.clone();
+        self.explicit_denied_tools = denies;
+    }
+
     #[must_use]
     pub fn derive_child(&self, requested: &WorkerRuntimeProfile) -> WorkerRuntimeProfile {
         let permissions = self.permissions.intersect(requested.permissions);
@@ -343,18 +355,14 @@ impl WorkerRuntimeProfile {
         // imposed. Wildcard entries are merged verbatim (no expansion).
         let mut denied_tools = self.denied_tools.clone();
         for rule in &requested.denied_tools {
-            if !denied_tools.contains(rule) {
-                denied_tools.push(rule.clone());
-            }
+            push_if_absent(&mut denied_tools, rule);
         }
         // Same union for the operator/caller subset: a descendant cannot drop
         // an explicit restriction an ancestor carries, and only
         // `inherit_disallowed_tools: false` may clear the inherited half.
         let mut explicit_denied_tools = self.explicit_denied_tools.clone();
         for rule in &requested.explicit_denied_tools {
-            if !explicit_denied_tools.contains(rule) {
-                explicit_denied_tools.push(rule.clone());
-            }
+            push_if_absent(&mut explicit_denied_tools, rule);
         }
         let tools = match (&self.tools, &requested.tools) {
             // Parent restricts to a set → the child can only narrow within it.
@@ -453,6 +461,17 @@ pub struct ChildLaunchManifest {
     /// worktree's serialization domain. `None` predates serialization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<String>,
+}
+
+/// Append `rule` to a deny ledger unless an identical rule is already
+/// present. The deny ledgers are parallel books (enforcement and operator
+/// provenance) that several spawn paths maintain by hand; the
+/// contains-guard is the drift surface the round-4 opt-out bug lived in,
+/// so the guard lives here instead of being re-spelled at each site.
+pub(crate) fn push_if_absent(list: &mut Vec<String>, rule: &str) {
+    if !list.iter().any(|existing| existing == rule) {
+        list.push(rule.to_string());
+    }
 }
 
 #[cfg(test)]

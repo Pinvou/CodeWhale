@@ -1430,14 +1430,11 @@ pub fn apply_exec_hardening(
     // holds them must never read as clamp-owned authority the bounded
     // carve-outs may lift.
     for rule in &exec.disallowed_tools {
-        if !spec.runtime_profile.denied_tools.contains(rule) {
-            spec.runtime_profile.denied_tools.push(rule.clone());
-        }
-        if !spec.runtime_profile.explicit_denied_tools.contains(rule) {
-            spec.runtime_profile
-                .explicit_denied_tools
-                .push(rule.clone());
-        }
+        crate::worker_profile::push_if_absent(&mut spec.runtime_profile.denied_tools, rule);
+        crate::worker_profile::push_if_absent(
+            &mut spec.runtime_profile.explicit_denied_tools,
+            rule,
+        );
     }
 
     // Append system prompt

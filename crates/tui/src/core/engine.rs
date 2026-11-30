@@ -5717,10 +5717,8 @@ impl Engine {
                 // #4042: stamp the session's --disallowed-tools onto the parent
                 // runtime so every model-spawned sub-agent inherits the deny-list
                 // (plan-mode role override above is intentionally before this).
-                rt.worker_profile.denied_tools =
-                    self.config.disallowed_tools.clone().unwrap_or_default();
-                rt.worker_profile.explicit_denied_tools =
-                    self.config.disallowed_tools.clone().unwrap_or_default();
+                rt.worker_profile
+                    .seed_operator_denies(self.config.disallowed_tools.as_deref());
                 if let Some(context) = fork_context_for_runtime.clone() {
                     rt = rt.with_fork_context(context);
                 }
@@ -7443,9 +7441,8 @@ impl Engine {
         if matches!(mode, AppMode::Plan) {
             rt.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
         }
-        rt.worker_profile.denied_tools = self.config.disallowed_tools.clone().unwrap_or_default();
-        rt.worker_profile.explicit_denied_tools =
-            self.config.disallowed_tools.clone().unwrap_or_default();
+        rt.worker_profile
+            .seed_operator_denies(self.config.disallowed_tools.as_deref());
         Some(rt)
     }
 
