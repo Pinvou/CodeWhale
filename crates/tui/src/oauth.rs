@@ -905,8 +905,42 @@ pub(crate) trait OAuthFormClient {
 
 pub(crate) struct ReqwestOAuthFormClient;
 
+#[cfg(test)]
+type OAuthFormFixture = Box<dyn Fn(&str, &[(&str, &str)]) -> Result<(u16, String)>>;
+
+#[cfg(test)]
+thread_local! {
+    static OAUTH_FORM_FIXTURE: std::cell::RefCell<Option<OAuthFormFixture>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_oauth_form<T>(
+    reply: impl Fn(&str, &[(&str, &str)]) -> Result<(u16, String)> + 'static,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct ResetFixture;
+    impl Drop for ResetFixture {
+        fn drop(&mut self) {
+            OAUTH_FORM_FIXTURE.with(|slot| drop(slot.borrow_mut().take()));
+        }
+    }
+
+    OAUTH_FORM_FIXTURE.with(|slot| {
+        assert!(slot.borrow().is_none(), "nested OAuth form fixture");
+        drop(slot.replace(Some(Box::new(reply))));
+    });
+    let _fixture = ResetFixture;
+    operation()
+}
+
 impl OAuthFormClient for ReqwestOAuthFormClient {
     fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, String)> {
+        #[cfg(test)]
+        if let Some(reply) =
+            OAUTH_FORM_FIXTURE.with(|slot| slot.borrow().as_ref().map(|reply| reply(url, form)))
+        {
+            return reply;
+        }
         #[cfg(test)]
         crate::external_credentials::record_oauth_network();
         let client = oauth_http_client("form")?;
