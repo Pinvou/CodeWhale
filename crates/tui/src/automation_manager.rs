@@ -1275,7 +1275,20 @@ impl AutomationManager {
     /// Terminal runs archived for a deleted automation (see
     /// [`Self::delete_automation`]), newest-first by `ended_at` (falling back
     /// to `created_at`).
+    ///
+    /// An automation whose live definition still exists reports an empty
+    /// archive: `delete_automation` writes archive records before removing
+    /// the live paths, so a failed removal can leave records behind for a
+    /// still-live automation. Hiding them here keeps the documented contract
+    /// (a live automation lists an empty archive) without giving up the
+    /// write-first crash safety of the delete flow. The gate intentionally
+    /// lives in this read path only — `read_archive_entries` is shared with
+    /// the retention sweep inside the delete flow, where the live definition
+    /// exists by definition.
     pub fn list_archived_runs(&self, automation_id: &str) -> Result<Vec<AutomationRunRecord>> {
+        if self.automation_path(automation_id)?.exists() {
+            return Ok(Vec::new());
+        }
         Ok(self
             .read_archive_entries(automation_id)?
             .into_iter()
