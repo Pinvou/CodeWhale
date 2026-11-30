@@ -531,9 +531,11 @@ pub struct RuntimeUsageRecord {
 
 pub(crate) type RuntimeUsageSink = Arc<dyn Fn(RuntimeUsageRecord) -> bool + Send + Sync>;
 
-/// Invoked exactly once when the owner's sink entry is removed from the
-/// registry — the durable final-owner boundary for usage a detached child
-/// reported after the parent's final settlement save (review 5926566445).
+/// Invoked when the owner's sink entry leaves the registry by terminal
+/// retirement with zero leases — from [`finish_runtime_usage_owner`] or the
+/// last lease drop. Not invoked when a re-registration replaces a still-live
+/// entry (the replacement's own hook takes over the boundary), so "exactly
+/// once" holds per entry, not per owner.
 pub(crate) type RuntimeUsageRetireHook = Arc<dyn Fn() + Send + Sync>;
 
 struct RuntimeUsageSinkEntry {
@@ -674,10 +676,7 @@ fn record_runtime_usage(
 /// Install a synchronous durability sink for one active runtime turn.
 /// Compaction calls invoke this before they return to the engine, so a process
 /// crash cannot erase already-reported usage from an in-memory journal.
-/// Install a synchronous durability sink for one active runtime turn.
-/// Compaction calls invoke this before they return to the engine, so a
-/// process crash cannot erase already-reported usage from an in-memory
-/// journal. `on_retire` — when present — is invoked exactly once when the
+/// `on_retire` — when present — is invoked exactly once when the
 /// entry leaves the registry (terminal retirement with zero leases, from
 /// either [`finish_runtime_usage_owner`] or the last lease drop); it is the
 /// durable final-owner boundary for usage a detached child reported after
