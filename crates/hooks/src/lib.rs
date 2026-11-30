@@ -114,6 +114,10 @@ pub trait HookSink: Send + Sync {
     /// Implementations should be resilient to transient failures (e.g. a
     /// missing listener) and should not block the caller for extended periods.
     async fn emit(&self, event: &HookEvent) -> Result<()>;
+
+    /// Short sink kind used by failure logs, so a dispatcher with several
+    /// sinks can tell which one is failing.
+    fn name(&self) -> &'static str;
 }
 
 /// A [`HookSink`] that prints each event as a single JSON line to stdout.
@@ -128,6 +132,10 @@ impl HookSink for StdoutHookSink {
     async fn emit(&self, event: &HookEvent) -> Result<()> {
         println!("{}", event.to_json());
         Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "stdout"
     }
 }
 
@@ -195,6 +203,10 @@ impl HookSink for JsonlHookSink {
         // partial line at EOF.
         file.flush().await.context("failed to flush hook event")?;
         Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "jsonl"
     }
 }
 
@@ -276,6 +288,10 @@ impl HookSink for WebhookHookSink {
         }))
         .await
     }
+
+    fn name(&self) -> &'static str {
+        "webhook"
+    }
 }
 
 /// A [`HookSink`] that sends events over a Unix domain socket.
@@ -353,6 +369,10 @@ impl HookSink for UnixSocketHookSink {
         // Unix sockets are not available on this platform.
         Ok(())
     }
+
+    fn name(&self) -> &'static str {
+        "unix-socket"
+    }
 }
 
 /// Fans out [`HookEvent`]s to a collection of [`HookSink`]s.
@@ -384,12 +404,12 @@ impl HookDispatcher {
     /// Errors from individual sinks are discarded so that one failing sink
     /// does not block the others. Best-effort stays the contract (no retry,
     /// no propagation), but the discard is now observable: a sink that fails
-    /// or times out on every event leaves a debug-level trace instead of
-    /// losing events with no signal at all.
+    /// or times out on every event leaves a debug-level trace naming the
+    /// sink kind instead of losing events with no signal at all.
     pub async fn emit(&self, event: HookEvent) {
         for sink in &self.sinks {
             if let Err(error) = sink.emit(&event).await {
-                tracing::debug!("hook sink failed to receive event: {error}");
+                tracing::debug!("hook sink {} failed to receive event: {error}", sink.name());
             }
         }
     }
@@ -705,6 +725,10 @@ mod tests {
             self.events.lock().unwrap().push(event.to_json());
             Ok(())
         }
+
+        fn name(&self) -> &'static str {
+            "recording"
+        }
     }
 
     struct FailingSink;
@@ -713,6 +737,10 @@ mod tests {
     impl HookSink for FailingSink {
         async fn emit(&self, _event: &HookEvent) -> Result<()> {
             anyhow::bail!("sink failed")
+        }
+
+        fn name(&self) -> &'static str {
+            "failing"
         }
     }
 
