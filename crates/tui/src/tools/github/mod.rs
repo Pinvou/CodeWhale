@@ -132,7 +132,7 @@ impl ToolSpec for GithubTool {
                 "Read GitHub issue context using gh. Read-only: bodies over ~32KB are condensed to a ~1200-char excerpt (the full text is written to a task artifact only when a durable task is active); comments, labels, and state pass through verbatim."
             }
             Some("pr_context") => {
-                "Read GitHub PR context using gh: body/comments/reviews/check status/files and optional diff artifact. The body is condensed like issue bodies when large (~32KB to a ~1200-char excerpt, full text to a task artifact only when a durable task is active). include_diff returns a ~900-char diff summary; the full diff is captured as an artifact only when it exceeds 64,000 bytes and a durable task is active. Read-only; no push/merge/close."
+                "Read GitHub PR context using gh: body/comments/reviews/check status/files and optional diff. The body is condensed like issue bodies when large (~32KB to a ~1200-char excerpt, full text to a task artifact only when a durable task is active). include_diff returns the full patch inline when it is at most 64,000 bytes; a larger diff is condensed to a ~900-char summary, with the full patch captured as a task artifact only when a durable task is active. Read-only; no push/merge/close."
             }
             Some("comment") => {
                 "Post an evidence-backed GitHub issue/PR comment with gh. Requires approval. Use blocker comments for partial work; do not claim closure without evidence."
@@ -307,6 +307,21 @@ mod tests {
                 .description()
                 .contains("pass through verbatim"),
             "forced issue_context arm must state what passes through verbatim"
+        );
+        // The diff disclosure must agree with `pr_diff_shaping`: the whole
+        // ≤64,000-byte band ships inline verbatim (no summary, no artifact);
+        // only the over-threshold band condenses. The forced pr_context arm
+        // regressed to the pre-inline copy once inside this PR, so pin both
+        // halves explicitly.
+        let pr_context_tool = GithubTool::alias("github_pr_context", "pr_context");
+        let pr_arm = pr_context_tool.description();
+        assert!(
+            pr_arm.contains("full patch inline when it is at most 64,000 bytes"),
+            "forced pr_context arm must disclose the inline diff band:\n{pr_arm}"
+        );
+        assert!(
+            pr_arm.contains("larger diff is condensed to a ~900-char summary"),
+            "forced pr_context arm must disclose the condensed diff band:\n{pr_arm}"
         );
         // Literal pins for the audited artifact thresholds (4k/8k → 32k/64k).
         assert_eq!(shape::BODY_ARTIFACT_THRESHOLD, 32_000);
