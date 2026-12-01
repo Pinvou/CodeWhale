@@ -4976,7 +4976,7 @@ fn readonly_compound_refused_by_shell_kind(
     }
     if readonly_sequence_segments(command).is_some_and(|segments| segments.len() > 1) {
         return Some(
-            "[shell.readonly.sequence.unsupported_shell] multi-segment cmd compound probes refuse as a fail-closed per-shell decision: `;` is an argument delimiter there, so every `;`/`&&`/`||` sequence is refused for a cmd shell, while a single-stage `|` pipeline still runs once the raw-text walls above (`#`, `%`, `^`, `,`, `=`) pass; run the probes one at a time.",
+            "[shell.readonly.sequence.unsupported_shell] multi-segment cmd compound probes refuse as a fail-closed per-shell decision: `;` is an argument delimiter there, so every `;`/`&&`/`||` sequence is refused for a cmd shell, while a plain `|` pipeline still runs once the raw-text walls above (`#`, `%`, `^`, `,`, `=`) pass; run the probes one at a time.",
         );
     }
     None
@@ -5867,6 +5867,19 @@ fn readonly_git_stage_root(
                 if target.starts_with('=') {
                     return Err(format!(
                         "read-only git `-C` operand {target:?} starts with `=`, which zsh expands to a command's path outside the judged location"
+                    ));
+                }
+                // bash 5.2's assignment-shaped member of the same family:
+                // an unquoted `=~` in the word expands the tilde into
+                // `$HOME` (`git -C a=~/x` chdirs to `a=/home/asto/x`), so
+                // the stage root — and every pathspec judged under it —
+                // belongs to a directory git never uses while this
+                // resolver canonicalizes the literal spelling. The
+                // plain-operand gate refuses `=~` operands for exactly
+                // this expansion but never sees `-C` values.
+                if target.contains("=~") {
+                    return Err(format!(
+                        "read-only git `-C` operand {target:?} carries `=~`, which bash 5.2 expands into `$HOME` outside the judged location"
                     ));
                 }
                 let joined = if std::path::Path::new(target).is_absolute() {
@@ -8493,6 +8506,30 @@ fn readonly_sanitized_path_from(
     std::env::join_paths(safe).ok()
 }
 
+/// The read-only child PATH, sanitized against the full declared root set.
+/// `Ok(None)` means the parent process runs with no PATH at all, so the
+/// child simply inherits none; every other failure of the sanitizing
+/// construction — a workspace root that stopped resolving is the one
+/// reachable case — refuses instead of skipping the PATH override, whose
+/// silent skip would hand the child the raw operator PATH, whose
+/// workspace-resolvable entries are exactly what the sanitization exists
+/// to drop. The command is failing anyway when its workspace stops
+/// resolving, and an honestly-named refusal beats a quietly unsanitized
+/// child. One fn so the caller arm and the construction are pinned
+/// together (the round-24 arm shipped unpinned; the r25 review found a
+/// revert would silently re-open raw-PATH inheritance).
+fn readonly_sanitized_child_path(roots: &[PathBuf]) -> Result<Option<String>, ToolError> {
+    match std::env::var_os("PATH") {
+        None => Ok(None),
+        Some(raw_path) => match readonly_sanitized_path_from(roots, &raw_path) {
+            Some(path) => Ok(Some(path.to_string_lossy().into_owned())),
+            None => Err(ToolError::permission_denied(
+                "the read-only workspace roots stopped resolving, so the child PATH could not be sanitized; refused",
+            )),
+        },
+    }
+}
+
 fn resolve_readonly_program(program: &str, roots: &[PathBuf]) -> Result<PathBuf> {
     let path = std::env::var_os("PATH")
         .ok_or_else(|| anyhow!("no executable search path is configured"))?;
@@ -9150,7 +9187,7 @@ impl ToolSpec for BashTool {
 
     fn description(&self) -> &'static str {
         if self.read_only {
-            "Inspect the workspace with the bounded read-only command subset. Single commands without a `*` run directly as argv; pipelines (`a | b`), `;`/`&&`/`||` sequences, commands with a `cd` segment, and single commands carrying a `*` glob run through the detected shell instead — the gate expands the glob and judges every match by its resolved location, and shapes it cannot mirror that way (a recursive `**/`, a glob on a `gh` stage) refuse (pipelines additionally get a `set -o pipefail` prefix where the detected binary speaks it — bash, zsh, and the ksh family — never on cmd.exe or PowerShell; every multi-segment compound and `%`/`^`/`,`/`=`-bearing command is refused on a cmd.exe host, and `,`-bearing commands on a PowerShell host; a standalone `cd` affects only that one command). Only action=run plus command, cwd, and timeout_ms are accepted."
+            "Inspect the workspace with the bounded read-only command subset. Single commands without a `*` run directly as argv; pipelines (`a | b`), `;`/`&&`/`||` sequences, commands with a `cd` segment, and single commands carrying a `*` glob run through the detected shell instead — the gate expands the glob and judges every match by its resolved location, and shapes it cannot mirror that way (a recursive `**/`, a glob on a `gh` stage) refuse (pipelines additionally get a `set -o pipefail` prefix where the detected binary speaks it — bash, zsh, and the ksh family — never on cmd.exe or PowerShell; every multi-segment compound and `%`/`^`/`,`/`=`/`#`-bearing command is refused on a cmd.exe host — cmd has no comment syntax, so a `#` could run words the gate judged as a comment — and `,`- or `''`-bearing commands on a Windows host, whose shells parse doubled apostrophes differently from the gate; a standalone `cd` affects only that one command). Only action=run plus command, cwd, and timeout_ms are accepted."
         } else {
             guidance::description()
         }
@@ -9671,30 +9708,9 @@ impl ToolSpec for BashTool {
                 inert_git_helper.to_string(),
             );
             extra_env.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
-            // A vanished workspace root makes the sanitizing construction
-            // return None — the one case where skipping the PATH override
-            // would silently inherit the raw operator PATH, whose
-            // workspace-resolvable entries are exactly what the
-            // sanitization exists to drop. The benign cause (the parent
-            // process runs with no PATH at all) is distinguished from the
-            // resolution failure and refuses the latter: the command is
-            // failing anyway when its workspace stops resolving, and an
-            // honestly-named refusal beats a quietly unsanitized child.
-            let sanitized_child_path = match std::env::var_os("PATH") {
-                None => None,
-                Some(raw_path) => {
-                    let roots = readonly_roots.as_deref().unwrap_or(&[]);
-                    match readonly_sanitized_path_from(roots, &raw_path) {
-                        Some(path) => Some(path.to_string_lossy().into_owned()),
-                        None => {
-                            return Err(ToolError::permission_denied(
-                                "the read-only workspace roots stopped resolving, so the child PATH could not be sanitized; refused",
-                            ));
-                        }
-                    }
-                }
-            };
-            if let Some(path) = sanitized_child_path {
+            if let Some(path) =
+                readonly_sanitized_child_path(readonly_roots.as_deref().unwrap_or(&[]))?
+            {
                 extra_env.insert("PATH".to_string(), path);
             }
             // A `.gitattributes` filter assignment executes only when the
