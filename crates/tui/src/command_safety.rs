@@ -614,7 +614,11 @@ fn readonly_tokens_admitted_tokens(tokens: Vec<String>) -> bool {
 /// - `git -C <dir> <subcommand>` and `git --no-pager <subcommand>`, whose
 ///   remainder re-enters the existing per-subcommand option tables;
 /// - `find` without any mutating primary (`-delete`, `-exec`, `-execdir`,
-///   `-ok`, `-okdir`, `-truncate`, `-fprintf`, `-fls`, `-fprint`, `-fprint0`);
+///   `-ok`, `-okdir`, `-truncate`, `-fprintf`, `-fls`, `-fprint`, `-fprint0`)
+///   and without the out-of-tree read-broadener `-files0-from` (bare or
+///   attached), whose FILE operand's contents name the paths find walks —
+///   spellings the operand gate cannot judge because it sees the FILE
+///   operand, not its contents;
 /// - `sed -n '<range>p <files…>` — one numeric line-range print script (no
 ///   script verbs `w`/`r`/`e`/`s`), every later token a plain input file: a
 ///   later `-e`/`-f` script would escape the range-only contract;
@@ -1418,6 +1422,16 @@ pub(crate) fn readonly_cd_operand_admitted(target: &str) -> bool {
         || target.starts_with('=')
         || target.starts_with('+')
         || target.starts_with('~')
+        // bash 5.2's assignment-shaped member of the same family: an
+        // unquoted `=~` in an argument word expands the tilde into `$HOME`
+        // (`cd a=~/pwn` runs as `cd a=/home/asto/pwn`), so the `cd` fails
+        // and a `;` sequence continues in the original directory while the
+        // fold canonicalizes the planted LITERAL spelling — the
+        // plain-operand wall refuses `=~` for exactly this expansion but
+        // never reaches the cd arm. Quoted forms reach this rule shlex-
+        // decoded as the same word, so the spelling itself is the only
+        // judgeable surface.
+        || target.contains("=~")
         || target.contains('\\')
         || target.contains('*')
         || looks_like_windows_absolute_path(target)
