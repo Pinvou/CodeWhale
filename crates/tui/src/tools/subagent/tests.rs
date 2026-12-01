@@ -2995,6 +2995,42 @@ fn authority_provenance_is_never_parsed_from_model_input() {
         parse_spawn_request(&json!({ "prompt": "do a thing" })).expect("a deny-free spawn parses");
     assert!(!bare.disallowed_tools_from_authority);
 }
+
+/// The authority-provenance stamp is a constant at each call boundary: the
+/// model-facing `agent` tool never claims it, the exact-Fleet Workflow path
+/// always stamps its host-derived clamp. No suite drives
+/// `spawn_workflow_task` end to end, so a flipped constant would re-book
+/// every Fleet clamp rule as operator provenance — closing the bounded lane
+/// for every Fleet child — with nothing reddening. A source pin in the
+/// shape of the engine's call-site forwarding pins, blind to rustfmt
+/// reflows (whitespace- and trailing-comma-insensitive).
+#[test]
+fn authority_provenance_is_stamped_only_at_the_workflow_call_boundary() {
+    let src: String = include_str!("mod.rs")
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let src = src.replace(",)", ")");
+    assert_eq!(
+        src.matches("spawn_subagent_from_input(").count(),
+        3,
+        "one definition and two call boundaries"
+    );
+    assert_eq!(
+        src.matches(
+            "spawn_subagent_from_input(input,self.manager.clone(),self.runtime.clone(),false)"
+        )
+        .count(),
+        1,
+        "the model-facing agent tool must pass `false`"
+    );
+    assert_eq!(
+        src.matches("spawn_subagent_from_input(input,manager,runtime,true)")
+            .count(),
+        1,
+        "the exact-Fleet Workflow boundary must stamp `true`"
+    );
+}
 #[test]
 fn spawn_parameters_refuse_type_mismatches_by_name() {
     // A representative sample across the parameter kinds the spawn parser
@@ -21445,6 +21481,35 @@ fn test_disallowed_tools_opt_out_keeps_explicit_caller_deny() {
     assert!(registry.is_tool_allowed("read_file"));
 }
 
+/// A Verifier registry over a spawn-merged `profile`, for the end-to-end
+/// catalog/dispatch checks the deny-provenance pins below share.
+fn verifier_registry_over(
+    profile: WorkerRuntimeProfile,
+    root: &std::path::Path,
+) -> SubAgentToolRegistry {
+    let mut runtime =
+        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
+    runtime.context = ToolContext::new(root.to_path_buf());
+    runtime.allow_shell = true;
+    runtime.worker_profile = profile;
+    SubAgentToolRegistry::new(
+        runtime,
+        FleetRole::Verifier,
+        None,
+        Arc::new(Mutex::new(TodoList::new())),
+        Arc::new(Mutex::new(PlanState::default())),
+    )
+}
+
+/// The names the Verifier's model-visible catalog offers.
+fn verifier_catalog_names(registry: &SubAgentToolRegistry) -> Vec<String> {
+    registry
+        .tools_for_model(&FleetRole::Verifier)
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect()
+}
+
 #[test]
 fn opt_out_spawn_keeps_posture_shaped_operator_deny_provenance_and_the_lane_closed() {
     // The engine seeds the session's `--disallowed-tools` into BOTH ledgers
@@ -21486,23 +21551,8 @@ fn opt_out_spawn_keeps_posture_shaped_operator_deny_provenance_and_the_lane_clos
     // End to end at the registry the child actually runs: the lane must stay
     // closed — bash absent from the model-visible catalog and refused at
     // dispatch — while the dropped preference deny really is dropped.
-    let mut runtime =
-        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
-    runtime.context = ToolContext::new(tmp.path().to_path_buf());
-    runtime.allow_shell = true;
-    runtime.worker_profile = profile;
-    let registry = SubAgentToolRegistry::new(
-        runtime,
-        FleetRole::Verifier,
-        None,
-        Arc::new(Mutex::new(TodoList::new())),
-        Arc::new(Mutex::new(PlanState::default())),
-    );
-    let names: Vec<String> = registry
-        .tools_for_model(&FleetRole::Verifier)
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect();
+    let registry = verifier_registry_over(profile, tmp.path());
+    let names = verifier_catalog_names(&registry);
     assert!(
         !names.iter().any(|name| name == "bash"),
         "the opt-out must not reopen the probe lane over the retained operator rule: {names:?}"
@@ -21557,23 +21607,8 @@ fn caller_deny_books_explicit_provenance_and_closes_the_lane_end_to_end() {
     // End to end at the registry the child runs: the lane stays closed —
     // bash absent from the model-visible catalog and refused at dispatch —
     // while every other tool keeps working.
-    let mut runtime =
-        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
-    runtime.context = ToolContext::new(tmp.path().to_path_buf());
-    runtime.allow_shell = true;
-    runtime.worker_profile = profile;
-    let registry = SubAgentToolRegistry::new(
-        runtime,
-        FleetRole::Verifier,
-        None,
-        Arc::new(Mutex::new(TodoList::new())),
-        Arc::new(Mutex::new(PlanState::default())),
-    );
-    let names: Vec<String> = registry
-        .tools_for_model(&FleetRole::Verifier)
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect();
+    let registry = verifier_registry_over(profile, tmp.path());
+    let names = verifier_catalog_names(&registry);
     assert!(
         !names.iter().any(|name| name == "bash"),
         "a caller deny must close the probe lane at catalog admission: {names:?}"
@@ -21630,27 +21665,12 @@ fn workflow_authority_stamp_keeps_the_clamped_bash_surface_liftable() {
     // End to end at the registry: the legacy spelling the clamp names is
     // refused, but the canonical bounded lane the authority kept stays open
     // at catalog and dispatch.
-    let mut runtime =
-        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
-    runtime.context = ToolContext::new(tmp.path().to_path_buf());
-    runtime.allow_shell = true;
-    runtime.worker_profile = profile;
-    let registry = SubAgentToolRegistry::new(
-        runtime,
-        FleetRole::Verifier,
-        None,
-        Arc::new(Mutex::new(TodoList::new())),
-        Arc::new(Mutex::new(PlanState::default())),
-    );
+    let registry = verifier_registry_over(profile, tmp.path());
     assert!(
         !registry.is_tool_allowed("Bash"),
         "the clamp's legacy spelling stays refused"
     );
-    let names: Vec<String> = registry
-        .tools_for_model(&FleetRole::Verifier)
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect();
+    let names = verifier_catalog_names(&registry);
     assert!(
         names.iter().any(|name| name == "bash"),
         "the authority stamp must keep the clamped lane liftable at catalog admission: {names:?}"
