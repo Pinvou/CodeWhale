@@ -6499,6 +6499,27 @@ mod stream_diagnostics_tests {
     }
 
     #[test]
+    fn bounded_frame_message_strips_control_and_bidi_characters() {
+        let hostile = format!("\u{1b}]0;pwned\u{7}start\n\u{202e}spoof\u{a0} end");
+        let bounded = bounded_frame_message(&hostile);
+        assert!(
+            !bounded.chars().any(char::is_control),
+            "control characters must not reach the error surface: {bounded:?}"
+        );
+        assert!(
+            !bounded.contains('\u{202e}'),
+            "bidi format controls must not reach the error surface"
+        );
+        assert!(
+            bounded.starts_with("start"),
+            "visible text survives: {bounded:?}"
+        );
+
+        let clean = "provider error: upstream 500";
+        assert_eq!(bounded_frame_message(clean), clean, "clean text unchanged");
+    }
+
+    #[test]
     fn bounded_frame_message_keeps_in_bound_text_verbatim_without_ellipsis() {
         let message = "provider error: upstream 500".to_string();
         assert_eq!(bounded_frame_message(&message), message);
