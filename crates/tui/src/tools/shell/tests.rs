@@ -5415,6 +5415,71 @@ fn readonly_glob_walk_judges_the_dos_empty_extension_candidates() {
         .expect("a concrete-extension pattern keeps the textual candidate set");
 }
 
+/// Trailing dots and spaces are transparent to the Windows binders: a Win32
+/// name cannot end in either, the search string drops them, and the
+/// matcher's DOS_DOT rule lets a trailing dot match zero characters beyond
+/// the name — so `*.txt.`, `*t.`, `*..` and a quoted `'*.txt '` bind the
+/// same dotted names their trimmed spelling binds. The empty-extension rule
+/// judges extensionless entries only, so a dotted outside symlink stays
+/// unjudged behind those spellings unless the walk judges the trimmed
+/// spelling too. On the POSIX lanes (which run the dotted spellings inertly
+/// or match them literally) the extra candidates are the same safe
+/// over-approximation as the empty-extension ones.
+#[cfg(unix)]
+#[test]
+fn readonly_glob_walk_judges_the_trailing_dot_and_space_spellings() {
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "secret").expect("outside file");
+    let roots = [workspace.path().to_path_buf()];
+    let outside_link = workspace.path().join("notes.txt");
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), &outside_link)
+        .expect("dotted outside symlink");
+
+    // The hole: `notes.txt` ends in `t`, so the textual comparison never
+    // selects it, and it carries a dot, so the empty-extension rule does not
+    // add it — yet the Windows binders hand `cat` every `.txt` file.
+    for command in [
+        "cat *.txt.",
+        "cat n*.txt...",
+        "cat *t.",
+        "cat *..",
+        "cat '*.txt '",
+        "cat n*.txt. ",
+    ] {
+        let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .expect_err("must be refused: it binds `notes.txt` on the Windows lanes")
+            .to_string();
+        assert!(
+            error.contains("operand.outside_workspace"),
+            "{command}: {error}"
+        );
+    }
+
+    // A trailing dot after a wildcard in a non-final component is
+    // transparent the same way: `s*./x*` binds `sub.d/x.txt`, so the walk
+    // must enter the dotted directory and judge what it finds there.
+    let dotted_dir = workspace.path().join("sub.d");
+    std::fs::create_dir(&dotted_dir).expect("dotted dir");
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), dotted_dir.join("x.txt"))
+        .expect("outside symlink under the dotted dir");
+    let error = enforce_readonly_workspace_operands("cat s*./x*", &roots, workspace.path())
+        .expect_err("`s*./x*` binds `sub.d/x.txt` on the Windows lanes; it must be refused")
+        .to_string();
+    assert!(error.contains("operand.outside_workspace"), "{error}");
+
+    // Control: the same spellings over inside-resolving entries stay
+    // admitted, so the rule judges and does not blanket-refuse.
+    std::fs::remove_file(&outside_link).expect("remove outside link");
+    std::fs::write(&outside_link, "inside").expect("inside dotted file");
+    std::fs::remove_file(dotted_dir.join("x.txt")).expect("remove outside link in sub.d");
+    std::fs::write(dotted_dir.join("x.txt"), "inside").expect("inside file in sub.d");
+    for command in ["cat *.txt.", "cat *..", "cat '*.txt '", "cat s*./x*"] {
+        enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .unwrap_or_else(|error| panic!("{command} must stay admitted: {error}"));
+    }
+}
+
 /// The walk runs in the host before any child exists to time out, so both of
 /// its bounds refuse instead of exploring: more matches than the cap, or a
 /// symlink cycle that a deep pattern re-enters at every level without ever
