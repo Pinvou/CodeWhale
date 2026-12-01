@@ -8803,7 +8803,46 @@ fn sanitize_kimi_parameters_candidate(
     let Some(root) = parameters.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
-    if root
+    // OpenAPI 3.1 spells root types as arrays. The exact landings are the
+    // singleton object form and the Pydantic-Optional `["object","null"]`
+    // spelling — whose null member is the same dead-at-root case the root
+    // nullable arm inside the normalize pass drops exactly (function
+    // arguments are wire objects; null was never a valid wire instance at
+    // the root). Any other member set has no exact root form and keeps
+    // failing closed (round-15 review: the property-level array expansion
+    // is exact, but this gate ran ahead of it, so the round-14 expansion
+    // claim was false at the root).
+    let mut root_type_landing: Option<Value> = None;
+    if let Some(Value::Array(members)) = root.get("type") {
+        let names: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
+        if names.len() != members.len() {
+            return Err(KimiParameterSchemaError::RootMustBeObject);
+        }
+        root_type_landing = match names.as_slice() {
+            ["object"] => Some(Value::String("object".to_string())),
+            ["object", "null"] | ["null", "object"] => Some(serde_json::json!({
+                "type": "object",
+                "nullable": true
+            })),
+            _ => return Err(KimiParameterSchemaError::RootMustBeObject),
+        };
+    }
+    if let Some(landing) = root_type_landing {
+        let root_mut = parameters
+            .as_object_mut()
+            .ok_or(KimiParameterSchemaError::RootMustBeObject)?;
+        if let Some(nullable) = landing.get("nullable") {
+            root_mut.insert("nullable".to_string(), nullable.clone());
+        }
+        root_mut.insert(
+            "type".to_string(),
+            landing
+                .get("type")
+                .cloned()
+                .unwrap_or_else(|| Value::String("object".to_string())),
+        );
+    }
+    if parameters
         .get("type")
         .is_some_and(|schema_type| schema_type != "object")
     {
@@ -9551,6 +9590,37 @@ fn normalize_kimi_compatibility(
             // boolean") if a later pass erased it. Fail closed immediately.
             if !is_mfjs_scalar_const(&constant) {
                 return Err(KimiParameterSchemaError::UnsupportedConstLiteral);
+            }
+            // An OpenAPI 3.1 `type:[T,"null"]` spelling beside a scalar
+            // const is the nullable twin of a typed const: the const binds
+            // the instance to its own value, so the null member is dead and
+            // picking the kind-agreeing member is the exact landing —
+            // shipping the array beside the enum failed the validator's
+            // type/enum rule although `{type:T, enum:[const]}` exists
+            // (round-15 review; the null-const twin above already
+            // translates the mirrored shape exactly). A member whose kind
+            // disagrees with the const keeps the fail-closed path: the pair
+            // is unsatisfiable, and translating it could only fabricate a
+            // carrier the author never wrote.
+            if let Some(Value::Array(types)) = obj.get("type") {
+                let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+                let kind_name = mfjs_literal_kind(&constant).map(|kind| match kind {
+                    MfjsLiteralKind::Integer => "integer",
+                    MfjsLiteralKind::Number => "number",
+                    MfjsLiteralKind::String => "string",
+                });
+                if names.len() == types.len()
+                    && let Some(kind_name) = kind_name
+                    && let [only] = names
+                        .iter()
+                        .copied()
+                        .filter(|name| *name == kind_name)
+                        .collect::<Vec<&str>>()
+                        .as_slice()
+                    && names.iter().all(|name| is_mfjs_concrete_type(name))
+                {
+                    obj.insert("type".to_string(), Value::String((*only).to_string()));
+                }
             }
             if !obj.contains_key("type") {
                 // Type inference stays limited to MFJS-supported enum values;
@@ -15848,6 +15918,65 @@ mod review_wave_tests {
             branch_admission(&small, &json!(6)),
             BranchAdmission::Excludes,
             "a proven-different member still excludes"
+        );
+    }
+
+    #[test]
+    fn root_type_array_singleton_lands_exactly() {
+        let schema = json!({
+            "type": ["object"],
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let landed = strict_lane(schema)
+            .expect("the singleton object array is the plain object root");
+        assert_eq!(landed["type"], json!("object"));
+    }
+
+    #[test]
+    fn root_type_array_object_null_lands_exactly() {
+        let schema = json!({
+            "type": ["object", "null"],
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let landed = strict_lane(schema).expect(
+            "the null member is dead at the root (wire arguments are \
+             objects), so the plain object form is the exact landing",
+        );
+        assert_eq!(landed["type"], json!("object"));
+        assert!(
+            landed.get("nullable").is_none(),
+            "the root nullable marker drops exactly, like the root nullable arm"
+        );
+    }
+
+    #[test]
+    fn root_type_array_with_a_live_extra_member_fails_closed() {
+        let err = strict_lane(json!({
+            "type": ["object", "string"],
+            "properties": {"x": {"type": "string"}}
+        }))
+        .expect_err("a root admitting non-object instances has no exact MFJS landing");
+        assert_eq!(err, KimiParameterSchemaError::RootMustBeObject);
+    }
+
+    #[test]
+    fn const_beside_a_null_array_type_picks_the_exact_member() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"mode": {"type": ["string", "null"], "const": "fast"}},
+            "required": ["mode"]
+        });
+        let landed = strict_lane(schema).expect(
+            "the const binds the instance to its own value, so the null \
+             type member is dead and the typed enum landing is exact",
+        );
+        assert_eq!(
+            landed["properties"]["mode"],
+            json!({"type": "string", "enum": ["fast"]}),
+            "shipping the array beside the enum failed the validator \
+             although this exact form exists"
         );
     }
 
