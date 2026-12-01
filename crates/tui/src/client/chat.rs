@@ -1701,7 +1701,11 @@ fn prefix_digit_led_tool_names_for_moonshot(
                 wire_length = final_name.len(),
                 "dropping Moonshot tool from this request: final wire name violates ^[a-zA-Z_][a-zA-Z0-9-_]{{0,127}}$"
             );
-            dropped.push(name);
+            // The report machinery documents registry spellings, and the
+            // function name here is the codec-encoded spelling the caller
+            // built; decode before reporting so the diagnostic shows the
+            // user's tool name (round-15 review).
+            dropped.push(try_from_api_tool_name(&name).unwrap_or(name));
             return false;
         }
         if digit_led
@@ -1717,7 +1721,9 @@ fn prefix_digit_led_tool_names_for_moonshot(
                 wire = %final_name,
                 "dropping Moonshot tool from this request: the minted wire name collides with an existing catalog tool"
             );
-            dropped.push(name);
+            // Same decode-before-report rule as the wire-name drop above
+            // (round-15 review): the function name is codec-encoded here.
+            dropped.push(try_from_api_tool_name(&name).unwrap_or(name));
             return false;
         }
         if digit_led {
@@ -1774,6 +1780,11 @@ fn drop_duplicate_moonshot_decoded_identities(
             .find(|(_, minted)| minted.as_str() == name.as_str())
             .map(|(registry, _)| registry.clone())
             .unwrap_or_else(|| decoded.clone());
+        // Mint-map keys are encoded spellings (the map is built during
+        // minting), so decode the recovered key before reporting — the
+        // codec is injective and decode re-encodes byte-identically
+        // (round-15 review).
+        let registry = try_from_api_tool_name(&registry).unwrap_or(registry);
         // A decoded identity can carry control characters the codec
         // faithfully restored from a hostile wire name; the projection-
         // warning sanitizer bounds both spellings for the log (round-11
@@ -15571,5 +15582,45 @@ mod google_thought_signature_tests {
             !leaked_to_text,
             "reasoning_content must not leak into answer text: {events:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod moonshot_mint_report_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mint_and_dedupe_drops_report_registry_spellings() {
+        // The drop reports document registry spellings, but the function
+        // names at report time are codec-encoded spellings ("." became
+        // "-x00002E-"), so the encoded name must decode before reporting —
+        // the user whose MCP tool was dropped sees their tool's name
+        // (round-15 review).
+        // Fixtures carry the codec-encoded spellings the caller builds
+        // before this pass ("." encodes to "-x00002E-").
+        let mut chat_tools = vec![
+            json!({
+                "type": "function",
+                "function": {"name": "_3d-x00002E-render", "parameters": {"type": "object", "properties": {}}}
+            }),
+            json!({
+                "type": "function",
+                "function": {"name": "3d-x00002E-render", "parameters": {"type": "object", "properties": {}}}
+            }),
+        ];
+        let registry_names = vec![
+            "_3d-x00002E-render".to_string(),
+            "3d-x00002E-render".to_string(),
+        ];
+        let (dropped, _minted) =
+            prefix_digit_led_tool_names_for_moonshot(&mut chat_tools, &registry_names);
+        assert_eq!(
+            dropped,
+            vec!["3d.render".to_string()],
+            "the mint-collision drop must report the registry spelling, not \
+             the encoded wire spelling"
+        );
+        assert_eq!(chat_tools.len(), 1, "the colliding sibling is dropped");
     }
 }

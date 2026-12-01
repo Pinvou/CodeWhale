@@ -4042,16 +4042,20 @@ impl Engine {
             // keeps the partial input it received, and the schema failure of
             // that input is what the model is told, so the ordinary
             // tool-feedback loop lets it redo the call; the stream error is
-            // surfaced once that loop ends. Known limits, both recorded in
-            // the round-14 review: (1) `incomplete_stream_missing_field`
-            // resolves the schema through the pre-alias spelling, so a
-            // mirror repaired via `canonical_action_alias` (the write
-            // family) gets the generic incomplete-stream receipt instead of
-            // the schema-directed one — diagnosis quality only, the
-            // recovery itself is fail-safe; (2) the end-to-end pin named by
-            // earlier rounds does not exist — the parser-level coverage
-            // lives in `partial_input_differential_tests`, and an engine
-            // trajectory pin for both recovery arms is a follow-up.
+            // surfaced once that loop ends. Known limits, recorded in the
+            // round-14/15 reviews: (1) `incomplete_stream_missing_field`
+            // resolves the schema through the pre-alias spelling, so a call
+            // whose registered name only exists after `canonical_action_alias`
+            // (the bash→exec_shell family) gets the generic incomplete-stream
+            // receipt instead of the schema-directed one — diagnosis quality
+            // only, the recovery itself is fail-safe (the write family
+            // resolves pre-alias and keeps the schema-directed receipt);
+            // (2) the end-to-end recovery pin exists
+            // (`partial_input_engine_network_error_preserves_partial_tool_feedback`,
+            // crates/tui/tests/integration/partial_input_engine.rs) but pins
+            // the base receipt text only — a trajectory pin distinguishing
+            // the new missing-field arm from the generic arm is still a
+            // follow-up.
             if incomplete_stream_input
                 && let Some(error) =
                     incomplete_stream_missing_field(tool_registry, &tool_name, &tool_input)
