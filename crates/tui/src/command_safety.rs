@@ -1145,6 +1145,10 @@ fn is_agent_readonly_git(tokens: &[String]) -> bool {
     }
     // Re-enter the parallel option tables with the preamble stripped so
     // `git -C dir log --oneline -n 5` is judged as `git log --oneline -n 5`.
+    // The token vector is classified DIRECTLY — joining it back into a
+    // string would re-tokenize quoted values (a quoted `--` inside an
+    // option value becomes a live terminator on the reparse, shifting the
+    // option/operand boundary behind what git actually executes).
     let mut reduced = vec![tokens[0].clone()];
     reduced.extend(rest.iter().cloned());
     readonly_tokens_admitted_tokens(reduced)
