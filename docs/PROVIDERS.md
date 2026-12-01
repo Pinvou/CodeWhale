@@ -947,9 +947,16 @@ the whole request. Live acceptance by a server does not widen this contract.
 MCP-supplied tools whose parameter schemas the intersection cannot
 represent are dropped from Moonshot requests until the supplying MCP server
 changes them. Today that is a schema carrying bounds (`minimum`, `maximum`,
-`minLength`, `maxLength`, `minItems`, `maxItems`), `oneOf` or a nested
-`allOf`, `dependentRequired` or `dependentSchemas`, an array-form `type` such
-as `["string", "null"]`, or an `enum` without a `type`. Earlier builds were
+`minLength`, `maxLength`, `minItems`, `maxItems`) or `dependentRequired` or
+`dependentSchemas` — bounds are real constraints and fail validation instead
+of being removed, and the dependent keywords fail closed. Composition the
+pass cannot prove exactly fails closed the same way, but provable shapes
+ship exact forms: `oneOf` branches that exclude each other pairwise rewrite
+to the exact `anyOf`, a nested `allOf` whose branches merge folds to the
+exact intersection, an array-form `type` such as `["string", "null"]` expands
+to the exact `anyOf`, and a type-less `enum` whose members all share one type
+gains that type. Overlapping `oneOf` branches, an unmergeable nested `allOf`,
+and an `enum` mixing member types still drop the tool. Earlier builds were
 not uniform about it: bounds were stripped and the widened schema shipped
 silently; a root `oneOf`/`allOf` was flattened into the object and shipped
 with a description note, as were stripped dependent keywords; a nested

@@ -1817,7 +1817,12 @@ keyword the local object proof accepted, the whole request fails. The
 the kill switch for that exposure: with it on, tools declaring
 `strict: false` lose the relaxed lane and run through the same strict
 sanitizer as every other tool, so a schema the strict intersection cannot
-represent drops per-tool and no complex schema ships at all.
+represent drops per-tool and no complex schema ships at all. One built-in
+casualty to know about: with the switch on, the built-in deferred-tool
+discovery tool (`tool_search`) is itself dropped from every Moonshot request
+— its schema carries numeric `minimum`/`maximum` bounds the strict sanitizer
+rejects — so deferred tool discovery is unavailable on that route; each drop
+is warned per-tool in the UI.
 See [PROVIDERS.md](PROVIDERS.md#moonshotkimi-chat-completions-tool-schemas)
 and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 
