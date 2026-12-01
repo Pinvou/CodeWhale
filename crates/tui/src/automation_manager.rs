@@ -3097,6 +3097,35 @@ mod tests {
             vec![completed.id.as_str()],
             "the gate hides nothing once the live definition is actually gone"
         );
+
+        // The archive lookup itself must not conflate an unreadable archive
+        // with a confirmed-absent one: dropping the search bit on the
+        // archive root makes the per-automation archive directory
+        // unstat-able while the definition is confirmed gone, so the read
+        // has to fail instead of reporting an empty history.
+        let archive_root = tempdir.path().join("archive");
+        let mut archive_perms = fs::metadata(&archive_root)
+            .expect("archive root metadata")
+            .permissions();
+        archive_perms.set_mode(0o600);
+        fs::set_permissions(&archive_root, archive_perms.clone()).expect("drop search bit");
+        let err = manager
+            .list_archived_runs(&created.id)
+            .expect_err("an indeterminate archive check must fail the read");
+        assert!(
+            err.to_string().contains("Failed to check archive at"),
+            "unexpected error: {err}"
+        );
+        archive_perms.set_mode(0o755);
+        fs::set_permissions(&archive_root, archive_perms).expect("restore archive permissions");
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs after restore");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "the history is served again once the archive is readable"
+        );
     }
 
     #[test]
