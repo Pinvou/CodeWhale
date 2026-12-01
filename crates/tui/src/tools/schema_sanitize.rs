@@ -79,22 +79,40 @@ pub fn sanitize(schema: &mut Value) {
 /// large literal payload would otherwise disable normalization for a schema
 /// whose structure is shallow — the payload is byte-bounded by the parse
 /// limit and by the per-lane budgets instead.
+///
+/// The skip is POSITION-aware, not name-global (round-16 review): a schema
+/// under a property literally named `enum` is a schema the instance walks
+/// still visit, so it must count. The four keywords therefore skip only at
+/// schema-keyword positions; values of the schema name maps
+/// ([`is_schema_name_map_keyword`]) always count.
 pub(crate) fn schema_within_structural_depth_limit(schema: &Value) -> bool {
-    let mut pending = vec![(schema, 0usize)];
-    while let Some((value, depth)) = pending.pop() {
+    // The bool records whether this node's keys are NAME-map keys (property
+    // / definition names) rather than schema keywords.
+    let mut pending = vec![(schema, 0usize, false)];
+    while let Some((value, depth, in_name_map)) = pending.pop() {
         if depth > MFJS_MAX_STRUCTURAL_DEPTH {
             return false;
         }
         match value {
             Value::Object(map) => {
-                pending.extend(
-                    map.iter()
-                        .filter(|(key, _)| !is_instance_data_keyword(key))
-                        .map(|(_key, child)| (child, depth + 1)),
-                );
+                if in_name_map {
+                    // Name maps' keys are property names — never instance
+                    // data — so every value is a schema position.
+                    pending.extend(map.values().map(|child| (child, depth + 1, false)));
+                } else {
+                    pending.extend(map.iter().filter_map(|(key, child)| {
+                        if is_schema_name_map_keyword(key) {
+                            Some((child, depth + 1, true))
+                        } else if is_instance_data_keyword(key) {
+                            None
+                        } else {
+                            Some((child, depth + 1, false))
+                        }
+                    }));
+                }
             }
             Value::Array(items) => {
-                pending.extend(items.iter().map(|child| (child, depth + 1)));
+                pending.extend(items.iter().map(|child| (child, depth + 1, false)));
             }
             _ => {}
         }
@@ -104,9 +122,21 @@ pub(crate) fn schema_within_structural_depth_limit(schema: &Value) -> bool {
 
 /// Keys whose values are literal JSON the tool can receive, never schema:
 /// every shared walk dispatches these positions as data (see
-/// [`sanitize_in_instance`]).
+/// [`sanitize_in_instance`]). Only meaningful at schema-keyword positions —
+/// see [`schema_within_structural_depth_limit`].
 fn is_instance_data_keyword(key: &str) -> bool {
     matches!(key, "default" | "enum" | "const" | "examples")
+}
+
+/// Keys whose values are name→schema maps: their KEYS are property or
+/// definition names, so a map entry named `default` or `enum` is still a
+/// schema. Mirrors the dispatch [`contains_dependent_keywords`] and
+/// [`sanitize_in_instance`] already use.
+fn is_schema_name_map_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "properties" | "$defs" | "definitions" | "patternProperties" | "dependencies"
+    )
 }
 
 /// Moonshot's raw-input admission check, applied before cloning or recursive
@@ -2402,6 +2432,17 @@ fn merge_schema_intersection_bounded(
     // instead of cloned out by `get(.cloned())`: the allOf fold hands the
     // accumulator through every step, so a clone per keyword per step was
     // quadratic in fold length (round-15 review).
+    // Null admission is a constraint, not an annotation: `nullable: true`
+    // surviving from ONE side while the other provably excludes null would
+    // admit a value the original conjunction rejected (round-16 review).
+    // Snapshot both sides' null facts before `outer` is consumed — the
+    // null-branch union collapse (`{X, {type: "null"}}`) is exempt through
+    // the admits-by-type conjunct, because its `nullable: true` result is
+    // the exact carrier of the union's own null branch.
+    let outer_excludes_null = schema_provably_excludes_null(&outer);
+    let outer_admits_null_by_type = schema_admits_null_by_type(&outer);
+    let inner_excludes_null = schema_provably_excludes_null(inner);
+    let inner_admits_null_by_type = schema_admits_null_by_type(inner);
     let mut merged = outer;
     for (key, inner_value) in inner {
         let Some(outer_value) = merged.remove(key) else {
@@ -2550,10 +2591,47 @@ fn merge_schema_intersection_bounded(
             _ => return None,
         }
     }
+    if merged.get("nullable") == Some(&Value::Bool(true))
+        && !outer_admits_null_by_type
+        && !inner_admits_null_by_type
+        && (outer_excludes_null || inner_excludes_null)
+    {
+        merged.remove("nullable");
+    }
     if !narrow_instance_data_to_intersected_type(&mut merged) {
         return None;
     }
     Some(merged)
+}
+
+/// Whether a merged side admits null through its `type` keyword: the exact
+/// `"null"` spelling or a type array carrying a `"null"` member. Such a side
+/// co-admits null regardless of any `nullable` flag.
+fn schema_admits_null_by_type(schema: &Map<String, Value>) -> bool {
+    match schema.get("type") {
+        Some(Value::String(name)) => name == "null",
+        Some(Value::Array(names)) => names.iter().any(|name| name.as_str() == Some("null")),
+        _ => false,
+    }
+}
+
+/// Whether a merged side provably excludes null: a concrete type (or type
+/// array) with no null member and no `nullable: true` escape. An absent
+/// `type` proves nothing either way.
+fn schema_provably_excludes_null(schema: &Map<String, Value>) -> bool {
+    if schema.get("nullable") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    match schema.get("type") {
+        Some(Value::String(name)) => name != "null",
+        Some(Value::Array(names)) => {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| name.as_str().is_some_and(|name| name != "null"))
+        }
+        _ => false,
+    }
 }
 
 /// Narrow enum/const instance data to the intersected type. A `type` that
@@ -9165,19 +9243,29 @@ fn oneof_pair_disjoint(left: &Value, right: &Value) -> bool {
         if !right_required.contains(field) {
             continue;
         }
+        // Required names are property keys, not pointer syntax: a name
+        // containing `/` or `~` must be escaped or the pointer resolves
+        // into a different node — an optional nested object could then
+        // "prove" a disjointness the real property's identical pins deny
+        // (round-16 review).
+        let pointer = format!("/properties/{}", encode_pointer_segment(field));
         let (Some(left_pins), Some(right_pins)) = (
-            left.pointer(&format!("/properties/{field}"))
-                .and_then(pinned_value_set),
-            right
-                .pointer(&format!("/properties/{field}"))
-                .and_then(pinned_value_set),
+            left.pointer(&pointer).and_then(pinned_value_set),
+            right.pointer(&pointer).and_then(pinned_value_set),
         ) else {
             continue;
         };
-        if left_pins
-            .iter()
-            .all(|candidate| !right_pins.contains(candidate))
-        {
+        // Pairwise exclusion is an affirmative proof, and JSON Schema
+        // equates `1` with `1.0` where serde_json's derived equality does
+        // not — a raw `contains` would call two semantically equivalent
+        // branches disjoint and authorize the exactly-one rewrite over a
+        // union that rejects every instance. Every cross-pair must prove
+        // disjoint; an undecidable comparison leaves the rewrite unproven.
+        if left_pins.iter().all(|candidate| {
+            right_pins
+                .iter()
+                .all(|pinned| pin_values_provably_disjoint(candidate, pinned))
+        }) {
             return true;
         }
     }
@@ -9262,7 +9350,7 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
     for _ in 0..2 {
         let document = parameters.clone();
         let mut candidates: Vec<String> = Vec::new();
-        collect_ref_inline_candidates(parameters, String::new(), &mut candidates);
+        collect_ref_inline_candidates(parameters, String::new(), false, &mut candidates);
         let mut inlined_bytes = 0usize;
         for path in candidates {
             let Some(node) = parameters.pointer_mut(&path) else {
@@ -9321,9 +9409,17 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
 /// visits schema positions only (property values, `$defs` entries,
 /// `anyOf`/`oneOf`/`allOf` branches, object-form `additionalProperties`,
 /// `items`), matching [`strip_mfjs_advisory_keywords`]; instance-data values
-/// are never visited. The document root is skipped —
-/// [`inline_internal_kimi_root_ref`] owns that position.
-fn collect_ref_inline_candidates(value: &Value, path: String, candidates: &mut Vec<String>) {
+/// are never visited. Position-aware like that strip and the depth guard
+/// (round-16 review): the four instance-data keys skip only at schema
+/// positions, so a property literally named `default` carrying the Pydantic
+/// `{$ref, default}` shape is collected like any other. The document root is
+/// skipped — [`inline_internal_kimi_root_ref`] owns that position.
+fn collect_ref_inline_candidates(
+    value: &Value,
+    path: String,
+    in_name_map: bool,
+    candidates: &mut Vec<String>,
+) {
     const CARRIED_KEYS: &[&str] = &["default", "enum", "const", "description"];
     let Some(obj) = value.as_object() else {
         return;
@@ -9337,17 +9433,24 @@ fn collect_ref_inline_candidates(value: &Value, path: String, candidates: &mut V
         candidates.push(path.clone());
     }
     for (key, child) in obj {
-        if matches!(key.as_str(), "default" | "enum" | "const" | "examples") {
+        let child_in_name_map = !in_name_map && is_schema_name_map_keyword(key);
+        if !in_name_map
+            && !child_in_name_map
+            && matches!(key.as_str(), "default" | "enum" | "const" | "examples")
+        {
             continue;
         }
         let child_path = format!("{path}/{}", encode_pointer_segment(key));
         match child {
-            Value::Object(_) => collect_ref_inline_candidates(child, child_path, candidates),
+            Value::Object(_) => {
+                collect_ref_inline_candidates(child, child_path, child_in_name_map, candidates)
+            }
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
                     collect_ref_inline_candidates(
                         item,
                         format!("{child_path}/{index}"),
+                        child_in_name_map,
                         candidates,
                     );
                 }
@@ -9516,7 +9619,15 @@ fn normalize_kimi_compatibility(
         // mutually exclusive the exactly-one and at-least-one readings
         // coincide and `anyOf` is the exact spelling (GitHub-style oneOf
         // command objects, zod discriminated unions). Unprovable pairs keep
-        // the fail-closed rejection.
+        // the fail-closed rejection. The rewrite is only sound when `oneOf`
+        // is the node's SOLE union: an existing `anyOf` (a sibling union, or
+        // the array-form `type` expansion that landed above) carries its own
+        // constraint set, and the conjunction anyOf ∧ exactly-one(oneOf) has
+        // no exact flat spelling — overwriting the sibling would silently
+        // delete that conjunct and widen the contract (round-16 review).
+        if obj.contains_key("anyOf") {
+            return Err(KimiParameterSchemaError::ConflictingNestedUnion);
+        }
         let exact_any_of = obj
             .get("oneOf")
             .and_then(Value::as_array)
@@ -9767,6 +9878,7 @@ fn fold_typed_parent_union(obj: &mut Map<String, Value>) -> Option<()> {
         .filter(|(key, _)| FOLDABLE_SIBLINGS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
+    let parent_excludes_null = schema_provably_excludes_null(obj);
     let branches = obj.get("anyOf")?.as_array()?.clone();
     let mut kept: Vec<Value> = Vec::with_capacity(branches.len());
     for branch in branches {
@@ -9802,6 +9914,15 @@ fn fold_typed_parent_union(obj: &mut Map<String, Value>) -> Option<()> {
         let mut merged = merge_schema_intersection(parent_constraints.clone(), branch_obj)?;
         if !merged.contains_key("type") {
             merged.insert("type".to_string(), Value::String("object".to_string()));
+        }
+        // The parent's declared type is part of the same-instance
+        // intersection even though its object constraints are folded
+        // separately: a parent type that provably excludes null strips a
+        // surviving branch's lone `nullable: true`, or the folded form
+        // would admit a null the original composition rejected (round-16
+        // review).
+        if parent_excludes_null && merged.get("nullable") == Some(&Value::Bool(true)) {
+            merged.remove("nullable");
         }
         kept.push(Value::Object(merged));
     }
@@ -16273,6 +16394,234 @@ mod round14_exact_form_pins {
         assert_eq!(
             sanitize_err(&mut schema),
             KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn oneof_rewrite_never_discards_a_sibling_any_of_conjunction() {
+        // `{anyOf: A, oneOf: B}` means A AND exactly-one(B). The disjointness
+        // proof only judges B, so landing the rewrite over the sibling
+        // `anyOf` would delete that conjunct — the original schema's
+        // intersection with `{b: 1}` is empty, and the overwritten form
+        // would admit it.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {
+                "anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}},
+                        "required": ["a"], "additionalProperties": false},
+                    {"type": "object", "properties": {"a": {"type": "integer"}},
+                        "required": ["a"], "additionalProperties": false}
+                ],
+                "oneOf": [
+                    {"type": "object", "properties": {"b": {"const": 1}},
+                        "required": ["b"], "additionalProperties": false},
+                    {"type": "object", "properties": {"b": {"const": 2}},
+                        "required": ["b"], "additionalProperties": false}
+                ]
+            }},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn type_array_beside_disjoint_oneof_declines_instead_of_overwriting() {
+        // The array-form `type` expands to `anyOf` first; the oneOf rewrite
+        // must decline on that sibling rather than replace the expansion.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {
+                "type": ["object", "string"],
+                "oneOf": [
+                    {"type": "object", "properties": {"b": {"const": 1}},
+                        "required": ["b"], "additionalProperties": false},
+                    {"type": "object", "properties": {"b": {"const": 2}},
+                        "required": ["b"], "additionalProperties": false}
+                ]
+            }},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn numeric_pin_representations_do_not_prove_disjoint_branches() {
+        // JSON Schema equates `1` and `1.0`; serde_json's derived equality
+        // does not. `{"kind": 1}` matches BOTH branches, so the original
+        // exactly-one union admits nothing here and the rewrite must stay
+        // fail-closed instead of trusting `Vec::contains`.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {"oneOf": [
+                {"type": "object", "properties": {"kind": {"type": "number", "const": 1}},
+                    "required": ["kind"], "additionalProperties": false},
+                {"type": "object", "properties": {"kind": {"type": "number", "const": 1.0}},
+                    "required": ["kind"], "additionalProperties": false}
+            ]}},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn pointer_escaped_required_names_cannot_prove_disjoint_branches() {
+        // A required name containing `/` is one literal property key, but a
+        // raw JSON Pointer `/properties/kind/properties/tag` resolves into
+        // the OPTIONAL `kind` object's `tag` — the decoy's disjoint enum
+        // pins would fake the proof while the real property's pins are
+        // identical, so `{"kind/properties/tag": "x"}` (admitted by both
+        // branches, rejected by exactly-one) would ship admitted.
+        let branch = |tag: &str| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind/properties/tag": {"type": "string"},
+                    "kind": {"type": "object", "properties": {"tag": {"enum": [tag]}}}
+                },
+                "required": ["kind/properties/tag"],
+                "additionalProperties": false
+            })
+        };
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {"oneOf": [branch("a"), branch("b")]}},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn one_sided_nullable_does_not_survive_the_exact_intersection() {
+        // `nullable` is the null-admission constraint on the lanes that
+        // support it, not an annotation: the exact intersection of a schema
+        // that admits null with one that provably excludes it admits no
+        // null. Dropping the lone `nullable: true` is exact; keeping it
+        // would let the model pass `null` where the original composition
+        // rejected it.
+        let root = |property: Value| {
+            json!({
+                "type": "object",
+                "properties": {"v": property},
+                "required": ["v"]
+            })
+        };
+        let mut outer_only = root(json!({
+            "type": "string",
+            "nullable": true,
+            "anyOf": [{"type": "string", "enum": ["a"]}]
+        }));
+        let output = sanitize_ok(&mut outer_only);
+        assert_eq!(
+            output["properties"]["v"],
+            json!({"type": "string", "enum": ["a"]}),
+            "the exact intersection keeps the pin and drops the null admission",
+        );
+
+        let mut inner_only = root(json!({
+            "type": "number",
+            "anyOf": [{"type": "integer", "nullable": true}]
+        }));
+        let output = sanitize_ok(&mut inner_only);
+        assert_eq!(output["properties"]["v"].get("nullable"), None);
+
+        let mut over_type = root(json!({
+            "type": "number",
+            "nullable": true,
+            "anyOf": [{"type": "integer"}]
+        }));
+        let output = sanitize_ok(&mut over_type);
+        assert_eq!(output["properties"]["v"], json!({"type": "integer"}));
+    }
+
+    #[test]
+    fn typed_parent_fold_strips_null_admission_the_parent_type_excludes() {
+        // The parent's `type: "object"` excludes null outright; a surviving
+        // branch's own `nullable: true` must not ship on the folded form.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "anyOf": [{
+                    "type": "object", "nullable": true,
+                    "properties": {"b": {"type": "string"}}
+                }]
+            }},
+            "required": ["v"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(output["properties"]["v"].get("nullable"), None);
+    }
+
+    #[test]
+    fn structural_depth_guard_counts_schemas_under_reserved_property_names() {
+        // The guard walks the document by KEY NAME; a property literally
+        // named `enum` holds a schema, not instance data, so its subtree
+        // must count toward structural depth exactly like any other
+        // property (the instance walks still visit it as schemas).
+        let chain = |levels: usize, leaf_name: &str| {
+            let mut node = json!({"type": "string"});
+            for _ in 0..levels {
+                node = json!({"type": "object", "properties": {leaf_name: node}});
+            }
+            node
+        };
+        // Over the limit under a reserved name: the subtree is schema and
+        // must count.
+        let mut deep = json!({
+            "type": "object",
+            "properties": {"enum": chain(80, "n")},
+            "required": ["enum"]
+        });
+        assert!(
+            !schema_within_structural_depth_limit(&deep),
+            "80 levels under a property named `enum` must count",
+        );
+        // Control: the same shape under a neutral name is over the limit for
+        // the same reason — proving the reserved name was not what made the
+        // first assertion pass.
+        deep["properties"] = json!({"neutral": chain(80, "n")});
+        assert!(!schema_within_structural_depth_limit(&deep));
+        // Instance data at a real instance-data position stays exempt: a
+        // deep `default` payload is a bounded literal, not schema recursion.
+        let mut payload = json!({"leaf": true});
+        for _ in 0..80 {
+            payload = json!({"nested": payload});
+        }
+        let shallow_schema = json!({"type": "object", "default": payload});
+        assert!(schema_within_structural_depth_limit(&shallow_schema));
+    }
+
+    #[test]
+    fn ref_inline_walks_a_property_named_default() {
+        // The walker's own contract is position-based: property VALUES are
+        // schemas regardless of the property's NAME. A Pydantic-style
+        // `{$ref, default}` on a field named `default` must inline exactly
+        // like the same shape on any other name, or the ref-sibling
+        // whitelist drops the whole tool.
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {"Color": {"enum": ["red", "green"], "type": "string"}},
+            "properties": {"default": {"$ref": "#/$defs/Color", "default": "red"}},
+            "required": ["default"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["default"],
+            json!({"enum": ["red", "green"], "type": "string", "default": "red"}),
         );
     }
 
