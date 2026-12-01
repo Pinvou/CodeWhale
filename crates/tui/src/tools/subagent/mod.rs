@@ -13843,6 +13843,28 @@ async fn run_subagent(
         );
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         for (tool_id, tool_name, tool_input) in tool_uses {
+            // The engine's object gate covers the parent turn loop, but this
+            // blocking child loop executes tool_use blocks straight from the
+            // parsed response. A Moonshot malformed/non-object argument
+            // payload therefore arrives here as the malformed-arguments
+            // sentinel `{"raw_arguments": ...}` — a structurally valid JSON
+            // OBJECT, which a schema-permissive tool would otherwise accept
+            // where base's non-object fallback input was invalid for any
+            // object schema. Produce the same per-tool malformed receipt the
+            // engine produces instead of executing the sentinel (round-14
+            // review; the streaming path already refuses via its own gate).
+            if let Some(receipt) = (request_route.provider == crate::config::ApiProvider::Moonshot)
+                .then(|| moonshot_sentinel_input_receipt(&tool_input))
+                .flatten()
+            {
+                tool_results.push(ContentBlock::ToolResult {
+                    tool_use_id: tool_id,
+                    content: ToolResult::error(receipt).content,
+                    is_error: None,
+                    content_blocks: None,
+                });
+                continue;
+            }
             let activity_tool_name = canonical_action_alias(&tool_name, &tool_input).to_string();
             let tool_display_name = subagent_progress_tool_display_name(&activity_tool_name);
             record_agent_progress(
@@ -15779,6 +15801,25 @@ fn worker_status_from_subagent_result(result: &SubAgentResult) -> AgentWorkerSta
     } else {
         worker_status_from_subagent_status(&result.status)
     }
+}
+
+/// The malformed-arguments sentinel check for the blocking subagent loop:
+/// `Some(receipt)` when the input is the single-key `{"raw_arguments": …}`
+/// object the Moonshot object gate stores for malformed/non-object payloads,
+/// `None` for every real input. On a Moonshot route the sentinel must never
+/// reach a handler — it is a structurally valid JSON object, so a
+/// schema-permissive tool would execute it where base's non-object fallback
+/// input was invalid for any object schema (round-14 review).
+pub(crate) fn moonshot_sentinel_input_receipt(input: &Value) -> Option<String> {
+    let buffer = input
+        .as_object()
+        .filter(|entry| entry.len() == 1 && entry.contains_key("raw_arguments"))?
+        .get("raw_arguments")?
+        .as_str()?;
+    Some(format!(
+        "Error: malformed tool arguments from model: expected a JSON object, got {}",
+        crate::core::engine::bounded_raw_arguments_excerpt(buffer)
+    ))
 }
 
 pub(crate) fn subagent_progress_tool_display_name(name: &str) -> &str {
@@ -18311,3 +18352,43 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::kimi_general_child_request_tools_fixture;
+
+#[cfg(test)]
+mod sentinel_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn moonshot_sentinel_input_receipt_flags_only_the_sentinel_shape() {
+        // The blocking gate stores the payload as a STRING
+        // (`malformed_tool_arguments_input(buffer)`), so every real sentinel
+        // carries a string value.
+        for payload in [
+            serde_json::json!({"raw_arguments": "{\"a\":1"}),
+            serde_json::json!({"raw_arguments": "[]"}),
+            serde_json::json!({"raw_arguments": ""}),
+        ] {
+            let receipt = moonshot_sentinel_input_receipt(&payload)
+                .expect("the sentinel shape must produce a receipt");
+            assert!(
+                receipt.contains("malformed tool arguments from model"),
+                "{receipt}"
+            );
+        }
+
+        // Real inputs never produce a receipt: multi-key objects, a
+        // legitimate single-key object, non-objects, a schema-permissive
+        // payload an all-optional MCP tool would accept.
+        for payload in [
+            serde_json::json!({"path": "a.txt"}),
+            serde_json::json!({"raw_arguments": "x", "other": 1}),
+            serde_json::json!("text"),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                moonshot_sentinel_input_receipt(&payload).is_none(),
+                "real input must execute: {payload}"
+            );
+        }
+    }
+}

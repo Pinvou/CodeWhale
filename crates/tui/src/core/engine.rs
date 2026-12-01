@@ -9744,6 +9744,7 @@ mod idle_shutdown;
 mod run_completion;
 pub use run_completion::EngineRunCompletion;
 pub mod preview;
+pub(crate) use self::dispatch::bounded_raw_arguments_excerpt;
 pub(crate) use self::handle::ApprovalAckUnknownError;
 use crate::compaction::estimate_input_tokens_conservative;
 #[cfg(test)]
