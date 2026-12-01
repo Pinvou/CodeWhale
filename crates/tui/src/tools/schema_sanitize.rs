@@ -16274,6 +16274,21 @@ mod round14_exact_form_pins {
     }
 
     #[test]
+    fn dependent_keyword_scan_treats_examples_as_instance_data() {
+        // The early dependent-keyword scan owns the same instance-data rule
+        // as the shared walks: a literal key inside an `examples` payload is
+        // data the tool can receive, not a schema-level dependency.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"x": {"type": "string",
+                "examples": [{"dependentRequired": {"a": ["b"]}}]}},
+            "required": ["x"]
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("a dependent keyword inside an examples payload is instance data");
+    }
+
+    #[test]
     fn draft07_dependencies_keep_their_same_instance_context() {
         let mut schema = json!({
             "type": "object",
