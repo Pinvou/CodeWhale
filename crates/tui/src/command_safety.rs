@@ -1315,7 +1315,16 @@ fn is_agent_readonly_git_worktree(args: &[String]) -> bool {
 }
 
 fn is_agent_readonly_find(tokens: &[String]) -> bool {
-    const MUTATING_PRIMARIES: &[&str] = &[
+    // `-files0-from` is not a mutation, but it is the out-of-tree read shape
+    // this list exists to refuse: GNU findutils 4.9 takes the paths find
+    // walks from the FILE's contents, so the file names arbitrary absolute
+    // paths that find stats and reports — an outside-name disclosure whose
+    // reach the operand gate cannot judge (it judges the FILE operand, not
+    // the paths its contents carry), and a bare-name pin would be false
+    // security given the attached spelling. Refused alongside the mutation
+    // list; `find -L`/`-follow`'s filename listing stays the disclosed
+    // residual it already is.
+    const OUT_OF_TREE_PRIMARIES: &[&str] = &[
         "-delete",
         "-exec",
         "-execdir",
@@ -1326,11 +1335,11 @@ fn is_agent_readonly_find(tokens: &[String]) -> bool {
         "-fprint",
         "-fprint0",
         "-truncate",
+        "-files0-from",
     ];
-    tokens
-        .iter()
-        .skip(1)
-        .all(|token| !MUTATING_PRIMARIES.contains(&token.as_str()))
+    tokens.iter().skip(1).all(|token| {
+        !token.starts_with("-files0-from=") && !OUT_OF_TREE_PRIMARIES.contains(&token.as_str())
+    })
 }
 
 fn is_agent_readonly_sed(tokens: &[String]) -> bool {
@@ -4071,6 +4080,32 @@ mod tests {
             assert!(
                 !command_reaches_network_readonly(command),
                 "{command} is local work and must not be recognized as network reach"
+            );
+        }
+    }
+
+    /// GNU findutils 4.9's `-files0-from` takes the paths find walks from
+    /// the FILE's contents, so the file names arbitrary absolute paths find
+    /// stats and reports — an outside-name read whose reach the operand
+    /// gate cannot judge (it judges the FILE operand, not its contents).
+    /// Both the bare and attached spellings refuse with the mutating
+    /// primaries; ordinary find probes stay admitted.
+    #[test]
+    fn agent_readonly_shell_rejects_the_find_files0_from_read_broadener() {
+        for command in [
+            "find . -files0-from list.txt",
+            "find -files0-from=list.txt .",
+            "find . -name x -files0-from list.txt",
+        ] {
+            assert!(
+                !is_agent_readonly_shell_command(command),
+                "{command} must refuse: the read-broadener names paths the gate cannot judge"
+            );
+        }
+        for command in ["find . -name '*.rs'", "find . -maxdepth 2 -type f"] {
+            assert!(
+                is_agent_readonly_shell_command(command),
+                "{command} is an ordinary find probe and stays admitted"
             );
         }
     }
