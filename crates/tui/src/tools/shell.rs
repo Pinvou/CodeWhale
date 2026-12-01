@@ -2958,6 +2958,19 @@ impl ShellManager {
                 if let Some(reason) = readonly_compound_refused_by_shell_kind(kind, command) {
                     return Err(anyhow!("{reason}"));
                 }
+                // The compound lane executes the `$SHELL` binary itself, and
+                // the lane's own program rules distrust workspace binaries
+                // (the direct lane resolves programs through the sanitized
+                // PATH): a script planted inside the workspace — or a
+                // workspace entry a raw-PATH `$SHELL` spelling reaches first
+                // at dispatcher detection — would run as THE compound shell
+                // for every admitted probe, with the read-only child's whole
+                // environment behind it.
+                if readonly_compound_shell_inside_roots(kind, roots) {
+                    return Err(anyhow!(
+                        "the read-only compound shell resolves inside the workspace, so no admitted compound may run through it; point $SHELL at an installed shell outside the workspace"
+                    ));
+                }
                 let hardened = harden_readonly_shell_git_stages(command)?;
                 let shell_bound = readonly_shell_bound_command(kind, &hardened);
                 CommandSpec::shell(
@@ -5048,6 +5061,36 @@ fn shell_binary_speaks_pipefail(kind: &crate::shell_dispatcher::ShellKind) -> bo
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     matches!(binary, "bash" | "zsh" | "ksh" | "ksh93" | "mksh")
+}
+
+/// Whether the read-only compound lane's resolved shell binary lives
+/// inside the declared workspace roots. Only the `Custom` kind carries an
+/// attacker-influenceable path — Unix `$SHELL`, taken verbatim when
+/// absolute and resolved through the RAW operator PATH when a bare
+/// spelling — while the `Sh` fallback and the Windows kinds are system
+/// defaults. The lane's own program rules distrust workspace binaries
+/// (the direct lane resolves programs through the sanitized PATH), but
+/// the compound lane would execute that binary as THE shell for every
+/// admitted probe: a script planted inside the workspace, or a workspace
+/// PATH entry a hostile `$SHELL` spelling reaches first, runs with the
+/// read-only child's whole environment (live-proven through the real
+/// tool entry: marker written outside the workspace, outside content
+/// returned in the tool output). A binary that does not resolve, or a
+/// root set that cannot canonicalize, is not this wall's verdict — the
+/// spawn fails honestly on its own.
+fn readonly_compound_shell_inside_roots(
+    kind: &crate::shell_dispatcher::ShellKind,
+    roots: &[PathBuf],
+) -> bool {
+    let crate::shell_dispatcher::ShellKind::Custom { binary, .. } = kind else {
+        return false;
+    };
+    let Ok(resolved) = std::path::Path::new(binary).canonicalize() else {
+        return false;
+    };
+    canonical_readonly_roots(roots)
+        .map(|canonical| canonical.iter().any(|root| resolved.starts_with(root)))
+        .unwrap_or(false)
 }
 
 fn enforce_readonly_github_network_policy(
