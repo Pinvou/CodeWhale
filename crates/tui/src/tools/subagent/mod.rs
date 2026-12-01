@@ -13845,18 +13845,34 @@ async fn run_subagent(
         for (tool_id, tool_name, tool_input) in tool_uses {
             // The engine's object gate covers the parent turn loop, but this
             // blocking child loop executes tool_use blocks straight from the
-            // parsed response. A Moonshot malformed/non-object argument
-            // payload therefore arrives here as the malformed-arguments
-            // sentinel `{"raw_arguments": ...}` — a structurally valid JSON
-            // OBJECT, which a schema-permissive tool would otherwise accept
-            // where base's non-object fallback input was invalid for any
-            // object schema. Produce the same per-tool malformed receipt the
-            // engine produces instead of executing the sentinel (round-14
-            // review; the streaming path already refuses via its own gate).
-            if let Some(receipt) = (request_route.provider == crate::config::ApiProvider::Moonshot)
-                .then(|| moonshot_sentinel_input_receipt(&tool_input))
-                .flatten()
+            // blocking decoder. A Moonshot malformed/non-object argument
+            // payload arrives here as the malformed-arguments sentinel
+            // `{"raw_arguments": ...}` — a structurally valid JSON OBJECT,
+            // which a schema-permissive tool would otherwise accept where
+            // base's non-object fallback input was invalid for any object
+            // schema. Refusal is decided by the decoder's RECORDED
+            // provenance, never by the argument shape: a legitimate call
+            // whose arguments merely look like the sentinel (a third-party
+            // tool can declare exactly that schema) must reach its handler
+            // (round-14 review; round-16 review replaced the shape gate).
+            if let Some(core_message) = response
+                .malformed_tool_arguments
+                .as_ref()
+                .and_then(|receipts| receipts.get(&tool_id))
             {
+                let receipt =
+                    format!("Error: Invalid input for tool '{tool_name}': {core_message}");
+                record_agent_progress(
+                    runtime,
+                    &agent_id,
+                    AgentProgressEventMeta::new(AgentWorkerStatus::RunningTool)
+                        .with_step(steps)
+                        .with_tool(tool_name.clone()),
+                    format!(
+                        "{}: tool '{tool_name}' received malformed arguments",
+                        format_step_counter(steps, max_steps)
+                    ),
+                );
                 tool_results.push(ContentBlock::ToolResult {
                     tool_use_id: tool_id,
                     content: ToolResult::error(receipt).content,
@@ -15801,32 +15817,6 @@ fn worker_status_from_subagent_result(result: &SubAgentResult) -> AgentWorkerSta
     } else {
         worker_status_from_subagent_status(&result.status)
     }
-}
-
-/// The malformed-arguments sentinel check for the blocking subagent loop:
-/// `Some(receipt)` when the input is the single-key `{"raw_arguments": …}`
-/// object the Moonshot object gate stores for malformed/non-object payloads.
-/// On a Moonshot route the sentinel must never reach a handler — it is a
-/// structurally valid JSON object, so a schema-permissive tool would execute
-/// it where base's non-object fallback input was invalid for any object
-/// schema (round-14 review). The check is SHAPE-ONLY and strictly wider than
-/// the parent engine's gate: a real Moonshot-lane call of exactly
-/// `{"raw_arguments": "<string>"}` is refused here while the parent executes
-/// it — `ContentBlock::ToolUse` carries no parse-error provenance, so shape
-/// is the only signal without extra plumbing, and no in-tree tool declares a
-/// `raw_arguments` parameter (a third-party MCP tool could; its single-key
-/// string calls on this route get the malformed receipt instead of
-/// executing, round-15 review).
-pub(crate) fn moonshot_sentinel_input_receipt(input: &Value) -> Option<String> {
-    let buffer = input
-        .as_object()
-        .filter(|entry| entry.len() == 1 && entry.contains_key("raw_arguments"))?
-        .get("raw_arguments")?
-        .as_str()?;
-    Some(format!(
-        "Error: malformed tool arguments from model: expected a JSON object, got {}",
-        crate::core::engine::bounded_raw_arguments_excerpt(buffer)
-    ))
 }
 
 pub(crate) fn subagent_progress_tool_display_name(name: &str) -> &str {
@@ -18359,43 +18349,3 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::kimi_general_child_request_tools_fixture;
-
-#[cfg(test)]
-mod sentinel_receipt_tests {
-    use super::*;
-
-    #[test]
-    fn moonshot_sentinel_input_receipt_flags_only_the_sentinel_shape() {
-        // The blocking gate stores the payload as a STRING
-        // (`malformed_tool_arguments_input(buffer)`), so every real sentinel
-        // carries a string value.
-        for payload in [
-            serde_json::json!({"raw_arguments": "{\"a\":1"}),
-            serde_json::json!({"raw_arguments": "[]"}),
-            serde_json::json!({"raw_arguments": ""}),
-        ] {
-            let receipt = moonshot_sentinel_input_receipt(&payload)
-                .expect("the sentinel shape must produce a receipt");
-            assert!(
-                receipt.contains("malformed tool arguments from model"),
-                "{receipt}"
-            );
-        }
-
-        // Real inputs never produce a receipt: multi-key objects, a
-        // legitimate single-key object, non-objects, a schema-permissive
-        // payload an all-optional MCP tool would accept.
-        for payload in [
-            serde_json::json!({"path": "a.txt"}),
-            serde_json::json!({"raw_arguments": "x", "other": 1}),
-            serde_json::json!("text"),
-            serde_json::json!([]),
-            serde_json::json!({}),
-        ] {
-            assert!(
-                moonshot_sentinel_input_receipt(&payload).is_none(),
-                "real input must execute: {payload}"
-            );
-        }
-    }
-}

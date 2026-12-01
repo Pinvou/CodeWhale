@@ -6754,6 +6754,7 @@ mod tests {
         crate::llm_response_cache::response_cache().put(
             cache_key,
             MessageResponse {
+                malformed_tool_arguments: None,
                 id: "cached-sentinel-must-survive".to_string(),
                 r#type: "message".to_string(),
                 role: "assistant".to_string(),

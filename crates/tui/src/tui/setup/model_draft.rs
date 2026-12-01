@@ -204,6 +204,7 @@ mod tests {
 
     fn text_response(text: &str) -> MessageResponse {
         MessageResponse {
+            malformed_tool_arguments: None,
             id: "draft_msg".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),

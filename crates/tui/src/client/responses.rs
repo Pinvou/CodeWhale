@@ -319,6 +319,7 @@ impl DeepSeekClient {
             // Emit synthetic MessageStart.
             yield Ok(StreamEvent::MessageStart {
                 message: MessageResponse {
+                    malformed_tool_arguments: None,
                     id: String::new(),
                     r#type: "message".to_string(),
                     role: "assistant".to_string(),
@@ -683,6 +684,7 @@ impl DeepSeekClient {
         let mut stream = self.handle_responses_stream(prepared).await?;
 
         let mut response = MessageResponse {
+            malformed_tool_arguments: None,
             id: String::new(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),

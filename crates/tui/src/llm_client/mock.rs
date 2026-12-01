@@ -351,6 +351,7 @@ fn synthesize_message_response(turn: CannedTurn, model: &str) -> MessageResponse
     }
 
     MessageResponse {
+        malformed_tool_arguments: None,
         id: "mock_msg".to_string(),
         r#type: "message".to_string(),
         role: "assistant".to_string(),
@@ -380,6 +381,7 @@ pub mod canned {
     pub fn message_start(id: &str) -> StreamEvent {
         StreamEvent::MessageStart {
             message: MessageResponse {
+                malformed_tool_arguments: None,
                 id: id.to_string(),
                 r#type: "message".to_string(),
                 role: "assistant".to_string(),
@@ -607,6 +609,7 @@ mod tests {
     async fn create_message_uses_canned_message_response_first() {
         let mock = MockLlmClient::new(vec![canned::simple_text_turn("from stream")]);
         mock.push_message_response(MessageResponse {
+            malformed_tool_arguments: None,
             id: "preset".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),

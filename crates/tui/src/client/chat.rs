@@ -2611,6 +2611,7 @@ impl DeepSeekClient {
             // Emit a synthetic MessageStart
             yield Ok(StreamEvent::MessageStart {
                 message: MessageResponse {
+                    malformed_tool_arguments: None,
                     id: String::new(),
                     r#type: "message".to_string(),
                     role: "assistant".to_string(),
@@ -5565,6 +5566,11 @@ fn parse_chat_message_for_route_with_owners(
     // the diagnostic stays one bounded warn (mirrors the replay warn and the
     // malformed-arguments sentinel philosophy).
     let mut unowned_response_tools = 0usize;
+    // Per-tool-use provenance for every malformed-arguments sentinel minted
+    // below; shipped on the response so the blocking executor refuses by
+    // recorded fact rather than argument shape (round-16 review).
+    let mut malformed_tool_arguments: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (call_index, call) in tool_calls.iter().enumerate() {
             // The streaming twin already gives an id-less call a
@@ -5591,12 +5597,34 @@ fn parse_chat_message_for_route_with_owners(
                 // way the early `?` did: keep the call with the shared
                 // malformed-arguments sentinel so the per-tool error path can
                 // surface it and the model can recover (review 4689524205).
+                // The sentinel is recorded OUT-OF-BAND per tool_use id: any
+                // in-band marker the decoder can mint, a legitimate model
+                // call can emit identically, so the blocking executor (the
+                // subagent child loop) must consult this map instead of
+                // guessing from the argument shape (round-16 review).
                 match serde_json::from_str::<Value>(raw) {
                     Ok(value) if value.is_object() => value,
                     Ok(value) => {
-                        crate::core::engine::malformed_tool_arguments_sentinel(&value.to_string())
+                        let encoded = value.to_string();
+                        malformed_tool_arguments.insert(
+                            id.clone(),
+                            format!(
+                                "malformed tool arguments from model: expected a JSON object, got {}",
+                                crate::core::engine::bounded_raw_arguments_excerpt(&encoded)
+                            ),
+                        );
+                        crate::core::engine::malformed_tool_arguments_sentinel(&encoded)
                     }
-                    Err(_) => crate::core::engine::malformed_tool_arguments_sentinel(raw),
+                    Err(_) => {
+                        malformed_tool_arguments.insert(
+                            id.clone(),
+                            format!(
+                                "malformed tool arguments from model: expected a JSON object, got {}",
+                                crate::core::engine::bounded_raw_arguments_excerpt(raw)
+                            ),
+                        );
+                        crate::core::engine::malformed_tool_arguments_sentinel(raw)
+                    }
                 }
             } else {
                 function
@@ -5670,6 +5698,8 @@ fn parse_chat_message_for_route_with_owners(
     let usage = parse_usage(payload.get("usage"));
 
     Ok(MessageResponse {
+        malformed_tool_arguments: (!malformed_tool_arguments.is_empty())
+            .then_some(malformed_tool_arguments),
         id,
         r#type: "message".to_string(),
         role: "assistant".to_string(),
@@ -11668,6 +11698,7 @@ mod alias_thinking_detection_tests {
     fn moonshot_cached_response_unowned_tool_count_matches_the_parse_path() {
         let owners = std::collections::HashMap::from([("probe".to_string(), "probe".to_string())]);
         let response_with = |names: &[&str]| crate::models::MessageResponse {
+            malformed_tool_arguments: None,
             id: "chatcmpl-cache".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),
@@ -11762,6 +11793,7 @@ mod alias_thinking_detection_tests {
             &wire_body,
         );
         let cached = crate::models::MessageResponse {
+            malformed_tool_arguments: None,
             id: "chatcmpl-cache-hit".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),
@@ -11857,6 +11889,7 @@ mod alias_thinking_detection_tests {
         // name was replaced with the registry owner, the unowned call kept
         // its raw wire spelling.
         let cached = crate::models::MessageResponse {
+            malformed_tool_arguments: None,
             id: "chatcmpl-cache-minted".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),

@@ -85,6 +85,16 @@ pub struct MessageResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerInfo>,
     pub usage: Usage,
+    /// Blocking-decoder provenance for the malformed-arguments sentinel:
+    /// tool_use id → the bounded core message recorded when the decoder
+    /// minted the sentinel for that call. Out-of-band by design — any
+    /// in-band JSON marker the decoder can mint, a legitimate model call
+    /// can emit identically, so shape can never be the signal (round-16
+    /// review). Serialized so the response cache replays the provenance
+    /// with the sentinel; absent on streaming responses, whose provenance
+    /// is the engine's own per-block parse-error flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_tool_arguments: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// True when the provider ended generation because its output allowance was
