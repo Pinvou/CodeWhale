@@ -275,6 +275,14 @@ impl ToolRegistry {
                 if evidence_only {
                     project_readonly_evidence_schema(tool.name(), &mut schema);
                 }
+                // The depth gate is measured on the RAW declared schema,
+                // matching the sanitizer's own entry guard. Note the
+                // boundary: a bare object at exactly the depth limit gains
+                // `properties` during sanitize, so the post-sanitize
+                // document can sit one level deeper and fail the
+                // request-time budgets on the Moonshot lane — a receipted
+                // per-tool drop, never a silent shape change (round-16
+                // review).
                 if tool.strict() != Some(false)
                     && crate::tools::schema_sanitize::schema_within_structural_depth_limit(&schema)
                 {
@@ -1668,7 +1676,7 @@ mod raw_budget_tests {
         let error = crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
             &schema,
         )
-        .expect_err("the 501-branch union under properties.enum must be                      seen by the gate's map-value dispatch");
+        .expect_err("the 501-branch union under properties.enum must be seen by the gate's map-value dispatch");
         assert_eq!(
             error,
             crate::tools::schema_sanitize::KimiParameterSchemaError::ResourceLimitExceeded

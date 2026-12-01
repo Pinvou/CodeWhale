@@ -109,6 +109,12 @@ pub const DEFAULT_ARCEE_BASE_URL: &str = "https://api.arcee.ai/api/v1";
 pub const DEFAULT_MOONSHOT_MODEL: &str = "kimi-k2.7-code";
 /// Moonshot's direct pay-as-you-go K3 wire model id.
 pub const MOONSHOT_KIMI_K3_MODEL: &str = "kimi-k3";
+/// Deliberately equal to [`DEFAULT_MOONSHOT_MODEL`] today: the alias
+/// migration (`kimi`/`kimi-k2`/`kimi-code` → the DEFAULT constant,
+/// explicit k2.7 spellings → this constant) exists so the default-model
+/// flip can land in the migration PR without dragging the explicit
+/// spellings with it. Keep them separate constants; the flip changes only
+/// the default.
 pub const MOONSHOT_KIMI_K2_7_CODE_MODEL: &str = "kimi-k2.7-code";
 pub const MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL: &str = "kimi-k2.7-code-highspeed";
 pub const MOONSHOT_KIMI_K2_6_MODEL: &str = "kimi-k2.6";

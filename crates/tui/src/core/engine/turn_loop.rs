@@ -4033,17 +4033,26 @@ impl Engine {
 
             let incomplete_stream_input =
                 tool.input_parse_error.as_deref() == Some(INCOMPLETE_STREAM_TOOL_INPUT_ERROR);
+            let mut parse_receipt_only = false;
             if blocked_error.is_none()
                 && let Some(error) = tool.input_parse_error.clone()
             {
                 blocked_error = Some(ToolError::invalid_input(error));
+                parse_receipt_only = true;
             }
             // Partial-feedback recovery: a call whose argument stream died
             // keeps the partial input it received, and the schema failure of
             // that input is what the model is told, so the ordinary
             // tool-feedback loop lets it redo the call; the stream error is
-            // surfaced once that loop ends. Known limits, recorded in the
-            // round-14/15 reviews: (1) `incomplete_stream_missing_field`
+            // surfaced once that loop ends. The schema-directed refinement
+            // below therefore runs only when the generic parse receipt is
+            // the current block: a higher-precedence receipt (tool-call
+            // budget exhausted, Plan mode) or a policy gate (deny-list,
+            // allow-list, host policy, caller) must keep its own truthful
+            // receipt instead of being overwritten by a "retry with field X"
+            // that would spend a model round on a call that cannot run
+            // (round-16 review). Known limits, recorded in the round-14/15
+            // reviews: (1) `incomplete_stream_missing_field`
             // resolves the schema through the pre-alias spelling, so a call
             // whose registered name only exists after `canonical_action_alias`
             // (the bash→exec_shell family) gets the generic incomplete-stream
@@ -4056,12 +4065,6 @@ impl Engine {
             // the base receipt text only — a trajectory pin distinguishing
             // the new missing-field arm from the generic arm is still a
             // follow-up.
-            if incomplete_stream_input
-                && let Some(error) =
-                    incomplete_stream_missing_field(tool_registry, &tool_name, &tool_input)
-            {
-                blocked_error = Some(error);
-            }
 
             // #3027: deny wins over allow — check the deny-list first so a
             // tool present in both lists is still blocked.
@@ -4086,6 +4089,17 @@ impl Engine {
                     "Tool '{tool_name}' does not allow caller '{}'",
                     caller_type_for_tool_use(tool_caller.as_ref())
                 )));
+            }
+
+            // The schema-directed refinement runs only against the generic
+            // parse receipt (see the note above): every policy gate keeps
+            // its own receipt.
+            if incomplete_stream_input
+                && parse_receipt_only
+                && let Some(error) =
+                    incomplete_stream_missing_field(tool_registry, &tool_name, &tool_input)
+            {
+                blocked_error = Some(error);
             }
 
             // Fail closed: a tool with no execution path — not MCP, not
@@ -6715,11 +6729,15 @@ impl Engine {
                 }
             }
         }
-        let stream_completed = saw_message_stop
-            && stream_error.is_none()
+        // The abnormal-termination guard both completions share; extracted
+        // beside the clean-shape core so the two conjunct lists cannot drift
+        // the way a duplicated inline copy would (round-16 review).
+        let no_abnormal_termination = stream_error.is_none()
             && !rate_limit_interrupted
             && pending_resume.is_none()
-            && !self.cancel_token.is_cancelled()
+            && !self.cancel_token.is_cancelled();
+        let stream_completed = saw_message_stop
+            && no_abnormal_termination
             && stream_stop_reason_allows_tool_execution(stop_reason.as_deref());
         // A clean output-limit stop deliberately keeps CLOSED tool calls
         // executable: the truncated-response ladder accepts complete calls
@@ -6730,10 +6748,7 @@ impl Engine {
         // The clean-shape core is the same predicate the ladder uses (see
         // `is_clean_output_limit_shape`), so the two sites cannot drift.
         let closed_tools_stay_valid = stream_completed
-            || (stream_error.is_none()
-                && !rate_limit_interrupted
-                && pending_resume.is_none()
-                && !self.cancel_token.is_cancelled()
+            || (no_abnormal_termination
                 && ((is_incomplete_stop_reason(stop_reason.as_deref())
                     && is_clean_output_limit_shape(
                         stop_reason.as_deref(),
@@ -7985,18 +8000,28 @@ fn resolve_tool_definition<'a>(
 /// have no in-tree provider or fixture, and the acceptance ladder must not
 /// admit spellings no provider has been shown to emit.
 fn stop_reason_is_output_limit(stop_reason: Option<&str>) -> bool {
+    // An `incomplete:`-prefixed spelling must classify like its bare form:
+    // the shared ladder predicate already strips that marker (models.rs),
+    // but a local-only miss let `incomplete:output_limit` fall through the
+    // allow predicate as fully complete — an explicitly marked incomplete
+    // response accepted as done (round-16 review).
+    let normalized = stop_reason
+        .map(|reason| {
+            reason
+                .trim()
+                .strip_prefix("incomplete:")
+                .unwrap_or_else(|| reason.trim())
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
     matches!(
-        stop_reason
-            .map(|reason| reason.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some(
-            "length"
-                | "max_tokens"
-                | "max_output_tokens"
-                | "model_length"
-                | "output_limit"
-                | "max_completion_tokens"
-        )
+        normalized.as_str(),
+        "length"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "model_length"
+            | "output_limit"
+            | "max_completion_tokens"
     )
 }
 
@@ -8028,8 +8053,16 @@ fn r10_superset_spellings_are_predicate_members() {
             stop_reason_is_output_limit(Some(&format!("  {shouted} "))),
             "{spelling} must survive case and padding normalization"
         );
+        let prefixed = format!("incomplete:{spelling}");
+        assert!(
+            stop_reason_is_output_limit(Some(&prefixed)),
+            "an explicitly incomplete spelling must classify like its bare              form instead of falling through the allow predicate"
+        );
     }
     assert!(!stop_reason_is_output_limit(Some("content_filter")));
+    assert!(!stop_reason_is_output_limit(Some(
+        "incomplete:content_filter"
+    )));
     assert!(!stop_reason_is_output_limit(None));
 }
 
