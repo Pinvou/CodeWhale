@@ -172,7 +172,12 @@ pub struct WorkerRuntimeProfile {
     /// never override one of these.
     ///
     /// A child can only ever *add* entries — `derive_child()` unions this list
-    /// the same way it unions `denied_tools`.
+    /// the same way it unions `denied_tools`. The two deliberate resets are the
+    /// ones `denied_tools` has: `inherit_disallowed_tools: false` at spawn
+    /// drops the inherited preference entries (posture-shaped rules stay, in
+    /// both ledgers, so their provenance stays with them), and
+    /// `seed_operator_denies` replaces both ledgers when a parent runtime is
+    /// constructed from the session's deny list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub explicit_denied_tools: Vec<String>,
     /// Whether `explicit_denied_tools` was persisted together with this
@@ -286,20 +291,6 @@ impl WorkerRuntimeProfile {
         }
     }
 
-    /// Derive a child profile from this (parent) profile and a `requested` child
-    /// profile. The result is the **intersection** of the two — it can never
-    /// grant the child something the parent lacks (#414 / #426 / #1186):
-    ///
-    /// - permissions are AND-ed,
-    /// - shell takes the more restrictive policy,
-    /// - an explicit parent tool set bounds the child's tool set,
-    /// - the spawn-depth budget decrements by one level and clamps to the ceiling,
-    /// - the tool deny-list is the **union** of the two — a child may add
-    ///   restrictions but never drop one an ancestor imposed (#4042).
-    ///
-    /// The child keeps its own requested role, model route, and
-    /// foreground/background preference (these don't grant capability), but its
-    /// provider falls back to the parent's when unset.
     /// Conservative migration for a preserved legacy record: schema-1
     /// persistence carried no explicit-origin field, so a saved profile
     /// whose `explicit_denied_tools` deserialized to the default empty set
@@ -347,6 +338,22 @@ impl WorkerRuntimeProfile {
         self.explicit_denied_tools = denies;
     }
 
+    /// Derive a child profile from this (parent) profile and a `requested` child
+    /// profile. The result is the **intersection** of the two — it can never
+    /// grant the child something the parent lacks (#414 / #426 / #1186):
+    ///
+    /// - permissions are AND-ed,
+    /// - shell takes the more restrictive policy,
+    /// - an explicit parent tool set bounds the child's tool set,
+    /// - the spawn-depth budget decrements by one level and clamps to the ceiling,
+    /// - the tool deny-list is the **union** of the two — a child may add
+    ///   restrictions but never drop one an ancestor imposed (#4042) — and
+    ///   the operator/caller subset (`explicit_denied_tools`) unions the
+    ///   same way.
+    ///
+    /// The child keeps its own requested role, model route, and
+    /// foreground/background preference (these don't grant capability), but its
+    /// provider falls back to the parent's when unset.
     #[must_use]
     pub fn derive_child(&self, requested: &WorkerRuntimeProfile) -> WorkerRuntimeProfile {
         let permissions = self.permissions.intersect(requested.permissions);
