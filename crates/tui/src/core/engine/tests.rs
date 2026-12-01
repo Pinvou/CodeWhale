@@ -7704,6 +7704,7 @@ async fn normal_repl_kernel_persists_across_user_turns() {
         ),
     ]));
     mock.push_message_response(MessageResponse {
+        malformed_tool_arguments: None,
         id: "kernel-child".to_string(),
         r#type: "message".to_string(),
         role: "assistant".to_string(),
@@ -11115,6 +11116,7 @@ async fn engine_cancellation_drops_active_injected_model_request() {
 
 fn guardian_fixture_response(text: &str) -> crate::models::MessageResponse {
     crate::models::MessageResponse {
+        malformed_tool_arguments: None,
         id: "guardian-fixture".to_string(),
         r#type: "message".to_string(),
         role: "assistant".to_string(),
