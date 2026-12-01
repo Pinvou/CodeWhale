@@ -686,13 +686,20 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // schema skips the whole gate (7 full-tree passes + 2 deep
         // clones + the judges) for byte-identical documents on steps
         // 2..n; a judge-heavy catalog that paid seconds per step now
-        // pays once per turn. Bounded: over-cap schemas skip the memo
-        // and re-pay the full gate every step (record refuses the
-        // over-cap key, so no entry ever exists to hit — the "one-time
-        // per turn" reading this comment used to carry was wrong), and a
-        // full table clears (hostile catalog churn cannot grow it
-        // without bound).
-        let memo_key = serde_json::to_string(&tool.input_schema).ok();
+        // pays once per turn. Bounded: over-cap schemas (past the
+        // 120 KB eligibility bound the xAI and MFJS lanes' document
+        // gates draw — round 40 raised it from the original 64 KB raw
+        // KEY cap, which left mid-size judge-heavy catalogs unmemoized)
+        // skip the memo and re-pay the full gate every step, and a full
+        // table clears (hostile catalog churn cannot grow it without
+        // bound). Round 40: the KEY itself is a fixed-width digest
+        // (SipHash of the serialized bytes plus its length), so the
+        // stored key no longer scales with the schema and the entry
+        // footprint alone carries the bound.
+        let memo_key = serde_json::to_string(&tool.input_schema)
+            .ok()
+            .filter(|serialized| serialized.len() <= STRICT_GATE_MEMO_MAX_SCHEMA_BYTES)
+            .map(|serialized| strict_gate_memo_key(&serialized));
         // Round 34 (fresh r7 review, live-proven): the name disposition is a
         // function of the tool NAME, not the schema bytes, so it runs AHEAD
         // of the bytes-keyed memo. The memo get used to fire first: a tool
@@ -821,12 +828,16 @@ struct StrictGateMemoEntry {
 }
 
 const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
-/// Round 35 truth-up (fresh r8 review): this caps the serialized KEY
-/// (the authored schema bytes), not the entry — the entry's normalized
-/// clone is the reshaped form of that same bounded input, so the bound
-/// carries to the value's order, but the "64 KB entry cap" reading
-/// understated the footprint.
-const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 65_536;
+/// Round 40 (fresh r9 review): memoization ELIGIBILITY bound on the
+/// serialized schema — the byte-size line past which a tool skips the
+/// memo and re-pays the full gate (aligned with the xAI/MFJS document
+/// gates' 120 KB, up from the original 64 KB raw-key cap that left
+/// mid-size judge-heavy catalogs unmemoized while their keys were the
+/// only thing the cap had to bound). The stored KEY is now a fixed-
+/// width digest (see `strict_gate_memo_key`), so the entry's
+/// normalized clone is the only per-entry footprint: ≤ 120 KB × the
+/// 256-entry table, and a full table clears.
+const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
 
 thread_local! {
     static STRICT_GATE_MEMO: std::cell::RefCell<std::collections::HashMap<String, StrictGateMemoEntry>> =
@@ -837,10 +848,23 @@ fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
     STRICT_GATE_MEMO.with(|memo| memo.borrow().get(key).cloned())
 }
 
+/// Round 40 (fresh r9 review): the memo key is a fixed-width DIGEST —
+/// SipHash (process-randomly keyed, like every `DefaultHasher` here)
+/// over the serialized schema bytes plus the byte length — instead of
+/// the raw serialized bytes, so a memoized key costs ~24 bytes instead
+/// of the schema's full size and the eligibility cap above bounds
+/// entries, not keys. Digest collisions apply a wrong verdict; at 64
+/// keyed bits with a ≤ 256-entry table and a per-process key the
+/// birthday odds are ~2⁻⁵⁷ — the same order of trust the pointer-keyed
+/// defect-walk memo already extends.
+fn strict_gate_memo_key(serialized: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serialized.hash(&mut hasher);
+    format!("{}:{}", hasher.finish(), serialized.len())
+}
+
 fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
-    if key.len() > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES {
-        return;
-    }
     STRICT_GATE_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         if memo.len() >= STRICT_GATE_MEMO_MAX_ENTRIES && !memo.contains_key(key) {
@@ -3339,12 +3363,28 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                 // for a ~1 MB 3,000-node document — so each judgment takes
                 // what remains of the tool's budget and hands the
                 // unconsumed remainder back.
-                let mut budget = pair_budget_take();
-                let coverage = obj
-                    .get("anyOf")
+                obj.get("anyOf")
                     .and_then(Value::as_array)
                     .is_some_and(|branches| {
-                        !branches.iter().any(|branch| {
+                        // Round 40 (fresh r9 review): the per-branch work
+                        // this arm pays is NOT budget-charged — each branch
+                        // resolves its `$ref` chain and builds a fresh
+                        // HashSet of the resolved definition's whole
+                        // property set (`branch_property_closure`), plus
+                        // the pin chase in `node_pins_cover_branch` — so a
+                        // hostile wide union walked all of it with nothing
+                        // bounding the branch count. Past the cap the arm
+                        // stands down: the union keeps its authored shape
+                        // and the budget-capped composition arms judge it
+                        // (the abstention the branch caps elsewhere draw).
+                        // The cap check runs BEFORE the pair budget is
+                        // taken so a stood-down arm borrows nothing.
+                        const STRICT_COVERAGE_BRANCH_CAP: usize = 512;
+                        if branches.len() > STRICT_COVERAGE_BRANCH_CAP {
+                            return false;
+                        }
+                        let mut budget = pair_budget_take();
+                        let covered = !branches.iter().any(|branch| {
                             branch_property_closure(branch, root).is_some_and(|closure| {
                                 closure == node_set
                                     // Key equality is necessary, not sufficient: an
@@ -3366,10 +3406,10 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                                     // the branch-side half lives here.
                                     && node_pins_cover_branch(obj, branch, root)
                             })
-                        })
-                    });
-                pair_budget_give_back(budget);
-                coverage
+                        });
+                        pair_budget_give_back(budget);
+                        covered
+                    })
             })
         {
             return true;
@@ -6835,9 +6875,14 @@ fn wrapper_witness(
     depth: usize,
     budget: &mut usize,
 ) -> bool {
-    /// Funnel judgments one alternative's enumeration may pay before
-    /// the honest verdict becomes fail-closed — the same hostile-input
-    /// line the chase and pair budgets draw.
+    /// Funnel judgments ONE wrapper_witness CALL may pay in total
+    /// before the honest verdict becomes fail-closed — the same
+    /// hostile-input line the chase and pair budgets draw. Round 40
+    /// (fresh r9 review): the cap used to re-arm per alternative, so a
+    /// 256-alternative wrapper paid 256 × 4096 charged calls (plus the
+    /// uncharged per-alternative judgment builds) with nothing bounding
+    /// the call as a whole; the counter is now shared across every
+    /// alternative the `.any` walk visits.
     const WITNESS_WORK_CAP: usize = 4_096;
     // The finite value domain a side pins for the enumeration: outer
     // `None` when the side pins no domain at all, inner `None` when it
@@ -6899,6 +6944,7 @@ fn wrapper_witness(
                     PINNED_OBJECT_JUDGE_DEPTH,
                 )
         };
+    let mut witness_work = 0usize;
     alternatives.iter().any(|alternative| {
         let alternative_judgment = side_judgment(alternative);
         // The FIRST pinned side among {alternative, sibling, other} owns
@@ -6925,21 +6971,20 @@ fn wrapper_witness(
             }
         }
         if let Some(members) = pinned {
-            let mut work = 0usize;
             let Some(alternative_judgment) = alternative_judgment.as_ref() else {
                 return false;
             };
             return members.iter().any(|value| {
-                if !value_clears_side(value, alternative, alternative_judgment, &mut work) {
+                if !value_clears_side(value, alternative, alternative_judgment, &mut witness_work) {
                     return false;
                 }
                 if let (Some(sibling), Some(judgment)) = (sibling, sibling_judgment.as_ref())
-                    && !value_clears_side(value, sibling, judgment, &mut work)
+                    && !value_clears_side(value, sibling, judgment, &mut witness_work)
                 {
                     return false;
                 }
                 if let Some(judgment) = other_judgment.as_ref()
-                    && !value_clears_side(value, other, judgment, &mut work)
+                    && !value_clears_side(value, other, judgment, &mut witness_work)
                 {
                     return false;
                 }
@@ -26536,5 +26581,216 @@ mod strict_fixwave_r40_lanes {
                 .is_none()
         );
         assert_eq!(schema["properties"]["inclusive"]["minimum"], json!(1));
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r40_perf {
+    //! Round-40 fix-wave pins, the M19 performance family: the shared
+    //! witness work cap, the coverage-arm branch cap, and the digest
+    //! memo key with the 120 KB eligibility bound.
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_witness_cap_bounds_the_whole_call() {
+        let root = json!({});
+        // Each member clears the alternative and the (empty) sibling,
+        // then fails the other side's minimum — three charged calls per
+        // member, so 1366 members burn past the 4096-call cap while the
+        // enum stays inside the 4 KB member-byte bound.
+        let failing = json!({"enum": Value::Array(vec![json!(0); 1366])});
+        let sibling = json!({});
+        let other = json!({"minimum": 1});
+        let witness = json!({"const": 5});
+        let mut budget = 8_192usize;
+        assert!(
+            !wrapper_witness(
+                &[failing, witness.clone()],
+                Some(&sibling),
+                &other,
+                &root,
+                0,
+                &mut budget
+            ),
+            "the first alternative's enumeration exhausts the shared cap; the later witness inherits it"
+        );
+        // Keep-sides: alone the witness certifies, and a SMALL failing
+        // alternative leaves enough shared budget for it.
+        let mut budget_alone = 8_192usize;
+        assert!(wrapper_witness(
+            std::slice::from_ref(&witness),
+            Some(&sibling),
+            &other,
+            &root,
+            0,
+            &mut budget_alone
+        ));
+        let small_fail = json!({"enum": [0]});
+        let mut budget_small = 8_192usize;
+        assert!(wrapper_witness(
+            &[small_fail, witness],
+            Some(&sibling),
+            &other,
+            &root,
+            0,
+            &mut budget_small
+        ));
+    }
+
+    #[test]
+    fn oversized_unions_stand_down_from_coverage_certification() {
+        // A >512-branch union: the coverage arm stands down past the cap
+        // (its per-branch closure resolution + fresh HashSet builds were
+        // unbudgeted work the walk paid before ANY other judgment ran).
+        // The stand-down is verdict-visible exactly here: the budget-
+        // capped composition arms judge the union on satisfiability
+        // instead of closure certification, and a genuinely satisfiable
+        // wide union (every branch demands names the open node admits)
+        // ships strict — the availability-only direction, disclosed in
+        // the wave notes. Under the cap the SAME shape keeps the
+        // coverage arm's certification line (the r30 no-cover
+        // fails-closed family).
+        let union_tool = |branch_count: usize| {
+            let branches: Vec<Value> = (0..branch_count)
+                .map(|_| json!({"$ref": "#/$defs/b_variant"}))
+                .collect();
+            Tool {
+                tool_type: None,
+                name: "wide_union".to_string(),
+                description: "wide_union".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "spec": {
+                            "type": "object",
+                            "properties": {"action": {"type": "string"}},
+                            "required": ["action"],
+                            "anyOf": branches
+                        }
+                    },
+                    "required": ["spec"],
+                    "$defs": {
+                        "a_variant": {
+                            "type": "object",
+                            "properties": {"action": {"type": "string"}},
+                            "required": ["action"]
+                        },
+                        "b_variant": {
+                            "type": "object",
+                            "properties": {"action": {"type": "string"}, "b_only": {"type": "string"}},
+                            "required": ["action", "b_only"]
+                        }
+                    }
+                }),
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: None,
+                cache_control: None,
+            }
+        };
+        let mut wide = vec![union_tool(600)];
+        let wide_all = prepare_tools_for_strict_mode(&mut wide);
+        assert!(
+            wide_all,
+            "past the cap the composition arms judge satisfiability, and the union is satisfiable"
+        );
+        assert_eq!(wide[0].strict, Some(true));
+
+        let mut narrow = vec![union_tool(8)];
+        let narrow_all = prepare_tools_for_strict_mode(&mut narrow);
+        assert!(
+            !narrow_all,
+            "under the cap the coverage arm still refuses the uncovered union"
+        );
+        assert_eq!(narrow[0].strict, None);
+    }
+
+    #[test]
+    fn memo_keys_are_digests_with_an_eligibility_bound() {
+        // Digest keying: same bytes -> same key, differing bytes ->
+        // differing keys, fixed width regardless of schema size.
+        let a = "{\"type\":\"object\"}".to_string();
+        let b = "{\"type\":\"array\"}".to_string();
+        assert_eq!(strict_gate_memo_key(&a), strict_gate_memo_key(&a));
+        assert_ne!(strict_gate_memo_key(&a), strict_gate_memo_key(&b));
+        assert!(strict_gate_memo_key(&a).len() <= 24);
+
+        // A >64 KB (pre-round-40 cap) but <120 KB schema memoizes now:
+        // the funnel records a digest-keyed entry the second run hits.
+        let mut properties = serde_json::Map::new();
+        for i in 0..1900 {
+            properties.insert(
+                format!("p{i}"),
+                json!({"type": "string", "title": "placeholder text"}),
+            );
+        }
+        let schema = json!({
+            "type": "object",
+            "properties": Value::Object(properties),
+            "required": ["p0"]
+        });
+        let serialized = serde_json::to_string(&schema).unwrap();
+        assert!(
+            serialized.len() > 65_536 && serialized.len() <= 120_000,
+            "fixture must land in the newly-eligible band: {}",
+            serialized.len()
+        );
+        let digest = strict_gate_memo_key(&serialized);
+        assert!(
+            strict_gate_memo_get(&digest).is_none(),
+            "precondition: nothing recorded yet"
+        );
+        let mut tools = vec![Tool {
+            tool_type: None,
+            name: "memo_band".to_string(),
+            description: "memo_band".to_string(),
+            input_schema: schema.clone(),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }];
+        let _ = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            strict_gate_memo_get(&digest).is_some(),
+            "the mid-size schema's verdict must be memoized under its digest key"
+        );
+
+        // Keep-side: the eligibility bound still exists — an over-120 KB
+        // schema records nothing.
+        let mut big_properties = serde_json::Map::new();
+        for i in 0..9000 {
+            big_properties.insert(
+                format!("p{i}"),
+                json!({"type": "string", "title": "placeholder text"}),
+            );
+        }
+        let big = json!({
+            "type": "object",
+            "properties": Value::Object(big_properties),
+            "required": ["p0"]
+        });
+        let big_serialized = serde_json::to_string(&big).unwrap();
+        assert!(big_serialized.len() > 120_000);
+        let big_digest = strict_gate_memo_key(&big_serialized);
+        let mut big_tools = vec![Tool {
+            tool_type: None,
+            name: "memo_over".to_string(),
+            description: "memo_over".to_string(),
+            input_schema: big,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }];
+        let _ = prepare_tools_for_strict_mode(&mut big_tools);
+        assert!(
+            strict_gate_memo_get(&big_digest).is_none(),
+            "over-cap schemas skip the memo (entry footprint bound)"
+        );
     }
 }
