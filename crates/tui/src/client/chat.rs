@@ -1568,8 +1568,12 @@ fn sanitize_moonshot_chat_tools(
                 .and_then(Value::as_str)
                 .unwrap_or("<unnamed>")
                 .to_string();
+            let shown =
+                crate::core::events::bounded_tool_projection_warning_names(std::slice::from_ref(&name))
+                    .pop()
+                    .unwrap_or_else(|| "<unnamed>".to_string());
             tracing::warn!(
-                tool = %name,
+                tool = %shown,
                 "dropping Moonshot strict:false tool: parameters exceed local budgets or do not prove a JSON object root"
             );
             dropped.push(name);
@@ -1586,8 +1590,13 @@ fn sanitize_moonshot_chat_tools(
                     .and_then(Value::as_str)
                     .unwrap_or("<unnamed>")
                     .to_string();
+                let shown = crate::core::events::bounded_tool_projection_warning_names(
+                    std::slice::from_ref(&name),
+                )
+                .pop()
+                .unwrap_or_else(|| "<unnamed>".to_string());
                 tracing::warn!(
-                    tool = %name,
+                    tool = %shown,
                     error = %error,
                     "dropping Moonshot tool from this request: parameters failed safe compatibility validation"
                 );
@@ -1699,8 +1708,12 @@ fn prefix_digit_led_tool_names_for_moonshot(
             && (wire_names.contains(&final_name)
                 || encoded_registry_names.contains(&final_name))
         {
+            let shown =
+                crate::core::events::bounded_tool_projection_warning_names(std::slice::from_ref(&name))
+                    .pop()
+                    .unwrap_or_else(|| "<unnamed>".to_string());
             tracing::warn!(
-                tool = %name,
+                tool = %shown,
                 wire = %final_name,
                 "dropping Moonshot tool from this request: the minted wire name collides with an existing catalog tool"
             );
@@ -1947,18 +1960,6 @@ fn apply_moonshot_history_tool_call_identities(
                 continue;
             };
             let digit_led = decoded.as_bytes().first().is_some_and(u8::is_ascii_digit);
-            // ASSUMPTION (recorded round-13): the digit-led pass-through
-            // below ships a history `function.name` that violates this PR's
-            // own outbound wire pattern (`3d_render` starts with a digit).
-            // The base build never sent that shape, and no vendor receipt
-            // proves the endpoint tolerates pattern-violating HISTORY names
-            // — the live evidence covers ownership tolerance of valid
-            // spellings only. The pass-through is deliberate (re-minting
-            // could rename an inert history twin into a live identity), and
-            // dispatch keys on response spellings, never on replayed
-            // history, so the local turn cannot wedge; the residual risk is
-            // a provider-side 400 on the replayed request if the vendor
-            // validates history names against the same pattern.
             if !digit_led && !moonshot_wire_name_is_valid(&name) {
                 // A contract-violating replayed name stays untouched: it is
                 // inert history the provider already accepted once, and a
@@ -1968,23 +1969,30 @@ fn apply_moonshot_history_tool_call_identities(
                 continue;
             }
             let final_decoded = if digit_led {
-                let Some(owner) = mint_owners.get(&decoded) else {
-                    passed_through += 1;
-                    continue;
-                };
-                owner.clone()
+                // A digit-led identity is re-minted for HISTORY regardless of
+                // this request's owner map (the build this PR started from
+                // re-minted unconditionally): history entries are inert —
+                // dispatch keys on response spellings, never on replayed
+                // history — so the re-mint cannot rebind which handler a
+                // replayed call reaches, while shipping the raw digit-led
+                // registry spelling would (a) violate the outbound wire
+                // pattern the tools array itself enforces and (b) flip the
+                // stored name between `3d_render` and `_3d_render` as mint
+                // owners come and go with MCP reconnects, mutating
+                // provider-visible history bytes non-monotonically (round-14
+                // review; the round-13 pass-through shipped both problems).
+                format!("_{decoded}")
             } else if response_owners.contains_key(&decoded) {
                 decoded
             } else {
-                // Unowned valid identity: a mint-shaped spelling whose owner
-                // dropped out, or a stale non-digit-led name from an earlier
-                // catalog. Response names are stored canonically (the parse
-                // sites keep the decoded identity; round-10 review), so the
-                // untouched spelling already equals the identity's own wire
-                // form and leaving it is byte-identical to rewriting it — but
-                // it counts toward the same bounded pass-through warn as the
-                // missing/decode-fail/pattern classes so the pass-through
-                // never goes undiagnosed (round-4 review P3-10).
+                // Unowned valid identity: a stale non-digit-led name from an
+                // earlier catalog. Response names are stored canonically (the
+                // parse sites keep the decoded identity; round-10 review), so
+                // the untouched spelling already equals the identity's own
+                // wire form and leaving it is byte-identical to rewriting it
+                // — but it counts toward the same bounded pass-through warn
+                // as the missing/decode-fail/pattern classes so the
+                // pass-through never goes undiagnosed (round-4 review P3-10).
                 passed_through += 1;
                 continue;
             };
@@ -5912,16 +5920,27 @@ fn parse_sse_data_frame_counted(
 }
 
 /// Bound an in-band provider error frame's message text to the HTTP-status
-/// error-body budget: the frame is provider-controlled and previously
-/// flowed into logs, the error event, and the saved turn outcome unbounded,
-/// inconsistent with the bounded status-path siblings (round-6 review).
+/// error-body budget, and strip the control characters (terminal escape
+/// sequences, bidi/format controls included) a hostile or broken provider
+/// can inject into logs and the error surface: the frame is
+/// provider-controlled and previously flowed into logs, the error event,
+/// and the saved turn outcome both unbounded and unsanitized, inconsistent
+/// with the bounded status-path siblings (round-6 review; the character
+/// strip is the round-14 review's addition — the size bound alone still
+/// let `ESC ]0;pwned BEL` through).
 fn bounded_frame_message(message: &str) -> String {
-    let mut bound = ERROR_BODY_MAX_BYTES.min(message.len());
-    while bound > 0 && !message.is_char_boundary(bound) {
-        bound -= 1;
-    }
-    let mut bounded = message[..bound].to_string();
-    if bound < message.len() {
+    let mut bounded: String = message
+        .chars()
+        .filter(|character| {
+            !character.is_control() && !crate::core::events::is_bidi_format_control(*character)
+        })
+        .collect();
+    if bounded.len() > ERROR_BODY_MAX_BYTES {
+        let mut bound = ERROR_BODY_MAX_BYTES;
+        while bound > 0 && !bounded.is_char_boundary(bound) {
+            bound -= 1;
+        }
+        bounded.truncate(bound);
         bounded.push('\u{2026}');
     }
     bounded
@@ -10117,11 +10136,30 @@ mod alias_thinking_detection_tests {
         .expect("an unownable history name must not wedge the request build (review 6061318874)");
         // The `3d_render` history call has no mint owner (its mint collides
         // with the raw `_3d_render` sibling and the digit-led spelling lost),
-        // so it passes through untouched: it is inert replay context, and
-        // rewriting it would be impossible without an owner.
+        // but digit-led identities re-mint for HISTORY unconditionally
+        // (round-14 review): the entry is inert replay context, and the
+        // re-mint keeps the replayed name pattern-valid and byte-stable
+        // instead of shipping the raw pattern-violating spelling.
         assert_eq!(
             wedged.body["messages"][0]["tool_calls"][0]["function"]["name"],
-            json!("3d_render")
+            json!("_3d_render")
+        );
+
+        // Owner-vanished (round-14 review): the digit-led tool is entirely
+        // absent from this request — an MCP disconnect — and the replayed
+        // call still re-mints to the same pattern-valid wire form it had
+        // when it was offered, so provider-visible history bytes do not
+        // flip between requests.
+        let vanished = crate::client::chat::build_chat_wire_body(
+            &request_for("3d_render", vec![digit_led_name_probe_tool("plain_tool")]),
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("a vanished mint owner must not wedge the request build");
+        assert_eq!(
+            vanished.body["messages"][0]["tool_calls"][0]["function"]["name"],
+            json!("_3d_render")
         );
 
         // Note on the canonical-decode failure branch: the outbound builder
@@ -11208,8 +11246,8 @@ mod alias_thinking_detection_tests {
         );
         assert_eq!(
             wire.body["messages"][2]["tool_calls"][0]["function"]["name"],
-            json!("9lives"),
-            "the stale unowned digit-led call passes through untouched"
+            json!("_9lives"),
+            "the stale unowned digit-led call re-mints to the pattern-valid wire form"
         );
 
         // Direct-function contract for the shapes the request builder cannot
@@ -13350,6 +13388,10 @@ mod image_block_wire_tests {
         for _ in 0..=64 {
             deep = json!({"nested": deep});
         }
+        // Instance-data depth is not schema depth (round-14 review): the
+        // relaxed budgets bound bytes and schema structure, and this
+        // schema's structure is shallow, so the tool ships with its payload
+        // verbatim instead of being dropped by the payload's depth.
         request.tools.as_mut().unwrap()[0].input_schema =
             json!({"type": "object", "default": deep});
         let body = build_chat_wire_body(
@@ -13358,9 +13400,13 @@ mod image_block_wire_tests {
             crate::config::DEFAULT_MOONSHOT_BASE_URL,
             false,
         )
-        .expect("raw over-depth strict:false input must fail closed");
-        assert_eq!(body.omitted_tool_names, ["not_always_an_object"]);
-        assert!(body.body.get("tools").is_none());
+        .expect("a shallow schema with a deep default payload ships relaxed");
+        assert!(body.omitted_tool_names.is_empty());
+        assert_eq!(
+            body.body["tools"][0]["function"]["name"],
+            json!("not_always_an_object"),
+            "the tool survives with its declared non-strict lane",
+        );
 
         let referenced = json!({
             "$defs": {"arguments": {"type": "object"}},
