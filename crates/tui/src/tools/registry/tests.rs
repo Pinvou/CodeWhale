@@ -761,6 +761,36 @@ fn machine_catalog_omits_bash_without_shell_authority() {
     );
 }
 
+/// Every enveloped worker whose envelope is not the bounded verifier's
+/// refuses `Run` at dispatch (`enforce_tool_authority` admits it only under
+/// `ReadOnly` + `Bounded`), so a write-capable fleet worker's catalog — which
+/// the read-only evidence filter never touches — must not list a surface it
+/// can never use. The bounded verifier's own catalog keeps it
+/// (`machine_verifier_catalog_and_dispatch_add_only_bounded_run`).
+#[test]
+fn machine_catalog_omits_run_without_bounded_verification() {
+    let tmp = tempdir().expect("tempdir");
+    let writer = ToolRegistryBuilder::new()
+        .with_test_runner_tool()
+        .build(scoped_context(tmp.path()));
+    assert!(writer.contains("Run"), "the runner stays registered");
+    let writer_tools = writer.to_api_tools();
+    let names: Vec<&str> = writer_tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(
+        !names.contains(&"Run"),
+        "a write-capable worker's catalog must not list a Run it can never dispatch: {names:?}"
+    );
+    // An unenveloped registry is untouched: the session's own catalog keeps
+    // the runner it can actually run.
+    let session = ToolRegistryBuilder::new()
+        .with_test_runner_tool()
+        .build(ToolContext::new(tmp.path().to_path_buf()));
+    assert!(
+        session.to_api_tools().iter().any(|tool| tool.name == "Run"),
+        "an unenveloped catalog keeps Run"
+    );
+}
+
 #[test]
 fn machine_verifier_catalog_and_dispatch_add_only_bounded_run() {
     let tmp = tempdir().expect("tempdir");

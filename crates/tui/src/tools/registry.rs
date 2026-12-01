@@ -261,6 +261,23 @@ impl ToolRegistry {
         tools
             .into_iter()
             .filter(|tool| tool.model_visible())
+            // Every enveloped worker whose envelope is not the bounded
+            // verifier's refuses `Run` at dispatch (`enforce_tool_authority`
+            // admits it only under `ReadOnly` + `Bounded`), so none of them
+            // lists it — the write-capable fleet worker included, whose
+            // catalog the read-only evidence filter below never touches.
+            .filter(|tool| {
+                !(tool.name() == "Run"
+                    && self
+                        .context
+                        .tool_authority
+                        .as_ref()
+                        .is_some_and(|authority| {
+                            !(authority.authority == super::spec::ToolMutationAuthority::ReadOnly
+                                && authority.verification
+                                    == super::spec::ToolVerificationAuthority::Bounded)
+                        }))
+            })
             .filter(|tool| {
                 read_only_authority.is_none_or(|authority| {
                     // The classifier-bounded probe lane is an evidence tool,
