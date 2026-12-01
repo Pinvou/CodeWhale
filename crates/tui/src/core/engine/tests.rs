@@ -8141,6 +8141,40 @@ fn off_turn_subagent_runtime_seeds_both_operator_deny_ledgers() {
     );
 }
 
+/// The in-turn construction (`build_turn_tool_registry_and_catalog`) is the
+/// path every model-spawned child takes, and the off-turn pin above cannot
+/// reach its seeding line: the built registry exposes no handle to the
+/// runtime it was handed. Both engine construction sites seed through the
+/// same call, so every `SubAgentRuntime::new` in engine.rs must be followed
+/// by that call before the next construction — a source pin, in the shape
+/// of `composer_bang_ask_rule_site_forwards_session_workspace_roots`.
+#[test]
+fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
+    let src = include_str!("../engine.rs");
+    let cut = &src[..src.find("mod tests").unwrap_or(src.len())];
+    let seed = ".seed_operator_denies(self.config.disallowed_tools.as_deref())";
+    let sites: Vec<usize> = cut
+        .match_indices("SubAgentRuntime::new(")
+        .map(|(at, _)| at)
+        .collect();
+    assert!(
+        sites.len() >= 2,
+        "engine.rs constructs the sub-agent runtime on the in-turn and off-turn paths, found {}",
+        sites.len()
+    );
+    let bounds = sites.iter().copied().chain(std::iter::once(cut.len()));
+    let unseeded: Vec<usize> = sites
+        .iter()
+        .zip(bounds.skip(1))
+        .filter(|(start, end)| !cut[**start..*end].contains(seed))
+        .map(|(start, _)| cut[..*start].matches('\n').count() + 1)
+        .collect();
+    assert!(
+        unseeded.is_empty(),
+        "every engine.rs runtime construction site must seed the operator denies, unseeded at lines {unseeded:?}"
+    );
+}
+
 #[test]
 fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
     let mut state = SteerControlState::default();
