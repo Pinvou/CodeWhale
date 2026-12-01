@@ -2529,6 +2529,29 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
     // produced by a builder, so it cannot appear on this registry surface.
     let mut relaxed_names = relaxed;
     relaxed_names.sort_unstable();
+    // The terminal surface is compiled out under ohos; mirror the builder so
+    // the exact-set pin stays portable (round-16 review).
+    #[cfg(target_env = "ohos")]
+    let mut expected_relaxed = vec![
+        "Web",
+        "agent",
+        "apply_patch",
+        "automation",
+        "create_goal",
+        "finance",
+        "github",
+        "handle_read",
+        "lsp",
+        "memory_search",
+        "request_user_input",
+        "retrieve_tool_result",
+        "revert_turn",
+        "send_later",
+        "tasks",
+        "web.run",
+        "workflow",
+    ];
+    #[cfg(not(target_env = "ohos"))]
     let mut expected_relaxed = vec![
         "Web",
         "agent",
@@ -2556,8 +2579,29 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
     expected_relaxed.sort_unstable();
     assert_eq!(
         relaxed_names, expected_relaxed,
-        "the Moonshot relaxed lane must carry exactly the built-ins that declare `strict: false` (22 builder-registered tools)",
+        "the Moonshot relaxed lane must carry exactly the built-ins that declare `strict: false`",
     );
+
+    // The opt-in must stay NECESSARY, not merely sufficient: every relaxed
+    // tool's schema still fails the strict lane today, so relaxing it was a
+    // real requirement. If a tool's schema later drops all its MFJS-hostile
+    // keywords, the spec.rs contract says its `strict:false` should be
+    // removed — this oracle fails CI until that happens, instead of leaving
+    // a needless relaxation pinned forever (round-16 review).
+    let tmp_dir = tempdir().expect("tempdir");
+    let _runtime_dir = tmp_dir.path().to_path_buf();
+    for name in &expected_relaxed {
+        let tool = registry
+            .get(name)
+            .unwrap_or_else(|| panic!("relaxed tool `{name}` must exist in the registry"));
+        let mut strict_probe = tool.input_schema();
+        let outcome =
+            crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_probe);
+        assert!(
+            outcome.is_err(),
+            "`{name}` declares strict:false but its schema now passes the              strict lane — the opt-in is no longer necessary; remove it per              the ToolSpec::strict contract"
+        );
+    }
 }
 
 #[test]

@@ -1365,6 +1365,37 @@ mod tests {
     }
 
     #[test]
+    fn over_depth_relaxed_tool_ships_verbatim_on_every_lane() {
+        // The shared per-request normalizer declines past the structural
+        // depth limit because `canonicalize_schema` has no internal guard —
+        // deleting that guard must fail CI, not silently recurse. The
+        // fixture is over-deep ONLY on a visited path (the depth guard
+        // counts reserved property names as schemas since the round-16
+        // position-aware fix), and the tool declares strict:false so the
+        // normalizer is reached at all.
+        let mut deep = json!({"type": "string"});
+        for _ in 0..80 {
+            deep = json!({"type": "object", "properties": {"n": deep}});
+        }
+        let tool = Tool {
+            tool_type: None,
+            name: "deep_relaxed".to_string(),
+            description: "over depth".to_string(),
+            input_schema: deep,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: Some(false),
+            cache_control: None,
+        };
+        assert!(
+            crate::client::normalized_explicit_non_strict_tool(&tool).is_none(),
+            "the over-depth schema must decline normalization (and so ship \
+             byte-identical on every lane), never normalize"
+        );
+    }
+
+    #[test]
     fn non_anthropic_messages_lanes_ship_input_schema_verbatim_without_root_flattening() {
         // The tool-use documents define input_schema simply as "A JSON Schema
         // object defining the expected parameters for the tool"

@@ -10851,6 +10851,16 @@ mod kimi_code_pairing_tests {
             (DEFAULT_KIMI_CODE_BASE_URL, KIMI_CODE_HIGHSPEED_MODEL),
             (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K3_MODEL),
             (DEFAULT_MOONSHOT_BASE_URL, DEFAULT_MOONSHOT_MODEL),
+            // The explicit k2.7 spellings are pinned separately from the
+            // DEFAULT constant: today they are equal strings, and after the
+            // migration PR flips the default, a duplicate entry here would
+            // silently un-pin `kimi-k2.7-code`'s direct-endpoint acceptance
+            // (round-16 review).
+            (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K2_7_CODE_MODEL),
+            (
+                DEFAULT_MOONSHOT_BASE_URL,
+                MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+            ),
             (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K2_6_MODEL),
             // The K3.1 canonical pairs stay pass-through on their own
             // endpoints (both membership hosts).

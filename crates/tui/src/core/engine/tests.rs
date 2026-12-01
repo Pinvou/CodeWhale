@@ -9742,7 +9742,12 @@ async fn injected_model_receives_malformed_tool_feedback_and_recovers() {
     }
     drop(rx);
     let feedback = validation_feedback.expect("validation feedback event");
-    assert!(feedback.to_ascii_lowercase().contains("path"), "{feedback}");
+    assert!(
+        feedback
+            .to_ascii_lowercase()
+            .contains("missing required field 'path'"),
+        "the feedback must name `path` as the missing required field, not          merely contain the substring: {feedback}"
+    );
     assert!(
         recovered,
         "model must get a follow-up turn after tool failure"
@@ -10501,9 +10506,12 @@ async fn clean_max_completion_tokens_stop_keeps_unclosed_blocks_invalidated() {
     {
         match event {
             Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                let error = result.expect_err(
+                    "an unclosed block under a clean max_completion_tokens stop must not execute",
+                );
                 assert!(
-                    result.is_err(),
-                    "an unclosed block under a clean max_completion_tokens stop must not execute: {result:?}"
+                    error.to_string().contains("without normal completion"),
+                    "the invalidated unclosed block must settle with the                      incomplete-stream receipt, not a different error class: {error}"
                 );
                 executed = true;
             }
