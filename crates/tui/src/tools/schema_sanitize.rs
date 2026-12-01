@@ -8992,7 +8992,7 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
     for (key, value) in document_root {
         if key == "$defs" || annotation(key) {
             inlined.insert(key.clone(), value.clone());
-        } else if instance_data(&key) {
+        } else if instance_data(key) {
             // Instance data is a constraint (a node default/enum/const binds
             // the accepted instances), so a target that already carries the
             // same key composes only when the two agree exactly; a conflict
@@ -16274,18 +16274,70 @@ mod round14_exact_form_pins {
     }
 
     #[test]
+    fn known_keywords_on_the_wrong_type_fail_closed_with_invalid_keyword_value() {
+        // The per-type placement rule is independent of the whitelist: a
+        // SUPPORTED keyword on a type that cannot carry it must reject the
+        // tool exactly like an unlisted keyword, not ship a form the
+        // provider rejects at request level.
+        // Nested under a property so the root-object gate does not pre-empt
+        // the per-type rule (the validator walks property values as roots
+        // of their own placement checks).
+        for (name, misplaced) in [
+            (
+                "items on object",
+                json!({"type": "object", "properties": {}, "items": {"type": "string"}}),
+            ),
+            (
+                "properties on string",
+                json!({"type": "string", "properties": {}}),
+            ),
+            (
+                "enum on boolean",
+                json!({"type": "boolean", "enum": [true, false]}),
+            ),
+            (
+                "required on array",
+                json!({"type": "array", "items": {"type": "string"}, "required": ["x"]}),
+            ),
+        ] {
+            let schema = json!({
+                "type": "object",
+                "properties": {"value": misplaced},
+                "required": ["value"]
+            });
+            let mut schema = schema.clone();
+            assert_eq!(
+                sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+                KimiParameterSchemaError::InvalidKeywordValue,
+                "{name} must drop the tool with InvalidKeywordValue"
+            );
+        }
+    }
+
+    #[test]
     fn dependent_keyword_scan_treats_examples_as_instance_data() {
         // The early dependent-keyword scan owns the same instance-data rule
         // as the shared walks: a literal key inside an `examples` payload is
-        // data the tool can receive, not a schema-level dependency.
-        let mut schema = json!({
+        // data, not a schema-level dependency, so the scan must not fire on
+        // it. (On the Moonshot parameters lane the `examples` keyword itself
+        // still fails closed at validation — MFJS does not support it — so
+        // this scan-level rule matters on the lanes that tolerate the
+        // keyword, exactly like the other shared walks' skip arms.)
+        let schema = json!({
             "type": "object",
             "properties": {"x": {"type": "string",
                 "examples": [{"dependentRequired": {"a": ["b"]}}]}},
             "required": ["x"]
         });
-        sanitize_for_kimi_parameters(&mut schema)
-            .expect("a dependent keyword inside an examples payload is instance data");
+        assert!(
+            !contains_dependent_keywords(&schema),
+            "a dependent keyword inside an examples payload is instance data"
+        );
+        assert!(contains_dependent_keywords(&json!({
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "dependentRequired": {"x": ["y"]}
+        })));
     }
 
     #[test]
@@ -16311,128 +16363,5 @@ mod round14_exact_form_pins {
         });
         sanitize(&mut array_form);
         assert_eq!(array_form["dependencies"], json!({"a": ["b"]}));
-    }
-}
-
-#[cfg(test)]
-mod zz_tmp_probe2 {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn zz_tmp_capture_lane_outputs() {
-        let mut literal = json!("leaf");
-        for _ in 0..=MFJS_MAX_STRUCTURAL_DEPTH {
-            literal = json!({"nested": literal});
-        }
-        let plain = json!({"type": "object", "default": literal});
-        let mut g = plain.clone();
-        sanitize(&mut g);
-        println!("P-GENERIC {g}");
-        let mut s = plain.clone();
-        sanitize_for_strict(&mut s);
-        println!("P-STRICT {s}");
-        println!("P-STRICT-SUPPORTED {}", strict_schema_supported(&plain));
-        let mut r = plain.clone();
-        println!("P-RESPONSES {:?} {r}", sanitize_for_responses(&mut r));
-        let mut x = plain.clone();
-        println!("P-XAI {:?} {x}", sanitize_for_xai_parameters(&mut x));
-        let mut a = plain.clone();
-        println!(
-            "P-ANTHROPIC {:?} {a}",
-            sanitize_for_anthropic_messages(&mut a)
-        );
-        let mut k = plain.clone();
-        match sanitize_for_kimi(&mut k) {
-            Ok(()) => println!("P-KIMI-OK {k}"),
-            Err(e) => println!("P-KIMI-ERR {e}"),
-        }
-        let mut wrapper = plain.clone();
-        match sanitize_for_kimi_parameters(&mut wrapper) {
-            Ok(()) => println!("P-WRAPPER-OK {wrapper}"),
-            Err(e) => println!("P-WRAPPER-ERR {e}"),
-        }
-        let composed = json!({
-            "default": literal,
-            "oneOf": [{"required": ["patch"]}, {"required": ["replace"]}]
-        });
-        let mut rc = composed.clone();
-        println!("C-RESPONSES {:?} {rc}", sanitize_for_responses(&mut rc));
-        let mut xc = composed.clone();
-        println!("C-XAI {:?} {xc}", sanitize_for_xai_parameters(&mut xc));
-        let mut ac = composed.clone();
-        println!(
-            "C-ANTHROPIC {:?} {ac}",
-            sanitize_for_anthropic_messages(&mut ac)
-        );
-    }
-}
-
-#[cfg(test)]
-mod zz_tmp_probe3 {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn zz_tmp_capture_f6_outputs() {
-        let mut t1 = json!({
-            "type": "object",
-            "properties": {
-                "a": {"type": "object", "anyOf": [{"type": ["string", "object"]}, {"type": "string"}]},
-                "b": {"type": "number", "anyOf": [{"type": ["string", "integer"]}]}
-            }
-        });
-        match sanitize_for_kimi_parameters(&mut t1) {
-            Ok(()) => println!(
-                "T1-OK a={} b={}",
-                t1["properties"]["a"], t1["properties"]["b"]
-            ),
-            Err(e) => println!("T1-ERR {e}"),
-        }
-        let mut t2 = json!({
-            "type": "object",
-            "properties": {"a": {"type": "object", "anyOf": [
-                {"type": "object"},
-                {"type": "object", "anyOf": [{"type": "null"}]}
-            ]}}
-        });
-        match sanitize_for_kimi_parameters(&mut t2) {
-            Ok(()) => println!("T2-OK a={}", t2["properties"]["a"]),
-            Err(e) => println!("T2-ERR {e}"),
-        }
-        let mut t3 = json!({
-            "type": "object",
-            "properties": {"a": {"type": "object", "anyOf": [
-                {"type": "object", "properties": {"k": {"type": "string"}}}, false
-            ]}}
-        });
-        match sanitize_for_kimi_parameters(&mut t3) {
-            Ok(()) => println!("T3-OK a={}", t3["properties"]["a"]),
-            Err(e) => println!("T3-ERR {e}"),
-        }
-        let mut t4 = json!({
-            "type": "object",
-            "properties": {"c": {"type": "integer", "anyOf": [{"type": ["number", "string"]}]}}
-        });
-        match sanitize_for_kimi_parameters(&mut t4) {
-            Ok(()) => println!("T4-OK c={}", t4["properties"]["c"]),
-            Err(e) => println!("T4-ERR {e}"),
-        }
-        let mut t5 = json!({
-            "type": "object",
-            "properties": {"c": {"type": ["null"], "const": null}}
-        });
-        match sanitize_for_kimi_parameters(&mut t5) {
-            Ok(()) => println!("T5-OK c={}", t5["properties"]["c"]),
-            Err(e) => println!("T5-ERR {e}"),
-        }
-        let mut t6 = json!({
-            "type": "object",
-            "properties": {"c": {"type": ["nul", "x"], "const": null}}
-        });
-        match sanitize_for_kimi_parameters(&mut t6) {
-            Ok(()) => println!("T6-OK c={}", t6["properties"]["c"]),
-            Err(e) => println!("T6-ERR {e}"),
-        }
     }
 }

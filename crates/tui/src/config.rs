@@ -1595,10 +1595,14 @@ pub fn model_completion_names_for_provider(provider: ApiProvider) -> Vec<&'stati
         // ids through the configured model and the route-aware picker rows.
         ApiProvider::Moonshot => vec![
             DEFAULT_MOONSHOT_MODEL,
+            // DEFAULT_MOONSHOT_MODEL is the kimi-k2.7-code spelling today,
+            // so K3 needs its explicit entry; the migration PR flips the
+            // default to kimi-k3, at which point the explicit entry moves
+            // to MOONSHOT_KIMI_K2_7_CODE_MODEL (never list an id twice).
+            MOONSHOT_KIMI_K3_MODEL,
             MOONSHOT_KIMI_K31_PRO_MODEL,
             MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
             MOONSHOT_KIMI_K2_6_MODEL,
-            MOONSHOT_KIMI_K2_7_CODE_MODEL,
             MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
         ],
         ApiProvider::Huggingface => {
