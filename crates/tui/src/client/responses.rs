@@ -8,7 +8,6 @@
 //! (`client/chat.rs`) to avoid protocol hacks.
 
 use anyhow::{Context, Result};
-use codewhale_config::provider::WireFormat;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -601,19 +600,18 @@ impl DeepSeekClient {
                                 if let Some(delta_text) =
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
-                                {
-                                    if let Some(event) = buffer_tool_event(
+                                    && let Some(event) = buffer_tool_event(
                                         route_includes_reasoning && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockDelta {
-                                        index: idx,
-                                        delta: Delta::InputJsonDelta {
-                                            partial_json: delta_text.to_string(),
+                                            index: idx,
+                                            delta: Delta::InputJsonDelta {
+                                                partial_json: delta_text.to_string(),
+                                            },
                                         },
-                                    },
-                                    ) {
-                                        yield Ok(event);
-                                    }
+                                    )
+                                {
+                                    yield Ok(event);
                                 }
                             }
                             "response.reasoning_summary_text.delta"
@@ -647,19 +645,18 @@ impl DeepSeekClient {
                                 // break before every part after the first.
                                 if reasoning_text_emitted
                                     && let Some(idx) = current_block_index
-                                {
-                                    if let Some(event) = buffer_tool_event(
+                                    && let Some(event) = buffer_tool_event(
                                         route_includes_reasoning && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockDelta {
-                                        index: idx,
-                                        delta: Delta::ThinkingDelta {
-                                            thinking: "\n\n".to_string(),
+                                            index: idx,
+                                            delta: Delta::ThinkingDelta {
+                                                thinking: "\n\n".to_string(),
+                                            },
                                         },
-                                    },
-                                    ) {
-                                        yield Ok(event);
-                                    }
+                                    )
+                                {
+                                    yield Ok(event);
                                 }
                             }
                             "response.output_item.done" => {
