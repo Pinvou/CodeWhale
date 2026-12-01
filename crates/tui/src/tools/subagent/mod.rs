@@ -9786,7 +9786,7 @@ fn parse_agent_ref(input: &Value) -> Result<Option<AgentRef>, ToolError> {
 /// #5186: whether an `agent action=start` call asks for exactly a canonical
 /// read-only Fleet role and nothing that could widen it. Those spawns run
 /// without an approval modal in the default posture because the child's own
-/// posture gates (`role_posture_permits`, `SubAgentToolRegistry`) enforce
+/// posture gates (`role_permits_suggest`, `SubAgentToolRegistry`) enforce
 /// read-only behavior from the inside.
 ///
 /// Anything this parser cannot prove read-only stays gated: no role token
@@ -16099,29 +16099,23 @@ impl SubAgentToolSurface {
     }
 }
 
-/// Role-only approval posture; the registry allow/deny and runtime envelope
-/// remain the authoritative per-tool checks.
+/// Whether the role's default posture may describe a `Suggest` tool: a
+/// write-capable role, or Custom (its explicit allowlist and the runtime
+/// envelope still narrow what it can execute). The registry allow/deny and
+/// the runtime envelope remain the authoritative per-tool checks.
 ///
-/// Only the `Auto` and `Suggest` answers remain live: the posture gate's
-/// `Required` branch keys on the held shell policy plus the verifier's
-/// recorded parent-shell grant (`holds_shell_authority`), no longer on this
-/// role-only table. `Suggest` still requires a write-capable role. A Custom
-/// worker may describe either posture, but its explicit allowlist and the
-/// runtime envelope still narrow what it can execute. Read-only bash
-/// operations are classified Auto, so the read-only roles do not gain
-/// general shell authority through this branch.
-fn role_posture_permits(agent_type: &FleetRole, approval: ApprovalRequirement) -> bool {
-    if matches!(agent_type, FleetRole::Custom) {
-        return true;
-    }
-    let profile = WorkerRuntimeProfile::for_role(agent_type.clone());
-    match approval {
-        ApprovalRequirement::Auto => true,
-        ApprovalRequirement::Suggest => profile.permissions.write,
-        ApprovalRequirement::Required => {
-            matches!(profile.shell, crate::worker_profile::ShellPolicy::Full)
-        }
-    }
+/// Only this answer is consulted. The posture gate decides `Auto` itself,
+/// and its `Required` branch keys on the held shell policy plus the
+/// verifier's recorded parent-shell grant (`holds_shell_authority`), never
+/// on a role-only table: a role's *default* posture must not hand back the
+/// authority a parent clamp removed. Read-only bash operations are
+/// classified Auto, so the read-only roles do not gain general shell
+/// authority through this predicate.
+fn role_permits_suggest(agent_type: &FleetRole) -> bool {
+    matches!(agent_type, FleetRole::Custom)
+        || WorkerRuntimeProfile::for_role(agent_type.clone())
+            .permissions
+            .write
 }
 
 /// Intersect an explicit parent scope with the child's requested subset.
@@ -16918,8 +16912,7 @@ impl SubAgentToolRegistry {
             ) {
                 ApprovalRequirement::Auto => true,
                 ApprovalRequirement::Suggest => {
-                    self.runtime_profile.permissions.write
-                        && role_posture_permits(&self.agent_type, ApprovalRequirement::Suggest)
+                    self.runtime_profile.permissions.write && role_permits_suggest(&self.agent_type)
                 }
                 ApprovalRequirement::Required => {
                     // #5426 acceptance point 1: the bounded read-only shell.
@@ -17313,7 +17306,7 @@ impl SubAgentToolRegistry {
                 };
                 let posture_allows = tool.name != "File"
                     || (self.runtime_profile.permissions.write
-                        && role_posture_permits(&self.agent_type, ApprovalRequirement::Suggest))
+                        && role_permits_suggest(&self.agent_type))
                     || matches!(action, "read" | "list" | "search_name" | "search_content");
                 let evidence_action =
                     !matches!(&self.agent_type, FleetRole::Scout | FleetRole::Reviewer)
