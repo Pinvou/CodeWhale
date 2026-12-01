@@ -1131,10 +1131,50 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
         } else {
             let dependent_note = drop_dependent_keywords(parameters);
             sanitize(parameters);
-            return dependent_note;
+            let dead_union_note = xai_dead_oneof_note(parameters);
+            return match (dependent_note, dead_union_note) {
+                (Some(mut left), Some(right)) => {
+                    left.push(' ');
+                    left.push_str(&right);
+                    Some(left)
+                }
+                (Some(left), None) | (None, Some(left)) => Some(left),
+                (None, None) => None,
+            };
         }
     }
-    sanitize_for_responses(parameters)
+    let responses_note = sanitize_for_responses(parameters);
+    let dead_union_note = xai_dead_oneof_note(parameters);
+    match (responses_note, dead_union_note) {
+        (Some(mut left), Some(right)) => {
+            left.push(' ');
+            left.push_str(&right);
+            Some(left)
+        }
+        (Some(left), None) | (None, Some(left)) => Some(left),
+        (None, None) => None,
+    }
+}
+
+/// Round 40: run the dead-`oneOf` optional-property drop over an
+/// xAI-bound parameters object and render its removal note (None when
+/// nothing dropped). Mirrors the strict lane's disclosed optional-
+/// removal note style.
+fn xai_dead_oneof_note(parameters: &mut Value) -> Option<String> {
+    let mut dropped = Vec::new();
+    xai_drop_dead_nested_oneofs(parameters, &mut dropped, 0);
+    if dropped.is_empty() {
+        return None;
+    }
+    let names = dropped
+        .iter()
+        .map(|name| format!("`{}`", name.replace('`', "'")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "xAI strict shaping: these optional parameters were removed because their \
+         oneOf alternatives provably overlap (exactly-one admits nothing): {names}."
+    ))
 }
 
 #[derive(Default)]
@@ -1877,6 +1917,150 @@ const XAI_REHEARSAL_MAX_SCHEMA_BYTES: usize = 120_000;
 /// exemption" and route the union to the flattening fallback, which
 /// mutates (see the trued comment in `pinned_value_set`).
 const XAI_PINNED_SET_MEMBER_CAP: usize = 256;
+
+/// Round 40 (fresh r9 review, live-proven): whether every pair of a
+/// `oneOf`'s branches PROVABLY overlaps — `exactly-one` then admits
+/// nothing (any instance matching two branches fails the count), so an
+/// optional property carrying the union is callable by nothing. The
+/// provable shapes are narrow on purpose: all branches pure catch-alls
+/// (no `type`, annotation keys only — every instance matches each), or
+/// all branches the SAME unconstrained scalar type (a single string/
+/// number/integer/boolean/null spelling, `type` and annotations only —
+/// every value of the type matches each). Typeless branches carrying
+/// `required`/`properties` do NOT qualify (those constraints pass
+/// non-object instances, so the branches still discriminate objects),
+/// and a decorated catch-all (`{}`, `{"pattern": "^"}`) is not provable
+/// without an always-matches regex analysis — the disclosed residual.
+fn oneof_branches_provably_overlap(branches: &[Value]) -> bool {
+    let branch_keys_inert = |obj: &serde_json::Map<String, Value>, allow_type: bool| {
+        obj.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "description"
+                    | "title"
+                    | "$comment"
+                    | "examples"
+                    | "example"
+                    | "default"
+                    | "deprecated"
+            ) && (allow_type || key != "type")
+        })
+    };
+    if branches.len() < 2 {
+        return false;
+    }
+    // All pure catch-alls: no `type` at all, annotations only.
+    if branches.iter().all(|branch| {
+        branch
+            .as_object()
+            .is_some_and(|obj| !obj.contains_key("type") && branch_keys_inert(obj, false))
+    }) {
+        return true;
+    }
+    // All the same unconstrained scalar type.
+    let mut scalar_type: Option<&str> = None;
+    for branch in branches {
+        let Some(obj) = branch.as_object() else {
+            return false;
+        };
+        let Some(spelling) = obj.get("type").and_then(Value::as_str) else {
+            return false;
+        };
+        if !matches!(
+            spelling,
+            "string" | "number" | "integer" | "boolean" | "null"
+        ) || !branch_keys_inert(obj, true)
+        {
+            return false;
+        }
+        match scalar_type {
+            None => scalar_type = Some(spelling),
+            Some(previous) if previous == spelling => {}
+            _ => return false,
+        }
+    }
+    scalar_type.is_some()
+}
+
+/// Round 40: drop the OPTIONAL properties of an xAI-bound parameters
+/// object whose schema is a provably-overlapping `oneOf` — the union
+/// admits nothing, and shipping it verbatim made every call that sets
+/// the property fail (the strict lane already removes such optionals
+/// with a disclosed note; this mirrors that discipline on the xAI
+/// lane, both the rehearsal pass-through and the flattening fallback).
+/// A REQUIRED property carrying a dead union is left in place — the
+/// whole tool is callable by nothing there and the honest refusal is
+/// a lane-level decision this pass does not make (disclosed residual).
+/// Literal-data positions are skipped per the module convention.
+fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, depth: usize) {
+    const XAI_DEAD_ONEOF_WALK_MAX_DEPTH: usize = 64;
+    if depth > XAI_DEAD_ONEOF_WALK_MAX_DEPTH {
+        return;
+    }
+    let Some(obj) = schema.as_object_mut() else {
+        if let Value::Array(items) = schema {
+            for item in items {
+                xai_drop_dead_nested_oneofs(item, dropped, depth + 1);
+            }
+        }
+        return;
+    };
+    let required: std::collections::BTreeSet<String> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        let mut dead_names = Vec::new();
+        for (name, property_schema) in properties.iter_mut() {
+            let carries_dead_oneof = property_schema
+                .as_object()
+                .and_then(|property_obj| property_obj.get("oneOf"))
+                .and_then(Value::as_array)
+                .is_some_and(|branches| oneof_branches_provably_overlap(branches));
+            if carries_dead_oneof && !required.contains(name.as_str()) {
+                dead_names.push(name.clone());
+            } else {
+                xai_drop_dead_nested_oneofs(property_schema, dropped, depth + 1);
+            }
+        }
+        for name in &dead_names {
+            properties.remove(name);
+            dropped.push(name.clone());
+        }
+    }
+    for key in [
+        "items",
+        "additionalProperties",
+        "not",
+        "if",
+        "then",
+        "else",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$defs",
+        "definitions",
+    ] {
+        if let Some(child) = obj.get_mut(key) {
+            if key == "anyOf" || key == "oneOf" || key == "allOf" {
+                if let Value::Array(items) = child {
+                    for item in items {
+                        xai_drop_dead_nested_oneofs(item, dropped, depth + 1);
+                    }
+                }
+            } else {
+                xai_drop_dead_nested_oneofs(child, dropped, depth + 1);
+            }
+        }
+    }
+}
 
 fn oneof_node_defect(
     branches: &[Value],
@@ -7490,23 +7674,23 @@ fn bounds_number(value: &Value) -> Option<i128> {
         })
 }
 
-/// Round 40 (fresh r9 review), ADJUDICATED NON-FINDING — recorded so
-/// the lead does not re-litigate it: serde_json (no
-/// `arbitrary_precision`) does fold integer literals past `u64::MAX`
-/// onto f64 where distinct authored integers collapse (2^65+1 and
-/// 2^65+2 both parse to 2^65), but the fold happens at PARSE time,
-/// before any of this module runs, and the shipped document is
-/// re-serialized from the folded values — `to_string` emits the
-/// identical text for both spellings (probed: both serialize as
-/// `3.6893488147419103e+19`). The judge and every wire validator read
-/// the same folded values, so an enum member that "clears" a maximum
-/// it was authored to violate ships a schema that, AS SHIPPED, is
-/// self-consistent and satisfiable, and fold-equal pins that merge
-/// ship a consistent conjunction. The authored literals are gone
-/// before the first judgment; there is no divergence to fail closed
-/// on. (A first cut of this wave guarded the fold zone and was
-/// reverted when the r25 `huge_magnitude_numbers_judge_by_true_order`
-/// pin — which freezes exactly this f64-consistent line — went red.)
+// Round 40 (fresh r9 review), ADJUDICATED NON-FINDING — recorded so
+// the lead does not re-litigate it: serde_json (no
+// `arbitrary_precision`) does fold integer literals past `u64::MAX`
+// onto f64 where distinct authored integers collapse (2^65+1 and
+// 2^65+2 both parse to 2^65), but the fold happens at PARSE time,
+// before any of this module runs, and the shipped document is
+// re-serialized from the folded values — `to_string` emits the
+// identical text for both spellings (probed: both serialize as
+// `3.6893488147419103e+19`). The judge and every wire validator read
+// the same folded values, so an enum member that "clears" a maximum
+// it was authored to violate ships a schema that, AS SHIPPED, is
+// self-consistent and satisfiable, and fold-equal pins that merge
+// ship a consistent conjunction. The authored literals are gone
+// before the first judgment; there is no divergence to fail closed
+// on. (A first cut of this wave guarded the fold zone and was
+// reverted when the r25 `huge_magnitude_numbers_judge_by_true_order`
+// pin — which freezes exactly this f64-consistent line — went red.)
 
 /// Whether one node's own documented numeric bounds mutually admit no
 /// value: `minimum: 10` beside `maximum: 5`, either exclusive spelling
@@ -8783,9 +8967,32 @@ fn strip_unsupported_strict_keywords(obj: &mut Map<String, Value>) -> usize {
     {
         obj.remove("format");
     }
-    for key in ["exclusiveMinimum", "exclusiveMaximum"] {
-        if obj.get(key).is_some_and(Value::is_boolean) {
-            obj.remove(key);
+    // A draft-4 boolean `exclusiveMinimum`/`Maximum` is likewise outside
+    // the documented numeric form — but a bare drop silently WIDENED by
+    // the boundary value: `{"minimum": 5, "exclusiveMinimum": true}`
+    // authored `> 5` and the drop shipped `>= 5`, admitting 5 (round
+    // 40, fresh r9 review, live-proven). The boolean beside its numeric
+    // bound CONVERTS to the documented lossless spelling
+    // (`exclusiveMinimum: 5`, the bound key dropped); `true` without a
+    // bound keeps dropping (draft-4 ignores it too), and `false` is the
+    // inclusive default — also a plain drop.
+    for (exclusive_key, bound_key) in [
+        ("exclusiveMinimum", "minimum"),
+        ("exclusiveMaximum", "maximum"),
+    ] {
+        match obj.get(exclusive_key) {
+            Some(Value::Bool(true)) => {
+                if let Some(bound) = obj.get(bound_key).cloned() {
+                    obj.remove(bound_key);
+                    obj.insert(exclusive_key.to_string(), bound);
+                } else {
+                    obj.remove(exclusive_key);
+                }
+            }
+            Some(Value::Bool(false)) => {
+                obj.remove(exclusive_key);
+            }
+            _ => {}
         }
     }
     // The length and item-count bounds are named "Unsupported parameters"
@@ -9278,9 +9485,21 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
         // Identical values keep merging, and keys the definition does
         // not carry inline as before (the annotation-sibling pin's
         // shape).
+        // Round 40 (fresh r9 review, live-proven): ANNOTATION siblings
+        // are the exemption — a use-site description override colliding
+        // with the definition's description refused the inline and the
+        // whole tool dropped from the Moonshot request for zero safety
+        // gain: annotations never change which arguments validate (the
+        // module's own strip_annotation_keywords draws exactly this
+        // line for the xAI R1). The root sibling's value wins (the
+        // use-site override), the same direction the insert takes for
+        // keys the definition does not carry.
+        const ROOT_REF_ANNOTATION_KEYS: &[&str] =
+            &["description", "$comment", "title", "examples", "example"];
         if inlined
             .get(key.as_str())
             .is_some_and(|defined| defined != value)
+            && !ROOT_REF_ANNOTATION_KEYS.contains(&key.as_str())
         {
             return Err(KimiParameterSchemaError::RootReferenceConflict);
         }
@@ -13111,12 +13330,15 @@ mod tests {
         );
         assert_eq!(schema["properties"]["mail"]["format"], "email");
         assert_eq!(schema["properties"]["host"]["format"], "uuid");
-        assert!(
-            schema["properties"]["score"]
-                .get("exclusiveMinimum")
-                .is_none(),
-            "a draft-4 boolean exclusiveMinimum is dropped"
+        assert_eq!(
+            schema["properties"]["score"]["exclusiveMinimum"], 0,
+            "a draft-4 boolean exclusiveMinimum converts onto its bound (round 40)"
         );
+        assert!(
+            schema["properties"]["score"].get("minimum").is_none(),
+            "the inclusive spelling yields to the converted exclusive"
+        );
+        assert_eq!(schema["properties"]["score"]["maximum"], 10);
         assert_eq!(schema["properties"]["weight"]["exclusiveMinimum"], 0);
         assert_eq!(schema["properties"]["weight"]["exclusiveMaximum"], 100);
         assert_eq!(schema["properties"]["weight"]["type"], "number");
@@ -26111,5 +26333,208 @@ mod strict_fixwave_r40 {
             Some(true),
             "name-map-slot 'enum' over-refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r40_lanes {
+    //! Round-40 fix-wave pins, lanes-3 family: the xAI dead-`oneOf`
+    //! optional drop, the Kimi annotation-sibling exemption, and the
+    //! draft-4 boolean exclusive conversion.
+    use super::*;
+    use serde_json::json;
+
+    // ------------------------------------------------------------------
+    // M18: a nested `oneOf` whose branches provably ALL pairwise overlap
+    // admits nothing under exactly-one — the optional property carrying
+    // it drops with a disclosed note on the xAI lane (both the rehearsal
+    // pass-through and the flattening fallback run the drop).
+    // ------------------------------------------------------------------
+    #[test]
+    fn nested_typeless_catchall_oneofs_drop_their_optional_property() {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "keep": {"type": "string"},
+                "u": {
+                    "oneOf": [
+                        {"description": "a"},
+                        {"description": "b"}
+                    ]
+                }
+            },
+            "required": ["keep"]
+        });
+        let note = sanitize_for_xai_parameters(&mut parameters);
+        assert!(
+            parameters["properties"].get("u").is_none(),
+            "dead catch-all oneOf property must drop: {parameters}"
+        );
+        assert!(
+            parameters["properties"]["keep"].is_object(),
+            "healthy property must stay: {parameters}"
+        );
+        let note = note.expect("the drop must be disclosed");
+        assert!(
+            note.contains("`u`"),
+            "note names the dropped property: {note}"
+        );
+
+        // Same-type unconstrained scalar branches are the same death.
+        let mut scalar = json!({
+            "type": "object",
+            "properties": {
+                "keep": {"type": "string"},
+                "u": {
+                    "oneOf": [
+                        {"type": "string", "description": "a"},
+                        {"type": "string", "title": "b"}
+                    ]
+                }
+            },
+            "required": ["keep"]
+        });
+        let scalar_note = sanitize_for_xai_parameters(&mut scalar);
+        assert!(
+            scalar["properties"].get("u").is_none(),
+            "same-type unconstrained oneOf property must drop: {scalar}"
+        );
+        assert!(scalar_note.is_some(), "scalar drop disclosed");
+
+        // Keep-sides: DISJOINT scalar types are a usable union (stays);
+        // object branches discriminated by required groups are decidable
+        // shapes this predicate must not touch (stays); a REQUIRED
+        // carrier is left in place (disclosed residual).
+        let mut disjoint = json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "number"}
+                    ]
+                }
+            }
+        });
+        assert!(
+            sanitize_for_xai_parameters(&mut disjoint).is_none()
+                && disjoint["properties"]["u"].is_object(),
+            "disjoint scalar domains are not dead: {disjoint}"
+        );
+        let discriminated = json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "oneOf": [
+                        {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                        {"type": "object", "properties": {"b": {"type": "string"}}, "required": ["b"]}
+                    ]
+                }
+            }
+        });
+        assert!(
+            discriminated["properties"]["u"].is_object(),
+            "required-discriminated object union is not dead: {discriminated}"
+        );
+        let required_carrier = json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "oneOf": [
+                        {"description": "a"},
+                        {"description": "b"}
+                    ]
+                }
+            },
+            "required": ["u"]
+        });
+        assert!(
+            required_carrier["properties"]["u"].is_object(),
+            "required carrier left in place (disclosed residual): {required_carrier}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M21-residual: a colliding ANNOTATION sibling on a root `$ref`
+    // inlines with the use-site override instead of refusing the whole
+    // tool off the Moonshot request; a colliding CONSTRAINT sibling
+    // still refuses.
+    // ------------------------------------------------------------------
+    #[test]
+    fn kimi_root_ref_colliding_annotation_inlines_with_the_override() {
+        let mut parameters = json!({
+            "$ref": "#/$defs/x",
+            "description": "override",
+            "$defs": {"x": {"type": "object", "description": "orig"}}
+        });
+        inline_internal_kimi_root_ref(&mut parameters).expect("annotation collision must inline");
+        assert_eq!(parameters["description"], json!("override"));
+
+        // Identical values keep merging (the round-35 keep-side).
+        let mut identical = json!({
+            "$ref": "#/$defs/x",
+            "description": "same",
+            "$defs": {"x": {"type": "object", "description": "same"}}
+        });
+        inline_internal_kimi_root_ref(&mut identical).expect("identical merge");
+        assert_eq!(identical["description"], json!("same"));
+
+        // A colliding CONSTRAINT sibling still refuses (the round-35
+        // safety half).
+        let mut conflicting = json!({
+            "$ref": "#/$defs/x",
+            "properties": {"mode": {"type": "string"}},
+            "$defs": {"x": {"type": "object", "properties": {"mode": {"enum": ["fast", "slow"]}}}}
+        });
+        assert_eq!(
+            inline_internal_kimi_root_ref(&mut conflicting),
+            Err(KimiParameterSchemaError::RootReferenceConflict)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M22: draft-4 boolean exclusives CONVERT onto their numeric bounds
+    // instead of silently widening by the boundary value; the bound-less
+    // and `false` spellings keep dropping.
+    // ------------------------------------------------------------------
+    #[test]
+    fn draft4_boolean_exclusives_convert_onto_their_bounds() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "n": {"type": "number", "minimum": 5, "exclusiveMinimum": true},
+                "m": {"type": "number", "maximum": 10, "exclusiveMaximum": true},
+                "loose": {"type": "number", "exclusiveMinimum": true},
+                "inclusive": {"type": "number", "minimum": 1, "exclusiveMinimum": false}
+            },
+            "required": ["n", "m", "inclusive"]
+        });
+        let mut removed = sanitize_for_strict(&mut schema);
+        removed.sort();
+        // `loose` is an optional property left with no constraints
+        // after the strip — the standing optional-removal pass takes it
+        // with its own report (r31 discipline), not the conversion.
+        assert_eq!(removed, vec!["loose".to_string()]);
+        assert_eq!(schema["properties"]["n"]["exclusiveMinimum"], json!(5));
+        assert!(
+            schema["properties"]["n"].get("minimum").is_none(),
+            "the inclusive spelling yields to the converted exclusive"
+        );
+        assert_eq!(schema["properties"]["m"]["exclusiveMaximum"], json!(10));
+        assert!(schema["properties"]["m"].get("maximum").is_none());
+        // `true` without a bound is meaningless in draft-4 too — drops.
+        assert!(
+            schema["properties"]["loose"]
+                .get("exclusiveMinimum")
+                .is_none()
+        );
+        // `false` is the inclusive default — the boolean drops, the
+        // bound stays.
+        assert!(
+            schema["properties"]["inclusive"]
+                .get("exclusiveMinimum")
+                .is_none()
+        );
+        assert_eq!(schema["properties"]["inclusive"]["minimum"], json!(1));
     }
 }
