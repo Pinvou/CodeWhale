@@ -1330,7 +1330,7 @@ impl AutomationManager {
             // archive that may exist but cannot be stat'ed.
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("Failed to check archive at {}", dir.display()))
+                    .with_context(|| format!("Failed to check archive at {}", dir.display()));
             }
         }
         let mut entries = Vec::new();
