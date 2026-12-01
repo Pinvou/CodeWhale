@@ -593,6 +593,9 @@ fn forkguard_shell_catalog_guidance_matches_execution() {
             .description()
             .contains("`,`- or `''`-bearing commands on a Windows host")
     );
+    assert!(readonly.description().contains(
+        "a `**` glob is refused whenever the detected shell is not one whose glob semantics the gate probes"
+    ));
     assert!(
         readonly
             .description()
@@ -6812,6 +6815,50 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
     assert!(readonly_compound_refused_by_shell_kind(&bash, "cat 'a''b.txt'").is_none());
     assert!(readonly_compound_refused_by_shell_kind(&zsh, "cat 'a''b.txt'").is_none());
     assert!(readonly_compound_refused_by_shell_kind(&dash, "cat 'a''b.txt'").is_none());
+    // fish expands a final `**` RECURSIVELY by default (its own wildcard
+    // spec pins the recursion — no trailing slash, no option), while the
+    // walker judges one depth for the probed POSIX lanes where a trailing
+    // `**` is a plain `*`. On an unlisted `$SHELL` binary `cat sub/**`
+    // would bind a depth-2 outside-resolving directory symlink the gate
+    // never judged, so `**` refuses for every binary outside the probed
+    // set and stays admitted for the probed ones. A plain `*` — depth-1
+    // on fish too — keeps its admission on every lane.
+    let fish = ShellKind::Custom {
+        binary: "/usr/bin/fish".to_string(),
+        flag: "-c".to_string(),
+    };
+    let nu = ShellKind::Custom {
+        binary: "/usr/bin/nu".to_string(),
+        flag: "-c".to_string(),
+    };
+    let busybox = ShellKind::Custom {
+        binary: "/bin/busybox".to_string(),
+        flag: "sh".to_string(),
+    };
+    for (kind, label) in [(&fish, "fish"), (&nu, "nu"), (&busybox, "busybox")] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(kind, "pwd; cat sub/**").is_some(),
+            "{label} must refuse a `**` glob its semantics are not probed for"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(kind, "cat sub/**/escape").is_some(),
+            "{label} must refuse a mid-pattern `**` too"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(kind, "cat sub/*").is_none(),
+            "{label} keeps the plain-star admission"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(kind, "pwd; cat ok.txt").is_none(),
+            "{label} keeps the star-free compound admission"
+        );
+    }
+    for kind in [&bash, &sh, &zsh, &dash] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(kind, "cat sub/**").is_none(),
+            "a probed POSIX binary keeps the trailing-`**` admission"
+        );
+    }
     // The pipefail prefix rides only binaries that speak it. `/bin/sh` stays
     // unprefixed because that path is bash on macOS but dash on Debian and
     // Ubuntu, where the prefix aborts the whole `-c` payload before anything
