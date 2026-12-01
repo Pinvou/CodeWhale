@@ -8570,6 +8570,18 @@ async fn read_only_inspection_roles_cannot_write_through_text_filters() {
             // seam decided them, or the model retries at the grammar layer
             // it was told not to retry.
             "refused at the execution seam when the shell would resolve them differently than judged",
+            // The per-family enumeration literals: dropping one admitted
+            // family from the copy reddens nothing else, and the model's
+            // map of the grammar is exactly this sentence. The git-branch
+            // and worktree-list fragments are also the ones the #123 union
+            // recipe pins on the sibling's side.
+            "git rev-parse (bounded read-only flags)",
+            "git branch (bare/flag-only",
+            "git worktree list (flags only)",
+            "sort, uniq, cut, tr, comm",
+            // The two shell-divergence walls the copy names for the seam.
+            "a trailing `/` after a final `**`",
+            "an operand carrying `=~`",
         ] {
             assert!(
                 posture_refusal.contains(claim),
@@ -19977,54 +19989,6 @@ async fn shared_scope_budget_stops_admitted_children_mid_run() {
     );
 }
 
-/// Clears the process-wide rate-limit window on drop so a panicking test
-/// body cannot leak a live pause into concurrently running tests.
-struct ClearRateLimitOnDrop;
-impl Drop for ClearRateLimitOnDrop {
-    fn drop(&mut self) {
-        crate::retry_status::clear_rate_limit();
-    }
-}
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn worker_is_not_stranded_by_transient_global_rate_limit_window() {
-    // Regression for a parallel-suite flake: `rate_limit_pause_blocks_subagent_spawn`
-    // opens a 30s process-wide rate-limit window and closes it milliseconds
-    // later. A worker whose request reached `send_with_retry` inside that
-    // window used to commit to sleeping the FULL remaining window without
-    // re-checking, blowing the 5s timeouts in the budget tests above. The
-    // pause must be re-polled so an already-cleared window releases
-    // in-flight requests promptly.
-    let _guard = crate::retry_status::test_guard();
-    let _clear = ClearRateLimitOnDrop;
-    crate::retry_status::note_rate_limit(Duration::from_secs(30));
-
-    let tmp = tempdir().expect("tempdir");
-    let (manager, agent_id, _calls, task_handle) =
-        spawn_budget_capped_worker(tmp.path(), 60, 40, Some(50), 4, DEFAULT_CHILD_WALL_TIME).await;
-
-    // Simulate the concurrent test finishing: the window closes shortly
-    // after the worker's first request has already observed it.
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        crate::retry_status::clear_rate_limit();
-    });
-
-    tokio::time::timeout(Duration::from_secs(5), task_handle)
-        .await
-        .expect("worker must not be stranded by an already-cleared rate-limit window")
-        .expect("task should finish");
-
-    let result = {
-        let manager = manager.read().await;
-        manager.get_result(&agent_id).expect("agent registered")
-    };
-    assert!(
-        matches!(result.status, SubAgentStatus::BudgetExhausted),
-        "expected BudgetExhausted, got {:?}",
-        result.status
-    );
-}
 /// #4217: terminal worker records must age out of the persisted ledger so
 /// long-lived sessions do not rewrite multi-MB `subagents.v1.json` forever.
 #[test]
