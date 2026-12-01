@@ -2425,6 +2425,156 @@ async fn tool_free_subagent_omits_chat_tools_and_tool_choice() {
     );
 }
 
+/// A Moonshot-route chat client against an in-process fake whose first
+/// response carries a tool call with malformed arguments and whose second
+/// response is the final text. The blocking decoder mints the
+/// malformed-arguments sentinel for the malformed call (chat.rs), so the
+/// child loop receives exactly the payload the refusal gate must catch.
+async fn moonshot_sentinel_tool_call_client() -> (
+    DeepSeekClient,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/{*path}",
+        post({
+            let calls = Arc::clone(&calls);
+            let bodies = Arc::clone(&bodies);
+            move |Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls);
+                let bodies = Arc::clone(&bodies);
+                async move {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    bodies
+                        .lock()
+                        .expect("request body recorder mutex poisoned")
+                        .push(body);
+                    let message = if attempt == 1 {
+                        json!({
+                            "role": "assistant",
+                            "content": serde_json::Value::Null,
+                            "tool_calls": [{
+                                "id": "call_sentinel",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": "not-json{"
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "role": "assistant",
+                            "content": "done"
+                        })
+                    };
+                    Json(json!({
+                        "id": format!("chatcmpl-test-{attempt}"),
+                        "model": "kimi-k2.5",
+                        "choices": [{
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "total_tokens": 2
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake chat server");
+    let addr = listener.local_addr().expect("fake chat server addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut providers = crate::config::ProvidersConfig::default();
+    providers.moonshot = crate::config::ProviderConfig {
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("http://{addr}/v1")),
+        ..Default::default()
+    };
+    let config = crate::config::Config {
+        api_key: Some("test-key".to_string()),
+        provider: Some("moonshot".to_string()),
+        providers: Some(providers),
+        ..crate::config::Config::default()
+    };
+    let client = DeepSeekClient::new(&config).expect("fake Moonshot chat client");
+    (client, calls, bodies)
+}
+
+#[tokio::test]
+async fn blocking_child_loop_refuses_the_moonshot_malformed_arguments_sentinel() {
+    // The engine's object gate covers the parent turn loop; the blocking
+    // child loop executes tool_use blocks straight from the blocking
+    // decoder, which mints the structurally valid `{"raw_arguments": …}`
+    // object for a malformed Moonshot call. This pins the WIRING, not just
+    // the helper's classification: without the refusal in `run_subagent`,
+    // the sentinel reaches the handler and the transcript carries the
+    // tool's own error instead of the malformed receipt.
+    let tmp = tempdir().expect("tempdir");
+    let (client, calls, bodies) = moonshot_sentinel_tool_call_client().await;
+    let manager = Arc::new(RwLock::new(SubAgentManager::new(
+        tmp.path().to_path_buf(),
+        2,
+    )));
+    let mut runtime = stub_runtime();
+    runtime.client = client;
+    runtime.manager = manager;
+    runtime.context = ToolContext::new(tmp.path());
+    runtime.model = "kimi-k2.5".to_string();
+    runtime
+        .role_models
+        .insert("worker".to_string(), "kimi-k2.5".to_string());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let result = run_subagent(
+        &runtime,
+        "agent_moonshot_sentinel".to_string(),
+        FleetRole::Worker,
+        "Inspect the workspace and report findings.".to_string(),
+        make_assignment(),
+        Some(vec!["Bash".to_string()]),
+        false,
+        Instant::now(),
+        4,
+        None,
+        None,
+        input_rx,
+    )
+    .await
+    .expect("the child should complete after refusing the sentinel");
+
+    assert_eq!(result.status, SubAgentStatus::Completed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "step 1 refuses the sentinel, step 2 sends its receipt and finishes"
+    );
+    let bodies = bodies.lock().expect("recorder mutex poisoned");
+    assert_eq!(bodies.len(), 2, "one tool step plus the final step");
+    let follow_up = bodies[1].to_string();
+    assert!(
+        follow_up.contains("malformed tool arguments from model"),
+        "the sentinel refusal must reach the model as the tool result so it \
+         can recover, not the handler's output: {follow_up}"
+    );
+    assert!(
+        follow_up.contains("expected a JSON object"),
+        "the child loop's receipt must name the object-gate shape: {follow_up}"
+    );
+}
+
 async fn transient_header_timeout_then_success_chat_client(
     response_text: &str,
 ) -> (DeepSeekClient, Arc<AtomicUsize>) {
@@ -7598,9 +7748,9 @@ fn a_child_allowlist_cannot_widen_an_explicit_parent_tool_scope() {
     assert_eq!(
         intersect_explicit_tool_scope(
             &crate::worker_profile::ToolScope::Inherit,
-            Some(vec!["exec_shell".to_string()])
+            Some(vec!["Bash".to_string()])
         ),
-        Some(vec!["exec_shell".to_string()]),
+        Some(vec!["Bash".to_string()]),
     );
     assert_eq!(
         intersect_explicit_tool_scope(&crate::worker_profile::ToolScope::Inherit, None),
@@ -21380,7 +21530,7 @@ async fn tracked_running_background_shell_keeps_its_owner_off_the_heartbeat_reap
         make_assignment(),
         "deepseek-v4-flash".to_string(),
         Some("Blue".to_string()),
-        Some(vec!["exec_shell".to_string()]),
+        Some(vec!["Bash".to_string()]),
         input_tx,
         PathBuf::from("."),
         "boot_test".to_string(),
