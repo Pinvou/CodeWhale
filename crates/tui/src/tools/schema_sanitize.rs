@@ -3921,6 +3921,68 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     if closure_escape && obj.get(key) != Some(branch_value) {
         return true;
     }
+    // Round 40 (fresh r9 review, live-proven): the same-object PAIRING
+    // keywords. A keyword that only means something beside its partner
+    // re-scopes both halves when one merges into a node already carrying
+    // the other: draft-7 `items` beside `prefixItems` governs only
+    // positions past the prefix (either direction — the survivor's
+    // whole-array `items` silently stops constraining positions inside
+    // the prefix), `contains` beside `minContains`/`maxContains` either
+    // activates an inert count or relaxes the authored floor, and a
+    // surviving `then`/`else` pairs with the parent's inert `if` (or
+    // the reverse), promoting a conditional constraint to
+    // unconditional on the merged node. Keep-sides: the counts-less
+    // `contains` shape pairs with nothing (the r35 freeze), empty
+    // containers assert nothing (`then: {}`, `contains: {}`), and
+    // absent partners never fire — except draft-7 `items: []`, the
+    // empty tuple, which constrains exactly like the non-empty forms.
+    let incoming_live = !is_empty_container(branch_value)
+        || (key == "items" && branch_value.as_array().is_some_and(|a| a.is_empty()));
+    let pairing = incoming_live
+        && match key {
+            "items" => obj.contains_key("prefixItems") || obj.contains_key("additionalItems"),
+            "prefixItems" | "additionalItems" => obj.contains_key("items"),
+            "contains" => obj.contains_key("minContains") || obj.contains_key("maxContains"),
+            "minContains" | "maxContains" => obj.contains_key("contains"),
+            "if" => obj.contains_key("then") || obj.contains_key("else"),
+            "then" | "else" => obj.contains_key("if"),
+            _ => false,
+        };
+    if pairing {
+        return true;
+    }
+    // Round 40 (fresh r9 review, live-proven): the REVERSE closure
+    // direction. The round-34 arm above refuses a feeder merging into a
+    // node that already carries a closure; the survivor can also BE the
+    // closure — `additionalProperties: false` arriving at a node with
+    // declared `properties` re-scopes the closure around the merged
+    // property set: the authored survivor (no declared properties)
+    // forbids every key, while the merged shape exempts the parent's
+    // names, so `{"a":1}` flips authored-FAIL -> merged-PASS (and the
+    // `required` variant resurrects a branch that authored nothing —
+    // required beside a closure that forbids the required name admits
+    // nothing at all). Schema-form and bool-false closures constrain;
+    // `true` constrains nothing and stays mergeable (the family
+    // doctrine). An `unevaluated*` closure beside declared feeders
+    // evaluates exactly those feeder keys, the same re-scope. The
+    // feeder's PRESENCE is enough — `{"properties": {},
+    // "unevaluatedProperties": false}` asserts no-keys objects, which
+    // the merge would narrow away from the authored union (the r32
+    // finding's own shape, arriving from the other side).
+    let incoming_closure = matches!(
+        key,
+        "additionalProperties" | "unevaluatedProperties" | "unevaluatedItems"
+    ) && matches!(branch_value, Value::Bool(false) | Value::Object(_))
+        && !is_empty_container(branch_value)
+        && match key {
+            "additionalProperties" | "unevaluatedProperties" => {
+                obj.contains_key("properties") || obj.contains_key("patternProperties")
+            }
+            _ => obj.contains_key("items") || obj.contains_key("prefixItems"),
+        };
+    if incoming_closure {
+        return true;
+    }
     // Round 35 (fresh r8 review, live-proven): merging a string-domain
     // constraint beside a DIFFERENT one needs the intersection chase the
     // judge does not have — `anyOf:[{type:string,pattern:"^a$"}]`
@@ -25319,5 +25381,348 @@ mod strict_fixwave_r39 {
         // only thing this fix changes.
         assert_eq!(schema["type"], json!("object"));
         assert!(schema.get("anyOf").is_none());
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r40 {
+    //! Round-40 fix-wave pins (fresh r9 review, lanes 1-3): every pin
+    //! freezes a refusal this wave added or a keep-side an earlier
+    //! round froze. The refusal pins assert the union SURVIVES the
+    //! nullable collapse / single-element collapse where the pre-wave
+    //! tree merged it lossily (the lane probes documented the buggy
+    //! merge as ESCAPE asserts before the fix).
+    use super::*;
+    use serde_json::json;
+
+    fn wave_tool(input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: "wave_probe".to_string(),
+            description: "wave_probe".to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn wave_verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![wave_tool(schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    fn wave_sanitized(schema: Value) -> Value {
+        let mut schema = schema;
+        sanitize(&mut schema);
+        schema
+    }
+
+    // ------------------------------------------------------------------
+    // M6: a survivor-side closure (`additionalProperties: false`, with
+    // or without `required`) merging beside declared parent properties
+    // re-scopes the closure — the authored survivor forbids every key,
+    // the merged shape exempts the parent's names. Both directions of
+    // the lossy merge keep the authored union now.
+    // ------------------------------------------------------------------
+    #[test]
+    fn survivor_closure_beside_parent_properties_keeps_the_union() {
+        let out = wave_sanitized(json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "additionalProperties": false}
+            ]
+        }));
+        assert!(
+            out.get("anyOf").is_some(),
+            "AP-only survivor merged lossily: {out}"
+        );
+
+        let out2 = wave_sanitized(json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "required": ["a"], "additionalProperties": false}
+            ]
+        }));
+        assert!(
+            out2.get("anyOf").is_some(),
+            "required+AP survivor merged lossily: {out2}"
+        );
+
+        // The survivor's schema-FORM closure is the same re-scope.
+        let out3 = wave_sanitized(json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "additionalProperties": {"type": "string"}}
+            ]
+        }));
+        assert!(
+            out3.get("anyOf").is_some(),
+            "schema-form closure survivor merged lossily: {out3}"
+        );
+
+        // Keep-side (r33/r34 closure_escape, the fixed direction): a
+        // properties-bearing survivor into a parent carrying the closure
+        // keeps the union — unchanged by this wave.
+        let kept = wave_sanitized(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}}}
+            ]
+        }));
+        assert!(
+            kept.get("anyOf").is_some(),
+            "closure_escape arm regressed: {kept}"
+        );
+
+        // Keep-side: a closure arriving where NO feeder is declared
+        // still merges (nothing to re-scope).
+        let merged = wave_sanitized(json!({
+            "type": "object",
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "additionalProperties": false}
+            ]
+        }));
+        assert!(
+            merged.get("anyOf").is_none(),
+            "feeder-less closure refused — over-firing: {merged}"
+        );
+        assert_eq!(merged["additionalProperties"], json!(false));
+    }
+
+    // ------------------------------------------------------------------
+    // M7: `items` x `prefixItems` same-object re-scope, both directions.
+    // ------------------------------------------------------------------
+    #[test]
+    fn items_and_prefix_items_pair_across_the_union() {
+        let out = wave_sanitized(json!({
+            "type": "array",
+            "prefixItems": [{"type": "string"}],
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "items": {"type": "integer"}}
+            ]
+        }));
+        assert!(
+            out.get("anyOf").is_some(),
+            "prefixItems-parent/items-survivor merged lossily: {out}"
+        );
+
+        let out2 = wave_sanitized(json!({
+            "type": "array",
+            "items": {"type": "integer"},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "prefixItems": [{"type": "string"}]}
+            ]
+        }));
+        assert!(
+            out2.get("anyOf").is_some(),
+            "items-parent/prefixItems-survivor merged lossily: {out2}"
+        );
+
+        // Draft-7 `items: []` (the empty tuple — only `[]` admitted)
+        // beside a prefix pairs like any constraining items.
+        let out3 = wave_sanitized(json!({
+            "type": "array",
+            "prefixItems": [{"type": "string"}],
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "items": []}
+            ]
+        }));
+        assert!(
+            out3.get("anyOf").is_some(),
+            "draft-7 empty-tuple items merged lossily: {out3}"
+        );
+
+        // Keep-side: the r34 unevaluatedItems closure family still
+        // refuses, and a permissive `items: {}` beside no partner still
+        // merges.
+        let kept = wave_sanitized(json!({
+            "type": "array",
+            "unevaluatedItems": false,
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "items": {"type": "integer"}}
+            ]
+        }));
+        assert!(
+            kept.get("anyOf").is_some(),
+            "unevaluatedItems closure_escape arm regressed: {kept}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M8: `contains` x `minContains`/`maxContains` cross-object pairing,
+    // both directions (inert count activation; floor relaxation).
+    // ------------------------------------------------------------------
+    #[test]
+    fn contains_and_counts_pair_across_the_union() {
+        let out = wave_sanitized(json!({
+            "type": "array",
+            "minContains": 5,
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "contains": {"type": "string"}}
+            ]
+        }));
+        assert!(
+            out.get("anyOf").is_some(),
+            "inert minContains activated by the merge: {out}"
+        );
+
+        let out2 = wave_sanitized(json!({
+            "type": "array",
+            "contains": {"type": "string"},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "minContains": 0}
+            ]
+        }));
+        assert!(
+            out2.get("anyOf").is_some(),
+            "contains floor relaxed by the merged count: {out2}"
+        );
+
+        // Keep-side (r33 arm + r35 freeze): an empty `contains` without
+        // counts pairs with nothing and keeps merging losslessly.
+        let merged = wave_sanitized(json!({
+            "type": "array",
+            "anyOf": [
+                {"type": "null"},
+                {"type": "array", "contains": {}}
+            ]
+        }));
+        assert!(
+            merged.get("anyOf").is_none(),
+            "counts-less empty contains refused — over-firing: {merged}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M9: `if`/`then`/`else` cross-object activation. The pin-free
+    // parent direction was already refused (SURVIVOR_NULL_SUBSCHEMA_
+    // KEYS); the pinned-parent direction pairs now too.
+    // ------------------------------------------------------------------
+    #[test]
+    fn conditionals_pair_across_the_union_even_beside_parent_pins() {
+        // Pin-free keep-side: unchanged refusal.
+        let kept = wave_sanitized(json!({
+            "type": "object",
+            "if": {"required": ["mode"]},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "then": {"required": ["confirm"]}}
+            ]
+        }));
+        assert!(
+            kept.get("anyOf").is_some(),
+            "pin-free conditional refusal regressed: {kept}"
+        );
+
+        // Pinned parent (the M9 escape): the inert `then` must not pair
+        // with the parent's `if` beside the parent's enum pin.
+        let kept2 = wave_sanitized(json!({
+            "type": "object",
+            "enum": [{"mode": "fast"}],
+            "if": {"required": ["mode"]},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "then": {"required": ["confirm"]}}
+            ]
+        }));
+        assert!(
+            kept2.get("anyOf").is_some(),
+            "pinned-parent conditional merged lossily: {kept2}"
+        );
+
+        // Mirror direction: the survivor's `if` beside the parent's
+        // `then`.
+        let kept3 = wave_sanitized(json!({
+            "type": "object",
+            "then": {"required": ["confirm"]},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "if": {"required": ["mode"]}}
+            ]
+        }));
+        assert!(
+            kept3.get("anyOf").is_some(),
+            "if-survivor/then-parent merged lossily: {kept3}"
+        );
+
+        // Keep-side: an inert `then: {}` beside a PINNED parent's `if`
+        // merges — the empty conditional constrains nothing, so only the
+        // live pairings refuse. (Beside a pin-free parent the
+        // SURVIVOR_NULL_SUBSCHEMA_KEYS refusal governs any
+        // conditional-bearing survivor, empty or not — the pinned path
+        // is where this wave's pairing table alone decides.)
+        let merged = wave_sanitized(json!({
+            "type": "object",
+            "enum": [{"mode": "fast"}],
+            "if": {"required": ["mode"]},
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "then": {}}
+            ]
+        }));
+        assert!(
+            merged.get("anyOf").is_none(),
+            "empty then refused — over-firing: {merged}"
+        );
+        assert!(merged.get("if").is_some() && merged.get("then").is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // Funnel-level discrimination: the merged shapes above ship on the
+    // default/Anthropic lanes; on the strict lane a required union
+    // position abstains either way (nullable), so the sanitized tree is
+    // the shipping artifact this wave protects.
+    // ------------------------------------------------------------------
+    #[test]
+    fn pairing_refusals_do_not_disturb_the_strict_funnel() {
+        // A clean tool still ships strict.
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {"keep": {"type": "string"}},
+                "required": ["keep"]
+            })),
+            Some(true)
+        );
+        // The M8 escape shape at a required position abstains (the
+        // nullable union) — same verdict the pre-wave tree produced for
+        // the kept union.
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "keep": {"type": "string"},
+                    "p": {
+                        "type": "array",
+                        "minContains": 5,
+                        "anyOf": [
+                            {"type": "null"},
+                            {"type": "array", "contains": {"type": "string"}}
+                        ]
+                    }
+                },
+                "required": ["keep", "p"]
+            })),
+            None
+        );
     }
 }
