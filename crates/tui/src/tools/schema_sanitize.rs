@@ -376,9 +376,11 @@ fn sanitize_in_instance(
 /// schema requirements would make non-strict callers send junk for every
 /// other value, so the tools ship unchanged and non-strict instead.
 /// Per-action schema honesty would retire this list. The runtime
-/// contracts are pinned beside each tool's real schema (goal.rs,
-/// send_later.rs, subagent/coord.rs, web_tool.rs); this list's exact
-/// membership is pinned against a literal list in this file's tests. The
+/// contracts live in those tools' own files (goal.rs, send_later.rs,
+/// subagent/coord.rs, web_tool.rs), upstream of this sanitizer and
+/// unchanged by it; this list's exact membership is frozen by the pin
+/// test `strict_walker_key_families_are_pinned` against a literal list
+/// in this file's tests. The
 /// shape-level census (it lands with the per-tool schema-honesty split,
 /// in `core/engine/tests.rs`) will cover a different axis —
 /// removal notes and empty strict shapes on the tools that ship strict —
@@ -1103,14 +1105,58 @@ pub fn sanitize_for_strict(schema: &mut Value) -> Vec<String> {
 
 /// Sanitize a tool `parameters` schema for xAI chat completions.
 ///
-/// xAI validates that the parameters root is an object schema and rejects a
-/// root-level `anyOf`/`oneOf` union with any non-object branch
-/// ("tool parameter root must be an object type"). The built-in `apply_patch`
-/// schema's `oneOf: [{required:["patch"]}, {required:["changes"]}]` trips this
-/// with a 400 on the first tool-bearing request. The Responses-API pass
-/// performs exactly the required normalization — merge root composition
-/// properties, force `type: object`, drop root-only composition keywords —
-/// so reuse it and surface the dropped constraint as a description note.
+/// xAI rejects a parameters root that is neither an object schema nor a
+/// root-level `anyOf`/`oneOf` union whose every branch is itself an object
+/// schema ("tool parameter root must be an object type"), naming the tool in
+/// the 400. The live incident recorded in upstream fix `ab6c68a4d`
+/// (2026-07-19, grok-4.5's first tool-bearing request) died on `apply_patch`'s
+/// `oneOf` required-groups (`patch` | `replace` | `changes`). xAI's 2026-10-10
+/// function-calling documentation
+/// (<https://docs.x.ai/developers/tools/function-calling>) has since relaxed
+/// the rule — "A root `anyOf` or `oneOf` also works when every branch is
+/// itself an object" — so that documented-good shape now passes through with
+/// only the shared normalization pass (its dangling-`required` prune
+/// included) and the dependent-keyword drop — but only when that shared pass
+/// would keep every branch's `required` group. An object branch that
+/// declares its group as a bare `required` (the names living in the root's
+/// shared `properties`, as raw MCP servers commonly ship) would be pruned
+/// into a constraint-free `{type:"object",properties:{}}`; two identically
+/// gutted branches make an exactly-one `oneOf` unsatisfiable for every
+/// instance, a worse fate than the flattening pass's disclosed
+/// note-only degradation. Such unions, and everything else that never
+/// qualified (non-object roots, unions with a non-object branch,
+/// composite roots mixing a union with `allOf`/`enum`/`not`, both union
+/// keywords at once, malformed union values), still go through the
+/// Responses-API flattening pass.
+///
+/// Pass-through is granted on semantic usability, not structural
+/// distinctness: pairwise-distinct projected branches can still serve no
+/// instance (review 5802378120: the registry pre-prune of cross-branch
+/// `required` groups leaves two required-free object branches that both
+/// match `{}`; review 5802577370: a nested `oneOf` the recursive cleanup
+/// collapses into identical branches kills its whole parent branch). The
+/// rehearsal clone is therefore judged by `oneof_semantic_defect`, and
+/// only a union it cannot kill passes through; a killed union takes the
+/// flattening fallback, which keeps the shared root properties usable.
+/// The kill reason is emitted at debug level; the user-facing note stays
+/// the flattening pass's own.
+///
+/// Round 40 (r9 review wave): restored from base, truing the contract.
+/// Both branches, as shipped: a root union of all-object branches that
+/// keeps every branch `required` group is rehearsed on a clone
+/// (dependent-keyword drop, `sanitize`, annotation strip) and judged by
+/// `oneof_semantic_defect` — a union the walk cannot kill passes
+/// through with only the shared normalization and returns the
+/// dependent-keyword note; everything else (non-object roots, unions
+/// with a non-object branch, composite roots, killed rehearsals) takes
+/// the flatten-via-Responses fallback ([`sanitize_for_responses`]) with
+/// its disclosed note. Round 33 added the byte gate: the rehearsal runs
+/// only when the serialized parameters fit `XAI_REHEARSAL_MAX_SCHEMA_BYTES`
+/// (120_000); an over-cap document skips the pass-through shortcut and
+/// takes the fallback — no verdict is rendered for a document the lane
+/// refuses to walk. The base doc's bracket link to the private walk and
+/// its bare URL are restored as a plain code span and an auto-link so the
+/// public doc lint stays green.
 pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
     // Round 33 (fresh r6 review): the rehearsal is gated on document
     // bytes, mirroring the Kimi lane's MFJS byte cap. The defect walk is
@@ -1201,6 +1247,17 @@ fn xai_dead_oneof_note(parameters: &mut Value) -> Option<String> {
     ))
 }
 
+/// Single-computation carrier for the defect walk. The R3 recursion and
+/// the outer keyword walk used to visit the same branch subtrees
+/// independently, so every healthy nesting level doubled the work —
+/// exponential on a linear-size document (reviews 5814012140,
+/// 5814046611). Memoizing per node keeps each subtree at one computation.
+///
+/// The tree is never mutated during the walk, so a node's address is a
+/// stable key, and a `serde_json` tree has single-parent nodes: every
+/// visit to the same node arrives with the same path (the R3 call site
+/// formats `{path}.oneOf[{index}]`, exactly the path the outer walk
+/// reaches that branch by), so cached reasons are path-exact.
 #[derive(Default)]
 struct DefectWalk {
     memo: std::collections::HashMap<usize, Option<String>>,
@@ -1287,6 +1344,18 @@ impl DefectWalk {
     }
 }
 
+/// Shared state for one [`validate_mfjs_expanded_depth`] traversal.
+///
+/// `completed` memoizes fully-walked (node identity, property depth,
+/// structural depth) states: the walk's verdict for a state depends only on
+/// the state, and an error propagates before anything is memoized, so a
+/// shared acyclic reference subgraph reached again at the same depths is
+/// skipped instead of re-walked — a compact DAG of shared `$ref`s would
+/// otherwise recompute every path and turn request preparation into
+/// exponential synchronous work on a bounded-size document (review
+/// 5886233560). `visiting_refs` stays the per-path cycle guard; its early
+/// return is path-contextual, so it is never memoized. `work` counts
+/// computed states against [`MFJS_MAX_EXPANDED_STATES`].
 #[derive(Default)]
 struct MfjsExpandedWalkState {
     visiting_refs: HashSet<String>,
@@ -1294,6 +1363,11 @@ struct MfjsExpandedWalkState {
     work: usize,
 }
 
+/// The enclosing-schema context the pairwise admission arm normalizes
+/// against: the object holding the `oneOf` keyword contributes its own
+/// `required` names (instances the root validates carry them for free)
+/// and its `properties` entries (the per-field constraints a witness
+/// value must stay admissible under).
 struct PairAdmission<'a> {
     enclosing: SchemaView<'a>,
     /// Whether the enclosing schema constrains instances through nothing
@@ -1681,6 +1755,13 @@ impl<'a> PairAdmission<'a> {
     }
 }
 
+/// The bounded slice of a schema node the admission arms read: its
+/// `required` names, its `properties` map, and whether the node carries
+/// only structural keys — `type`, `properties`, `required`, plus the
+/// union keywords themselves (the structure under judgment, not a
+/// witness constraint). A sibling `allOf`/`not`/`minProperties` at the
+/// node could reject the arms' constructed witnesses, so such nodes keep
+/// their pairs unproven and the union takes the flattening fallback.
 struct SchemaView<'a> {
     required: std::collections::BTreeSet<&'a str>,
     props: Option<&'a serde_json::Map<String, Value>>,
@@ -1723,6 +1804,11 @@ impl<'a> Default for SchemaView<'a> {
     }
 }
 
+/// Whether one composition alternative admits an instance carrying no
+/// group at all: an object-typed (or type-unconstrained) alternative with
+/// no surviving `required` accepts `{}` itself. A scalar-typed
+/// alternative or a `false` schema admits no empty instance and keeps the
+/// strong wording.
 fn alternative_admits_omission(item: &Value) -> bool {
     let Some(obj) = item.as_object() else {
         return item == &Value::Bool(true);
@@ -1745,6 +1831,9 @@ fn branch_required_names(branch: &Value) -> Vec<&str> {
     names
 }
 
+/// Mirror `prune_dangling_required`: `true` when at least one `required`
+/// entry of this schema node would be pruned because it is not a key of the
+/// node's own `properties`.
 fn branch_required_would_be_pruned(branch: &Value) -> bool {
     let Some(obj) = branch.as_object() else {
         return false;
@@ -1764,6 +1853,15 @@ fn branch_required_would_be_pruned(branch: &Value) -> bool {
     })
 }
 
+/// Disjointness for compound (and leaf) pairs, proved POSITIVELY: two
+/// containers are provably unequal when their shape differs or any child
+/// pair is provably disjoint. Negating recursive equality would promote an
+/// UNKNOWN child comparison — e.g. `9007199254740994` beside
+/// `9007199254740994.0` wrapped in otherwise-equal arrays — into a fake
+/// proof of disjointness, keeping equivalent branches and shipping an
+/// unsatisfiable exactly-one (review 5916351834). Leaves route numeric
+/// pairs through the bounded numeric proof; every other leaf kind has an
+/// exact equality, so representation inequality is affirmative proof.
 fn compound_values_provably_disjoint(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Array(x), Value::Array(y)) => {
@@ -1787,11 +1885,24 @@ fn compound_values_provably_disjoint(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// A branch's surviving `required` group: the string names, sorted and
+/// deduplicated.
+/// The branch's surviving required group when it is non-empty.
 fn constrained_group(branch: &Value) -> Option<Vec<&str>> {
     let group = branch_required_names(branch);
     (!group.is_empty()).then_some(group)
 }
 
+/// R2 trigger: an object branch with no surviving `required` group. The
+/// group was the branch's only cross-branch discriminator; whatever
+/// remains (an optional property map, any `minProperties` floor) admits a
+/// common tail of the shared root's instances with every sibling
+/// required-free branch. Floors are deliberately NOT consulted: they
+/// cannot restore an erased group, and a floor's only sound role
+/// (excluding `{}` for a never-required branch — review 5811366579
+/// corrected the earlier reading that floor 1 admits the empty object; it
+/// excludes it) still leaves the pair matching each other on every
+/// shared-root-valid instance above the floors.
 fn empty_matching_object_branch(branch: &Value) -> bool {
     branch.get("type").and_then(Value::as_str) == Some("object")
         && branch
@@ -1800,6 +1911,23 @@ fn empty_matching_object_branch(branch: &Value) -> bool {
             .is_none_or(|required| required.is_empty())
 }
 
+/// Whether two co-present entries for the SAME field admit one concrete
+/// common value.
+///
+/// The omission witness carries the field once, so its value must satisfy
+/// both entries; two entries that are value-permissive in isolation can
+/// still have disjoint value sets — an enclosing `{"type":"string"}`
+/// beside a branch `{"type":"number"}` — and proving each side
+/// independently would then witness an instance no root-valid object can
+/// realize, leaving the preserved root union unsatisfiable (review
+/// 5886022727). Within the bounded grammar: pin sets (`const` / `enum`,
+/// already jointly constrained by their own declared type) must
+/// intersect; a pin set against a bare type entry needs one pinned value
+/// of that type; two type entries need one shared default (`number` and
+/// `integer` share `1`; disjoint spellings like `string` and `number`
+/// share none). Entries outside that grammar fail closed first — a shared
+/// verbatim `minLength` could still reject every default the grammar
+/// could construct.
 fn entries_admit_common_value(left: &Value, right: &Value) -> bool {
     // Anything outside the bounded grammar keeps the pair unproven, even
     // when both sides agree verbatim: a shared `minLength` could still
@@ -1832,6 +1960,16 @@ fn entries_admit_common_value(left: &Value, right: &Value) -> bool {
     }
 }
 
+/// Whether an entry constrains its field no further than a witness value
+/// can satisfy: only `type`, `const`, and `enum` keys, each of which
+/// admits a concrete value (a type default, the pinned value, an enum
+/// member). A `minLength`, `pattern`, or any other validation keyword
+/// could reject the witness, so the entry keeps its pair unproven.
+/// Contradictory spellings are fail-closed too (reviews 4509283666 and
+/// 4541468073): a `{"type":"string","const":42}` pin, a `const` outside a
+/// co-present `enum`, an empty enum, or an enum whose members all violate
+/// the declared type admits NO instance, so it is exactly the shape a
+/// witness must not be proven against.
 fn entry_is_value_permissive(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
@@ -1853,6 +1991,12 @@ fn entry_is_value_permissive(entry: &Value) -> bool {
     true
 }
 
+/// Whether a `const` value maps onto an MFJS-supported enum literal:
+/// strings and numbers do (their const→enum landing is verbatim), while
+/// bool/null consts have no supported equivalent — a translated
+/// `enum: [true]` is stripped downstream and would silently widen the pin
+/// to its bare declared type (review 4539829125), so they fail closed
+/// like object/array consts.
 fn is_mfjs_scalar_const(value: &Value) -> bool {
     value.is_string() || value.is_number()
 }
@@ -1861,6 +2005,9 @@ fn is_object_branch(branch: &Value) -> bool {
     branch.get("type").and_then(Value::as_str) == Some("object")
 }
 
+/// Bounded type check for the pin arm's enclosing-admissibility test.
+/// `integer` only admits integral numbers, so a float candidate fails it
+/// conservatively.
 fn json_value_is_type(candidate: &Value, expected: &str) -> bool {
     match expected {
         "string" => candidate.is_string(),
@@ -1874,6 +2021,9 @@ fn json_value_is_type(candidate: &Value, expected: &str) -> bool {
     }
 }
 
+/// Arm 3 check: the entries' own `required` groups differ by a name
+/// neither entry requires and the enclosing entry for the field does not
+/// require either.
 fn nested_entries_discriminated(
     left_entry: &Value,
     right_entry: &Value,
@@ -1886,6 +2036,11 @@ fn nested_entries_discriminated(
     })
 }
 
+/// The bounded numeric disjointness proof for a scalar pair: distinct
+/// integers are provably distinct through their stored values, differing
+/// f64 projections are provably distinct, and an f64-equal mixed/in-window
+/// pair stays unproven (mathematically equal as far as the representation
+/// decides).
 fn numbers_provably_disjoint(x: &serde_json::Number, y: &serde_json::Number) -> bool {
     let xi = x
         .as_i64()
@@ -2086,6 +2241,16 @@ fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, de
     }
 }
 
+/// Judge one `oneOf` node's branches by R1/R2/R3; `enclosing` is the
+/// object holding the `oneOf` keyword, whose `properties` (when present)
+/// is the root-level constraint set the shared-group arm normalizes
+/// branch-local entries against and whose `required`/`properties` feed
+/// the pairwise admission arm.
+///
+/// Round 40 (r9 review wave): restored from base; round 31 added the
+/// `XAI_DEFECT_BRANCH_CAP` abstention and rounds 31-32 the pair-proof
+/// budget — past either budget the node judge returns `None` instead of
+/// judging, so the R1/R2/R3 arms run only on branches the caps admit.
 fn oneof_node_defect(
     branches: &[Value],
     enclosing: &serde_json::Map<String, Value>,
@@ -2334,11 +2499,64 @@ fn oneof_node_defect(
     None
 }
 
+/// Semantic usability judgment for an exactly-one union, run on the
+/// already-normalized, annotation-stripped rehearsal clone (see
+/// [`sanitize_for_xai_parameters`]).
+///
+/// Structural pairwise-distinctness (reviews 5799828607, 5800814557,
+/// 5802378120) reached its boundary: two more Registry→xAI forms pass it
+/// while the union still serves no instance. Review 5802378120 (form A):
+/// the registry pre-prune of branch `required` groups naming *cross-branch*
+/// shared fields leaves two required-free object branches — pairwise
+/// distinct, yet both match `{}`, so the exactly-one contract already
+/// fails there. Review 5802577370 (form B): a nested `oneOf` the
+/// recursive cleanup collapses into identical branches is unsatisfiable,
+/// which kills its whole parent branch and with it the union's payload.
+/// The judgment therefore walks every `oneOf` node (root or nested) and
+/// fires — without becoming a general JSON-Schema solver — when:
+///
+/// - R1: two projected branches are deep-equal (every matching instance
+///   matches both, every other matches neither — the union accepts
+///   nothing),
+/// - R2: at least two branches are required-free object branches — the
+///   `required` group was the branch's only cross-branch discriminator,
+///   and neither an optional property map nor any `minProperties` floor
+///   restores the distinction (floors 0, 1 and 2 all leave every
+///   shared-root-valid instance clearing them matching both alternatives;
+///   reviews 5802378120, 5808313704, 5811366579),
+/// - R2 (shared surviving group, review 5811598796): object branches with
+///   equal surviving `required` groups and identically-normalized
+///   shared-field entries (see the arm below),
+/// - R2 (pairwise admission, reviews 5812488975, 5814012140): an
+///   all-object union where some ordered branch pair stays
+///   indistinguishable over the root-valid domain (see the arm below),
+/// - R3: a branch's subtree contains a dead inner `oneOf` (the branch
+///   cannot match, so the union loses that alternative's payload).
+///
+/// The walk distinguishes schema positions from instance data exactly
+/// like [`strip_annotation_keywords`] (a property named `oneOf`, or
+/// object data under `const`/`enum`, must never be read as a union), and
+/// needs no artificial depth bound: the document is finite and `$ref`
+/// values are strings that are never followed.
+///
+/// Returns `Some(reason)` naming the rule and structural path that
+/// killed the union (paths carry keyword names and indices only, never
+/// field names or instance values, so the string is safe to log), or
+/// `None` when pass-through stays safe.
+///
+/// Round 40 (r9 review wave): restored from base; rounds 31-33 bounded
+/// the walk's work — a branch cap, a pair-proof budget, and the caller-side
+/// `XAI_REHEARSAL_MAX_SCHEMA_BYTES` byte gate (see
+/// [`sanitize_for_xai_parameters`]). Past any budget the walk abstains
+/// with no verdict, so "walks every `oneOf` node" now means every node
+/// those budgets admit.
 fn oneof_semantic_defect(schema: &Value) -> Option<String> {
     let mut walk = DefectWalk::default();
     walk.subtree_defect(schema, "root")
 }
 
+/// Counts actual computations, so tests can pin the single-traversal
+/// bound (`xai_union_defect_walk_computes_each_subtree_once`).
 #[cfg(test)]
 fn oneof_semantic_defect_with_computations(schema: &Value) -> (Option<String>, usize) {
     let mut walk = DefectWalk::default();
@@ -2346,6 +2564,16 @@ fn oneof_semantic_defect_with_computations(schema: &Value) -> (Option<String>, u
     (reason, walk.computed)
 }
 
+/// Whether two pin values are PROVABLY disjoint. Pairwise exclusion is an
+/// affirmative proof, so unknown must not masquerade as disjoint: an
+/// integer outside ±2^53 beside a float of the same rounded value is
+/// mathematically equal or different beyond what f64 can decide, and
+/// treating the comparison as unequal would "prove" a discriminator
+/// between semantically equivalent branches and keep an unsatisfiable
+/// union (review thread PRRT_kwDOTh_H9863shgR). Numbers with float
+/// participation outside the exact window are therefore NOT provably
+/// disjoint; compound values prove disjointness positively through
+/// [`compound_values_provably_disjoint`] (review 5916351834).
 fn pin_values_provably_disjoint(a: &Value, b: &Value) -> bool {
     match (a.as_number(), b.as_number()) {
         (Some(x), Some(y)) => numbers_provably_disjoint(x, y),
@@ -2353,6 +2581,26 @@ fn pin_values_provably_disjoint(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The pin arm's value sets: `const` contributes the single value, `enum`
+/// the whole list; an entry carrying further validation keywords beside
+/// the pin could reject its own pinned value, so it stops being a
+/// witness-able pin. Anything else is not an instance-data pin. A pin
+/// that contradicts its own constraints keeps no witness-able value:
+/// no instance satisfies it, so treating it as a pin would ship an
+/// unsatisfiable union. That covers a `const` outside a co-present
+/// `enum` (`{"const":"a","enum":["b"]}`, review 4541468073 — both
+/// keywords apply, so the admitted set is their intersection), a
+/// `const` contradicting its declared `type` (`{"type":"string","const":42}`,
+/// review 4509283666), an empty enum, and an enum whose members all
+/// violate the declared type. A non-string `type` spelling (type arrays)
+/// is outside the bounded grammar and stays fail-closed.
+///
+/// Round 40 (r9 review wave): restored from base; round 33 added the
+/// set-work caps — an enum past `XAI_PINNED_SET_MEMBER_CAP` members, or
+/// carrying a member past the judges' byte cap, declines the set
+/// (`None`) instead of paying the scan, and round 34 trued the decline's
+/// direction: fail-safe toward the flattening fallback, not pass-through
+/// (the witness callers read `None` as "no exemption").
 fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
     let obj = entry.as_object()?;
     if !obj
@@ -2421,6 +2669,9 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
     Some(values)
 }
 
+/// The generic sentence for one stripped root composition keyword: the
+/// model-facing compensation for a composition whose branches carry no
+/// labeled required groups (review 4539837534).
 fn root_composition_generic_note(key: &str) -> &'static str {
     match key {
         "oneOf" => {
@@ -2435,6 +2686,24 @@ fn root_composition_generic_note(key: &str) -> &'static str {
     }
 }
 
+/// Whether the schema's root is exactly a single `oneOf`/`anyOf` union whose
+/// every branch declares `type: "object"` — the shape xAI documents as valid
+/// for a parameters root ("A root `anyOf` or `oneOf` also works when every
+/// branch is itself an object").
+///
+/// Any root whose composition is not a single documented-good union stays on
+/// the protective flattening pass: sibling root `allOf`/`enum`/`not`, both
+/// union keywords at once (the doc names one union, not an intersection), a
+/// present-but-malformed (non-array) union value, an empty union,
+/// a declared root `type` other than `"object"` (a non-object root cannot
+/// satisfy an object branch, so the union would ship with no valid
+/// instance — review 5886022727), and branches without an explicit object
+/// `type` — xAI's own 400 message for
+/// `apply_patch`'s bare required-groups called that union "an anyOf/oneOf
+/// union with a non-object branch". Other root-level keywords (annotations,
+/// `$defs`, `$ref`, `if`/`then`/`else`, …) are not root composition
+/// operators: they ride along beside the union exactly as they rode the
+/// flattening pass before.
 fn root_union_is_all_object_branches(schema: &Value) -> bool {
     let Some(obj) = schema.as_object() else {
         return false;
@@ -2473,12 +2742,32 @@ fn root_union_is_all_object_branches(schema: &Value) -> bool {
     unions == 1
 }
 
+/// Whether the schema carries a composition keyword at its OWN level. The
+/// witness arms evaluate only the outer `required`/`properties` and the
+/// carried field entries' value pins, so an `anyOf` beside the admitted
+/// keywords — the CR's shape (review 4574653781) — constrains the same
+/// instance through constraints the arms never read, and the witness
+/// stays unproven (fail closed to the flattening fallback). Own-level
+/// composition is also the complete same-instance chain: `properties.*` /
+/// `items` / `additionalProperties` subtrees are DIFFERENT instances
+/// (their constraints are judged by the permissiveness checks), so
+/// nothing deeper can constrain the witnessed object.
 fn schema_carries_unproven_composition(schema: &Value) -> bool {
     schema.as_object().is_some_and(|obj| {
         obj.contains_key("oneOf") || obj.contains_key("anyOf") || obj.contains_key("allOf")
     })
 }
 
+/// Exact JSON Schema numeric equality. Integer/integer pairs compare
+/// through their stored i64/u64 values — distinct pins such as
+/// `9007199254740992` and `9007199254740993` both collapse to the same
+/// f64, and a rounding comparison would declare a real discriminator
+/// equal, flatten the union, and drop one branch's previously valid
+/// input (review 4579521065). When a float participates, JSON Schema
+/// still equates `1` with `1.0`, but an integer converts through f64
+/// losslessly only within ±2^53; outside that window equality is
+/// DECLINED (reported unequal) and the pair fails closed to the
+/// flattening fallback rather than risking a collided proof.
 fn schema_number_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     let a_int = a
         .as_i64()
@@ -2502,6 +2791,14 @@ fn schema_number_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     converts_exactly(a_int) && converts_exactly(b_int)
 }
 
+/// JSON Schema semantic equality for pin values. JSON Schema `const`/`enum`
+/// membership treats `1` and `1.0` as the same number, while serde_json's
+/// derived equality compares across integer/float variants as unequal —
+/// representation equality would falsely prove two semantically equivalent
+/// branches disjoint and keep an unsatisfiable union (review 4578150947).
+/// Numbers compare by mathematical value through [`schema_number_equal`]
+/// (never routed through f64); arrays and objects recurse element-wise;
+/// everything else compares structurally.
 fn schema_value_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => schema_number_equal(a, b),
@@ -2522,6 +2819,9 @@ fn schema_value_equal(left: &Value, right: &Value) -> bool {
     }
 }
 
+/// Whether a schema node's own keys are structural only (see
+/// [`SchemaView`]) — the left side of an admission arm must be, or its
+/// witness could be rejected by a keyword the arms never read.
 fn shape_is_structural(schema: &Value) -> bool {
     schema.as_object().is_some_and(|obj| {
         obj.keys().all(|key| {
@@ -2533,6 +2833,25 @@ fn shape_is_structural(schema: &Value) -> bool {
     })
 }
 
+/// Recursively remove the JSON-Schema annotation keywords (spec §7: they
+/// carry no validation semantics) so branch comparison sees
+/// validation-relevant shape only.
+///
+/// The walk distinguishes schema positions from data positions (review
+/// 5802577370, inline P3): the values of `properties` / `$defs` /
+/// `patternProperties` / `dependentSchemas` are schemas keyed by *field
+/// names*, so the map itself is never stripped — a real property named
+/// `title` is validation surface, not an annotation — and only each
+/// value is visited as a schema. The values of `const` / `enum` are
+/// *instance data*, so they are skipped wholesale instead of having
+/// their `title`-shaped keys rewritten. Annotation keywords themselves
+/// are still removed only at schema nodes.
+///
+/// Round 40 (r9 review wave): restored from base; the name-map family
+/// has since widened — round 31 added `definitions`/`$def`, round 35
+/// added draft-7 `dependencies` — and round 28 widened the literal-skip
+/// set to `default`/`examples`/`example`: the same data-vs-schema line,
+/// more spellings.
 fn strip_annotation_keywords(value: &mut Value) {
     match value {
         Value::Object(obj) => {
@@ -2590,6 +2909,40 @@ fn strip_annotation_keywords(value: &mut Value) {
     }
 }
 
+/// Remove the advisory keywords the MFJS specification does not support from
+/// every schema node of a Kimi parameters document.
+///
+/// The strip/fail-closed boundary this function embodies is the module's
+/// degradation policy: keywords whose removal is lossless (annotations) or
+/// loses only a soft constraint (numeric bounds) are stripped so the wire
+/// still carries the document's supported set; form keywords with no
+/// document support that materially steer generation (`pattern`, `format`,
+/// `prefixItems`, …) keep the baseline whole-tool removal — better a missing
+/// tool than an unguaranteed shape. Source-comparison note (not a shipping
+/// basis): the walle implementation carries `pattern` and friends in its
+/// `FutureKeywords` set — future, i.e. not currently validated — which is
+/// consistent with, and only corroborates, keeping them off the wire.
+///
+/// The specification's supported keyword set is closed ("若官方规范中的某些
+/// 概念、关键字或特性在本文档中未被提及，则表示当前 MFJS 尚未提供官方支持",
+/// <https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.zh.md>,
+/// fetched 2026-11-05), and its unsupported-features list names the
+/// annotation group (`title`, `$comment`) explicitly. The bound keywords
+/// (`minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`)
+/// and the document identity keyword `$id` are likewise unlisted. Stripping
+/// them is either semantics-lossless (annotations) or loses only soft
+/// constraints (bounds the model is free to violate without breaking the
+/// call), so removal keeps the tool shippable instead of degrading it —
+/// strictly more conservative on the wire than shipping an unlisted keyword.
+/// Every other unlisted keyword (pattern, format, $schema, prefixItems,
+/// exclusive bounds, nested allOf) has no such simplification equivalent and
+/// is left for `validate_mfjs_parameters` to fail closed.
+///
+/// The traversal matches `remove_empty_mfjs_items_schemas`: property values,
+/// `$defs` entries, `anyOf` branches, object-form `additionalProperties`, and
+/// `items` are the schema-value positions. `oneOf`/`allOf` need no visit:
+/// this runs after `normalize_kimi_compatibility`, which has already
+/// converted or rejected every such node.
 fn strip_mfjs_advisory_keywords(value: &mut Value) {
     const ADVISORY_KEYWORDS: [&str; 9] = [
         "title",
@@ -2632,6 +2985,10 @@ fn strip_mfjs_advisory_keywords(value: &mut Value) {
         obj.shift_remove(keyword);
     }
 }
+
+/// A concrete default the witness can carry for a declared type — the same
+/// bounded grammar [`type_has_default_value`] admits, so callers only see
+/// these spellings (`number` and `integer` share the integral default).
 fn type_default_value(expected: &str) -> Value {
     match expected {
         "boolean" => Value::Bool(true),
@@ -2643,6 +3000,9 @@ fn type_default_value(expected: &str) -> Value {
     }
 }
 
+/// Whether a declared `type` string admits a concrete default a witness
+/// could carry. Unknown or non-scalar spellings (type arrays, exotic
+/// names) keep the conservative answer: no provable default.
 fn type_has_default_value(expected: &str) -> bool {
     matches!(
         expected,
@@ -2650,6 +3010,18 @@ fn type_has_default_value(expected: &str) -> bool {
     )
 }
 
+/// Whether the shared normalization pass keeps every branch `required` of the
+/// root union intact.
+///
+/// `prune_dangling_required` drops `required` entries the branch's own
+/// `properties` does not declare, and `inject_properties_on_bare_objects`
+/// gives a bare object branch an empty `properties` first — so a branch whose
+/// group constraint is a bare `required` over the root's shared `properties`
+/// reaches the wire constraint-free. In an exactly-one `oneOf`, identically
+/// gutted branches accept the same instances, so the union admits no
+/// instance at all; such a union must fall back to the flattening pass,
+/// which re-derives the parameter-groups note from the pristine schema
+/// before the prune runs.
 fn union_branches_keep_required(schema: &Value) -> bool {
     let Some(obj) = schema.as_object() else {
         return true;
@@ -2673,6 +3045,24 @@ fn union_branches_keep_required(schema: &Value) -> bool {
     true
 }
 
+/// R2 (pairwise admission): an all-object union ships only when EVERY
+/// ordered branch pair stays discriminable over the root-valid domain by
+/// one of the bounded [`PairAdmission`] arms. Reviews 5812488975 and
+/// 5814012140 each shipped a form the earlier arms missed: a root
+/// strictly stronger than both branch-local shared-field constraints
+/// (`minLength: 2` dominating `{}` and `{"type":"string"}` leaves unequal
+/// signatures that both admit every root-valid instance), and two
+/// different surviving groups the enclosing root already requires in
+/// full. The judgment runs on the post-preprocessing projection — the
+/// shape that actually reaches the wire — and a union with any
+/// non-object branch is outside the domain (its exactly-one analysis is
+/// a general schema question; R1 and the required-free arm still cover
+/// its pinned degenerate shapes).
+///
+/// Round 40 (r9 review wave): restored from base; rounds 31-32 added
+/// the `XAI_DEFECT_PAIR_PROOF_CAP` budget over the ordered-pair scan —
+/// exhaustion returns `None` (abstention, the no-mutation answer the
+/// caps draw) instead of completing the every-pair proof.
 fn unions_lack_pairwise_discrimination(
     branches: &[Value],
     enclosing: &serde_json::Map<String, Value>,
@@ -8658,6 +9048,22 @@ fn inject_properties_on_bare_objects(schema: &mut Value) {
 }
 
 /// Remove entries from `required` that aren't keys in `properties`.
+///
+/// An object with no local `properties` declaration at all (a required-only
+/// composition branch) resolves names against `enclosing_properties` — the
+/// same-instance property names declared by the enclosing object schema —
+/// before a name is declared dangling. A local `properties` key, even empty,
+/// keeps the strictly local resolution (the DeepSeek strict validator reads
+/// required against the schema object it validates, so an injected empty
+/// properties map must not silently adopt the enclosing names).
+///
+/// `declared_local` carries the PRE-injection declaration state: a
+/// synthetic map that `inject_properties_on_bare_objects` added after that
+/// capture is not the schema's own declaration, so a typed required-only
+/// branch must still resolve against the enclosing names instead of being
+/// pruned into an all-accepting `{type: "object"}` — both branches of a
+/// oneOf would become identical and exactly-one semantics would admit
+/// nothing (review 5910284697).
 fn prune_dangling_required(
     schema: &mut Value,
     enclosing_properties: &[String],
@@ -9308,6 +9714,13 @@ fn required_group_names(item: &Value) -> Option<(String, Vec<String>)> {
 /// `sanitize_moonshot_chat_tools`, which fails the whole request build, so one
 /// composed schema would break *every* tool-bearing Moonshot turn rather than
 /// degrade its own tool.
+///
+/// Status note (2026-11-04): that whole-request failure mode no longer
+/// exists — the request builder degrades per tool (drop + projection
+/// warning). These two conditional keywords remain outside
+/// the MFJS supported keyword set (the walle MFJS specification has no
+/// conditional keywords), so the strip stays the semantics-preserving way to keep such a
+/// tool shippable.
 fn drop_dependent_keywords(schema: &mut Value) -> Option<String> {
     strip_dependent_keywords(schema).then(|| {
         "This provider cannot express conditional requirements from the original schema. \
@@ -9596,8 +10009,33 @@ fn normalize_kimi_child_schemas(schema: &mut Value) -> Result<(), KimiParameterS
     Ok(())
 }
 
-/// Repair `items: {}` to an absent keyword node-by-node before the MFJS
-/// validation runs.
+/// Drop every empty `items` schema node (`"items": {}`) from a Kimi
+/// parameters document.
+///
+/// Empty-schema nodes sit exactly where schema values live: property values,
+/// `items`, object-form `additionalProperties`, `anyOf` branches, and `$defs`
+/// entries. `properties` itself is a name map, so its own emptiness is legal
+/// and only its values are visited. `oneOf` needs no visit: this runs after
+/// `normalize_kimi_compatibility` has converted every non-root `oneOf` to
+/// `anyOf`, and root composition was already flattened before that.
+/// Schema values under keywords MFJS rejects (`contains`, `prefixItems`,
+/// `patternProperties`, `not`, `if`/`then`/`else`, `propertyNames`,
+/// `unevaluatedProperties`, `unevaluatedItems`, nested `allOf`, tuple-form
+/// `items`) need no visit: the keyword itself fails closed —
+/// `UnsupportedKeyword` at validation for the unlisted keywords,
+/// `UnsupportedNestedAllOf` for a nested `allOf` and `InvalidSchemaNode`
+/// for tuple-form `items` already in `normalize_kimi_compatibility` —
+/// before a stranded empty `items` node inside one could matter.
+/// `dependentSchemas` is the one
+/// exception in shape: `strip_dependent_keywords` removes it (with its
+/// subtree) rather than failing closed, so it cannot strand one either.
+///
+/// Children are visited before the node's own `items` check so a nested
+/// repair can empty the parent (`"items": {"items": {}}` is vacuously true
+/// once the inner keyword is gone, so dropping the outer keyword is still
+/// semantics-preserving). Every removal keeps the document equivalent: an
+/// absent `items` keyword already means unconstrained items, so a legal
+/// document passes through unchanged.
 ///
 /// Round 34 (fresh r7 review, M-18): the sibling spelling `items: true` is
 /// NOT repaired and fails the tool with `InvalidSchemaNode` — the
@@ -17816,6 +18254,15 @@ fn normalize_kimi_compatibility(
 /// Every error is a fixed enum variant: schemas can originate in MCP or
 /// runtime tools and may contain private names or values, so diagnostics must
 /// never echo a keyword, property, reference, or literal from the document.
+///
+/// The keyword whitelist is the MFJS specification's supported set, exactly:
+/// `$ref` (internal, already inlined at the root), root-only `$defs`, `anyOf`,
+/// `properties`, `additionalProperties`, `items`, `type`, `enum`, `required`,
+/// `default`, and `description`. The specification's own source
+/// (walle `SupportedKeywords`) additionally accepts `title`, `$id`, and the
+/// min/max bound keywords, but its published specification does not — on the
+/// conflicting documents the specification text governs, so the narrower set
+/// wins and the advisory keywords are stripped upstream in the sanitizer.
 pub fn validate_mfjs_parameters(parameters: &Value) -> Result<(), KimiParameterSchemaError> {
     let root = parameters
         .as_object()
@@ -18149,6 +18596,14 @@ fn mfjs_literal_kind(value: &Value) -> Option<MfjsLiteralKind> {
     }
 }
 
+/// The termination prepass runs before the expanded-depth walk, and its
+/// per-branch/per-property `visiting_refs` clones can multiply shared-subgraph
+/// work the same way the walk did: a compact DAG of duplicate refs with a
+/// required non-terminating leaf explores every path before it can answer.
+/// The `work` counter bounds TOTAL visits under
+/// [`MFJS_MAX_EXPANDED_STATES`] and fails closed into the same per-tool drop
+/// (review thread on 5896144003) — the memoized walk downstream does not run
+/// when this prepass answers.
 fn mfjs_schema_can_terminate(
     schema: &Value,
     document: &Value,
