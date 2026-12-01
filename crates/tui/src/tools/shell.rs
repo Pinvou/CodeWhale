@@ -8226,17 +8226,39 @@ fn readonly_star_match(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Whether a directory entry is a candidate the walker must judge: the
-/// pattern matched the entry's long name (case-folded; non-UTF-8 and
-/// fold-sensitive names judge unconditionally), the pattern can still bind
-/// the entry through the DOS empty-extension rule (a dot-bearing wildcard
-/// pattern matches extensionless names on the Windows lanes), or — Windows
-/// only — the pattern matched the entry's 8.3 short-name alias. `base` is
-/// the directory being read; the alias lookup needs the entry's full path,
-/// so it is constructed only when the earlier comparisons already decided
+/// Whether a directory entry is a candidate the walker must judge. Trailing
+/// dots and spaces are transparent to the Windows binders — a Win32 name
+/// cannot end in either, the search string drops them, and the matcher's
+/// DOS_DOT rule lets a trailing dot match zero characters beyond the name —
+/// so `*.txt.`, `*t.`, `*..` and a quoted `'*.txt '` bind the same dotted
+/// names their trimmed spelling binds, in every component (`s*./x*` enters
+/// `sub.d`). Both spellings are judged: on the POSIX lanes, which run the
+/// dotted spellings inertly or match them literally, the trimmed spelling's
+/// candidates are the same safe over-approximation as the empty-extension
+/// ones.
+fn readonly_entry_matches(component: &str, name: &std::ffi::OsStr, base: &std::path::Path) -> bool {
+    if readonly_entry_matches_spelling(component, name, base) {
+        return true;
+    }
+    let trimmed = component.trim_end_matches(['.', ' ']);
+    trimmed != component && readonly_entry_matches_spelling(trimmed, name, base)
+}
+
+/// One pattern spelling against one directory entry: the pattern matched
+/// the entry's long name (case-folded; non-UTF-8 and fold-sensitive names
+/// judge unconditionally), the pattern can still bind the entry through the
+/// DOS empty-extension rule (a dot-bearing wildcard pattern matches
+/// extensionless names on the Windows lanes), or — Windows only — the
+/// pattern matched the entry's 8.3 short-name alias. `base` is the
+/// directory being read; the alias lookup needs the entry's full path, so
+/// it is constructed only when the earlier comparisons already decided
 /// `false` (the join is a per-entry allocation the non-Windows path never
 /// needs).
-fn readonly_entry_matches(component: &str, name: &std::ffi::OsStr, base: &std::path::Path) -> bool {
+fn readonly_entry_matches_spelling(
+    component: &str,
+    name: &std::ffi::OsStr,
+    base: &std::path::Path,
+) -> bool {
     let name_text = name.to_str();
     let long_matched = name_text.is_none_or(|name| {
         readonly_chars_case_fold_sensitive(name) || readonly_star_match(component, name)
