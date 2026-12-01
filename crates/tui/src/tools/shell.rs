@@ -4907,6 +4907,32 @@ fn readonly_compound_refused_by_shell_kind(
     kind: &crate::shell_dispatcher::ShellKind,
     command: &str,
 ) -> Option<&'static str> {
+    // fish — and every other `$SHELL` binary whose glob semantics this lane
+    // has not probed — expands a final `**` RECURSIVELY by default: fish's
+    // own wildcard spec pins the recursion, with no trailing slash and no
+    // option, and the other unlisted shells (nushell's `**`, the csh
+    // family) are no better probed. The walker judges a trailing `**` at
+    // one depth because that is what the probed POSIX lanes bind (bash
+    // without globstar, sh, dash, zsh — the round-5 probes;
+    // BASHOPTS/SHELLOPTS are cleared from the child env), so on an
+    // unlisted binary `cat sub/**` binds a depth-2 outside-resolving
+    // directory symlink the gate never judged — the same judged-vs-run
+    // class the trailing-slash walls close for zsh, which needs the slash.
+    // The probed binaries keep today's admission; every other `$SHELL`
+    // binary refuses `**` outright, fail-closed.
+    if let crate::shell_dispatcher::ShellKind::Custom { binary, .. } = kind {
+        let name = std::path::Path::new(binary)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if !matches!(name, "bash" | "sh" | "dash" | "zsh" | "ksh" | "ksh93" | "mksh")
+            && command.contains("**")
+        {
+            return Some(
+                "[shell.readonly.sequence.unsupported_shell] the resolved shell expands a final `**` recursively (fish does by default, and this binary's glob semantics are not probed), while the read-only gate judges one depth; run the probe without `**` — name the directory levels explicitly (sub/*/*), or use the bounded File search actions.",
+            );
+        }
+    }
     // PowerShell argument mode splits a bare `,` into several arguments
     // (`cat a,b` binds two), so the gate would judge one word where the
     // shell passes many — planted outside symlinks spelled `a` and `b`
@@ -9187,7 +9213,7 @@ impl ToolSpec for BashTool {
 
     fn description(&self) -> &'static str {
         if self.read_only {
-            "Inspect the workspace with the bounded read-only command subset. Single commands without a `*` run directly as argv; pipelines (`a | b`), `;`/`&&`/`||` sequences, commands with a `cd` segment, and single commands carrying a `*` glob run through the detected shell instead — the gate expands the glob and judges every match by its resolved location, and shapes it cannot mirror that way (a recursive `**/`, a glob on a `gh` stage) refuse (pipelines additionally get a `set -o pipefail` prefix where the detected binary speaks it — bash, zsh, and the ksh family — never on cmd.exe or PowerShell; every multi-segment compound and `%`/`^`/`,`/`=`/`#`-bearing command is refused on a cmd.exe host — cmd has no comment syntax, so a `#` could run words the gate judged as a comment — and `,`- or `''`-bearing commands on a Windows host, whose shells parse doubled apostrophes differently from the gate; a standalone `cd` affects only that one command). Only action=run plus command, cwd, and timeout_ms are accepted."
+            "Inspect the workspace with the bounded read-only command subset. Single commands without a `*` run directly as argv; pipelines (`a | b`), `;`/`&&`/`||` sequences, commands with a `cd` segment, and single commands carrying a `*` glob run through the detected shell instead — the gate expands the glob and judges every match by its resolved location, and shapes it cannot mirror that way (a recursive `**/`, a glob on a `gh` stage) refuse (pipelines additionally get a `set -o pipefail` prefix where the detected binary speaks it — bash, zsh, and the ksh family — never on cmd.exe or PowerShell; every multi-segment compound and `%`/`^`/`,`/`=`/`#`-bearing command is refused on a cmd.exe host — cmd has no comment syntax, so a `#` could run words the gate judged as a comment — and `,`- or `''`-bearing commands on a Windows host, whose shells parse doubled apostrophes differently from the gate; a `**` glob is refused whenever the detected shell is not one whose glob semantics the gate probes, because fish and other unlisted shells expand it recursively; a standalone `cd` affects only that one command). Only action=run plus command, cwd, and timeout_ms are accepted."
         } else {
             guidance::description()
         }
