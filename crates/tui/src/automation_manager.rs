@@ -1312,14 +1312,26 @@ impl AutomationManager {
     }
 
     /// Archived runs paired with their file paths, newest-first by `ended_at`
-    /// (falling back to `created_at`).
+    /// (falling back to `created_at`). An archive that cannot be stat'ed
+    /// fails the read: an empty history is reported only for an empty
+    /// archive or one confirmed absent, never for one that may exist but is
+    /// unreadable.
     fn read_archive_entries(
         &self,
         automation_id: &str,
     ) -> Result<Vec<(PathBuf, AutomationRunRecord)>> {
         let dir = self.archive_dir_for(automation_id)?;
-        if !dir.exists() {
-            return Ok(Vec::new());
+        match fs::metadata(&dir) {
+            // Present: read the entries below.
+            Ok(_) => {}
+            // Confirmed absent: there is no archive yet.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            // Indeterminate: refuse to report an empty history for an
+            // archive that may exist but cannot be stat'ed.
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to check archive at {}", dir.display()))
+            }
         }
         let mut entries = Vec::new();
         for entry in
