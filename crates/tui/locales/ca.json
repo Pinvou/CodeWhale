@@ -283,6 +283,7 @@
   "ScreenModeMouseCaptureOff": "Captura del ratolí desactivada; el terminal controla la selecció.",
   "ScreenModeUnchanged": "Pantalla sense canvis: {reason}.",
   "ImageInputRejectedResent": "{model} no accepta imatges — s'han reenviat com a text; usa image_ocr per llegir-les",
+  "ResponsesToolContinuationUnverified": "S’ha omès la trucada a l’eina perquè aquesta ruta de Responses no pot verificar que el torn pugui continuar.",
   "ConfigLabelShowThinking": "Raonament del model al xat",
   "ConfigLabelThinkingHighlight": "Ressaltat de fons del raonament",
   "ConfigLabelShowToolDetails": "Nivell de detall de les eines",

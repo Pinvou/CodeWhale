@@ -283,6 +283,7 @@
   "ScreenModeMouseCaptureOff": "마우스 캡처 꺼짐; 선택은 터미널이 담당합니다.",
   "ScreenModeUnchanged": "화면 변경 없음: {reason}.",
   "ImageInputRejectedResent": "{model}은(는) 이미지를 지원하지 않아 텍스트로 다시 보냈습니다. image_ocr를 사용해 읽으세요",
+  "ResponsesToolContinuationUnverified": "이 Responses 경로에서 도구 사용을 이어갈 수 있는지 확인하지 못해 도구 호출을 건너뛰었습니다.",
   "ConfigLabelShowThinking": "채팅에 모델 추론 표시",
   "ConfigLabelThinkingHighlight": "추론 배경 강조",
   "ConfigLabelShowToolDetails": "도구 세부 수준",

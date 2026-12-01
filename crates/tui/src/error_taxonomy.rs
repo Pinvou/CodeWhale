@@ -4,6 +4,9 @@ use std::fmt;
 use crate::llm_client::LlmError;
 use crate::tools::spec::ToolError;
 
+pub(crate) const RESPONSES_TOOL_CONTINUATION_UNVERIFIED: &str =
+    "responses_tool_continuation_unverified";
+
 /// Broad category for typed error handling and policy decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

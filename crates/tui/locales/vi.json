@@ -283,6 +283,7 @@
   "ScreenModeMouseCaptureOff": "Đã tắt bắt chuột; thiết bị đầu cuối quản lý việc chọn.",
   "ScreenModeUnchanged": "Màn hình không thay đổi: {reason}.",
   "ImageInputRejectedResent": "{model} không chấp nhận hình ảnh — đã gửi lại dưới dạng văn bản; hãy dùng image_ocr để đọc chúng",
+  "ResponsesToolContinuationUnverified": "Đã bỏ qua lệnh gọi công cụ vì tuyến Responses này không xác minh được rằng lượt dùng công cụ có thể tiếp tục.",
   "ConfigLabelShowThinking": "Hiển thị suy luận trong trò chuyện",
   "ConfigLabelThinkingHighlight": "Tô nền phần suy luận",
   "ConfigLabelShowToolDetails": "Mức chi tiết công cụ",

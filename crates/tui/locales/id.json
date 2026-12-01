@@ -283,6 +283,7 @@
   "ScreenModeMouseCaptureOff": "Penangkapan mouse nonaktif; terminal mengatur seleksi.",
   "ScreenModeUnchanged": "Layar tidak berubah: {reason}.",
   "ImageInputRejectedResent": "{model} tidak menerima gambar — gambar dikirim ulang sebagai teks; gunakan image_ocr untuk membacanya",
+  "ResponsesToolContinuationUnverified": "Pemanggilan alat dilewati karena rute Responses ini tidak dapat memverifikasi bahwa giliran penggunaan alat dapat dilanjutkan.",
   "ConfigLabelShowThinking": "Penalaran model di chat",
   "ConfigLabelThinkingHighlight": "Sorotan latar penalaran",
   "ConfigLabelShowToolDetails": "Tingkat detail alat",

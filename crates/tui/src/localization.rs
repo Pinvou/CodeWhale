@@ -133,6 +133,7 @@ pub enum MessageId {
     ScreenModeMouseCaptureOff,
     ScreenModeUnchanged,
     ImageInputRejectedResent,
+    ResponsesToolContinuationUnverified,
     // First-run anonymous usage disclosure.
     TelemetryNoticeDefaultOn,
     TelemetryNoticeHeadline,
@@ -2330,6 +2331,7 @@ pub const ALL_MESSAGE_IDS: &[MessageId] = &[
     MessageId::ScreenModeMouseCaptureOff,
     MessageId::ScreenModeUnchanged,
     MessageId::ImageInputRejectedResent,
+    MessageId::ResponsesToolContinuationUnverified,
     MessageId::TelemetryNoticeDefaultOn,
     MessageId::TelemetryNoticeHeadline,
     MessageId::TelemetryNoticeBody,

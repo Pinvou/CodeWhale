@@ -9,11 +9,11 @@
 
 use anyhow::{Context, Result};
 use codewhale_config::provider::WireFormat;
-use codewhale_config::provider_base_url_is_official;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use crate::config::ApiProvider;
+use crate::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
 use crate::llm_client::StreamEventBox;
 use crate::logging;
 use crate::models::{
@@ -41,10 +41,6 @@ pub(super) fn build_responses_body(request: &MessageRequest) -> Value {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        // The catalog Codex endpoint — the only URL fingerprint-less legacy
-        // states may replay onto (see the gate in
-        // `convert_messages_to_responses_input`).
-        "https://chatgpt.com/backend-api",
     )
 }
 
@@ -54,23 +50,11 @@ pub(super) fn build_responses_body(request: &MessageRequest) -> Value {
 /// Concentrate (documented fields only). The capture gate in
 /// `handle_responses_stream` derives from this same predicate, so include and
 /// capture cover the same route set by construction.
-fn responses_route_sends_encrypted_reasoning_include(provider: ApiProvider) -> bool {
+pub(super) fn responses_route_sends_encrypted_reasoning_include(provider: ApiProvider) -> bool {
     !matches!(
         provider,
         ApiProvider::Deepseek | ApiProvider::DeepseekCN | ApiProvider::Concentrate
     )
-}
-
-/// Whether a captured provider tag names endpoint-scoped Custom identity: the
-/// legacy root table (`custom`) or a named table (`custom/<name>`), exactly
-/// the tags `DeepSeekClient::reasoning_provider_tag` mints for Custom. These
-/// are the tags whose endpoint can change while the tag stays put, so they
-/// are the fingerprint-less (pre-fingerprint) states that always fail closed.
-/// Built-in tags take the narrower rule at the replay gate: a fingerprint-less
-/// state may only ride the provider's official endpoint — without a
-/// fingerprint it is the one origin this gate still vouches for.
-fn is_custom_reasoning_tag(tag: &str) -> bool {
-    tag == "custom" || tag.starts_with("custom/")
 }
 
 /// Build a provider-aware Responses API request body.
@@ -80,29 +64,14 @@ fn is_custom_reasoning_tag(tag: &str) -> bool {
 /// Keep those exact-route differences here instead of leaking them into the
 /// provider-neutral message model.
 ///
-/// `reasoning_provider_tag` is the tag the caller's capture side mints into
-/// [`OpaqueReasoningState`] (see `DeepSeekClient::reasoning_provider_tag`);
-/// the replay gate below only reattaches reasoning items whose state carries
-/// that exact tag, so encrypted reasoning minted by one endpoint — a named
-/// Custom table — is never replayed to another. `reasoning_endpoint_fingerprint`
-/// is the same client's endpoint fingerprint (see
-/// `DeepSeekClient::reasoning_endpoint_fingerprint`): the tag pins the table
-/// name, not the URL behind it, so a state captured before the table's
-/// `base_url` was edited stops replaying. States minted before fingerprints
-/// existed carry no proof of origin: Custom endpoints can move under a
-/// stable tag, so those fail closed, and built-in tags keep replaying only
-/// while `current_base_url` is still the provider's official endpoint — a
-/// client re-pointed by config has no way to prove where an old state was
-/// captured, so it fails closed too.
-///
-/// `current_base_url` is the endpoint this request is about to be POSTed to
-/// (the client's frozen base URL); it decides that legacy arm.
+/// Captured reasoning can replay only on the same provider table, API, exact
+/// model and authorization scope. Prior URL-only values do not match the
+/// current scoped binding, even when the provider uses its official endpoint.
 pub(super) fn build_responses_body_for_provider(
     request: &MessageRequest,
     provider: ApiProvider,
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
-    current_base_url: &str,
 ) -> Value {
     let is_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN);
     // Concentrate documents `model`, `input`, `stream`, `max_output_tokens`,
@@ -159,7 +128,6 @@ pub(super) fn build_responses_body_for_provider(
         provider,
         reasoning_provider_tag,
         reasoning_endpoint_fingerprint,
-        current_base_url,
     );
     if is_concentrate {
         input.insert(
@@ -234,6 +202,9 @@ impl DeepSeekClient {
         // remapping — rather than borrowing the request that no longer exists
         // at this layer.
         let wire_model = prepared.wire_model.clone();
+        let route_includes_reasoning =
+            responses_route_sends_encrypted_reasoning_include(self.api_provider);
+        let reasoning_capable_model = crate::models::model_supports_reasoning(&wire_model);
         // Encrypted-reasoning capture applies to every Responses route whose
         // request carries `include: ["reasoning.encrypted_content"]` — the
         // same predicate the body builder uses to send the include — and
@@ -241,15 +212,10 @@ impl DeepSeekClient {
         // `reasoning_provider_tag` plus the endpoint fingerprint from
         // `reasoning_endpoint_fingerprint`. The transport-wire half keeps
         // Chat-wire Custom tables (and any other dialect) excluded.
-        let reasoning_origin = (self.wire_format == WireFormat::Responses
-            && responses_route_sends_encrypted_reasoning_include(self.api_provider))
-        .then(|| {
-            (
-                self.reasoning_provider_tag(),
-                self.reasoning_endpoint_fingerprint(),
-                wire_model.clone(),
-            )
-        });
+        let reasoning_origin = self
+            .reasoning_scope
+            .clone()
+            .map(|scope| (self.reasoning_provider_tag(), scope, wire_model.clone()));
 
         // The bearer Authorization header is already installed as a default
         // header on both the dual and the HTTP/1.1 twin client (resolved from
@@ -269,39 +235,63 @@ impl DeepSeekClient {
             super::stream_entry::stream_open_timeout(),
             self.stream_idle_timeout,
         );
-        let response = super::stream_entry::open_sse_response(&open_req, |policy| {
+        let has_replayed_reasoning = body["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("encrypted_content").is_some())
+        });
+        let open_response = |require_direct_route: bool| {
             let url = url.clone();
             let account_id = account_id.clone();
             let request_body = request_body.clone();
-            async move {
-                let client = super::stream_entry::client_for_policy(
-                    &self.http_client,
-                    self.http1_fallback_client(),
-                    policy,
-                );
-                // Stream open: no per-request total — the response body
-                // outlives the open, and a total would ride on it and
-                // truncate the stream.
-                self.send_stream_open_with_retry(|| {
-                    let mut builder = client
-                        .post(&url)
-                        .header("Content-Type", "application/json")
-                        .header("Accept", "text/event-stream");
-                    if is_codex {
-                        builder = builder
-                            .header("OpenAI-Beta", "responses=experimental")
-                            .header("originator", "codex_cli_rs");
-                        if let Some(account_id) = &account_id {
-                            builder = builder.header("chatgpt-account-id", account_id);
+            super::stream_entry::open_sse_response(&open_req, move |policy| {
+                let url = url.clone();
+                let account_id = account_id.clone();
+                let request_body = request_body.clone();
+                async move {
+                    let (normal, http1) = self
+                        .reasoning_http_clients
+                        .as_ref()
+                        .filter(|_| require_direct_route)
+                        .map_or(
+                            (&self.http_client, self.http1_fallback_client()),
+                            |(normal, http1)| (normal, http1),
+                        );
+                    let client = super::stream_entry::client_for_policy(normal, http1, policy);
+                    // Stream open: no per-request total — the response body
+                    // outlives the open, and a total would ride on it and
+                    // truncate the stream.
+                    self.send_stream_open_with_retry(|| {
+                        let mut builder = client
+                            .post(&url)
+                            .header("Content-Type", "application/json")
+                            .header("Accept", "text/event-stream");
+                        if is_codex {
+                            builder = builder
+                                .header("OpenAI-Beta", "responses=experimental")
+                                .header("originator", "codex_cli_rs");
+                            if let Some(account_id) = &account_id {
+                                builder = builder.header("chatgpt-account-id", account_id);
+                            }
                         }
-                    }
-                    builder.body(request_body.clone())
-                })
-                .await
-                .context("Responses API request failed")
-            }
-        })
-        .await?;
+                        builder.body(request_body.clone())
+                    })
+                    .await
+                    .context("Responses API request failed")
+                }
+            })
+        };
+        let direct_response = open_response(true).await?;
+        let (response, reasoning_origin) = if direct_response.status().is_redirection()
+            && reasoning_origin.is_some()
+            && !has_replayed_reasoning
+        {
+            // Text-only requests can still use the legacy redirect policy.
+            // A request allowed to redirect cannot create replay provenance.
+            (open_response(false).await?, None)
+        } else {
+            (direct_response, reasoning_origin)
+        };
 
         let status = response.status();
         crate::client::record_provider_response(self.api_provider, status.as_u16());
@@ -337,7 +327,22 @@ impl DeepSeekClient {
             // consecutive summary parts, which the wire protocol delivers
             // back-to-back with no separator.
             let mut reasoning_text_emitted = false;
+            let mut reasoning_items = 0usize;
+            let mut verified_reasoning_items = 0usize;
+            let mut opened_output_item: Option<(String, String)> = None;
+            let mut current_tool_item = None;
+            let mut current_output_text = String::new();
+            let mut tool_order_is_replayable = true;
+            let mut verified_tool_response = false;
+            let mut finalized_items = Vec::new();
+            let mut saw_text_item = false;
             let mut saw_tool_call = false;
+            let mut call_ids = HashSet::new();
+            let mut buffered_tool_events = Vec::new();
+            let mut tool_buffer_start = None;
+
+            // Once a tool appears, retain its stream segment until the
+            // complete response establishes a replayable tool turn.
             let mut usage_data: Option<Usage> = None;
             // Raw byte buffer: decode only COMPLETE lines (or the stream-end
             // tail) via the shared take_sse_line / flush_sse_line helpers so a
@@ -360,6 +365,10 @@ impl DeepSeekClient {
                             bytes_received += chunk.len();
                             last_chunk_at = std::time::Instant::now();
                             buffer.extend_from_slice(&chunk);
+                            if tool_buffer_start.is_some_and(|start| bytes_received - start > 16 * 1024 * 1024) {
+                                yield Err(tool_continuation_unverified());
+                                return;
+                            }
                         }
                         Ok(Some(Err(e))) => {
                             yield Err(anyhow::anyhow!("Stream read error: {e}"));
@@ -419,20 +428,39 @@ impl DeepSeekClient {
                                         .get("type")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("");
+                                    tool_order_is_replayable &= opened_output_item.is_none();
+                                    opened_output_item = item.get("id").and_then(Value::as_str)
+                                        .filter(|id| !id.is_empty() && id.trim() == *id)
+                                        .map(|id| (id.to_owned(), item_type.to_owned()));
 
                                     match item_type {
                                         "message" => {
+                                            tool_order_is_replayable &= !saw_text_item && !saw_tool_call && current_block_index.is_none();
+                                            saw_text_item = true;
+                                            current_output_text.clear();
                                             content_block_counter += 1;
-                                            yield Ok(StreamEvent::ContentBlockStart {
+                                            if let Some(event) = buffer_tool_event(
+                                                route_includes_reasoning && saw_tool_call,
+                                                &mut buffered_tool_events,
+                                                StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
                                                 content_block: ContentBlockStart::Text {
                                                     text: String::new(),
                                                 },
-                                            });
+                                            },
+                                            ) {
+                                                yield Ok(event);
+                                            }
                                             current_block_index =
                                                 Some(content_block_counter - 1);
                                         }
                                         "function_call" => {
+                                            if current_block_index.is_some() {
+                                                tool_order_is_replayable = false;
+                                            }
+                                            if route_includes_reasoning && !saw_tool_call {
+                                                tool_buffer_start = Some(bytes_received.saturating_sub(buffer.len() + line.len()));
+                                            }
                                             let call_id = item
                                                 .get("call_id")
                                                 .and_then(|v| v.as_str())
@@ -448,6 +476,13 @@ impl DeepSeekClient {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("")
                                                 .to_string();
+                                            if route_includes_reasoning {
+                                                tool_order_is_replayable &= !item_id.is_empty()
+                                                    && !call_id.is_empty()
+                                                    && !call_id.contains('|')
+                                                    && call_ids.insert(call_id.clone());
+                                            }
+                                            current_tool_item = Some((item_id.clone(), call_id.clone(), name.clone()));
                                             saw_tool_call = true;
                                             // call_id and item_id are folded
                                             // into a composite tool-use id so
@@ -456,7 +491,10 @@ impl DeepSeekClient {
                                             let composite_id =
                                                 format!("{call_id}|{item_id}");
                                             content_block_counter += 1;
-                                            yield Ok(StreamEvent::ContentBlockStart {
+                                            if let Some(event) = buffer_tool_event(
+                                                route_includes_reasoning && saw_tool_call,
+                                                &mut buffered_tool_events,
+                                                StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
                                                 content_block:
                                                     ContentBlockStart::ToolUse {
@@ -466,20 +504,32 @@ impl DeepSeekClient {
                                                         caller: None,
                                                     thought_signature: None,
                                                 },
-                                            });
+                                            },
+                                            ) {
+                                                yield Ok(event);
+                                            }
                                             current_block_index =
                                                 Some(content_block_counter - 1);
                                         }
                                         "reasoning" => {
+                                            tool_order_is_replayable &= !saw_text_item && !saw_tool_call && current_block_index.is_none();
+                                            reasoning_items += 1;
+
                                             reasoning_text_emitted = false;
                                             content_block_counter += 1;
-                                            yield Ok(StreamEvent::ContentBlockStart {
+                                            if let Some(event) = buffer_tool_event(
+                                                route_includes_reasoning && saw_tool_call,
+                                                &mut buffered_tool_events,
+                                                StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
                                                 content_block:
                                                     ContentBlockStart::Thinking {
                                                         thinking: String::new(),
                                                     },
-                                            });
+                                            },
+                                            ) {
+                                                yield Ok(event);
+                                            }
                                             current_block_index =
                                                 Some(content_block_counter - 1);
                                         }
@@ -494,18 +544,25 @@ impl DeepSeekClient {
                                         // user is not handed an ungrounded
                                         // answer with no explanation.
                                         "web_search_call" => {
+                                            tool_order_is_replayable = false;
                                             content_block_counter += 1;
-                                            yield Ok(StreamEvent::ContentBlockStart {
+                                            if let Some(event) = buffer_tool_event(
+                                                route_includes_reasoning && saw_tool_call,
+                                                &mut buffered_tool_events,
+                                                StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
                                                 content_block:
                                                     ContentBlockStart::Text {
                                                         text: "[Web search ran server-side; results are not replayed on this route.]".to_string(),
                                                     },
-                                            });
+                                            },
+                                            ) {
+                                                yield Ok(event);
+                                            }
                                             current_block_index =
                                                 Some(content_block_counter - 1);
                                         }
-                                        _ => {}
+                                        _ => tool_order_is_replayable = false,
                                     }
                                 }
                             }
@@ -514,25 +571,49 @@ impl DeepSeekClient {
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
                                 {
-                                    yield Ok(StreamEvent::ContentBlockDelta {
+                                    if route_includes_reasoning {
+                                        if opened_output_item.as_ref().is_some_and(|(_, kind)| kind == "message") {
+                                            current_output_text.push_str(delta_text);
+                                        } else {
+                                            tool_order_is_replayable = false;
+                                        }
+                                    }
+                                    if let Some(event) = buffer_tool_event(
+                                        route_includes_reasoning && saw_tool_call,
+                                        &mut buffered_tool_events,
+                                        StreamEvent::ContentBlockDelta {
                                         index: idx,
                                         delta: Delta::TextDelta {
                                             text: delta_text.to_string(),
                                         },
-                                    });
+                                    },
+                                    ) {
+                                        yield Ok(event);
+                                    }
                                 }
                             }
                             "response.function_call_arguments.delta" => {
+                                if route_includes_reasoning {
+                                    // The buffer is dispatched with the finalized arguments
+                                    // from output_item.done, not intermediate deltas.
+                                    continue;
+                                }
                                 if let Some(delta_text) =
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
                                 {
-                                    yield Ok(StreamEvent::ContentBlockDelta {
+                                    if let Some(event) = buffer_tool_event(
+                                        route_includes_reasoning && saw_tool_call,
+                                        &mut buffered_tool_events,
+                                        StreamEvent::ContentBlockDelta {
                                         index: idx,
                                         delta: Delta::InputJsonDelta {
                                             partial_json: delta_text.to_string(),
                                         },
-                                    });
+                                    },
+                                    ) {
+                                        yield Ok(event);
+                                    }
                                 }
                             }
                             "response.reasoning_summary_text.delta"
@@ -544,12 +625,18 @@ impl DeepSeekClient {
                                     if !delta_text.is_empty() {
                                         reasoning_text_emitted = true;
                                     }
-                                    yield Ok(StreamEvent::ContentBlockDelta {
+                                    if let Some(event) = buffer_tool_event(
+                                        route_includes_reasoning && saw_tool_call,
+                                        &mut buffered_tool_events,
+                                        StreamEvent::ContentBlockDelta {
                                         index: idx,
                                         delta: Delta::ThinkingDelta {
                                             thinking: delta_text.to_string(),
                                         },
-                                    });
+                                    },
+                                    ) {
+                                        yield Ok(event);
+                                    }
                                 }
                             }
                             "response.reasoning_summary_part.added" => {
@@ -561,18 +648,54 @@ impl DeepSeekClient {
                                 if reasoning_text_emitted
                                     && let Some(idx) = current_block_index
                                 {
-                                    yield Ok(StreamEvent::ContentBlockDelta {
+                                    if let Some(event) = buffer_tool_event(
+                                        route_includes_reasoning && saw_tool_call,
+                                        &mut buffered_tool_events,
+                                        StreamEvent::ContentBlockDelta {
                                         index: idx,
                                         delta: Delta::ThinkingDelta {
                                             thinking: "\n\n".to_string(),
                                         },
-                                    });
+                                    },
+                                    ) {
+                                        yield Ok(event);
+                                    }
                                 }
                             }
                             "response.output_item.done" => {
+                                let matching_item = event.get("item").filter(|item| {
+                                    current_block_index.is_some() && opened_output_item.as_ref().is_some_and(|(id, kind)| {
+                                        item.get("id").and_then(Value::as_str) == Some(id.as_str())
+                                            && item.get("type").and_then(Value::as_str) == Some(kind.as_str())
+                                    })
+                                });
+                                opened_output_item = None;
+                                if route_includes_reasoning {
+                                    if let Some(item) = matching_item {
+                                        if item.get("type").and_then(Value::as_str) == Some("message") {
+                                            tool_order_is_replayable &= finalized_text_matches(item, &current_output_text);
+                                        }
+                                        finalized_items.push(completed_item_fingerprint(item));
+                                    } else {
+                                        tool_order_is_replayable = false;
+                                    }
+                                }
+                                if let Some((item_id, call_id, name)) = current_tool_item.take()
+                                    && route_includes_reasoning
+                                {
+                                    let finalized = completed_tool_arguments(&event, &item_id, &call_id, &name);
+                                    if let (Some(index), Some(arguments)) = (current_block_index, finalized) {
+                                        buffered_tool_events.push(StreamEvent::ContentBlockDelta {
+                                            index,
+                                            delta: Delta::InputJsonDelta { partial_json: arguments.to_owned() },
+                                        });
+                                    } else {
+                                        tool_order_is_replayable = false;
+                                    }
+                                }
                                 if let Some(idx) = current_block_index {
-                                    if let (Some((provider, endpoint, model)), Some(item)) =
-                                        (reasoning_origin.as_ref(), event.get("item"))
+                                    if let (Some((provider, scope, model)), Some(item)) =
+                                        (reasoning_origin.as_ref(), matching_item)
                                         && item.get("type").and_then(Value::as_str)
                                             == Some("reasoning")
                                     {
@@ -582,23 +705,31 @@ impl DeepSeekClient {
                                             .filter(|value| !value.is_empty())
                                         {
                                             Some(encrypted_content) => {
-                                                yield Ok(StreamEvent::ContentBlockDelta {
+                                                let mut state = OpaqueReasoningState {
+                                                    provider: provider.clone(),
+                                                    api: "openai-responses".to_string(),
+                                                    model: model.clone(),
+                                                    id: item
+                                                        .get("id")
+                                                        .and_then(Value::as_str)
+                                                        .map(str::to_string),
+                                                    encrypted_content: encrypted_content.to_string(),
+                                                    endpoint: None,
+                                                };
+                                                state.endpoint = scope.sign_item(&state);
+                                                if state.endpoint.is_some() {
+                                                    verified_reasoning_items += 1;
+                                                }
+                                                if let Some(event) = buffer_tool_event(
+                                                    route_includes_reasoning && saw_tool_call,
+                                                    &mut buffered_tool_events,
+                                                    StreamEvent::ContentBlockDelta {
                                                     index: idx,
-                                                    delta: Delta::ReasoningStateDelta {
-                                                        state: OpaqueReasoningState {
-                                                            provider: provider.clone(),
-                                                            api: "openai-responses".to_string(),
-                                                            model: model.clone(),
-                                                            id: item
-                                                                .get("id")
-                                                                .and_then(Value::as_str)
-                                                                .map(str::to_string),
-                                                            encrypted_content:
-                                                                encrypted_content.to_string(),
-                                                            endpoint: Some(endpoint.clone()),
-                                                        },
-                                                    },
-                                                });
+                                                    delta: Delta::ReasoningStateDelta { state },
+                                                },
+                                                ) {
+                                                    yield Ok(event);
+                                                }
                                             }
                                             None => {
                                                 // With `store:false` this item
@@ -611,29 +742,48 @@ impl DeepSeekClient {
                                             }
                                         }
                                     }
-                                    yield Ok(StreamEvent::ContentBlockStop { index: idx });
+                                    if let Some(event) = buffer_tool_event(
+                                        route_includes_reasoning && saw_tool_call,
+                                        &mut buffered_tool_events,
+                                        StreamEvent::ContentBlockStop { index: idx },
+                                    ) {
+                                        yield Ok(event);
+                                    }
                                     current_block_index = None;
                                 }
                             }
                             "response.completed" | "response.incomplete" => {
+                                verified_tool_response = event_type == "response.completed"
+                                    && event.pointer("/response/status").and_then(Value::as_str) == Some("completed")
+                                    && event.pointer("/response/output").and_then(Value::as_array).is_some_and(|items| {
+                                        items.iter().map(completed_item_fingerprint)
+                                            .eq(finalized_items.iter().cloned())
+                                    });
                                 if let Some(resp) = event.get("response") {
                                     if let Some(usage_val) = resp.get("usage") {
                                         usage_data =
                                             Some(parse_responses_usage(usage_val));
                                     }
                                     let stop_reason = responses_stop_reason(resp, saw_tool_call);
-                                    yield Ok(StreamEvent::MessageDelta {
+                                    if let Some(event) = buffer_tool_event(
+                                        route_includes_reasoning && saw_tool_call,
+                                        &mut buffered_tool_events,
+                                        StreamEvent::MessageDelta {
                                         delta: MessageDelta {
                                             stop_reason: Some(stop_reason),
                                             stop_sequence: None,
                                         },
                                         usage: usage_data.take(),
-                                    });
+                                    },
+                                    ) {
+                                        yield Ok(event);
+                                    }
                                 }
                                 // DeepSeek terminates semantic Responses
                                 // streams with this event and deliberately does
                                 // not send `data: [DONE]`.
                                 done = true;
+                                break;
                             }
                             "error" | "response.failed" => {
                                 let (code, msg) = responses_event_error_details(&event);
@@ -651,6 +801,24 @@ impl DeepSeekClient {
 
                 if ended {
                     break;
+                }
+            }
+
+            if route_includes_reasoning && saw_tool_call {
+                let requires_reasoning = reasoning_capable_model || reasoning_items > 0;
+                // Stored assistant messages put thinking before all calls.
+                // A response with multiple reasoning groups cannot be replayed
+                // in its original order by that representation.
+                if !verified_tool_response
+                    || current_block_index.is_some()
+                    || !tool_order_is_replayable
+                    || (requires_reasoning && (reasoning_items != 1 || verified_reasoning_items != 1))
+                {
+                    yield Err(tool_continuation_unverified());
+                    return;
+                }
+                for event in buffered_tool_events {
+                    yield Ok(event);
                 }
             }
 
@@ -835,39 +1003,119 @@ fn message_has_tool_calls(msg: &crate::models::Message) -> bool {
         .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
 }
 
-/// Whether any thinking block of this message replays its encrypted
-/// reasoning on this request: same endpoint-scoped provider tag, same
-/// Responses api shape, same model, and the endpoint rules (fingerprint
-/// match, or the fingerprint-less official-endpoint credit). This is exactly
-/// the reattach gate inside [`convert_messages_to_responses_input`], kept in
-/// one place so the chain-drop gate can never disagree with the gate that
-/// actually reattaches the item.
+fn can_replay_reasoning(
+    state: &OpaqueReasoningState,
+    provider_tag: &str,
+    scope: &str,
+    model: &str,
+) -> bool {
+    !scope.is_empty()
+        && state.provider == provider_tag
+        && state.api == "openai-responses"
+        && state.model == model
+        && state.endpoint.as_deref() == Some(scope)
+}
+
+fn message_thinking_requires_replay(msg: &crate::models::Message) -> bool {
+    msg.content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Thinking { .. }))
+}
+
 fn message_has_replayable_reasoning(
     msg: &crate::models::Message,
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
-    fingerprintless_replay_official: bool,
     model: &str,
 ) -> bool {
-    msg.content.iter().any(|block| {
-        matches!(
-            block,
-            ContentBlock::Thinking {
-                state: Some(state),
-                redacted_data: None,
-                ..
-            } if state.provider == reasoning_provider_tag
-                && state.api == "openai-responses"
-                && state.model == model
-                && match &state.endpoint {
-                    None => {
-                        !is_custom_reasoning_tag(&state.provider)
-                            && fingerprintless_replay_official
-                    }
-                    Some(captured) => captured == reasoning_endpoint_fingerprint,
-                }
-        )
-    })
+    let mut thinking = msg
+        .content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::Thinking { .. }));
+    matches!(thinking.next(), Some(ContentBlock::Thinking {
+        state: Some(state), redacted_data: None, ..
+    }) if can_replay_reasoning(state, reasoning_provider_tag, reasoning_endpoint_fingerprint, model))
+        && thinking.next().is_none()
+}
+
+fn buffer_tool_event(
+    defer: bool,
+    pending: &mut Vec<StreamEvent>,
+    event: StreamEvent,
+) -> Option<StreamEvent> {
+    if defer {
+        pending.push(event);
+        None
+    } else {
+        Some(event)
+    }
+}
+
+fn completed_tool_arguments<'a>(
+    event: &'a Value,
+    item_id: &str,
+    call_id: &str,
+    name: &str,
+) -> Option<&'a str> {
+    let item = event.get("item")?;
+    if item.get("id").and_then(Value::as_str) != Some(item_id)
+        || item.get("type").and_then(Value::as_str) != Some("function_call")
+        || item.get("call_id").and_then(Value::as_str) != Some(call_id)
+        || item.get("name").and_then(Value::as_str) != Some(name)
+        || name.is_empty()
+        || call_id.trim() != call_id
+        || name.trim() != name
+        || to_api_tool_name(&from_api_tool_name(name)) != name
+        || item
+            .get("status")
+            .is_some_and(|status| status.as_str() != Some("completed"))
+    {
+        return None;
+    }
+    let arguments = item.get("arguments")?.as_str()?;
+    serde_json::from_str::<Value>(arguments)
+        .ok()
+        .is_some_and(|value| value.is_object())
+        .then_some(arguments)
+}
+
+fn completed_item_fingerprint(item: &Value) -> String {
+    let mut canonical = item.clone();
+    canonical.sort_all_objects();
+    crate::hashing::sha256_hex(canonical.to_string())
+}
+
+fn finalized_text_matches(item: &Value, mut streamed_text: &str) -> bool {
+    if streamed_text.is_empty() || item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    let Some(content) = item.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    for part in content {
+        if part.get("type").and_then(Value::as_str) != Some("output_text") {
+            return false;
+        }
+        let Some(remainder) = part
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(|text| streamed_text.strip_prefix(text))
+        else {
+            return false;
+        };
+        streamed_text = remainder;
+    }
+    streamed_text.is_empty()
+}
+
+fn tool_continuation_unverified() -> anyhow::Error {
+    ErrorEnvelope::new(
+        ErrorCategory::Tool,
+        ErrorSeverity::Error,
+        false,
+        crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+        "Tool call skipped because this Responses route did not provide verifiable reasoning for continuing the tool turn",
+    ).into()
 }
 
 /// Convert Codewhale messages to Responses API input items.
@@ -890,19 +1138,8 @@ pub(super) fn convert_messages_to_responses_input(
     provider: ApiProvider,
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
-    current_base_url: &str,
 ) -> Vec<Value> {
     let is_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN);
-    // Fingerprint-less (pre-fingerprint) states carry no proof of which
-    // endpoint minted them, so they may only replay where the endpoint cannot
-    // have moved: a built-in on its official endpoint family. Custom is
-    // excluded by its tag at the gate below (and
-    // `provider_base_url_is_official` rejects it outright), and a built-in
-    // re-pointed by config or env loses the credit — it has no way to prove
-    // an old state came from the new URL.
-    let fingerprintless_replay_official = provider
-        .kind()
-        .is_some_and(|kind| provider_base_url_is_official(kind, current_base_url));
     // Replay rides the same predicate that sends the `include`: a provider
     // whose body omits `include: ["reasoning.encrypted_content"]` (DeepSeek's
     // plain `reasoning_text`, Concentrate's documented-fields contract) must
@@ -985,13 +1222,12 @@ pub(super) fn convert_messages_to_responses_input(
                 // there would erase history the route itself accepts.
                 let mut chain_dropped = false;
                 if replays_encrypted_reasoning
-                    && reasoning_capable_model
+                    && (reasoning_capable_model || message_thinking_requires_replay(msg))
                     && message_has_tool_calls(msg)
                     && !message_has_replayable_reasoning(
                         msg,
                         reasoning_provider_tag,
                         reasoning_endpoint_fingerprint,
-                        fingerprintless_replay_official,
                         &request.model,
                     )
                 {
@@ -1052,33 +1288,13 @@ pub(super) fn convert_messages_to_responses_input(
                                 continue;
                             }
                             if let Some(state) = state {
-                                // Endpoint-scoped replay: the tag must match
-                                // the endpoint this request is bound to
-                                // (provider slug, plus the table identity for
-                                // Custom), alongside api shape, exact model,
-                                // and the endpoint fingerprint — a table whose
-                                // base_url was edited stops replaying the
-                                // previous endpoint's blobs. Legacy states
-                                // minted before fingerprints existed carry no
-                                // proof of which endpoint produced them:
-                                // Custom endpoints can move under a stable
-                                // tag, so those fail closed, and a built-in
-                                // keeps replaying only while the client still
-                                // points at the provider's official endpoint
-                                // (`fingerprintless_replay_official` above) —
-                                // a re-pointed client gets no such credit.
-                                let endpoint_matches = match &state.endpoint {
-                                    None => {
-                                        !is_custom_reasoning_tag(&state.provider)
-                                            && fingerprintless_replay_official
-                                    }
-                                    Some(captured) => captured == reasoning_endpoint_fingerprint,
-                                };
                                 if replays_encrypted_reasoning
-                                    && state.provider == reasoning_provider_tag
-                                    && state.api == "openai-responses"
-                                    && state.model == request.model
-                                    && endpoint_matches
+                                    && can_replay_reasoning(
+                                        state,
+                                        reasoning_provider_tag,
+                                        reasoning_endpoint_fingerprint,
+                                        &request.model,
+                                    )
                                 {
                                     let mut item = json!({
                                         "type": "reasoning",

@@ -284,6 +284,7 @@
   "ScreenModeMouseCaptureOff": "Mouse capture off; the terminal owns selection.",
   "ScreenModeUnchanged": "Screen unchanged: {reason}.",
   "ImageInputRejectedResent": "{model} does not accept images — resent as text; use image_ocr to read them",
+  "ResponsesToolContinuationUnverified": "Tool call skipped because this Responses route could not verify that the tool turn can continue.",
   "ConfigLabelShowThinking": "Model reasoning in chat",
   "ConfigLabelThinkingHighlight": "Reasoning background highlight",
   "ConfigLabelShowToolDetails": "Tool detail level",

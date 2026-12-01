@@ -270,6 +270,19 @@ Instead, choose the closest shipped route and override its endpoint/model:
 - Local OpenAI-compatible runtimes: use `provider = "vllm"`, `"sglang"`, or
   `"ollama"` with the matching provider-specific base URL/model values.
 
+For Responses routes, encrypted reasoning is replayed only with the same
+provider table, wire model, authenticated HTTPS endpoint and authorization
+context. Changing the tenant, credentials, or effective headers prevents
+replay of old opaque state. With OpenCode Zen, its default per-process
+session header changes when the process restarts. Sessions created before
+this binding was added remain readable.
+An earlier tool turn that depended on opaque reasoning may need to be started
+again. The session stores an individual keyed proof for each captured item.
+The proof contains no credentials, raw headers, or query values. The
+`responses-replay-key` file in the CodeWhale home is private to the local
+account. If the key cannot be read, or a session is restored without that
+key, its conversation remains readable and its opaque items cannot replay.
+
 Example user config for a DeepSeek-compatible host:
 
 ```toml
