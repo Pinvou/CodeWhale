@@ -267,7 +267,8 @@ pub struct DeepSeekClient {
     // In-memory only: includes frozen auth/context headers without exposing
     // their values in receipts, logs, prompts, or persisted session state.
     operation_route_identity: String,
-    reasoning_scope: Option<reasoning_scope::ReplayScope>,
+    // The HMAC context is large and clients travel inline with resolved routes.
+    reasoning_scope: Option<Box<reasoning_scope::ReplayScope>>,
     reasoning_http_clients: Option<(reqwest::Client, reqwest::Client)>,
     api_key: String,
     /// Exact configured credential values removed from model-bound tool
@@ -1819,7 +1820,7 @@ impl DeepSeekClient {
             operation_id: None,
             operation_recovery: Arc::new(std::sync::Mutex::new(HashMap::new())),
             operation_route_identity,
-            reasoning_scope,
+            reasoning_scope: reasoning_scope.map(Box::new),
             reasoning_http_clients,
             api_key,
             model_bound_secret_values,
@@ -1953,7 +1954,7 @@ impl DeepSeekClient {
     /// Private binding of the frozen Responses route and its authorization context.
     pub(super) fn reasoning_endpoint_fingerprint(&self) -> Option<&str> {
         self.reasoning_scope
-            .as_ref()
+            .as_deref()
             .map(reasoning_scope::ReplayScope::tag)
     }
 
