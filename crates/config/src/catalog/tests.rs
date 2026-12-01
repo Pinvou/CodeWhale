@@ -767,6 +767,17 @@ fn bundled_asset_yields_real_chat_offerings_for_key_models() {
         Some(262_144)
     );
     assert_eq!(kimi_k27.limit.as_ref().and_then(|l| l.output), Some(32_768));
+    // The bundled K2 output-cap fix covers all three ids, not just the
+    // pinned one: two of the three rows sat silently un-cross-checked after
+    // the consistency edit (round-16 review).
+    for id in ["kimi-k2.7-code-highspeed", "kimi-k2.6"] {
+        let row = find(&rows, "moonshot", id);
+        assert_eq!(
+            row.limit.as_ref().and_then(|l| l.output),
+            Some(32_768),
+            "{id} carries the effective 32,768 cap"
+        );
+    }
     // The built-in default stays kimi-k2.7-code: the kimi-k3 default flip
     // is the migration PR's change, split out of the tool-contract wave.
     assert!(kimi_k27.default_for_provider);
