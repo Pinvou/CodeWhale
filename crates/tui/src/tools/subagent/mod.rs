@@ -15805,11 +15805,18 @@ fn worker_status_from_subagent_result(result: &SubAgentResult) -> AgentWorkerSta
 
 /// The malformed-arguments sentinel check for the blocking subagent loop:
 /// `Some(receipt)` when the input is the single-key `{"raw_arguments": …}`
-/// object the Moonshot object gate stores for malformed/non-object payloads,
-/// `None` for every real input. On a Moonshot route the sentinel must never
-/// reach a handler — it is a structurally valid JSON object, so a
-/// schema-permissive tool would execute it where base's non-object fallback
-/// input was invalid for any object schema (round-14 review).
+/// object the Moonshot object gate stores for malformed/non-object payloads.
+/// On a Moonshot route the sentinel must never reach a handler — it is a
+/// structurally valid JSON object, so a schema-permissive tool would execute
+/// it where base's non-object fallback input was invalid for any object
+/// schema (round-14 review). The check is SHAPE-ONLY and strictly wider than
+/// the parent engine's gate: a real Moonshot-lane call of exactly
+/// `{"raw_arguments": "<string>"}` is refused here while the parent executes
+/// it — `ContentBlock::ToolUse` carries no parse-error provenance, so shape
+/// is the only signal without extra plumbing, and no in-tree tool declares a
+/// `raw_arguments` parameter (a third-party MCP tool could; its single-key
+/// string calls on this route get the malformed receipt instead of
+/// executing, round-15 review).
 pub(crate) fn moonshot_sentinel_input_receipt(input: &Value) -> Option<String> {
     let buffer = input
         .as_object()

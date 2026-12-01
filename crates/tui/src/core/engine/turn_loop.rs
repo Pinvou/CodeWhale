@@ -9377,13 +9377,16 @@ mod tests {
 
     #[test]
     fn moonshot_collided_projection_resolves_exact_and_never_misdispatches() {
-        // End-to-end round trip over the PROJECTED catalog (review
+        // Unit round trip over a PROJECTED catalog slice (review
         // 5886233560): when both registry spellings exist, the Moonshot wire
-        // drops the digit-led twin, so dispatch only ever sees the
-        // underscore tool. A response call spelling `_3d_render` then
-        // resolves by exact match to that tool — the fallback never fires —
-        // and a hallucinated call for the dropped digit-led name fails
-        // dispatch instead of reaching either handler.
+        // drops the digit-led twin from the ADVERTISED tools. Production
+        // dispatch still receives the FULL catalog — a response call for the
+        // dropped name resolves to its own surviving handler (recorded
+        // decision, round-15 review) — so this test pins the resolver's
+        // behavior against the projected slice the wire advertises: a call
+        // spelling the surviving `_3d_render` resolves by exact match (the
+        // fallback never fires), and the resolver alone, given only the
+        // projected slice, refuses the dropped digit-led name.
         let tmp = tempfile::tempdir().expect("tempdir");
         let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
         let mut registry = crate::tools::ToolRegistry::new(context);

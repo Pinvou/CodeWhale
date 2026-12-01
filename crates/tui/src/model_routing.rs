@@ -81,7 +81,11 @@ fn catalog_family_candidates(
         // kimi-k3.1-pro and friends. K3.1 stays unmapped on purpose: the
         // vendor roster documents no same-family cheaper sibling for it (the
         // only cheaper Moonshot ids are the retired K2 generation), so
-        // single-tier fallback is the conservative call.
+        // single-tier fallback is the conservative call. There is no
+        // `kimi-k3` cheap-tier pair at this head (the default stays
+        // kimi-k2.7-code): the default-migration PR's flip to kimi-k3 must
+        // add the `kimi-k3 => kimi-k2.6` pair in the same change, or the
+        // round-5 big-tier-pricing gap re-opens there (round-15 review).
         ApiProvider::Moonshot if lower == "kimi-k2.7-code" => Some("kimi-k2.6".to_string()),
         ApiProvider::Minimax | ApiProvider::MinimaxAnthropic if lower == "minimax-m2.7" => {
             Some("MiniMax-M2.7-highspeed".to_string())
