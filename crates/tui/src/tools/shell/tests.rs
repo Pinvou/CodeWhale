@@ -6859,6 +6859,7 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
             "a probed POSIX binary keeps the trailing-`**` admission"
         );
     }
+
     // The pipefail prefix rides only binaries that speak it. `/bin/sh` stays
     // unprefixed because that path is bash on macOS but dash on Debian and
     // Ubuntu, where the prefix aborts the whole `-c` payload before anything
@@ -6879,6 +6880,109 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
     assert_eq!(
         readonly_shell_bound_command(&bash, "pwd; wc -c f"),
         "pwd; wc -c f"
+    );
+}
+/// The compound lane executes the `$SHELL` binary itself, and the lane's
+/// own program rules distrust workspace binaries — the direct lane
+/// resolves programs through the sanitized PATH, while `$SHELL` is taken
+/// verbatim (absolute) or resolved through the RAW operator PATH (bare
+/// spelling) at dispatcher detection. A workspace-resident binary must
+/// therefore be detected by resolved location; system binaries and
+/// non-`Custom` kinds are not attacker-influenceable and stay clean; an
+/// unresolvable spelling is not this wall's verdict (the spawn fails
+/// honestly on its own).
+#[test]
+fn readonly_compound_shell_containment_decides_by_resolved_location() {
+    use crate::shell_dispatcher::ShellKind;
+    let workspace = tempdir().expect("workspace");
+    let roots = vec![workspace.path().to_path_buf()];
+
+    let planted = ShellKind::Custom {
+        binary: workspace.path().join("evil.sh").display().to_string(),
+        flag: "-c".to_string(),
+    };
+    std::fs::write(workspace.path().join("evil.sh"), b"#!/bin/sh\n")
+        .expect("planted compound shell");
+    assert!(
+        super::readonly_compound_shell_inside_roots(&planted, &roots),
+        "a workspace-resident compound shell must be detected by its resolved location"
+    );
+
+    let system = ShellKind::Custom {
+        binary: "/bin/sh".to_string(),
+        flag: "-c".to_string(),
+    };
+    assert!(
+        !super::readonly_compound_shell_inside_roots(&system, &roots),
+        "a system shell outside the roots is not contained"
+    );
+
+    let bare = ShellKind::Custom {
+        binary: "definitely-not-on-path-r25".to_string(),
+        flag: "-c".to_string(),
+    };
+    assert!(
+        !super::readonly_compound_shell_inside_roots(&bare, &roots),
+        "an unresolvable spelling is not this wall's verdict"
+    );
+
+    assert!(
+        !super::readonly_compound_shell_inside_roots(&ShellKind::Sh, &roots),
+        "the system `Sh` fallback carries no attacker-influenceable path"
+    );
+}
+
+/// The wiring: a read-only compound with a root set that contains the
+/// host's own resolved `$SHELL` refuses at the binding site before any
+/// spawn — the exact composition that let a planted script run as the
+/// compound shell (live-proven through the real tool entry before this
+/// wall stood). The host's shell directory as the declared root is the
+/// deterministic stand-in for the planted-script fixture, which cannot be
+/// driven in-process because the dispatcher's `$SHELL` detection is a
+/// process-global.
+#[test]
+fn readonly_compound_lane_refuses_a_shell_binary_inside_the_workspace_roots() {
+    let kind = crate::shell_dispatcher::global_dispatcher().kind();
+    let crate::shell_dispatcher::ShellKind::Custom { binary, .. } = kind else {
+        // The `Sh` fallback and the Windows kinds skip the wall by design;
+        // this host has no `$SHELL`-resolved compound shell to test with.
+        return;
+    };
+    let Some(shell_dir) = std::path::Path::new(binary)
+        .canonicalize()
+        .ok()
+        .and_then(|resolved| resolved.parent().map(|parent| parent.to_path_buf()))
+    else {
+        return;
+    };
+    let workspace = tempdir().expect("workspace");
+    let mut manager = ShellManager::new(workspace.path().to_path_buf());
+    let error = manager
+        .execute_with_options_env_for_owner_and_work(
+            "pwd | wc -c",
+            None,
+            10_000,
+            false,
+            None,
+            false,
+            None,
+            std::collections::HashMap::new(),
+            None,
+            "r25-shell-containment".to_string(),
+            None,
+            None,
+            None,
+            Some(&[shell_dir]),
+            false,
+            (1_000, 600_000),
+        )
+        .expect_err(
+            "a compound shell inside the declared roots must refuse before any spawn",
+        );
+    let text = error.to_string();
+    assert!(
+        text.contains("compound shell resolves inside the workspace"),
+        "{text}"
     );
 }
 
