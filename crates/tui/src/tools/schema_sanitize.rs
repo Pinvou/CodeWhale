@@ -2398,14 +2398,19 @@ fn merge_schema_intersection_bounded(
     }
 
     // `outer` is the caller's private working copy, so the merged result is
-    // built in place — no second deep clone of the node per attempt.
+    // built in place — no second deep clone of the node per attempt, and the
+    // colliding keyword's outer value is moved out of `merged` by `remove`
+    // instead of cloned out by `get(.cloned())`: the allOf fold hands the
+    // accumulator through every step, so a clone per keyword per step was
+    // quadratic in fold length (round-15 review).
     let mut merged = outer;
     for (key, inner_value) in inner {
-        let Some(outer_value) = merged.get(key).cloned() else {
+        let Some(outer_value) = merged.remove(key) else {
             merged.insert(key.clone(), inner_value.clone());
             continue;
         };
         if schema_value_comparison(&outer_value, inner_value)? {
+            merged.insert(key.clone(), outer_value);
             continue;
         }
         match key.as_str() {
@@ -2489,25 +2494,35 @@ fn merge_schema_intersection_bounded(
                 merged.insert(key.clone(), Value::Array(required));
             }
             "properties" => {
-                let outer_properties = outer_value.as_object()?;
                 let inner_properties = inner_value.as_object()?;
-                let mut properties = outer_properties.clone();
+                let Value::Object(mut properties) = outer_value else {
+                    return None;
+                };
                 for (name, inner_schema) in inner_properties {
-                    if let Some(outer_schema) = properties.get(name).cloned() {
-                        let intersected = if schema_value_comparison(&outer_schema, inner_schema)? {
-                            inner_schema.clone()
-                        } else {
-                            match (outer_schema.as_object(), inner_schema.as_object()) {
-                                (Some(outer), Some(inner)) => Value::Object(
-                                    merge_schema_intersection_bounded(outer.clone(), inner, work)?,
-                                ),
-                                _ => return None,
-                            }
-                        };
-                        properties.insert(name.clone(), intersected);
-                    } else {
+                    // Ownership instead of a clone per step, and each
+                    // collision charges the shared work counter like the
+                    // enum/required arms do — the fold's breadth
+                    // (branches × colliding properties) becomes visible to
+                    // the ceiling instead of escaping it (round-15 review).
+                    let Some(outer_schema) = properties.remove(name) else {
                         properties.insert(name.clone(), inner_schema.clone());
+                        continue;
+                    };
+                    *work = work.saturating_add(1);
+                    if *work > MFJS_MAX_MERGE_WORK {
+                        return None;
                     }
+                    let intersected = if schema_value_comparison(&outer_schema, inner_schema)? {
+                        inner_schema.clone()
+                    } else {
+                        match (outer_schema, inner_schema) {
+                            (Value::Object(outer), Value::Object(inner)) => Value::Object(
+                                merge_schema_intersection_bounded(outer, inner, work)?,
+                            ),
+                            _ => return None,
+                        }
+                    };
+                    properties.insert(name.clone(), intersected);
                 }
                 merged.insert(key.clone(), Value::Object(properties));
             }
@@ -2521,8 +2536,16 @@ fn merge_schema_intersection_bounded(
                         return None;
                     }
                 }
-                let mut definitions = outer_definitions.clone();
-                definitions.extend(inner_definitions.clone());
+                // The conflict scan borrows; the merge then extends the
+                // caller's owned map in place instead of cloning the whole
+                // accumulated `$defs` a second time per fold step (round-15
+                // review).
+                let Value::Object(mut definitions) = outer_value else {
+                    return None;
+                };
+                for (name, definition) in inner_definitions {
+                    definitions.insert(name.clone(), definition.clone());
+                }
                 merged.insert(key.clone(), Value::Object(definitions));
             }
             _ => return None,
@@ -9139,8 +9162,11 @@ fn branch_closes_without(field: &str, branch: &Value) -> bool {
 /// (the registry collapse's handled set plus annotations/definitions);
 /// anything else — a `$ref` branch, a boolean schema, an unsupported keyword
 /// beside the composition — declines and the caller keeps its fail-closed
-/// rejection. The shared work counter bounds the total fold cost exactly like
-/// a single merge.
+/// rejection. The shared work counter bounds the fold's pairwise merge
+/// interactions (enum intersections, required unions, per-property
+/// collisions) across every step; each step's own merge stays linear in that
+/// branch's size, so total fold cost is bounded work + linear steps instead
+/// of the deep-clone-per-keyword quadratic it used to be (round-15 review).
 fn merge_all_of_branches(branches: &[Value]) -> Option<Map<String, Value>> {
     const MERGEABLE_BRANCH_KEYS: &[&str] = &[
         "type",
@@ -16609,5 +16635,67 @@ mod round14_exact_form_pins {
              `dependencies` entry is a schema-position keyword, not instance \
              data"
         );
+    }
+
+    #[test]
+    fn all_of_fold_charges_property_collisions_and_declines_past_the_cap() {
+        // Round-15 review: the fold's property arm used to escape the shared
+        // work counter — and deep-clone the accumulated map per keyword per
+        // step — so a wide fold cost quadratic time with no ceiling. Each
+        // colliding property now charges the counter, and tripping it
+        // declines the merge (the caller keeps the fail-closed rejection).
+        // Colliding names whose per-name intersection still succeeds (a
+        // description beside the type): whole-map equality would take the
+        // linear shortcut before the arm runs, so every name here reaches
+        // the charged collision path.
+        let plain: Map<String, Value> = (0..MFJS_MAX_MERGE_WORK + 1)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let described: Map<String, Value> = (0..MFJS_MAX_MERGE_WORK + 1)
+            .map(|index| {
+                (
+                    format!("p{index}"),
+                    json!({"type": "string", "description": "d"}),
+                )
+            })
+            .collect();
+        let wide = vec![
+            json!({"type": "object"}),
+            Value::Object(
+                [("properties".to_string(), Value::Object(plain))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::Object(
+                [("properties".to_string(), Value::Object(described))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        assert!(
+            merge_all_of_branches(&wide).is_none(),
+            "a fold whose colliding-property breadth exceeds the shared work \
+             ceiling must decline instead of escaping the counter"
+        );
+        // A fold inside the ceiling still merges.
+        let small: Map<String, Value> = (0..4)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let small_branches = vec![
+            json!({"type": "object"}),
+            Value::Object(
+                [("properties".to_string(), Value::Object(small.clone()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::Object(
+                [("properties".to_string(), Value::Object(small))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        let folded = merge_all_of_branches(&small_branches)
+            .expect("a fold inside the work ceiling still merges");
+        assert_eq!(folded["properties"].as_object().map(Map::len), Some(4));
     }
 }
