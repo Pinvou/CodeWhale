@@ -2497,10 +2497,12 @@ async fn moonshot_sentinel_tool_call_client() -> (
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut providers = crate::config::ProvidersConfig::default();
-    providers.moonshot = crate::config::ProviderConfig {
-        api_key: Some("test-key".to_string()),
-        base_url: Some(format!("http://{addr}/v1")),
+    let providers = crate::config::ProvidersConfig {
+        moonshot: crate::config::ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("http://{addr}/v1")),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let config = crate::config::Config {
