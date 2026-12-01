@@ -2227,8 +2227,7 @@ fn has_strict_incompatible_composition(schema: &Value, is_root: bool) -> bool {
             // (`dependentSchemas` never reaches this arm: its presence at
             // schema level already returned true above, so iteration never
             // sees the key.)
-            "properties" | "patternProperties" | "$defs" | "definitions"
-            | "dependencies" => {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependencies" => {
                 value.as_object().is_some_and(|name_map| {
                     name_map
                         .values()
@@ -8905,8 +8904,7 @@ fn contains_dependent_keywords(schema: &Value) -> bool {
                 // removes, leaving the note unsurfaced.
                 if matches!(
                     key.as_str(),
-                    "properties" | "$defs" | "definitions" | "patternProperties"
-                        | "dependencies"
+                    "properties" | "$defs" | "definitions" | "patternProperties" | "dependencies"
                 ) {
                     return child
                         .as_object()
@@ -15928,8 +15926,8 @@ mod review_wave_tests {
             "properties": {"x": {"type": "string"}},
             "required": ["x"]
         });
-        let landed = strict_lane(schema)
-            .expect("the singleton object array is the plain object root");
+        let landed =
+            strict_lane(schema).expect("the singleton object array is the plain object root");
         assert_eq!(landed["type"], json!("object"));
     }
 
@@ -16736,8 +16734,7 @@ mod round14_exact_form_pins {
              map itself as a schema node and deleted the entry whole"
         );
         assert!(
-            deps.contains_key("default")
-                && deps["default"].get("dependentRequired").is_none(),
+            deps.contains_key("default") && deps["default"].get("dependentRequired").is_none(),
             "the nested dependent keyword under the `default`-keyed entry is \
              stripped like any other"
         );
