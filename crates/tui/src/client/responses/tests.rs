@@ -501,7 +501,7 @@ fn responses_always_disables_strict_and_normalizes_explicit_non_strict_tools() {
     assert_eq!(
         non_strict_body["tools"][0]["parameters"]["required"],
         json!(["mode", "patch", "replace"]),
-        "the wire must carry the canonicalized required order, proving the          explicit normalization ran on this lane"
+        "the wire must carry the canonicalized required order, proving the explicit normalization ran on this lane"
     );
 
     let mut strict_tool = tools[0].clone();

@@ -1230,6 +1230,41 @@ fn verifier_config_parses_and_merges_overrides() {
 }
 
 #[test]
+fn moonshot_strict_tool_elimination_loads_and_merges() {
+    // The kill switch is a safety key: a typo'd TOML key is silently
+    // ignored (the root Config has no deny_unknown_fields), so the
+    // load path and the merge precedence each need a direct pin — a user
+    // who believes the kill switch is on keeps the whole-request-400
+    // exposure otherwise (round-16 review).
+    let config: Config = toml::from_str(
+        r#"
+        moonshot_strict_tool_elimination = true
+        "#,
+    )
+    .expect("parse the kill switch key");
+    assert_eq!(config.moonshot_strict_tool_elimination, Some(true));
+
+    let omitted: Config = toml::from_str("").expect("empty config");
+    assert_eq!(omitted.moonshot_strict_tool_elimination, None);
+
+    let merged = merge_config(
+        Config {
+            moonshot_strict_tool_elimination: Some(true),
+            ..Config::default()
+        },
+        Config {
+            moonshot_strict_tool_elimination: Some(false),
+            ..Config::default()
+        },
+    );
+    assert_eq!(
+        merged.moonshot_strict_tool_elimination,
+        Some(false),
+        "the override layer wins over the base layer"
+    );
+}
+
+#[test]
 fn workflow_config_defaults_when_omitted_and_overrides_round_trip() {
     // #4128: omitted `[workflow]` resolves through the accessor to product
     // defaults; explicit overrides load and survive serialize → parse.
@@ -7105,6 +7140,14 @@ fn model_completion_scenario_2() {
                 .validate()
                 .expect("every advertised Moonshot model must be valid on its default route");
         }
+        // No accidental duplicate entries — the picker comment promises this
+        // and the migration flip is exactly the change that could violate
+        // it (round-16 review; mirrors the Zai block's dedup pin).
+        let mut sorted = models.to_vec();
+        sorted.sort();
+        let mut deduped = sorted.clone();
+        deduped.dedup();
+        assert_eq!(sorted, deduped, "Moonshot picker list must be deduped");
     }
     // from model_completion_names_for_zai_lists_default_5_1_and_turbo
     {
@@ -10330,6 +10373,40 @@ model = "k3[1m]"
     )?;
     let config = Config::load(None, None).expect("custom gateways pass through");
     assert_eq!(config.default_model(), "k3[1m]");
+
+    // The same pass-through covers the K3.1 bracketed spelling the doc
+    // names, and the direct-route rejection covers the China-region host
+    // the gate accepts alongside api.moonshot.ai (round-16 review: the
+    // pins were k3-only and default-host-only).
+    fs::write(
+        &config_path,
+        r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "gateway-key"
+base_url = "https://gateway.example.internal/v1"
+model = "k3.1-pro[1m]"
+"#,
+    )?;
+    let config = Config::load(None, None).expect("gateway passes k3.1-pro[1m] through too");
+    assert_eq!(config.default_model(), "k3.1-pro[1m]");
+
+    fs::write(
+        &config_path,
+        r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "moonshot-key"
+base_url = "https://api.moonshot.cn/v1"
+model = "k3.1-pro[1m]"
+"#,
+    )?;
+    let error = Config::load(None, None).expect_err("k3.1-pro[1m] on the .cn direct host");
+    let message = error.to_string();
+    assert!(
+        message.contains("model = \"kimi-k3.1-pro\""),
+        "the .cn direct remediation names the direct id: {message}"
+    );
     Ok(())
 }
 
