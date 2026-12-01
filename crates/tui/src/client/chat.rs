@@ -1576,7 +1576,11 @@ fn sanitize_moonshot_chat_tools(
                 tool = %shown,
                 "dropping Moonshot strict:false tool: parameters exceed local budgets or do not prove a JSON object root"
             );
-            dropped.push(name);
+            // The builder's function name is the codec-encoded wire
+            // spelling; every drop report speaks registry spellings, so
+            // decode before reporting (round-16 review; matches the
+            // mint/wire/duplicate drop paths).
+            dropped.push(try_from_api_tool_name(&name).unwrap_or(name));
             return false;
         }
         let Some(parameters) = function.get_mut("parameters") else {
@@ -1600,7 +1604,11 @@ fn sanitize_moonshot_chat_tools(
                     error = %error,
                     "dropping Moonshot tool from this request: parameters failed safe compatibility validation"
                 );
-                dropped.push(name);
+                // The builder's function name is the codec-encoded wire
+                // spelling; every drop report speaks registry spellings, so
+                // decode before reporting (round-16 review; matches the
+                // mint/wire/duplicate drop paths).
+                dropped.push(try_from_api_tool_name(&name).unwrap_or(name));
                 false
             }
         }
@@ -1775,16 +1783,21 @@ fn drop_duplicate_moonshot_decoded_identities(
         if seen.insert(decoded.clone()) {
             return true;
         }
-        let registry = minted_names
+        let registry = match minted_names
             .iter()
             .find(|(_, minted)| minted.as_str() == name.as_str())
-            .map(|(registry, _)| registry.clone())
-            .unwrap_or_else(|| decoded.clone());
-        // Mint-map keys are encoded spellings (the map is built during
-        // minting), so decode the recovered key before reporting — the
-        // codec is injective and decode re-encodes byte-identically
-        // (round-15 review).
-        let registry = try_from_api_tool_name(&registry).unwrap_or(registry);
+        {
+            // Mint-map keys are encoded spellings (the map is built during
+            // minting), so decode the recovered key before reporting — the
+            // codec is injective and decode re-encodes byte-identically
+            // (round-15 review).
+            Some((key, _)) => try_from_api_tool_name(key).unwrap_or_else(|_| key.clone()),
+            // The fallback is already the decoded identity: a plain registry
+            // spelling like `get--latest` is simultaneously the canonical
+            // encoding of `get-latest`, so re-decoding it would report a
+            // different tool than the one dropped (round-16 review).
+            None => decoded.clone(),
+        };
         // A decoded identity can carry control characters the codec
         // faithfully restored from a hostile wire name; the projection-
         // warning sanitizer bounds both spellings for the log (round-11
@@ -1952,6 +1965,10 @@ fn apply_moonshot_history_tool_call_identities(
         };
         for call in calls {
             let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
+                // Still a pass-through the aggregate warn must count, or a
+                // malformed entry hides from the one bounded diagnostic
+                // (round-16 review).
+                passed_through += 1;
                 continue;
             };
             // A replayed call with no name is malformed history context:
@@ -2046,9 +2063,12 @@ pub(crate) struct ChatWireBody {
     /// Tokens re-sent because thinking-mode replay substituted or preserved
     /// `reasoning_content`, on Chat Completions paths that run the sanitizer.
     pub(crate) replay_input_tokens: Option<u32>,
-    /// Wire-normalized tool names omitted because Moonshot's MFJS validator
-    /// rejected their parameter schemas. Kept outside the wire body so the
-    /// caller can surface one bounded diagnostic without leaking schema data.
+    /// Registry-spelling tool names omitted from this request: schemas the
+    /// Moonshot MFJS validator rejects, mint collisions, invalid final wire
+    /// names, and duplicate decoded identities. Kept outside the wire body
+    /// so the caller can surface one bounded diagnostic without leaking
+    /// schema data; every path decodes the codec-encoded wire spelling
+    /// before reporting (round-16 review).
     pub(crate) omitted_tool_names: Vec<String>,
     /// The post-filter mint ownership this request actually advertised:
     /// registry spelling → minted `_<digit>` wire spelling, only for tools
@@ -3111,7 +3131,12 @@ impl<'a> PromptBuilder<'a> {
             thinking: None,
             // Warmup has an intentionally tiny answer contract ("OK"). Do not
             // let hidden reasoning consume that allowance before the cacheable
-            // prefix is accepted by the provider.
+            // prefix is accepted by the provider. On the always-thinking
+            // K3/K3.1 families the route normalizers legitimately map this
+            // `off` to their floor thinking state (`enabled`/`low`), so the
+            // tiny-answer invariant cannot hold there; the warmup only
+            // consumes `usage`, and the prefix — not the 8-token tail — is
+            // what those requests exist to prime (round-16 review).
             reasoning_effort: Some("off".to_string()),
             stream: None,
             temperature: None,
@@ -6074,7 +6099,19 @@ fn parse_sse_data_frame_counted(
         return SseDataFrame::Done;
     }
     let events = serde_json::from_str::<Value>(data).map_or_else(
-        |_| Vec::new(),
+        |_| {
+            // A frame that is neither `[DONE]` nor valid JSON carries no
+            // events, but dropping it silently also hides the true cause of
+            // a later premature close or malformed-arguments receipt. Log a
+            // bounded prefix at debug so diagnostics can name the frame
+            // (round-16 review).
+            tracing::debug!(
+                bytes = data.len(),
+                prefix = %data.chars().take(120).collect::<String>(),
+                "dropping a non-JSON SSE data frame"
+            );
+            Vec::new()
+        },
         |chunk_json| {
             parse_sse_chunk_with_reasoning_style_owners_counted(
                 &chunk_json,
@@ -6610,6 +6647,12 @@ fn parse_sse_chunk_with_reasoning_style_owners_counted(
                 });
                 *thinking_started = false;
             }
+            // The response is terminal for this stream: advance the index so
+            // a contract-violating delta after `finish_reason` cannot reopen
+            // a just-stopped block's index and collide with the closed cell
+            // (round-16 review). The mid-stream close sites already advance
+            // on close; these terminal closes did not.
+            *content_index += 1;
             // Close tool blocks
             let mut open_tool_indices: Vec<u32> =
                 tool_indices.drain().map(|(_, idx)| idx).collect();
@@ -10891,7 +10934,22 @@ mod alias_thinking_detection_tests {
         let tools = body.body["tools"].as_array().expect("one valid tool");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["function"]["name"], json!("a".repeat(128)));
-        assert_eq!(body.omitted_tool_names.len(), 4);
+        // Exact decoded receipts: a codec-affected name (`.leading-dot`
+        // encoded `-leading-x00002E-dot`) must report its registry spelling,
+        // not the encoding a full revert of the decode pass would leak
+        // (round-16 review).
+        let mut reported = body.omitted_tool_names.clone();
+        reported.sort();
+        assert_eq!(
+            reported,
+            vec![
+                "".to_string(),
+                "-leading-hyphen".to_string(),
+                ".leading-dot".to_string(),
+                "a".repeat(129),
+            ],
+            "every drop path reports the registry spelling"
+        );
     }
 
     #[test]
@@ -11734,8 +11792,10 @@ mod alias_thinking_detection_tests {
         .expect("the schema drop stays per-tool");
         assert_eq!(
             body.omitted_tool_names,
-            vec!["get--latest".to_string()],
-            "the schema drop report carries the encoded wire spelling"
+            vec!["get-latest".to_string()],
+            "the schema drop report carries the registry spelling like every \
+             other drop path (round-16 review: the encoded wire spelling was \
+             the round-4 decision until the drop paths were harmonized)"
         );
         let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
         request.reasoning_effort = Some("off".to_string());
@@ -15655,5 +15715,87 @@ mod moonshot_mint_report_tests {
              the encoded wire spelling"
         );
         assert_eq!(chat_tools.len(), 1, "the colliding sibling is dropped");
+    }
+
+    #[test]
+    fn response_tool_owners_backstop_bails_are_load_bearing() {
+        // The builder dedupes/validates upstream, so every test hits this
+        // function only through `.expect(...)` on builder output — deleting
+        // one of the three whole-request bails would stay green. Drive each
+        // bail directly through a hand-built body (round-16 review).
+        let mint_owners = std::collections::HashMap::new();
+        let err = moonshot_response_tool_owners(
+            &json!({"tools": [{"type": "function", "function": {"name": "ok_tool"}}]}),
+            &mint_owners,
+        );
+        assert!(
+            err.is_ok(),
+            "a healthy body stays a backstop-free control: {err:?}"
+        );
+
+        let missing_name =
+            moonshot_response_tool_owners(&json!({"tools": [{"type": "function"}]}), &mint_owners)
+                .expect_err("a missing final wire name must bail");
+        assert!(
+            missing_name
+                .to_string()
+                .contains("missing its final wire name"),
+            "{missing_name}"
+        );
+
+        let bad_pattern = moonshot_response_tool_owners(
+            &json!({"tools": [{"type": "function", "function": {"name": "-leading-hyphen"}}]}),
+            &mint_owners,
+        )
+        .expect_err("a wire-pattern violation must bail");
+        assert!(
+            bad_pattern
+                .to_string()
+                .contains("violates the documented pattern"),
+            "{bad_pattern}"
+        );
+
+        let collision = moonshot_response_tool_owners(
+            &json!({"tools": [
+                {"type": "function", "function": {"name": "shared_tool"}},
+                {"type": "function", "function": {"name": "shared_tool"}}
+            ]}),
+            &mint_owners,
+        )
+        .expect_err("a duplicate decoded identity must bail");
+        assert!(
+            collision
+                .to_string()
+                .contains("collision on decoded tool identity"),
+            "{collision}"
+        );
+    }
+
+    #[test]
+    fn duplicate_drops_report_the_decoded_identity_without_redecoding_it() {
+        // A plain registry spelling like `get--latest` is simultaneously the
+        // canonical encoding of `get-latest`. The duplicate-drop fallback
+        // branch starts from the already-decoded identity; a second decode
+        // pass there transmutes the report onto a different tool (round-16
+        // review).
+        let mut chat_tools = vec![
+            json!({
+                "type": "function",
+                "function": {"name": "get----latest", "parameters": {"type": "object", "properties": {}}}
+            }),
+            json!({
+                "type": "function",
+                "function": {"name": "get----latest", "parameters": {"type": "object", "properties": {}}}
+            }),
+        ];
+        let minted_names = std::collections::HashMap::new();
+        let dropped = drop_duplicate_moonshot_decoded_identities(&mut chat_tools, &minted_names);
+        assert_eq!(
+            dropped,
+            vec!["get--latest".to_string()],
+            "the decoded identity reports verbatim; `get-latest` would be a \
+             second decode of the same spelling"
+        );
+        assert_eq!(chat_tools.len(), 1, "the duplicate sibling is dropped");
     }
 }
