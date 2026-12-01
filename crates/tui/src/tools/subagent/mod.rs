@@ -7714,26 +7714,23 @@ impl SubAgentManager {
                 // empty explicit set is meaningful provenance (clamp or
                 // authority rules stay liftable exactly as before the
                 // save — review 6033553944), not an ambiguity.
-                let preserved = preserved.with_ambiguous_denies_treated_explicit();
-                runtime.worker_profile = preserved.clone();
-                preserved
+                preserved.with_ambiguous_denies_treated_explicit()
             }
-            None => {
-                let profile = worker_profile_for_spawn(
-                    &runtime,
-                    &agent_type,
-                    &tool_profile,
-                    &agent.model,
-                    options.model_route.clone(),
-                    options.write_claim.is_some(),
-                );
-                runtime.worker_profile = profile.clone();
-                profile
-            }
+            None => worker_profile_for_spawn(
+                &runtime,
+                &agent_type,
+                &tool_profile,
+                &agent.model,
+                options.model_route.clone(),
+                options.write_claim.is_some(),
+            ),
         }
         // Persisted with the spec, so a later resume can tell a stamped
-        // dual-ledger record from a genuinely ambiguous schema-1 one.
+        // dual-ledger record from a genuinely ambiguous schema-1 one. The
+        // live runtime carries the same stamped profile: the two copies of
+        // one record must not differ in provenance.
         .with_persisted_explicit_denies();
+        runtime.worker_profile = runtime_profile.clone();
         // A child spawned from inside an isolated worktree without its own
         // `worktree`/`cwd` request keeps that worktree (or a path inside it)
         // as its workspace, so its writes are confined there exactly like its
@@ -11013,12 +11010,6 @@ async fn spawn_subagent_from_input(
                 Some(parent_plugins.rediscover_for_workspace(&workspace));
         }
     }
-    // #4042: merge the parent runtime's inherited deny-list with the caller's
-    // explicit `disallowed_tools`. `background_runtime()` already cloned the
-    // parent's `worker_profile.denied_tools` (the session `--disallowed-tools`),
-    // so by default the child inherits it. `inherit_disallowed_tools: false`
-    // drops *only* the inherited list; an explicit caller `disallowed_tools`
-    // always applies (union, deny never relaxes).
     merge_spawn_deny_lists(&mut child_runtime.worker_profile, &spawn_request);
     apply_spawn_write_authority(&mut child_runtime, &spawn_request);
     let write_capable = spawn_request_is_write_capable(&spawn_request);
