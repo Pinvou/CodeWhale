@@ -6834,7 +6834,10 @@ fn test_custom_agent_requires_allowed_tools() {
 #[test]
 fn role_posture_blocks_writes_and_shell_for_read_only_roles() {
     // #3217: read-only roles may never run write/edit/patch tools, regardless
-    // of parent auto-approval, but can always read.
+    // of parent auto-approval. Only the `Suggest` answer lives in the role
+    // table: `Auto` is decided by the posture gate itself, and `Required`
+    // keys on the held shell authority (`holds_shell_authority`), pinned by
+    // the carve-out and lane-absence tests rather than by a role default.
     for role in [
         FleetRole::Scout,
         FleetRole::Reviewer,
@@ -6842,56 +6845,21 @@ fn role_posture_blocks_writes_and_shell_for_read_only_roles() {
         FleetRole::Verifier,
     ] {
         assert!(
-            !role_posture_permits(&role, ApprovalRequirement::Suggest),
+            !role_permits_suggest(&role),
             "{role:?} must not run write/edit/patch tools"
-        );
-        assert!(
-            role_posture_permits(&role, ApprovalRequirement::Auto),
-            "{role:?} can still read"
         );
     }
 
     // Write-capable roles keep write access.
     for role in [FleetRole::Builder, FleetRole::Worker] {
-        assert!(
-            role_posture_permits(&role, ApprovalRequirement::Suggest),
-            "{role:?} writes"
-        );
+        assert!(role_permits_suggest(&role), "{role:?} writes");
     }
-
-    // Only Full-shell roles may run shell (Required) tools. Scout/reviewer
-    // now carry the read-only inspection posture (full shell authority, bounded verification
-    // surface; raw shell still requires write and stays denied by the clamp),
-    // so they join verifier/builder/worker. Planner's declared posture is
-    // read-only probes (Auto-classified bash), not Required/raw shell.
-    for role in [
-        FleetRole::Verifier,
-        FleetRole::Builder,
-        FleetRole::Worker,
-        FleetRole::Scout,
-        FleetRole::Reviewer,
-    ] {
-        assert!(
-            role_posture_permits(&role, ApprovalRequirement::Required),
-            "{role:?} has full shell"
-        );
-    }
-    assert!(
-        !role_posture_permits(&FleetRole::Planner, ApprovalRequirement::Required),
-        "Planner must not run raw/Required shell; read-only probes are Auto"
-    );
 
     // Custom passes the role-only check; its explicit allowlist, bounded write
     // authority, and parent-intersected runtime profile are enforced together.
-    assert!(role_posture_permits(
-        &FleetRole::Custom,
-        ApprovalRequirement::Suggest
-    ));
-    assert!(role_posture_permits(
-        &FleetRole::Custom,
-        ApprovalRequirement::Required
-    ));
+    assert!(role_permits_suggest(&FleetRole::Custom));
 }
+
 #[test]
 fn test_build_assignment_prompt_includes_metadata() {
     let assignment = SubAgentAssignment::new(
