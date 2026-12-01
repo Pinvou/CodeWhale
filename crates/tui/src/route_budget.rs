@@ -450,6 +450,12 @@ mod tests {
     fn kimi_k31_budget_facts_match_the_k3_siblings() {
         let _env_lock = crate::test_support::lock_test_env();
         let _removed = crate::test_support::EnvVarGuard::remove("CODEWHALE_MAX_OUTPUT_TOKENS");
+        // The override resolver falls back to the legacy DeepSeek var; a
+        // developer's exported DEEPSEEK_MAX_OUTPUT_TOKENS would clamp the
+        // cap to 8,192 and fail the sibling-equality assert spuriously
+        // (round-16 review).
+        let _removed_legacy =
+            crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
         use super::{
             OutputCeilingSource, effective_max_output_tokens_for_route, output_ceiling_source,
             route_context_window_tokens,
@@ -496,16 +502,17 @@ mod tests {
         );
     }
 
-    /// The downgrade guard runs on the user-configured spelling, so case
-    /// variants and padding must name the same documented-maximum row as
-    /// their lowercase form and take the same conservative gateway ceiling
-    /// (review 5929534479). The drift is observable under an explicit
-    /// operator override between the two ceilings: with
-    /// `CODEWHALE_MAX_OUTPUT_TOKENS=262144` the guard must clamp every
-    /// spelling to 131,072, while the pre-delegation predicate let a
-    /// `KIMI-K3.1-PRO` variant keep the full 262,144 override against its
-    /// 1M ceiling. (With no override the ordinary 64K automatic sizing
-    /// masks the difference at this layer.)
+    /// Case variants and padding take the same conservative gateway
+    /// ceiling as their lowercase form (review 5929534479). The drift is
+    /// observable under an explicit operator override between the two
+    /// ceilings: with `CODEWHALE_MAX_OUTPUT_TOKENS=262144` no variant may
+    /// reach past the 131,072 static ceiling. Since the round-7
+    /// architecture the mechanism is route-fact-keyed promotion — the 1M
+    /// ceiling exists only where the resolved route itself reports
+    /// `route_cap == Some(1_048_576)` — so a gateway route that reports no
+    /// output limit of its own never promotes, whatever letter case the id
+    /// uses (the deleted downgrade helper this comment used to describe is
+    /// gone; round-16 review corrected the stale mechanism description).
     #[test]
     fn kimi_k31_variant_spellings_never_inherit_the_documented_ceiling_on_a_gateway() {
         // #175 rebased under the round-7 architecture: the documented 1M K3.1

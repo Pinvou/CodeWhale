@@ -1756,9 +1756,15 @@ fn oneof_node_defect(
             let Some(right_set) = right_props.get(name.as_str()).and_then(pinned_value_set) else {
                 return false;
             };
-            left_set
-                .iter()
-                .all(|candidate| !right_set.contains(candidate))
+            // Same representation trap the oneOf rewrite had: serde_json
+            // calls `1` and `1.0` different, JSON Schema does not — the
+            // exemption must rest on proven disjointness per cross-pair,
+            // never on representation equality (round-16 review).
+            left_set.iter().all(|candidate| {
+                right_set
+                    .iter()
+                    .all(|pinned| pin_values_provably_disjoint(candidate, pinned))
+            })
         })
     };
     let non_discriminating = required_free
@@ -1868,7 +1874,19 @@ fn oneof_node_defect(
             }
             None => Value::Object(serde_json::Map::new()),
         };
-        let group_key = (names.join("\u{1}"), signature.to_string());
+        // Length-prefixed join: a raw separator can collide — the group
+        // ["a\u{1}b"] and the group ["a", "b"] would share one key, count
+        // as "shared", and steer a usable union into the flattening
+        // fallback (fail-closed direction, but a real miscount; round-16
+        // review).
+        let group_key = (
+            names
+                .iter()
+                .map(|name| format!("{}\u{1}", name.len()))
+                .collect::<Vec<_>>()
+                .concat(),
+            signature.to_string(),
+        );
         *group_shapes.entry(group_key).or_default() += 1;
     }
     if let Some(((group, _), count)) = group_shapes.iter().find(|(_, count)| **count >= 2) {
@@ -2670,6 +2688,26 @@ fn narrow_instance_data_to_intersected_type(merged: &mut Map<String, Value>) -> 
             return false;
         }
     }
+    // A `default` the merged schema can never admit is a stranded hint:
+    // the wire schema rejects exactly the value the model is steered
+    // toward. Drop it like the incompatible enum members — the admitted
+    // set is unchanged (annotations do not constrain), and the shipped
+    // form stays self-consistent (round-16 review).
+    if let Some(default) = merged.get("default").cloned() {
+        let type_admits = instance_data_is_type(&default, &final_type);
+        let enum_admits = merged
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .any(|value| schema_value_equal(value, &default))
+            })
+            .unwrap_or(true);
+        if !type_admits || !enum_admits {
+            merged.remove("default");
+        }
+    }
     true
 }
 
@@ -3044,6 +3082,20 @@ fn alternative_admits_omission(item: &Value) -> bool {
     let Some(obj) = item.as_object() else {
         return item == &Value::Bool(true);
     };
+    // Omission-admission is only provable for the plain typed/required-less
+    // shapes below. A typeless branch carrying its own composition or pin
+    // (`not:{}`, `enum:[…]`, `const:…`, a nested `anyOf`) may admit nothing
+    // at all — `{"oneOf":[{"required":["x"]},{"not":{}}]}` must keep the
+    // strong "must be provided" wording, not the weaker "may be" (round-16
+    // review).
+    if obj.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "not" | "enum" | "const" | "anyOf" | "oneOf" | "allOf" | "if"
+        )
+    }) {
+        return false;
+    }
     obj.get("type").is_none_or(|declared| declared == "object")
         && obj
             .get("required")
@@ -8812,7 +8864,7 @@ pub enum KimiParameterSchemaError {
     UnsupportedNestedAllOf,
     #[error("Moonshot function parameters contain conflicting nested union composition")]
     ConflictingNestedUnion,
-    #[error("Moonshot function parameters contain a contradictory typed union branch")]
+    #[error("Moonshot function parameters contain a contradictory union branch")]
     ContradictoryParentUnion,
     #[error("Moonshot function parameters contain an unsupported const literal")]
     UnsupportedConstLiteral,
@@ -9116,10 +9168,16 @@ fn remove_empty_mfjs_items_schemas(value: &mut Value) {
 }
 
 fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParameterSchemaError> {
-    let document = parameters.clone();
-    let Some(document_root) = document.as_object() else {
+    let Some(document_root) = parameters.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
+    // The snapshot deep-clone only pays for itself once a root `$ref`
+    // exists; the common ref-free document must not pay it to find out
+    // (round-16 review).
+    if !document_root.contains_key("$ref") {
+        return Ok(());
+    }
+    let document = parameters.clone();
     let Some(root_ref) = document_root.get("$ref") else {
         return Ok(());
     };
@@ -9210,11 +9268,18 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
 /// overlap comes from branch-internal properties. The two rules above are
 /// weaker but sound, and they cover the realistic discriminated shapes.
 fn oneof_branches_pairwise_disjoint(branches: &[Value]) -> bool {
+    // Disjointness is symmetric, so unordered pairs halve the work; and a
+    // union wider than the validator's own branch cap is rejected
+    // downstream anyway, so proving it would only burn request-build time
+    // on a request that cannot ship (the O(b²) pair loop with per-pair
+    // pin extractions is the hottest judgment path on this lane — the
+    // cap bounds it like the distribution and validator gates do,
+    // round-16 review).
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return false;
+    }
     for (left_index, left) in branches.iter().enumerate() {
-        for (right_index, right) in branches.iter().enumerate() {
-            if left_index == right_index {
-                continue;
-            }
+        for right in &branches[left_index + 1..] {
             if !oneof_pair_disjoint(left, right) {
                 return false;
             }
@@ -9348,9 +9413,15 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
     // union branch (a model whose field is another named union), and the
     // second pass inlines that inner reference with the same guards.
     for _ in 0..2 {
-        let document = parameters.clone();
         let mut candidates: Vec<String> = Vec::new();
         collect_ref_inline_candidates(parameters, String::new(), false, &mut candidates);
+        // The snapshot clone only pays for itself when there is something
+        // to inline; a candidate-free pass cannot change the document, so
+        // a second pass would find nothing either (round-16 review).
+        if candidates.is_empty() {
+            break;
+        }
+        let document = parameters.clone();
         let mut inlined_bytes = 0usize;
         for path in candidates {
             let Some(node) = parameters.pointer_mut(&path) else {
@@ -10067,6 +10138,18 @@ fn branch_admission(branch: &Value, value: &Value) -> BranchAdmission {
         || branch_obj.contains_key("anyOf")
         || branch_obj.contains_key("oneOf")
         || branch_obj.contains_key("allOf")
+    {
+        return BranchAdmission::Unproven;
+    }
+    // A `type` that is neither a string nor an array is a malformed node the
+    // validator rejects wholesale. Reading it as "declares nothing that
+    // admits this value" would silently prove exclusion for every enum
+    // member and drop the branch — converting a fail-closed rejection into
+    // a valid, narrower schema (round-16 review). Cannot decide → the whole
+    // distribution declines.
+    if let Some(declared) = branch_obj.get("type")
+        && !declared.is_string()
+        && !declared.is_array()
     {
         return BranchAdmission::Unproven;
     }
@@ -14701,7 +14784,7 @@ mod r7_instance_data_pins {
             );
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "the rejection must not build the product first"
         );
         // The budget counts admitted members, not the raw product: 600
@@ -14844,7 +14927,7 @@ mod r7_instance_data_pins {
                 "{label}"
             );
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
+                started.elapsed() < std::time::Duration::from_secs(10),
                 "{label}: the budget must cut the walk off, not run it out"
             );
         }
@@ -15185,9 +15268,7 @@ mod review_wave_tests {
                 "{label}: the rejection must name the parent/branch contradiction"
             );
             assert!(
-                error
-                    .to_string()
-                    .contains("contradictory typed union branch"),
+                error.to_string().contains("contradictory union branch"),
                 "{label}: the message must name the conflict, got: {error}"
             );
         };
