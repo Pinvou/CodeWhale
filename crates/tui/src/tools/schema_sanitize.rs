@@ -6175,6 +6175,23 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
     let Some(target_obj) = target.as_object() else {
         return false;
     };
+    // Round 40 (fresh r9 review, live-proven): a branch carrying a
+    // top-level COMPOSITION (`anyOf`/`oneOf`/`allOf`/`not`) pins nothing
+    // top-level, so both halves below read vacuous while the branch's
+    // nested alternatives constrain every instance it admits — a branch
+    // forcing `a = "y"` through its own `anyOf` beside a node pinning
+    // `a = "x"` certified as covering and shipped the union
+    // `strict: true` callable by nothing. This judge reads declared
+    // keys only; a composition-bearing branch is not certifiable from
+    // its properties alone and stands down (the conservative
+    // availability-only direction — the union is kept and judged by the
+    // composition arms instead of certified here).
+    if target_obj
+        .keys()
+        .any(|key| matches!(key.as_str(), "anyOf" | "oneOf" | "allOf" | "not"))
+    {
+        return false;
+    }
     // The instance is the `const` when one is present (the const/enum
     // cross-check owns disagreement above), else one of the `enum`
     // members; no node pins leaves the node→branch half vacuous.
@@ -6482,6 +6499,23 @@ fn pinned_object_value_compatible_with(
     let Some(member_obj) = member.as_object() else {
         return true;
     };
+    // Round 40 (fresh r9 review, live-proven): required-coverage runs
+    // WITHOUT demanding a properties map. The round-33 dangling-name
+    // exemption keeps `required` alive in `$defs` bodies, and a
+    // properties-less def beside object-valued pins was a carrier no
+    // judge read — every member "cleared" a `required: ["a"]` that no
+    // member carried, shipping strict callable-by-nothing. The members
+    // themselves are the only admission evidence without a properties
+    // map: a required name missing from the member is a failure.
+    if !other.contains_key("properties") {
+        if required_name_set(other)
+            .iter()
+            .any(|name| !member_obj.contains_key(name))
+        {
+            return false;
+        }
+        return true;
+    }
     let Some(other_properties) = other.get("properties").and_then(Value::as_object) else {
         return true;
     };
@@ -7051,6 +7085,51 @@ fn schema_pair_satisfiable(
     {
         return false;
     }
+    // Round 40 (fresh r9 review, live-proven): the CROSS-SIDE key-set
+    // arm. The shared-properties arm below iterates only names both
+    // sides declare, so on enforced clones (required-all +
+    // `additionalProperties: false` at every level) a name required by
+    // side A and absent from side B's properties is a contradiction
+    // only this arm sees: the conjunction's instance must be an object
+    // carrying A's required names, and B's bool-false closure bans
+    // exactly the names B does not declare — the pair is unsatisfiable
+    // and the coverage arm must not count it as covering (the top
+    // level's closure-EQUALITY guard catches the shallow shape; one
+    // level down, this judgment is the only judge). `patternProperties`
+    // on the closure side could admit the name, so its presence
+    // abstains; the `unevaluated` closure spellings track evaluated
+    // sets this judge does not model and stay out (disclosed residual).
+    for (required_side, closure_side) in [(a_obj, b_obj), (b_obj, a_obj)] {
+        if closure_side.get("additionalProperties") != Some(&Value::Bool(false))
+            || closure_side.get("patternProperties").is_some()
+        {
+            continue;
+        }
+        let declared = closure_side
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|props| {
+                required_side
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|names| {
+                        names
+                            .iter()
+                            .any(|name| name.as_str().is_some_and(|name| !props.contains_key(name)))
+                    })
+            })
+            .unwrap_or_else(|| {
+                // No declared properties at all: the closure bans every
+                // key, so any required name contradicts.
+                required_side
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|names| !names.is_empty())
+            });
+        if declared {
+            return false;
+        }
+    }
     // Shared properties: the instance carries the name once and must
     // satisfy both schemas for it — the same conjunction, one level down.
     if let (Some(a_properties), Some(b_properties)) = (
@@ -7410,6 +7489,24 @@ fn bounds_number(value: &Value) -> Option<i128> {
                 .then_some(float as i128)
         })
 }
+
+/// Round 40 (fresh r9 review), ADJUDICATED NON-FINDING — recorded so
+/// the lead does not re-litigate it: serde_json (no
+/// `arbitrary_precision`) does fold integer literals past `u64::MAX`
+/// onto f64 where distinct authored integers collapse (2^65+1 and
+/// 2^65+2 both parse to 2^65), but the fold happens at PARSE time,
+/// before any of this module runs, and the shipped document is
+/// re-serialized from the folded values — `to_string` emits the
+/// identical text for both spellings (probed: both serialize as
+/// `3.6893488147419103e+19`). The judge and every wire validator read
+/// the same folded values, so an enum member that "clears" a maximum
+/// it was authored to violate ships a schema that, AS SHIPPED, is
+/// self-consistent and satisfiable, and fold-equal pins that merge
+/// ship a consistent conjunction. The authored literals are gone
+/// before the first judgment; there is no divergence to fail closed
+/// on. (A first cut of this wave guarded the fold zone and was
+/// reverted when the r25 `huge_magnitude_numbers_judge_by_true_order`
+/// pin — which freezes exactly this f64-consistent line — went red.)
 
 /// Whether one node's own documented numeric bounds mutually admit no
 /// value: `minimum: 10` beside `maximum: 5`, either exclusive spelling
@@ -7974,6 +8071,15 @@ fn has_unresolvable_ref(
         if !target_is_object || ref_targets_name_map(pointer) {
             return true;
         }
+        // Round 40 (fresh r9 review, live-proven): a pointer that
+        // traverses literal data (`#/properties/q/enum/0`) resolves to
+        // instance data every walker skips — the object-ness check
+        // above passes (an enum member CAN be an object) and the data
+        // ships as a live, never-judged schema. Fail the reference
+        // closed instead.
+        if pointer_traverses_literal_data(pointer) {
+            return true;
+        }
         // A chain that hops to the site itself or one of its ancestors is a
         // structural cycle no validator can expand: every individual chain
         // resolves and terminates (the checks above pass), but the terminal
@@ -8053,6 +8159,39 @@ fn ref_targets_name_map(reference: &str) -> bool {
         inside_name_map = !inside_name_map && STRICT_NAME_MAP_KEYS.contains(&segment);
     }
     inside_name_map
+}
+
+/// Round 40 (fresh r9 review, live-proven): whether a JSON pointer
+/// traverses LITERAL DATA on its way down — a segment naming an
+/// `enum`/`const`/`default`/`examples`/`example` key outside a name-map
+/// slot (inside one, the same word is a legal property or definition
+/// NAME, and `#/properties/enum` must keep resolving). The node such a
+/// pointer lands on is instance data every walker skips as literal, so
+/// a `$ref` there ships the data object as a live, never-judged schema
+/// (`#/properties/q/enum/0` shipped a draft-4 type array strict); the
+/// reference fails closed instead, the same
+/// no-validator-can-expand-things-that-are-not-schemas class as the
+/// non-object terminals. Purely lexical — the same walk
+/// `ref_targets_name_map` runs, on the same key sets.
+fn pointer_traverses_literal_data(reference: &str) -> bool {
+    let Some(pointer) = reference.strip_prefix('#') else {
+        return false;
+    };
+    let mut inside_name_map = false;
+    for segment in pointer.split('/').skip(1) {
+        if inside_name_map {
+            inside_name_map = false;
+            continue;
+        }
+        if STRICT_NAME_MAP_KEYS.contains(&segment) {
+            inside_name_map = true;
+            continue;
+        }
+        if STRICT_LITERAL_KEYS.contains(&segment) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve a JSON-pointer `$ref` against the schema root. Only `#…`
@@ -25723,6 +25862,254 @@ mod strict_fixwave_r40 {
                 "required": ["keep", "p"]
             })),
             None
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M12: the pair judge's cross-side key-set arm. On enforced clones
+    // (required-all + additionalProperties:false at every level) a name
+    // required by one side and banned by the other side's closure is a
+    // contradiction only the pair judge at depth >= 2 sees — the
+    // shallow shape was already caught by the coverage arm's
+    // closure-equality conjunct.
+    // ------------------------------------------------------------------
+    #[test]
+    fn nested_keyset_contradictions_fail_the_strict_gate() {
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "object",
+                        "properties": {
+                            "p": {
+                                "type": "object",
+                                "properties": {"x": {"type": "string"}, "y": {"type": "string"}},
+                                "required": ["x", "y"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "required": ["p"],
+                        "additionalProperties": false,
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "p": {
+                                        "type": "object",
+                                        "properties": {"x": {"type": "string"}},
+                                        "required": ["x"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "required": ["p"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "p": {
+                                        "type": "object",
+                                        "properties": {"x": {"type": "string"}},
+                                        "required": ["x"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "required": ["p"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                },
+                "required": ["a"]
+            })),
+            None,
+            "depth-2 key-set contradiction must fail closed"
+        );
+
+        // Keep-side: matching key sets at depth 2 still certify.
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "object",
+                        "properties": {
+                            "p": {
+                                "type": "object",
+                                "properties": {"x": {"type": "string"}},
+                                "required": ["x"],
+                                "additionalProperties": false,
+                                "anyOf": [
+                                    {
+                                        "type": "object",
+                                        "properties": {"x": {"type": "string"}},
+                                        "required": ["x"],
+                                        "additionalProperties": false
+                                    },
+                                    {
+                                        "type": "object",
+                                        "properties": {"x": {"type": "string"}},
+                                        "required": ["x"],
+                                        "additionalProperties": false
+                                    }
+                                ]
+                            }
+                        },
+                        "required": ["p"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["a"]
+            })),
+            Some(true),
+            "agreeing closures at depth 2 over-refused"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M13: required-coverage without a properties map. A properties-less
+    // `required` kept alive in a $defs body must be judged against the
+    // object-valued pins it sits beside — every member missing a
+    // required name fails closed.
+    // ------------------------------------------------------------------
+    #[test]
+    fn required_without_properties_covers_pinned_members() {
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "p": {"$ref": "#/$defs/d"}
+                },
+                "required": ["p"],
+                "$defs": {
+                    "d": {"enum": [{"b": 1}], "required": ["a"]}
+                }
+            })),
+            None,
+            "required-only def body must be judged against pins"
+        );
+
+        // Keep-side: members carrying every required name certify.
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "p": {"$ref": "#/$defs/d"}
+                },
+                "required": ["p"],
+                "$defs": {
+                    "d": {"enum": [{"a": 1, "b": 2}], "required": ["a"]}
+                }
+            })),
+            Some(true),
+            "covering members over-refused"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M14b: a branch carrying a top-level composition pins nothing
+    // top-level and stands down from coverage certification; the
+    // round-35 branch-enum-pin half keeps refusing.
+    // ------------------------------------------------------------------
+    #[test]
+    fn composition_branches_stand_down_from_coverage() {
+        let branch = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "additionalProperties": false,
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"a": {"const": "y"}},
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            ]
+        });
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "u": {
+                        "type": "object",
+                        "properties": {"a": {"const": "x"}},
+                        "required": ["a"],
+                        "additionalProperties": false,
+                        "anyOf": [branch.clone(), branch]
+                    }
+                },
+                "required": ["u"]
+            })),
+            None,
+            "nested anyOf in branch must not certify coverage"
+        );
+
+        // Keep-side (round-35): a branch's top-level enum pins are
+        // judged against the node.
+        let pinned_branch = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "enum": [{"a": "y"}],
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "u": {
+                        "type": "object",
+                        "properties": {"a": {"const": "x"}},
+                        "required": ["a"],
+                        "additionalProperties": false,
+                        "anyOf": [pinned_branch.clone(), pinned_branch]
+                    }
+                },
+                "required": ["u"]
+            })),
+            None,
+            "branch enum pins keep failing closed"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M15: a `$ref` whose pointer traverses literal data
+    // (#/properties/q/enum/0) resolves to instance data every walker
+    // skips — the reference fails closed instead of shipping the data
+    // object as a live, never-judged schema.
+    // ------------------------------------------------------------------
+    #[test]
+    fn refs_into_literal_data_fail_the_ref_walk() {
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "q": {"enum": [{"type": ["string", "number"]}]},
+                    "p": {"$ref": "#/properties/q/enum/0"}
+                },
+                "required": ["q", "p"]
+            })),
+            None,
+            "ref into literal data must fail the ref walk"
+        );
+
+        // Keep-side: the SAME word inside a name-map slot is a legal
+        // NAME — `#/properties/enum` and `#/$defs/enum` keep resolving,
+        // and the judged copy in $defs still fails the junk shape
+        // closed (unchanged behavior).
+        assert_eq!(
+            wave_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "enum": {"$ref": "#/$defs/enum"}
+                },
+                "required": ["enum"],
+                "$defs": {"enum": {"type": "string"}}
+            })),
+            Some(true),
+            "name-map-slot 'enum' over-refused"
         );
     }
 }
