@@ -233,7 +233,11 @@ pub(crate) fn validate_kimi_relaxed_resource_budgets(
                         );
                     }
                 }
-                "patternProperties" | "dependentSchemas" => {
+                // Name → schema maps: `dependencies` joins its draft-2020-12
+                // twin so object-form entries' schemas count toward the
+                // relaxed resource budgets instead of escaping the walk
+                // (array-form entries are property-NAME lists, not schemas).
+                "patternProperties" | "dependentSchemas" | "dependencies" => {
                     if let Some(schemas) = child.as_object() {
                         for subschema in schemas.values() {
                             pending.push(RelaxedResourceTask {
@@ -578,8 +582,14 @@ fn strip_annotation_keywords(value: &mut Value) {
                 match key.as_str() {
                     // Name → schema maps: the keys are field names, never
                     // schema keywords; only the values are schemas.
+                    // `dependencies` joins the arm: its draft-07 entries are
+                    // keyed by property names too, and the object-form values
+                    // are schemas whose annotations must strip the same way
+                    // (`sanitize_in_instance`'s twin arm walks them as
+                    // schemas). Array-form values are property-NAME lists and
+                    // fall through the malformed arm to the historical walk.
                     "properties" | "$defs" | "definitions" | "patternProperties"
-                    | "dependentSchemas" => {
+                    | "dependentSchemas" | "dependencies" => {
                         if let Some(map) = child.as_object_mut() {
                             for subschema in map.values_mut() {
                                 strip_annotation_keywords(subschema);
@@ -705,8 +715,15 @@ impl DefectWalk {
                     match key.as_str() {
                         // Name → schema maps: field names are not schemas, so
                         // the map is never read as a union-bearing node.
+                        // `dependencies` joins the arm: an object-form entry's
+                        // value is a schema whose nested `oneOf` must reach
+                        // this judgment (the generic arm used to skip an
+                        // entry keyed `default`/`enum`/`const`/`examples` as
+                        // instance data, so a dead union inside it escaped
+                        // the pass-through check). Array-form values are
+                        // property-NAME lists, never unions.
                         "properties" | "$defs" | "definitions" | "patternProperties"
-                        | "dependentSchemas" => {
+                        | "dependentSchemas" | "dependencies" => {
                             if let Some(map) = child.as_object() {
                                 for subschema in map.values() {
                                     if let Some(reason) =
@@ -2201,10 +2218,17 @@ fn has_strict_incompatible_composition(schema: &Value, is_root: bool) -> bool {
             // so a composition keyword stored under a property literally
             // named `default` must still be seen here (round-10 review).
             // Walk each VALUE as a schema node, matching `sanitize_in_instance`.
+            // `dependencies` joins the arm: an object-form draft-07 entry is
+            // keyed by a property name, and a composition nested inside it
+            // must still mark the tool strict-ineligible — the generic arm
+            // skipped an entry keyed `default`/`enum`/`const`/`examples` as
+            // instance data and let a nested `oneOf` ship on a `strict: true`
+            // tool (base's gate walked values generically and caught it).
             // (`dependentSchemas` never reaches this arm: its presence at
             // schema level already returned true above, so iteration never
             // sees the key.)
-            "properties" | "patternProperties" | "$defs" | "definitions" => {
+            "properties" | "patternProperties" | "$defs" | "definitions"
+            | "dependencies" => {
                 value.as_object().is_some_and(|name_map| {
                     name_map
                         .values()
@@ -2748,9 +2772,14 @@ fn enforce_strict_subset(schema: &mut Value) {
                 // additionalProperties:false) — the key-based skip used to
                 // exempt it while the tool shipped `strict: true` (round-10
                 // review). Walk each VALUE as a schema node, matching
-                // `sanitize_in_instance`.
+                // `sanitize_in_instance`. `dependencies` joins the arm: an
+                // object-form draft-07 entry is keyed by a property name, and
+                // the key-based skip used to leave its schema without the
+                // subset while the tool shipped `strict: true` (base walked
+                // values generically and gave it the subset). Array-form
+                // values are property-NAME lists; walking them is a no-op.
                 "properties" | "patternProperties" | "$defs" | "definitions"
-                | "dependentSchemas" => {
+                | "dependentSchemas" | "dependencies" => {
                     if let Some(name_map) = value.as_object_mut() {
                         for (_name, prop_schema) in name_map.iter_mut() {
                             enforce_strict_subset(prop_schema);
@@ -2960,8 +2989,16 @@ fn strip_dependent_keywords(schema: &mut Value) -> bool {
                     // `default` is still stripped, and a property named
                     // `dependentRequired`/`dependentSchemas` is treated as a
                     // field name instead of being deleted from the map
-                    // (round-10 review).
-                    "properties" | "patternProperties" | "$defs" | "definitions" => {
+                    // (round-10 review). `dependencies` joins the arm: its
+                    // draft-07 entries are keyed by property names, and the
+                    // generic walk used to treat the MAP itself as a schema
+                    // node — deleting an entry literally named
+                    // `dependentSchemas` whole (a property name, not the
+                    // keyword) while missing the nested strip under entries
+                    // keyed `default`/`enum`/`const`/`examples`. Array-form
+                    // values are property-NAME lists and strip nothing.
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependencies" => {
                         if let Some(name_map) = value.as_object_mut() {
                             for (_name, prop_schema) in name_map.iter_mut() {
                                 dropped |= strip_dependent_keywords(prop_schema);
@@ -8798,9 +8835,16 @@ fn contains_dependent_keywords(schema: &Value) -> bool {
                 if matches!(key.as_str(), "default" | "enum" | "const" | "examples") {
                     return false;
                 }
+                // Name → schema maps: `dependencies` joins the arm so its
+                // object-form entries' schemas reach the scan — the generic
+                // arm skipped an entry keyed `default`/`enum`/`const`/
+                // `examples` as instance data and missed the nested
+                // dependent keyword that the strip pass (same walk set)
+                // removes, leaving the note unsurfaced.
                 if matches!(
                     key.as_str(),
                     "properties" | "$defs" | "definitions" | "patternProperties"
+                        | "dependencies"
                 ) {
                     return child
                         .as_object()
@@ -15035,6 +15079,65 @@ mod review_wave_tests {
     }
 
     #[test]
+    fn strict_gate_refuses_a_composition_inside_a_draft07_dependency_entry() {
+        // Draft-07 `dependencies` entries are keyed by PROPERTY names, so an
+        // object-form entry keyed `default`/`enum`/`const`/`examples` used to
+        // hit the instance-data skip in the gate's generic arm: a nested
+        // `oneOf` escaped the strict gate and shipped on a `strict: true`
+        // tool (base's gate walked values generically and degraded the tool
+        // — a head regression, not a base carry-over).
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "default": {"oneOf": [{"type": "object"}, {"type": "string"}]}
+            }
+        });
+        assert!(
+            !strict_schema_supported(&schema),
+            "a `oneOf` inside a draft-07 `dependencies` entry keyed `default` \
+             is composition at a schema position and must fail the strict \
+             gate instead of shipping inside strict:true"
+        );
+        // The array-form entry (a property-NAME list) stays supported.
+        let array_form = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {"p": ["q"]}
+        });
+        assert!(strict_schema_supported(&array_form));
+    }
+
+    #[test]
+    fn strict_subset_enforces_a_draft07_dependency_entry() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "p": {"type": "object", "properties": {"x": {"type": "string"}}}
+            },
+            "required": ["p"],
+            "dependencies": {
+                "default": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }
+        });
+        strict_subset_lane(&mut schema);
+        let entry = schema
+            .get("dependencies")
+            .and_then(|deps| deps.get("default"))
+            .expect("the draft-07 dependency entry stays in place");
+        assert_eq!(
+            entry.get("required"),
+            Some(&json!(["q"])),
+            "an object-form `dependencies` entry is a schema and must receive \
+             the strict subset its schema owes the wire contract (base's \
+             generic walk gave it one)"
+        );
+        assert_eq!(entry.get("additionalProperties"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
     fn strict_subset_enforces_a_defs_entry_named_default() {
         let mut schema = json!({
             "type": "object",
@@ -16363,5 +16466,63 @@ mod round14_exact_form_pins {
         });
         sanitize(&mut array_form);
         assert_eq!(array_form["dependencies"], json!({"a": ["b"]}));
+    }
+
+    #[test]
+    fn dependent_strip_walks_draft07_dependency_entries() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "dependentSchemas": {"p": {"required": ["q"]}},
+                "default": {"dependentRequired": {"p": ["q"]}}
+            }
+        });
+        let note = drop_dependent_keywords(&mut schema);
+        assert!(
+            note.is_some(),
+            "the conditional requirement nested under the `default`-keyed \
+             entry must surface the disclosure note"
+        );
+        let deps = schema
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .expect("the dependencies map stays");
+        assert!(
+            deps.contains_key("dependentSchemas"),
+            "an entry NAMED `dependentSchemas` is a dependency on a property \
+             of that name, not the keyword — the old generic walk treated the \
+             map itself as a schema node and deleted the entry whole"
+        );
+        assert!(
+            deps.contains_key("default")
+                && deps["default"].get("dependentRequired").is_none(),
+            "the nested dependent keyword under the `default`-keyed entry is \
+             stripped like any other"
+        );
+    }
+
+    #[test]
+    fn dependent_keyword_scan_reads_draft07_dependency_entries() {
+        // A dependent keyword nested inside an object-form draft-07
+        // `dependencies` entry keyed like instance data must still surface:
+        // the strip pass (same walk set) removes it, so the scan must fire
+        // the disclosure note instead of staying silent while the constraint
+        // is dropped.
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "default": {"dependentRequired": {"p": ["q"]}}
+            }
+        });
+        assert!(
+            contains_dependent_keywords(&schema),
+            "a dependent keyword inside a `default`-keyed draft-07 \
+             `dependencies` entry is a schema-position keyword, not instance \
+             data"
+        );
     }
 }
