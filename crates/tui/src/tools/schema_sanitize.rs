@@ -7770,9 +7770,9 @@ mod tests {
         // equality outside the ±2^53 window, but the compound fall-through
         // negated recursive equality into a proof of disjointness. Wrapping
         // the same mathematically-equal pins in arrays
-        // (`[9007199254740994]` vs `[9007199254740994.0]`) therefore
+        // (`[9007199254740994i64]` vs `[9007199254740994.0]`) therefore
         // "proved" a discriminator between branches the rehearsal leaves
-        // equivalent: the original `{"tag":[9007199254740994],"a":"x"}`
+        // equivalent: the original `{"tag":[9007199254740994i64],"a":"x"}`
         // matches only the first branch, while every root-valid instance
         // matches both (dependencies dropped) or neither (scalar pins
         // differ) — the shipped oneOf accepts nothing. Compound disjointness
@@ -9877,21 +9877,41 @@ fn branch_admission(branch: &Value, value: &Value) -> BranchAdmission {
     // flattened them into — instead of being dropped with the default
     // stranded on the node (round-9 review P2-1).
     if let Some(members) = branch_obj.get("enum").and_then(Value::as_array) {
-        return if members
-            .iter()
-            .any(|member| schema_value_equal(member, value))
-            && declared_type_admits(value)
-        {
+        // Membership in the pin set must be PROVEN either way: equality
+        // beyond ±2^53 is undecidable (`schema_value_comparison` → `None`),
+        // and `schema_value_equal`'s unknown-as-different fallback would
+        // read a provably-live value as provably dead — dropping it and its
+        // sole admitting branch, a silently narrowed contract past a green
+        // validator (round-15 review). The merge callers abandon on `None`
+        // (helper doc above); this pass's Unproven decline is the same rule.
+        let mut proven_member = false;
+        for member in members {
+            match schema_value_comparison(member, value) {
+                Some(true) => {
+                    proven_member = true;
+                    break;
+                }
+                Some(false) => {}
+                None => return BranchAdmission::Unproven,
+            }
+        }
+        return if proven_member && declared_type_admits(value) {
             BranchAdmission::Admits
         } else {
             BranchAdmission::Excludes
         };
     }
     if let Some(constant) = branch_obj.get("const") {
-        return if schema_value_equal(constant, value) && declared_type_admits(value) {
-            BranchAdmission::Admits
-        } else {
-            BranchAdmission::Excludes
+        return match schema_value_comparison(constant, value) {
+            // Same undecidability rule as the enum arm above.
+            None => BranchAdmission::Unproven,
+            Some(proven_equal) => {
+                if proven_equal && declared_type_admits(value) {
+                    BranchAdmission::Admits
+                } else {
+                    BranchAdmission::Excludes
+                }
+            }
         };
     }
     match branch_obj.get("type") {
@@ -14749,8 +14769,9 @@ mod r7_instance_data_pins {
 #[cfg(test)]
 mod review_wave_tests {
     use super::{
-        KimiParameterSchemaError, sanitize, sanitize_for_kimi_parameters, sanitize_for_responses,
-        sanitize_for_strict, strict_schema_supported, strip_annotation_keywords,
+        BranchAdmission, KimiParameterSchemaError, branch_admission, sanitize,
+        sanitize_for_kimi_parameters, sanitize_for_responses, sanitize_for_strict,
+        strict_schema_supported, strip_annotation_keywords,
     };
     use serde_json::{Value, json};
 
@@ -15738,6 +15759,70 @@ mod review_wave_tests {
         }))
         .expect_err("a nested anyOf branch cannot prove admission either");
         assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_an_undecidable_pin_member() {
+        // Round-15 review: the pin arm used `schema_value_equal`, whose
+        // unknown-as-different fallback read equality beyond ±2^53 as
+        // "different" — dropping a provably-live value and its sole
+        // admitting branch and shipping a narrowed contract past a green
+        // validator. 9007199254740994 is 2^53+2, f64-exact but outside the
+        // decidable window, so the two spellings are one JSON number whose
+        // comparison is `None`. The documented answer is the same decline
+        // the unproven arms take: node `enum` stays, whitelist rejects.
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "integer", "enum": [9007199254740994i64]}
+                    ],
+                    "enum": ["a", 9007199254740994.0]
+                }
+            },
+            "required": ["v"]
+        }))
+        .expect_err(
+            "9007199254740994.0 equals the pinned integer outside the \
+                     decidable window; the distribution must decline, not \
+                     silently narrow",
+        );
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn pin_arm_escalates_undecidable_equality_to_unproven() {
+        // Unit-level: the pin arm's member test and const test route
+        // through the three-state comparison, so an undecidable number is
+        // Unproven (decline), never a proven exclusion. Decidable values
+        // keep their verdicts.
+        let branch = json!({"type": "integer", "enum": [9007199254740994i64]});
+        assert_eq!(
+            branch_admission(&branch, &json!(9007199254740994.0)),
+            BranchAdmission::Unproven,
+            "equality beyond ±2^53 is undecidable; guessing \"different\" \
+             narrowed the contract silently"
+        );
+        let const_branch = json!({"const": 9007199254740994i64});
+        assert_eq!(
+            branch_admission(&const_branch, &json!(9007199254740994.0)),
+            BranchAdmission::Unproven,
+            "the const arm follows the same three-state rule"
+        );
+        // Decidable values keep the proven verdicts.
+        let small = json!({"type": "integer", "enum": [5]});
+        assert_eq!(
+            branch_admission(&small, &json!(5.0)),
+            BranchAdmission::Admits,
+            "int/float spellings inside the window are proven equal"
+        );
+        assert_eq!(
+            branch_admission(&small, &json!(6)),
+            BranchAdmission::Excludes,
+            "a proven-different member still excludes"
+        );
     }
 
     // Round-13 review: a `{const: null}` branch is the exact null carrier
