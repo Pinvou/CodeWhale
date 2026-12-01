@@ -5028,6 +5028,26 @@ fn enforce_readonly_github_network_policy(
     command: &str,
     context: &ToolContext,
 ) -> Result<(), ToolError> {
+    // An outer network cap (`network_access = false`) applies to every
+    // admitted family the complete classification names — the GitHub family
+    // and the npm registry family alike — BEFORE any finer policy consults:
+    // the old shape gated the cap behind the non-gh branch, so a host that
+    // set the envelope cap without installing a policy admitted a live
+    // api.github.com fetch through an admitted gh read while `npm view`
+    // refused (probe-proven through the real seam — `gh repo view` fetched
+    // under `network_access = false` with `network_policy` unset). The cap
+    // is the broader wall; the decider can only narrow further.
+
+    if context
+        .tool_authority
+        .as_ref()
+        .is_some_and(|authority| authority.network_access == Some(false))
+        && crate::command_safety::command_reaches_network_readonly(command)
+    {
+        return Err(ToolError::permission_denied(
+            "Read-only probe rejected: this session runs under an outer network cap, and the command reaches the network.".to_string(),
+        ));
+    }
     // Judge every pipeline stage of every sequence segment with the same
     // splits the classifier used: `pwd; gh repo view` and `gh repo view |
     // head` reach the network exactly like a bare `gh repo view`, so they
@@ -5037,24 +5057,6 @@ fn enforce_readonly_github_network_policy(
     // --search '*'` reaches the network while a charset-gated predicate
     // would un-admit it and skip the policy.
     if !crate::command_safety::command_reaches_github_readonly(command) {
-        // An outer network cap (`network_access = false`) applies to every
-        // admitted family, not only the GitHub one: an npm registry metadata
-        // read contacts the registry with a bare package argument — a
-        // spelling no URL-shaped or GitHub-shaped guard can see — so the
-        // complete classification gates it here too. A caller whose ceiling
-        // permits network keeps the npm family (registry metadata reads are
-        // admitted scout work).
-        if context
-            .tool_authority
-            .as_ref()
-            .is_some_and(|authority| authority.network_access == Some(false))
-            && crate::command_safety::command_reaches_network_readonly(command)
-        {
-            return Err(ToolError::permission_denied(
-                "Read-only probe rejected: this session runs under an outer network cap, and the command reaches the network (npm registry metadata read)."
-                    .to_string(),
-            ));
-        }
         return Ok(());
     }
     let Some(decider) = context.network_policy.as_ref() else {
@@ -6533,11 +6535,28 @@ fn readonly_path_executable_accessible(path: &std::path::Path) -> bool {
 /// directory goes through the same predicate and a link to a plain file
 /// goes through the same gitfile reader as a direct one. A dangling or
 /// vanished link is neither: git's stat fails and the walk continues.
+/// The walk mirrors git's per-level order completely, including the bare
+/// candidate: after the `.git` checks at a level fail to resolve a
+/// repository, git tests the level ITSELF with the same
+/// `is_git_directory` predicate (HEAD, objects, and refs directly in the
+/// directory) and discovers a BARE repository there. That layout is not
+/// inert: with `core.worktree` in its config — `core.bare = false` is the
+/// spelling that avoids git's "core.bare and core.worktree do not make
+/// sense" warning — git chdirs into the declared tree and converts its
+/// content under the bare repository's own config, so a declared filter
+/// executes from an admitted read the walk would otherwise scan nothing
+/// for (probe-proven against git 2.43: a marker clean filter in a
+/// bare-layout directory fires under a raw `git status` run inside it,
+/// while a `.git`-only walk scans nothing). The candidate is therefore
+/// scanned like any discovered repository: the scan validates
+/// `core.worktree` against the directory itself, so a relocation spelling
+/// refuses, and a true bare repository (no `core.worktree`) converts no
+/// worktree content but has its declared filters pinned anyway —
+/// `git ls-files --stage` lists a bare layout's index, so the gitlink
+/// enumeration stays exact.
+///
 /// Divergences that remain, each fail-safe because the child's
-/// own git fatals or the discovery watchdog refuses: the bare check (git
-/// also accepts the directory ITSELF as a bare repository — HEAD, objects,
-/// and refs directly in `dir` — which converts no worktree content, so no
-/// filter can fire there and the lane does not scan it), filesystem
+/// own git fatals or the discovery watchdog refuses: filesystem
 /// boundaries (the child env clears GIT_DISCOVERY_ACROSS_FILESYSTEM, so the
 /// child may stop where the walk continues; the extra repositories it
 /// refuses are scanned, never run), and safe.directory (a repository git
@@ -6678,6 +6697,22 @@ fn readonly_git_dir_for(cwd: &std::path::Path) -> Result<Option<(PathBuf, PathBu
             // loop) is git's STAT_FAILED: the walk continues.
             Err(_) => {}
         }
+        if readonly_dir_is_git_repository(&dir) {
+            return Ok(Some((dir.clone(), dir)));
+        }
+        // git's bare candidate, evaluated at this level after its `.git`
+        // checks resolved nothing (setup_git_directory_gently_1): the level
+        // ITSELF holding HEAD, objects, and refs is a BARE repository. git
+        // chdirs into a `core.worktree` it declares (the `core.bare = false`
+        // spelling; probe-proven — a declared clean filter fires under a raw
+        // `git status` inside the layout) and converts that tree's content
+        // under this repository's config, so the candidate must be scanned
+        // like any discovered repository. `gitdir` and the scan's worktree
+        // anchor are the same directory here: the scan's `core.worktree`
+        // validation then requires any declared worktree to resolve to it
+        // (a relocation refuses), and `git ls-files --stage` run in a bare
+        // layout still lists its index, so the gitlink enumeration the scan
+        // drives from the worktree path stays exact.
         let Some(parent) = dir.parent() else {
             return Ok(None);
         };
@@ -7074,8 +7109,13 @@ fn parse_git_config_settings(config_text: &str) -> Result<Vec<ParsedGitConfigSet
         continuation = !comment_found && git_config_line_continues(text);
         in_quotes = if continuation { quotes_after } else { false };
         let Some((base, subsection)) = &section else {
-            // A key before any header is not a setting; git keeps it as a
-            // section-less entry that no section-scoped lookup reaches.
+            // A key before any header is not a setting this scan needs: git
+            // folds the spelling into the implicit `core` section when it
+            // LISTS config (`git config -l` shows `core.<key>`), but its
+            // section-scoped lookups reject the entry outright (`key does
+            // not contain a section`), so no consumer of this parse can
+            // reach it — the skip mirrors git's lookup behavior, which is
+            // what the filter/worktree consumers are.
             continue;
         };
         let (key, value) = match key_text.split_once('=') {
@@ -7585,6 +7625,25 @@ fn enforce_readonly_argv_operands(
                 "[shell.readonly.operand.shape] Read-only shell operands may not start with `=` (shell command-path expansion); refused {token:?}. Use the bounded File read/search actions for project evidence."
             )));
         }
+        // bash 5.2 expands a tilde after an unquoted `=` in an
+        // assignment-shaped argument word: `cat a=~/pwn` hands the program
+        // `a=/home/asto/pwn` (probe-pinned on bash 5.2.21 — the expansion is
+        // silent on zsh 5.9, dash, and quoted or non-assignment spellings),
+        // while this gate judged the literal spelling, found no such name,
+        // and skipped it. The shell then resolves a word the gate never
+        // judged, and a workspace-resident symlink chain planted at the
+        // expanded spelling reads an outside file — proven end to end
+        // through a planted `a=` directory. An operand carrying `=~`
+        // refuses on every lane: the expanding spellings are exactly the
+        // `NAME=~` shapes; the non-expanding odd-name spellings
+        // (`a-b=~/x`) lose nothing real; and a quoted inert occurrence
+        // reaches this check as the decoded word and refuses fail-closed
+        // like every per-shell divergence wall.
+        if token.contains("=~") {
+            return Err(ToolError::permission_denied(format!(
+                "[shell.readonly.operand.tilde_assignment] Read-only shell operands may not carry `=~` (bash 5.2 expands the tilde after an unquoted `=` into `$HOME`, rewriting the word past the judged spelling); refused {token:?}. Spell the path literally, or use the bounded File read/search actions."
+            )));
+        }
         // Only an option carries its path after an `=` (`--file=notes.md`).
         // A bare operand is the whole word: the shell opens — and pathname-
         // expands — `x=y` as one name, so judging only `y` would read a
@@ -7665,6 +7724,21 @@ fn enforce_readonly_argv_operands(
                     .split('/')
                     .filter(|component| !component.is_empty() && *component != ".")
                     .collect();
+                // The trailing-slash recursion wall judges the RAW spelling
+                // here too: the suffix built below drops the trailing slash,
+                // and zsh's final-component recursion triggers on exactly
+                // that slash (`/ws/x/***/` lists recursively through
+                // symlink-following stars while the suffix walker would
+                // judge one depth).
+                if value.ends_with('/')
+                    && components.last().is_some_and(|component| {
+                        component.len() >= 2 && component.chars().all(|ch| ch == '*')
+                    })
+                {
+                    return Err(ToolError::permission_denied(format!(
+                        "[shell.readonly.operand.shape] Read-only shell globs may not recurse (a trailing `/` after a final `**` is zsh's recursive listing, and `***` follows directory symlinks); refused {value:?}. Name the directory levels explicitly, or use the bounded File search actions."
+                    )));
+                }
                 let Some(first_glob) = components
                     .iter()
                     .position(|component| component.contains('*'))
@@ -7845,7 +7919,15 @@ fn enforce_readonly_glob_operand(
     // expansion would produce matches the walker never judged, so the
     // spelling is refused outright wherever more pattern follows it; a
     // trailing `**` is a plain `*` on every supported shell and stays
-    // admitted.
+    // admitted — EXCEPT under a trailing slash, where zsh's recursion
+    // triggers on the final component too (`x/**/`, `x/***/`: the slash
+    // makes the closure a recursive listing, and the third star follows
+    // directory symlinks — probe-pinned: `ls x/***/` binds a depth-2
+    // outside-resolving symlink while the identical depth-1 shape refuses).
+    // The split below drops the slash, so the raw operand's own tail is
+    // what decides: any final all-stars component under a trailing slash
+    // refuses on every lane — the POSIX lanes would bind the same depth-1
+    // set the slash-free spelling binds, and that spelling stays admitted.
     if components
         .iter()
         .take(components.len().saturating_sub(1))
@@ -7853,6 +7935,21 @@ fn enforce_readonly_glob_operand(
     {
         return Err(ToolError::permission_denied(format!(
             "[shell.readonly.operand.shape] Read-only shell globs may not recurse (`**/`); refused {value:?}. Name the directory levels explicitly, or use the bounded File search actions."
+        )));
+    }
+    // The trailing-slash twin: zsh recurses on the FINAL component too when
+    // the raw operand ends in `/` (`x/**/`, `x/***/` — the third star follows
+    // directory symlinks), so the closure is a recursive listing while this
+    // walker judged one depth. The POSIX lanes bind the same depth-1 set as
+    // the slash-free spelling, which stays admitted; the slash-bearing
+    // spelling refuses on every lane.
+    if value.ends_with('/')
+        && components
+            .last()
+            .is_some_and(|component| component.len() >= 2 && component.chars().all(|ch| ch == '*'))
+    {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.operand.shape] Read-only shell globs may not recurse (a trailing `/` after a final `**` is zsh's recursive listing, and `***` follows directory symlinks); refused {value:?}. Name the directory levels explicitly, or use the bounded File search actions."
         )));
     }
     // The case fold above covers only the ASCII one-to-one pair, which every
@@ -8394,11 +8491,6 @@ fn readonly_sanitized_path_from(
         (!roots.iter().any(|root| resolved.starts_with(root))).then_some(resolved)
     });
     std::env::join_paths(safe).ok()
-}
-
-fn readonly_sanitized_path(roots: &[PathBuf]) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    readonly_sanitized_path_from(roots, &path).map(|value| value.to_string_lossy().into_owned())
 }
 
 fn resolve_readonly_program(program: &str, roots: &[PathBuf]) -> Result<PathBuf> {
@@ -9579,7 +9671,30 @@ impl ToolSpec for BashTool {
                 inert_git_helper.to_string(),
             );
             extra_env.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
-            if let Some(path) = readonly_sanitized_path(readonly_roots.as_deref().unwrap_or(&[])) {
+            // A vanished workspace root makes the sanitizing construction
+            // return None — the one case where skipping the PATH override
+            // would silently inherit the raw operator PATH, whose
+            // workspace-resolvable entries are exactly what the
+            // sanitization exists to drop. The benign cause (the parent
+            // process runs with no PATH at all) is distinguished from the
+            // resolution failure and refuses the latter: the command is
+            // failing anyway when its workspace stops resolving, and an
+            // honestly-named refusal beats a quietly unsanitized child.
+            let sanitized_child_path = match std::env::var_os("PATH") {
+                None => None,
+                Some(raw_path) => {
+                    let roots = readonly_roots.as_deref().unwrap_or(&[]);
+                    match readonly_sanitized_path_from(roots, &raw_path) {
+                        Some(path) => Some(path.to_string_lossy().into_owned()),
+                        None => {
+                            return Err(ToolError::permission_denied(
+                                "the read-only workspace roots stopped resolving, so the child PATH could not be sanitized; refused",
+                            ));
+                        }
+                    }
+                }
+            };
+            if let Some(path) = sanitized_child_path {
                 extra_env.insert("PATH".to_string(), path);
             }
             // A `.gitattributes` filter assignment executes only when the
