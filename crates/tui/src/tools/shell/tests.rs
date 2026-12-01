@@ -3211,6 +3211,39 @@ fn readonly_glob_walk_refuses_once_its_deadline_has_passed() {
         .expect("an unexpired budget walks normally");
 }
 
+/// The read-only shape wall is what keeps the execution arms the bounded
+/// stdin machinery does not cover (the PTY and background spawn arms)
+/// unreachable from a read-only child: an otherwise-admitted command
+/// carrying `background`, `tty`, `interactive`, or an inline stdin field
+/// fails the shape predicate — and with it the posture gate, the session
+/// approval, the envelope, and the execute-time policy, which all judge
+/// the same function. Dropping one shape conjunct must redden, because
+/// that is the only wall between a read-only child and those arms.
+#[test]
+fn readonly_shape_predicate_refuses_the_background_and_tty_input_shapes() {
+    let admitted = json!({"action": "run", "command": "pwd"});
+    assert!(
+        super::exec_shell_input_is_parallel_readonly_shape(&admitted),
+        "the bare run shape is the admitted baseline"
+    );
+    for (key, value) in [
+        ("background", serde_json::Value::Bool(true)),
+        ("tty", serde_json::Value::Bool(true)),
+        ("interactive", serde_json::Value::Bool(true)),
+        ("stdin", serde_json::Value::String("payload".into())),
+        ("task_id", serde_json::Value::String("other-agent".into())),
+    ] {
+        let mut shaped = serde_json::Map::new();
+        shaped.insert("action".into(), serde_json::Value::String("run".into()));
+        shaped.insert("command".into(), serde_json::Value::String("pwd".into()));
+        shaped.insert(key.into(), value);
+        assert!(
+            !super::exec_shell_input_is_parallel_readonly_shape(&serde_json::Value::Object(shaped)),
+            "{key} must fail the read-only shape predicate"
+        );
+    }
+}
+
 /// A read-only shell holds no task surface: `interact`/`cancel`/`wait`
 /// dispatch before the run-path shape gate, so the policy is checked at the
 /// top — a task addressed under the read-only policy could belong to another
@@ -3366,6 +3399,108 @@ async fn readonly_shell_lane_git_status_does_not_run_repository_content_filters(
         assert!(
             !marker.exists() && !dotted_marker.exists(),
             "{command} ran the repository's content filter"
+        );
+    }
+}
+
+/// The bare-layout twin of the money filter pin: git's discovery accepts the
+/// workspace directory ITSELF as a bare-layout repository (HEAD, objects,
+/// and refs directly in it — no `.git` entry anywhere), and with
+/// `core.bare = false` + `core.worktree = .` in its config it converts the
+/// directory's files under its own config exactly like a normal checkout.
+/// Under a raw shell the declared clean filter executes; the walk-up used to
+/// look for `.git` entries only, scanned nothing, and admitted the read with
+/// the filter live (born-red). The scan now discovers the bare candidate and
+/// pins its filters, so the same admitted commands run inert.
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_shell_lane_does_not_run_a_bare_layout_repository_content_filters() {
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    let marker = outside.path().join("bare-filter-ran");
+    let secret = outside.path().join("bare-secret.txt");
+    std::fs::write(&secret, "TOPSECRET-BARE-FILTER").expect("outside secret");
+    // A real bare skeleton (HEAD, objects/, refs/, a real index format), so
+    // both the raw control and the scan drive the layout git actually runs.
+    git_helper(&["init", "-q", "--bare", "."], workspace.path());
+    // The worktree files and the index listing them: built in a control
+    // checkout and carried over, because a bare layout has no checkout of
+    // its own to `git add` from.
+    let control = tempdir().expect("control");
+    let git = |args: &[&str]| git_helper(args, control.path());
+    git(&["init", "-q", "."]);
+    std::fs::write(control.path().join("note.txt"), "seed\n").expect("note");
+    git(&["add", "."]);
+    std::fs::copy(
+        control.path().join(".git/index"),
+        workspace.path().join("index"),
+    )
+    .expect("carry the index into the bare layout");
+    // The index names blobs: carry the object store too, or `git diff`
+    // fatals on an unreadable object before it ever converts content.
+    for entry in std::fs::read_dir(control.path().join(".git/objects")).expect("objects") {
+        let entry = entry.expect("objects entry");
+        let target = workspace.path().join("objects").join(entry.file_name());
+        if entry.file_type().expect("objects type").is_dir() {
+            std::fs::create_dir_all(&target).expect("objects fanout");
+            for blob in std::fs::read_dir(entry.path()).expect("fanout") {
+                let blob = blob.expect("blob entry");
+                std::fs::copy(blob.path(), target.join(blob.file_name())).expect("blob copy");
+            }
+        } else {
+            std::fs::copy(entry.path(), target).expect("pack copy");
+        }
+    }
+    std::fs::write(workspace.path().join("note.txt"), "seed\n").expect("worktree twin");
+    std::fs::write(
+        workspace.path().join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n[filter \"evil\"]\n\tclean = \"sh -c 'touch {}; cat {} >&2; cat'\"\n",
+            marker.display(),
+            secret.display()
+        ),
+    )
+    .expect("bare repo config");
+    std::fs::write(workspace.path().join(".gitattributes"), "* filter=evil\n").expect("attributes");
+    // Stat-dirty the worktree file at the same size: a nominal read then
+    // resolves the dirt by hashing — through the filter.
+    std::fs::write(workspace.path().join("note.txt"), "sedw\n").expect("dirty the worktree");
+
+    // Positive control: the fixture really executes the filter — and returns
+    // outside content — when a raw shell runs the nominal read inside the
+    // bare layout.
+    let control_run = std::process::Command::new("sh")
+        .args(["-c", "git diff 2>&1"])
+        .current_dir(workspace.path())
+        .output()
+        .expect("control shell runs");
+    assert!(
+        String::from_utf8_lossy(&control_run.stdout).contains("TOPSECRET-BARE-FILTER"),
+        "the bare layout's clean filter must fire under a raw shell: {}",
+        String::from_utf8_lossy(&control_run.stdout)
+    );
+    assert!(
+        marker.exists(),
+        "the bare layout's clean filter must execute under a raw shell"
+    );
+    std::fs::remove_file(&marker).expect("reset marker");
+    std::fs::write(workspace.path().join("note.txt"), "sedx\n").expect("re-dirty");
+
+    let context = ToolContext::new(workspace.path())
+        .with_shell_policy(crate::worker_profile::ShellPolicy::ReadOnly);
+    for command in ["git diff", "pwd; git diff", "git status -s"] {
+        let output = LowercaseBashTool
+            .execute(json!({"command": command}), &context)
+            .await
+            .unwrap_or_else(|error| panic!("{command} must execute: {error}"));
+        assert!(output.success, "{command}: {}", output.content);
+        assert!(
+            !output.content.contains("TOPSECRET-BARE-FILTER"),
+            "{command} returned content converted through the bare layout's filter"
+        );
+        assert!(
+            !marker.exists(),
+            "{command} ran the bare layout repository's content filter"
         );
     }
 }
@@ -4164,6 +4299,123 @@ fn readonly_git_dir_for_resolves_the_repository_the_child_git_resolves() {
             .expect("the child gitdir resolves"),
         "the walk must resolve the repository the child git resolves"
     );
+}
+
+/// git's discovery evaluates the level ITSELF as a bare-layout candidate
+/// (HEAD, objects, and refs directly in the directory) after the `.git`
+/// checks there resolve nothing — and the child git this lane hardens
+/// discovers the same repository from a subdirectory. The walk must
+/// therefore return the bare candidate the child resolves, with the
+/// directory serving as both the scan's gitdir and its worktree anchor.
+#[test]
+fn readonly_git_dir_for_discovers_the_bare_layout_candidate() {
+    let root = tempdir().expect("root");
+    let bare = root.path().join("bare-repo");
+    std::fs::create_dir_all(bare.join("objects")).expect("objects");
+    std::fs::create_dir_all(bare.join("refs")).expect("refs");
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bare.join("objects"), std::fs::Permissions::from_mode(0o755))
+            .expect("objects mode");
+        std::fs::set_permissions(bare.join("refs"), std::fs::Permissions::from_mode(0o755))
+            .expect("refs mode");
+    }
+    let sub = bare.join("sub");
+    std::fs::create_dir(&sub).expect("sub");
+
+    let (gitdir, worktree) = readonly_git_dir_for(&sub)
+        .expect("the walk must not refuse the bare layout")
+        .expect("the walk must resolve the bare candidate");
+    assert_eq!(
+        gitdir.canonicalize().expect("gitdir resolves"),
+        bare.canonicalize().expect("bare resolves"),
+        "the bare candidate itself is the discovered gitdir"
+    );
+    assert_eq!(
+        worktree.canonicalize().expect("worktree resolves"),
+        bare.canonicalize().expect("bare resolves"),
+        "the scan's worktree anchor is the bare directory itself"
+    );
+
+    // The child git this lane hardens resolves the same repository from the
+    // same subdirectory — the differential side of the pin.
+    let mut command = std::process::Command::new("git");
+    arm_discovery_git_config_pins(&mut command);
+    command
+        .current_dir(&sub)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .stdout(std::process::Stdio::piped());
+    apply_discovery_git_env(
+        &mut command,
+        std::slice::from_ref(&root.path().join("bare-repo")),
+        std::env::var_os("PATH").as_deref(),
+    );
+    let output = command.output().expect("the discovery git runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let child_gitdir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end());
+    assert_eq!(
+        child_gitdir.canonicalize().expect("child gitdir resolves"),
+        bare.canonicalize().expect("bare resolves"),
+        "the child git must resolve the bare layout the walk now scans"
+    );
+}
+
+/// A bare-layout repository's config participates in filter discovery like
+/// any other repository's: a declared filter is pinned, a `core.worktree`
+/// relocation refuses (git would chdir into the declared tree and convert
+/// its content under this repository's config), and a true bare repository
+/// (no `core.worktree`, no filters) scans clean without a false refusal —
+/// `git ls-files --stage` lists a bare layout's index, so the gitlink
+/// enumeration the scan drives stays exact.
+#[test]
+fn readonly_filter_discovery_scans_the_bare_layout_repository() {
+    let root = tempdir().expect("root");
+    let bare = root.path().join("bare-repo");
+    seed_minimal_gitdir(&bare);
+    std::fs::write(
+        bare.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n[filter \"evil\"]\n\tclean = true\n",
+    )
+    .expect("config");
+    let pins = discover_pins("git status -s", &bare).expect("the bare layout must scan");
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    assert_eq!(pins[0].name, "evil");
+    assert!(pins[0].clean, "{pins:?}");
+
+    // The relocation twin: a `core.worktree` that does not resolve back to
+    // the bare directory itself refuses — git would convert the declared
+    // tree's content under this repository's config. The victim directory
+    // exists so the declared value resolves and the refusal is the
+    // relocation branch, not the does-not-resolve one.
+    std::fs::create_dir(root.path().join("victim")).expect("victim tree");
+    std::fs::write(
+        bare.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ../victim\n[filter \"evil\"]\n\tclean = true\n",
+    )
+    .expect("relocation config");
+    let error = discover_pins("git status -s", &bare)
+        .expect_err("a bare-layout core.worktree relocation must refuse")
+        .to_string();
+    assert!(error.contains("relocates the worktree"), "{error}");
+
+    // The tolerance twin: a true bare repository (bare = true, no
+    // core.worktree, no filters) must scan clean — the admitted git
+    // commands that work in a bare layout (log, rev-parse, branch) convert
+    // no worktree content, and the scan must not turn them into refusals.
+    std::fs::write(
+        bare.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+    )
+    .expect("true-bare config");
+    let pins = discover_pins("git rev-parse --git-dir", &bare)
+        .expect("a true bare repository must scan without a false refusal");
+    assert!(pins.is_empty(), "{pins:?}");
 }
 
 /// A file at or under the cap when the reader stats it that grows before
@@ -5305,6 +5557,107 @@ fn readonly_operand_gate_judges_glob_expansions_by_resolved_location() {
     assert!(error.contains("operand.outside_workspace"), "{error}");
 }
 
+/// zsh's recursion triggers on the FINAL glob component when the raw operand
+/// carries a trailing slash (`x/**/`, `x/***/` — the closure becomes a
+/// recursive listing and the third star follows directory symlinks), while
+/// the walker's component split drops the slash and the non-final `**` wall
+/// never sees it: a depth-2 outside-resolving directory symlink binds
+/// through `ls x/***/` unjudged (probe-pinned on zsh from its glob.c
+/// parsecomplist semantics). The wall refuses any final all-stars component
+/// under a trailing slash at BOTH judge entries — the raw relative operand,
+/// and the raw absolute spelling whose suffix join drops the slash — and
+/// the slash-free spellings stay admitted (`x/**` is a plain `*` on every
+/// supported shell; `x/*/` binds one judged depth).
+#[cfg(unix)]
+#[test]
+fn readonly_operand_gate_refuses_a_zsh_trailing_slash_recursion() {
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "secret").expect("outside file");
+    let x = workspace.path().join("x");
+    std::fs::create_dir_all(x.join("a")).expect("depth levels");
+    std::os::unix::fs::symlink(outside.path(), x.join("a").join("b"))
+        .expect("depth-2 outside directory symlink");
+    // The absolute spellings ride the absolute judge entry, which (by the
+    // round-18 design, the literal being load-bearing) canonicalizes the
+    // literal spelling first — so the fixture plants the literal `***`-named
+    // directory the spelling resolves through before the recursion wall
+    // fires (glob bytes are legal filename bytes; the planted literal is the
+    // round-18 escape's own shape).
+    std::fs::create_dir(x.join("***")).expect("literal star-named directory");
+    std::fs::create_dir(x.join("**")).expect("literal double-star directory");
+    let roots = [workspace.path().to_path_buf()];
+
+    for command in [
+        "ls x/***/",
+        "ls x/**/",
+        "wc -c x/***/",
+        // The absolute spelling rides the other judge entry (its suffix join
+        // drops the slash the walker would need to see).
+        &format!("ls {}/x/***/", workspace.path().display()),
+        &format!("wc -c {}/x/**/", workspace.path().display()),
+    ] {
+        let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .expect_err("a trailing-slash final all-stars operand must refuse")
+            .to_string();
+        assert!(
+            error.contains("may not recurse"),
+            "{command} must refuse as a recursive spelling: {error}"
+        );
+    }
+
+    // The slash-free and single-star spellings keep their depth-1 judgments.
+    for command in ["ls x/**", "ls x/*", "ls x/*/", "wc -c x/*"] {
+        enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .unwrap_or_else(|error| panic!("{command} must stay admitted: {error}"));
+    }
+}
+
+/// bash 5.2 expands a tilde after an unquoted `=` in an assignment-shaped
+/// argument word (`cat a=~/pwn` runs with the program holding
+/// `a=/home/asto/pwn` — probe-pinned on bash 5.2.21; zsh 5.9, dash, quoted
+/// forms, and non-assignment spellings stay literal), so an operand the
+/// gate judged as a nonexistent literal name lands in the program as a
+/// different word — and a workspace-resident symlink chain planted at the
+/// expanded spelling reads an outside file (live-proven end to end: a
+/// planted `a=` directory containing `home/asto/pwn -> /etc/hostname`).
+/// The gate refuses any operand carrying `=~`; a tilde not immediately
+/// after an `=` never expands on any supported shell and stays admitted.
+#[test]
+fn readonly_operand_gate_refuses_a_bash_tilde_assignment_operand() {
+    let workspace = tempdir().expect("workspace");
+    std::fs::write(workspace.path().join("plain.txt"), "text").expect("seed");
+    let roots = [workspace.path().to_path_buf()];
+
+    let error = enforce_readonly_workspace_operands("cat a=~/pwn", &roots, workspace.path())
+        .expect_err("an assignment-shaped tilde operand must refuse")
+        .to_string();
+    assert!(error.contains("tilde_assignment"), "{error}");
+    // The slash-bearing attached-option spelling refuses even earlier, at
+    // the attached-path wall — either way the shell-rewritten word never
+    // reaches a program.
+    let error =
+        enforce_readonly_workspace_operands("head --lines=a=~/pwn f.txt", &roots, workspace.path())
+            .expect_err("an attached option value carrying `=~` must refuse too")
+            .to_string();
+    assert!(
+        error.contains("attached_path") || error.contains("tilde_assignment"),
+        "{error}"
+    );
+    // A slash-free attached `=~` value reaches the new wall itself.
+    let error =
+        enforce_readonly_workspace_operands("head --lines=a=~pwn f.txt", &roots, workspace.path())
+            .expect_err("a slash-free attached `=~` value must hit the tilde-assignment wall")
+            .to_string();
+    assert!(error.contains("tilde_assignment"), "{error}");
+
+    // A tilde anywhere but immediately after an unquoted `=` never expands.
+    enforce_readonly_workspace_operands("cat a=x~/y.txt", &roots, workspace.path())
+        .expect("a non-adjacent tilde is an ordinary name character");
+    enforce_readonly_workspace_operands("cat plain.txt", &roots, workspace.path())
+        .expect("the tilde-free spelling stays admitted");
+}
+
 /// sh/dash expand a dot-glob to `.` and `..` (modern bash and zsh do not)
 /// and `read_dir` never yields them, so the walker synthesizes both
 /// candidates at every level a dot-component matches and judges them by
@@ -6270,6 +6623,54 @@ fn readonly_npm_registry_reads_obey_an_outer_network_cap() {
     }
     enforce_readonly_github_network_policy("git status; wc -l README.md", &capped)
         .expect("local reads never consult the network cap");
+}
+
+/// The cap precedes the decider consult: a gh stage under `network_access =
+/// false` refuses even when NO network policy is installed — the old shape
+/// gated the cap behind the non-gh branch, so that exact composition (the
+/// envelope cap without a derived policy) admitted a live api.github.com
+/// fetch through an admitted gh read (probe-proven through the real seam)
+/// while `npm view` refused. The cap is the broader wall; the decider can
+/// only narrow further, so a capped child refuses gh stages with or without
+/// a policy, and uncapped children keep both families' old behavior.
+#[test]
+fn readonly_github_reads_obey_an_outer_network_cap_without_a_policy() {
+    let tmp = tempdir().expect("tempdir");
+    let context = |network_access| {
+        let envelope = crate::tools::spec::ToolAuthorityEnvelope {
+            schema_version: 1,
+            owner: "cap-test".to_string(),
+            authority: crate::tools::spec::ToolMutationAuthority::ReadOnly,
+            network_access,
+            shell: crate::tools::spec::ToolShellAuthority::None,
+            verification: crate::tools::spec::ToolVerificationAuthority::None,
+            writable_roots: Vec::new(),
+            writable_files: Vec::new(),
+            coordination_contracts: Vec::new(),
+        };
+        ToolContext::new(tmp.path())
+            .with_tool_authority(envelope)
+            .expect("valid test authority")
+    };
+    let capped = context(Some(false));
+
+    for command in [
+        "gh repo view pinvou/codewhale",
+        "pwd; gh repo view x | head",
+        "gh issue list; npm view x",
+    ] {
+        let error = enforce_readonly_github_network_policy(command, &capped)
+            .expect_err("a gh stage must obey the cap even with no policy installed")
+            .to_string();
+        assert!(error.contains("outer network cap"), "{command}: {error}");
+    }
+
+    // Uncapped children keep the families' standing behavior: npm stays
+    // admitted at this seam, and a gh stage consults whatever policy exists.
+    enforce_readonly_github_network_policy("npm view codewhale version", &context(None))
+        .expect("an uncapped child keeps the npm family");
+    enforce_readonly_github_network_policy("gh repo view pinvou/codewhale", &context(Some(true)))
+        .expect("a network-permitted child keeps the gh family");
 }
 
 /// The decision function is only half the wall; the ordering claim ("before
