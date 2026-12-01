@@ -577,11 +577,7 @@ fn forkguard_shell_catalog_guidance_matches_execution() {
     assert!(readonly.description().contains(
         "every multi-segment compound and `%`/`^`/`,`/`=`/`#`-bearing command is refused on a cmd.exe host"
     ));
-    assert!(
-        readonly
-            .description()
-            .contains("cmd has no comment syntax")
-    );
+    assert!(readonly.description().contains("cmd has no comment syntax"));
     assert!(
         readonly
             .description()
@@ -2506,7 +2502,10 @@ fn readonly_operand_gate_refuses_shell_expanded_git_c_operands() {
     // the expansion's repository).
     std::fs::create_dir_all(workspace.path().join("a=~").join("x"))
         .expect("planted literal assignment-shaped -C target");
-    for command in ["git -C a=~/x status -s", "git --no-pager -C a=~/x status -- link"] {
+    for command in [
+        "git -C a=~/x status -s",
+        "git --no-pager -C a=~/x status -- link",
+    ] {
         let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
             .expect_err("an `=~`-bearing `-C` value must refuse at the root resolver")
             .to_string();
@@ -6970,9 +6969,7 @@ fn readonly_compound_lane_refuses_a_shell_binary_inside_the_workspace_roots() {
             false,
             (1_000, 600_000),
         )
-        .expect_err(
-            "a compound shell inside the declared roots must refuse before any spawn",
-        );
+        .expect_err("a compound shell inside the declared roots must refuse before any spawn");
     let text = error.to_string();
     assert!(
         text.contains("compound shell resolves inside the workspace"),
@@ -14211,7 +14208,8 @@ fn readonly_child_path_refuses_when_a_workspace_root_stops_resolving() {
         .expect("healthy roots sanitize");
     let kept: Vec<_> = std::env::split_paths(&sanitized).collect();
     assert!(
-        kept.iter().all(|entry| !entry.starts_with(workspace.path())),
+        kept.iter()
+            .all(|entry| !entry.starts_with(workspace.path())),
         "a workspace PATH entry must be stripped: {kept:?}"
     );
 
@@ -14224,10 +14222,7 @@ fn readonly_child_path_refuses_when_a_workspace_root_stops_resolving() {
     };
     let error = super::readonly_sanitized_child_path(&[vanished])
         .expect_err("a vanished root must refuse the child PATH");
-    assert!(
-        error.to_string().contains("stopped resolving"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("stopped resolving"), "{error}");
 }
 
 #[test]

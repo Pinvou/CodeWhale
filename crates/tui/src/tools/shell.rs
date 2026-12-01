@@ -4938,8 +4938,10 @@ fn readonly_compound_refused_by_shell_kind(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if !matches!(name, "bash" | "sh" | "dash" | "zsh" | "ksh" | "ksh93" | "mksh")
-            && command.contains("**")
+        if !matches!(
+            name,
+            "bash" | "sh" | "dash" | "zsh" | "ksh" | "ksh93" | "mksh"
+        ) && command.contains("**")
         {
             return Some(
                 "[shell.readonly.sequence.unsupported_shell] the resolved shell expands a final `**` recursively (fish does by default, and this binary's glob semantics are not probed), while the read-only gate judges one depth; run the probe without `**` — name the directory levels explicitly (sub/*/*), or use the bounded File search actions.",
