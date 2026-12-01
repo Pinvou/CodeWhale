@@ -575,12 +575,17 @@ fn forkguard_shell_catalog_guidance_matches_execution() {
             .contains("bash, zsh, and the ksh family")
     );
     assert!(readonly.description().contains(
-        "every multi-segment compound and `%`/`^`/`,`/`=`-bearing command is refused on a cmd.exe host"
+        "every multi-segment compound and `%`/`^`/`,`/`=`/`#`-bearing command is refused on a cmd.exe host"
     ));
     assert!(
         readonly
             .description()
-            .contains("`,`-bearing commands on a PowerShell host")
+            .contains("cmd has no comment syntax")
+    );
+    assert!(
+        readonly
+            .description()
+            .contains("`,`- or `''`-bearing commands on a Windows host")
     );
     assert!(
         readonly
@@ -2484,6 +2489,30 @@ fn readonly_operand_gate_refuses_shell_expanded_git_c_operands() {
         );
     }
 
+    // bash 5.2's assignment-shaped member of the same family: `git -C
+    // a=~/x` chdirs to `a=/home/asto/x` (the tilde expands after the
+    // unquoted `=`) while this resolver canonicalizes the literal
+    // spelling, so the stage root — and every pathspec judged under it —
+    // belongs to a directory git never uses. The plain-operand gate
+    // refuses `=~` operands for exactly this expansion but never sees
+    // `-C` values, so the resolver carries the same wall. The planted
+    // literal makes the divergence observable: without it the resolver
+    // already refuses at the resolve miss, with it the gate ADMITTED
+    // (live-proven before this wall stood) while raw git ran at the
+    // expansion base (`git -C a=~/x rev-parse --show-toplevel` printed
+    // the expansion's repository).
+    std::fs::create_dir_all(workspace.path().join("a=~").join("x"))
+        .expect("planted literal assignment-shaped -C target");
+    for command in ["git -C a=~/x status -s", "git --no-pager -C a=~/x status -- link"] {
+        let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .expect_err("an `=~`-bearing `-C` value must refuse at the root resolver")
+            .to_string();
+        assert!(
+            error.contains("shell.readonly.operand.outside_workspace") && error.contains("=~"),
+            "{command}: {error}"
+        );
+    }
+
     // Literal operands keep their admission, judged by the accumulated root.
     std::fs::create_dir_all(workspace.path().join("x").join("sub").join(".git"))
         .expect("inside repo");
@@ -3217,8 +3246,13 @@ fn readonly_glob_walk_refuses_once_its_deadline_has_passed() {
 /// carrying `background`, `tty`, `interactive`, or an inline stdin field
 /// fails the shape predicate — and with it the posture gate, the session
 /// approval, the envelope, and the execute-time policy, which all judge
-/// the same function. Dropping one shape conjunct must redden, because
-/// that is the only wall between a read-only child and those arms.
+/// the same function. This pin guards the predicate's surface; the
+/// round-24 mutation receipt documents that a single shape conjunct
+/// dropped alone stays green (the conjuncts are over-determined with the
+/// posture key allowlist, which still refuses those shapes) and only the
+/// compound mutation through both walls reddens — so a neutralized
+/// conjunct here is caught through that second wall's mutation, not this
+/// pin alone.
 #[test]
 fn readonly_shape_predicate_refuses_the_background_and_tty_input_shapes() {
     let admitted = json!({"action": "run", "command": "pwd"});
@@ -11444,9 +11478,43 @@ fn readonly_operand_gate_refuses_cd_operands_the_shell_reinterprets() {
             "{command} must refuse at the classifier too"
         );
     }
+    // bash 5.2's assignment-shaped member of the same family: an unquoted
+    // `=~` in ANY argument word expands the tilde into `$HOME` (`cd
+    // a=~/pwn` runs as `cd a=/home/asto/pwn`), so the shell's `cd` fails
+    // and a `;` sequence continues in the original directory while the
+    // seam folds later operands onto the planted LITERAL `a=~/pwn`
+    // directory — the round-24 plain-operand wall never reaches the cd
+    // arm, which is judged by the shared shape rule alone. Proven live
+    // before this wall stood: with this plant the gate admitted `cd
+    // a=~/pwn; cat link` and raw bash printed the outside file through
+    // the root symlink (zsh 5.9 and dash stay literal, so the wall is
+    // fail-closed on their lanes).
+    std::fs::create_dir_all(workspace.path().join("a=~").join("pwn"))
+        .expect("planted literal assignment-shaped directory");
+    let error =
+        enforce_readonly_workspace_operands("cd a=~/pwn; cat link", &roots, workspace.path())
+            .expect_err("an `=~`-bearing cd operand must be refused at the seam")
+            .to_string();
+    assert!(error.contains("cwd.shape"), "{error}");
+    assert!(
+        !crate::command_safety::is_agent_readonly_shell_command("cd a=~/pwn; cat link"),
+        "an `=~`-bearing cd operand must refuse at the classifier too"
+    );
+    assert!(
+        !crate::command_safety::readonly_cd_operand_admitted("a=~/pwn"),
+        "the shared shape rule itself must refuse the spelling"
+    );
+    // A tilde adjacent to a later `=` expands the same way (`a=b=~/x`).
+    assert!(
+        !crate::command_safety::readonly_cd_operand_admitted("a=b=~/x"),
+        "a tilde adjacent to any unquoted `=` must refuse"
+    );
     // Admitted neighbours stay admitted.
+    std::fs::create_dir(workspace.path().join("a~b")).expect("literal tilde directory");
     enforce_readonly_workspace_operands("cd sub; cat ok.txt", &roots, workspace.path())
         .expect("a plain relative cd sequence stays admitted");
+    enforce_readonly_workspace_operands("cd a~b; cat ok.txt", &roots, workspace.path())
+        .expect("a mid-word tilde not after an `=` never expands and stays admitted");
 }
 
 #[cfg(unix)]
@@ -12629,7 +12697,7 @@ fn readonly_compound_refusal_names_the_powershell_and_cmd_delimiter_walls() {
     );
     assert!(
         super::readonly_compound_refused_by_shell_kind(&ShellKind::Cmd, "pwd | wc -c").is_none(),
-        "a single-stage cmd pipeline without delimiters stays admitted"
+        "a plain cmd pipeline without delimiters stays admitted"
     );
 }
 
@@ -13966,6 +14034,48 @@ fn readonly_spawn_env_overrides_carry_the_six_fixed_keys() {
         overrides.len(),
         6,
         "no unlisted key rides along: {overrides:?}"
+    );
+}
+
+/// The read-only child PATH seam: a healthy root set sanitizes (the
+/// workspace's own PATH entries drop out), while a root that stopped
+/// resolving refuses with the honest error instead of skipping the PATH
+/// override — the skip would silently inherit the raw operator PATH,
+/// whose workspace-resolvable entries are exactly what the sanitization
+/// exists to drop (the round-24 arm shipped without a pin; this one
+/// reddens a revert to the skipping construction).
+#[test]
+fn readonly_child_path_refuses_when_a_workspace_root_stops_resolving() {
+    let workspace = tempdir().expect("workspace");
+    let roots = vec![workspace.path().to_path_buf()];
+
+    // Healthy roots: the construction sanitizes, and a PATH entry inside
+    // the workspace does not survive it.
+    let mut entries = vec![workspace.path().to_path_buf()];
+    if let Some(path) = std::env::var_os("PATH") {
+        entries.extend(std::env::split_paths(&path));
+    }
+    let with_workspace_entry = std::env::join_paths(&entries).expect("test PATH");
+    let sanitized = super::readonly_sanitized_path_from(&roots, &with_workspace_entry)
+        .expect("healthy roots sanitize");
+    let kept: Vec<_> = std::env::split_paths(&sanitized).collect();
+    assert!(
+        kept.iter().all(|entry| !entry.starts_with(workspace.path())),
+        "a workspace PATH entry must be stripped: {kept:?}"
+    );
+
+    // A vanished primary root: the construction returns None, and the
+    // child-PATH seam refuses — it must never fall through to an
+    // unsanitized inherit.
+    let vanished = {
+        let outside = tempdir().expect("doomed root");
+        outside.path().to_path_buf()
+    };
+    let error = super::readonly_sanitized_child_path(&[vanished])
+        .expect_err("a vanished root must refuse the child PATH");
+    assert!(
+        error.to_string().contains("stopped resolving"),
+        "{error}"
     );
 }
 
