@@ -71,7 +71,7 @@ stewardship.
 | `planner`     | analyse and produce a strategy         | no      | yes      | read-only probes | "design the migration; don't execute"        |
 | `reviewer`    | read-and-grade with severity scores    | no      | yes      | read-only (net) | "audit this PR for bugs"                     |
 | `implement`   | land a specific change with min edit   | yes     | yes      | yes           | "rewrite `bar.rs::Foo::bar` to do X"         |
-| `test`        | run the built-in verification gates and report outcome | no      | yes      | built-in gates unless a read-only-shell parent clamps them (a shell-less parent leaves neither) + read-only probes (no custom commands) | "verify the diff with the built-in checks; report PASS/FAIL" |
+| `test`        | run the built-in verification gates and report outcome | no      | yes      | built-in gates unless a read-only-shell parent clamps them (a shell-less parent leaves neither) + read-only probes on in-session delegations (no custom commands) | "verify the diff with the built-in checks; report PASS/FAIL" |
 | `advisor`     | short-lived, high-reasoning counsel     | no      | yes      | none          | "what are we missing in this design?"        |
 | `custom`      | explicit narrow tool allowlist         | inherits | inherits | inherits     | hand-picked tools on the parent's posture    |
 
@@ -92,9 +92,9 @@ against the delegating parent's live posture, not the operator's: a scout's
 builder child lands read-only with raw shell and mutating tools denied, and
 canonical `Bash` is denied to it too (only the bounded-inspection roles and the verifier keep the
 classified read-only shell). Delegating to obtain shell is therefore
-mechanically useless — the scout's own bounded shell (`git -C … log`,
-`find … | head`, `npm view …`, classifier-gated) is the only shell path a
-read-only parent has. The bounded grammar also admits compound probes of
+mechanically useless — the bounded, classifier-gated shell (the scout's
+own: `git -C … log`, `find … | head`, `npm view …`; or the same probe lane a
+delegated `test` child keeps) is the only shell path a read-only parent has. The bounded grammar also admits compound probes of
 those families — segments joined by `;`, `&&`, `||`, or `|`, where every
 segment must individually be admitted (e.g. `wc -c f; wc -l f`,
 `cd sub && wc -c notes.md`, `cat x | od -c`) — and a workspace-confined
@@ -103,7 +103,11 @@ Read-only is transitive through any delegation chain:
 the clamp (`ChildAuthority::clamp` in `fleet/role.rs`) intersects every
 field with the narrower side, the deny-list union means a descendant can
 never drop an ancestor's restriction, and `inherit_disallowed_tools: false`
-cannot drop a posture denial (`is_posture_denial`). This is pinned by
+cannot drop a posture denial (`is_posture_denial`). That opt-out does drop
+the session's other `--disallowed-tools` rules (a denied MCP tool,
+`WebSearch`) from that child and its descendants unless the spawn's own
+`disallowed_tools` names them again — by design (#4042: a child may start
+from a clean surface). This is pinned by
 `a_read_only_parents_delegation_never_widens_authority` in
 `crates/tui/src/fleet/exact.rs` tests.
 
@@ -320,10 +324,10 @@ OUTPUT: VERDICT, EVIDENCE, GAPS, NEXT.
   on the test suite or other validation. Verifiers don't fix
   failures; they capture the failing assertion + stack and put fix
   candidates under RISKS. The verifier posture never writes; its shell
-  is the bounded built-in verification surface — refused for an
-  in-session child only when a read-only-shell parent clamps its
-  authority (the clamped child keeps the probe lane and loses the
-  gates) — plus, on in-session delegations whose envelope grants it,
+  is the bounded built-in verification surface — refused to an
+  in-session child whenever its envelope lacks shell authority (a
+  read-only-shell parent clamps it: the clamped child keeps the probe
+  lane and loses the gates; a shell-less parent leaves neither) — plus, on in-session delegations whose envelope grants it,
   the same classifier-gated read-only probe lane the inspection roles
   hold (`wc`, `ls`, `cat`, `grep` pipelines) for gathering evidence;
   envelopes without the lane omit it and shell attempts refuse. On

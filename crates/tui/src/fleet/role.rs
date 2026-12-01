@@ -779,7 +779,10 @@ fn tool_scope_label(tools: &ToolScope) -> &'static str {
 /// Effective non-secret runtime permissions for a worker of `role` running
 /// under `requested`. This is the single posture truth for both in-process
 /// sub-agent snapshots and durable Fleet receipts: the requested profile with
-/// the shell narrowed for read-only roles. `profile_id` / `profile_origin`
+/// the shell narrowed for read-only roles. The label names that profile-level
+/// policy; the envelope a member is launched under can be narrower still — on
+/// the fleet executor a Verifier holds the gates with no shell at all (see
+/// `authority_envelope_for_worker`). `profile_id` / `profile_origin`
 /// identify a saved Fleet member when one selected the role; `None` for
 /// direct role dispatches.
 #[must_use]
