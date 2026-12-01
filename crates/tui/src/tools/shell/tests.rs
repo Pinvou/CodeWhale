@@ -2997,12 +2997,14 @@ fn readonly_glob_refuses_fold_sensitive_patterns_and_judges_fold_sensitive_names
     );
 
     // Wall 2: an entry whose name carries a cased non-ASCII character is
-    // judged rather than trusted to a textual comparison — an ASCII-spelled
-    // probe can select it on the lanes while this fold does not, so the
-    // entry counts as a candidate and its resolved location decides.
+    // judged rather than trusted to a textual comparison. The long s pairs
+    // with ASCII `S` under the lanes' upcase and ordinal-ignore-case tables
+    // (`ſ` upcases to `S`), so the ASCII-spelled `s*.txt` selects it there
+    // while this fold does not: the entry counts as a candidate and its
+    // resolved location decides.
     std::os::unix::fs::symlink(
         outside.path().join("secret.txt"),
-        workspace.path().join("ςfile.txt"),
+        workspace.path().join("ſfile.txt"),
     )
     .expect("fold-sensitive outside symlink");
     let error = enforce_readonly_workspace_operands("cat s*.txt", &roots, workspace.path())
@@ -3019,7 +3021,7 @@ fn readonly_glob_refuses_fold_sensitive_patterns_and_judges_fold_sensitive_names
     // The fold-sensitive entry above is removed first because its
     // fail-closed reach is component-wide: any wildcard probe in this
     // directory judges it, which is the over-approximation the wall is for.
-    std::fs::remove_file(workspace.path().join("ςfile.txt")).expect("remove fold-sensitive entry");
+    std::fs::remove_file(workspace.path().join("ſfile.txt")).expect("remove fold-sensitive entry");
     std::fs::write(workspace.path().join("数据报告.txt"), "inside").expect("caseless inside file");
     enforce_readonly_workspace_operands("cat 数据*.txt", &roots, workspace.path())
         .expect("caseless operands and names keep the textual path");
@@ -3165,8 +3167,8 @@ fn readonly_glob_walk_deadline_magnitude_is_pinned() {
 /// fixed-size `(dev, ino, remaining)` triples; the byte budget bounds that
 /// memory. The behavior itself is Windows-only and pinned by the Windows
 /// CI lanes; this constant pin keeps a silent raise (and the symlink-cycle
-/// memory it would buy back) visible on every host that compiles the unix
-/// suite.
+/// memory it would buy back) visible in the non-unix test build — the only
+/// build that compiles the constant.
 #[cfg(not(unix))]
 #[test]
 fn readonly_glob_entered_key_budget_magnitude_is_pinned() {
@@ -5542,7 +5544,13 @@ fn readonly_glob_walk_is_bounded_by_the_match_and_node_caps() {
     let error = enforce_readonly_workspace_operands(&chained, &roots, workspace.path())
         .expect_err("a walk past the node budget must be refused")
         .to_string();
-    assert!(error.contains("glob_too_broad"), "{error}");
+    // The node-cap copy, not the shared family token: the dead-end `zz`
+    // yields no match and the 30 components clear the component cap, so
+    // only the node budget can refuse here — and the message says so.
+    assert!(
+        error.contains("directories without resolving"),
+        "the refusal must come from the node budget: {error}"
+    );
 }
 
 /// The component cap refuses before any walk: a 33-component operand whose
