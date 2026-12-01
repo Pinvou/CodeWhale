@@ -3143,6 +3143,80 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn delete_fails_when_live_history_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+
+        let created = manager
+            .create_automation(CreateAutomationRequest {
+                name: "Deletion needs its history".to_string(),
+                prompt: "prompt".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=1".to_string(),
+                cwds: Vec::new(),
+                model: None,
+                model_provider: None,
+                model_provider_id: None,
+                mode: None,
+                allow_shell: None,
+                trust_mode: None,
+                auto_approve: None,
+                delivery_mode: None,
+                status: Some(AutomationStatus::Active),
+            })
+            .expect("create");
+        let now = Utc::now();
+        let mut completed = run_created_at(&created, now);
+        completed.status = AutomationRunStatus::Completed;
+        completed.ended_at = Some(now);
+        manager.save_run(&completed).expect("save run");
+
+        // Dropping the search bit on the shared runs root makes the
+        // per-automation runs directory unstat-able while the definition
+        // stays readable: deletion must refuse instead of reporting success
+        // with nothing archived.
+        let runs_root = tempdir.path().join("runs");
+        let mut perms = fs::metadata(&runs_root)
+            .expect("runs root metadata")
+            .permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&runs_root, perms.clone()).expect("drop search bit");
+
+        let err = manager
+            .delete_automation(&created.id)
+            .expect_err("an unreadable live history must fail the delete");
+        assert!(
+            err.to_string().contains("Failed to check runs at"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            manager.get_automation(&created.id).is_ok(),
+            "the definition must survive the failed delete"
+        );
+        assert!(
+            !tempdir.path().join("archive").join(&created.id).exists(),
+            "the failed delete must not have archived anything"
+        );
+
+        perms.set_mode(0o755);
+        fs::set_permissions(&runs_root, perms).expect("restore permissions");
+        manager
+            .delete_automation(&created.id)
+            .expect("retry after the failure is resolved");
+        assert!(manager.get_automation(&created.id).is_err());
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "the terminal run is archived on the successful retry"
+        );
+    }
+
+    #[test]
     fn delete_refuses_automation_with_active_run() {
         for status in [AutomationRunStatus::Queued, AutomationRunStatus::Running] {
             let tempdir = tempfile::tempdir().expect("tempdir");
