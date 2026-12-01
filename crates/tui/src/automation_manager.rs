@@ -1359,14 +1359,28 @@ impl AutomationManager {
         Ok(())
     }
 
+    /// Live run history for one automation, newest-first by `created_at`. A
+    /// runs directory that cannot be stat'ed fails the read: an empty
+    /// history is reported only for a confirmed-absent or genuinely empty
+    /// directory, so callers — notably [`Self::delete_automation`]'s active
+    /// run check and archive step — never proceed on a storage failure.
     pub fn list_runs(
         &self,
         automation_id: &str,
         limit: Option<usize>,
     ) -> Result<Vec<AutomationRunRecord>> {
         let dir = self.runs_dir_for(automation_id)?;
-        if !dir.exists() {
-            return Ok(Vec::new());
+        match fs::metadata(&dir) {
+            // Present: read the entries below.
+            Ok(_) => {}
+            // Confirmed absent: no run history yet.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            // Indeterminate: refuse to treat unreadable live history as
+            // empty.
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to check runs at {}", dir.display()));
+            }
         }
 
         // Split the listing into sortable-name files (newest-first by file
