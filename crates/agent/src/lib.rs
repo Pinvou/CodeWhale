@@ -763,7 +763,10 @@ impl Default for ModelRegistry {
                 id: "kimi-k2.7-code".to_string(),
                 provider: ProviderKind::Moonshot,
                 aliases: vec![
+                    "kimi".to_string(),
+                    "kimi-k2".to_string(),
                     "kimi-k2.7".to_string(),
+                    "kimi-code".to_string(),
                     "moonshot-kimi-k2.7-code".to_string(),
                 ],
                 supports_tools: true,
@@ -788,12 +791,7 @@ impl Default for ModelRegistry {
             ModelInfo {
                 id: "kimi-k3".to_string(),
                 provider: ProviderKind::Moonshot,
-                aliases: vec![
-                    "kimi".to_string(),
-                    "kimi-k2".to_string(),
-                    "kimi-code".to_string(),
-                    "moonshot-kimi-k3".to_string(),
-                ],
+                aliases: vec!["moonshot-kimi-k3".to_string()],
                 supports_tools: true,
                 supports_reasoning: true,
             },
@@ -2027,21 +2025,25 @@ mod tests {
     }
 
     #[test]
-    fn moonshot_default_and_aliases_use_kimi_k3() {
+    fn moonshot_default_and_aliases_use_kimi_k2_7_code() {
         let registry = ModelRegistry::default();
 
+        // The built-in default stays kimi-k2.7-code: the kimi-k3 default
+        // flip is the migration PR's change, split out of the tool-contract
+        // wave. The generic aliases keep resolving to the default entry.
         for requested in [None, Some("kimi"), Some("kimi-k2")] {
             let resolved = registry.resolve_ok(requested, Some(ProviderKind::Moonshot));
 
             assert_eq!(resolved.resolved.provider, ProviderKind::Moonshot);
-            assert_eq!(resolved.resolved.id, "kimi-k3");
+            assert_eq!(resolved.resolved.id, "kimi-k2.7-code");
             assert!(resolved.resolved.supports_tools);
             assert!(resolved.resolved.supports_reasoning);
         }
 
-        let explicit_legacy =
-            registry.resolve_ok(Some("kimi-k2.7-code"), Some(ProviderKind::Moonshot));
-        assert_eq!(explicit_legacy.resolved.id, "kimi-k2.7-code");
+        // Explicit K3 stays resolvable without crossing the products.
+        let explicit_k3 = registry.resolve_ok(Some("kimi-k3"), Some(ProviderKind::Moonshot));
+        assert_eq!(explicit_k3.resolved.id, "kimi-k3");
+        assert!(explicit_k3.resolved.supports_tools);
     }
 
     #[test]

@@ -767,10 +767,12 @@ fn bundled_asset_yields_real_chat_offerings_for_key_models() {
         Some(262_144)
     );
     assert_eq!(kimi_k27.limit.as_ref().and_then(|l| l.output), Some(32_768));
-    assert!(!kimi_k27.default_for_provider);
+    // The built-in default stays kimi-k2.7-code: the kimi-k3 default flip
+    // is the migration PR's change, split out of the tool-contract wave.
+    assert!(kimi_k27.default_for_provider);
 
     let kimi_k3 = find(&rows, "moonshot", "kimi-k3");
-    assert!(kimi_k3.default_for_provider);
+    assert!(!kimi_k3.default_for_provider);
     assert_eq!(
         kimi_k3.limit.as_ref().and_then(|l| l.context),
         Some(1_048_576)

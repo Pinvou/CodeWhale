@@ -6635,7 +6635,7 @@ mod stream_diagnostics_tests {
 
     #[test]
     fn bounded_frame_message_strips_control_and_bidi_characters() {
-        let hostile = format!("\u{1b}]0;pwned\u{7}start\n\u{202e}spoof\u{a0} end");
+        let hostile = "\u{1b}]0;pwned\u{7}start\n\u{202e}spoof\u{a0} end".to_string();
         let bounded = bounded_frame_message(&hostile);
         assert!(
             !bounded.chars().any(char::is_control),
@@ -6645,10 +6645,9 @@ mod stream_diagnostics_tests {
             !bounded.contains('\u{202e}'),
             "bidi format controls must not reach the error surface"
         );
-        assert!(
-            bounded.starts_with("start"),
-            "visible text survives: {bounded:?}"
-        );
+        // The strip removes the control framing (ESC/BEL/newline) but keeps
+        // the provider's visible payload text around it.
+        assert_eq!(bounded, "]0;pwnedstartspoof\u{a0} end");
 
         let clean = "provider error: upstream 500";
         assert_eq!(bounded_frame_message(clean), clean, "clean text unchanged");
