@@ -887,6 +887,14 @@ pub(super) fn mode_visible_catalog(
         .filter(|tool| {
             !is_shell_tool_name(&tool.name)
                 && !super::turn_loop::mode_blocks_command_execution(mode, &tool.name)
+                && !matches!(
+                    tool.name.as_str(),
+                    "terminal/run"
+                        | "terminal/send"
+                        | "terminal/wait"
+                        | "terminal/cancel"
+                        | "terminal/reset"
+                )
         })
         .cloned()
         .collect();
@@ -1282,11 +1290,6 @@ fn is_shell_tool_name(tool_name: &str) -> bool {
             | "exec_shell_interact"
             | "task_shell_start"
             | "task_shell_wait"
-            | "terminal/run"
-            | "terminal/send"
-            | "terminal/wait"
-            | "terminal/cancel"
-            | "terminal/reset"
     )
 }
 
