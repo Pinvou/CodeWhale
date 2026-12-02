@@ -11,6 +11,10 @@
 // `xai_union_defect_walk_computes_each_subtree_once`, survives byte-identical
 // at head under `kimi_tests` and is therefore not re-grafted here).
 //
+// Round 35 (fresh r8 review): two fixtures carry in-line adaptation
+// notes (the R2 diagnostic wording truth-up and the xAI root-enum/not
+// note disclosure); the remaining re-grafts stay verbatim.
+//
 // WIRING (applied by the integrating lane, not by this file): inside
 // `mod tests` in `schema_sanitize.rs`, declare
 //
@@ -1320,9 +1324,15 @@ fn xai_sanitize_flattens_object_union_with_root_enum_and_not_siblings() {
     // Merged single-group disclosure (#143): the flattening pass now
     // discloses one surviving distinct required group instead of staying
     // silent below the two-group gate.
+    // Round-35 adaptation (fresh r8 review): the silent root `enum`/`not`
+    // strip on this lane joined the note — a constrained root shipped an
+    // admit-anything object with no disclosure; the removal now states
+    // itself like every other removal on this lane.
     assert_eq!(
         note.as_deref(),
-        Some("At least one of these parameter groups must be provided: `kind`.")
+        Some(
+            "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies."
+        )
     );
 }
 
@@ -2244,8 +2254,12 @@ fn oneof_semantic_defect_names_rule_and_position() {
         ]
     });
     let reason = oneof_semantic_defect(&r2).expect("R2 must fire");
+    // Round-35 adaptation (fresh r8 review): the R2 diagnostic states the
+    // early-exit truth — the scan breaks at the second hit, so the old
+    // "R2 2 non-discriminating branches" wording read the early-exit
+    // count as an exact census.
     assert!(
-        reason.starts_with("R2 2 non-discriminating branches at root"),
+        reason.starts_with("R2 non-discriminating branches (early exit at 2) at root"),
         "unexpected R2 reason: {reason}"
     );
 
@@ -2256,8 +2270,12 @@ fn oneof_semantic_defect_names_rule_and_position() {
     // matching each other on every shared-root-valid instance above
     // the floors — required-free shapes flatten regardless of floor.
     let reason = oneof_semantic_defect(&r2).expect("R2 must fire");
+    // Round-35 adaptation (fresh r8 review): the R2 diagnostic states the
+    // early-exit truth — the scan breaks at the second hit, so the old
+    // "R2 2 non-discriminating branches" wording read the early-exit
+    // count as an exact census.
     assert!(
-        reason.starts_with("R2 2 non-discriminating branches at root"),
+        reason.starts_with("R2 non-discriminating branches (early exit at 2) at root"),
         "unexpected R2 reason: {reason}"
     );
     for floor in [0, 1, 2] {
