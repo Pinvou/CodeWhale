@@ -4710,6 +4710,10 @@ fn remove_turn_clears_staged_and_parked_usage_state() {
         }],
     );
 
+    // …and a settled marker for the turn (planted directly, matching
+    // `mark_turn_settled`), so removal must clear all three maps.
+    store.settled_turns.lock().insert(turn.id.to_string());
+
     store.remove_turn(&turn.id).expect("remove the turn");
     assert!(
         store.load_turn(&turn.id).is_err(),
@@ -4723,6 +4727,10 @@ fn remove_turn_clears_staged_and_parked_usage_state() {
     assert!(
         store.settled_pending.lock().get(&turn.id).is_none(),
         "removal must drop any parked queue for the removed turn"
+    );
+    assert!(
+        store.settled_turns.lock().get(&turn.id).is_none(),
+        "removal must drop the settled marker — dead state for a removed turn"
     );
 
     // The parked queue of a DIFFERENT, still-live turn id must survive the
