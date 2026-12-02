@@ -132,7 +132,9 @@ pub struct OpaqueReasoningState {
     pub encrypted_content: String,
     /// Versioned, keyed proof of this item and its originating request's
     /// endpoint and authorization context. Older sessions can carry a URL
-    /// hash or omit the proof.
+    /// hash or omit the proof, and a proof written by a newer scheme fails
+    /// the reading build's replay gate instead of replaying unchecked — the
+    /// session stays readable without replay either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
 }

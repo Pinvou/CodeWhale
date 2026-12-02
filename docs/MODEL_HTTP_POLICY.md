@@ -55,15 +55,21 @@ replay through `ModelHttpPolicy::responses_replay_scope`. Return a stable proof
 for the exact route's effective credentials and tenant, including host
 overrides. Both HTTPS transports must authenticate the intended endpoint and
 use this context. It must remain fixed for the lifetime of the client. Change
-the proof when the context changes.
+the proof when the context changes; a changed proof takes effect in clients
+constructed afterwards, and an existing client keeps the context it was built
+with.
 Unknown or mutable context disables encrypted reasoning capture and replay.
 CodeWhale stores a keyed proof for each captured item. Requests that replay
 opaque reasoning use the bound endpoint directly. Requests without replayed
 items may follow the normal redirect policy, but a redirected response cannot
-establish a replay proof.
+establish a replay proof. The verified replay pair always sends directly; it
+overrides any redirect configuration the policy applies through `configure`.
 
-On routes that include encrypted reasoning, CodeWhale waits for the complete
-native tool output before dispatch. It rejects a tool batch when the required
-reasoning cannot be verified or when its layout cannot be preserved on the
-next request. The runtime does not execute text tool markers or inline REPL
-blocks on these routes. Plain text replies can still complete.
+On routes that include encrypted reasoning and have a replay proof, CodeWhale
+waits for the complete native tool output before dispatch. It rejects a tool
+batch when the required reasoning cannot be verified or when its layout cannot
+be preserved on the next request. The runtime does not execute text tool
+markers or inline REPL blocks on these routes. Routes without a replay proof
+do not verify tool batches: native tool calls keep streaming live, and stored
+chains whose reasoning cannot replay are dropped from later requests. Plain
+text replies can still complete.
