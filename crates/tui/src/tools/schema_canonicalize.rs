@@ -130,6 +130,14 @@ pub fn canonicalize_schema(value: &mut Value) {
                         | "patternProperties"
                         | "$defs"
                         | "definitions"
+                        // Round 41 (fresh r10 review): `$def` joins the
+                        // sanitizer's `STRICT_NAME_MAP_KEYS` and its
+                        // absence here sent definitions through the
+                        // generic recursion, where a definition NAMED
+                        // `enum`/`const`/`default` skipped as instance
+                        // data and its `required` never sorted — the same
+                        // breach round 34 fixed for `dependencies`.
+                        | "$def"
                         | "dependentSchemas"
                         | "dependencies"
                         | "dependentRequired"
@@ -254,6 +262,31 @@ mod tests {
         });
         canonicalize_schema(&mut schema);
         assert_eq!(schema["required"], json!(["a", "m", "z"]));
+    }
+
+    #[test]
+    fn dollar_def_name_maps_join_the_exclusive_traversal() {
+        // Round 41 (fresh r10 review): `$def` joins the sanitizer's
+        // `STRICT_NAME_MAP_KEYS` but not this exclusive list, so its
+        // definitions went through the generic recursion where a
+        // definition NAMED `enum`/`const`/`default` skipped as instance
+        // data and its `required` never sorted — two logically-equal
+        // schemas kept different bytes (the same breach round 34 fixed
+        // for `dependencies`).
+        let mut a = json!({
+            "$def": {"enum": {"type": "object", "required": ["b", "a"]}}
+        });
+        let mut b = json!({
+            "$def": {"enum": {"type": "object", "required": ["a", "b"]}}
+        });
+        canonicalize_schema(&mut a);
+        canonicalize_schema(&mut b);
+        assert_eq!(
+            a["$def"]["enum"]["required"],
+            json!(["a", "b"]),
+            "a definition under `$def` canonicalizes as a schema, not instance data: {a}"
+        );
+        assert_eq!(a, b, "equal schemas keep equal bytes");
     }
 
     #[test]
