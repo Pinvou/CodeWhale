@@ -6977,6 +6977,121 @@ fn readonly_compound_lane_refuses_a_shell_binary_inside_the_workspace_roots() {
     );
 }
 
+/// A path-bearing relative `$SHELL` spelling is judged by the wall
+/// against the decision-time cwd but was executed after the child
+/// chdir'd into the workspace: with a safe binary at
+/// `<session-dir>/rel-bin/bash` and a planted one at
+/// `<workspace>/rel-bin/bash`, the guard validated the session-dir file
+/// while the child resolved the workspace file. The spec must bind the
+/// decision-time resolution as the absolute program — the executed file
+/// is then exactly the file the wall judged — with the shell lane's
+/// args and display text unchanged. (Serialized cwd move; the
+/// workspace-relative spelling stays on disk untouched as the witness
+/// the old binding would have executed.)
+#[test]
+fn readonly_compound_binds_the_decision_time_shell_resolution_not_the_workspace_one() {
+    use crate::shell_dispatcher::ShellKind;
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let _cwd = CWD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let parent = tempdir().expect("session dir");
+    let workspace = tempdir().expect("workspace");
+    std::fs::create_dir_all(parent.path().join("rel-bin")).expect("session-bin dir");
+    std::fs::write(parent.path().join("rel-bin/bash"), b"#!/bin/sh\n")
+        .expect("decision-time shell");
+    std::fs::create_dir_all(workspace.path().join("rel-bin")).expect("workspace-bin dir");
+    std::fs::write(workspace.path().join("rel-bin/bash"), b"#!/bin/sh\n")
+        .expect("workspace shell the old binding would have executed");
+
+    let roots = vec![workspace.path().to_path_buf()];
+    let kind = ShellKind::Custom {
+        binary: "rel-bin/bash".to_string(),
+        flag: "-c".to_string(),
+    };
+    assert!(
+        !super::readonly_compound_shell_inside_roots(&kind, &roots),
+        "the wall judges the decision-time resolution, which is outside the roots"
+    );
+
+    let prior = std::env::current_dir().expect("cwd");
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let _restore = Restore(prior);
+    std::env::set_current_dir(parent.path()).expect("chdir to the decision-time base");
+
+    let spec = super::readonly_compound_command_spec(
+        &kind,
+        "pwd | wc -c",
+        &roots,
+        workspace.path().to_path_buf(),
+        10_000,
+    )
+    .expect("a decision-time resolvable shell outside the roots binds and runs");
+    let resolved = std::fs::canonicalize(parent.path().join("rel-bin/bash")).expect("fixture");
+    assert_eq!(
+        spec.program,
+        resolved.to_string_lossy(),
+        "the spawn must name the decision-time resolution, not the workspace-relative spelling"
+    );
+    assert_eq!(
+        spec.cwd,
+        workspace.path(),
+        "the child cwd stays the workspace"
+    );
+    // The binary file name `bash` speaks pipefail, so the bound text and
+    // the `-c` argv match the stock shell lane byte for byte.
+    assert_eq!(
+        spec.requested_command.as_deref(),
+        Some("set -o pipefail; pwd | wc -c")
+    );
+    assert_eq!(spec.args, vec!["-c", "set -o pipefail; pwd | wc -c"]);
+}
+
+/// A path-bearing relative `$SHELL` spelling that does not resolve at
+/// decision time must refuse outright: the child would resolve it
+/// against the workspace, where the planted spelling below exists, so
+/// the old fall-through (wall declines, stock spec carries the raw
+/// spelling into the chdir'd spawn) let the workspace pick the
+/// executable.
+#[test]
+fn readonly_compound_refuses_a_relative_shell_spelling_that_does_not_resolve_at_decision_time() {
+    use crate::shell_dispatcher::ShellKind;
+    let workspace = tempdir().expect("workspace");
+    std::fs::create_dir_all(workspace.path().join("rel-bin")).expect("workspace-bin dir");
+    std::fs::write(workspace.path().join("rel-bin/bash"), b"#!/bin/sh\n")
+        .expect("workspace shell the child would have resolved");
+
+    let roots = vec![workspace.path().to_path_buf()];
+    let kind = ShellKind::Custom {
+        binary: "elsewhere-bin/bash".to_string(),
+        flag: "-c".to_string(),
+    };
+    assert!(
+        !super::readonly_compound_shell_inside_roots(&kind, &roots),
+        "an unresolvable-at-decision-time spelling is not the wall's verdict"
+    );
+
+    let error = super::readonly_compound_command_spec(
+        &kind,
+        "pwd | wc -c",
+        &roots,
+        workspace.path().to_path_buf(),
+        10_000,
+    )
+    .expect_err("an unresolvable relative spelling must refuse instead of spawning");
+    let text = error.to_string();
+    assert!(
+        text.contains("does not resolve from the session directory"),
+        "{text}"
+    );
+}
+
 /// The shell lane splices the same in-process hardening flags into every
 /// Git `log`/`show`/`diff`/`blame` stage that the direct-argv lane splices
 /// into a bare one, re-emitting the stage from the argv the gate parsed and
