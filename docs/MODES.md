@@ -20,7 +20,7 @@ fanout. The active mode
 still controls permissions; Workflow controls whether a large task is planned
 into a resumable workflow with its own progress view.
 
-Plan omits command execution tools from model requests and tool search. Calls carried in history remain subject to the execution permission check.
+Plan omits command execution tools from interactive turn requests and tool search. Calls carried in history remain subject to the execution permission check.
 
 ## TUI Modes
 
