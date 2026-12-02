@@ -2980,6 +2980,19 @@ fn merge_adjacent_user_content(previous: Value, current: Value) -> Value {
     }
 }
 
+/// Merge one projected user wire message into the one before it: the contents
+/// fold via [`merge_adjacent_user_content`], and a `_turn_meta_budget` the
+/// earlier message lacks is inherited from the later one.
+fn merge_user_wire_pair(previous: &mut Value, current: &mut Value) {
+    previous["content"] =
+        merge_adjacent_user_content(previous["content"].take(), current["content"].take());
+    if previous.get("_turn_meta_budget").is_none()
+        && let Some(meta) = current.get("_turn_meta_budget")
+    {
+        previous["_turn_meta_budget"] = meta.clone();
+    }
+}
+
 /// Per-message tool results → `role: tool` messages, paired with the calls
 /// still pending from the assistant message above.
 ///
@@ -3071,15 +3084,7 @@ fn fold_held_user_messages(held: &mut Vec<Value>) -> Option<Value> {
         folded = Some(match folded {
             None => message,
             Some(mut previous) => {
-                previous["content"] = merge_adjacent_user_content(
-                    previous["content"].take(),
-                    message["content"].take(),
-                );
-                if previous.get("_turn_meta_budget").is_none()
-                    && let Some(meta) = message.get("_turn_meta_budget")
-                {
-                    previous["_turn_meta_budget"] = meta.clone();
-                }
+                merge_user_wire_pair(&mut previous, &mut message);
                 previous
             }
         });
@@ -3102,7 +3107,9 @@ fn build_chat_messages_with_reasoning(
     let mut deferred_tool_result_images = Vec::new();
     // User messages (text/attachments) that a stored tool-result message
     // carries AFTER its results, held until the batch those results belong
-    // to has closed — see `emit_chat_tool_results`.
+    // to has closed; `fold_held_user_messages` folds them for every exit —
+    // the dispatch at the bottom of the loop, an interrupting message, or
+    // the end of history.
     let mut held_user_messages = Vec::new();
     let mut seen_tool_results: HashMap<String, SeenToolResult> = HashMap::new();
     let mut last_full_turn_meta: Option<LastFullTurnMeta> = None;
@@ -3272,16 +3279,17 @@ fn build_chat_messages_with_reasoning(
         // an image BEFORE the result is an interloper closing the contiguous
         // run: the message is projected as-is below and the batch is
         // downgraded there.
-        let content_precedes_first_result = message
-            .content
-            .iter()
-            .take_while(|block| !matches!(block, ContentBlock::ToolResult { .. }))
-            .any(|block| {
-                matches!(
-                    block,
-                    ContentBlock::Text { .. } | ContentBlock::ImageUrl { .. }
-                )
-            });
+        let content_precedes_first_result = placement == RolePlacement::User
+            && message
+                .content
+                .iter()
+                .take_while(|block| !matches!(block, ContentBlock::ToolResult { .. }))
+                .any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Text { .. } | ContentBlock::ImageUrl { .. }
+                    )
+                });
         let results_feed_open_batch = placement == RolePlacement::User
             && !content_precedes_first_result
             && tool_results
@@ -3450,15 +3458,7 @@ fn build_chat_messages_with_reasoning(
                     // Merge only this retained prompt with its moved summary,
                     // or an adjacent topology checkpoint, including its
                     // restored form. Other user turns keep their boundaries.
-                    let previous_content = previous["content"].take();
-                    let current_content = msg["content"].take();
-                    previous["content"] =
-                        merge_adjacent_user_content(previous_content, current_content);
-                    if previous.get("_turn_meta_budget").is_none()
-                        && let Some(meta) = msg.get("_turn_meta_budget")
-                    {
-                        previous["_turn_meta_budget"] = meta.clone();
-                    }
+                    merge_user_wire_pair(previous, &mut msg);
                 } else {
                     out.push(msg);
                     projected_non_tool_wire = true;
@@ -3490,6 +3490,9 @@ fn build_chat_messages_with_reasoning(
                 out.push(held);
             }
         } else if !tool_results.is_empty() {
+            // These results were not fed into an open batch: pair them
+            // against whatever calls are still pending and drop the rest
+            // with a breadcrumb.
             emit_chat_tool_results(
                 tool_results,
                 &mut pending_tool_calls,
@@ -10264,6 +10267,111 @@ mod image_block_wire_tests {
                         .any(|part| part["image_url"]["url"] == "data:image/png;base64,QUJD")
                 }),
             "the attachment is user input, not tool-result media: {wire:?}"
+        );
+    }
+
+    /// The one flush that never waits for a close: held content goes out
+    /// ahead of whatever message fails to feed the batch, so stored order
+    /// survives even when that message also kills the rest of the run. A
+    /// result whose id matches no pending call is exactly such a message —
+    /// it is dropped as unattachable, while the earlier message's attachment
+    /// keeps its place before the interloper's own text.
+    #[test]
+    fn held_attachment_precedes_an_intervening_message_that_kills_the_batch() {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![fixture_tool_use("call_one"), fixture_tool_use("call_two")],
+            },
+            tool_result_with_attachment("call_one", "one.png", "QUJD"),
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "stale_call".to_string(),
+                        content: "orphan result".to_string(),
+                        is_error: Some(false),
+                        content_blocks: None,
+                    },
+                    text_block("after the orphan"),
+                ],
+            },
+        ];
+
+        let wire = build_chat_messages(None, &messages, "gpt-4o");
+        let roles: Vec<_> = wire
+            .iter()
+            .map(|message| message["role"].as_str().expect("role"))
+            .collect();
+        // The interrupted run (both calls and the emitted result) is
+        // retracted by the safety pass; the attachment keeps its stored
+        // place ahead of the intervening text.
+        assert_eq!(roles, ["user", "user"], "{wire:?}");
+        assert!(
+            wire[0]["content"].as_array().is_some_and(|parts| parts
+                .iter()
+                .any(|part| part["image_url"]["url"] == "data:image/png;base64,QUJD")),
+            "the held attachment is sent before the intervening message: {wire:?}"
+        );
+        assert_eq!(wire[1]["content"], "after the orphan", "{wire:?}");
+    }
+
+    /// Media the result itself carried (`content_blocks`) and the attachment
+    /// triplet appended after it both follow the tool run in stored order:
+    /// the result's own media first, the message's trailing attachment
+    /// behind it.
+    #[test]
+    fn deferred_media_and_a_trailing_attachment_keep_stored_order_at_close() {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![fixture_tool_use("call_one"), fixture_tool_use("call_two")],
+            },
+            Message {
+                role: Role::User,
+                content: [
+                    vec![ContentBlock::ToolResult {
+                        tool_use_id: "call_one".to_string(),
+                        content: "screenshot saved: blue.png".to_string(),
+                        is_error: Some(false),
+                        content_blocks: Some(vec![serde_json::json!({
+                            "type": "image",
+                            "mime_type": "image/png",
+                            "data": "QkxVRQ==",
+                        })]),
+                    }],
+                    image_attachment_blocks("red.png", "UkVE"),
+                ]
+                .concat(),
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_two".to_string(),
+                    content: "second result".to_string(),
+                    is_error: Some(false),
+                    content_blocks: None,
+                }],
+            },
+        ];
+
+        let wire = build_chat_messages(None, &messages, "gpt-4o");
+        let roles: Vec<_> = wire
+            .iter()
+            .map(|message| message["role"].as_str().expect("role"))
+            .collect();
+        assert_eq!(
+            roles,
+            ["assistant", "tool", "tool", "user", "user"],
+            "{wire:?}"
+        );
+        assert_eq!(
+            wire[3]["content"][1]["image_url"]["url"], "data:image/png;base64,QkxVRQ==",
+            "the result's own media follows the run first: {wire:?}"
+        );
+        assert_eq!(
+            wire[4]["content"][1]["image_url"]["url"], "data:image/png;base64,UkVE",
+            "the trailing attachment follows the result's media: {wire:?}"
         );
     }
 
