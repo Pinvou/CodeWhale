@@ -606,17 +606,32 @@ pub async fn run_purge(
     }
 
     // 5. Find the `purge_context` tool call in the response.
-    let tool_input = response.content.iter().find_map(|block| {
-        if let ContentBlock::ToolUse { name, input, .. } = block
+    let tool_call = response.content.iter().find_map(|block| {
+        if let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
             && name == "purge_context"
         {
-            return Some(input.clone());
+            return Some((id.clone(), input.clone()));
         }
         None
     });
 
-    match tool_input {
-        Some(input) => {
+    match tool_call {
+        Some((tool_use_id, input)) => {
+            // Refusal is decided by the decoder's RECORDED provenance,
+            // never by the argument shape — the same contract the subagent
+            // child loop applies (round-17 review). A malformed Moonshot
+            // call arrives as the `raw_arguments` sentinel; the shape check
+            // in `parse_purge_operations` happened to reject it, but the
+            // recorded receipt names the real cause.
+            if let Some(receipt) = response
+                .malformed_tool_arguments
+                .as_ref()
+                .and_then(|receipts| receipts.get(&tool_use_id))
+            {
+                return Err(format!("Purge parse error: {receipt}"));
+            }
             let ops = parse_purge_operations(&input, messages.len())
                 .map_err(|e| format!("Purge parse error: {e}"))?;
             Ok(execute_purge_operations(messages, &ops))
@@ -992,5 +1007,49 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("Purge API error"));
+    }
+
+    #[tokio::test]
+    async fn run_purge_refuses_a_malformed_call_by_the_recorded_provenance() {
+        // The other blocking executor of decoder output must honor the same
+        // contract as the subagent child loop: refusal is decided by the
+        // decoder's RECORDED provenance, never by the argument shape. A
+        // malformed Moonshot call arrives as the `raw_arguments` sentinel —
+        // which the shape check in `parse_purge_operations` happened to
+        // reject with a generic parse error instead of the real cause
+        // (round-17 review).
+        let _cost_guard = crate::cost_status::test_scope();
+        let mock = MockLlmClient::new(vec![]);
+        let mut response = msg_response_with_tool_call(json!([]));
+        response.content = vec![ContentBlock::ToolUse {
+            id: "call_purge".to_string(),
+            name: "purge_context".to_string(),
+            input: json!({"raw_arguments": "not-json{"}),
+            caller: None,
+            thought_signature: None,
+        }];
+        response.malformed_tool_arguments = Some(
+            [(
+                "call_purge".to_string(),
+                "malformed tool arguments from model: expected a JSON object, got not-json{"
+                    .to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        mock.push_message_response(response);
+
+        let messages = vec![msg_text("user", "hi")];
+        let err = run_purge(&mock, ApiProvider::Deepseek, &messages, "mock", None, 4096)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("malformed tool arguments from model"),
+            "the surfaced error names the recorded provenance: {err}"
+        );
+        assert!(
+            !err.contains("operations"),
+            "not the generic shape-check parse error: {err}"
+        );
     }
 }

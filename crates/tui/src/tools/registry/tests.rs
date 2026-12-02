@@ -2271,13 +2271,35 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
                                 collect_unknown_relaxed_keywords(value, reviewed, unknown);
                             }
                         }
-                        // Each dependentSchemas value is a schema node; its
-                        // keys are field names.
+                        // Each dependent* value is a schema node; its keys
+                        // are field names, never keywords — walk only the
+                        // VALUES as schema nodes, like every production
+                        // walk. These keys stay accepted by arm placement
+                        // (the agent schema legitimately advertises a
+                        // dependentSchemas tree); they must never reach the
+                        // flag below.
                         "dependentSchemas" | "dependentRequired" => {
                             if let Some(name_map) = value.as_object() {
                                 for (_name, dep_schema) in name_map {
                                     collect_unknown_relaxed_keywords(dep_schema, reviewed, unknown);
                                 }
+                            }
+                        }
+                        // draft-07 `dependencies` object-form entries are
+                        // schemas keyed by trigger names, so their values
+                        // are walked too (round-17 review) — while the KEY
+                        // itself stays unreviewed and keeps failing the
+                        // catch-all gate, exactly as before. Kept as a
+                        // separate arm precisely so the flag cannot leak
+                        // onto the accepted dependentSchemas spelling.
+                        "dependencies" => {
+                            if let Some(name_map) = value.as_object() {
+                                for (_name, dep_schema) in name_map {
+                                    collect_unknown_relaxed_keywords(dep_schema, reviewed, unknown);
+                                }
+                            }
+                            if !reviewed.contains(&"dependencies") {
+                                unknown.push("dependencies".to_string());
                             }
                         }
                         // Instance data, not schema: a literal JSON value the
@@ -2397,6 +2419,48 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
     };
     let (mut dropped, mut relaxed_gate_failures) = projection_gates("full surface", &tools);
 
+    // Round-17 pin: the draft-07 `dependencies` KEY itself stays flagged
+    // (its entries are walked as schemas, but the key stays outside the
+    // reviewed set), while the accepted `dependentSchemas` spelling never
+    // trips the flag — merging the two arms once flagged the agent's
+    // legitimate dependentSchemas tree and failed this whole oracle.
+    let drift_fixture = crate::models::Tool {
+        tool_type: None,
+        name: "oracle_drift_fixture".to_string(),
+        description: String::new(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"action": {"type": "string"}},
+            "dependentSchemas": {
+                "start": {
+                    "properties": {"prompt": {"type": "string"}},
+                    "required": ["prompt"],
+                    "dependencies": {"prompt": {"required": ["type"]}}
+                }
+            }
+        }),
+        allowed_callers: Some(vec!["direct".to_string()]),
+        defer_loading: None,
+        input_examples: None,
+        strict: Some(false),
+        cache_control: None,
+    };
+    let (fixture_dropped, fixture_relaxed) = projection_gates("oracle fixture", &[drift_fixture]);
+    assert!(
+        fixture_dropped.is_empty(),
+        "the drift fixture must pass the projection gates: {fixture_dropped:?}"
+    );
+    assert_eq!(
+        fixture_relaxed,
+        vec![
+            "  oracle fixture/oracle_drift_fixture: relaxed schema carries keywords outside the \
+              MFJS whitelist and the reviewed relaxed set: dependencies"
+                .to_string()
+        ],
+        "the draft-07 `dependencies` key must stay flagged while the accepted dependentSchemas \
+         spelling (and the walk through its entries) stays silent"
+    );
+
     // Plan-mode and read-only production surfaces register DIFFERENT schemas
     // under the same names (`TasksTool::read_only`, `BashTool::read_only`,
     // `FileTool::read_only`), and production reaches them through
@@ -2412,17 +2476,22 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         (
             "read-only file tools",
             ToolRegistryBuilder::new().with_read_only_file_tools(),
-            None,
+            // Exact contribution (round-17 review): a builder silently
+            // registering nothing must fail, exactly like the task arm.
+            // `File` (read-only variant) and `read_file` are not
+            // model-visible; the builder's model-visible contribution is
+            // exactly these three.
+            Some(&["list_dir", "read", "retrieve_tool_result"][..]),
         ),
         (
             "read-only shell tool",
             ToolRegistryBuilder::new().with_read_only_shell_tool(),
-            None,
+            Some(&["bash"][..]),
         ),
         (
             "read-only task tools",
             ToolRegistryBuilder::new().with_runtime_read_only_task_tools(),
-            Some(&["automation", "github", "send_later", "tasks"]),
+            Some(&["automation", "github", "send_later", "tasks"][..]),
         ),
     ] {
         let surface_tools = read_only.build(context.clone()).to_api_tools();

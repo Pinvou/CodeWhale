@@ -131,11 +131,19 @@ fn is_instance_data_keyword(key: &str) -> bool {
 /// Keys whose values are name→schema maps: their KEYS are property or
 /// definition names, so a map entry named `default` or `enum` is still a
 /// schema. Mirrors the dispatch [`contains_dependent_keywords`] and
-/// [`sanitize_in_instance`] already use.
+/// [`sanitize_in_instance`] already use — `dependentSchemas` included, or
+/// the depth guard would measure an entry keyed `default` under it as
+/// instance data and skip the whole subtree while every walk descends it
+/// as schemas (round-17 review).
 fn is_schema_name_map_keyword(key: &str) -> bool {
     matches!(
         key,
-        "properties" | "$defs" | "definitions" | "patternProperties" | "dependencies"
+        "properties"
+            | "$defs"
+            | "definitions"
+            | "patternProperties"
+            | "dependencies"
+            | "dependentSchemas"
     )
 }
 
@@ -2692,19 +2700,25 @@ fn narrow_instance_data_to_intersected_type(merged: &mut Map<String, Value>) -> 
     // the wire schema rejects exactly the value the model is steered
     // toward. Drop it like the incompatible enum members — the admitted
     // set is unchanged (annotations do not constrain), and the shipped
-    // form stays self-consistent (round-16 review).
+    // form stays self-consistent (round-16 review). The membership check
+    // is three-valued: `schema_value_equal`'s unknown-as-different
+    // fallback would drop a usable default on a representation mismatch
+    // (`1` beside `enum:[1.0]` — JSON-equal, serde-distinct), so only a
+    // PROVEN universal exclusion drops the hint and an undecidable
+    // comparison keeps it (round-17 review).
     if let Some(default) = merged.get("default").cloned() {
         let type_admits = instance_data_is_type(&default, &final_type);
-        let enum_admits = merged
+        let enum_excludes = merged
             .get("enum")
             .and_then(Value::as_array)
             .map(|values| {
-                values
-                    .iter()
-                    .any(|value| schema_value_equal(value, &default))
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| schema_value_comparison(value, &default) == Some(false))
             })
-            .unwrap_or(true);
-        if !type_admits || !enum_admits {
+            .unwrap_or(false);
+        if !type_admits || enum_excludes {
             merged.remove("default");
         }
     }
@@ -3252,7 +3266,10 @@ mod tests {
         // Multi-typed anyOf should collapse to single element after
         // recursive walk — but here neither is null so the collapse
         // doesn't trigger. The anyOf array itself remains.
-        assert!(schema.get("anyOf").is_some());
+        assert_eq!(
+            schema["anyOf"], original["anyOf"],
+            "the surviving union is carried verbatim, not just present"
+        );
     }
 
     #[test]
@@ -4690,7 +4707,9 @@ mod tests {
                 {"required": ["patch"]},
                 {"required": ["replace"]},
                 {"required": ["changes"]}
-            ]
+            ],
+            "enum": ["a", "b"],
+            "not": {"type": "number"}
         });
 
         let note = sanitize_for_responses(&mut schema);
@@ -4699,6 +4718,10 @@ mod tests {
         assert!(schema.get("oneOf").is_none());
         assert!(schema.get("anyOf").is_none());
         assert!(schema.get("allOf").is_none());
+        // The root enum/not removals are load-bearing: the fixture carries
+        // both keys, so a deleted `obj.remove("enum")`/`obj.remove("not")`
+        // flips these asserts (the fixtures before round 17 carried
+        // neither, leaving the removals dead-pinned).
         assert!(schema.get("enum").is_none());
         assert!(schema.get("not").is_none());
         assert!(schema["properties"].get("patch").is_some());
@@ -9368,7 +9391,39 @@ fn merge_all_of_branches(branches: &[Value]) -> Option<Map<String, Value>> {
         "description",
         "$defs",
     ];
-    for branch in branches {
+    // A union wider than the validator's own branch cap cannot ship, so
+    // proving the fold for it only burns the fold's per-step accumulator
+    // work (required-array clones, enum-narrowing copies — real work the
+    // charged counter does not meter) on a request that cannot build; the
+    // cap mirrors the anyOf distribution's bound (round-17 review).
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return None;
+    }
+    // A boolean `true` is the identity of conjunction — `allOf:[X, true]`
+    // is exactly `X` — so identity branches skip instead of declining the
+    // fold (base shipped the exact plain schema for `allOf:[true, ...]`;
+    // `false` admits nothing, has no exact wire form, and keeps the
+    // fail-closed decline below). Descriptions are annotations: a branch
+    // collision keeps the FIRST branch's wording instead of declining, the
+    // same annotation-exactness rule the singleton re-attach already
+    // applies through `schema_value_comparison` agreement (round-17
+    // review).
+    let object_branches: Vec<Value> = branches
+        .iter()
+        .filter(|branch| branch != &&Value::Bool(true))
+        .cloned()
+        .collect();
+    let kept_description = object_branches
+        .iter()
+        .find_map(|branch| branch.get("description").cloned());
+    let mut stripped: Vec<Value> = Vec::with_capacity(object_branches.len());
+    for mut branch in object_branches {
+        if let Some(inner) = branch.as_object_mut() {
+            inner.remove("description");
+        }
+        stripped.push(branch);
+    }
+    for branch in &stripped {
         let inner = branch.as_object()?;
         if inner
             .keys()
@@ -9377,11 +9432,14 @@ fn merge_all_of_branches(branches: &[Value]) -> Option<Map<String, Value>> {
             return None;
         }
     }
-    let mut acc = branches.first()?.as_object()?.clone();
+    let mut acc = stripped.first()?.as_object()?.clone();
     let mut work = 0usize;
-    for branch in &branches[1..] {
+    for branch in &stripped[1..] {
         let inner = branch.as_object()?;
         acc = merge_schema_intersection_bounded(acc, inner, &mut work)?;
+    }
+    if let Some(description) = kept_description {
+        acc.insert("description".to_string(), description);
     }
     Some(acc)
 }
@@ -9540,7 +9598,13 @@ fn encode_pointer_segment(segment: &str) -> String {
 /// does: `#/$defs/` pointers only, bare chained references followed with a
 /// cycle set, resolved target must be an object schema carrying no `$ref`
 /// beside siblings (the chained loop already rejects those). `None` leaves
-/// the candidate for the existing fail-closed paths.
+/// the candidate for the existing fail-closed paths. The pointer grammar is
+/// DELIBERATELY broader than the validator's single-decoded-name rule:
+/// multi-segment pointers (`#/$defs/A/properties/x`) inline their exact
+/// target instead of earning `InvalidReference` — same admitted set, a
+/// friendlier verdict; a slash-bearing `$defs` NAME still fails later at
+/// the validator's addressable-keys check (round-17 review records the
+/// asymmetry).
 fn resolve_inline_ref_target(document: &Value, reference: &str) -> Option<Value> {
     let mut visited = HashSet::new();
     let mut reference = reference;
@@ -10151,6 +10215,33 @@ fn branch_admission(branch: &Value, value: &Value) -> BranchAdmission {
         && !declared.is_string()
         && !declared.is_array()
     {
+        return BranchAdmission::Unproven;
+    }
+    // A malformed ARRAY-form member is the same malformed node: the scalar
+    // arm above declines `{type: 42}`, so `{type: ["string", 42]}` must not
+    // fall through to a member scan that reads the junk entry as proof of
+    // exclusion and then stamps a scalar `type` over the array when the
+    // kept branch is built (round-17 review; nothing live narrows — the
+    // validator rejects the document either way — but the decline/ship
+    // boundary should not depend on the malformed spelling).
+    if let Some(Value::Array(members)) = branch_obj.get("type")
+        && members.iter().any(|member| !member.is_string())
+    {
+        return BranchAdmission::Unproven;
+    }
+    // `nullable: true` is the module's additive null marker — the merge
+    // algebra (`schema_provably_excludes_null`'s early return), the
+    // collapses (`mark_nullable`), and the reification all treat the branch
+    // as admitting null beside its declared type. Reading a null value as
+    // excluded by the declared type alone dropped live null members and
+    // their sole admitting branch: `{anyOf:[{type:"string",nullable:true},
+    // {type:"integer"}], enum:[null, 1]}` shipped as
+    // `{anyOf:[{type:"integer",enum:[1]}]}` — a silently narrowed contract
+    // past a green validator (round-17 review). The exact wire form is not
+    // writable (an `enum:[null]` beside `type:"string"` fails the
+    // validator's own per-type rule), so this cannot decide → the whole
+    // distribution declines, the same rule as the malformed-type arm above.
+    if value.is_null() && branch_obj.get("nullable") == Some(&Value::Bool(true)) {
         return BranchAdmission::Unproven;
     }
     // Whether the branch's own declared type admits the instance. A pin
@@ -17253,5 +17344,430 @@ mod round14_exact_form_pins {
         let folded = merge_all_of_branches(&small_branches)
             .expect("a fold inside the work ceiling still merges");
         assert_eq!(folded["properties"].as_object().map(Map::len), Some(4));
+    }
+}
+
+/// Round-17 fresh-review pins: every fix in this wave fails its pin before
+/// the fix and passes after (each fixture below was executed RED on the
+/// pre-fix head before the wave landed).
+#[cfg(test)]
+mod round17_fresh_review_pins {
+    use super::*;
+    use serde_json::json;
+
+    fn sanitize_ok(schema: &mut Value) -> Value {
+        sanitize_for_kimi_parameters(schema)
+            .unwrap_or_else(|error| panic!("expected an exact form, got: {error}"));
+        schema.clone()
+    }
+
+    #[test]
+    fn enum_distribution_declines_when_a_nullable_branch_admits_null() {
+        // `branch_admission` read a `nullable: true` branch's declared type
+        // alone, judged null excluded, dropped the live null member AND its
+        // sole admitting branch, and shipped the narrowed single-branch
+        // union `{anyOf:[{type:"integer",enum:[1]}]}` past a green
+        // validator — the silent-narrowing class the round-13 tri-state
+        // rule exists for. The exact wire form is not writable (`enum:[
+        // null]` beside `type:"string"` fails the validator's per-type
+        // rule), so the distribution must decline and the node enum must
+        // fail the union-sibling whitelist.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "anyOf": [
+                        {"type": "string", "nullable": true},
+                        {"type": "integer"}
+                    ],
+                    "enum": [null, 1]
+                }
+            },
+            "required": ["m"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a nullable branch admitting null must decline the distribution");
+        assert!(
+            matches!(error, KimiParameterSchemaError::InvalidKeywordValue),
+            "the undistributable node enum stays for the union-sibling whitelist: {error}"
+        );
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_nullable_pin_arm() {
+        // The pin arm `{type:"string",nullable:true,enum:["a",null]}`
+        // admits null under the module's additive model (the marker is a
+        // constraint, not an annotation); the declared-type-only reading
+        // judged Excludes, dropped the null member, and shipped the branch
+        // with its null admission silently deleted.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "anyOf": [
+                        {"type": "string", "nullable": true, "enum": ["a", null]},
+                        {"type": "integer"}
+                    ],
+                    "enum": [null, "a", 1]
+                }
+            },
+            "required": ["m"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a nullable pin arm admitting null must decline the distribution");
+        assert!(
+            matches!(error, KimiParameterSchemaError::InvalidKeywordValue),
+            "the undistributable node enum stays for the union-sibling whitelist: {error}"
+        );
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_malformed_type_array_member() {
+        // `{type:["string", 42]}` is malformed the same way `{type:42}` is:
+        // the scalar spelling declines (round-16), so the array spelling
+        // must not read the junk member as exclusion proof and then stamp a
+        // scalar `type` over the array when the kept branch is built.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "anyOf": [
+                        {"type": ["string", 42]},
+                        {"type": "string"}
+                    ],
+                    "enum": ["a"]
+                }
+            },
+            "required": ["m"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema).expect_err(
+            "a malformed type-array member must decline the distribution like its scalar twin",
+        );
+        assert!(
+            matches!(error, KimiParameterSchemaError::InvalidKeywordValue),
+            "the malformed branch declines the whole distribution: {error}"
+        );
+    }
+
+    #[test]
+    fn all_of_bool_true_branch_folds_as_the_identity() {
+        // `allOf:[X, true]` is exactly `X`: the boolean `true` is the
+        // identity of conjunction and must skip the fold instead of
+        // declining it (base shipped the exact plain schema here).
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "allOf": [
+                        true,
+                        {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"]
+                        }
+                    ]
+                }
+            },
+            "required": ["x"]
+        });
+        let output = sanitize_ok(&mut schema);
+        let folded = &output["properties"]["x"];
+        assert_eq!(folded.get("allOf"), None, "the identity branch folds away");
+        assert_eq!(folded["type"], json!("object"));
+        assert_eq!(folded["required"], json!(["a"]));
+        assert_eq!(folded["properties"]["a"], json!({"type": "string"}));
+    }
+
+    #[test]
+    fn all_of_description_collision_keeps_the_first_branch_wording() {
+        // Descriptions are annotations: a branch collision keeps the FIRST
+        // wording instead of declining the fold — the admitted set is
+        // unchanged and the fold becomes the rule instead of the accident.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "allOf": [
+                        {
+                            "description": "First",
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}}
+                        },
+                        {"description": "Second", "required": ["a"]}
+                    ]
+                }
+            },
+            "required": ["x"]
+        });
+        let output = sanitize_ok(&mut schema);
+        let folded = &output["properties"]["x"];
+        assert_eq!(folded.get("allOf"), None, "the branches fold");
+        assert_eq!(
+            folded.get("description"),
+            Some(&json!("First")),
+            "the first branch's annotation survives: {folded}"
+        );
+        assert_eq!(folded["required"], json!(["a"]));
+    }
+
+    #[test]
+    fn all_of_fold_caps_its_branch_count_like_the_any_of_distribution() {
+        // Beyond the validator's own branch cap the folded form cannot
+        // ship, and the fold's per-step accumulator work (required-array
+        // clones, enum-narrowing copies) is real work the charged counter
+        // does not meter — decline instead of spending it.
+        let branch_at = |index: usize| json!({"required": [format!("r{index}")]});
+        let over: Vec<Value> = (0..=MFJS_MAX_ANY_OF_ITEMS).map(branch_at).collect();
+        assert!(
+            merge_all_of_branches(&over).is_none(),
+            "{} branches must decline past the cap",
+            over.len()
+        );
+        let at: Vec<Value> = (0..MFJS_MAX_ANY_OF_ITEMS).map(branch_at).collect();
+        let folded = merge_all_of_branches(&at).expect("a fold at the cap completes");
+        let required = folded["required"].as_array().expect("required array");
+        assert_eq!(required.len(), MFJS_MAX_ANY_OF_ITEMS);
+    }
+
+    #[test]
+    fn merged_default_survives_an_undecidable_enum_comparison() {
+        // `schema_value_equal`'s unknown-as-different fallback dropped a
+        // usable default on a representation-undecidable enum comparison:
+        // `enum:[9007199254740994.0]` with `default: 9007199254740994` is
+        // f64-equal but beyond the exact-conversion window, so the
+        // three-valued comparator returns None and only a PROVEN universal
+        // exclusion may drop the annotation.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "number",
+                    "enum": [9007199254740994.0],
+                    "anyOf": [{"default": 9007199254740994u64}]
+                }
+            },
+            "required": ["p"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["p"].get("default"),
+            Some(&json!(9007199254740994u64)),
+            "an undecidable comparison keeps the default hint"
+        );
+        // Control: a PROVEN exclusion still drops it.
+        let mut control = json!({
+            "type": "object",
+            "properties": {
+                "p": {"type": "number", "enum": [1], "anyOf": [{"default": 2}]}
+            },
+            "required": ["p"]
+        });
+        let control = sanitize_ok(&mut control);
+        assert_eq!(
+            control["properties"]["p"].get("default"),
+            None,
+            "a provably excluded default is still dropped"
+        );
+    }
+
+    #[test]
+    fn structural_depth_guard_counts_schemas_under_dependent_schemas_names() {
+        // `dependentSchemas` is a name→schema map like `properties`: a
+        // trigger literally named `default` holds a schema, not instance
+        // data, so its subtree must count toward structural depth exactly
+        // like any other entry (every shared walk descends it as schemas).
+        let chain = |levels: usize| {
+            let mut node = json!({"type": "string"});
+            for _ in 0..levels {
+                node = json!({"dependentSchemas": {"default": node}});
+            }
+            node
+        };
+        assert!(
+            !schema_within_structural_depth_limit(&chain(80)),
+            "a deep subtree under a dependentSchemas trigger named `default` must count"
+        );
+        assert!(
+            schema_within_structural_depth_limit(&chain(8)),
+            "a shallow chain stays legal"
+        );
+    }
+
+    #[test]
+    fn defect_walk_reads_draft07_dependency_entries_as_schemas() {
+        // The DefectWalk's `dependencies` arm: an object-form entry keyed
+        // with an instance-data name is a SCHEMA whose nested `oneOf` must
+        // reach the judgment — the generic arm skipped it as instance data,
+        // so a dead union inside it escaped the pass-through check. The
+        // round-15 arm was unpinned until this fixture (a `oneOf` fixture
+        // keyed `default` is the exact mutation surface).
+        let schema = json!({
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "dependencies": {
+                "default": {
+                    "oneOf": [
+                        {"type": "object", "properties": {"a": {"type": "string"}}},
+                        {"type": "object", "properties": {"b": {"type": "string"}}}
+                    ]
+                }
+            }
+        });
+        let reason = oneof_semantic_defect(&schema)
+            .expect("the defective union inside the dependency entry must be found");
+        assert!(
+            reason.starts_with("R2"),
+            "the nested union is judged with its entry as the parent node: {reason}"
+        );
+    }
+
+    #[test]
+    fn nullable_collapse_keeps_an_instance_data_sibling_on_the_node() {
+        // The sibling guard blocks the OpenAPI-style nullable collapse when
+        // the node carries `default`/`enum`/`const`: collapsing would
+        // smuggle the instance data into the ONE branch, so the union must
+        // survive verbatim. The guard list's instance-data entries were
+        // unpinned until this shared-lane fixture — the kimi tests bypass
+        // the shared collapse by calling the wrapper directly, so deleting
+        // the `default` entry from the guard list stayed green (round-17
+        // review).
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": "x"
+                }
+            },
+            "required": ["p"]
+        });
+        sanitize(&mut schema);
+        let node = &schema["properties"]["p"];
+        assert_eq!(
+            node.get("anyOf"),
+            Some(&json!([{"type": "string"}, {"type": "null"}])),
+            "the union survives verbatim beside the instance-data sibling: {node}"
+        );
+        assert_eq!(node.get("nullable"), None, "no nullable marker is stamped");
+        assert_eq!(node.get("default"), Some(&json!("x")));
+    }
+
+    #[test]
+    fn per_type_keyword_placement_matrix_is_pinned() {
+        // The deny-by-default placement rule was pinned only through four
+        // incidental cells, so a loosened arm (e.g. `array` admitting
+        // `enum`) stayed green (round-17 review).
+        for keyword in ["enum", "const", "required", "properties", "$ref"] {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, "array", false),
+                "`{keyword}` must not sit on an array node"
+            );
+        }
+        for keyword in [
+            "const",
+            "required",
+            "additionalProperties",
+            "items",
+            "properties",
+            "$ref",
+        ] {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, "string", false),
+                "`{keyword}` must not sit on a string node"
+            );
+        }
+        for keyword in ["enum", "const", "items", "$ref"] {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, "object", false),
+                "`{keyword}` must not sit on an object node"
+            );
+        }
+        for schema_type in ["boolean", "null"] {
+            assert!(
+                !mfjs_keyword_allowed_for_type("enum", schema_type, false),
+                "`enum` must not sit on a {schema_type} node"
+            );
+        }
+        assert!(mfjs_keyword_allowed_for_type("items", "array", false));
+        assert!(mfjs_keyword_allowed_for_type("properties", "object", false));
+        assert!(mfjs_keyword_allowed_for_type("enum", "string", false));
+        assert!(mfjs_keyword_allowed_for_type("enum", "number", false));
+        assert!(mfjs_keyword_allowed_for_type("enum", "integer", false));
+        assert!(mfjs_keyword_allowed_for_type("default", "boolean", false));
+        assert!(mfjs_keyword_allowed_for_type("$defs", "object", true));
+        assert!(!mfjs_keyword_allowed_for_type("$defs", "object", false));
+    }
+
+    #[test]
+    fn validator_rejects_every_unlisted_keyword_fail_closed() {
+        // The whitelist is deny-by-default, so an ADDED keyword is silent
+        // unless each member of the out-of-whitelist set is pinned. The
+        // pre-round-17 probe covered six keywords; this enumerates the
+        // rest of the JSON-Schema vocabulary a generator can emit
+        // (round-17 review).
+        let rejected = [
+            "contains",
+            "propertyNames",
+            "patternProperties",
+            "dependencies",
+            "definitions",
+            "dependentSchemas",
+            "dependentRequired",
+            "if",
+            "then",
+            "else",
+            "not",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "prefixItems",
+            "multipleOf",
+            "maximum",
+            "minimum",
+            "exclusiveMaximum",
+            "exclusiveMinimum",
+            "maxLength",
+            "minLength",
+            "pattern",
+            "maxItems",
+            "minItems",
+            "uniqueItems",
+            "maxProperties",
+            "minProperties",
+            "format",
+            "contentEncoding",
+            "contentMediaType",
+            "title",
+            "$comment",
+            "$id",
+            "$schema",
+            "$anchor",
+            "examples",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "oneOf",
+            "allOf",
+            "nullable",
+        ];
+        let schema_type = "string";
+        for keyword in rejected {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, schema_type, false),
+                "`{keyword}` must stay outside the MFJS whitelist"
+            );
+        }
+        // End-to-end: one representative rides the real entry point and
+        // drops the tool with UnsupportedKeyword.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string", "contains": {"type": "string"}}},
+            "required": ["p"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a whitelist keyword on the wire must fail closed");
+        assert!(
+            matches!(error, KimiParameterSchemaError::UnsupportedKeyword),
+            "the whitelist verdict is precise: {error}"
+        );
     }
 }

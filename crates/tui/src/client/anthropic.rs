@@ -1265,6 +1265,13 @@ mod tests {
 
     #[test]
     fn explicit_non_strict_uses_generic_baseline_but_true_is_preserved() {
+        // Discrimination note (round-17 review): the genuine-Anthropic lane
+        // re-sanitizes every tool unconditionally, so this lane cannot
+        // distinguish the explicit relaxed pass from the baseline pass —
+        // deleting `normalized_explicit_non_strict_tool` keeps this test
+        // green by construction. The teeth for the explicit pass live on
+        // the verbatim lanes below
+        // (`explicit_non_strict_is_normalized_on_every_verbatim_lane`).
         let mut tool = root_union_tool("apply_patch", "Patch files");
         tool.strict = Some(false);
         let mut request = request_with("claude-sonnet-4-6", None, None, None);
@@ -1393,6 +1400,20 @@ mod tests {
             "the over-depth schema must decline normalization (and so ship \
              byte-identical on every lane), never normalize"
         );
+        // Wire-level half of the claim: the relaxed over-depth tool ships
+        // its declared schema byte-identically (both passes decline past
+        // the depth guard), with no strict key on the wire.
+        let mut request = request_with("claude-sonnet-4-6", None, None, None);
+        request.tools = Some(vec![tool.clone()]);
+        let body = test_client().build_anthropic_body(&request, true);
+        assert_eq!(
+            body["tools"][0]["input_schema"], tool.input_schema,
+            "the over-depth relaxed schema ships byte-identical on the wire"
+        );
+        assert!(
+            body["tools"][0].get("strict").is_none(),
+            "strict:false never reaches the Messages wire: {body}"
+        );
     }
 
     #[test]
@@ -1479,6 +1500,30 @@ mod tests {
             assert_eq!(
                 body["tools"][0]["description"], "",
                 "an empty-object schema synthesizes no constraint note: {body}"
+            );
+
+            // The relaxed variant of the same shape: an explicit
+            // `strict: false` schema-less tool must land on the same `{}` —
+            // a future sanitize pass that objectified null roots would
+            // otherwise silently change which branch produces the empty
+            // object (round-17 review).
+            let mut request = request_with("claude-sonnet-4-6", None, None, None);
+            request.tools = Some(vec![Tool {
+                tool_type: None,
+                name: "no_schema_relaxed".to_string(),
+                description: String::new(),
+                input_schema: serde_json::Value::Null,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: Some(false),
+                cache_control: None,
+            }]);
+            let body = client.build_anthropic_body(&request, true);
+            assert_eq!(
+                body["tools"][0]["input_schema"],
+                json!({}),
+                "a relaxed schema-less tool must still ship the empty object: {body}"
             );
         }
     }

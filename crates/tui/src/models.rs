@@ -90,9 +90,12 @@ pub struct MessageResponse {
     /// minted the sentinel for that call. Out-of-band by design — any
     /// in-band JSON marker the decoder can mint, a legitimate model call
     /// can emit identically, so shape can never be the signal (round-16
-    /// review). Serialized so the response cache replays the provenance
-    /// with the sentinel; absent on streaming responses, whose provenance
-    /// is the engine's own per-block parse-error flag.
+    /// review). The cache replays it by struct clone; the serde attributes
+    /// keep the field absent on the wire when empty and decodable on any
+    /// serialized surface. Only the Moonshot arm of the blocking decoder
+    /// mints entries, so every other lane decodes to `None`; absent on
+    /// streaming responses, whose provenance is the engine's own per-block
+    /// parse-error flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub malformed_tool_arguments: Option<std::collections::BTreeMap<String, String>>,
 }

@@ -3014,6 +3014,49 @@ mod tests {
     }
 
     #[test]
+    fn membership_thinking_exception_keys_on_the_profile_provider_identity() {
+        // The helper resolves the route through the PROFILE's explicit
+        // provider id, not the session default: with the session default on
+        // a non-Moonshot provider, only the explicit identity can vouch for
+        // the membership route. Folding the helper onto the default
+        // identity would have silently revoked the exception — every
+        // pre-existing fleet test set the profile provider equal to the
+        // session default, so the two branches were indistinguishable
+        // (round-17 review).
+        let mut providers = crate::config::ProvidersConfig::default();
+        providers.moonshot.api_key = Some("test-key".to_string());
+        providers.moonshot.base_url = Some("https://api.kimi.com/coding/v1".to_string());
+        let config = Config {
+            provider: Some("deepseek".to_string()),
+            providers: Some(providers),
+            ..Config::default()
+        };
+        let mut profile = agent_profile(
+            "kimi-builder",
+            "builder",
+            None,
+            codewhale_config::FleetLoadout::Inherit,
+        );
+        profile.profile.model = Some("k3".to_string());
+        profile.profile.provider = Some("moonshot".to_string());
+        profile.profile.reasoning_effort = Some("high".to_string());
+        let task = fleet_task(
+            "kimi-build",
+            Some(worker_profile(
+                Some("kimi-builder"),
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            )),
+        );
+
+        validate_fleet_task_routes(&[task], &[profile], Some("k3"), Some(&config))
+            .expect("the profile's own provider identity carries the membership exception");
+    }
+
+    #[test]
     fn gateway_lookalike_with_literal_k3_rejects_explicit_thinking_tier() {
         // A lookalike path on a non-Kimi host can serve a literal `k3`, and
         // the bare-id-blind capability table cannot vouch for it either, so

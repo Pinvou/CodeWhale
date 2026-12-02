@@ -1789,7 +1789,7 @@ pairing fails closed with guidance.
 ### Moonshot/Kimi Chat Completions tool schemas
 
 Moonshot request shaping covers only OpenAI-compatible Chat Completions. Two
-parts of this change do reach other adapters: the shared registry
+shared pieces reach other adapters: the shared registry
 normalization every adapter applies (see
 [PROVIDERS.md](PROVIDERS.md#shared-registry-normalization-all-providers)),
 and the Anthropic Messages adapter emitting `strict` only for `true`. For a tool's `function.strict = true` or an
@@ -1801,8 +1801,10 @@ official non-strict API entry: Codewhale preserves its original schema and
 description when its parameters prove a JSON object root and stay within the
 local relaxed-lane resource budgets, and fails closed for a root that does
 not (or for a schema that exceeds those budgets). A keyword the local object proof accepts can still be
-rejected by Moonshot's server; on the relaxed lane that rejection fails the
-whole request rather than dropping the tool. Only a built-in tool can declare
+rejected by Moonshot's server (the vendor's OpenAPI document requires
+`function.parameters` to conform to MFJS without qualification); on the
+relaxed lane that rejection fails the whole request rather than dropping the
+tool. Only a built-in tool can declare
 it, through its implementation; it is not a TOML key. The opt-out is
 provider-independent: with `strict_tool_mode = true`, a `strict: false` tool
 is exempt from the strict pass on every provider, not only on Moonshot.

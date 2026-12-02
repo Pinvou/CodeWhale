@@ -613,6 +613,30 @@ mod tests {
     }
 
     #[test]
+    fn one_m_route_fact_does_not_promote_non_k3_spellings() {
+        // The promotion is spelling-gated: a 1,048,576 route fact promotes
+        // the K3 family only. Deleting the spelling disjunct let a plain K2
+        // spelling inherit a 1M compatibility ceiling on a 1M-reporting
+        // route while its static ceiling stays 32,768 — the negative
+        // direction was unpinned until this test (round-17 review).
+        let _env_lock = crate::test_support::lock_test_env();
+        let _guard =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "1048576");
+        let limits = RouteLimits {
+            context_tokens: Some(1_048_576 + 2_048),
+            output_tokens: Some(1_048_576),
+            ..RouteLimits::default()
+        };
+        for model in ["kimi-k2.7-code", "kimi-k2.6", "kimi-k2.7-code-highspeed"] {
+            assert_eq!(
+                effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, Some(limits)),
+                32_768,
+                "{model} keeps its static ceiling even when the route reports 1M"
+            );
+        }
+    }
+
+    #[test]
     fn kimi_k31_gateway_without_an_output_limit_keeps_the_conservative_ceiling() {
         // A gateway supplies no output limit, so it gives no evidence it
         // accepts requests above the static conservative ceiling. Fresh route

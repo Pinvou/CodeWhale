@@ -2222,13 +2222,16 @@ pub(crate) fn build_chat_wire_body_with_policy(
             // final wire-name validation above is absent from the wire even
             // though it survived schema sanitization, so forcing it would
             // emit a tool_choice the provider rejects wholesale (review
-            // 4689524191). Drop reports may arrive in either spelling (the
-            // schema drops are encoded, the mint drops are encoded pre-mint),
-            // so each is canonicalized the same way as the set.
+            // 4689524191). Every drop path reports the REGISTRY spelling
+            // (decode-before-report, rounds 15-16), so the entries remove
+            // from the offered set directly. Re-decoding here corrupted the
+            // set: a registry identity that canonically decodes to a LIVE
+            // tool's name (`get--latest` → `get-latest`) removed the live
+            // tool, and a legitimate forced choice of it then failed the
+            // offered-set check and bailed the whole request (round-17
+            // review).
             for dropped in &omitted_tool_names {
-                let dropped_identity =
-                    try_from_api_tool_name(dropped).unwrap_or_else(|_| dropped.clone());
-                moonshot_offered_registry_names.remove(&dropped_identity);
+                moonshot_offered_registry_names.remove(dropped);
             }
             // The dedupe reports ride the same receipt but never shrink the
             // offered set: the FIRST survivor still owns the dropped entry's
@@ -2662,10 +2665,12 @@ impl DeepSeekClient {
             let capture_reasoning_details = api_provider == ApiProvider::Openrouter;
             let mut inline_reasoning_tags = InlineReasoningTagState::default();
             // Moonshot INBOUND resilience counter: response tool calls naming
-            // tools this request did not offer are passed through with their
-            // RAW wire name (per-tool unknown-tool errors); the count feeds
-            // ONE bounded warn at terminal handling instead of a per-chunk
-            // warn. Zero on every other provider.
+            // tools this request did not offer pass through with their
+            // CANONICAL decode (raw only for a non-canonical spelling — the
+            // round-10 owner-miss rule) and dispatch reports the standard
+            // per-tool unknown-tool errors; the count feeds ONE bounded warn
+            // at terminal handling instead of a per-chunk warn. Zero on
+            // every other provider.
             let mut moonshot_unowned_response_tools: usize = 0;
             let reasoning_stream_style = reasoning_stream_style_for_route(
                 api_provider,
@@ -2919,8 +2924,9 @@ impl DeepSeekClient {
 
             // ONE bounded per-stream diagnostic for Moonshot INBOUND
             // pass-throughs (contract-violating model output): the calls above
-            // already reached dispatch as raw-name blocks, so this only
-            // explains the unknown-tool errors the turn will carry.
+            // already reached dispatch with their canonical identity (raw
+            // only for a non-canonical spelling), so this only explains the
+            // unknown-tool errors the turn will carry.
             if moonshot_unowned_response_tools > 0 {
                 crate::logging::warn(format!(
                     "Moonshot stream contains {} tool call(s) naming tools this request did not offer; the block is carried with its canonical identity so dispatch resolves each like any other response name (an unresolved name reports the standard unknown-tool error)",
@@ -11684,6 +11690,46 @@ mod alias_thinking_detection_tests {
         .err()
         .expect("forcing a schema-dropped tool must refuse");
         assert!(error.to_string().contains("not offered"), "{error}");
+
+        // (e) A dropped sibling whose REGISTRY spelling canonically decodes
+        // to a LIVE tool's name must not shrink the offered set. The drop
+        // reports are already registry spellings (rounds 15-16); re-decoding
+        // `get--latest` here erased the live `get-latest` from the offered
+        // set, and a legitimate forced choice of the live tool then bailed
+        // the whole request (round-17 review).
+        let mut dropped_twin = digit_led_name_probe_tool("get--latest");
+        dropped_twin.input_schema = json!({
+            "anyOf": [
+                {"type": "object", "properties": {"value": {"type": "string"}}},
+                {"type": "string"}
+            ]
+        });
+        let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        request.reasoning_effort = Some("off".to_string());
+        request.tools = Some(vec![digit_led_name_probe_tool("get-latest"), dropped_twin]);
+        request.tool_choice = Some(json!({"type": "tool", "name": "get-latest"}));
+        let body = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("the dropped twin must not erase the live tool from the offered set");
+        assert_eq!(
+            body.omitted_tool_names,
+            vec!["get--latest".to_string()],
+            "the twin's drop report carries its own registry spelling"
+        );
+        assert_eq!(
+            body.body["tools"][0]["function"]["name"],
+            json!("get--latest"),
+            "the live tool ships"
+        );
+        assert_eq!(
+            body.body["tool_choice"]["function"]["name"],
+            json!("get--latest"),
+            "the forced choice of the live tool ships with the wire spelling"
+        );
     }
 
     /// The forced-choice refusal must enumerate every per-tool drop path —
@@ -13603,11 +13649,12 @@ mod image_block_wire_tests {
     /// relaxed schema (~146 branches, every `anyOf` node far under the
     /// 500-branch budget) exhausted the 1024-step cap and failed closed
     /// (round-5 review P2-1). The node memo records a completed verdict keyed
-    /// by the node's stable address — sound because the judgment is
-    /// path-independent (`$ref`s resolve absolutely) and recorded only after
-    /// the node's whole closure proved true — so every further branch that
-    /// reaches the shared subtree costs only its dispatch steps, while the
-    /// step cap still fails closed on runaway width.
+    /// by the node's stable address — sound because a cycle-clean proof is
+    /// stack-context-free (`$ref` hops push their own continuation frames
+    /// rather than inheriting context) and recorded only after the node's
+    /// whole closure proved true — so every further branch that reaches the
+    /// shared subtree costs only its dispatch steps, while the step cap
+    /// still fails closed on runaway width.
     #[test]
     fn moonshot_proof_memoizes_shared_nested_untyped_unions_within_the_budget() {
         let inner = json!({

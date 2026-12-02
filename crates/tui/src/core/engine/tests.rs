@@ -9817,7 +9817,12 @@ async fn moonshot_unclosed_tool_blocks_fail_closed_and_replay_raw_arguments() {
         }
         drop(rx);
         let error = malformed_error.expect("malformed tool result");
-        assert!(error.to_ascii_lowercase().contains("json"), "{error}");
+        assert!(
+            error.contains("malformed tool arguments from model")
+                && (error.contains("expected valid JSON")
+                    || error.contains("expected a JSON object")),
+            "the receipt names the malformed-arguments gate, not any json mention: {error}"
+        );
 
         let requests = mock.captured_requests();
         assert_eq!(requests.len(), 2);
@@ -9907,7 +9912,7 @@ async fn tool_started_is_emitted_exactly_once_for_normal_and_unclosed_stops() {
                 Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
                     completions += 1;
                     lifecycle.push("completed");
-                    assert!(result.is_ok(), "valid arguments must execute: {result:?}");
+                    assert_tool_executed(result, "valid arguments must execute");
                 }
                 Event::TurnComplete { status, error, .. } => {
                     assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
@@ -10886,7 +10891,7 @@ async fn real_chat_tool_execution_requires_terminal_proof() {
                 Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
                     completions += 1;
                     if expect_execution {
-                        assert!(result.is_ok(), "{label}: {result:?}");
+                        assert_tool_executed(result, label);
                     } else {
                         let error = result.expect_err("bare EOF must not execute");
                         assert!(
