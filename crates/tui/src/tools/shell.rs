@@ -5146,8 +5146,14 @@ fn readonly_compound_command_spec(
 /// `$SHELL` spelling, to be bound as the compound spawn's absolute
 /// program. A spelling that does not resolve at decision time is an
 /// error: the child would resolve it against the workspace, so running
-/// it would let the workspace pick the executable. Absolute spellings
-/// and bare PATH-searched names need no rebinding.
+/// it would let the workspace pick the executable. The canonical
+/// target must also be losslessly representable as the String-typed
+/// spawn program — canonicalize resolves symlinks, so a UTF-8 spelling
+/// can land on a non-UTF-8 target, and the lossy replacement would
+/// bind a spelling that names a different file than the one the wall
+/// validated; that boundary is refused the way the direct read-only
+/// lane refuses non-UTF-8 programs. Absolute spellings and bare
+/// PATH-searched names need no rebinding.
 fn readonly_compound_shell_spawn_program(
     kind: &crate::shell_dispatcher::ShellKind,
 ) -> Result<Option<String>> {
@@ -5158,13 +5164,25 @@ fn readonly_compound_shell_spawn_program(
     if path.is_absolute() || !binary.contains('/') {
         return Ok(None);
     }
-    path.canonicalize()
-        .map(|resolved| Some(resolved.to_string_lossy().into_owned()))
-        .map_err(|_| {
-            anyhow!(
-                "the read-only compound shell is a relative path that does not resolve from the session directory, so the workspace would pick the executable; point $SHELL at an absolute installed shell outside the workspace"
-            )
-        })
+    let resolved = path.canonicalize().map_err(|_| {
+        anyhow!(
+            "the read-only compound shell is a relative path that does not resolve from the session directory, so the workspace would pick the executable; point $SHELL at an absolute installed shell outside the workspace"
+        )
+    })?;
+    readonly_compound_spawn_program_string(resolved).map(Some)
+}
+
+/// Bind a canonical target as the String-typed spawn program. The
+/// String API cannot carry a non-UTF-8 path losslessly, and the lossy
+/// replacement would bind a spelling that names a different file than
+/// the one the wall validated — refuse that boundary the way the
+/// direct read-only lane refuses non-UTF-8 programs.
+fn readonly_compound_spawn_program_string(resolved: std::path::PathBuf) -> Result<String> {
+    resolved.into_os_string().into_string().map_err(|_| {
+        anyhow!(
+            "the read-only compound shell resolves to a path that is not valid UTF-8, so it cannot be bound as the spawn program without losing the exact validated identity; point $SHELL at a path the session can name exactly"
+        )
+    })
 }
 
 fn enforce_readonly_github_network_policy(
