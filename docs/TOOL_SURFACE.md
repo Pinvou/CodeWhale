@@ -44,10 +44,10 @@ The direct schemas deliberately stay small:
 | `todo_write` | complete replacement list of `{content, status}` items | Keep optional, agent-owned progress notes for genuinely multi-step work. |
 | `tool_search` | `query`, optional matching controls | Discover policy-allowed deferred tools and add selected schemas to this conversation's toolbox. |
 
-Mode is an authority decision, not a synonym system. Plan, Work, and Operate
-use the same primitive identities. Plan centrally refuses `write`, `edit`, and
-`bash`; Work and Operate still pass those calls through approval, sandbox,
-trusted-path, repository-law, and managed-policy gates. Full Access changes
+Tools keep their names across modes. Plan omits shell tools such as `bash` from
+model requests and tool search, and refuses shell calls and file mutations.
+Work and Operate route those calls through approval, sandbox, trusted-path,
+repository-law, and managed-policy gates. Full Access changes
 ordinary approval behavior but does not bypass hard safety or repository law.
 
 `update_plan` remains registered only for saved-artifact compatibility and is
@@ -201,8 +201,7 @@ the separate route and permission receipts for those facts.
 
 Modes and permission postures are separate controls:
 
-- **Plan** keeps the stable primitive vocabulary but centrally refuses shell
-  execution and file mutation.
+- **Plan** hides shell tools and refuses shell execution and file mutation.
 - **Work** is ordinary interactive execution.
 - **Operate** uses the same direct-tool authority as Work while preferring Fleet
   workers for independent, parallel, isolated, background, or long-running work.

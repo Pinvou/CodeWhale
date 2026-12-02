@@ -13880,7 +13880,10 @@ async fn measure_production_mode_tool_catalogs() -> serde_json::Value {
         mode_metrics.insert(
             mode_name.to_string(),
             serde_json::json!({
-                "full": tool_catalog_surface_metrics(&build.surface.catalog),
+                "full": tool_catalog_surface_metrics(&super::tool_catalog::mode_visible_catalog(
+                    &build.surface.catalog,
+                    mode,
+                )),
                 "active": tool_catalog_surface_metrics(&active),
             }),
         );
@@ -13911,7 +13914,6 @@ async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
     let payload = measure_production_mode_tool_catalogs().await;
     let expected_active = HashSet::from([
         "agent",
-        "bash",
         "edit",
         "read",
         "todo_write",
@@ -13925,7 +13927,6 @@ async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
             "read",
             "write",
             "edit",
-            "bash",
             "agent",
             "tool_search",
             "create_goal",
@@ -13937,21 +13938,25 @@ async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
         for hidden in ["File", "Bash", "read_file", "write_file", "edit_file"] {
             assert!(!full.contains(hidden), "{mode} must hide {hidden}");
         }
+        let mut expected_mode_active = expected_active.clone();
+        if mode != "plan" {
+            expected_mode_active.insert("bash");
+        }
         assert_eq!(
             metric_tool_names(&payload, mode, "active"),
-            expected_active,
-            "{mode} must keep the same Pi-small request head"
+            expected_mode_active,
+            "{mode} must expose the expected Pi-small request head"
         );
     }
 
     let plan = metric_tool_names(&payload, "plan", "full");
-    for forbidden in ["Run", "fim_edit", "verify"] {
+    for forbidden in ["bash", "Run", "fim_edit", "verify"] {
         assert!(!plan.contains(forbidden), "Plan must exclude {forbidden}");
     }
 
     for mode in ["act", "operate"] {
         let full = metric_tool_names(&payload, mode, "full");
-        for required in ["Run", "verify", "fim_edit"] {
+        for required in ["bash", "Run", "verify", "fim_edit"] {
             assert!(full.contains(required), "{mode} must include {required}");
         }
     }
