@@ -131,6 +131,7 @@ fn run_git_bounded(cwd: Option<&Path>, args: &[&str]) -> Option<(ExitStatus, Vec
     command.args(args);
 
     let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -340,6 +341,20 @@ mod tests {
             Some(AppAction::OpenExternalUrl { url, .. }) => url,
             other => panic!("expected external URL action, got {other:?}"),
         }
+    }
+
+    /// Source pin: the bounded spawn must keep stdin null. The base sync
+    /// path (`Command::output()`) defaulted stdin to null; the explicit
+    /// builder would otherwise inherit the TUI's stdin, so a PATH shim
+    /// (the threat this budget's doc names) could consume raw terminal
+    /// input during the `config`/`symbolic-ref` reads.
+    #[test]
+    fn bounded_git_read_keeps_null_stdin() {
+        let src = include_str!("remote_env.rs");
+        assert!(
+            src.contains(".stdin(Stdio::null())"),
+            "run_git_bounded must keep the null stdin of the sync output() path"
+        );
     }
 
     #[test]
