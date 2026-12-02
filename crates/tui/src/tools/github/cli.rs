@@ -42,6 +42,15 @@ fn gh_bin() -> String {
     DEFAULT_GH.to_string()
 }
 
+/// Whether a `CODEWHALE_GH_BIN` override names a filesystem path rather than
+/// a bare command name resolved via PATH. Windows-style backslash separators
+/// count as path-shaped only on Windows, so Unix semantics are untouched
+/// (a backslash is a legal, if unusual, filename character there).
+#[must_use]
+fn gh_override_looks_like_path(bin: &str) -> bool {
+    bin.contains('/') || (cfg!(windows) && bin.contains('\\'))
+}
+
 pub(super) async fn run_gh_text(context: &ToolContext, args: &[&str]) -> Result<String, ToolError> {
     let bin = gh_bin();
     // `run_bounded_child` reports spawn failures generically; resolve the
@@ -52,7 +61,7 @@ pub(super) async fn run_gh_text(context: &ToolContext, args: &[&str]) -> Result<
     // spawn itself would fail with ENOENT anyway); a path that exists but
     // cannot be spawned (a directory, a non-executable file) surfaces the
     // real spawn error instead of install advice that would not fix it.
-    if bin.contains('/') && !std::path::Path::new(&bin).exists() {
+    if gh_override_looks_like_path(&bin) && !std::path::Path::new(&bin).exists() {
         return Err(ToolError::not_available(
             "gh CLI not found; install it or set CODEWHALE_GH_BIN (legacy: DEEPSEEK_GH_BIN)",
         ));
@@ -105,4 +114,25 @@ pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String
     )
     .await?;
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gh_override_looks_like_path;
+
+    #[test]
+    fn slash_paths_classify_as_paths() {
+        assert!(gh_override_looks_like_path("/usr/bin/missing-gh"));
+        assert!(gh_override_looks_like_path("relative/dir/gh"));
+        assert!(!gh_override_looks_like_path("gh"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backslash_paths_classify_as_paths_on_windows() {
+        assert!(gh_override_looks_like_path(
+            "C:\\Program Files\\GitHub CLI\\gh.exe"
+        ));
+        assert!(gh_override_looks_like_path("relative\\dir\\gh.exe"));
+    }
 }
