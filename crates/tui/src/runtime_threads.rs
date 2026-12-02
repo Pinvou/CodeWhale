@@ -1756,6 +1756,11 @@ impl RuntimeThreadStore {
         let _turn_mutation = self.turn_mutation.lock();
         self.routed_usage_staged.lock().remove(turn_id);
         self.settled_pending.lock().remove(turn_id);
+        // The settled marker of a removed turn is dead state; clearing it
+        // here keeps the per-process set bounded by live turns (and a stale
+        // marker could never matter — turn ids are unique — but the set
+        // would otherwise grow for the process lifetime).
+        self.settled_turns.lock().remove(turn_id);
         remove_file_if_exists(&self.turn_path(turn_id)?)
     }
 
