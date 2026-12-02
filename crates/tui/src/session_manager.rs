@@ -1162,9 +1162,13 @@ impl SessionManager {
     /// CodeWhale processes against one store; a process-local mutex
     /// serialized the former but not the latter. The lock is advisory and
     /// keyed on the (normalized) directory, so it releases on process
-    /// death without a stale marker, and holding it across selection
-    /// through deletion costs no more than the in-process gate it
-    /// replaces. The file's name keeps it outside every store scan: only
+    /// death without a stale marker. In-process, holding it across
+    /// selection through deletion costs no more than the gate it replaces;
+    /// across processes the `write()` acquisition blocks without a timeout,
+    /// so a peer holding the gate delays the local caller (including the
+    /// UI/HTTP threads that call archive) until the peer exits or releases
+    /// — a wait, not a deadlock: gate holders only do local file I/O. The
+    /// file's name keeps it outside every store scan: only
     /// `.json` documents list, and only per-session subdirectories
     /// reclaim. Callers hold the returned lock's `write()` guard across
     /// their whole selection/persistence span; an acquisition error
