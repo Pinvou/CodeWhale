@@ -145,6 +145,12 @@ def trace(prompt="Do the task", system_prompt="Use evidence"):
 
 
 class HarnessTests(unittest.IsolatedAsyncioTestCase):
+    def test_rollout_budget_literal_is_pinned(self):
+        # The hung-call tests patch this module global, so they pin the
+        # mechanism but not the value; pin the audited 30-minute per-call
+        # budget itself (PR #154 limits review).
+        self.assertEqual(harness_module.ROLLOUT_TIMEOUT_SECS, 1_800)
+
     async def test_preinstalled_candidate_requires_exact_version(self):
         config = CodewhaleHarnessConfig(
             version="0.9.1", binary_path="/candidate/codewhale"
