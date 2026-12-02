@@ -844,6 +844,18 @@ const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
 thread_local! {
     static STRICT_GATE_MEMO: std::cell::RefCell<std::collections::HashMap<String, StrictGateMemoEntry>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    // Round 41 (fresh r10 review): the digest's SipHash key, drawn once
+    // per thread. `DefaultHasher::new()` seeds the FIXED constants
+    // (0, 0) — only `RandomState` randomizes — so the old
+    // "process-randomly keyed" claim was false and identical inputs
+    // hashed identical digests in every process, letting a hostile
+    // catalog grind a birthday collision offline against a known
+    // verdict. The memo table below is thread-local, so one
+    // `RandomState` per thread keeps every key stable for the table's
+    // whole lifetime.
+    static STRICT_GATE_MEMO_HASH_STATE:
+        std::cell::RefCell<std::collections::hash_map::RandomState> =
+        std::cell::RefCell::new(std::collections::hash_map::RandomState::new());
 }
 
 fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
@@ -851,17 +863,20 @@ fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
 }
 
 /// Round 40 (fresh r9 review): the memo key is a fixed-width DIGEST —
-/// SipHash (process-randomly keyed, like every `DefaultHasher` here)
-/// over the serialized schema bytes plus the byte length — instead of
-/// the raw serialized bytes, so a memoized key costs ~24 bytes instead
-/// of the schema's full size and the eligibility cap above bounds
-/// entries, not keys. Digest collisions apply a wrong verdict; at 64
-/// keyed bits with a ≤ 256-entry table and a per-process key the
-/// birthday odds are ~2⁻⁵⁷ — the same order of trust the pointer-keyed
-/// defect-walk memo already extends.
+/// SipHash over the serialized schema bytes plus the byte length —
+/// instead of the raw serialized bytes, so a memoized key costs ~24
+/// bytes instead of the schema's full size and the eligibility cap
+/// above bounds entries, not keys. Digest collisions apply a wrong
+/// verdict; at 64 keyed bits with a ≤ 256-entry table and a
+/// process-random key (round 41) the birthday odds are ~2⁻⁵⁷ — the
+/// same order of trust the pointer-keyed defect-walk memo already
+/// extends.
 fn strict_gate_memo_key(serialized: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = STRICT_GATE_MEMO_HASH_STATE.with(|state| {
+        let state = &*state.borrow();
+        state.build_hasher()
+    });
     serialized.hash(&mut hasher);
     format!("{}:{}", hasher.finish(), serialized.len())
 }
@@ -1158,6 +1173,12 @@ pub fn sanitize_for_strict(schema: &mut Value) -> Vec<String> {
 /// its bare URL are restored as a plain code span and an auto-link so the
 /// public doc lint stays green.
 pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
+    // Round 41 (fresh r10 review): collect the ROOT compositions'
+    // demanded `required` names BEFORE any pass mutates the document —
+    // the flattening fallback strips the compositions, and the drop's
+    // sibling-level `required` read cannot see a name demanded through a
+    // multi-branch `allOf:[{required:["x"]}, ...]`.
+    let root_demanded = root_composition_demanded_names(parameters);
     // Round 33 (fresh r6 review): the rehearsal is gated on document
     // bytes, mirroring the Kimi lane's MFJS byte cap. The defect walk is
     // call-capped but its per-proof work scales with member BYTES (deep
@@ -1201,7 +1222,7 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
         } else {
             let dependent_note = drop_dependent_keywords(parameters);
             sanitize(parameters);
-            let dead_union_note = xai_dead_oneof_note(parameters);
+            let dead_union_note = xai_dead_oneof_note(parameters, &root_demanded);
             return match (dependent_note, dead_union_note) {
                 (Some(mut left), Some(right)) => {
                     left.push(' ');
@@ -1214,7 +1235,7 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
         }
     }
     let responses_note = sanitize_for_responses(parameters);
-    let dead_union_note = xai_dead_oneof_note(parameters);
+    let dead_union_note = xai_dead_oneof_note(parameters, &root_demanded);
     match (responses_note, dead_union_note) {
         (Some(mut left), Some(right)) => {
             left.push(' ');
@@ -1229,10 +1250,11 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
 /// Round 40: run the dead-`oneOf` optional-property drop over an
 /// xAI-bound parameters object and render its removal note (None when
 /// nothing dropped). Mirrors the strict lane's disclosed optional-
-/// removal note style.
-fn xai_dead_oneof_note(parameters: &mut Value) -> Option<String> {
+/// removal note style. `demanded` carries the ROOT compositions'
+/// `required` names read before the flatten strips them (round 41).
+fn xai_dead_oneof_note(parameters: &mut Value, demanded: &[String]) -> Option<String> {
     let mut dropped = Vec::new();
-    xai_drop_dead_nested_oneofs(parameters, &mut dropped, 0);
+    xai_drop_dead_nested_oneofs(parameters, &mut dropped, 0, demanded);
     if dropped.is_empty() {
         return None;
     }
@@ -1245,6 +1267,34 @@ fn xai_dead_oneof_note(parameters: &mut Value) -> Option<String> {
         "xAI strict shaping: these optional parameters were removed because their \
          oneOf alternatives provably overlap (exactly-one admits nothing): {names}."
     ))
+}
+
+/// The `required` names the ROOT-level composition branches demand —
+/// collected BEFORE any pass mutates the document (round 41, fresh r10
+/// review): the flattening fallback strips the compositions, and the
+/// drop's sibling-level `required` read could not see a name demanded
+/// through a multi-branch `allOf:[{required:["x"]}, ...]`, so the
+/// demanded property dropped while the group note still advertised it.
+fn root_composition_demanded_names(parameters: &Value) -> Vec<String> {
+    let Some(obj) = parameters.as_object() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for key in ["oneOf", "anyOf", "allOf"] {
+        for branch in obj.get(key).and_then(Value::as_array).into_iter().flatten() {
+            for name in branch
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = name.as_str() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Single-computation carrier for the defect walk. The R3 recursion and
@@ -2172,7 +2222,29 @@ fn oneof_branches_provably_overlap(branches: &[Value]) -> bool {
 /// whole tool is callable by nothing there and the honest refusal is
 /// a lane-level decision this pass does not make (disclosed residual).
 /// Literal-data positions are skipped per the module convention.
-fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, depth: usize) {
+///
+/// Round 41 (fresh r10 review, live-proven): the drop fires only in
+/// `properties` maps — a dead union under `items`/`additionalProperties`
+/// ships verbatim (callable-by-nothing availability, no widening;
+/// disclosed residual) — and it inherits the round-33 prune ban's
+/// reasoning: beneath `not`/`if`/`then`/`else` emptiness INVERTS, so
+/// the walk does not descend into them (dropping `legacy` from
+/// `not:{properties:{legacy:<dead>}}` turned "objects that carry
+/// legacy" into a shape matching nothing), and an object carrying any
+/// same-instance applicator keeps its properties map intact (its
+/// branches can demand a dropped name through their own `required`).
+/// `demanded` carries the ROOT compositions' `required` names, read
+/// before the flattening fallback strips the compositions — a
+/// multi-branch `allOf:[{required:["x"]}, ...]` vanishes at the root
+/// with only the group note left behind, and the drop used to remove
+/// the very name that note advertises (now undeclared and
+/// admit-anything: widening).
+fn xai_drop_dead_nested_oneofs(
+    schema: &mut Value,
+    dropped: &mut Vec<String>,
+    depth: usize,
+    demanded: &[String],
+) {
     const XAI_DEAD_ONEOF_WALK_MAX_DEPTH: usize = 64;
     if depth > XAI_DEAD_ONEOF_WALK_MAX_DEPTH {
         return;
@@ -2180,12 +2252,12 @@ fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, de
     let Some(obj) = schema.as_object_mut() else {
         if let Value::Array(items) = schema {
             for item in items {
-                xai_drop_dead_nested_oneofs(item, dropped, depth + 1);
+                xai_drop_dead_nested_oneofs(item, dropped, depth + 1, demanded);
             }
         }
         return;
     };
-    let required: std::collections::BTreeSet<String> = obj
+    let mut required: std::collections::BTreeSet<String> = obj
         .get("required")
         .and_then(Value::as_array)
         .map(|names| {
@@ -2195,6 +2267,25 @@ fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, de
                 .collect()
         })
         .unwrap_or_default();
+    // The root compositions' demanded names (round 41): the flattening
+    // fallback strips the compositions before this walk runs, so their
+    // `required` groups survive only in the note — thread them into the
+    // sibling-level demand set at the depth they were read from.
+    if depth == 0 {
+        required.extend(demanded.iter().cloned());
+    }
+    // Round 41 (live-proven): a same-instance applicator can demand a
+    // dropped name through a branch's own `required`
+    // (`allOf:[{required:["x"]}, ...]` beside `properties.x`), and the
+    // sibling-level read alone cannot see it. An object carrying any of
+    // these keys keeps its properties map intact — availability only;
+    // the lane-level callable-by-nothing refusal still speaks.
+    let has_same_instance_applicator = obj.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "allOf" | "anyOf" | "oneOf" | "not" | "if" | "then" | "else"
+        )
+    });
     if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
         let mut dead_names = Vec::new();
         for (name, property_schema) in properties.iter_mut() {
@@ -2203,10 +2294,13 @@ fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, de
                 .and_then(|property_obj| property_obj.get("oneOf"))
                 .and_then(Value::as_array)
                 .is_some_and(|branches| oneof_branches_provably_overlap(branches));
-            if carries_dead_oneof && !required.contains(name.as_str()) {
+            if carries_dead_oneof
+                && !required.contains(name.as_str())
+                && !has_same_instance_applicator
+            {
                 dead_names.push(name.clone());
             } else {
-                xai_drop_dead_nested_oneofs(property_schema, dropped, depth + 1);
+                xai_drop_dead_nested_oneofs(property_schema, dropped, depth + 1, demanded);
             }
         }
         for name in &dead_names {
@@ -2214,13 +2308,14 @@ fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, de
             dropped.push(name.clone());
         }
     }
+    // Round 41 (live-proven): `not`/`if`/`then`/`else` leave the descent
+    // list — emptiness inverts beneath them, and a drop under `then`
+    // silently deleted a conditional constraint. `items`/
+    // `additionalProperties` stay (a nested object's optional removal is
+    // the same disclosed widening as at the root).
     for key in [
         "items",
         "additionalProperties",
-        "not",
-        "if",
-        "then",
-        "else",
         "anyOf",
         "oneOf",
         "allOf",
@@ -2231,11 +2326,11 @@ fn xai_drop_dead_nested_oneofs(schema: &mut Value, dropped: &mut Vec<String>, de
             if key == "anyOf" || key == "oneOf" || key == "allOf" {
                 if let Value::Array(items) = child {
                     for item in items {
-                        xai_drop_dead_nested_oneofs(item, dropped, depth + 1);
+                        xai_drop_dead_nested_oneofs(item, dropped, depth + 1, demanded);
                     }
                 }
             } else {
-                xai_drop_dead_nested_oneofs(child, dropped, depth + 1);
+                xai_drop_dead_nested_oneofs(child, dropped, depth + 1, demanded);
             }
         }
     }
@@ -4455,15 +4550,25 @@ fn collapse_nullable_unions(schema: &mut Value) {
             obj.remove(key);
             if let Value::Object(non_obj) = survivor {
                 for (k, v) in non_obj {
-                    if k != "type" || v != "null" {
+                    // Round 41 (fresh r10 review): the survivor's own
+                    // `nullable` marker is BRANCH-INTERNAL — it scopes only
+                    // the branch's instances, not the merged node's, and
+                    // carrying a `nullable: false` over let the merged
+                    // shape refuse the very null the union's `{type:null}`
+                    // branch admits (`{anyOf:[{type:null},
+                    // {type:string,nullable:false}]}` dropped every null
+                    // call silently). The marker never crosses the merge;
+                    // the instance-level spelling below decides.
+                    if (k != "type" || v != "null") && k != "nullable" {
                         obj.insert(k, v);
                     }
                 }
             }
-            // Round 31: an authored `nullable: false` refuses the very
-            // null this branch carries — the union's admitted language
-            // was parent ∧ survivor ∧ ¬null, and the merged shape keeps
-            // that refusal instead of being clobbered open here.
+            // Round 31: a PARENT-authored `nullable: false` refuses the
+            // very null this branch carries — the union's admitted
+            // language was parent ∧ survivor ∧ ¬null, and the merged
+            // shape keeps that refusal instead of being clobbered open
+            // here.
             if obj.get("nullable") != Some(&Value::Bool(false)) {
                 obj.insert("nullable".into(), Value::Bool(true));
             }
@@ -4555,7 +4660,20 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     let pairing = incoming_live
         && match key {
             "items" => obj.contains_key("prefixItems") || obj.contains_key("additionalItems"),
-            "prefixItems" | "additionalItems" => obj.contains_key("items"),
+            // Round 41 (fresh r10 review): a BARE `additionalItems` (no
+            // `items`) applies from position 0 in the only dialect where
+            // both spellings are live (2019-09), so either position
+            // family merging into a node carrying another re-partitions
+            // the governed positions — `{additionalItems:false}` beside
+            // `prefixItems:[...]` authored only `[]` valid and the merge
+            // admitted `["x"]`. The draft-7/2020-12 lanes keep the
+            // over-collision (one of the pair is inert there): the
+            // conservative direction.
+            "prefixItems" | "additionalItems" => {
+                obj.contains_key("items")
+                    || obj.contains_key("prefixItems")
+                    || obj.contains_key("additionalItems")
+            }
             "contains" => obj.contains_key("minContains") || obj.contains_key("maxContains"),
             "minContains" | "maxContains" => obj.contains_key("contains"),
             "if" => obj.contains_key("then") || obj.contains_key("else"),
@@ -4850,21 +4968,21 @@ fn parent_pinned_members_survive(parent: &Map<String, Value>, survivor: &Value) 
         // strings, numbers, arrays, and objects, and never bind a null —
         // refusing on those broke the lossless count-free-`contains`
         // keep-side the r35 pins freeze.
-        const SURVIVOR_NULL_SUBSCHEMA_KEYS: &[&str] = &[
-            "allOf",
-            "oneOf",
-            "anyOf",
-            "not",
-            "if",
-            "then",
-            "else",
-            "$ref",
-            "$id",
-            "$dynamicRef",
-        ];
-        if survivor_obj
-            .keys()
-            .any(|key| SURVIVOR_NULL_SUBSCHEMA_KEYS.contains(&key.as_str()))
+        const SURVIVOR_NULL_SUBSCHEMA_KEYS: &[&str] =
+            &["allOf", "oneOf", "anyOf", "not", "$ref", "$dynamicRef"];
+        // Round 41 (fresh r10 review): `$id` left the list — it is a pure
+        // identifier (2020-12 §8.2.1) and cannot bind a null, so its old
+        // arm refused otherwise-lossless merges. A conditional binds null
+        // only when BOTH halves are present: a bare `if` (no `then`/
+        // `else`) and bare `then`/`else` (no `if`) are no-ops (2020-12
+        // §7.4 / draft-7 §6.6.1) and merge losslessly with the `nullable`
+        // marker this collapse ships; a real conditional still refuses.
+        let conditional_binds_null = survivor_obj.contains_key("if")
+            && (survivor_obj.contains_key("then") || survivor_obj.contains_key("else"));
+        if conditional_binds_null
+            || survivor_obj
+                .keys()
+                .any(|key| SURVIVOR_NULL_SUBSCHEMA_KEYS.contains(&key.as_str()))
         {
             return false;
         }
@@ -5340,10 +5458,14 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     // the seconds the old figure implied; no aggregate match-work budget
     // is added on that evidence. What the screen remains load-bearing
     // for is NFA PROGRAM SIZE (memory) and COMPILE cost — 11-15 ms
-    // measured for the hostile shapes, past the regex crate's
-    // `size_limit`, which bounds the lazy DFA cache but not the NFA the
-    // matcher simulates (probed: the hostile compile still succeeded at a
-    // 256 KiB size limit). The screen multiplies every `{n,m}` upper
+    // measured for the hostile shapes, past the regex crate's default
+    // 10 MB NFA `size_limit`. (Round 41 truth-up, fresh r10 review:
+    // this paragraph used to claim the limit "bounds the lazy DFA cache
+    // but not the NFA the matcher simulates" — wrong for regex 1.13.2,
+    // whose `nfa_size_limit` bounds the NFA BUILD; the r33 probe's
+    // hostile compile succeeded under a 256 KiB limit because that
+    // shape's NFA happened to fit it, not because the limit skips the
+    // NFA.) The screen multiplies every `{n,m}` upper
     // bound it can read cheaply from the source; past the bound the judge
     // abstains — the pattern still ships and binds on the wire, the same
     // line the ECMA-only spellings draw, and nothing that ships changes.
@@ -5399,11 +5521,12 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
         }
         index += 1;
     }
-    // No `RegexBuilder::size_limit` here: probed on this toolchain, it
-    // bounds the NFA compile and REJECTED a 4,000-literal flat
-    // alternation (~4 KB source) while the hostile nested bounded repeat
-    // slipped through it — the wrong bound in the wrong place. The
-    // expansion screen above is the cost bound. Round 31: the budget
+    // No explicit `RegexBuilder::size_limit` here — the crate's own
+    // default 10 MB NFA limit remains the backstop (round 41 truth-up:
+    // an explicit small limit probed on this toolchain rejected a
+    // 4,000-literal flat alternation while the hostile nested bounded
+    // repeat stayed under the default, which is why the screen, not the
+    // limit, is the deterministic cost bound). Round 31: the budget
     // tick sits HERE, behind the cap and every screen — a source that
     // can never reach a verdict no longer spends the pool.
     let budget_left = PATTERN_COMPILES_THIS_TOOL.with(|counter| {
@@ -5736,7 +5859,13 @@ fn has_stacked_quantifier(pattern: &str) -> bool {
             // that is the backspace CLASS on both dialects (ECMA
             // ClassEscape `b` = U+0008; the regex crate agrees) and
             // legal-plus-identical on both sides. Class content sets no
-            // adjacency.
+            // adjacency. Round 41 truth note (fresh r10 review): this is
+            // mechanism-level honesty, not family admission — the raw
+            // drift screen's context-blind `\b` arm still abstains every
+            // `\b`-bearing source (its real divergence case is the
+            // Unicode word boundary OUTSIDE classes; the identical
+            // in-class backspace rides along), so `[\b]*` keeps
+            // abstaining end-to-end.
             if !in_class {
                 if bytes.get(index + 1) == Some(&b'b') || bytes.get(index + 1) == Some(&b'B') {
                     after = Adjacency::Assertion;
@@ -8541,32 +8670,115 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         .filter_map(Value::as_f64)
         .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
         .collect();
-    let lower = match (
-        edge(a, "minimum", "exclusiveMinimum", i128::max, f64::max).and_then(|e| e.exact),
-        edge(b, "minimum", "exclusiveMinimum", i128::max, f64::max).and_then(|e| e.exact),
-    ) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+    // Round 41 (fresh r10 review, live-proven): the joint scan read the
+    // edges' exact values but DISCARDED their `inclusive` flags, so an
+    // exclusive boundary was scanned as a candidate witness —
+    // `{type:"integer", exclusiveMinimum:5, maximum:8, anyOf:[{minimum:5,
+    // maximum:9, multipleOf:5}, ...]}` scanned point 5, found the
+    // multiple of 5 the node itself forbids, certified the pair
+    // satisfiable, and shipped `strict: true` callable by nothing (the
+    // exclusiveMaximum mirror died identically). Each edge now tightens
+    // by its own inclusivity (the ±1 the bare-window pass has always
+    // applied) before the joint window forms, and the emptied window IS
+    // the crossing.
+    //
+    // Round 41 (live-proven): the scan also had no `lower <= upper`
+    // guard — a NEGATIVE joint span passed `span < WINDOW_SCAN_SPAN`,
+    // and the point walk tests each point BEFORE the `point == upper`
+    // break, so it walked the integer line past `upper` hunting a
+    // multiple; with a huge `multipleOf` the fast path proved every
+    // walked point a non-multiple and the per-request preparation
+    // wedged (probed: > 8 minutes of walking), while the crossing arms
+    // that would have refused the pair never got to speak. A tightened
+    // joint window that is empty crosses here.
+    //
+    // The scan stays an INTEGER scan: a real-valued window holds
+    // fractions between the points (`[1, 2] x 0.01` admits 1.28
+    // exactly), so it runs only when a side forces integers or the
+    // tightened window holds the single point; a number-typed pair
+    // keeps the crossing arms' read.
+    let integer_scan_sound_for = |obj: &Map<String, Value>| match obj.get("type") {
+        Some(Value::String(spelling)) => spelling == "integer",
+        Some(Value::Array(spellings)) => {
+            spellings.len() == 1 && spellings[0].as_str().is_some_and(|s| s == "integer")
+        }
+        _ => false,
     };
-    let upper = match (
-        edge(a, "maximum", "exclusiveMaximum", i128::min, f64::min).and_then(|e| e.exact),
-        edge(b, "maximum", "exclusiveMaximum", i128::min, f64::min).and_then(|e| e.exact),
-    ) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+    // The joint of both sides' exact edges: the stricter value wins; at
+    // a tie the exclusive spelling is the stricter one (the value must
+    // clear it, not merely reach it). A side whose edge carries no
+    // exact value contributes nothing, as the raw joins always did.
+    let joint_edge = |edges: [Option<WindowEdge>; 2], larger_wins: bool| -> Option<(i128, bool)> {
+        let mut joined: Option<(i128, bool)> = None;
+        for edge in edges.into_iter().flatten() {
+            let Some(exact) = edge.exact else {
+                continue;
+            };
+            joined = Some(match joined {
+                None => (exact, edge.inclusive),
+                Some((previous, previous_inclusive)) => {
+                    if exact == previous {
+                        (exact, previous_inclusive && edge.inclusive)
+                    } else if (exact > previous) == larger_wins {
+                        (exact, edge.inclusive)
+                    } else {
+                        (previous, previous_inclusive)
+                    }
+                }
+            });
+        }
+        joined
     };
     if !multiples.is_empty()
-        && let (Some(lower), Some(upper)) = (lower, upper)
-        && upper
-            .checked_sub(lower)
-            .is_some_and(|span| span < WINDOW_SCAN_SPAN)
-        && window_admits_all_wire_multiples(lower, upper, &multiples) == Some(false)
+        && let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) = (
+            joint_edge(
+                [
+                    edge(a, "minimum", "exclusiveMinimum", i128::max, f64::max),
+                    edge(b, "minimum", "exclusiveMinimum", i128::max, f64::max),
+                ],
+                true,
+            ),
+            joint_edge(
+                [
+                    edge(a, "maximum", "exclusiveMaximum", i128::min, f64::min),
+                    edge(b, "maximum", "exclusiveMaximum", i128::min, f64::min),
+                ],
+                false,
+            ),
+        )
     {
-        return true;
+        // Tighten each edge by its own inclusivity. An overflow at the
+        // i128 boundary skips the scan — the crossing arms below keep
+        // speaking.
+        let scan_lower = if lower_inclusive {
+            Some(lower)
+        } else {
+            lower.checked_add(1)
+        };
+        let scan_upper = if upper_inclusive {
+            Some(upper)
+        } else {
+            upper.checked_sub(1)
+        };
+        match (scan_lower, scan_upper) {
+            (Some(lower), Some(upper)) if lower <= upper => {
+                let integer_scan_sound =
+                    lower == upper || integer_scan_sound_for(a) || integer_scan_sound_for(b);
+                if integer_scan_sound
+                    && upper
+                        .checked_sub(lower)
+                        .is_some_and(|span| span < WINDOW_SCAN_SPAN)
+                    && window_admits_all_wire_multiples(lower, upper, &multiples) == Some(false)
+                {
+                    return true;
+                }
+            }
+            // The tightened joint window is empty (or the span was
+            // negative all along): no numeric instance satisfies both
+            // sides — the honest crossing.
+            (Some(_), Some(_)) => return true,
+            _ => {}
+        }
     }
 
     let (Some(a_lower), Some(b_upper)) = (
@@ -9427,19 +9639,28 @@ fn strip_unsupported_strict_keywords(obj: &mut Map<String, Value>) -> usize {
     // (`exclusiveMinimum: 5`, the bound key dropped); `true` without a
     // bound keeps dropping (draft-4 ignores it too), and `false` is the
     // inclusive default — also a plain drop.
+    //
+    // Round 41 (fresh r10 review): "beside its numeric bound" is now the
+    // code, not just the comment — the conversion used to take ANY bound
+    // value, so `{"minimum": {"x": 1}, "exclusiveMinimum": true}`
+    // manufactured `exclusiveMinimum: {"x": 1}` where the pre-round-40
+    // drop removed the boolean and left the junk bound for the gate's
+    // junk-bound arm. A non-numeric bound drops the boolean alone again.
     for (exclusive_key, bound_key) in [
         ("exclusiveMinimum", "minimum"),
         ("exclusiveMaximum", "maximum"),
     ] {
         match obj.get(exclusive_key) {
-            Some(Value::Bool(true)) => {
-                if let Some(bound) = obj.get(bound_key).cloned() {
+            Some(Value::Bool(true)) => match obj.get(bound_key) {
+                Some(bound) if bound.is_number() => {
+                    let bound = bound.clone();
                     obj.remove(bound_key);
                     obj.insert(exclusive_key.to_string(), bound);
-                } else {
+                }
+                _ => {
                     obj.remove(exclusive_key);
                 }
-            }
+            },
             Some(Value::Bool(false)) => {
                 obj.remove(exclusive_key);
             }
@@ -9558,7 +9779,12 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
     // notes beside the call sites disclose the exactly-one cost; the
     // per-key first-wins loss rides the same disclosure, and
     // round 35's fresh review flagged the old "per-branch contracts
-    // survive" sentence as overstating exactly this). The round-33 constraining-literal
+    // survive" sentence as overstating exactly this. Round 41 truth-up
+    // (fresh r10 review): "rides the same disclosure" names the group
+    // labels only — the note channel does NOT name a property whose
+    // differing schema the first-wins merge discarded; that residual is
+    // bounded by the winner's schema shipping verbatim and the
+    // exactly-one note still firing). The round-33 constraining-literal
     // collisions live in the collapse, where they belong (verified
     // closed by the round-7 matrix); a branch property carrying one
     // lands in the root map still constraining. Keys the root already
@@ -9952,8 +10178,19 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
         // line for the xAI R1). The root sibling's value wins (the
         // use-site override), the same direction the insert takes for
         // keys the definition does not carry.
-        const ROOT_REF_ANNOTATION_KEYS: &[&str] =
-            &["description", "$comment", "title", "examples", "example"];
+        const ROOT_REF_ANNOTATION_KEYS: &[&str] = &[
+            "description",
+            "$comment",
+            "title",
+            "examples",
+            "example",
+            // Round 41 (fresh r10 review): `default` is an annotation the
+            // MFJS validator allows and never validates against, exactly
+            // the line this block already draws — a colliding `default`
+            // sibling refused the inline and dropped the whole tool from
+            // every Moonshot request for zero safety gain.
+            "default",
+        ];
         if inlined
             .get(key.as_str())
             .is_some_and(|defined| defined != value)
@@ -11041,11 +11278,13 @@ mod strict_fixwave_r23 {
     }
 
     #[test]
-    fn compiled_program_size_cap_aborts_hostile_patterns() {
+    fn expansion_screen_aborts_hostile_nested_bounded_repeats() {
         // The judge's real cost is member length × compiled-program size;
-        // the size cap makes the hostile nested-bounded repeat abort
-        // deterministically (the judge abstains, the pattern still binds
-        // on the wire) while a normal pattern compiles untouched.
+        // the EXPANSION SCREEN (no program-size cap is configured — the
+        // r10 review trued the old name, which described a mechanism that
+        // does not exist) rejects the hostile nested-bounded repeat
+        // deterministically: the judge abstains, the pattern still binds
+        // on the wire, and a normal pattern compiles untouched.
         let hostile = format!("{}z", "(a{1,100})".repeat(8));
         use super::PatternCompileOutcome;
         assert!(
@@ -26085,7 +26324,12 @@ mod strict_fixwave_r39 {
 
     // Round 35 (fresh r8 review): the in-class `\b` escape no longer sets
     // the assertion adjacency — `[\b]*` is the backspace CLASS on both
-    // dialects and keeps judging; the outside spellings still screen.
+    // dialects and no longer screens HERE; the outside spellings still
+    // screen. (Round 41 truth-up, fresh r10 review: this pin judges the
+    // adjacency state machine only — the raw drift screen's context-blind
+    // `\b` arm still abstains every `\b`-bearing source end-to-end, since
+    // its real divergence case is the Unicode word boundary outside
+    // classes.)
     #[test]
     fn class_backspace_does_not_poison_the_adjacency_state() {
         assert!(!has_stacked_quantifier("[\\b]*"));
@@ -27412,27 +27656,44 @@ mod strict_fixwave_r41 {
     // descend at all.
     #[test]
     fn the_dead_oneof_drop_never_touches_negation_or_conditionals() {
+        // NESTED positions: a ROOT-level `not` is stripped by the
+        // Responses fallback's own disclosed note before the drop runs,
+        // so the live inversion shape nests under a property. Round 41
+        // fixture adjustment: the original root-level fixtures hit the
+        // disclosed strip, not the drop.
         let mut parameters = json!({
             "type": "object",
-            "required": ["cmd"],
-            "properties": {"cmd": {"type": "string"}},
-            "not": {"properties": {"legacy": {"oneOf": [{}, {"description": "deprecated"}]}}}
+            "properties": {"outer": {
+                "type": "object",
+                "not": {"properties": {"legacy": {"oneOf": [{}, {"description": "deprecated"}]}}},
+                "required": ["outer"]
+            }},
+            "required": ["outer"]
         });
         sanitize_for_xai_parameters(&mut parameters);
         assert!(
-            parameters["not"]["properties"].get("legacy").is_some(),
+            parameters["properties"]["outer"]["not"]["properties"]
+                .get("legacy")
+                .is_some(),
             "the drop must not descend beneath a negation — emptiness inverts there: {parameters}"
         );
 
         let mut conditional = json!({
             "type": "object",
-            "properties": {"cmd": {"type": "string"}},
-            "if": {"properties": {"verbose": {"type": "boolean"}}},
-            "then": {"properties": {"mode": {"oneOf": [{}, {"title": "t"}]}}}
+            "properties": {"outer": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "if": {"properties": {"verbose": {"type": "boolean"}}},
+                "then": {"properties": {"mode": {"oneOf": [{}, {"title": "t"}]}}},
+                "required": ["outer"]
+            }},
+            "required": ["outer"]
         });
         sanitize_for_xai_parameters(&mut conditional);
         assert!(
-            conditional["then"]["properties"].get("mode").is_some(),
+            conditional["properties"]["outer"]["then"]["properties"]
+                .get("mode")
+                .is_some(),
             "a conditional constraint must not be silently deleted: {conditional}"
         );
     }
@@ -27700,19 +27961,28 @@ mod strict_fixwave_r41 {
     // this pin.
     #[test]
     fn the_crossing_probe_runs_in_both_argument_orders() {
+        // TWO branches deliberately: a single-branch anyOf dissolves
+        // through the single-element collapse before the pair judge runs,
+        // and the merged node is refused by the order-independent typed
+        // bounds arm — the mutation round proved this pin GREEN under a
+        // call-order deletion until the second branch kept the union
+        // alive to the pair judge.
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"n": {
                 "type": "number",
                 "minimum": 20,
-                "anyOf": [{"type": "number", "maximum": 5}]
+                "anyOf": [
+                    {"type": "number", "maximum": 5},
+                    {"type": "number", "maximum": 6}
+                ]
             }},
             "required": ["n"],
             "additionalProperties": false
         }));
         assert_eq!(
             strict, None,
-            "the node's window [20, ∞) and the branch's (-∞, 5] cross — all={all} strict={strict:?}"
+            "the node's window [20, ∞) and the branches' (-∞, 5] / (-∞, 6] cross — all={all} strict={strict:?}"
         );
     }
 }
