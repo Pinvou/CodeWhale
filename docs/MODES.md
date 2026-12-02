@@ -20,7 +20,7 @@ fanout. The active mode
 still controls permissions; Workflow controls whether a large task is planned
 into a resumable workflow with its own progress view.
 
-Plan omits command execution tools from interactive turn requests and tool search. Calls carried in history remain subject to the execution permission check.
+Plan omits command execution tools from interactive request definitions and available tool-search results. Calls carried in history remain subject to the execution permission check.
 
 ## TUI Modes
 
@@ -45,7 +45,7 @@ still normalize to the internal value `agent`.
 |:---|:---:|:---:|:---:|
 | `read` and policy-allowed deferred research tools | yes | yes | yes |
 | `write` and `edit` | visible names; execution denied | approval- and policy-gated | same as Work |
-| `bash` | visible name; execution denied | approval- and policy-gated | same as Work; delegation is preferred when parallelism or isolation helps |
+| `bash` | hidden from the tool definitions. Execution denied. | approval- and policy-gated | same as Work; delegation is preferred when parallelism or isolation helps |
 | `agent` | yes, subject to child-depth authority | yes, subject to child-depth authority | yes, subject to child-depth authority |
 | Deferred native, MCP, and plugin tools | discoverable through `tool_search` when policy permits | same | same |
 | Paid or external-service tools | follows permission posture | follows permission posture | follows permission posture |
