@@ -2159,8 +2159,11 @@ impl Engine {
             // helper that seeded this turn and that `/preview-request`
             // reports, so a deferred tool activated mid-turn is reflected
             // identically in both places.
-            let active_tools =
-                active_tools_for_request(&tool_catalog, &active_tool_names, strict_tool_mode);
+            let active_tools = active_tools_for_request(
+                &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
+                &active_tool_names,
+                strict_tool_mode,
+            );
 
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
             let effective_reasoning_effort = resolve_auto_effort(
@@ -5134,7 +5137,7 @@ impl Engine {
                         let result = super::tool_catalog::execute_tool_search_with_cache(
                             &tool_name,
                             &tool_input,
-                            tool_catalog,
+                            &super::tool_catalog::mode_visible_catalog(tool_catalog, *mode),
                             active_tool_names,
                             &mut self.session.tool_activation_cache,
                             connecting_mcp_servers.as_deref(),
@@ -6971,7 +6974,7 @@ fn should_pre_tool_snapshot(
         )
 }
 
-fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> bool {
+pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> bool {
     mode == AppMode::Plan
         && matches!(
             tool_name,

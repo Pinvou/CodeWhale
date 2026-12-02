@@ -704,7 +704,7 @@ pub(super) fn active_tools_for_step(catalog: &[Tool], active: &HashSet<String>) 
 pub(super) struct ToolSurfacePolicy {
     /// Runtime registry that executes native and plugin tools.
     pub(super) registry: crate::tools::ToolRegistry,
-    /// Full model-facing catalog, including deferred entries.
+    /// Complete turn catalog before applying the current mode, including deferred entries.
     pub(super) catalog: Vec<Tool>,
     /// Names active at the start of the turn.
     pub(super) active_names: HashSet<String>,
@@ -756,7 +756,11 @@ impl ToolSurfacePolicy {
         let mut active_names = initial_active_tools(&catalog);
         active_names.extend(dynamic_active_tools.iter().map(|name| (*name).to_string()));
         active_names.retain(|name| catalog.iter().any(|tool| tool.name == *name));
-        let active = active_tools_for_request(&catalog, &active_names, strict_tool_mode);
+        let active = active_tools_for_request(
+            &mode_visible_catalog(&catalog, mode),
+            &active_names,
+            strict_tool_mode,
+        );
 
         Self {
             registry,
@@ -866,6 +870,27 @@ fn policy_tool_aliases(name: &str) -> &'static [&'static str] {
         "bash" | "exec_shell" => &["bash", "exec_shell"],
         _ => &[],
     }
+}
+
+/// A turn can switch modes while streaming. Keep the runtime catalog and
+/// activations for that transition, but use this view for model-facing requests
+/// and searches. The dispatch guard still rejects historical or guessed calls.
+pub(super) fn mode_visible_catalog(
+    catalog: &[Tool],
+    mode: AppMode,
+) -> std::borrow::Cow<'_, [Tool]> {
+    if mode != AppMode::Plan {
+        return std::borrow::Cow::Borrowed(catalog);
+    }
+    let visible = catalog
+        .iter()
+        .filter(|tool| {
+            !is_shell_tool_name(&tool.name)
+                && !super::turn_loop::mode_blocks_command_execution(mode, &tool.name)
+        })
+        .cloned()
+        .collect();
+    std::borrow::Cow::Owned(visible)
 }
 
 /// The `tools` field of one outbound request, from a catalog and the set of
@@ -1811,3 +1836,45 @@ pub(super) async fn execute_code_execution_tool(
 #[cfg(test)]
 #[path = "tool_catalog/tests.rs"]
 mod synthetic_name_tests;
+
+#[cfg(test)]
+#[test]
+fn plan_visibility_keeps_work_catalog_available() {
+    use serde_json::json;
+    let catalog: Vec<Tool> = ["bash", "Bash", "exec_shell", "read"]
+        .into_iter()
+        .map(|name| {
+            serde_json::from_value(json!({
+                "type": "function",
+                "name": name,
+                "description": name,
+                "defer_loading": name != "read",
+                "input_schema": {"type": "object"}
+            }))
+            .expect("tool definition")
+        })
+        .collect();
+    let plan = mode_visible_catalog(&catalog, AppMode::Plan);
+    assert_eq!(
+        plan.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["read"]
+    );
+    let mut active = HashSet::from(["bash".to_string(), "read".to_string()]);
+    let request = active_tools_for_request(&plan, &active, true).expect("read remains available");
+    assert_eq!(
+        request.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["read"]
+    );
+
+    // An exact search cannot reactivate a tool carried over from Work.
+    active.clear();
+    let query = json!({"query":"^bash$", "match":"regex"});
+    execute_tool_search(TOOL_SEARCH_NAME, &query, &plan, &mut active).expect("empty search");
+    assert!(active.is_empty());
+
+    let work = mode_visible_catalog(&catalog, AppMode::Agent);
+    execute_tool_search(TOOL_SEARCH_NAME, &query, &work, &mut active).expect("Work search");
+    assert!(active.contains("bash"));
+    let request = active_tools_for_request(&work, &active, true).expect("Work tools");
+    assert!(request.iter().any(|tool| tool.name == "bash"));
+}
