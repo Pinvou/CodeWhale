@@ -7092,6 +7092,38 @@ fn readonly_compound_refuses_a_relative_shell_spelling_that_does_not_resolve_at_
     );
 }
 
+/// A UTF-8 `$SHELL` spelling can canonicalize onto a target the
+/// String-typed spawn program cannot name losslessly — symlink
+/// resolution can land in a directory whose on-disk name is not valid
+/// UTF-8 (a shape Linux filesystems admit and macOS rejects at name
+/// creation, so this pin drives the conversion directly). The lossy
+/// replacement would bind a spelling that names a different file than
+/// the one the wall validated; the boundary must refuse instead, like
+/// the direct read-only lane refuses non-UTF-8 programs.
+#[test]
+#[cfg(unix)]
+fn readonly_compound_spawn_program_refuses_a_target_it_cannot_name_losslessly() {
+    use std::os::unix::ffi::OsStringExt;
+    let non_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
+        0x2f, 0x6f, 0x75, 0x74, 0x2f, 0xFF,
+    ]));
+    let error = super::readonly_compound_spawn_program_string(non_utf8)
+        .expect_err("a canonical target outside the String API's lossless domain must refuse");
+    let text = error.to_string();
+    assert!(
+        text.contains("not valid UTF-8"),
+        "the refusal must name the identity boundary: {text}"
+    );
+    // The lossless arm stays intact for representable targets: the
+    // identity must round-trip byte for byte, not through a lossy
+    // replacement.
+    let lossless = super::readonly_compound_spawn_program_string(std::path::PathBuf::from(
+        std::ffi::OsString::from_vec(vec![0x2f, 0x6f, 0x6b, 0x2f, 0x73, 0x68]),
+    ))
+    .expect("a representable target binds losslessly");
+    assert_eq!(lossless, "/ok/sh");
+}
+
 /// The shell lane splices the same in-process hardening flags into every
 /// Git `log`/`show`/`diff`/`blame` stage that the direct-argv lane splices
 /// into a bare one, re-emitting the stage from the argv the gate parsed and
