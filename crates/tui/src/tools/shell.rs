@@ -2965,19 +2965,13 @@ impl ShellManager {
                 // workspace entry a raw-PATH `$SHELL` spelling reaches first
                 // at dispatcher detection — would run as THE compound shell
                 // for every admitted probe, with the read-only child's whole
-                // environment behind it.
-                if readonly_compound_shell_inside_roots(kind, roots) {
-                    return Err(anyhow!(
-                        "the read-only compound shell resolves inside the workspace, so no admitted compound may run through it; point $SHELL at an installed shell outside the workspace"
-                    ));
-                }
-                let hardened = harden_readonly_shell_git_stages(command)?;
-                let shell_bound = readonly_shell_bound_command(kind, &hardened);
-                CommandSpec::shell(
-                    &shell_bound,
-                    work_dir.clone(),
-                    Duration::from_millis(timeout_ms),
-                )
+                // environment behind it. The wall also names the spawn's
+                // program: a path-bearing relative `$SHELL` spelling is
+                // re-resolved by the child against ITS cwd (the workspace),
+                // so the lane binds the decision-time resolution instead of
+                // letting the child re-resolve a spelling the wall already
+                // judged against a different base.
+                readonly_compound_command_spec(kind, command, roots, work_dir.clone(), timeout_ms)?
             } else {
                 let (program, args) = hardened_readonly_argv(command)?;
                 let program = resolve_readonly_program(&program, roots)?;
@@ -5078,8 +5072,10 @@ fn shell_binary_speaks_pipefail(kind: &crate::shell_dispatcher::ShellKind) -> bo
 /// read-only child's whole environment (live-proven through the real
 /// tool entry: marker written outside the workspace, outside content
 /// returned in the tool output). A binary that does not resolve, or a
-/// root set that cannot canonicalize, is not this wall's verdict — the
-/// spawn fails honestly on its own.
+/// root set that cannot canonicalize, is not this wall's verdict — a
+/// bare spelling fails its exec-time PATH search on its own, and a
+/// path-bearing relative spelling is the spawn-consistency decision's
+/// verdict (see `readonly_compound_command_spec`).
 fn readonly_compound_shell_inside_roots(
     kind: &crate::shell_dispatcher::ShellKind,
     roots: &[PathBuf],
@@ -5093,6 +5089,82 @@ fn readonly_compound_shell_inside_roots(
     canonical_readonly_roots(roots)
         .map(|canonical| canonical.iter().any(|root| resolved.starts_with(root)))
         .unwrap_or(false)
+}
+
+/// Build the compound lane's spec with the wall's verdict and the spawn
+/// program bound to the same executable. The containment wall judges the
+/// `$SHELL` resolution against the decision-time process cwd, but the
+/// spawn re-resolves the spelling from the child's cwd (the workspace):
+/// a path-bearing relative `$SHELL` (for example `rel-bin/bash`) would
+/// have the guard validate `<session-dir>/rel-bin/bash` while the child
+/// executes `<workspace>/rel-bin/bash`. For such spellings this binds
+/// the decision-time canonical resolution as the absolute program, so
+/// the executed file is exactly the file the wall judged; a spelling
+/// that does not resolve at decision time cannot be validated at all —
+/// and the child would resolve it against the workspace — so it is
+/// refused instead of letting the workspace pick the executable.
+/// Absolute spellings and bare PATH-searched names keep the stock spec:
+/// the wall judges the former by resolved location (canonicalize and
+/// the exec-time resolution agree), and the latter resolves through the
+/// child's sanitized PATH, which excludes the workspace.
+fn readonly_compound_command_spec(
+    kind: &crate::shell_dispatcher::ShellKind,
+    command: &str,
+    roots: &[PathBuf],
+    work_dir: PathBuf,
+    timeout_ms: u64,
+) -> Result<CommandSpec> {
+    if readonly_compound_shell_inside_roots(kind, roots) {
+        return Err(anyhow!(
+            "the read-only compound shell resolves inside the workspace, so no admitted compound may run through it; point $SHELL at an installed shell outside the workspace"
+        ));
+    }
+    let spawn_program = readonly_compound_shell_spawn_program(kind)?;
+    let hardened = harden_readonly_shell_git_stages(command)?;
+    let shell_bound = readonly_shell_bound_command(kind, &hardened);
+    if let Some(program) = spawn_program {
+        let mut spec = CommandSpec::program(
+            &program,
+            vec![kind.command_flag().to_string(), shell_bound.clone()],
+            work_dir,
+            Duration::from_millis(timeout_ms),
+        );
+        // Keep the display contract identical to the shell lane's: the
+        // raw bound text stays authoritative for presentation.
+        spec.requested_command = Some(shell_bound);
+        Ok(spec)
+    } else {
+        Ok(CommandSpec::shell(
+            &shell_bound,
+            work_dir,
+            Duration::from_millis(timeout_ms),
+        ))
+    }
+}
+
+/// The decision-time canonical resolution of a path-bearing relative
+/// `$SHELL` spelling, to be bound as the compound spawn's absolute
+/// program. A spelling that does not resolve at decision time is an
+/// error: the child would resolve it against the workspace, so running
+/// it would let the workspace pick the executable. Absolute spellings
+/// and bare PATH-searched names need no rebinding.
+fn readonly_compound_shell_spawn_program(
+    kind: &crate::shell_dispatcher::ShellKind,
+) -> Result<Option<String>> {
+    let crate::shell_dispatcher::ShellKind::Custom { binary, .. } = kind else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(binary);
+    if path.is_absolute() || !binary.contains('/') {
+        return Ok(None);
+    }
+    path.canonicalize()
+        .map(|resolved| Some(resolved.to_string_lossy().into_owned()))
+        .map_err(|_| {
+            anyhow!(
+                "the read-only compound shell is a relative path that does not resolve from the session directory, so the workspace would pick the executable; point $SHELL at an absolute installed shell outside the workspace"
+            )
+        })
 }
 
 fn enforce_readonly_github_network_policy(
