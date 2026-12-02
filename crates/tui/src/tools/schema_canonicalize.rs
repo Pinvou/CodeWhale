@@ -130,6 +130,14 @@ pub fn canonicalize_schema(value: &mut Value) {
                         | "patternProperties"
                         | "$defs"
                         | "definitions"
+                        // Round 41 (fresh r10 review): `$def` joins the
+                        // sanitizer's `STRICT_NAME_MAP_KEYS` and its
+                        // absence here sent definitions through the
+                        // generic recursion, where a definition NAMED
+                        // `enum`/`const`/`default` skipped as instance
+                        // data and its `required` never sorted — the same
+                        // breach round 34 fixed for `dependencies`.
+                        | "$def"
                         | "dependentSchemas"
                         | "dependencies"
                         | "dependentRequired"
