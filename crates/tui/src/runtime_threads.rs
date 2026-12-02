@@ -9165,6 +9165,15 @@ impl RuntimeThreadManager {
                         return;
                     }
                 }
+                // The disclosed graceful-exit loss regime: storage kept
+                // failing through every retry, so the accepted records stay
+                // in the in-memory stage and are lost at process end. Make
+                // that diagnosable instead of silent — any later append or
+                // read for the turn still persists them.
+                tracing::warn!(
+                    turn_id = %retire_turn_id,
+                    "routed-usage flush failed after 3 attempts; staged records remain in memory"
+                );
             })),
         );
     }
