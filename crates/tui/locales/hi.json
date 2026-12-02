@@ -284,6 +284,7 @@
   "ScreenModeUnchanged": "स्क्रीन अपरिवर्तित: {reason}।",
   "ImageInputRejectedResent": "{model} इमेज स्वीकार नहीं करता — उन्हें टेक्स्ट के रूप में फिर भेजा गया; पढ़ने के लिए image_ocr का उपयोग करें",
   "ResponsesToolContinuationUnverified": "टूल कॉल छोड़ दिया गया क्योंकि यह Responses रूट सत्यापित नहीं कर सका कि टूल वाला टर्न जारी रह सकता है।",
+  "ResponsesTextToolMarkersNotExecuted": "टेक्स्ट टूल मार्कर और इनलाइन REPL ब्लॉक इस Responses रूट पर नहीं चलाए जाते।",
   "ConfigLabelShowThinking": "चैट में मॉडल रीज़निंग",
   "ConfigLabelThinkingHighlight": "रीज़निंग पृष्ठभूमि हाइलाइट",
   "ConfigLabelShowToolDetails": "टूल विवरण स्तर",

@@ -3588,7 +3588,7 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        self.send_with_retry_policy(build, Some(total), self.retry.clone().into())
+        self.send_with_retry_policy(build, Some(total), self.retry.clone().into(), false)
             .await
     }
 
@@ -3603,7 +3603,23 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        self.send_with_retry_policy(build, None, self.retry.clone().into())
+        self.send_with_retry_policy(build, None, self.retry.clone().into(), false)
+            .await
+    }
+
+    /// Stream-open twin that hands raw `3xx` responses back to the caller
+    /// instead of classifying them. Only the verified-Responses replay open
+    /// uses this: its direct route must observe the redirect itself to
+    /// choose between the redirect-following legacy transports and a
+    /// fail-closed error.
+    pub(super) async fn send_stream_open_probing_redirects<F>(
+        &self,
+        build: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        self.send_with_retry_policy(build, None, self.retry.clone().into(), true)
             .await
     }
 
@@ -3612,16 +3628,23 @@ impl DeepSeekClient {
         build: F,
         attempt_total: Option<Duration>,
         retry_cfg: LlmRetryConfig,
+        pass_through_redirection: bool,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
         if self.isolated_request_state {
             return self
-                .send_with_isolated_retry(build, attempt_total, &retry_cfg)
+                .send_with_isolated_retry(
+                    build,
+                    attempt_total,
+                    &retry_cfg,
+                    pass_through_redirection,
+                )
                 .await;
         }
-        self.send_retry_loop(build, attempt_total, retry_cfg).await
+        self.send_retry_loop(build, attempt_total, retry_cfg, pass_through_redirection)
+            .await
     }
 
     async fn remember_retry_minimum(&self, error: &LlmError) -> std::result::Result<(), LlmError> {
@@ -3731,6 +3754,7 @@ impl DeepSeekClient {
         mut build: F,
         attempt_total: Option<Duration>,
         retry_cfg: LlmRetryConfig,
+        pass_through_redirection: bool,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
@@ -3952,6 +3976,13 @@ impl DeepSeekClient {
                             self.shared_quota.recovered().await;
                             return Ok(response);
                         }
+                        // The direct-route Responses open must observe raw
+                        // redirects to choose between the legacy re-open and a
+                        // fail-closed error; every other caller classifies a
+                        // 3xx like any non-success status.
+                        if pass_through_redirection && status.is_redirection() {
+                            return Ok(response);
+                        }
                         let retry_after = extract_retry_after(response.headers());
                         let quota_response = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
                         let recovery_deadline = if quota_response {
@@ -4158,6 +4189,7 @@ impl DeepSeekClient {
         mut build: F,
         attempt_total: Option<Duration>,
         retry_cfg: &LlmRetryConfig,
+        pass_through_redirection: bool,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
@@ -4191,6 +4223,9 @@ impl DeepSeekClient {
                         .await?;
                     let status = response.status();
                     if status.is_success() {
+                        return Ok(response);
+                    }
+                    if pass_through_redirection && status.is_redirection() {
                         return Ok(response);
                     }
                     let retry_after = extract_retry_after(response.headers());
@@ -4337,6 +4372,7 @@ impl DeepSeekClient {
             },
             None,
             retry,
+            false,
         )
         .await
     }
@@ -4702,8 +4738,14 @@ impl LlmClient for DeepSeekClient {
         &self,
         request: MessageRequest,
     ) -> Result<crate::llm_client::PreparedStreamCall> {
+        // Native-tool exclusivity applies only where the adapter actually
+        // verifies tool batches against replay provenance. On a route without
+        // a replay scope there is nothing to verify, so text tool markers and
+        // inline REPL blocks keep their legacy handling instead of being
+        // disabled alongside a gate that never runs.
         let requires_native_tool_calls = self.wire_format == WireFormat::Responses
-            && responses::responses_route_sends_encrypted_reasoning_include(self.api_provider);
+            && responses::responses_route_sends_encrypted_reasoning_include(self.api_provider)
+            && self.reasoning_scope.is_some();
         if self.request_idempotency_header.is_none() {
             let mut call = crate::llm_client::PreparedStreamCall::plain(request);
             call.requires_native_tool_calls = requires_native_tool_calls;

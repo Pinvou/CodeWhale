@@ -260,7 +260,7 @@ impl DeepSeekClient {
                     // Stream open: no per-request total — the response body
                     // outlives the open, and a total would ride on it and
                     // truncate the stream.
-                    self.send_stream_open_with_retry(|| {
+                    let open_attempt = || {
                         let mut builder = client
                             .post(&url)
                             .header("Content-Type", "application/json")
@@ -274,9 +274,16 @@ impl DeepSeekClient {
                             }
                         }
                         builder.body(request_body.clone())
-                    })
-                    .await
-                    .context("Responses API request failed")
+                    };
+                    let response = if require_direct_route {
+                        // The bound route must observe the raw redirect to
+                        // choose between the legacy re-open and failing
+                        // closed.
+                        self.send_stream_open_probing_redirects(open_attempt).await
+                    } else {
+                        self.send_stream_open_with_retry(open_attempt).await
+                    };
+                    response.context("Responses API request failed")
                 }
             })
         };
@@ -291,6 +298,15 @@ impl DeepSeekClient {
         } else {
             (direct_response, reasoning_origin)
         };
+        // Tool-batch verification engages only where replay provenance is
+        // verifiable. Without a replay scope (plain-HTTP gateways, a host
+        // policy without a stable proof, an unreadable replay key) or on a
+        // response that arrived through the redirect fallback, there is
+        // nothing to verify against, so tool turns stream live and degrade
+        // the way they did before keyed proofs existed: executed now, and
+        // chain-dropped from later requests if their reasoning cannot
+        // replay.
+        let verify_tool_batches = route_includes_reasoning && reasoning_origin.is_some();
 
         let status = response.status();
         crate::client::record_provider_response(self.api_provider, status.as_u16());
@@ -439,7 +455,7 @@ impl DeepSeekClient {
                                             current_output_text.clear();
                                             content_block_counter += 1;
                                             if let Some(event) = buffer_tool_event(
-                                                route_includes_reasoning && saw_tool_call,
+                                                verify_tool_batches && saw_tool_call,
                                                 &mut buffered_tool_events,
                                                 StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
@@ -457,7 +473,7 @@ impl DeepSeekClient {
                                             if current_block_index.is_some() {
                                                 tool_order_is_replayable = false;
                                             }
-                                            if route_includes_reasoning && !saw_tool_call {
+                                            if verify_tool_batches && !saw_tool_call {
                                                 tool_buffer_start = Some(bytes_received.saturating_sub(buffer.len() + line.len()));
                                             }
                                             let call_id = item
@@ -475,7 +491,7 @@ impl DeepSeekClient {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("")
                                                 .to_string();
-                                            if route_includes_reasoning {
+                                            if verify_tool_batches {
                                                 tool_order_is_replayable &= !item_id.is_empty()
                                                     && !call_id.is_empty()
                                                     && !call_id.contains('|')
@@ -491,7 +507,7 @@ impl DeepSeekClient {
                                                 format!("{call_id}|{item_id}");
                                             content_block_counter += 1;
                                             if let Some(event) = buffer_tool_event(
-                                                route_includes_reasoning && saw_tool_call,
+                                                verify_tool_batches && saw_tool_call,
                                                 &mut buffered_tool_events,
                                                 StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
@@ -517,7 +533,7 @@ impl DeepSeekClient {
                                             reasoning_text_emitted = false;
                                             content_block_counter += 1;
                                             if let Some(event) = buffer_tool_event(
-                                                route_includes_reasoning && saw_tool_call,
+                                                verify_tool_batches && saw_tool_call,
                                                 &mut buffered_tool_events,
                                                 StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
@@ -546,7 +562,7 @@ impl DeepSeekClient {
                                             tool_order_is_replayable = false;
                                             content_block_counter += 1;
                                             if let Some(event) = buffer_tool_event(
-                                                route_includes_reasoning && saw_tool_call,
+                                                verify_tool_batches && saw_tool_call,
                                                 &mut buffered_tool_events,
                                                 StreamEvent::ContentBlockStart {
                                                 index: content_block_counter - 1,
@@ -570,7 +586,7 @@ impl DeepSeekClient {
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
                                 {
-                                    if route_includes_reasoning {
+                                    if verify_tool_batches {
                                         if opened_output_item.as_ref().is_some_and(|(_, kind)| kind == "message") {
                                             current_output_text.push_str(delta_text);
                                         } else {
@@ -578,7 +594,7 @@ impl DeepSeekClient {
                                         }
                                     }
                                     if let Some(event) = buffer_tool_event(
-                                        route_includes_reasoning && saw_tool_call,
+                                        verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockDelta {
                                         index: idx,
@@ -592,7 +608,7 @@ impl DeepSeekClient {
                                 }
                             }
                             "response.function_call_arguments.delta" => {
-                                if route_includes_reasoning {
+                                if verify_tool_batches {
                                     // The buffer is dispatched with the finalized arguments
                                     // from output_item.done, not intermediate deltas.
                                     continue;
@@ -601,7 +617,7 @@ impl DeepSeekClient {
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
                                     && let Some(event) = buffer_tool_event(
-                                        route_includes_reasoning && saw_tool_call,
+                                        verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockDelta {
                                             index: idx,
@@ -624,7 +640,7 @@ impl DeepSeekClient {
                                         reasoning_text_emitted = true;
                                     }
                                     if let Some(event) = buffer_tool_event(
-                                        route_includes_reasoning && saw_tool_call,
+                                        verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockDelta {
                                         index: idx,
@@ -646,7 +662,7 @@ impl DeepSeekClient {
                                 if reasoning_text_emitted
                                     && let Some(idx) = current_block_index
                                     && let Some(event) = buffer_tool_event(
-                                        route_includes_reasoning && saw_tool_call,
+                                        verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockDelta {
                                             index: idx,
@@ -667,7 +683,7 @@ impl DeepSeekClient {
                                     })
                                 });
                                 opened_output_item = None;
-                                if route_includes_reasoning {
+                                if verify_tool_batches {
                                     if let Some(item) = matching_item {
                                         if item.get("type").and_then(Value::as_str) == Some("message") {
                                             tool_order_is_replayable &= finalized_text_matches(item, &current_output_text);
@@ -678,7 +694,7 @@ impl DeepSeekClient {
                                     }
                                 }
                                 if let Some((item_id, call_id, name)) = current_tool_item.take()
-                                    && route_includes_reasoning
+                                    && verify_tool_batches
                                 {
                                     let finalized = completed_tool_arguments(&event, &item_id, &call_id, &name);
                                     if let (Some(index), Some(arguments)) = (current_block_index, finalized) {
@@ -718,7 +734,7 @@ impl DeepSeekClient {
                                                     verified_reasoning_items += 1;
                                                 }
                                                 if let Some(event) = buffer_tool_event(
-                                                    route_includes_reasoning && saw_tool_call,
+                                                    verify_tool_batches && saw_tool_call,
                                                     &mut buffered_tool_events,
                                                     StreamEvent::ContentBlockDelta {
                                                     index: idx,
@@ -740,7 +756,7 @@ impl DeepSeekClient {
                                         }
                                     }
                                     if let Some(event) = buffer_tool_event(
-                                        route_includes_reasoning && saw_tool_call,
+                                        verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::ContentBlockStop { index: idx },
                                     ) {
@@ -763,7 +779,7 @@ impl DeepSeekClient {
                                     }
                                     let stop_reason = responses_stop_reason(resp, saw_tool_call);
                                     if let Some(event) = buffer_tool_event(
-                                        route_includes_reasoning && saw_tool_call,
+                                        verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
                                         StreamEvent::MessageDelta {
                                         delta: MessageDelta {
@@ -801,7 +817,7 @@ impl DeepSeekClient {
                 }
             }
 
-            if route_includes_reasoning && saw_tool_call {
+            if verify_tool_batches && saw_tool_call {
                 let requires_reasoning = reasoning_capable_model || reasoning_items > 0;
                 // Stored assistant messages put thinking before all calls.
                 // A response with multiple reasoning groups cannot be replayed
@@ -1083,12 +1099,17 @@ fn completed_item_fingerprint(item: &Value) -> String {
 }
 
 fn finalized_text_matches(item: &Value, mut streamed_text: &str) -> bool {
-    if streamed_text.is_empty() || item.get("role").and_then(Value::as_str) != Some("assistant") {
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return false;
     }
     let Some(content) = item.get("content").and_then(Value::as_array) else {
         return false;
     };
+    // Streamed deltas and finalized parts must consume the same text
+    // prefix-for-prefix. A message item that streamed nothing therefore only
+    // matches when every finalized part is empty — gateway translations emit
+    // empty text parts alongside tool calls, and that shape must not fail an
+    // otherwise verifiable tool turn.
     for part in content {
         if part.get("type").and_then(Value::as_str) != Some("output_text") {
             return false;
@@ -1111,7 +1132,10 @@ fn tool_continuation_unverified() -> anyhow::Error {
         ErrorSeverity::Error,
         false,
         crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
-        "Tool call skipped because this Responses route did not provide verifiable reasoning for continuing the tool turn",
+        // Fallback for surfaces that do not run the engine's localized
+        // replacement; kept word-identical to the en locale copy so every
+        // surface shows the same sentence for this code.
+        "Tool call skipped because this Responses route could not verify that the tool turn can continue.",
     ).into()
 }
 
@@ -1211,12 +1235,15 @@ pub(super) fn convert_messages_to_responses_input(
                 // this route would ship as orphaned `function_call` items —
                 // an automatic 400 on reasoning models. Drop the whole chain
                 // instead; the tool outputs are filtered out of the following
-                // user/tool messages via `orphaned_call_ids`. Models that
-                // never reason legitimately emit bare calls, so the gate only
-                // applies to reasoning-capable request models — and only on
-                // routes that capture at all: a route whose requests carry no
-                // `include` can never satisfy the replay check, so gating
-                // there would erase history the route itself accepts.
+                // user/tool messages via `orphaned_call_ids`. The gate applies
+                // to reasoning-capable request models and to any stored
+                // message that carries reasoning blocks — a `function_call`
+                // produced by a reasoning response needs its reasoning item
+                // replayed ahead of it no matter which model is answering
+                // now — and only on routes that capture at all: a route whose
+                // requests carry no `include` can never satisfy the replay
+                // check, so gating there would erase history the route
+                // itself accepts.
                 let mut chain_dropped = false;
                 if replays_encrypted_reasoning
                     && (reasoning_capable_model || message_thinking_requires_replay(msg))

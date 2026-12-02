@@ -284,6 +284,7 @@
   "ScreenModeUnchanged": "Layar tidak berubah: {reason}.",
   "ImageInputRejectedResent": "{model} tidak menerima gambar — gambar dikirim ulang sebagai teks; gunakan image_ocr untuk membacanya",
   "ResponsesToolContinuationUnverified": "Pemanggilan alat dilewati karena rute Responses ini tidak dapat memverifikasi bahwa giliran penggunaan alat dapat dilanjutkan.",
+  "ResponsesTextToolMarkersNotExecuted": "Penanda alat berbasis teks dan blok REPL sebaris tidak dijalankan pada rute Responses ini.",
   "ConfigLabelShowThinking": "Penalaran model di chat",
   "ConfigLabelThinkingHighlight": "Sorotan latar penalaran",
   "ConfigLabelShowToolDetails": "Tingkat detail alat",

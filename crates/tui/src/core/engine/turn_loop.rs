@@ -2904,6 +2904,7 @@ impl Engine {
                 .is_some_and(|call| call.requires_native_tool_calls);
             let has_text_tool_markers = tool_parser::has_tool_call_markers(&current_text_raw);
             let has_repl_block = crate::repl::sandbox::has_repl_block(&current_text_visible);
+            let mut native_tool_batch_refused = false;
             if requires_native_tool_calls
                 && !tool_uses.is_empty()
                 && current_text_raw != current_text_visible
@@ -2924,6 +2925,7 @@ impl Engine {
                         .await;
                 }
                 turn_error = Some(TurnFailure::model(message.clone()));
+                native_tool_batch_refused = true;
                 let _ = self
                     .tx_event
                     .send(Event::error(ErrorEnvelope::new(
@@ -2939,9 +2941,12 @@ impl Engine {
                 && tool_uses.is_empty()
                 && (has_text_tool_markers || has_repl_block)
             {
+                // Nothing failed here: the route simply does not execute
+                // text-channel tool calls, so the copy names the policy
+                // instead of reusing the refusal message.
                 let status = crate::localization::tr(
                     crate::localization::resolve_locale(&self.config.locale_tag),
-                    crate::localization::MessageId::ResponsesToolContinuationUnverified,
+                    crate::localization::MessageId::ResponsesTextToolMarkersNotExecuted,
                 );
                 let _ = self.tx_event.send(Event::status(status.into_owned())).await;
             }
@@ -3090,6 +3095,15 @@ impl Engine {
                     content: content_blocks,
                 })
                 .await;
+            }
+
+            // A refused tool batch is terminal. Resuming into steers, goal
+            // continuations, or child settlement would spend another provider
+            // request that the preserved refusal error would discard, so end
+            // the turn here the same way the no-content ladder does — after
+            // the partial assistant message is persisted.
+            if tool_continuation_refused || native_tool_batch_refused {
+                break;
             }
 
             // A truncated response with no tool call cannot continue through

@@ -329,6 +329,7 @@ impl DeepSeekClient {
             },
             Some(non_streaming_request_envelope()),
             self.anthropic_retry_policy(),
+            false,
         )
         .await
     }
@@ -371,6 +372,7 @@ impl DeepSeekClient {
                     },
                     None,
                     self.anthropic_retry_policy(),
+                    false,
                 )
                 .await
             }
