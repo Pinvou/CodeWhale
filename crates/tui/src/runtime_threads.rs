@@ -1107,8 +1107,11 @@ pub struct RuntimeThreadStore {
     /// [`Self::settled_turns`]: within a live process the queue keeps the
     /// records durable across storage recovery, and after a restart the
     /// records were never persisted anywhere, so there is no acked record a
-    /// fresh process could still owe. Shared across store clones like
-    /// [`Self::routed_usage_staged`].
+    /// fresh process could still owe. Note the directory-scan listings
+    /// (`list_all_turns`, so `/v1/usage` and the cost aggregations) neither
+    /// drain nor see this queue — a residue stays invisible to those
+    /// aggregations until a per-turn read runs. Shared across store clones
+    /// like [`Self::routed_usage_staged`].
     settled_pending: Arc<parking_lot::Mutex<HashMap<String, Vec<PendingRoutedUsage>>>>,
     /// Serializes envelope claim/state transitions. The durable envelope is
     /// the queue; this guard prevents concurrent replay/wake requests from
@@ -1654,7 +1657,12 @@ impl RuntimeThreadStore {
         // child lands on disk in one atomic write instead of an in-memory
         // stage batch that a normal exit would drop (#847 review: the lease
         // can still be held across exit, and neither the stage map nor any
-        // static runs Drops at process end).
+        // static runs Drops at process end). The durability guarantee is
+        // the point, and it has a cost the batching below deliberately
+        // avoids: each late record takes a full load+serialize+rewrite of
+        // the turn file while holding `turn_mutation`, so a turn with many
+        // late reporters pays that per record — bounded in practice by the
+        // detached children still holding leases at settlement.
         if self.settled_turns.lock().contains(turn_id) {
             let mut turn = match self.load_turn(turn_id) {
                 Ok(turn) => turn,
