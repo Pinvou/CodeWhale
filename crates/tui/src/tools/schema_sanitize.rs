@@ -25827,11 +25827,17 @@ mod strict_fixwave_r39 {
         );
         // A `$ref` whose definition carries no type: the premise "the
         // type lives in the definition" is checked, not assumed.
+        // Round 41 re-cut (fresh r10 review): the original fixture's
+        // second `{"type":"null"}` branch restored the parent type on
+        // its own, so the `$ref`-definition-type conjunct had no
+        // isolating killer — a mutant breaking only that conjunct stayed
+        // green on every pin. A LONE `$ref` branch makes the conjunct
+        // the only restore trigger.
         let mut schema2 = json!({
             "type": "object",
             "properties": {"node": {
                 "type": "object",
-                "anyOf": [{"$ref": "#/$defs/w"}, {"type": "null"}]
+                "anyOf": [{"$ref": "#/$defs/w"}]
             }},
             "required": ["node"],
             "$defs": {"w": {"description": "no type here"}}
@@ -27246,6 +27252,467 @@ mod strict_fixwave_r40_perf {
         assert!(
             strict_gate_memo_get(&big_digest).is_none(),
             "over-cap schemas skip the memo (entry footprint bound)"
+        );
+    }
+}
+
+/// Round-41 fix-wave pins (fresh r10 review): the joint window scan's
+/// exclusivity/span/domain holes, the dead-`oneOf` drop's negation /
+/// conditional / applicator bans, the Kimi `default` annotation
+/// exemption, the junk draft-4 bound, the per-process digest key, the
+/// null-collapse guard's no-op refinements, the survivor `nullable`
+/// marker, the bare `additionalItems` pairing arm, the const byte cap,
+/// and the crossing's second argument order.
+#[cfg(test)]
+mod strict_fixwave_r41 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    // Round 41 (fresh r10 review, live-proven): the joint window scan in
+    // `numeric_windows_cross` read the edges' exact values but DISCARDED
+    // their `inclusive` flags, so an exclusive boundary was scanned as a
+    // candidate witness. Here the node forbids 5 (`exclusiveMinimum: 5`)
+    // while the branch admits only the multiple 5 (`multipleOf: 5` in
+    // [5, 9]); the joint window (5, 8] holds no integer that is a
+    // multiple of 5, and the second branch's window [100, 200] crosses
+    // outright — the pair shipped `strict: true` callable by nothing.
+    #[test]
+    fn the_joint_window_tightens_exclusive_edges_before_scanning() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "exclusiveMinimum": 5,
+                "maximum": 8,
+                "anyOf": [
+                    {"type": "integer", "minimum": 5, "maximum": 9, "multipleOf": 5},
+                    {"type": "integer", "minimum": 100, "maximum": 200}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict, None,
+            "the exclusive lower edge must tighten before the scan; the joint window (5, 8] holds no multiple of 5 — all={all} strict={strict:?}"
+        );
+    }
+
+    // The exclusiveMaximum mirror: the branch admits only the multiple 9
+    // while the node forbids 9 (`exclusiveMaximum: 9`); the joint window
+    // [7, 9) holds no multiple of 3.
+    #[test]
+    fn the_joint_window_tightens_the_exclusive_upper_tie() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 6,
+                "exclusiveMaximum": 9,
+                "anyOf": [
+                    {"type": "integer", "minimum": 7, "maximum": 9, "multipleOf": 3},
+                    {"type": "integer", "minimum": 100, "maximum": 200}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict, None,
+            "the exclusive upper edge must tighten before the scan; the joint window [7, 9) holds no multiple of 3 — all={all} strict={strict:?}"
+        );
+    }
+
+    // Round 41 (fresh r10 review, live-proven): the joint scan had no
+    // `lower <= upper` guard, so a NEGATIVE joint span walked the integer
+    // line past `upper` (each point tested before the `point == upper`
+    // break) — with a huge multiple the walk never terminates (the
+    // per-request preparation wedged) and the crossing arms that would
+    // have refused the pair never got to speak. The 1e300 multiple makes
+    // the fast path prove every walked point a non-multiple, so pre-fix
+    // this pin wedges; post-fix the emptied joint window is the crossing.
+    #[test]
+    fn a_negative_joint_window_crosses_instead_of_walking() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3,
+                "anyOf": [
+                    {"type": "integer", "minimum": 5, "maximum": 9, "multipleOf": 1e300},
+                    {"type": "integer", "minimum": 100, "maximum": 200}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict, None,
+            "the joint window max(0, 5)=5 > min(3, 9)=3 is empty — the crossing, not a walk — all={all} strict={strict:?}"
+        );
+    }
+
+    // Round 41 (fresh r10 review, live-proven): the joint scan's domain
+    // is integers, but the pair judge admits `type: "number"` sides, and
+    // a real-valued window holds fractions between the scan points —
+    // `[1, 2] x 0.01` admits 1.28 exactly, so the integer scan's
+    // all-non-multiple verdict refused a satisfiable pair and the tool
+    // lost strict. A number-typed window keeps the old read (the
+    // crossing arms only): the integer scan runs when a side forces
+    // integers or the window holds the single point.
+    #[test]
+    fn a_number_typed_joint_window_keeps_the_fractional_reading() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1,
+                "maximum": 2,
+                "multipleOf": 0.01,
+                "anyOf": [{"type": "number", "minimum": 0, "maximum": 3}]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "1.28 is a wire multiple of 0.01 inside [1, 2]; the integer-point scan must not empty a real-valued window — all={all} strict={strict:?}"
+        );
+    }
+
+    // Round 41 (fresh r10 review, live-proven): the dead-`oneOf` drop
+    // recursed under `not`/`if`/`then`/`else`, where emptiness INVERTS —
+    // dropping `legacy` from `not:{properties:{legacy:<dead union>}}`
+    // turned "objects that carry legacy" into a shape that matches
+    // nothing (callable-by-nothing), and the same drop under `then`
+    // silently deleted a conditional constraint. The drop inherits the
+    // round-33 prune ban: beneath a negation or conditional it does not
+    // descend at all.
+    #[test]
+    fn the_dead_oneof_drop_never_touches_negation_or_conditionals() {
+        let mut parameters = json!({
+            "type": "object",
+            "required": ["cmd"],
+            "properties": {"cmd": {"type": "string"}},
+            "not": {"properties": {"legacy": {"oneOf": [{}, {"description": "deprecated"}]}}}
+        });
+        sanitize_for_xai_parameters(&mut parameters);
+        assert!(
+            parameters["not"]["properties"].get("legacy").is_some(),
+            "the drop must not descend beneath a negation — emptiness inverts there: {parameters}"
+        );
+
+        let mut conditional = json!({
+            "type": "object",
+            "properties": {"cmd": {"type": "string"}},
+            "if": {"properties": {"verbose": {"type": "boolean"}}},
+            "then": {"properties": {"mode": {"oneOf": [{}, {"title": "t"}]}}}
+        });
+        sanitize_for_xai_parameters(&mut conditional);
+        assert!(
+            conditional["then"]["properties"].get("mode").is_some(),
+            "a conditional constraint must not be silently deleted: {conditional}"
+        );
+    }
+
+    // Round 41 (fresh r10 review, live-proven): the drop's `required`
+    // read saw only the SIBLING-level array. A property demanded through
+    // a same-instance applicator — `allOf:[{required:["x"]}]` at the
+    // root (the flatten strips the applicator before the drop runs, so
+    // the demanded name is threaded in from the pre-flatten shape) or on
+    // the holding object itself — dropped anyway, and the demanded name
+    // became undeclared and admit-anything (widening). An object
+    // carrying any same-instance applicator keeps its properties map
+    // intact.
+    #[test]
+    fn the_dead_oneof_drop_respects_same_instance_applicator_demand() {
+        // Two branches: a single-branch allOf dissolves through the
+        // single-element collapse (the demanded name lands in the root's
+        // own `required` and the sibling read sees it), so the live
+        // widening needs a composition only the flatten strips.
+        let mut root_demanded = json!({
+            "type": "object",
+            "properties": {"x": {"oneOf": [{}, {}]}},
+            "allOf": [{"required": ["x"]}, {"type": "object"}]
+        });
+        sanitize_for_xai_parameters(&mut root_demanded);
+        assert!(
+            root_demanded["properties"].get("x").is_some(),
+            "a property demanded through a root applicator must not drop: {root_demanded}"
+        );
+
+        let mut nested_demanded = json!({
+            "type": "object",
+            "properties": {"outer": {
+                "type": "object",
+                "properties": {"x": {"oneOf": [{}, {}]}},
+                "allOf": [{"required": ["x"]}, {"type": "object"}],
+                "required": ["outer"]
+            }},
+            "required": ["outer"]
+        });
+        sanitize_for_xai_parameters(&mut nested_demanded);
+        assert!(
+            nested_demanded["properties"]["outer"]["properties"]
+                .get("x")
+                .is_some(),
+            "a property demanded through a nested applicator must not drop: {nested_demanded}"
+        );
+    }
+
+    // Round 41 (fresh r10 review): `default` is an annotation the MFJS
+    // validator allows and never validates against — a use-site `default`
+    // override colliding with the definition's own dropped the whole tool
+    // from every Moonshot request for zero safety gain, one keyword
+    // family over the round-40 exemption the same block already draws.
+    #[test]
+    fn kimi_root_ref_inlines_a_colliding_default_sibling() {
+        let mut parameters = json!({
+            "$ref": "#/$defs/x",
+            "default": {"mode": "override"},
+            "$defs": {"x": {"type": "object", "default": {"mode": "defined"}}}
+        });
+        inline_internal_kimi_root_ref(&mut parameters)
+            .expect("an annotation collision must inline with the use-site value");
+        assert_eq!(parameters["default"], json!({"mode": "override"}));
+    }
+
+    // Round 41 (fresh r10 review): the draft-4 conversion took ANY bound
+    // value beside the boolean — `{"minimum": {"x": 1},
+    // "exclusiveMinimum": true}` manufactured `exclusiveMinimum: {"x":1}`
+    // where the pre-round-40 drop removed the boolean and left the junk
+    // bound for the gate's junk-bound arm. The conversion now requires a
+    // numeric bound; junk keeps dropping the boolean alone.
+    #[test]
+    fn a_junk_draft4_bound_drops_only_the_boolean() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"score": {"type": "number", "minimum": {"x": 1}, "exclusiveMinimum": true}},
+            "required": ["score"]
+        });
+        let removed = sanitize_for_strict(&mut schema);
+        let score = &schema["properties"]["score"];
+        assert!(
+            score.get("exclusiveMinimum").is_none(),
+            "a non-numeric bound must not convert into an exclusive keyword: {score}"
+        );
+        assert_eq!(
+            score["minimum"],
+            json!({"x": 1}),
+            "the junk bound stays untouched for the gate's junk-bound arm: {score}"
+        );
+        assert_eq!(removed, Vec::<String>::new());
+    }
+
+    // Round 41 (fresh r10 review): the digest's SipHash key comes from a
+    // per-thread `RandomState` — `DefaultHasher::new()` is keyed with the
+    // FIXED constants (0, 0), so the old "process-randomly keyed" claim
+    // was false and identical inputs hashed identical digests in every
+    // thread, letting a hostile catalog grind a birthday collision
+    // offline against a known verdict.
+    #[test]
+    fn memo_digest_keys_differ_across_threads() {
+        let serialized = "schema-bytes-for-the-digest-key-pin";
+        let parent = strict_gate_memo_key(serialized);
+        let child = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| strict_gate_memo_key(serialized));
+            handle.join().expect("child thread joins")
+        });
+        assert_ne!(
+            parent, child,
+            "the digest key must be keyed per process, not with fixed constants"
+        );
+    }
+
+    // Round 41 (fresh r10 review): the pin-free null-collapse guard
+    // refused on `$id` (a pure identifier — it cannot bind a null) and
+    // on bare conditional halves (an `if` with no `then`/`else`, or bare
+    // `then`/`else` with no `if`, is a no-op) — all three refused
+    // otherwise-lossless merges. A REAL conditional still refuses.
+    #[test]
+    fn pure_identifiers_and_bare_conditional_halves_stay_lossless_merges() {
+        let mut with_id = json!({
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "$id": "https://example.com/string"}
+            ]
+        });
+        sanitize(&mut with_id);
+        assert_eq!(
+            with_id["nullable"],
+            json!(true),
+            "a pure identifier cannot bind null; the merge is lossless: {with_id}"
+        );
+        assert!(with_id.get("anyOf").is_none(), "{with_id}");
+
+        let mut bare_if = json!({
+            "anyOf": [{"type": "null"}, {"type": "string", "if": {"properties": {}}}]
+        });
+        sanitize(&mut bare_if);
+        assert_eq!(
+            bare_if["nullable"],
+            json!(true),
+            "an `if` without `then`/`else` is a no-op: {bare_if}"
+        );
+        assert!(bare_if.get("anyOf").is_none(), "{bare_if}");
+
+        let mut bare_then = json!({
+            "anyOf": [{"type": "null"}, {"type": "string", "then": {"required": ["a"]}}]
+        });
+        sanitize(&mut bare_then);
+        assert_eq!(
+            bare_then["nullable"],
+            json!(true),
+            "a `then` without `if` is a no-op: {bare_then}"
+        );
+        assert!(bare_then.get("anyOf").is_none(), "{bare_then}");
+
+        // Keep-side: a real conditional can bind null; the union stays.
+        let mut real_conditional = json!({
+            "anyOf": [
+                {"type": "null"},
+                {"type": "string", "if": {"required": ["a"]}, "then": {"minLength": 1}}
+            ]
+        });
+        sanitize(&mut real_conditional);
+        assert!(
+            real_conditional.get("anyOf").is_some(),
+            "a real conditional binds null; the union stays: {real_conditional}"
+        );
+    }
+
+    // Round 41 (fresh r10 review): the survivor's own `nullable` marker
+    // is BRANCH-INTERNAL — it scopes only the branch's instances. Carrying
+    // a `nullable: false` over let the merged shape refuse the very null
+    // the union's `{type: null}` branch admits, silently (the authored
+    // language was null ∪ string; the merge shipped string-only).
+    #[test]
+    fn a_survivor_nullable_marker_does_not_kill_the_null_branch() {
+        let mut schema = json!({
+            "anyOf": [{"type": "null"}, {"type": "string", "nullable": false}]
+        });
+        sanitize(&mut schema);
+        assert_eq!(schema["type"], json!("string"), "{schema}");
+        assert_eq!(
+            schema["nullable"],
+            json!(true),
+            "the branch-internal marker must not refuse the union's own null member: {schema}"
+        );
+        assert!(schema.get("anyOf").is_none(), "{schema}");
+
+        // Keep-side: the PARENT-authored `nullable: false` is an
+        // instance-level constraint (the r31 pin) and still refuses the
+        // null member.
+        let mut parent_authored = json!({
+            "nullable": false,
+            "anyOf": [{"type": "null"}, {"type": "string"}]
+        });
+        sanitize(&mut parent_authored);
+        assert_eq!(
+            parent_authored["nullable"],
+            json!(false),
+            "the instance-level spelling survives: {parent_authored}"
+        );
+    }
+
+    // Round 41 (fresh r10 review): a bare `additionalItems` (no `items`)
+    // applies from position 0 in the only dialect where both spellings
+    // are live (2019-09), so either position family merging into a node
+    // carrying another re-partitions the governed positions —
+    // `{additionalItems: false}` beside `prefixItems: [...]` authored
+    // only `[]` valid and the merge admitted `["x"]`.
+    #[test]
+    fn prefix_items_pairs_with_a_bare_additional_items() {
+        let mut schema = json!({
+            "additionalItems": false,
+            "anyOf": [{"prefixItems": [{"type": "string"}]}]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_some(),
+            "position families must not merge across each other: {schema}"
+        );
+    }
+
+    // Round 41 (fresh r10 review, audit receipt): the r10 perf lane
+    // suspected const values bypass the byte cap the enum members draw.
+    // They do not — the member-value cap in `value_satisfies_string_
+    // constraints` refuses any judged string past 4 KB, so an oversized
+    // const is unjudgeable and fails closed beside a judged constraint
+    // exactly like an oversized enum member. This pin freezes that
+    // boundary; no round-41 change was needed.
+    #[test]
+    fn an_oversized_const_is_unjudgeable_at_the_member_value_cap() {
+        let big = "x".repeat(4_097);
+        let mut budget = 1024usize;
+        let satisfiable = schema_pair_satisfiable(
+            &json!({"type": "string", "const": big}),
+            &json!({"type": "string", "minLength": 1}),
+            &json!({}),
+            0,
+            &mut budget,
+        );
+        assert!(
+            !satisfiable,
+            "an unchaseable const beside a judged constraint fails closed"
+        );
+        // Keep-side: a small const still certifies.
+        let mut small_budget = 1024usize;
+        let small = schema_pair_satisfiable(
+            &json!({"type": "string", "const": "x"}),
+            &json!({"type": "string", "minLength": 1}),
+            &json!({}),
+            0,
+            &mut small_budget,
+        );
+        assert!(small, "a chaseable const keeps certifying");
+    }
+
+    // Mutation discriminator (round 41): the crossing's exact arm reads
+    // a's lower against b's upper; only the SECOND call order checks b's
+    // lower against a's upper. The pair is NUMBER-typed deliberately —
+    // the joint multipleOf scan abstains on real-valued windows, so the
+    // crossing arms are the only deciders here, and a branch whose
+    // window sits entirely above the node's is invisible to the first
+    // order alone. Deleting either order at a call site must redden
+    // this pin.
+    #[test]
+    fn the_crossing_probe_runs_in_both_argument_orders() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 20,
+                "anyOf": [{"type": "number", "maximum": 5}]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict, None,
+            "the node's window [20, ∞) and the branch's (-∞, 5] cross — all={all} strict={strict:?}"
         );
     }
 }
