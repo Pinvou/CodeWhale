@@ -13105,6 +13105,26 @@ async fn cancelled_subagent_result(
     }
 }
 
+/// Bound the malformed-arguments receipt at the consumer: the provenance
+/// field is plain serde input, so a foreign or hand-built response can carry
+/// an arbitrarily large recorded message and the child transcript must not
+/// absorb it (round-17 review). The cut lands on a char boundary and the
+/// ellipsis marks the truncation.
+fn malformed_arguments_receipt(tool_name: &str, core_message: &str) -> String {
+    const RECEIPT_BOUND_BYTES: usize = 1024;
+    if core_message.len() <= RECEIPT_BOUND_BYTES {
+        return format!("Error: Invalid input for tool '{tool_name}': {core_message}");
+    }
+    let mut cut = RECEIPT_BOUND_BYTES;
+    while !core_message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "Error: Invalid input for tool '{tool_name}': {}…",
+        &core_message[..cut]
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_subagent(
     runtime: &SubAgentRuntime,
@@ -13860,8 +13880,7 @@ async fn run_subagent(
                 .as_ref()
                 .and_then(|receipts| receipts.get(&tool_id))
             {
-                let receipt =
-                    format!("Error: Invalid input for tool '{tool_name}': {core_message}");
+                let receipt = malformed_arguments_receipt(&tool_name, core_message.as_str());
                 record_agent_progress(
                     runtime,
                     &agent_id,

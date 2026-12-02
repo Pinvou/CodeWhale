@@ -4047,11 +4047,15 @@ impl Engine {
             // surfaced once that loop ends. The schema-directed refinement
             // below therefore runs only when the generic parse receipt is
             // the current block: a higher-precedence receipt (tool-call
-            // budget exhausted, Plan mode) or a policy gate (deny-list,
-            // allow-list, host policy, caller) must keep its own truthful
-            // receipt instead of being overwritten by a "retry with field X"
-            // that would spend a model round on a call that cannot run
-            // (round-16 review). Known limits, recorded in the round-14/15
+            // budget exhausted, Plan mode) is set before this gate and a
+            // policy gate (deny-list, allow-list, host policy, caller) sits
+            // behind it, so the refinement fires only when the parse gate
+            // was the FIRST block (`parse_receipt_only`) — the policy gates
+            // are skipped entirely that round rather than keeping a receipt
+            // beside it, and the model meets them on its next, well-formed
+            // attempt instead of being overwritten by a "retry with field
+            // X" that would spend a model round on a call that cannot run
+            // (round-16 review; precision corrected round-17). Known limits, recorded in the round-14/15
             // reviews: (1) `incomplete_stream_missing_field`
             // resolves the schema through the pre-alias spelling, so a call
             // whose registered name only exists after `canonical_action_alias`
@@ -4092,8 +4096,8 @@ impl Engine {
             }
 
             // The schema-directed refinement runs only against the generic
-            // parse receipt (see the note above): every policy gate keeps
-            // its own receipt.
+            // parse receipt (see the note above): a policy block skips the
+            // refinement for the round.
             if incomplete_stream_input
                 && parse_receipt_only
                 && let Some(error) =

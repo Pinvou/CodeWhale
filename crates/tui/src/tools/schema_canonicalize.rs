@@ -27,17 +27,22 @@ use serde_json::Value;
 pub fn canonicalize_schema(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            // `enum`, `const`, and `default` carry INSTANCE data, not
-            // schema: an object under them is a literal argument, and a
-            // `required` key inside that literal is plugin data. Sorting
-            // its array or rebuilding its keys rewrites the only permitted
-            // value — `enum: [{"required": ["b","a"]}]` advertised as
-            // `["a","b"]` excludes the argument the plugin declared — so
-            // these subtrees are skipped entirely. Their bytes come from
-            // the manifest verbatim on every reconnect, so prefix-cache
-            // stability is preserved (review 5915330170, the registry
-            // companion to the sanitizer's enum/const instance-data rule).
-            const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default"];
+            // `enum`, `const`, `default`, and `examples` carry INSTANCE
+            // data, not schema: an object under them is a literal argument,
+            // and a `required` key inside that literal is plugin data.
+            // Sorting its array or rebuilding its keys rewrites the only
+            // permitted value — `enum: [{"required": ["b","a"]}]`
+            // advertised as `["a","b"]` excludes the argument the plugin
+            // declared — so these subtrees are skipped entirely. Their
+            // bytes come from the manifest verbatim on every reconnect, so
+            // prefix-cache stability is preserved (review 5915330170, the
+            // registry companion to the sanitizer's instance-data rule;
+            // `examples` joined the sanitizer's skip set in round 13 and
+            // the canonicalizer — which runs right after it on the registry
+            // lane — takes the same set in round 17: sorting an example
+            // payload's `required` rewrote the byte-for-byte literal the
+            // sanitizer had just preserved).
+            const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples"];
             // Sort `required` arrays (they are sets per JSON Schema spec).
             if let Some(Value::Array(req)) = map.get_mut("required") {
                 sort_string_array(req);
@@ -80,6 +85,7 @@ pub fn canonicalize_schema(value: &mut Value) {
                         | "$defs"
                         | "definitions"
                         | "dependentSchemas"
+                        | "dependencies"
                 ) && let Some(name_map) = v.as_object_mut()
                 {
                     let old = std::mem::take(name_map);
@@ -435,5 +441,84 @@ mod tests {
         assert_eq!(schema["enum"][1]["other"], json!(["q", "p"]));
         assert_eq!(schema["const"]["required"], json!(["d", "c"]));
         assert_eq!(schema["default"]["sorted"], json!(["k", "j"]));
+    }
+
+    #[test]
+    fn examples_payloads_stay_byte_verbatim() {
+        // Round 13 made `examples` instance data in every sanitizer walk
+        // (its payloads reach the wire byte-for-byte); the canonicalizer —
+        // which runs right after sanitize on the registry lane — kept
+        // sorting example payloads' `required` arrays and rebuilding their
+        // keys, rewriting the literal the sanitizer had just preserved
+        // (round-17 review). The subtree must stay verbatim while the
+        // schema's own contract arrays still canonicalize.
+        let mut schema = json!({
+            "type": "object",
+            "required": ["zeta", "alpha"],
+            "examples": [
+                {"required": ["b", "a"], "mode": {"sorted": ["y", "x"]}},
+                {"query": "z", "other": 1}
+            ]
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(
+            schema["required"],
+            json!(["alpha", "zeta"]),
+            "the schema's own required set is still canonicalized"
+        );
+        assert_eq!(
+            schema["examples"][0]["required"],
+            json!(["b", "a"]),
+            "the example payload's required array keeps its declared order"
+        );
+        assert_eq!(
+            serde_json::to_string(&schema["examples"][1]).unwrap(),
+            r#"{"query":"z","other":1}"#,
+            "the example payload's key order is not rebuilt: {schema}"
+        );
+        assert_eq!(
+            schema["examples"][0]["mode"]["sorted"],
+            json!(["y", "x"]),
+            "nested data arrays inside the example stay untouched"
+        );
+    }
+
+    #[test]
+    fn draft07_dependency_schemas_canonicalize_despite_instance_named_triggers() {
+        // draft-07 `dependencies` entries are keyed by TRIGGER names, so an
+        // entry keyed `enum` used to hit the instance-data skip in the
+        // generic recursion and its schema was never canonicalized — two
+        // orderings of the same dependency kept different bytes across
+        // reconnects (round-17 review; the sanitizer's six walks got the
+        // dependencies name-map arm in round 15).
+        let mut a = json!({
+            "type": "object",
+            "dependencies": {
+                "enum": {"const": {"x": 1}, "required": ["b", "a"]}
+            }
+        });
+        let mut b = json!({
+            "type": "object",
+            "dependencies": {
+                "enum": {"required": ["a", "b"], "const": {"x": 1}}
+            }
+        });
+        canonicalize_schema(&mut a);
+        canonicalize_schema(&mut b);
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+            "logically equivalent dependency schemas must produce identical bytes"
+        );
+        assert_eq!(
+            a["dependencies"]["enum"]["const"],
+            json!({"x": 1}),
+            "the dependency's const literal stays verbatim: {a}"
+        );
+        assert_eq!(
+            a["dependencies"]["enum"]["required"],
+            json!(["a", "b"]),
+            "the dependency schema's required order is canonicalized"
+        );
     }
 }

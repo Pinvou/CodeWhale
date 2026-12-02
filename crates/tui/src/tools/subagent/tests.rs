@@ -28063,3 +28063,45 @@ fn coordination_lane_precedence_matches_the_isolation_seam() {
         "the manifest leg covers a claim-less worktree child"
     );
 }
+
+#[test]
+fn malformed_arguments_receipt_names_the_tool_and_carries_the_recorded_message() {
+    // The refusal receipt follows the engine's `Invalid input for tool`
+    // convention and carries the decoder's recorded core message verbatim
+    // (the e2e pins assert only the chat.rs-sourced substrings, so a
+    // mutation dropping the prefix stays green without this pin — round-17
+    // review).
+    let receipt = malformed_arguments_receipt(
+        "bash",
+        "malformed tool arguments from model: expected a JSON object, got not-json{",
+    );
+    assert_eq!(
+        receipt,
+        "Error: Invalid input for tool 'bash': malformed tool arguments from \
+         model: expected a JSON object, got not-json{"
+    );
+}
+
+#[test]
+fn malformed_arguments_receipt_rebounds_a_foreign_oversized_value() {
+    // The field is plain serde input: a foreign or hand-built response can
+    // carry an arbitrarily large value. The consumer re-bounds on a char
+    // boundary so a hostile payload cannot inject megabytes into the child
+    // transcript (round-17 review).
+    let huge = format!("{}{}", "x".repeat(4096), "终点");
+    let receipt = malformed_arguments_receipt("bash", &huge);
+    assert!(
+        receipt.len() < 2048,
+        "the receipt is bounded, got {} bytes",
+        receipt.len()
+    );
+    assert!(receipt.starts_with("Error: Invalid input for tool 'bash': "));
+    assert!(receipt.ends_with('…'), "the truncation marks the cut");
+    assert!(
+        !receipt.contains("终点"),
+        "the cut lands before the multibyte tail: {receipt}"
+    );
+    // In-bound values pass through untouched.
+    let small = malformed_arguments_receipt("bash", "expected a JSON object");
+    assert!(small.ends_with("expected a JSON object"));
+}
