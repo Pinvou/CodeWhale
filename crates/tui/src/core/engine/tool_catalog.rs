@@ -1282,6 +1282,11 @@ fn is_shell_tool_name(tool_name: &str) -> bool {
             | "exec_shell_interact"
             | "task_shell_start"
             | "task_shell_wait"
+            | "terminal/run"
+            | "terminal/send"
+            | "terminal/wait"
+            | "terminal/cancel"
+            | "terminal/reset"
     )
 }
 
@@ -1559,7 +1564,15 @@ pub(super) fn execute_tool_search(
     catalog: &[Tool],
     active_tools: &mut HashSet<String>,
 ) -> Result<ToolResult, ToolError> {
-    execute_tool_search_inner(tool_name, input, catalog, active_tools, None, None)
+    execute_tool_search_inner(
+        tool_name,
+        input,
+        catalog,
+        AppMode::Agent,
+        active_tools,
+        None,
+        None,
+    )
 }
 
 /// Execute tool search while retaining activated schemas in the conversation
@@ -1577,10 +1590,31 @@ pub(crate) fn execute_tool_search_with_cache(
     cache: &mut crate::core::session::ToolActivationCache,
     connecting_mcp_servers: Option<&[String]>,
 ) -> Result<ToolResult, ToolError> {
+    execute_tool_search_in_mode_with_cache(
+        tool_name,
+        input,
+        catalog,
+        AppMode::Agent,
+        active_tools,
+        cache,
+        connecting_mcp_servers,
+    )
+}
+
+pub(super) fn execute_tool_search_in_mode_with_cache(
+    tool_name: &str,
+    input: &serde_json::Value,
+    catalog: &[Tool],
+    mode: AppMode,
+    active_tools: &mut HashSet<String>,
+    cache: &mut crate::core::session::ToolActivationCache,
+    connecting_mcp_servers: Option<&[String]>,
+) -> Result<ToolResult, ToolError> {
     execute_tool_search_inner(
         tool_name,
         input,
         catalog,
+        mode,
         active_tools,
         Some(cache),
         connecting_mcp_servers,
@@ -1591,6 +1625,7 @@ fn execute_tool_search_inner(
     tool_name: &str,
     input: &serde_json::Value,
     catalog: &[Tool],
+    mode: AppMode,
     active_tools: &mut HashSet<String>,
     cache: Option<&mut crate::core::session::ToolActivationCache>,
     connecting_mcp_servers: Option<&[String]>,
@@ -1613,10 +1648,11 @@ fn execute_tool_search_inner(
     )?)
     .unwrap_or(TOOL_SEARCH_DEFAULT_MAX_RESULTS)
     .clamp(1, TOOL_SEARCH_MAX_RESULTS_LIMIT);
+    let visible = mode_visible_catalog(catalog, mode);
     let mut discovered = if match_kind == "regex" {
-        discover_tools_with_regex(catalog, query, max_results)?
+        discover_tools_with_regex(&visible, query, max_results)?
     } else {
-        discover_tools_with_bm25_like(catalog, query, max_results)
+        discover_tools_with_bm25_like(&visible, query, max_results)
     };
     let remaining_results = max_results.saturating_sub(discovered.len());
     let unavailable = if match_kind == "regex" {
@@ -1841,7 +1877,7 @@ mod synthetic_name_tests;
 #[test]
 fn plan_visibility_keeps_work_catalog_available() {
     use serde_json::json;
-    let catalog: Vec<Tool> = ["bash", "Bash", "exec_shell", "read"]
+    let catalog: Vec<Tool> = ["bash", "Bash", "exec_shell", "terminal/run", "read"]
         .into_iter()
         .map(|name| {
             serde_json::from_value(json!({
@@ -1868,13 +1904,41 @@ fn plan_visibility_keeps_work_catalog_available() {
 
     // An exact search cannot reactivate a tool carried over from Work.
     active.clear();
-    let query = json!({"query":"^bash$", "match":"regex"});
+    let query = json!({"query":"(?m)^bash$", "match":"regex"});
     execute_tool_search(TOOL_SEARCH_NAME, &query, &plan, &mut active).expect("empty search");
     assert!(active.is_empty());
 
     let work = mode_visible_catalog(&catalog, AppMode::Agent);
     execute_tool_search(TOOL_SEARCH_NAME, &query, &work, &mut active).expect("Work search");
     assert!(active.contains("bash"));
+    active.clear();
+    let mut cache = ToolActivationCache::default();
+    execute_tool_search_in_mode_with_cache(
+        TOOL_SEARCH_NAME,
+        &query,
+        &catalog,
+        AppMode::Agent,
+        &mut active,
+        &mut cache,
+        None,
+    )
+    .expect("cache a Work tool");
+    let result = execute_tool_search_in_mode_with_cache(
+        TOOL_SEARCH_NAME,
+        &query,
+        &catalog,
+        AppMode::Plan,
+        &mut active,
+        &mut cache,
+        None,
+    )
+    .expect("Plan search");
+    assert!(cache.names().any(|name| name == "bash"));
+    assert_eq!(
+        result.metadata.expect("search receipt")["tool_references"],
+        json!([])
+    );
+
     let request = active_tools_for_request(&work, &active, true).expect("Work tools");
     assert!(request.iter().any(|tool| tool.name == "bash"));
 }

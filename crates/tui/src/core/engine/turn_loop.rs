@@ -5134,10 +5134,11 @@ impl Engine {
                         // yet", not "absent", and the model retries instead
                         // of declaring the capability missing.
                         let connecting_mcp_servers = self.mcp_boot_search_status().await;
-                        let result = super::tool_catalog::execute_tool_search_with_cache(
+                        let result = super::tool_catalog::execute_tool_search_in_mode_with_cache(
                             &tool_name,
                             &tool_input,
-                            &super::tool_catalog::mode_visible_catalog(tool_catalog, *mode),
+                            tool_catalog,
+                            *mode,
                             active_tool_names,
                             &mut self.session.tool_activation_cache,
                             connecting_mcp_servers.as_deref(),
