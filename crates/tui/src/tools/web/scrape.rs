@@ -242,8 +242,19 @@ pub fn looks_like_bing_rss(body: &str) -> bool {
 /// callers must gate on "zero parsed results" before consulting this
 /// signal, exactly like [`is_duckduckgo_challenge`]. A result page that
 /// happens to quote one of these words never reaches this check with
-/// results attached.
-pub fn is_bing_challenge(body: &str) -> bool {
+/// results attached. `query` is the user's search text, stripped from the
+/// body before matching: a genuine zero-result page echoes the query back
+/// ("Bing: <query> 没有找到..."), so a query that itself contains a marker
+/// word ("验证码 平台") must not be misread as a challenge.
+pub fn is_bing_challenge(body: &str, query: &str) -> bool {
+    let body: std::borrow::Cow<'_, str> = if query.trim().is_empty() {
+        std::borrow::Cow::Borrowed(body)
+    } else {
+        // The echo is a literal copy of the query text, so a plain
+        // case-sensitive removal is enough; marker matching below stays
+        // case-insensitive as before.
+        std::borrow::Cow::Owned(body.replace(query, ""))
+    };
     let lower = body.to_lowercase();
     lower.contains("captcha")
         || lower.contains("verify you are human")
@@ -739,22 +750,50 @@ mod tests {
     #[test]
     fn is_bing_challenge_matches_only_interstitial_markers() {
         assert!(is_bing_challenge(
-            r#"<html><body>Please verify: enter the <b>captcha</b> to continue.</body></html>"#
+            r#"<html><body>Please verify: enter the <b>captcha</b> to continue.</body></html>"#,
+            "三体 刘慈欣"
         ));
         assert!(is_bing_challenge(
-            "<html><body>Verify you are human</body></html>"
+            "<html><body>Verify you are human</body></html>",
+            "三体 刘慈欣"
         ));
         assert!(is_bing_challenge(
-            "<html><body>检测到异常流量，请完成人机验证</body></html>"
+            "<html><body>检测到异常流量，请完成人机验证</body></html>",
+            "三体 刘慈欣"
         ));
         assert!(is_bing_challenge(
-            "<html><body>请完成验证后继续搜索</body></html>"
+            "<html><body>请完成验证后继续搜索</body></html>",
+            "三体 刘慈欣"
         ));
         // Benign pages: an empty result page and a normal SERP that merely
         // loads known challenge-page script assets.
-        assert!(!is_bing_challenge("<html><body></body></html>"));
         assert!(!is_bing_challenge(
-            r#"<html><head><script src="/PowChallengeSolver.js"></script><script src="/sj_cook.js"></script></head><body><li class="b_algo"><h2><a href="https://example.com">Result</a></h2></li></body></html>"#
+            "<html><body></body></html>",
+            "三体 刘慈欣"
+        ));
+        assert!(!is_bing_challenge(
+            r#"<html><head><script src="/PowChallengeSolver.js"></script><script src="/sj_cook.js"></script></head><body><li class="b_algo"><h2><a href="https://example.com">Result</a></h2></li></body></html>"#,
+            "三体 刘慈欣"
+        ));
+    }
+
+    #[test]
+    fn is_bing_challenge_ignores_query_echo_containing_marker_words() {
+        // A query that itself contains a marker word, echoed back on a
+        // genuine zero-result page, must not read as a challenge.
+        let zero_result_echo =
+            "<html><body>Bing: 验证码 平台 没有找到与您的搜索匹配的结果</body></html>";
+        assert!(!is_bing_challenge(zero_result_echo, "验证码 平台"));
+        // Repetitions of the echo (title + footer) are removed as well.
+        let echoed_twice = "<html><head><title>验证码 平台 - 搜索</title></head><body>验证码 平台 未找到结果</body></html>";
+        assert!(!is_bing_challenge(echoed_twice, "验证码 平台"));
+        // Blank queries cannot be stripped, so the body is matched as-is —
+        // and this echo does contain the marker word, so it detects.
+        assert!(is_bing_challenge(zero_result_echo, "  "));
+        // A marker independent of the query echo still detects the challenge.
+        assert!(is_bing_challenge(
+            "<html><body>Bing: 验证码 平台 — unusual traffic detected, enter the captcha</body></html>",
+            "验证码 平台"
         ));
     }
 }

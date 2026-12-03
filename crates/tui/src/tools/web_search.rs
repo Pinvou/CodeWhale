@@ -1462,6 +1462,10 @@ async fn run_scrape_search_with_endpoints(
         .allow_bing_fallback
         .unwrap_or_else(|| duckduckgo_allows_bing_fallback(context.search_base_url.as_deref()));
     check_policy(decider, &duckduckgo_host)?;
+    // Budget anchor for the Bing fallback: the DDG leg consumes part of the
+    // wall-clock budget, and the fallback's relevance-retry gate must see
+    // the remaining budget, not the full timeout.
+    let ddg_started = Instant::now();
     let resp = client
         .get(&url)
         .header(
@@ -1523,13 +1527,14 @@ async fn run_scrape_search_with_endpoints(
     }
 
     check_policy(decider, BING_HOST)?;
+    let ddg_elapsed_ms = u64::try_from(ddg_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match run_bing_search(
         &client,
         &query.query,
         query.locale.as_deref(),
         max_results,
         endpoints.bing,
-        timeout_ms,
+        timeout_ms.saturating_sub(ddg_elapsed_ms),
     )
     .await
     {
@@ -1557,11 +1562,14 @@ async fn run_scrape_search_with_endpoints(
                 }),
             })
         }
-        Ok(_) if blocked => Err(ToolError::execution_failed(
-            "DuckDuckGo returned a bot challenge and Bing fallback returned no results",
-        )),
+        // When Bing itself met a challenge, say so before the generic
+        // "DDG blocked + empty fallback" wording: the specific cause (and its
+        // remedy — egress, not the DDG endpoint) must win the message.
         Ok(outcome) if outcome.challenge => Err(ToolError::execution_failed(
             "Bing fallback returned a bot challenge",
+        )),
+        Ok(_) if blocked => Err(ToolError::execution_failed(
+            "DuckDuckGo returned a bot challenge and Bing fallback returned no results",
         )),
         Err(error) if blocked => Err(ToolError::execution_failed(format!(
             "DuckDuckGo returned a bot challenge and Bing fallback failed: {error}"
@@ -2395,7 +2403,7 @@ async fn run_bing_search(
                 });
             }
             // RSS-shaped but zero items: fall through to the HTML channel.
-        } else if is_bing_challenge(&body) {
+        } else if is_bing_challenge(&body, query) {
             // The RSS request met a challenge interstitial: report it instead
             // of hammering the HTML channel with the same blocked fingerprint.
             return Ok(BingSearchOutcome {
@@ -2420,7 +2428,7 @@ async fn run_bing_search(
     if entries.is_empty() {
         return Ok(BingSearchOutcome {
             entries: Vec::new(),
-            challenge: is_bing_challenge(&body),
+            challenge: is_bing_challenge(&body, query),
             used_relevance_retry: false,
         });
     }
@@ -5160,6 +5168,68 @@ mod tests {
                 .count(),
             1,
             "the challenged bing fallback must not try the html channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn double_challenge_reports_the_bing_challenge_specifically() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Both legs are challenged: DuckDuckGo serves its anomaly modal and
+        // the Bing rss channel serves the interstitial (the 500 catch-all
+        // proves the challenge short-circuits the channel chain).
+        Mock::given(method("GET"))
+            .and(path("/html/"))
+            .and(query_param("q", "double challenge"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<html><body><div class="anomaly-modal">Unfortunately, bots use DuckDuckGo too</div></body></html>"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_CHALLENGE_PAGE))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::DuckDuckGo;
+        context.search_base_url = Some(format!("{}/html/", server.uri()));
+        let query = SearchQuery::new("double challenge".to_string(), 5, None, Vec::new(), None);
+        let error = run_scrape_search_with_endpoints(
+            SearchProvider::DuckDuckGo,
+            &query,
+            15_000,
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect_err("a challenged bing fallback must surface, not collapse into the ddg message");
+
+        let msg = error.to_string();
+        // The Bing-specific wording must win over the generic "DDG blocked
+        // and the fallback returned no results" sentence.
+        assert!(
+            msg.contains("Bing fallback returned a bot challenge"),
+            "got `{msg}`"
+        );
+        assert!(
+            !msg.contains("Bing fallback returned no results"),
+            "got `{msg}`"
         );
     }
 
