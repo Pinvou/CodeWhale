@@ -773,7 +773,7 @@ echo hello
             .await
             .expect_err("a capped, unparseable stdout must not pass as a success");
         match err {
-            ToolError::ExecutionFailed { message } => {
+            ToolError::ExecutionFailed { message, .. } => {
                 assert!(
                     message.contains("truncated") && message.contains("size cap"),
                     "the error must name the truncation evidence: {}",

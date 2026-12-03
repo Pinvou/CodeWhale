@@ -5623,7 +5623,7 @@ fn finish_contract_bash_result(
         return Err(if cancelled_by_waiter {
             ToolError::cancelled(message)
         } else {
-            ToolError::execution_failed(message)
+            ToolError::execution_failed_with_metadata(message, metadata)
         });
     }
 

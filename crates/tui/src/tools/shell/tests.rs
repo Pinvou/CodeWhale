@@ -219,6 +219,9 @@ fn contract_bash_nonzero_is_an_error_with_status_after_output() {
             .to_string()
             .ends_with("before\n\nCommand exited with code 7")
     );
+    let metadata = error.metadata().expect("nonzero exit metadata");
+    assert_eq!(metadata["status"], "Failed");
+    assert_eq!(metadata["exit_code"], 7);
 }
 
 #[cfg(unix)]
@@ -507,6 +510,8 @@ async fn lowercase_bash_timeout_uses_seconds_and_fails() {
             .contains("Command timed out after 0.01 seconds"),
         "{error}"
     );
+    let metadata = error.metadata().expect("timeout metadata");
+    assert_eq!(metadata["status"], "TimedOut");
 }
 
 fn execute_shell(
@@ -3191,7 +3196,7 @@ async fn lowercase_bash_preserves_observed_foreground_cancellation() {
         let error = result.expect_err("stopped command has a terminal error");
         match (stopped_elsewhere, error) {
             (false, ToolError::Cancelled { message })
-            | (true, ToolError::ExecutionFailed { message }) => {
+            | (true, ToolError::ExecutionFailed { message, .. }) => {
                 assert!(message.ends_with("Command aborted"), "{message}");
             }
             (stopped_elsewhere, error) => {
@@ -3284,7 +3289,7 @@ async fn lowercase_bash_preserves_natural_exit_during_late_cancellation() {
         .expect("waiter resolves after the late cancellation")
         .expect_err("nonzero exits remain errors");
     match error {
-        ToolError::ExecutionFailed { message } => {
+        ToolError::ExecutionFailed { message, .. } => {
             assert!(message.ends_with("Command exited with code 7"), "{message}");
         }
         error => panic!("late cancellation replaced the natural failure: {error:?}"),
