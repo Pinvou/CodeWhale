@@ -183,6 +183,7 @@ pub(crate) enum DegradedReason {
     BackendFallback { from: BackendId, to: BackendId },
     ChallengeDetected { backend: BackendId },
     ScrapeFallback { from: BackendId, to: BackendId },
+    RelevanceRetry { backend: BackendId },
     KnobIgnored { knob: QueryKnob },
     PostFiltered { knob: QueryKnob },
     SynthesizedResults,
@@ -210,6 +211,10 @@ impl DegradedReason {
                 "{} returned no usable results; used {} fallback",
                 from.as_str(),
                 to.as_str()
+            ),
+            Self::RelevanceRetry { backend } => format!(
+                "{} results did not match the query terms; retried with international results",
+                backend.as_str()
             ),
             Self::KnobIgnored { knob } => {
                 format!("{} filter was not enforced by this backend", knob.as_str())
@@ -483,5 +488,36 @@ mod tests {
         let warning = receipt.warning().expect("warning");
         assert!(warning.contains("bot challenge"));
         assert!(warning.contains("used bing fallback"));
+    }
+
+    #[test]
+    fn relevance_retry_receipt_records_international_retry() {
+        // The Bing scrape's query-collapse repair (`ensearch=1` retry) must
+        // surface as a machine-readable degraded reason, not as a silent
+        // result swap.
+        let receipt = SearchReceipt {
+            backend: BackendId::Bing,
+            backend_detail: None,
+            requested: SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None),
+            capabilities: QueryCapabilities::count_only(),
+            honored: HonoredQueryCapabilities {
+                max_results: true,
+                ..HonoredQueryCapabilities::default()
+            },
+            degraded: vec![DegradedReason::RelevanceRetry {
+                backend: BackendId::Bing,
+            }],
+            latency_ms: 7,
+            cache_hit: false,
+        };
+
+        let value = serde_json::to_value(&receipt).expect("receipt serializes");
+        assert_eq!(value["backend"], "bing");
+        assert_eq!(
+            value["degraded"][0],
+            serde_json::json!({"kind": "relevance_retry", "backend": "bing"})
+        );
+        let warning = receipt.warning().expect("warning");
+        assert!(warning.contains("retried with international"), "{warning}");
     }
 }
