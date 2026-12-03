@@ -2498,6 +2498,10 @@ fn bing_relevance_retry_budget_allows(elapsed_ms: u64, timeout_ms: u64) -> bool 
 /// "successfully" into results that have nothing to do with the query.
 /// Detection is deliberately conservative:
 /// - non-Han queries never qualify (the observed collapse is Han-only);
+/// - queries that yield fewer than two whitespace-separated tokens never
+///   qualify: a no-space Chinese query ("三体刘慈欣") is one whole-string
+///   token that no relevant result title can contain, so requiring it would
+///   misclassify every correct answer as collapsed;
 /// - single-character tokens are ignored (they match almost anything);
 /// - results qualify only when EVERY token is missing from the first five
 ///   titles/snippets/URLs — a single hit keeps the response.
@@ -2510,7 +2514,7 @@ fn bing_results_look_degenerate(query: &str, results: &[WebSearchEntry]) -> bool
         .filter(|token| token.chars().count() >= 2)
         .map(str::to_lowercase)
         .collect();
-    if tokens.is_empty() {
+    if tokens.len() < 2 {
         return false;
     }
     let haystacks: Vec<String> = results
@@ -3592,6 +3596,34 @@ mod tests {
             ),
         ];
         assert!(super::bing_results_look_degenerate("三体 刘慈欣", &junk));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_never_flags_single_token_queries() {
+        // A no-space Chinese query is ONE whole-string token; a relevant
+        // result contains "三体" but never the full joined string, so the
+        // old all-tokens-miss rule misclassified every correct answer as
+        // collapsed and burned a pointless ensearch retry.
+        let relevant = vec![degeneracy_entry(
+            "三体（刘慈欣创作的系列小说）_百度百科",
+            "https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303",
+            Some("《三体》是刘慈欣创作的系列长篇科幻小说。"),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体刘慈欣",
+            &relevant
+        ));
+        // Even a full miss stays silent for a single-token query: with no
+        // second token there is no cross-token collapse evidence.
+        let unrelated = vec![degeneracy_entry(
+            "Example Domain",
+            "https://example.com/",
+            Some("This domain is for use in examples."),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体刘慈欣",
+            &unrelated
+        ));
     }
 
     #[test]
