@@ -2329,6 +2329,21 @@ fn xai_drop_dead_nested_oneofs(
                         xai_drop_dead_nested_oneofs(item, dropped, depth + 1, demanded);
                     }
                 }
+            } else if key == "$defs" || key == "definitions" {
+                // Round 42 (fresh r10 review): a definition table is a
+                // NAME map, not a schema node — its member names are
+                // user-chosen and collide with schema keywords, so
+                // walking the table object read a definition named
+                // `properties` as a parameter surface and dropped the
+                // definition's own keyword members (its
+                // `additionalProperties` died as a "dead optional").
+                // Walk each definition's value as the schema it is; the
+                // names never re-enter keyword position.
+                if let Value::Object(defs) = child {
+                    for schema in defs.values_mut() {
+                        xai_drop_dead_nested_oneofs(schema, dropped, depth + 1, demanded);
+                    }
+                }
             } else {
                 xai_drop_dead_nested_oneofs(child, dropped, depth + 1, demanded);
             }
@@ -8758,11 +8773,22 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         } else {
             upper.checked_sub(1)
         };
+        // Round 42 (fresh r10 review): integer-edge reasoning needs an
+        // integer guarantee from a side FIRST. A continuous `number`
+        // window holds reals between the tightened integer points, so
+        // tightening cannot speak for it: `(5, 6)` under `multipleOf:
+        // 0.5` admits 5.5 yet tightens to the empty integer span 6..5,
+        // and `(5, 7)` tightens to the single point 6 while 5.5
+        // satisfies `multipleOf: 5.5` — the old unconditional empty arm
+        // and the `lower == upper` scan grant refused both live windows.
+        // A continuous pair keeps the raw crossing arms below (a truly
+        // empty continuous window still crosses there; anything else
+        // honestly abstains), and the integer-only refusals keep their
+        // verdicts under the explicit guarantee.
+        let integer_guaranteed = integer_scan_sound_for(a) || integer_scan_sound_for(b);
         match (scan_lower, scan_upper) {
             (Some(lower), Some(upper)) if lower <= upper => {
-                let integer_scan_sound =
-                    lower == upper || integer_scan_sound_for(a) || integer_scan_sound_for(b);
-                if integer_scan_sound
+                if integer_guaranteed
                     && upper
                         .checked_sub(lower)
                         .is_some_and(|span| span < WINDOW_SCAN_SPAN)
@@ -8771,10 +8797,12 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                     return true;
                 }
             }
-            // The tightened joint window is empty (or the span was
-            // negative all along): no numeric instance satisfies both
-            // sides — the honest crossing.
-            (Some(_), Some(_)) => return true,
+            // The tightened integer joint window is empty: with a side
+            // forcing integers, no instance satisfies both sides — the
+            // honest crossing. A continuous pair falls through: its real
+            // window may hold non-integer instances the integer
+            // tightening cannot see.
+            (Some(_), Some(_)) if integer_guaranteed => return true,
             _ => {}
         }
     }
@@ -27768,8 +27796,9 @@ mod strict_fixwave_r41 {
     // `[1, 2] x 0.01` admits 1.28 exactly, so the integer scan's
     // all-non-multiple verdict refused a satisfiable pair and the tool
     // lost strict. A number-typed window keeps the old read (the
-    // crossing arms only): the integer scan runs when a side forces
-    // integers or the window holds the single point.
+    // crossing arms only): the integer scan runs only when a side
+    // forces integers (round 42 removed the single-point grant — a lone
+    // tightened point is not the whole real window).
     #[test]
     fn a_number_typed_joint_window_keeps_the_fractional_reading() {
         let (all, strict) = verdict(json!({
@@ -27788,6 +27817,66 @@ mod strict_fixwave_r41 {
             strict,
             Some(true),
             "1.28 is a wire multiple of 0.01 inside [1, 2]; the integer-point scan must not empty a real-valued window — all={all} strict={strict:?}"
+        );
+    }
+
+    // Round 42 (fresh r10 review): the tightened joint window's empty arm
+    // fired unconditionally, and the `lower == upper` single-point scan
+    // grant ran without an integer guarantee — both speak only for
+    // integer domains, while a continuous `number` window holds reals
+    // between the tightened integer points. `(5, 6)` tightens to the
+    // empty integer span 6..5, yet 5.5 is a wire multiple of 0.5 (and of
+    // 0.25) inside it: the pair was refused and the tool lost strict.
+    // The integer-tightened arms now require a side that forces
+    // integers; continuous pairs keep the raw crossing arms.
+    #[test]
+    fn a_continuous_open_window_is_not_emptied_by_integer_tightening() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "exclusiveMinimum": 5,
+                "exclusiveMaximum": 6,
+                "anyOf": [
+                    {"type": "number", "multipleOf": 0.5},
+                    {"type": "number", "multipleOf": 0.25}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "5.5 lies in the open window (5, 6) and is a multiple of 0.5 and 0.25 — the integer-tightened empty arm must not refuse a continuous pair — all={all} strict={strict:?}"
+        );
+    }
+
+    // The single-point mirror: `(5, 7)` tightens to the lone integer
+    // point 6, and 6 is not a multiple of 5.5 — but the real window
+    // admits 5.5 exactly. The `lower == upper` grant (sound only when a
+    // side forces integers) scanned that point pre-fix and refused the
+    // pair; under the guarantee gate the fractional witness keeps strict.
+    #[test]
+    fn a_single_point_integer_tightening_never_speaks_for_a_number_window() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "exclusiveMinimum": 5,
+                "exclusiveMaximum": 7,
+                "anyOf": [
+                    {"type": "number", "multipleOf": 5.5},
+                    {"type": "number", "minimum": 100, "maximum": 200}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "5.5 lies in (5, 7) and is a multiple of 5.5 — the single-point integer scan must not empty a real-valued window — all={all} strict={strict:?}"
         );
     }
 
@@ -27885,6 +27974,71 @@ mod strict_fixwave_r41 {
                 .get("x")
                 .is_some(),
             "a property demanded through a nested applicator must not drop: {nested_demanded}"
+        );
+    }
+
+    // Round 42 (fresh r10 review): the drop walked `$defs`/`definitions`
+    // tables as schema NODES, so a definition NAMED `properties` became a
+    // parameter surface — the table object's walk read the definition's
+    // own members as the parameter set and dropped its
+    // `additionalProperties` as a "dead optional parameter", widening
+    // the definition from empty-objects-only to arbitrary values while
+    // the note claimed a parameter removal. The table now walks each
+    // definition's VALUE as the schema it is: the witness keeps its
+    // keyword (its overlapping branch union included), no note is
+    // rendered, and the root reference keeps its target.
+    #[test]
+    fn the_dead_oneof_drop_walks_definition_tables_by_value() {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {"obj": {"$ref": "#/$defs/properties"}},
+            "required": ["obj"],
+            "$defs": {
+                "properties": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "oneOf": [{"type": "string"}, {"type": "string"}]
+                    }
+                }
+            }
+        });
+        let note = sanitize_for_xai_parameters(&mut parameters);
+        assert!(
+            note.is_none(),
+            "a definition named after a keyword holds schema keywords, not optional parameters — {note:?} {parameters}"
+        );
+        let definition = &parameters["$defs"]["properties"];
+        assert_eq!(
+            definition.get("additionalProperties"),
+            Some(&json!({"oneOf": [{"type": "string"}, {"type": "string"}]})),
+            "the definition's additionalProperties keyword must survive the definition-table walk: {parameters}"
+        );
+
+        // The contrast arm: a regular definition whose declared property
+        // carries a dead union is still reached through the by-value walk
+        // and still drops with the usual note.
+        let mut contrast = json!({
+            "type": "object",
+            "properties": {"mode": {"$ref": "#/$defs/span"}},
+            "required": ["mode"],
+            "$defs": {
+                "span": {
+                    "type": "object",
+                    "properties": {"legacy": {"oneOf": [{}, {"description": "deprecated"}]}}
+                }
+            }
+        });
+        let note = sanitize_for_xai_parameters(&mut contrast);
+        assert!(
+            note.as_deref()
+                .is_some_and(|note| note.contains("`legacy`")),
+            "a declared property's dead union inside a definition still drops: {note:?} {contrast}"
+        );
+        assert!(
+            contrast["$defs"]["span"]["properties"]
+                .get("legacy")
+                .is_none(),
+            "the dead union inside the definition's declared property is removed: {contrast}"
         );
     }
 
