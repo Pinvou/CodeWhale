@@ -1,9 +1,11 @@
 //! Shared DuckDuckGo / Bing SERP scrapers and spam filter.
 //!
 //! Covers the Bing HTML SERP, the Bing `format=rss` channel, and the
-//! DuckDuckGo HTML SERP. Used by both `web_search` and `web_run` so parser
-//! behavior (including the #964 evidence-based spam filter) cannot drift
-//! between the two paths.
+//! DuckDuckGo HTML SERP. Only the user agent and the DuckDuckGo HTML parser
+//! (with the #964 evidence-based spam filter) are shared between `web_search`
+//! and `web_run`; the Bing parsers — HTML SERP and `format=rss` — serve
+//! `web_search` alone, so their behavior is pinned by this module's tests
+//! rather than by a shared caller.
 
 use base64::{Engine as _, engine::general_purpose};
 use regex::Regex;
@@ -77,7 +79,12 @@ fn get_bing_snippet_re() -> &'static Regex {
 
 fn get_bing_rss_item_re() -> &'static Regex {
     BING_RSS_ITEM_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<item>(.*?)</item>"#).expect("bing rss item regex pattern is valid")
+        // Attributes on `<item>` (e.g. RDF's `rdf:about`) must not hide the
+        // element, but a self-closing `<item/>` carries no content: requiring
+        // whitespace before any attribute keeps it from matching as an
+        // opening tag and swallowing the following real item's block.
+        Regex::new(r#"(?is)<item(?:\s[^>]*)?>(.*?)</item>"#)
+            .expect("bing rss item regex pattern is valid")
     })
 }
 
@@ -89,9 +96,13 @@ fn get_bing_rss_title_re() -> &'static Regex {
 
 fn get_bing_rss_link_re() -> &'static Regex {
     BING_RSS_LINK_RE.get_or_init(|| {
-        // The RSS `<link>` element can be self-closing or carry attributes on
-        // intermediary-served channels, so the match stays lenient.
-        Regex::new(r#"(?is)<link[^>]*>(.*?)</link>"#).expect("bing rss link regex pattern is valid")
+        // The RSS `<link>` element can carry attributes on intermediary-served
+        // channels, so whitespace-led attributes are accepted. A self-closing
+        // `<link/>` is deliberately NOT matched as an opening tag: it carries
+        // no URL, and treating it as an opener would swallow the text up to
+        // the next real `</link>` (or yield an empty href).
+        Regex::new(r#"(?is)<link(?:\s[^>]*)?>(.*?)</link>"#)
+            .expect("bing rss link regex pattern is valid")
     })
 }
 
@@ -210,6 +221,9 @@ pub fn parse_bing_rss_results(body: &str, max_results: usize) -> Vec<ScrapedSear
             .map(|m| m.as_str())
             .unwrap_or("");
         let url = normalize_bing_url(href);
+        if url.is_empty() {
+            continue;
+        }
         if is_known_spam_url(&url) {
             continue;
         }
@@ -343,11 +357,25 @@ fn normalize_text(text: &str) -> String {
 /// RSS counterpart of [`normalize_text`] with the decode/strip order
 /// reversed: the feed escapes inner markup as `&lt;b&gt;`, so entities must
 /// become real tags before they can be stripped — the HTML order would
-/// leave decoded angle-bracket text behind unstripped.
+/// leave decoded angle-bracket text behind unstripped. CDATA wrappers are
+/// unwrapped first (their inner text is taken verbatim), or the whole block
+/// would either be dropped by the tag stripper or kept as literal
+/// `<![CDATA[` debris.
 fn normalize_rss_text(text: &str) -> String {
-    let decoded = decode_html_entities(text);
+    let unwrapped = strip_cdata_wrappers(text);
+    let decoded = decode_html_entities(&unwrapped);
     let stripped = strip_html_tags(&decoded);
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Take the inner text of every `<![CDATA[ ... ]]>` wrapper, leaving
+/// surrounding plain text untouched.
+fn strip_cdata_wrappers(text: &str) -> String {
+    static CDATA_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CDATA_RE.get_or_init(|| {
+        Regex::new(r"(?s)<!\[CDATA\[(.*?)\]\]>").expect("CDATA regex pattern is valid")
+    });
+    re.replace_all(text, "$1").to_string()
 }
 
 fn strip_html_tags(text: &str) -> String {
@@ -730,6 +758,94 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].url, "https://rust-lang.org/");
+    }
+
+    #[test]
+    fn bing_rss_self_closing_link_is_skipped_not_swallowed() {
+        // A self-closing `<link/>` carries no URL. Under the old
+        // `<link[^>]*>` opener it matched as an opening tag and swallowed
+        // everything up to the next real `</link>`, corrupting both items.
+        // Now the link-less item is skipped and the following item survives.
+        let body = r#"<rss version="2.0"><channel><item><title>No link here</title><link/>https://junk.example.com/leftover</item><item><title>Good item</title><link>https://good.example.com/page</link><description>d</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Good item");
+        assert_eq!(results[0].url, "https://good.example.com/page");
+    }
+
+    #[test]
+    fn bing_rss_link_attribute_variant_parses_and_empty_link_is_skipped() {
+        // Intermediary channels can decorate `<link>` with attributes.
+        let attributed = r#"<rss version="2.0"><channel><item><title>Attributed</title><link type="text/html">https://example.com/attr</link><description>d</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(attributed, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com/attr");
+
+        // An empty `<link></link>` yields no URL: the item is skipped.
+        let empty_link = r#"<rss version="2.0"><channel><item><title>Empty link</title><link></link><description>d</description></item></channel></rss>"#;
+        assert!(parse_bing_rss_results(empty_link, 10).is_empty());
+    }
+
+    #[test]
+    fn bing_rss_item_with_attributes_parses() {
+        // RDF-flavored feeds can decorate the item element itself; the
+        // attributes must not hide the item.
+        let body = r#"<rss version="2.0"><channel><item rdf:about="https://example.com/about"><title>Attributed item</title><link>https://example.com/about</link><description>d</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Attributed item");
+        assert_eq!(results[0].url, "https://example.com/about");
+    }
+
+    #[test]
+    fn bing_rss_empty_title_item_is_skipped() {
+        // An empty `<title></title>` is not a parseable result.
+        let body = r#"<rss version="2.0"><channel><item><title></title><link>https://example.com/empty</link><description>d</description></item><item><title>Real item</title><link>https://example.com/real</link><description>d</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Real item");
+    }
+
+    #[test]
+    fn bing_rss_blank_description_yields_no_snippet() {
+        let body = r#"<rss version="2.0"><channel><item><title>Empty desc</title><link>https://example.com/a</link><description></description></item><item><title>Blank desc</title><link>https://example.com/b</link><description>   </description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].snippet, None);
+        assert_eq!(results[1].snippet, None);
+    }
+
+    #[test]
+    fn bing_rss_cdata_wrappers_are_unwrapped() {
+        // Intermediary channels can wrap titles/descriptions in CDATA; the
+        // inner text must surface verbatim (raw markup stripped, not kept
+        // as literal `<![CDATA[` debris).
+        let body = r#"<rss version="2.0"><channel><item><title><![CDATA[三体全集（全三册）]]></title><link>https://weread.qq.com/web/reader/abc</link><description><![CDATA[每个人的<b>书架</b>上都该有套《三体》]]></description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "三体全集（全三册）");
+        assert_eq!(
+            results[0].snippet.as_deref(),
+            Some("每个人的书架上都该有套《三体》")
+        );
+    }
+
+    #[test]
+    fn bing_rss_max_results_zero_yields_empty() {
+        assert!(parse_bing_rss_results(BING_RSS_FIXTURE, 0).is_empty());
+    }
+
+    #[test]
+    fn is_bing_challenge_detects_usual_traffic_and_captcha_markers() {
+        assert!(is_bing_challenge(
+            "<html><body>We detected some unusual traffic from your network</body></html>",
+            "rust async"
+        ));
+        assert!(is_bing_challenge(
+            "<html><body>请输入图片中的验证码以继续</body></html>",
+            "rust async"
+        ));
     }
 
     #[test]
