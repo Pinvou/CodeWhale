@@ -1823,7 +1823,7 @@ fn oneof_node_defect(
     // ambiguous in the original (the union's own semantics, not a
     // preprocessing loss).
     let root_props = enclosing.get("properties").and_then(Value::as_object);
-    let mut group_shapes: std::collections::BTreeMap<(String, String), usize> =
+    let mut group_shapes: std::collections::BTreeMap<(Vec<String>, String), usize> =
         std::collections::BTreeMap::new();
     for branch in branches {
         if branch.get("type").and_then(Value::as_str) != Some("object") {
@@ -1882,17 +1882,20 @@ fn oneof_node_defect(
             }
             None => Value::Object(serde_json::Map::new()),
         };
-        // Length-prefixed join: a raw separator can collide — the group
-        // ["a\u{1}b"] and the group ["a", "b"] would share one key, count
-        // as "shared", and steer a usable union into the flattening
-        // fallback (fail-closed direction, but a real miscount; round-16
-        // review).
+        // The key IS the ordered-name vector: every spelling of an
+        // encoded join has collided with some group — a raw separator
+        // joins ["a\u{1}b"] and ["a", "b"] (round-16 review), and the
+        // length-prefixed join still keyed ["a"] and ["b"] alike
+        // (round-18 review: same-length different names read as one
+        // shared group and steered a usable exactly-one union into the
+        // flattening fallback, widening the language). A Vec<String> key
+        // compares the names themselves — no encoding, no collisions,
+        // and the R2 note names the real group.
         let group_key = (
             names
                 .iter()
-                .map(|name| format!("{}\u{1}", name.len()))
-                .collect::<Vec<_>>()
-                .concat(),
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
             signature.to_string(),
         );
         *group_shapes.entry(group_key).or_default() += 1;
@@ -6712,6 +6715,69 @@ mod tests {
             oneof_semantic_defect(&anyof_duplicates),
             None,
             "exactly-one rules do not apply to anyOf"
+        );
+    }
+
+    // Round 18 (fresh r10 review): both branches declare BOTH fields and
+    // only `required` differs — the shared-group signature normalizes
+    // equal (each branch pulls the root-undeclared field in), so the
+    // group key alone must tell the branches apart. The length-prefixed
+    // encoding keyed ["a"] and ["b"] alike ("1\\u{1}"): the exactly-one
+    // union read as one shared group and flattened, letting an object
+    // carrying BOTH fields — which exactly-one must reject — onto the
+    // wire. The key is the ordered-name vector itself now: same-length
+    // different names key apart, the pairwise admission arm's group
+    // discrimination proves the pair (a root-valid instance can omit
+    // the right branch's name), and the genuine exactly-one union ships
+    // verbatim.
+    #[test]
+    fn r2_same_length_different_required_names_key_apart() {
+        let same_length = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "required": ["a"]
+                },
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "required": ["b"]
+                }
+            ]
+        });
+        assert_eq!(
+            oneof_semantic_defect(&same_length),
+            None,
+            "same-length different required names key different groups — the exactly-one union must not flatten"
+        );
+    }
+
+    // The round-16 witness under the vector key: a separator-bearing
+    // name and a two-name group are different vectors outright — the
+    // collision the length-prefix encoded around is structurally gone,
+    // and the pair stays discriminated (each branch names a different
+    // required set).
+    #[test]
+    fn r2_separator_bearing_names_key_apart_from_multi_name_groups() {
+        let separators = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"a\u{1}b": {"type": "string"}},
+                    "required": ["a\u{1}b"]
+                },
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "required": ["a", "b"]
+                }
+            ]
+        });
+        assert_eq!(
+            oneof_semantic_defect(&separators),
+            None,
+            "a separator-bearing name and a two-name group are different vectors — the union stays discriminated"
         );
     }
 
