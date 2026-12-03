@@ -194,11 +194,11 @@ impl ToolSpec for WebSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query. Compatibility aliases: q, or search_query[0].q."
+                    "description": "Search query. Compatibility aliases: q, or search_query[0].q. For Chinese or Japanese searches with multiple keywords, separate them with spaces; unsegmented CJK strings can collapse into irrelevant single-character results."
                 },
                 "q": {
                     "type": "string",
-                    "description": "Search query."
+                    "description": "Search query. For Chinese or Japanese searches with multiple keywords, separate them with spaces; unsegmented CJK strings can collapse into irrelevant single-character results."
                 },
                 "search_query": {
                     "type": "array",
@@ -206,8 +206,14 @@ impl ToolSpec for WebSearchTool {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "q": { "type": "string" },
-                            "query": { "type": "string" },
+                            "q": {
+                                "type": "string",
+                                "description": "Search query. For Chinese or Japanese searches with multiple keywords, separate them with spaces; unsegmented CJK strings can collapse into irrelevant single-character results."
+                            },
+                            "query": {
+                                "type": "string",
+                                "description": "Search query. For Chinese or Japanese searches with multiple keywords, separate them with spaces; unsegmented CJK strings can collapse into irrelevant single-character results."
+                            },
                             "max_results": { "type": "integer" },
                             "recency": {
                                 "oneOf": [
