@@ -210,7 +210,10 @@ impl ToolSpec for WebSearchTool {
                                 ]
                             },
                             "domains": { "type": "array", "items": { "type": "string" } },
-                            "locale": { "type": "string" }
+                            "locale": {
+                                "type": "string",
+                                "description": "BCP 47-style result locale such as zh-CN or ja-JP; malformed values are ignored. Bing honors it via mkt/setlang; DuckDuckGo maps a fixed region list."
+                            }
                         }
                     }
                 },
