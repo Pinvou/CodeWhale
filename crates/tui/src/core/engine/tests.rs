@@ -39550,9 +39550,7 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
         "the initial surface carries the active tools"
     );
     assert!(
-        surface_active
-            .iter()
-            .all(|tool| tool.strict != Some(true)),
+        surface_active.iter().all(|tool| tool.strict != Some(true)),
         "the all-or-nothing funnel must restore the pristine, unstamped set \
          when a name-gated tool vetoes the catalog — the wire contract ships \
          no mixed strict sets"
