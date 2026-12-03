@@ -2329,6 +2329,21 @@ fn xai_drop_dead_nested_oneofs(
                         xai_drop_dead_nested_oneofs(item, dropped, depth + 1, demanded);
                     }
                 }
+            } else if key == "$defs" || key == "definitions" {
+                // Round 42 (fresh r10 review): a definition table is a
+                // NAME map, not a schema node — its member names are
+                // user-chosen and collide with schema keywords, so
+                // walking the table object read a definition named
+                // `properties` as a parameter surface and dropped the
+                // definition's own keyword members (its
+                // `additionalProperties` died as a "dead optional").
+                // Walk each definition's value as the schema it is; the
+                // names never re-enter keyword position.
+                if let Value::Object(defs) = child {
+                    for schema in defs.values_mut() {
+                        xai_drop_dead_nested_oneofs(schema, dropped, depth + 1, demanded);
+                    }
+                }
             } else {
                 xai_drop_dead_nested_oneofs(child, dropped, depth + 1, demanded);
             }
@@ -8463,17 +8478,15 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
         if span >= WINDOW_SCAN_SPAN {
             return false;
         }
-        // Round 35 (fresh r8 review, live-proven): the scan is the shared
-        // `window_admits_all_wire_multiples` helper — its decidable fast
-        // path for candidates smaller than the multiple replaced the
-        // round-34 span shortcut, whose `{0}`-candidate premise was false
-        // (the window [10, 12] with `multipleOf: 3`, span 2 < 3, holds
-        // the multiple 12; `[3, 3] x 3`, `[10, 10] x 0.5`, `[4, 6] x 5`
-        // were all refused too — satisfiable windows read as empty).
-        // Only Some(false) is emptiness: Some(true) found a multiple and
-        // None (undecidable) abstains, the honest verdict — the first
-        // cut of this wiring mapped None to empty and refused satisfiable
-        // windows whose scan hit the machinery's shift bound.
+        // Round 35 (fresh r8 review, live-proven), restacked over the
+        // census split's round-34-corrected step-magnitude split: the
+        // shared `window_admits_all_wire_multiples` helper subsumes that
+        // split — its magnitude fast path (a step beyond every reachable
+        // window point leaves zero the only candidate, so emptiness is an
+        // order check) generalizes the round-34 shortcut, and its bounded
+        // scan decides representable steps point-by-point. Only
+        // Some(false) is emptiness: Some(true) found a multiple and None
+        // (undecidable) abstains, the honest verdict.
         matches!(
             window_admits_all_wire_multiples(lower, upper, &[multiple]),
             Some(false)
@@ -8760,11 +8773,22 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         } else {
             upper.checked_sub(1)
         };
+        // Round 42 (fresh r10 review): integer-edge reasoning needs an
+        // integer guarantee from a side FIRST. A continuous `number`
+        // window holds reals between the tightened integer points, so
+        // tightening cannot speak for it: `(5, 6)` under `multipleOf:
+        // 0.5` admits 5.5 yet tightens to the empty integer span 6..5,
+        // and `(5, 7)` tightens to the single point 6 while 5.5
+        // satisfies `multipleOf: 5.5` — the old unconditional empty arm
+        // and the `lower == upper` scan grant refused both live windows.
+        // A continuous pair keeps the raw crossing arms below (a truly
+        // empty continuous window still crosses there; anything else
+        // honestly abstains), and the integer-only refusals keep their
+        // verdicts under the explicit guarantee.
+        let integer_guaranteed = integer_scan_sound_for(a) || integer_scan_sound_for(b);
         match (scan_lower, scan_upper) {
             (Some(lower), Some(upper)) if lower <= upper => {
-                let integer_scan_sound =
-                    lower == upper || integer_scan_sound_for(a) || integer_scan_sound_for(b);
-                if integer_scan_sound
+                if integer_guaranteed
                     && upper
                         .checked_sub(lower)
                         .is_some_and(|span| span < WINDOW_SCAN_SPAN)
@@ -8773,10 +8797,12 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                     return true;
                 }
             }
-            // The tightened joint window is empty (or the span was
-            // negative all along): no numeric instance satisfies both
-            // sides — the honest crossing.
-            (Some(_), Some(_)) => return true,
+            // The tightened integer joint window is empty: with a side
+            // forcing integers, no instance satisfies both sides — the
+            // honest crossing. A continuous pair falls through: its real
+            // window may hold non-integer instances the integer
+            // tightening cannot see.
+            (Some(_), Some(_)) if integer_guaranteed => return true,
             _ => {}
         }
     }
@@ -25757,6 +25783,103 @@ mod strict_fixwave_r38 {
         assert_eq!(strict, None);
     }
 
+    // Review P2 on the merged round-34 tree: a window narrower than the
+    // step can still hold a nonzero multiple — the width bounds how many
+    // multiples fit, never which values are multiples. The exact split
+    // keys on step magnitude; these controls pin both sides of it.
+    #[test]
+    fn narrow_windows_judge_nonzero_multiples_exactly() {
+        // [5, 5] with multipleOf 5: the single point is a legal multiple
+        // (the old width shortcut called this window empty).
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 5,
+                "multipleOf": 5
+            }},
+            "required": ["n"]
+        }));
+        assert!(all, "a degenerate window on its own multiple stays strict");
+        assert_eq!(strict, Some(true));
+        // [10, 11] with multipleOf 5: 10 lies inside.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 11,
+                "multipleOf": 5
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all,
+            "a narrow window holding a nonzero multiple stays strict"
+        );
+        assert_eq!(strict, Some(true));
+        // [1e20, 1e20] with multipleOf 1e20: the magnitude-range huge
+        // step has an in-window nonzero multiple the width shortcut also
+        // misread as empty.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 1e20,
+                "maximum": 1e20,
+                "multipleOf": 1e20
+            }},
+            "required": ["n"]
+        }));
+        assert!(all, "a magnitude-range huge multiple stays strict");
+        assert_eq!(strict, Some(true));
+        // [8, 10] with multipleOf 7: narrower than the step and holding
+        // no multiple of it — the bounded scan decides this empty, so the
+        // corrected split must not over-accept.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 8,
+                "maximum": 10,
+                "multipleOf": 7
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "a narrow window without any multiple fails closed");
+        assert_eq!(strict, None);
+        // Beyond-i128 steps keep the order-only refusal, with and without
+        // zero in the window.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5,
+                "multipleOf": 1e300
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all,
+            "zero is a multiple of everything, so [0, 5] stays strict"
+        );
+        assert_eq!(strict, Some(true));
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": -5,
+                "maximum": -1,
+                "multipleOf": 1e300
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "a negative window under a beyond-i128 step is empty");
+        assert_eq!(strict, None);
+    }
+
     // Round 34 (fresh r7 review, live-proven M-10): literal-keyed
     // instance data is DATA the tool can receive — the walk no longer
     // judges an enum member shaped like a constraint object.
@@ -25868,6 +25991,56 @@ mod strict_fixwave_r38 {
             ),
             "the plural sentence renders: {}",
             tool.description
+        );
+    }
+
+    /// The memo is keyed on schema bytes, so a neutral-named tool carrying
+    /// a name-excluded tool's schema seeds a strict verdict that the real
+    /// tool would hit on the next lookup — skipping the
+    /// `STRICT_UNUSABLE_TOOLS` wall and dropping the runtime-required
+    /// optionals (Jensen's round-34 integration review on #184). The
+    /// name-exclusion wall must therefore run before the memo: the seeded
+    /// entry stays cold for the real tool, which ships unchanged and
+    /// non-strict. Reverting the wall's position (memo first) turns this
+    /// red.
+    #[test]
+    fn memo_never_bypasses_the_name_exclusion_wall() {
+        let cloned_unusable_schema = json!({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["complete", "not_achieved"]},
+                "evidence": {"type": "string"},
+                "verification": {"type": "string"}
+            },
+            "required": ["status"]
+        });
+
+        // Seed: the neutral-named clone passes the gate and caches its
+        // strict projection (the optionals are removed inside the verdict).
+        let mut seed = vec![probe_tool("neutral-clone", cloned_unusable_schema.clone())];
+        assert!(
+            prepare_tools_for_strict_mode(&mut seed),
+            "the clone's schema is strict-representable"
+        );
+        assert_eq!(seed[0].strict, Some(true));
+        assert!(seed[0].input_schema["properties"].get("evidence").is_none());
+
+        // The REAL name-excluded tool arrives with a byte-identical schema:
+        // the memo must not hand it the strict verdict; the name wall
+        // ships it unchanged and non-strict with its optionals intact.
+        let mut real = vec![probe_tool("update_goal", cloned_unusable_schema)];
+        assert!(
+            !prepare_tools_for_strict_mode(&mut real),
+            "the name-excluded tool fails closed even on a warm memo"
+        );
+        assert_eq!(
+            real[0].strict, None,
+            "the name wall keeps the tool non-strict"
+        );
+        assert!(
+            real[0].input_schema["properties"].get("evidence").is_some(),
+            "the runtime-required optionals must survive untouched: {}",
+            real[0].input_schema
         );
     }
 }
@@ -27623,8 +27796,9 @@ mod strict_fixwave_r41 {
     // `[1, 2] x 0.01` admits 1.28 exactly, so the integer scan's
     // all-non-multiple verdict refused a satisfiable pair and the tool
     // lost strict. A number-typed window keeps the old read (the
-    // crossing arms only): the integer scan runs when a side forces
-    // integers or the window holds the single point.
+    // crossing arms only): the integer scan runs only when a side
+    // forces integers (round 42 removed the single-point grant — a lone
+    // tightened point is not the whole real window).
     #[test]
     fn a_number_typed_joint_window_keeps_the_fractional_reading() {
         let (all, strict) = verdict(json!({
@@ -27643,6 +27817,66 @@ mod strict_fixwave_r41 {
             strict,
             Some(true),
             "1.28 is a wire multiple of 0.01 inside [1, 2]; the integer-point scan must not empty a real-valued window — all={all} strict={strict:?}"
+        );
+    }
+
+    // Round 42 (fresh r10 review): the tightened joint window's empty arm
+    // fired unconditionally, and the `lower == upper` single-point scan
+    // grant ran without an integer guarantee — both speak only for
+    // integer domains, while a continuous `number` window holds reals
+    // between the tightened integer points. `(5, 6)` tightens to the
+    // empty integer span 6..5, yet 5.5 is a wire multiple of 0.5 (and of
+    // 0.25) inside it: the pair was refused and the tool lost strict.
+    // The integer-tightened arms now require a side that forces
+    // integers; continuous pairs keep the raw crossing arms.
+    #[test]
+    fn a_continuous_open_window_is_not_emptied_by_integer_tightening() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "exclusiveMinimum": 5,
+                "exclusiveMaximum": 6,
+                "anyOf": [
+                    {"type": "number", "multipleOf": 0.5},
+                    {"type": "number", "multipleOf": 0.25}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "5.5 lies in the open window (5, 6) and is a multiple of 0.5 and 0.25 — the integer-tightened empty arm must not refuse a continuous pair — all={all} strict={strict:?}"
+        );
+    }
+
+    // The single-point mirror: `(5, 7)` tightens to the lone integer
+    // point 6, and 6 is not a multiple of 5.5 — but the real window
+    // admits 5.5 exactly. The `lower == upper` grant (sound only when a
+    // side forces integers) scanned that point pre-fix and refused the
+    // pair; under the guarantee gate the fractional witness keeps strict.
+    #[test]
+    fn a_single_point_integer_tightening_never_speaks_for_a_number_window() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "exclusiveMinimum": 5,
+                "exclusiveMaximum": 7,
+                "anyOf": [
+                    {"type": "number", "multipleOf": 5.5},
+                    {"type": "number", "minimum": 100, "maximum": 200}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "5.5 lies in (5, 7) and is a multiple of 5.5 — the single-point integer scan must not empty a real-valued window — all={all} strict={strict:?}"
         );
     }
 
@@ -27740,6 +27974,71 @@ mod strict_fixwave_r41 {
                 .get("x")
                 .is_some(),
             "a property demanded through a nested applicator must not drop: {nested_demanded}"
+        );
+    }
+
+    // Round 42 (fresh r10 review): the drop walked `$defs`/`definitions`
+    // tables as schema NODES, so a definition NAMED `properties` became a
+    // parameter surface — the table object's walk read the definition's
+    // own members as the parameter set and dropped its
+    // `additionalProperties` as a "dead optional parameter", widening
+    // the definition from empty-objects-only to arbitrary values while
+    // the note claimed a parameter removal. The table now walks each
+    // definition's VALUE as the schema it is: the witness keeps its
+    // keyword (its overlapping branch union included), no note is
+    // rendered, and the root reference keeps its target.
+    #[test]
+    fn the_dead_oneof_drop_walks_definition_tables_by_value() {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {"obj": {"$ref": "#/$defs/properties"}},
+            "required": ["obj"],
+            "$defs": {
+                "properties": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "oneOf": [{"type": "string"}, {"type": "string"}]
+                    }
+                }
+            }
+        });
+        let note = sanitize_for_xai_parameters(&mut parameters);
+        assert!(
+            note.is_none(),
+            "a definition named after a keyword holds schema keywords, not optional parameters — {note:?} {parameters}"
+        );
+        let definition = &parameters["$defs"]["properties"];
+        assert_eq!(
+            definition.get("additionalProperties"),
+            Some(&json!({"oneOf": [{"type": "string"}, {"type": "string"}]})),
+            "the definition's additionalProperties keyword must survive the definition-table walk: {parameters}"
+        );
+
+        // The contrast arm: a regular definition whose declared property
+        // carries a dead union is still reached through the by-value walk
+        // and still drops with the usual note.
+        let mut contrast = json!({
+            "type": "object",
+            "properties": {"mode": {"$ref": "#/$defs/span"}},
+            "required": ["mode"],
+            "$defs": {
+                "span": {
+                    "type": "object",
+                    "properties": {"legacy": {"oneOf": [{}, {"description": "deprecated"}]}}
+                }
+            }
+        });
+        let note = sanitize_for_xai_parameters(&mut contrast);
+        assert!(
+            note.as_deref()
+                .is_some_and(|note| note.contains("`legacy`")),
+            "a declared property's dead union inside a definition still drops: {note:?} {contrast}"
+        );
+        assert!(
+            contrast["$defs"]["span"]["properties"]
+                .get("legacy")
+                .is_none(),
+            "the dead union inside the definition's declared property is removed: {contrast}"
         );
     }
 
