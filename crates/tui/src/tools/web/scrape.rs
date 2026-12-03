@@ -1,7 +1,9 @@
-//! Shared DuckDuckGo / Bing HTML SERP scrapers and spam filter.
+//! Shared DuckDuckGo / Bing SERP scrapers and spam filter.
 //!
-//! Used by both `web_search` and `web_run` so parser behavior (including the
-//! #964 evidence-based spam filter) cannot drift between the two paths.
+//! Covers the Bing HTML SERP, the Bing `format=rss` channel, and the
+//! DuckDuckGo HTML SERP. Used by both `web_search` and `web_run` so parser
+//! behavior (including the #964 evidence-based spam filter) cannot drift
+//! between the two paths.
 
 use base64::{Engine as _, engine::general_purpose};
 use regex::Regex;
@@ -27,6 +29,10 @@ static TAG_RE: OnceLock<Regex> = OnceLock::new();
 static BING_RESULT_RE: OnceLock<Regex> = OnceLock::new();
 static BING_TITLE_RE: OnceLock<Regex> = OnceLock::new();
 static BING_SNIPPET_RE: OnceLock<Regex> = OnceLock::new();
+static BING_RSS_ITEM_RE: OnceLock<Regex> = OnceLock::new();
+static BING_RSS_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+static BING_RSS_LINK_RE: OnceLock<Regex> = OnceLock::new();
+static BING_RSS_DESCRIPTION_RE: OnceLock<Regex> = OnceLock::new();
 
 fn get_title_re() -> &'static Regex {
     TITLE_RE.get_or_init(|| {
@@ -66,6 +72,33 @@ fn get_bing_snippet_re() -> &'static Regex {
     BING_SNIPPET_RE.get_or_init(|| {
         Regex::new(r#"(?is)<div[^>]*class=\"[^\"]*\bb_caption\b[^\"]*\"[^>]*>.*?<p[^>]*>(.*?)</p>"#)
             .expect("bing snippet regex pattern is valid")
+    })
+}
+
+fn get_bing_rss_item_re() -> &'static Regex {
+    BING_RSS_ITEM_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<item>(.*?)</item>"#).expect("bing rss item regex pattern is valid")
+    })
+}
+
+fn get_bing_rss_title_re() -> &'static Regex {
+    BING_RSS_TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<title>(.*?)</title>"#).expect("bing rss title regex pattern is valid")
+    })
+}
+
+fn get_bing_rss_link_re() -> &'static Regex {
+    BING_RSS_LINK_RE.get_or_init(|| {
+        // The RSS `<link>` element can be self-closing or carry attributes on
+        // intermediary-served channels, so the match stays lenient.
+        Regex::new(r#"(?is)<link[^>]*>(.*?)</link>"#).expect("bing rss link regex pattern is valid")
+    })
+}
+
+fn get_bing_rss_description_re() -> &'static Regex {
+    BING_RSS_DESCRIPTION_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<description>(.*?)</description>"#)
+            .expect("bing rss description regex pattern is valid")
     })
 }
 
@@ -147,6 +180,79 @@ pub fn parse_bing_results(html: &str, max_results: usize) -> Vec<ScrapedSearchRe
     results
 }
 
+/// Parse the Bing `format=rss` SERP channel: an RSS 2.0 feed whose fixed
+/// `<item>` blocks carry title/link/description with direct URLs (no
+/// `/ck/a` click tracking and a fraction of the HTML SERP size). Text
+/// ordering differs from [`normalize_text`]: the RSS description carries
+/// escaped HTML (`&lt;b&gt;`), so entities must be decoded before the tags
+/// can be stripped. Links still go through [`normalize_bing_url`], which
+/// handles both direct URLs and `/ck/a` wrappers. Known spam-domain hits
+/// are omitted.
+pub fn parse_bing_rss_results(body: &str, max_results: usize) -> Vec<ScrapedSearchResult> {
+    let mut results = Vec::new();
+    for cap in get_bing_rss_item_re().captures_iter(body) {
+        if results.len() >= max_results {
+            break;
+        }
+        let Some(block) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let Some(title_cap) = get_bing_rss_title_re().captures(block) else {
+            continue;
+        };
+        let title = normalize_rss_text(title_cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+        if title.is_empty() {
+            continue;
+        }
+        let href = get_bing_rss_link_re()
+            .captures(block)
+            .and_then(|link_cap| link_cap.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let url = normalize_bing_url(href);
+        if is_known_spam_url(&url) {
+            continue;
+        }
+        let snippet = get_bing_rss_description_re()
+            .captures(block)
+            .and_then(|desc_cap| desc_cap.get(1))
+            .map(|m| normalize_rss_text(m.as_str()))
+            .filter(|s| !s.is_empty());
+        results.push(ScrapedSearchResult {
+            title,
+            url,
+            snippet,
+        });
+    }
+    results
+}
+
+/// Whether a response body is the Bing `format=rss` channel rather than an
+/// HTML SERP (or a challenge interstitial). HTML pages carry `<link>` for
+/// stylesheets but never an `<item>` element, so only the pair identifies
+/// RSS when the XML prologue was trimmed by an intermediary.
+pub fn looks_like_bing_rss(body: &str) -> bool {
+    body.contains("<rss") || (body.contains("<item>") && body.contains("<link"))
+}
+
+/// Detect Bing bot-challenge interstitials. Two guards keep this from
+/// discarding real results: the markers are interstitial copy that ordinary
+/// pages do not carry — benign challenge-page script asset names such as
+/// `PoWChallengeSolver` or `sj_cook` deliberately do NOT match — and
+/// callers must gate on "zero parsed results" before consulting this
+/// signal, exactly like [`is_duckduckgo_challenge`]. A result page that
+/// happens to quote one of these words never reaches this check with
+/// results attached.
+pub fn is_bing_challenge(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("captcha")
+        || lower.contains("verify you are human")
+        || lower.contains("unusual traffic")
+        || body.contains("人机验证")
+        || body.contains("验证码")
+        || body.contains("请完成验证")
+}
+
 /// Detect DuckDuckGo bot-challenge interstitial HTML.
 pub fn is_duckduckgo_challenge(html: &str) -> bool {
     html.contains("anomaly-modal") || html.contains("Unfortunately, bots use DuckDuckGo too")
@@ -221,6 +327,16 @@ fn normalize_text(text: &str) -> String {
     let stripped = strip_html_tags(text);
     let decoded = decode_html_entities(&stripped);
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// RSS counterpart of [`normalize_text`] with the decode/strip order
+/// reversed: the feed escapes inner markup as `&lt;b&gt;`, so entities must
+/// become real tags before they can be stripped — the HTML order would
+/// leave decoded angle-bracket text behind unstripped.
+fn normalize_rss_text(text: &str) -> String {
+    let decoded = decode_html_entities(text);
+    let stripped = strip_html_tags(&decoded);
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn strip_html_tags(text: &str) -> String {
@@ -523,6 +639,122 @@ mod tests {
         ));
         assert!(!is_duckduckgo_challenge(
             r#"<a class="result__a" href="https://example.com">ok</a>"#
+        ));
+    }
+
+    // Trimmed from a real `https://www.bing.com/search?...&format=rss`
+    // response captured 2026-12-03 (mainland egress, ensearch=1): fixed
+    // RSS 2.0 channel, direct item links, escaped-markup descriptions.
+    const BING_RSS_FIXTURE: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: 三体 刘慈欣</title><link>http://www.bing.com:80/search?q=%e4%b8%89%e4%bd%93</link><description>Search results</description><item><title>三体（刘慈欣创作的系列小说）_百度百科</title><link>https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303</link><description>《三体》是刘慈欣创作的系列长篇科幻小说，由《三体》《三体2：黑暗森林》《三体3：死神永生》三部组成。</description><pubDate>Wed, 02 Dec 2026 03:12:00 GMT</pubDate></item><item><title>三体全集（全三册） - 刘慈欣 - 微信读书</title><link>https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a</link><description>每个人的书架上都该有套《三体》！</description><pubDate>Tue, 01 Dec 2026 19:41:00 GMT</pubDate></item></channel></rss>"#;
+
+    #[test]
+    fn parses_bing_rss_items_with_entities_and_direct_links() {
+        let results = parse_bing_rss_results(BING_RSS_FIXTURE, 10);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "三体（刘慈欣创作的系列小说）_百度百科");
+        assert_eq!(
+            results[0].url,
+            "https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303"
+        );
+        assert_eq!(
+            results[1].url,
+            "https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a"
+        );
+        assert!(
+            results[0]
+                .snippet
+                .as_deref()
+                .expect("description survives")
+                .contains("刘慈欣创作的系列长篇科幻小说")
+        );
+
+        // Synthetic entity cases: `&amp;` in the title, and an escaped
+        // `&lt;b&gt;` markup inside the description that must be decoded
+        // before the tags are stripped, leaving no tags behind.
+        let synthetic = r#"<rss version="2.0"><channel><item><title>Rust &amp; async</title><link>https://example.com/rust</link><description>&lt;b&gt;Bold&lt;/b&gt; &amp; useful</description></item></channel></rss>"#;
+        let parsed = parse_bing_rss_results(synthetic, 10);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Rust & async");
+        assert_eq!(parsed[0].snippet.as_deref(), Some("Bold & useful"));
+        assert!(!parsed[0].snippet.as_ref().expect("snippet").contains('<'));
+    }
+
+    #[test]
+    fn parses_bing_rss_truncates_and_filters_spam() {
+        let body = format!(
+            r#"<rss version="2.0"><channel>{}</channel></rss>"#,
+            [
+                "<item><title>Keep one</title><link>https://a.example.com/1</link><description>s</description></item>",
+                "<item><title>Spam drop</title><link>https://astralia.forumgratuit.org/spam</link><description>s</description></item>",
+                "<item><title>Keep two</title><link>https://b.example.com/2</link><description>s</description></item>",
+                "<item><title>Dropped by truncation</title><link>https://c.example.com/3</link><description>s</description></item>",
+            ]
+            .join("")
+        );
+        let results = parse_bing_rss_results(&body, 2);
+
+        assert_eq!(results.len(), 2, "max_results truncates after filtering");
+        assert_eq!(results[0].title, "Keep one");
+        assert_eq!(results[1].title, "Keep two");
+        assert!(
+            results
+                .iter()
+                .all(|result| !result.url.contains("forumgratuit")),
+            "known spam domain must be filtered"
+        );
+
+        // An item without a parseable title is skipped, not emitted empty.
+        let no_title = r#"<rss version="2.0"><channel><item><link>https://d.example.com/4</link></item></channel></rss>"#;
+        assert!(parse_bing_rss_results(no_title, 10).is_empty());
+    }
+
+    #[test]
+    fn bing_rss_links_unwrap_ck_redirects() {
+        // The RSS channel normally ships direct links, but intermediary or
+        // legacy responses can still carry the HTML channel's `/ck/a` click
+        // tracking; normalize_bing_url must unwrap both shapes.
+        let body = r#"<rss version="2.0"><channel><item><title>Wrapped</title><link>https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3JnLw&amp;ntb=1</link><description>s</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://rust-lang.org/");
+    }
+
+    #[test]
+    fn looks_like_bing_rss_rejects_html() {
+        assert!(looks_like_bing_rss(BING_RSS_FIXTURE));
+        // Prologue trimmed by an intermediary: `<item>` + `<link>` alone.
+        assert!(looks_like_bing_rss(
+            r#"<channel><item><title>t</title><link>https://example.com/a</link></item></channel>"#
+        ));
+        // HTML SERPs carry `<link>` (stylesheets) but never `<item>`.
+        assert!(!looks_like_bing_rss(
+            r#"<html><head><link rel="stylesheet" href="/s.css"></head><body><li class="b_algo"><h2><a href="https://example.com">R</a></h2></li></body></html>"#
+        ));
+        assert!(!looks_like_bing_rss("<html></html>"));
+        assert!(!looks_like_bing_rss(""));
+    }
+
+    #[test]
+    fn is_bing_challenge_matches_only_interstitial_markers() {
+        assert!(is_bing_challenge(
+            r#"<html><body>Please verify: enter the <b>captcha</b> to continue.</body></html>"#
+        ));
+        assert!(is_bing_challenge(
+            "<html><body>Verify you are human</body></html>"
+        ));
+        assert!(is_bing_challenge(
+            "<html><body>检测到异常流量，请完成人机验证</body></html>"
+        ));
+        assert!(is_bing_challenge(
+            "<html><body>请完成验证后继续搜索</body></html>"
+        ));
+        // Benign pages: an empty result page and a normal SERP that merely
+        // loads known challenge-page script assets.
+        assert!(!is_bing_challenge("<html><body></body></html>"));
+        assert!(!is_bing_challenge(
+            r#"<html><head><script src="/PowChallengeSolver.js"></script><script src="/sj_cook.js"></script></head><body><li class="b_algo"><h2><a href="https://example.com">Result</a></h2></li></body></html>"#
         ));
     }
 }
