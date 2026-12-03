@@ -5017,6 +5017,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relevance_retry_budget_gate_closes_after_a_slow_first_channel() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The collapsed-junk rss feed answers after ~1200ms. With a 2000ms
+        // budget the relevance-retry gate must close (elapsed*2 >= timeout):
+        // the ensearch retry must not fire, the first (junky) answer is
+        // returned as-is, and exactly one request leaves the process.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK)
+                    .set_delay(Duration::from_millis(1200)),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            2_000,
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a slow first channel must still answer");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 1, "the exhausted budget must not retry");
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "no retry, no receipt: {:?}",
+            raw.degraded
+        );
+        assert_eq!(raw.results.len(), 2, "the first answer is kept");
+        assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+    }
+
+    #[tokio::test]
+    async fn rss_transport_error_falls_back_to_html() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The rss channel fails at the status level (intermediary 500); the
+        // HTML channel answers. RSS is an optimization, not a requirement:
+        // the transport failure must fall through without erroring.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            15_000,
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a failing rss channel must fall through to html");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 1);
+        assert_eq!(raw.results[0].title, "Html fallback result");
+        assert_eq!(requests.len(), 2, "rss first (500), then html");
+        let rss_pairs: Vec<(String, String)> = requests[0].url.query_pairs().into_owned().collect();
+        assert!(
+            rss_pairs
+                .iter()
+                .any(|(key, value)| key == "format" && value == "rss")
+        );
+        let html_pairs: Vec<(String, String)> =
+            requests[1].url.query_pairs().into_owned().collect();
+        assert!(
+            html_pairs.iter().all(|(key, _)| key != "format"),
+            "html attempt must not carry format=rss"
+        );
+    }
+
+    #[tokio::test]
     async fn forkguard_bing_challenge_is_actionable_not_silent() {
         use crate::config::SearchProvider;
         use crate::tools::spec::ToolContext;
