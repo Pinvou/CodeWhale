@@ -57,7 +57,7 @@ const CORE_ACTION_TOOL_FALLBACKS: &[CoreActionToolFallback] = &[
     CoreActionToolFallback {
         name: "bash",
         description: "Run shell commands in the workspace.",
-        unavailable_reason: "Not present in the current model-visible catalog. The session profile, feature availability, or a command tool allow/deny gate can remove shell access. Plan keeps the same primitive identity but centrally refuses execution.",
+        unavailable_reason: "Not present in the current model-visible catalog. The session profile, feature availability, or a command tool allow/deny gate can remove shell access. Plan omits terminal tools from the model-visible catalog.",
     },
     CoreActionToolFallback {
         name: "read",
@@ -874,7 +874,7 @@ fn policy_tool_aliases(name: &str) -> &'static [&'static str] {
 
 /// A turn can switch modes while streaming. Keep the runtime catalog and
 /// activations for that transition, but use this view for model-facing requests
-/// and searches. The dispatch guard still rejects historical or guessed calls.
+/// and searches. Historical or guessed calls still go through dispatch policy.
 pub(super) fn mode_visible_catalog(
     catalog: &[Tool],
     mode: AppMode,

@@ -331,31 +331,32 @@ impl Engine {
         // exactly known. Anything else would be "the tools of some other
         // turn", which is the failure mode this command exists to avoid.
         let tools = match build.mcp.server_count() {
-            Some(mcp_server_count) => Availability::Exact(ToolSurfaceFacts {
-                catalog_tool_count: surface.catalog.len(),
-                deferred_tool_count: super::tool_catalog::mode_visible_catalog(
-                    &surface.catalog,
-                    surface.mode,
-                )
-                .iter()
-                .filter(|tool| tool.defer_loading.unwrap_or(false))
-                .count(),
-                active_tool_count: active_tools.len(),
-                active_tool_catalog_sha256: active_catalog_sha256,
-                tool_surface_budget: format!(
-                    "{:?}",
-                    route_context.capability_profile().tool_surface_budget
-                ),
-                standard_and_full_surfaces_collapsed: standard_and_full_collapse(
-                    &surface.catalog,
-                    &self.config.tools_always_load,
-                ),
-                mcp_server_count,
-                mcp_tool_count: active_tools
-                    .iter()
-                    .filter(|tool| build.mcp_tool_names.contains(&tool.name))
-                    .count(),
-            }),
+            Some(mcp_server_count) => {
+                let visible_catalog =
+                    super::tool_catalog::mode_visible_catalog(&surface.catalog, surface.mode);
+                Availability::Exact(ToolSurfaceFacts {
+                    catalog_tool_count: visible_catalog.len(),
+                    deferred_tool_count: visible_catalog
+                        .iter()
+                        .filter(|tool| tool.defer_loading.unwrap_or(false))
+                        .count(),
+                    active_tool_count: active_tools.len(),
+                    active_tool_catalog_sha256: active_catalog_sha256,
+                    tool_surface_budget: format!(
+                        "{:?}",
+                        route_context.capability_profile().tool_surface_budget
+                    ),
+                    standard_and_full_surfaces_collapsed: standard_and_full_collapse(
+                        &visible_catalog,
+                        &self.config.tools_always_load,
+                    ),
+                    mcp_server_count,
+                    mcp_tool_count: active_tools
+                        .iter()
+                        .filter(|tool| build.mcp_tool_names.contains(&tool.name))
+                        .count(),
+                })
+            }
             None => match &build.mcp {
                 McpToolState::Unavailable { reason } => Availability::unavailable_with(
                     UnavailableReason::McpStateNotSnapshottable,

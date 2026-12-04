@@ -13911,6 +13911,8 @@ fn metric_tool_names<'a>(
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
+    // Pinvou fork: Plan omits terminal tools from the outbound catalog and
+    // discovery. Upstream retains bash in the Plan catalog.
     let payload = measure_production_mode_tool_catalogs().await;
     let expected_active = HashSet::from([
         "agent",
@@ -19284,6 +19286,35 @@ fn runtime_mode_policy_updates_engine_session_mirrors() {
     assert_eq!(
         engine.session.approval_mode,
         crate::tui::approval::ApprovalMode::Bypass
+    );
+}
+
+#[test]
+fn entering_plan_declares_tool_catalog_prefix_change() {
+    let _lock = lock_test_env();
+    let tmp = tempdir().expect("tempdir");
+    let config = EngineConfig {
+        workspace: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    let (mut engine, _handle) = Engine::new(config, &Config::default());
+    engine.current_mode = AppMode::Agent;
+    engine.session.pending_prefix_change_reason = None;
+    let prompt = engine.session.system_prompt.clone();
+    let plan = crate::core::authority::TurnAuthority::from_effective_fields(
+        AppMode::Plan,
+        false,
+        false,
+        false,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+
+    engine.apply_runtime_mode_policy(&plan);
+
+    assert_eq!(engine.session.system_prompt, prompt);
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("mode")
     );
 }
 

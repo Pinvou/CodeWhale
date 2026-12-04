@@ -17,7 +17,8 @@ Implementation sources:
 
 ## Default-active contract
 
-New turns start with exactly seven model-facing names:
+By default, Work and Operate turns start with these seven model-facing names.
+Plan starts with the same list without `bash`.
 
 1. `read`
 2. `write`
@@ -45,7 +46,8 @@ The direct schemas deliberately stay small:
 | `tool_search` | `query`, optional matching controls | Discover policy-allowed deferred tools and add selected schemas to this conversation's toolbox. |
 
 Tools keep their names across modes. Plan omits shell tools such as `bash` from
-model requests and tool search, and refuses shell calls and file mutations.
+model requests and available tool-search results. Plan execution policy still
+applies to shell calls and file mutations.
 Work and Operate route those calls through approval, sandbox, trusted-path,
 repository-law, and managed-policy gates. Full Access changes
 ordinary approval behavior but does not bypass hard safety or repository law.

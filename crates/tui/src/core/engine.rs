@@ -2975,8 +2975,8 @@ impl Engine {
         if mode_changed {
             self.refresh_system_prompt_with_reason("mode");
         }
-        if plan_visibility_changed && self.session.pending_prefix_change_reason.is_none() {
-            self.session.pending_prefix_change_reason = Some("mode".to_string());
+        if plan_visibility_changed {
+            self.declare_prefix_change_if_unset("mode");
         }
         self.session.allow_shell = authority.allow_shell;
         self.config.allow_shell = authority.allow_shell;
