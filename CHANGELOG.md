@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keyless Bing search hardened against two silent failure modes: mainland
+  cn-edge result collapse for multi-token CJK queries (detected and retried
+  once with `ensearch=1` on the international index, recorded in the
+  receipt) and HTTP-200 bot-challenge interstitials (now an actionable
+  error instead of a silent "no results"). The `format=rss` channel is
+  tried first and falls back to the unchanged HTML channel; a non-RSS
+  answer is parsed as that HTML channel instead of being challenge-checked
+  unparsed, the challenge scrubber removes percent-encoded, plus-joined,
+  and HTML-escaped query echoes, `percent_decode` no longer panics on
+  malformed escapes before multibyte characters, whitespace-only RSS links
+  are dropped, and a hung `ensearch` retry is cut at the remaining budget
+  so an answered search stays an answer.
 - API-backed `[search]` providers now visibly degrade directly to the
   keyless Bing tail instead of routing through DuckDuckGo when
   unavailable: DuckDuckGo is unreachable from mainland-China networks

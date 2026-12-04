@@ -1,9 +1,9 @@
 //! Shared DuckDuckGo / Bing SERP scrapers and spam filter.
 //!
 //! Covers the Bing HTML SERP, the Bing `format=rss` channel, and the
-//! DuckDuckGo HTML SERP. Only the user agent and the DuckDuckGo HTML parser
-//! (with the #964 evidence-based spam filter) are shared between `web_search`
-//! and `web_run`; the Bing parsers — HTML SERP and `format=rss` — serve
+//! DuckDuckGo HTML SERP. Only the user agent is shared with `web_run` in
+//! production; `web_run`'s DuckDuckGo parser use is test-only drift
+//! protection. The Bing parsers — HTML SERP and `format=rss` — serve
 //! `web_search` alone, so their behavior is pinned by this module's tests
 //! rather than by a shared caller.
 
@@ -198,7 +198,11 @@ pub fn parse_bing_results(html: &str, max_results: usize) -> Vec<ScrapedSearchRe
 /// escaped HTML (`&lt;b&gt;`), so entities must be decoded before the tags
 /// can be stripped. Links still go through [`normalize_bing_url`], which
 /// handles both direct URLs and `/ck/a` wrappers. Known spam-domain hits
-/// are omitted.
+/// are omitted. The scanner matches `<item>` on the raw body before
+/// per-field CDATA unwrapping, so a `</item>` inside a CDATA section can
+/// split or fabricate items; Bing's channel escapes markup rather than
+/// using CDATA, and the field-level unwrapping covers the shapes it
+/// actually emits.
 pub fn parse_bing_rss_results(body: &str, max_results: usize) -> Vec<ScrapedSearchResult> {
     let mut results = Vec::new();
     for cap in get_bing_rss_item_re().captures_iter(body) {
@@ -221,7 +225,7 @@ pub fn parse_bing_rss_results(body: &str, max_results: usize) -> Vec<ScrapedSear
             .map(|m| m.as_str())
             .unwrap_or("");
         let url = normalize_bing_url(href);
-        if url.is_empty() {
+        if url.trim().is_empty() {
             continue;
         }
         if is_known_spam_url(&url) {
@@ -259,15 +263,45 @@ pub fn looks_like_bing_rss(body: &str) -> bool {
 /// results attached. `query` is the user's search text, stripped from the
 /// body before matching: a genuine zero-result page echoes the query back
 /// ("Bing: <query> 没有找到..."), so a query that itself contains a marker
-/// word ("验证码 平台") must not be misread as a challenge.
+/// word ("验证码 平台") must not be misread as a challenge. The echo takes
+/// more forms than the literal copy — Bing also embeds the query
+/// percent-encoded in URLs (terms joined by `+`, spaces as `%20`) and
+/// HTML-escaped in attributes — so every deterministic echo form is
+/// removed before matching, and only page content that survives all of
+/// them can flag a challenge.
 pub fn is_bing_challenge(body: &str, query: &str) -> bool {
     let body: std::borrow::Cow<'_, str> = if query.trim().is_empty() {
         std::borrow::Cow::Borrowed(body)
     } else {
-        // The echo is a literal copy of the query text, so a plain
-        // case-sensitive removal is enough; marker matching below stays
+        // Remove the raw echo first, then the derived echo forms: the
+        // plus-joined percent-encoded URL form, the `%20`-joined form, and
+        // the HTML-escaped form. Marker matching below stays
         // case-insensitive as before.
-        std::borrow::Cow::Owned(body.replace(query, ""))
+        let mut owned = body.replace(query, "");
+        let mut forms: Vec<String> = Vec::with_capacity(3);
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if terms.len() > 1 {
+            forms.push(
+                terms
+                    .iter()
+                    .map(|term| percent_encode_component(term))
+                    .collect::<Vec<_>>()
+                    .join("+"),
+            );
+        }
+        forms.push(percent_encode_component(query));
+        forms.push(
+            query
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
+        );
+        for form in forms {
+            if !form.is_empty() && form != query {
+                owned = owned.replace(&form, "");
+            }
+        }
+        std::borrow::Cow::Owned(owned)
     };
     let lower = body.to_lowercase();
     lower.contains("captcha")
@@ -430,7 +464,36 @@ pub fn decode_html_entities(text: &str) -> String {
     .to_string()
 }
 
-/// Percent-decode a URL component. `+` becomes space (query-string convention).
+/// One ASCII hex digit, case-insensitive.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-encode a query component: unreserved ASCII stays literal,
+/// everything else (including multibyte UTF-8) becomes `%XX` bytes. Enough
+/// to reconstruct the URL-echo forms Bing embeds in `og:url`, alternate
+/// links, and result hrefs.
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Percent-decode a URL component. `+` becomes space (query-string
+/// convention). Hex digits are validated on bytes, so a malformed escape
+/// (`%X` before a multibyte char, `%` at the end) passes through instead
+/// of slicing the input on a non-char boundary.
 pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
@@ -438,9 +501,8 @@ pub fn percent_decode(input: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                let hex = &input[i + 1..i + 3];
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
+                if let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                    out.push(hi << 4 | lo);
                     i += 3;
                     continue;
                 }
@@ -669,6 +731,19 @@ mod tests {
     }
 
     #[test]
+    fn percent_decode_passes_malformed_escapes_through() {
+        // A one-hex-digit escape before a multibyte char: the old
+        // slice-based decode cut into the middle of 三 and panicked on the
+        // non-char boundary. Byte-wise validation passes it through.
+        assert_eq!(percent_decode("%a三"), "%a三");
+        // Truncated escapes at the end of the input stay literal.
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%E"), "%E");
+        // Uppercase hex still decodes.
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
     fn is_duckduckgo_challenge_detects_interstitial() {
         assert!(is_duckduckgo_challenge(
             "Unfortunately, bots use DuckDuckGo too."
@@ -788,6 +863,14 @@ mod tests {
     }
 
     #[test]
+    fn bing_rss_whitespace_only_link_is_skipped() {
+        // A whitespace-only link decodes to a non-empty but blank URL: the
+        // guard must trim before treating the link as present.
+        let body = r#"<rss><channel><item><title>T</title><link>   </link><description>d</description></item></channel></rss>"#;
+        assert!(parse_bing_rss_results(body, 10).is_empty());
+    }
+
+    #[test]
     fn bing_rss_item_with_attributes_parses() {
         // RDF-flavored feeds can decorate the item element itself; the
         // attributes must not hide the item.
@@ -837,18 +920,6 @@ mod tests {
     }
 
     #[test]
-    fn is_bing_challenge_detects_usual_traffic_and_captcha_markers() {
-        assert!(is_bing_challenge(
-            "<html><body>We detected some unusual traffic from your network</body></html>",
-            "rust async"
-        ));
-        assert!(is_bing_challenge(
-            "<html><body>请输入图片中的验证码以继续</body></html>",
-            "rust async"
-        ));
-    }
-
-    #[test]
     fn looks_like_bing_rss_rejects_html() {
         assert!(looks_like_bing_rss(BING_RSS_FIXTURE));
         // Prologue trimmed by an intermediary: `<item>` + `<link>` alone.
@@ -881,6 +952,14 @@ mod tests {
             "<html><body>请完成验证后继续搜索</body></html>",
             "三体 刘慈欣"
         ));
+        assert!(is_bing_challenge(
+            "<html><body>We detected some unusual traffic from your network</body></html>",
+            "rust async"
+        ));
+        assert!(is_bing_challenge(
+            "<html><body>请输入图片中的验证码以继续</body></html>",
+            "rust async"
+        ));
         // Benign pages: an empty result page and a normal SERP that merely
         // loads known challenge-page script assets.
         assert!(!is_bing_challenge(
@@ -903,6 +982,14 @@ mod tests {
         // Repetitions of the echo (title + footer) are removed as well.
         let echoed_twice = "<html><head><title>验证码 平台 - 搜索</title></head><body>验证码 平台 未找到结果</body></html>";
         assert!(!is_bing_challenge(echoed_twice, "验证码 平台"));
+        // The URL echo is percent-encoded with terms joined by `+`; the
+        // marker word inside that form must not flag a challenge either.
+        let url_echo = r#"<html><body>没有找到与您的搜索匹配的结果</body><a href="/search?q=captcha+verification+test">换一组结果</a></html>"#;
+        assert!(!is_bing_challenge(url_echo, "captcha verification test"));
+        // Same for the HTML-escaped attribute echo.
+        let escaped_echo =
+            r#"<html><body>没有找到结果</body><div data-q="captcha &amp; bots"></div></html>"#;
+        assert!(!is_bing_challenge(escaped_echo, "captcha & bots"));
         // Blank queries cannot be stripped, so the body is matched as-is —
         // and this echo does contain the marker word, so it detects.
         assert!(is_bing_challenge(zero_result_echo, "  "));
