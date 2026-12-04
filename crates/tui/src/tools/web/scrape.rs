@@ -3,9 +3,15 @@
 //! Covers the Bing HTML SERP, the Bing `format=rss` channel, and the
 //! DuckDuckGo HTML SERP. Only the user agent is shared with `web_run` in
 //! production; `web_run`'s DuckDuckGo parser use is test-only drift
-//! protection. The Bing parsers — HTML SERP and `format=rss` — serve
-//! `web_search` alone, so their behavior is pinned by this module's tests
-//! rather than by a shared caller.
+//! protection. The Bing parsers — HTML SERP and `format=rss` — serve the
+//! search lane both `web_search` and `web.run`'s search action reach
+//! through `execute_search`, so their behavior is pinned by this module's
+//! tests rather than by a shared direct caller. The element regexes run on
+//! raw item blocks, so markup-literal text inside a `<![CDATA[…]]>`
+//! description can still be mistaken for the real `<title>`/`<link>` — the
+//! escaped (`&lt;title&gt;`) form Bing actually emits is immune; a true
+//! XML parser is the only complete fix and is deliberately not pulled in
+//! for this shape.
 
 use base64::{Engine as _, engine::general_purpose};
 use regex::Regex;
@@ -90,7 +96,11 @@ fn get_bing_rss_item_re() -> &'static Regex {
 
 fn get_bing_rss_title_re() -> &'static Regex {
     BING_RSS_TITLE_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<title>(.*?)</title>"#).expect("bing rss title regex pattern is valid")
+        // Same attribute tolerance as `<item>`/`<link>`: intermediary-served
+        // channels can attach attributes (`<title type="html">`), and a
+        // title is mandatory — an unmatched title would drop the whole item.
+        Regex::new(r#"(?is)<title(?:\s[^>]*)?>(.*?)</title>"#)
+            .expect("bing rss title regex pattern is valid")
     })
 }
 
@@ -108,7 +118,10 @@ fn get_bing_rss_link_re() -> &'static Regex {
 
 fn get_bing_rss_description_re() -> &'static Regex {
     BING_RSS_DESCRIPTION_RE.get_or_init(|| {
-        Regex::new(r#"(?is)<description>(.*?)</description>"#)
+        // Attribute tolerance as above; an unmatched description only drops
+        // the snippet, but the tolerance costs nothing and keeps the four
+        // RSS patterns symmetric.
+        Regex::new(r#"(?is)<description(?:\s[^>]*)?>(.*?)</description>"#)
             .expect("bing rss description regex pattern is valid")
     })
 }
@@ -912,6 +925,19 @@ mod tests {
             results[0].snippet.as_deref(),
             Some("每个人的书架上都该有套《三体》")
         );
+    }
+
+    #[test]
+    fn bing_rss_tolerates_attributes_on_title_and_description() {
+        // `<title type="html">` and `<description type="html">` are legal
+        // RSS; an unmatched title would drop the whole item, so the
+        // attribute tolerance the `<item>`/`<link>` patterns already have
+        // must extend to the text elements.
+        let body = r#"<rss version="2.0"><channel><item><title type="html">三体</title><link>https://example.com/a</link><description type="html">&lt;b&gt;科幻&lt;/b&gt;小说</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "三体");
+        assert_eq!(results[0].snippet.as_deref(), Some("科幻小说"));
     }
 
     #[test]
