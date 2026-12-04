@@ -288,8 +288,10 @@ pub fn is_bing_challenge(body: &str, query: &str) -> bool {
     } else {
         // Remove the raw echo first, then the derived echo forms: the
         // plus-joined percent-encoded URL form, the `%20`-joined form, and
-        // the HTML-escaped form. Marker matching below stays
-        // case-insensitive as before.
+        // the HTML-escaped form. Bing's edge serves lowercase hex in
+        // echoed URLs (`%e4%b8%89`) while the canonical encoder emits
+        // uppercase, so each percent form is scrubbed in both spellings.
+        // Marker matching below stays case-insensitive as before.
         let mut owned = body.replace(query, "");
         let mut forms: Vec<String> = Vec::with_capacity(3);
         let terms: Vec<&str> = query.split_whitespace().collect();
@@ -297,21 +299,27 @@ pub fn is_bing_challenge(body: &str, query: &str) -> bool {
             forms.push(
                 terms
                     .iter()
-                    .map(|term| percent_encode_component(term))
+                    .map(|term| urlencoding::encode(term))
                     .collect::<Vec<_>>()
                     .join("+"),
             );
         }
-        forms.push(percent_encode_component(query));
+        forms.push(urlencoding::encode(query).into_owned());
         forms.push(
             query
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
-                .replace('>', "&gt;"),
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;"),
         );
         for form in forms {
-            if !form.is_empty() && form != query {
-                owned = owned.replace(&form, "");
+            if form.is_empty() || form == query {
+                continue;
+            }
+            let lower_form = form.to_lowercase();
+            for spelling in [form, lower_form] {
+                owned = owned.replace(&spelling, "");
             }
         }
         std::borrow::Cow::Owned(owned)
@@ -485,22 +493,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-/// Percent-encode a query component: unreserved ASCII stays literal,
-/// everything else (including multibyte UTF-8) becomes `%XX` bytes. Enough
-/// to reconstruct the URL-echo forms Bing embeds in `og:url`, alternate
-/// links, and result hrefs.
-fn percent_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(*byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// Percent-decode a URL component. `+` becomes space (query-string
@@ -1016,6 +1008,19 @@ mod tests {
         let escaped_echo =
             r#"<html><body>没有找到结果</body><div data-q="captcha &amp; bots"></div></html>"#;
         assert!(!is_bing_challenge(escaped_echo, "captcha & bots"));
+        // Bing's edge serves LOWERCASE hex in echoed URLs; the canonical
+        // encoder emits uppercase, and both spellings must scrub.
+        let lowercase_url_echo = r#"<html><body>没有找到结果</body><a href="/search?q=%e9%aa%8c%e8%af%81%e7%a0%81+%e5%b9%b3%e5%8f%b0">换一组结果</a></html>"#;
+        assert!(!is_bing_challenge(lowercase_url_echo, "验证码 平台"));
+        // The whole-query `%20`-joined form, lowercase spelling included.
+        let percent20_echo = r#"<html><body>没有找到结果</body><a href="/search?q=%e9%aa%8c%e8%af%81%e7%a0%81%20%e5%b9%b3%e5%8f%b0">换一组结果</a></html>"#;
+        assert!(!is_bing_challenge(percent20_echo, "验证码 平台"));
+        // Quote and apostrophe entity echoes in attributes.
+        let quoted_echo = r#"<html><body>没有找到结果</body><div data-q="captcha &quot;bots&quot;"></div></html>"#;
+        assert!(!is_bing_challenge(quoted_echo, "captcha \"bots\""));
+        let apostrophe_echo =
+            "<html><body>没有找到结果</body><div data-q='captcha &#39; bots'></div></html>";
+        assert!(!is_bing_challenge(apostrophe_echo, "captcha ' bots"));
         // Blank queries cannot be stripped, so the body is matched as-is —
         // and this echo does contain the marker word, so it detects.
         assert!(is_bing_challenge(zero_result_echo, "  "));
