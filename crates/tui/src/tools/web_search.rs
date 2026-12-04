@@ -1442,10 +1442,18 @@ async fn run_scrape_search_with_endpoints(
                 "Bing returned a bot challenge; check the network egress or try again later",
             ));
         }
-        if outcome.used_relevance_retry {
-            degraded.push(DegradedReason::RelevanceRetry {
-                backend: BackendId::Bing,
-            });
+        match outcome.relevance_retry {
+            RelevanceRetryOutcome::Replaced => {
+                degraded.push(DegradedReason::RelevanceRetry {
+                    backend: BackendId::Bing,
+                });
+            }
+            RelevanceRetryOutcome::Failed => {
+                degraded.push(DegradedReason::RelevanceRetryFailed {
+                    backend: BackendId::Bing,
+                });
+            }
+            RelevanceRetryOutcome::NotAttempted => {}
         }
         return Ok(BackendSearch {
             backend: BackendId::Bing,
@@ -1549,10 +1557,18 @@ async fn run_scrape_search_with_endpoints(
     .await
     {
         Ok(outcome) if !outcome.entries.is_empty() => {
-            if outcome.used_relevance_retry {
-                degraded.push(DegradedReason::RelevanceRetry {
-                    backend: BackendId::Bing,
-                });
+            match outcome.relevance_retry {
+                RelevanceRetryOutcome::Replaced => {
+                    degraded.push(DegradedReason::RelevanceRetry {
+                        backend: BackendId::Bing,
+                    });
+                }
+                RelevanceRetryOutcome::Failed => {
+                    degraded.push(DegradedReason::RelevanceRetryFailed {
+                        backend: BackendId::Bing,
+                    });
+                }
+                RelevanceRetryOutcome::NotAttempted => {}
             }
             degraded.push(DegradedReason::ScrapeFallback {
                 from: BackendId::DuckDuckGo,
@@ -2349,13 +2365,25 @@ fn ddg_locale_was_ignored(locale: Option<&str>, market: Option<&str>) -> bool {
 
 /// Terminal state of the Bing scrape across its channels (RSS first, then
 /// the HTML SERP). `challenge` means a bot-challenge interstitial was met
-/// with zero parseable results; `used_relevance_retry` means the first
-/// non-empty result set looked query-collapsed and was replaced by an
-/// `ensearch=1` international-index retry that returned results.
+/// with zero parseable results; `relevance_retry` records how the
+/// degenerate-results `ensearch=1` retry ended.
 struct BingSearchOutcome {
     entries: Vec<WebSearchEntry>,
     challenge: bool,
-    used_relevance_retry: bool,
+    relevance_retry: RelevanceRetryOutcome,
+}
+
+/// How the degenerate-results `ensearch=1` retry ended. `Replaced` earns
+/// the `RelevanceRetry` receipt; `Failed` earns `RelevanceRetryFailed`, so
+/// consumers can tell "retry fired but the answer stayed junk" (hung and
+/// cut, non-2xx, wrong shape, or empty) apart from "no retry was possible"
+/// (results looked fine, or the budget gate closed) — both of the latter
+/// return the first answer with no receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelevanceRetryOutcome {
+    NotAttempted,
+    Replaced,
+    Failed,
 }
 
 async fn run_bing_search(
@@ -2409,15 +2437,23 @@ async fn run_bing_search(
                             return Ok(BingSearchOutcome {
                                 entries: retried,
                                 challenge: false,
-                                used_relevance_retry: true,
+                                relevance_retry: RelevanceRetryOutcome::Replaced,
                             });
                         }
                     }
+                    // The retry fired and did not improve the answer
+                    // (hung-and-cut, non-2xx, wrong shape, or empty): the
+                    // collapsed entries stand, and the receipt must say so.
+                    return Ok(BingSearchOutcome {
+                        entries,
+                        challenge: false,
+                        relevance_retry: RelevanceRetryOutcome::Failed,
+                    });
                 }
                 return Ok(BingSearchOutcome {
                     entries,
                     challenge: false,
-                    used_relevance_retry: false,
+                    relevance_retry: RelevanceRetryOutcome::NotAttempted,
                 });
             }
             // RSS-shaped but zero items: fall through to the HTML channel.
@@ -2458,7 +2494,7 @@ async fn run_bing_search(
         return Ok(BingSearchOutcome {
             entries: Vec::new(),
             challenge: is_bing_challenge(&body, query),
-            used_relevance_retry: false,
+            relevance_retry: RelevanceRetryOutcome::NotAttempted,
         });
     }
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2482,15 +2518,22 @@ async fn run_bing_search(
                 return Ok(BingSearchOutcome {
                     entries: retried,
                     challenge: false,
-                    used_relevance_retry: true,
+                    relevance_retry: RelevanceRetryOutcome::Replaced,
                 });
             }
         }
+        // Same failed-retry receipt as the RSS leg: the retry fired and
+        // the collapsed answer stands.
+        return Ok(BingSearchOutcome {
+            entries,
+            challenge: false,
+            relevance_retry: RelevanceRetryOutcome::Failed,
+        });
     }
     Ok(BingSearchOutcome {
         entries,
         challenge: false,
-        used_relevance_retry: false,
+        relevance_retry: RelevanceRetryOutcome::NotAttempted,
     })
 }
 
@@ -2544,10 +2587,13 @@ async fn bing_get(
 
 /// Time budget gate for the Bing relevance retry: only fire the follow-up
 /// `ensearch=1` request when more than half of the remaining timeout is
-/// still left (strictly `elapsed * 2 < timeout`), so worst-case latency
-/// stays bounded by roughly two attempts. The retry request itself is cut
-/// at the remaining budget, so a hung retry cannot turn an answered search
-/// into a Timeout.
+/// still left (strictly `elapsed * 2 < timeout`), and the retry itself is
+/// cut at the remaining budget, so a hung retry cannot turn an answered
+/// search into a Timeout. Request ceiling for one Bing lane: the RSS
+/// probe, the HTML channel, and one retry can all combine (an empty RSS
+/// answer falls through to the HTML channel, whose degenerate results may
+/// still retry), so a direct search costs at most 3 requests and a
+/// DDG-fallback search at most 4.
 fn bing_relevance_retry_budget_allows(elapsed_ms: u64, timeout_ms: u64) -> bool {
     elapsed_ms.saturating_mul(2) < timeout_ms
 }
@@ -2569,6 +2615,14 @@ fn bing_relevance_retry_budget_allows(elapsed_ms: u64, timeout_ms: u64) -> bool 
 /// - single-character tokens are ignored (they match almost anything);
 /// - results qualify only when EVERY token is missing from the first five
 ///   titles/snippets/URLs — a single hit keeps the response.
+///
+/// The repair is detect-then-retry rather than sending `ensearch=1`
+/// upfront on every Han query: upfront would reroute the queries the cn
+/// edge already answers correctly through the international index
+/// (re-ranking mainland content unpredictably) and would leave no working
+/// answer when the international lane is degraded. Detect-then-retry
+/// keeps the good path byte-identical and keeps the first answer whenever
+/// the retry fails or is cut.
 fn bing_results_look_degenerate(query: &str, results: &[WebSearchEntry]) -> bool {
     if !query_contains_han(query) || query_contains_kana_or_hangul(query) {
         return false;
@@ -2721,15 +2775,16 @@ fn duckduckgo_allows_bing_fallback(base_url: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ERROR_BODY_PREVIEW_BYTES, KIMI_K3_FORMULA_MIN_TIMEOUT_MS, ScrapeEndpoints,
-        SearchProbeTargetError, WebSearchTool, acquire_model_backed_search_inference_participant,
-        baidu_search_payload, bocha_error_message, domain_matches, duckduckgo_search_url,
-        extract_search_query, finalize_search_response, optional_search_max_results,
-        parse_baidu_results, parse_bocha_results, parse_metaso_results, parse_searxng_results,
-        parse_sofya_results, parse_tavily_results, parse_volcengine_results,
-        register_search_citations, rerank, run_bing_search, run_scrape_search_with_endpoints,
-        sanitize_error_body, search_probe_target, search_timeout_budgets, searxng_search_url,
-        truncate_error_body, volcengine_extract_text,
+        ERROR_BODY_PREVIEW_BYTES, KIMI_K3_FORMULA_MIN_TIMEOUT_MS, RelevanceRetryOutcome,
+        ScrapeEndpoints, SearchProbeTargetError, WebSearchTool,
+        acquire_model_backed_search_inference_participant, baidu_search_payload,
+        bocha_error_message, domain_matches, duckduckgo_search_url, extract_search_query,
+        finalize_search_response, optional_search_max_results, parse_baidu_results,
+        parse_bocha_results, parse_metaso_results, parse_searxng_results, parse_sofya_results,
+        parse_tavily_results, parse_volcengine_results, register_search_citations, rerank,
+        run_bing_search, run_scrape_search_with_endpoints, sanitize_error_body,
+        search_probe_target, search_timeout_budgets, searxng_search_url, truncate_error_body,
+        volcengine_extract_text,
     };
     use crate::config::SearchProvider;
     use crate::tools::web::contract::{
@@ -5264,6 +5319,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_relevance_retry_records_the_unimproved_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The collapsed-junk rss feed answers, but the `ensearch=1` retry
+        // fails (intermediary 500): the collapsed entries stand, and the
+        // receipt must say the retry fired without improving them — not a
+        // clean success, not a replaced answer.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            15_000,
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a failed retry must not fail the answered search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "initial rss request, then the retry");
+        assert_eq!(raw.results.len(), 2, "the first (junky) answer is kept");
+        assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetryFailed { .. })),
+            "the unimproved retry must be receipted: {:?}",
+            raw.degraded
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "a failed retry must not claim the results were replaced"
+        );
+    }
+
+    #[tokio::test]
     async fn relevance_retry_hang_keeps_the_answered_entries() {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -5314,7 +5431,13 @@ mod tests {
         assert_eq!(requests.len(), 2, "the retry is attempted, then cut");
         assert_eq!(outcome.entries.len(), 2, "the first answer is kept");
         assert_eq!(outcome.entries[0].title, "三_汉字字典_在线查字");
-        assert!(!outcome.used_relevance_retry, "a cut retry is not recorded");
+        // The cut retry is no longer a clean success: it is recorded as
+        // failed, which is distinct from both Replaced and NotAttempted.
+        assert_eq!(
+            outcome.relevance_retry,
+            RelevanceRetryOutcome::Failed,
+            "a cut retry is recorded as failed, not replaced"
+        );
         assert!(!outcome.challenge);
     }
 

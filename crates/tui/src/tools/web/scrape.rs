@@ -237,8 +237,11 @@ pub fn parse_bing_rss_results(body: &str, max_results: usize) -> Vec<ScrapedSear
             .and_then(|link_cap| link_cap.get(1))
             .map(|m| m.as_str())
             .unwrap_or("");
-        let url = normalize_bing_url(href);
-        if url.trim().is_empty() {
+        // Trim before treating the link as present AND before storing it:
+        // `<link> url </link>` must neither slip through the guard nor be
+        // cited with its padding.
+        let url = normalize_bing_url(href.trim());
+        if url.is_empty() {
             continue;
         }
         if is_known_spam_url(&url) {
@@ -278,10 +281,15 @@ pub fn looks_like_bing_rss(body: &str) -> bool {
 /// ("Bing: <query> 没有找到..."), so a query that itself contains a marker
 /// word ("验证码 平台") must not be misread as a challenge. The echo takes
 /// more forms than the literal copy — Bing also embeds the query
-/// percent-encoded in URLs (terms joined by `+`, spaces as `%20`) and
-/// HTML-escaped in attributes — so every deterministic echo form is
-/// removed before matching, and only page content that survives all of
-/// them can flag a challenge.
+/// percent-encoded in URLs (terms joined by `+`, spaces as `%20`, either
+/// hex case) and HTML-escaped in attributes (including
+/// `&quot;`/`&#39;`) — so every deterministic echo form is removed
+/// before matching, and only page content that survives all of them can
+/// flag a challenge. One residual is accepted: a genuine zero-result page
+/// also lists related-search suggestions derived from the query, and a
+/// suggestion containing a bare marker word survives every echo form —
+/// such a page flags an actionable-but-wrong challenge error instead of
+/// an honest empty result.
 pub fn is_bing_challenge(body: &str, query: &str) -> bool {
     let body: std::borrow::Cow<'_, str> = if query.trim().is_empty() {
         std::borrow::Cow::Borrowed(body)
@@ -430,7 +438,13 @@ fn strip_cdata_wrappers(text: &str) -> String {
     let re = CDATA_RE.get_or_init(|| {
         Regex::new(r"(?s)<!\[CDATA\[(.*?)\]\]>").expect("CDATA regex pattern is valid")
     });
-    re.replace_all(text, "$1").to_string()
+    // Bing's channel does not use CDATA at all: skip the replace pass
+    // (and its forced copy) when there is nothing to unwrap.
+    if re.is_match(text) {
+        re.replace_all(text, "$1").into_owned()
+    } else {
+        text.to_string()
+    }
 }
 
 fn strip_html_tags(text: &str) -> String {
@@ -876,6 +890,16 @@ mod tests {
     }
 
     #[test]
+    fn bing_rss_padded_link_is_stored_trimmed() {
+        // A link with surrounding whitespace is present (and kept), but it
+        // must be stored without its padding, not cited verbatim.
+        let body = r#"<rss><channel><item><title>T</title><link> https://example.com/padded </link><description>d</description></item></channel></rss>"#;
+        let results = parse_bing_rss_results(body, 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com/padded");
+    }
+
+    #[test]
     fn bing_rss_item_with_attributes_parses() {
         // RDF-flavored feeds can decorate the item element itself; the
         // attributes must not hide the item.
@@ -1029,5 +1053,26 @@ mod tests {
             "<html><body>Bing: 验证码 平台 — unusual traffic detected, enter the captcha</body></html>",
             "验证码 平台"
         ));
+    }
+
+    #[test]
+    fn is_bing_challenge_ignores_percent20_joined_echo() {
+        // The whole-query `%20`-joined URL form is a deterministic echo of
+        // its own, and this pins the verdict direction the CJK-form asserts
+        // in the sibling echo test only document: with an ASCII marker
+        // query, dropping the `%20` form leaves the literal marker behind
+        // and flips this to a false challenge.
+        let echo = r#"<html><body>没有找到与您的搜索匹配的结果</body><a href="/search?q=captcha%20verification%20test">换一组结果</a></html>"#;
+        assert!(!is_bing_challenge(echo, "captcha verification test"));
+    }
+
+    #[test]
+    fn is_bing_challenge_ignores_lowercase_percent_encoded_echo() {
+        // Same verdict-direction pinning for the lowercase hex spelling,
+        // mixed-script flavor: the marker word rides after the encoded Han
+        // token, so without the lowercase spelling the marker survives and
+        // the echo reads as a challenge.
+        let echo = r#"<html><body>没有找到与您的搜索匹配的结果</body><a href="/search?q=%e9%aa%8c%e8%af%81%e7%a0%81captcha">换一组结果</a></html>"#;
+        assert!(!is_bing_challenge(echo, "验证码captcha"));
     }
 }

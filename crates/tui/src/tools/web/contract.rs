@@ -184,6 +184,7 @@ pub(crate) enum DegradedReason {
     ChallengeDetected { backend: BackendId },
     ScrapeFallback { from: BackendId, to: BackendId },
     RelevanceRetry { backend: BackendId },
+    RelevanceRetryFailed { backend: BackendId },
     KnobIgnored { knob: QueryKnob },
     PostFiltered { knob: QueryKnob },
     SynthesizedResults,
@@ -214,6 +215,10 @@ impl DegradedReason {
             ),
             Self::RelevanceRetry { backend } => format!(
                 "{} results did not match the query terms; retried with international results",
+                backend.as_str()
+            ),
+            Self::RelevanceRetryFailed { backend } => format!(
+                "{} results did not match the query terms; an international retry did not improve them",
                 backend.as_str()
             ),
             Self::KnobIgnored { knob } => {
@@ -519,5 +524,36 @@ mod tests {
         );
         let warning = receipt.warning().expect("warning");
         assert!(warning.contains("retried with international"), "{warning}");
+    }
+
+    #[test]
+    fn relevance_retry_failed_receipt_records_the_unimproved_retry() {
+        // A retry that fired but did not improve the answer (hung and cut,
+        // non-2xx, wrong shape, or empty) must not come back as a clean
+        // success: its own degraded reason distinguishes it from both a
+        // replaced answer and a never-attempted retry.
+        let receipt = SearchReceipt {
+            backend: BackendId::Bing,
+            backend_detail: None,
+            requested: SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None),
+            capabilities: QueryCapabilities::count_only(),
+            honored: HonoredQueryCapabilities {
+                max_results: true,
+                ..HonoredQueryCapabilities::default()
+            },
+            degraded: vec![DegradedReason::RelevanceRetryFailed {
+                backend: BackendId::Bing,
+            }],
+            latency_ms: 7,
+            cache_hit: false,
+        };
+
+        let value = serde_json::to_value(&receipt).expect("receipt serializes");
+        assert_eq!(
+            value["degraded"][0],
+            serde_json::json!({"kind": "relevance_retry_failed", "backend": "bing"})
+        );
+        let warning = receipt.warning().expect("warning");
+        assert!(warning.contains("did not improve"), "{warning}");
     }
 }
