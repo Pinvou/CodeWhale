@@ -2421,7 +2421,7 @@ async fn run_bing_search(
                 });
             }
             // RSS-shaped but zero items: fall through to the HTML channel.
-        } else {
+        } else if !body.trim().is_empty() {
             // Not RSS-shaped: Bing answered the `format=rss` probe with an
             // HTML body (only expected once the channel stops honoring the
             // parameter). Carry the body into channel 2 instead of
@@ -2433,6 +2433,10 @@ async fn run_bing_search(
             // blocked fingerprint still costs no second request.
             html_body = Some(body);
         }
+        // An empty body (200, content-length: 0 — observed live on the cn
+        // edge) is carried nowhere: carrying it would skip the HTML refetch
+        // and answer a silently empty, cached "no results" where the HTML
+        // channel still works.
     }
 
     // Channel 2: the classic HTML SERP, request shape unchanged. A body
@@ -5143,6 +5147,58 @@ mod tests {
         );
         assert_eq!(raw.results.len(), 2, "the first answer is kept");
         assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+    }
+
+    #[tokio::test]
+    async fn rss_empty_body_falls_through_to_the_html_channel() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Observed live on the cn edge (2026-12-04): the `format=rss` probe
+        // answers 200 with content-length: 0. An empty body must be carried
+        // nowhere — carrying it skips the HTML refetch and turns an
+        // answerable search into a silently empty, cached "no results".
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            15_000,
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("an empty rss body must fall through to the html channel");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 1, "the html channel answers");
+        assert_eq!(raw.results[0].title, "Html fallback result");
+        assert_eq!(
+            requests.len(),
+            2,
+            "empty rss probe, then the html refetch — never a silent empty answer"
+        );
     }
 
     #[tokio::test]
