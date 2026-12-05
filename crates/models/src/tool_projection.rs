@@ -48,6 +48,7 @@ pub enum RouteToolProjection {
     Relaxed { strict_honored: bool },
     RelaxedNonStrict,
     Mfjs { strict_honored: bool },
+    AnthropicVerbatim { strict_honored: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +150,26 @@ pub fn project_tool_schema(
                 constraint_note,
             )
         }
+        // Anthropic-compatible Messages gateways document `input_schema` as a
+        // plain JSON Schema object, so the schema ships exactly as declared:
+        // no Responses-style root flatten and no registry normalization. A
+        // provider that cannot honor a root union surfaces its own error,
+        // which names the tool and keyword, instead of receiving a silently
+        // altered contract. The first-party api.anthropic.com lane keeps the
+        // [`RouteToolProjection::Relaxed`] narrowing because that validator
+        // rejects root `oneOf`/`anyOf`/`allOf`.
+        RouteToolProjection::AnthropicVerbatim { strict_honored } => {
+            let parameters = input_schema.clone();
+            let strict = if strict_intent == Some(true)
+                && strict_honored
+                && strict_schema_supported(input_schema)
+            {
+                Some(true)
+            } else {
+                non_strict_flag(strict_intent, strict_honored)
+            };
+            projected(input_schema, strict_intent, parameters, strict, None)
+        }
         RouteToolProjection::Mfjs { strict_honored } => {
             let strict_shape = strict_intent == Some(true)
                 && strict_honored
@@ -200,5 +221,200 @@ pub fn forced_tool_name(tool_choice: &Value) -> Option<&str> {
                 .and_then(Value::as_str)
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn root_union_schema() -> Value {
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"patch": {"type": "string"}},
+                    "required": ["patch"]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "changes": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["changes"]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn anthropic_compatible_gateways_ship_input_schema_verbatim() {
+        // Anthropic-compatible gateways (DeepSeek-Anthropic, custom
+        // `wire="anthropic"` relays) document `input_schema` as a plain JSON
+        // Schema object, so the projection must not run the Responses-style
+        // root flatten: the union ships as declared and no constraint note
+        // is synthesized.
+        let schema = root_union_schema();
+        let projected = project_tool_schema(
+            RouteToolProjection::AnthropicVerbatim {
+                strict_honored: true,
+            },
+            &schema,
+            None,
+        );
+        let ToolSchemaProjection::Exact {
+            parameters,
+            strict,
+            constraint_note,
+        } = projected
+        else {
+            panic!("expected an exact projection, got {projected:?}");
+        };
+        assert_eq!(parameters, schema, "the root union must pass through");
+        assert_eq!(strict, None);
+        assert_eq!(constraint_note, None);
+
+        // A bare object is a shape the shared registry sanitizer would
+        // mutate (properties injection), so byte identity proves the
+        // verbatim arm runs no normalization at all.
+        let projected = project_tool_schema(
+            RouteToolProjection::AnthropicVerbatim {
+                strict_honored: true,
+            },
+            &json!({"type": "object"}),
+            None,
+        );
+        let ToolSchemaProjection::Exact { parameters, .. } = projected else {
+            panic!("expected an exact projection, got {projected:?}");
+        };
+        assert_eq!(parameters, json!({"type": "object"}));
+    }
+
+    #[test]
+    fn anthropic_verbatim_keeps_strict_intent_flag_without_schema_mutation() {
+        // strict intent stays a flag on the wire (same as the flatten lane)
+        // but the schema itself is never repaired into the strict subset: a
+        // gateway that enforces strict-mode rules rejects the declared
+        // schema with its own error.
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        let projected = project_tool_schema(
+            RouteToolProjection::AnthropicVerbatim {
+                strict_honored: true,
+            },
+            &schema,
+            Some(true),
+        );
+        let ToolSchemaProjection::Exact {
+            parameters,
+            strict,
+            constraint_note,
+        } = projected
+        else {
+            panic!("expected an exact projection, got {projected:?}");
+        };
+        assert_eq!(parameters, schema, "no strict repair may touch the schema");
+        assert_eq!(strict, Some(true));
+        assert_eq!(constraint_note, None);
+
+        // A root union is not strictly representable, so no strict flag is
+        // claimed for it — while the union still ships verbatim.
+        let schema = root_union_schema();
+        let projected = project_tool_schema(
+            RouteToolProjection::AnthropicVerbatim {
+                strict_honored: true,
+            },
+            &schema,
+            Some(true),
+        );
+        let ToolSchemaProjection::Relaxed {
+            parameters, strict, ..
+        } = projected
+        else {
+            panic!("expected a relaxed projection, got {projected:?}");
+        };
+        assert_eq!(parameters, schema);
+        assert_eq!(strict, None);
+    }
+
+    #[test]
+    fn first_party_anthropic_relaxed_projection_still_narrows_root_compositions() {
+        // The recorded api.anthropic.com rejection ("input_schema does not
+        // support oneOf, allOf, or anyOf at the top level") keeps the
+        // Responses-style root flatten on that lane: the union is removed,
+        // branch properties merge into the root, and the dropped
+        // exactly-one constraint is surfaced as a note.
+        let schema = root_union_schema();
+        let projected = project_tool_schema(
+            RouteToolProjection::Relaxed {
+                strict_honored: true,
+            },
+            &schema,
+            None,
+        );
+        let ToolSchemaProjection::Relaxed {
+            parameters,
+            strict,
+            constraint_note,
+        } = projected
+        else {
+            panic!("expected a relaxed projection, got {projected:?}");
+        };
+        assert!(
+            parameters.get("oneOf").is_none(),
+            "the recorded root keyword must be narrowed: {parameters}"
+        );
+        assert_eq!(
+            parameters["type"], "object",
+            "the flatten restores the object floor: {parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["patch"],
+            json!({"type": "string"}),
+            "branch properties merge into the root: {parameters}"
+        );
+        assert_eq!(
+            constraint_note.as_deref(),
+            Some(
+                "Exactly one of these parameter groups must be provided: \
+                 `changes` | `patch`."
+            )
+        );
+        assert_eq!(strict, None);
+    }
+
+    #[test]
+    fn non_composition_schemas_ship_unchanged_on_both_anthropic_projection_kinds() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        for route in [
+            RouteToolProjection::Relaxed {
+                strict_honored: true,
+            },
+            RouteToolProjection::AnthropicVerbatim {
+                strict_honored: true,
+            },
+        ] {
+            let projected = project_tool_schema(route, &schema, None);
+            let ToolSchemaProjection::Exact { parameters, .. } = projected else {
+                panic!("expected an exact projection for {route:?}, got {projected:?}");
+            };
+            assert_eq!(
+                parameters, schema,
+                "a non-composition schema must ship as declared on {route:?}"
+            );
+        }
     }
 }
