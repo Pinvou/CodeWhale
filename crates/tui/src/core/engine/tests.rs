@@ -8105,6 +8105,77 @@ fn deterministic_engine_config(workspace: &Path) -> EngineConfig {
 }
 
 #[test]
+fn off_turn_subagent_runtime_seeds_both_operator_deny_ledgers() {
+    // #4042 stamps the session's `--disallowed-tools` onto the parent
+    // runtime so every model-spawned sub-agent inherits the deny list. The
+    // stamp must land in BOTH ledgers: `denied_tools` enforces, and
+    // `explicit_denied_tools` carries the operator provenance the bounded
+    // read-only lane consults. Dropping the explicit twin here would reopen
+    // the classifier-bounded lane over a deny the operator is still
+    // enforcing — the seeding-side shape of the round-4 opt-out bug — so
+    // each ledger assignment is its own load-bearing line and this pin
+    // holds both.
+    let workspace = tempdir().expect("tempdir");
+    let mut config = deterministic_engine_config(workspace.path());
+    config.disallowed_tools = Some(vec!["bash".to_string(), "write_file".to_string()]);
+    // The off-turn runtime keys on the concrete route client, so the
+    // fixture goes through the constructor's own client setup rather than
+    // injecting a model client.
+    let api_config = Config {
+        api_key: Some("operator-deny-seed-fixture".to_string()),
+        ..Config::default()
+    };
+    let (engine, _handle) = Engine::new(config, &api_config);
+
+    let runtime = engine
+        .off_turn_subagent_runtime()
+        .expect("the fixture client must yield an off-turn sub-agent runtime");
+    let expected = vec!["bash".to_string(), "write_file".to_string()];
+    assert_eq!(
+        runtime.worker_profile.denied_tools, expected,
+        "the enforced ledger must carry the operator denies"
+    );
+    assert_eq!(
+        runtime.worker_profile.explicit_denied_tools, expected,
+        "the explicit provenance ledger must carry the operator denies: the bounded lane consults only this book"
+    );
+}
+
+/// The in-turn construction (`build_turn_tool_registry_and_catalog`) is the
+/// path every model-spawned child takes, and the off-turn pin above cannot
+/// reach its seeding line: the built registry exposes no handle to the
+/// runtime it was handed. Both engine construction sites seed through the
+/// same call, so every `SubAgentRuntime::new` in engine.rs must be followed
+/// by that call before the next construction — a source pin, in the shape
+/// of `composer_bang_ask_rule_site_forwards_session_workspace_roots`.
+#[test]
+fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
+    let src = include_str!("../engine.rs");
+    let cut = &src[..src.find("mod tests").unwrap_or(src.len())];
+    let seed = ".seed_operator_denies(self.config.disallowed_tools.as_deref())";
+    let sites: Vec<usize> = cut
+        .match_indices("SubAgentRuntime::new(")
+        .map(|(at, _)| at)
+        .collect();
+    assert!(
+        sites.len() >= 2,
+        "engine.rs constructs the sub-agent runtime on the in-turn and off-turn paths, found {}",
+        sites.len()
+    );
+    let bounds = sites.iter().copied().chain(std::iter::once(cut.len()));
+    let unseeded: Vec<usize> = sites
+        .iter()
+        .zip(bounds.skip(1))
+        .filter(|(start, end)| !cut[**start..*end].contains(seed))
+        .map(|(start, _)| cut[..*start].matches('\n').count() + 1)
+        .collect();
+    assert!(
+        unseeded.is_empty(),
+        "every engine.rs runtime construction site must seed the operator denies, unseeded at lines {unseeded:?}"
+    );
+}
+
+#[test]
 fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
     let mut state = SteerControlState::default();
     let target = state.begin_turn();
