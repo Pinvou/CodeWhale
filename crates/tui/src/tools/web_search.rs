@@ -1344,7 +1344,7 @@ pub(crate) async fn run_backend_search(
             ))
         }
         SearchProvider::Bing | SearchProvider::DuckDuckGo => {
-            run_scrape_search(provider, query, timeout_ms, context).await
+            run_scrape_search(provider, query, deadline, context).await
         }
     }
 }
@@ -1367,7 +1367,7 @@ impl Default for ScrapeEndpoints<'static> {
 async fn run_scrape_search(
     provider: SearchProvider,
     query: &SearchQuery,
-    timeout_ms: u64,
+    deadline: Instant,
     context: &ToolContext,
 ) -> Result<BackendSearch, ToolError> {
     let fallback_context = (provider == SearchProvider::DuckDuckGo
@@ -1381,7 +1381,7 @@ async fn run_scrape_search(
     run_scrape_search_with_endpoints(
         provider,
         query,
-        timeout_ms,
+        deadline,
         context,
         ScrapeEndpoints::default(),
     )
@@ -1391,11 +1391,21 @@ async fn run_scrape_search(
 async fn run_scrape_search_with_endpoints(
     provider: SearchProvider,
     query: &SearchQuery,
-    timeout_ms: u64,
+    deadline: Instant,
     context: &ToolContext,
     endpoints: ScrapeEndpoints<'_>,
 ) -> Result<BackendSearch, ToolError> {
     let decider = context.network_policy.as_ref();
+    // Per-request client cap: the budget still remaining when the lane is
+    // entered. The total is bound by the backend chain's attempt wrapper,
+    // which wraps this whole call in the attempt deadline.
+    let timeout_ms = u64::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1),
+    )
+    .unwrap_or(u64::MAX);
     let client = crate::tls::reqwest_client_builder()
         .timeout(Duration::from_millis(timeout_ms))
         .user_agent(USER_AGENT)
@@ -1419,7 +1429,7 @@ async fn run_scrape_search_with_endpoints(
             query.locale.as_deref(),
             max_results,
             endpoints.bing,
-            timeout_ms,
+            deadline,
         )
         .await?;
         if outcome.challenge {
@@ -1465,10 +1475,6 @@ async fn run_scrape_search_with_endpoints(
         .allow_bing_fallback
         .unwrap_or_else(|| duckduckgo_allows_bing_fallback(context.search_base_url.as_deref()));
     check_policy(decider, &duckduckgo_host)?;
-    // Budget anchor for the Bing fallback: the DDG leg consumes part of the
-    // wall-clock budget, and the fallback's relevance-retry gate must see
-    // the remaining budget, not the full timeout.
-    let ddg_started = Instant::now();
     let resp = client
         .get(&url)
         .header(
@@ -1530,14 +1536,16 @@ async fn run_scrape_search_with_endpoints(
     }
 
     check_policy(decider, BING_HOST)?;
-    let ddg_elapsed_ms = u64::try_from(ddg_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The Bing leg runs against the same attempt deadline as this whole
+    // fallback: the DDG time already spent is accounted for by the deadline
+    // itself, not by subtracting elapsed arithmetic off a stale budget.
     match run_bing_search(
         &client,
         &query.query,
         query.locale.as_deref(),
         max_results,
         endpoints.bing,
-        timeout_ms.saturating_sub(ddg_elapsed_ms),
+        deadline,
     )
     .await
     {
@@ -2163,15 +2171,18 @@ fn query_contains_han(query: &str) -> bool {
 /// queries almost always contain kana alongside kanji, so a Han-bearing
 /// query with any kana or hangul must keep the no-market request instead of
 /// being pushed onto the zh-CN market (the inverse of the drift the
-/// fallback exists to fix). Only a purely Han-script query — rare for
-/// search and indistinguishable from Chinese — still takes the fallback,
-/// alongside unmarked Traditional Chinese (the accepted cost).
+/// fallback exists to fix). Halfwidth katakana counts too: legacy IMEs and
+/// some terminals still emit it, and treating it as Chinese would misroute
+/// the query onto the zh-CN market. Only a purely Han-script query — rare
+/// for search and indistinguishable from Chinese — still takes the
+/// fallback, alongside unmarked Traditional Chinese (the accepted cost).
 fn query_contains_kana_or_hangul(query: &str) -> bool {
     query.chars().any(|c| {
         matches!(
             c,
             '\u{3040}'..='\u{30FF}' // hiragana + katakana
                 | '\u{31F0}'..='\u{31FF}' // katakana phonetic extensions
+                | '\u{FF65}'..='\u{FF9F}' // halfwidth katakana
                 | '\u{AC00}'..='\u{D7AF}' // hangul syllables
                 | '\u{1100}'..='\u{11FF}' // hangul jamo
                 | '\u{3130}'..='\u{318F}' // hangul compatibility jamo
@@ -2377,9 +2388,19 @@ async fn run_bing_search(
     locale: Option<&str>,
     max_results: usize,
     endpoint: &str,
-    timeout_ms: u64,
+    deadline: Instant,
 ) -> Result<BingSearchOutcome, ToolError> {
     let started = Instant::now();
+    // The relevance-retry gate is lane-relative and conservative; the
+    // retry's cut point is deadline-anchored instead (see
+    // [`bing_relevance_retry_budget`]).
+    let timeout_ms = u64::try_from(
+        deadline
+            .saturating_duration_since(started)
+            .as_millis()
+            .max(1),
+    )
+    .unwrap_or(u64::MAX);
     let (extra_params, accept_language) = scrape_locale_params(locale, query);
 
     // Channel 1: the `format=rss` endpoint. The RSS channel answers with a
@@ -2400,17 +2421,18 @@ async fn run_bing_search(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if bing_results_look_degenerate(query, &entries)
                     && bing_relevance_retry_budget_allows(elapsed_ms, timeout_ms)
+                    && let Some(retry_budget) = bing_relevance_retry_budget(deadline)
                 {
                     let mut retry_params = extra_params.clone();
                     retry_params.push(("ensearch".to_string(), "1".to_string()));
                     let retry_url =
                         bing_search_url(endpoint, query, &retry_params, Some(("format", "rss")))?;
-                    // Reserve the remaining budget for the retry itself: a
+                    // Reserve the attempt deadline for the retry itself: a
                     // hung retry is cut here and the already-parsed entries
                     // stand, instead of the whole attempt being cancelled
-                    // into a Timeout.
+                    // into a Timeout by the backend chain's wrapper.
                     if let Ok(Ok((retry_status, retry_body))) = tokio::time::timeout(
-                        Duration::from_millis(timeout_ms.saturating_sub(elapsed_ms)),
+                        retry_budget,
                         bing_get(client, retry_url, &accept_language),
                     )
                     .await
@@ -2485,17 +2507,16 @@ async fn run_bing_search(
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if bing_results_look_degenerate(query, &entries)
         && bing_relevance_retry_budget_allows(elapsed_ms, timeout_ms)
+        && let Some(retry_budget) = bing_relevance_retry_budget(deadline)
     {
         let mut retry_params = extra_params.clone();
         retry_params.push(("ensearch".to_string(), "1".to_string()));
         let retry_url = bing_search_url(endpoint, query, &retry_params, None)?;
         // Same reservation as the RSS retry: cut the hung retry at the
-        // remaining budget and keep the answered entries.
-        if let Ok(Ok((retry_status, retry_body))) = tokio::time::timeout(
-            Duration::from_millis(timeout_ms.saturating_sub(elapsed_ms)),
-            bing_get(client, retry_url, &accept_language),
-        )
-        .await
+        // attempt deadline (minus the wrapper yield margin) and keep the
+        // answered entries.
+        if let Ok(Ok((retry_status, retry_body))) =
+            tokio::time::timeout(retry_budget, bing_get(client, retry_url, &accept_language)).await
             && (200..300).contains(&retry_status)
         {
             let retried = parse_bing_results(&retry_body, max_results);
@@ -2570,15 +2591,39 @@ async fn bing_get(
     Ok((status, body))
 }
 
+/// Yield margin the Bing lane gives back to the backend chain's attempt
+/// wrapper. The wrapper cuts the whole attempt at the same attempt deadline
+/// this lane reserves against, so reserving `remaining - RETRY_YIELD_MARGIN`
+/// guarantees the retry's inner cut fires strictly before the wrapper's
+/// timer. Without the margin both timers elapse at the same instant and the
+/// wrapper — which cancels the entire attempt — deterministically wins a
+/// true hang, turning an already-answered search into a Timeout.
+const RETRY_YIELD_MARGIN: Duration = Duration::from_millis(50);
+
+/// Cut point for the `ensearch` retry, anchored at the attempt deadline this
+/// lane runs under (passed down from the backend chain) rather than at the
+/// lane's own start: the lane is entered after the client build and the
+/// policy checks, so anchoring at the start would fire the cut after the
+/// wrapper's timer and lose the answered entries. `None` means the attempt
+/// deadline is effectively here already — skip the retry entirely and let
+/// the entries stand without a receipt, since the retry request never went
+/// out.
+fn bing_relevance_retry_budget(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let budget = remaining.saturating_sub(RETRY_YIELD_MARGIN);
+    (!budget.is_zero()).then_some(budget)
+}
+
 /// Time budget gate for the Bing relevance retry: only fire the follow-up
-/// `ensearch=1` request when more than half of the remaining timeout is
-/// still left (strictly `elapsed * 2 < timeout`), and the retry itself is
-/// cut at the remaining budget, so a hung retry cannot turn an answered
-/// search into a Timeout. Request ceiling for one Bing lane: the RSS
-/// probe, the HTML channel, and one retry can all combine (an empty RSS
-/// answer falls through to the HTML channel, whose degenerate results may
-/// still retry), so a direct search costs at most 3 requests and a
-/// DDG-fallback search at most 4.
+/// `ensearch=1` request when more than half of the lane's remaining timeout
+/// is still left (strictly `elapsed * 2 < timeout`). The retry itself is cut
+/// by [`bing_relevance_retry_budget`], anchored at the attempt deadline and
+/// yielding [`RETRY_YIELD_MARGIN`] back to the backend chain's wrapper, so a
+/// hung retry cannot turn an answered search into a Timeout. Request
+/// ceiling for one Bing lane: the RSS probe, the HTML channel, and one
+/// retry can all combine (an empty RSS answer falls through to the HTML
+/// channel, whose degenerate results may still retry), so a direct search
+/// costs at most 3 requests and a DDG-fallback search at most 4.
 fn bing_relevance_retry_budget_allows(elapsed_ms: u64, timeout_ms: u64) -> bool {
     elapsed_ms.saturating_mul(2) < timeout_ms
 }
@@ -2778,6 +2823,12 @@ mod tests {
     };
     use serde_json::json;
     use std::time::{Duration, Instant};
+
+    /// Attempt deadline for the scrape-lane tests: a plain budget in
+    /// milliseconds, anchored now.
+    fn deadline_ms(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
 
     #[test]
     fn provider_native_receives_dedicated_budget_without_extending_fallback() {
@@ -3971,6 +4022,9 @@ mod tests {
         // exists to fix, so it keeps the no-market request.
         assert_eq!(super::scrape_market(None, "東京の天気"), None);
         assert_eq!(super::scrape_market(None, "日本の地図"), None);
+        // Halfwidth katakana is still kana: legacy IMEs and some terminals
+        // emit it, and it must veto the zh-CN fallback the same way.
+        assert_eq!(super::scrape_market(None, "東京 ｱﾆﾒ"), None);
         // Hangul-bearing queries likewise never take the fallback.
         assert_eq!(super::scrape_market(None, "러스트 프로그래밍"), None);
         // Purely Han queries (indistinguishable from Chinese) and an
@@ -4700,7 +4754,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            5_000,
+            deadline_ms(5_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -4797,7 +4851,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::DuckDuckGo,
             &query,
-            5_000,
+            deadline_ms(5_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -4872,7 +4926,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -4930,7 +4984,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -4993,7 +5047,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5061,7 +5115,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5094,7 +5148,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5142,7 +5196,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            2_000,
+            deadline_ms(2_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5196,7 +5250,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5257,7 +5311,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5312,7 +5366,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5383,7 +5437,7 @@ mod tests {
             None,
             5,
             &format!("{}/bing", server.uri()),
-            1_000,
+            deadline_ms(1_000),
         )
         .await
         .expect("a hung retry must not fail the answered search");
@@ -5400,6 +5454,111 @@ mod tests {
             "a cut retry is recorded as failed, not replaced"
         );
         assert!(!outcome.challenge);
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_retry_hang_stands_before_the_chain_wrapper() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use crate::tools::web::backend::{SearchBackend, run_backend_chain};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The reservation guarantee is only visible behind the real chain
+        // wrapper: the wrapper cuts the whole attempt at the attempt
+        // deadline, and the lane's retry reservation must yield enough
+        // margin that the lane's cut fires first. Reserving against the
+        // lane's own start (the pre-fix shape) makes both timers elapse at
+        // the same instant — a coin flip the wrapper, which cancels the
+        // entire attempt, cannot be allowed to lose — and removing the
+        // reservation outright turns this pin red (verified by mutation:
+        // a +5s lane cut fails here with the wrapper's Timeout).
+        struct ChainBingBackend {
+            endpoint: String,
+            context: ToolContext,
+        }
+
+        #[async_trait::async_trait]
+        impl SearchBackend for ChainBingBackend {
+            fn id(&self) -> BackendId {
+                BackendId::Bing
+            }
+
+            fn capabilities(&self) -> QueryCapabilities {
+                let mut capabilities = QueryCapabilities::count_only();
+                capabilities.locale = CapabilityState::Supported;
+                capabilities
+            }
+
+            async fn search(
+                &self,
+                query: &SearchQuery,
+                deadline: Instant,
+            ) -> Result<BackendSearch, crate::tools::spec::ToolError> {
+                run_scrape_search_with_endpoints(
+                    SearchProvider::Bing,
+                    query,
+                    deadline,
+                    &self.context,
+                    ScrapeEndpoints {
+                        bing: &self.endpoint,
+                        allow_bing_fallback: None,
+                    },
+                )
+                .await
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(BING_RSS_SANTI_RELEVANT)
+                    .set_delay(Duration::from_millis(2500)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let backend = ChainBingBackend {
+            endpoint: format!("{}/bing", server.uri()),
+            context,
+        };
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let response = run_backend_chain(
+            &[&backend],
+            &query,
+            deadline_ms(1_000),
+            Some(Duration::from_millis(1_000)),
+            None,
+        )
+        .await
+        .expect("a hung retry must not cancel an answered search behind the chain wrapper");
+
+        assert_eq!(response.raw.backend, BackendId::Bing);
+        assert_eq!(response.raw.results.len(), 2, "the first answer is kept");
+        assert!(
+            response.raw.degraded.iter().any(|reason| matches!(
+                reason,
+                DegradedReason::RelevanceRetryFailed {
+                    backend: BackendId::Bing
+                }
+            )),
+            "the cut retry is receipted as failed: {:?}",
+            response.raw.degraded
+        );
     }
 
     #[tokio::test]
@@ -5435,7 +5594,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5500,7 +5659,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5515,6 +5674,65 @@ mod tests {
             requests.len(),
             1,
             "a kana-bearing query must not trigger the ensearch retry"
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn halfwidth_kana_queries_stay_off_the_international_retry() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Halfwidth katakana ("ｱﾆﾒ") is still kana: legacy IMEs and some
+        // terminals emit it, and a Han+halfwidth-kana query must keep the
+        // no-market lane and its retry exclusion, not be treated as
+        // Chinese. The ensearch mock makes a (regressed) retry
+        // deterministic: the pre-fix lane records 2 requests, the fixed
+        // lane stays at 1.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 ｱﾆﾒ".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("halfwidth-kana-bearing queries must not be flagged degenerate");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "a halfwidth-kana-bearing query must not trigger the ensearch retry"
         );
         assert!(
             !raw.degraded
@@ -5562,7 +5780,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5627,7 +5845,7 @@ mod tests {
         let error = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5687,7 +5905,7 @@ mod tests {
         let error = run_scrape_search_with_endpoints(
             SearchProvider::DuckDuckGo,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -5752,7 +5970,7 @@ mod tests {
         let error = run_scrape_search_with_endpoints(
             SearchProvider::DuckDuckGo,
             &query,
-            15_000,
+            deadline_ms(15_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),

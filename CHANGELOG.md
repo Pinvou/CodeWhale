@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Keyless Bing search hardened against two silent failure modes: mainland
   cn-edge result collapse for multi-token CJK queries (detected and retried
-  once per channel with `ensearch=1` on the international index, recorded
+  once with `ensearch=1` on the international index, recorded
   in the receipt — including a retry that fired but did not improve the
   answer) and HTTP-200 bot-challenge interstitials (now an actionable
   error instead of a silent "no results"). The `format=rss` channel is
@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removes percent-encoded, plus-joined, and HTML-escaped query echoes
   case-insensitively, `percent_decode` no longer panics on malformed
   escapes before multibyte characters, whitespace-only RSS links are
-  dropped, and a hung `ensearch` retry is cut at the remaining budget so
+  dropped, and a hung `ensearch` retry is cut at the attempt deadline so
   an answered search stays an answer. Scope: unsegmented CJK strings
   ("三体刘慈欣") and single-token queries have no collapse signal to
   detect and are not retried — the tool schema advises spacing CJK
