@@ -452,6 +452,7 @@ impl Engine {
                     routed_usage_dropped_records: 0,
                     status: TurnOutcomeStatus::Interrupted,
                     error: None,
+                    error_source: None,
                     tool_catalog: None,
                     base_url: None,
                 })
@@ -492,6 +493,8 @@ impl Engine {
                     routed_usage_dropped_records: 0,
                     status: TurnOutcomeStatus::Failed,
                     error: Some(message),
+                    // Route preparation failed before any model dispatch.
+                    error_source: Some(TurnErrorSource::Runtime),
                     tool_catalog: None,
                     base_url: None,
                 })
@@ -574,6 +577,8 @@ impl Engine {
                     routed_usage_dropped_records: 0,
                     status: TurnOutcomeStatus::Failed,
                     error: Some(message),
+                    // No client was configured; local setup failed.
+                    error_source: Some(TurnErrorSource::Runtime),
                     tool_catalog: None,
                     base_url: None,
                 })
@@ -656,6 +661,7 @@ impl Engine {
                     routed_usage_dropped_records: 0,
                     status: TurnOutcomeStatus::Interrupted,
                     error: None,
+                    error_source: None,
                     tool_catalog: None,
                     base_url: None,
                 })
@@ -690,6 +696,7 @@ impl Engine {
                                 routed_usage_dropped_records: 0,
                                 status: TurnOutcomeStatus::Interrupted,
                                 error: None,
+                                error_source: None,
                                 tool_catalog: None,
                                 base_url: None,
                             })
@@ -777,6 +784,9 @@ impl Engine {
                 routed_usage_dropped_records: 0,
                 status: turn_status,
                 error: turn_error,
+                // Compaction terminals mix provider-side summary requests with
+                // local recovery: the producer does not classify here.
+                error_source: None,
                 tool_catalog: None,
                 base_url: None,
             })

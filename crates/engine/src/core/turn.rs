@@ -125,6 +125,14 @@ pub struct TurnContext {
     /// cause, not on the context budget the recovery was trying to fix.
     pub context_recovery_rejection: Option<anyhow::Error>,
     pub recent_actions: Vec<RecentReviewAction>,
+
+    /// Producer of the error this turn failed with, latched by the turn loop
+    /// only where a failure becomes the terminal decision — never by an
+    /// advisory error event, a recovered retry, or a step that continues.
+    /// Read by the terminal `TurnComplete` engine event; `None` for
+    /// completed/interrupted turns and for failure paths whose producer does
+    /// not classify.
+    pub terminal_error_source: Option<super::events::TurnErrorSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +179,7 @@ impl TurnContext {
             pending_route: None,
             context_recovery_rejection: None,
             recent_actions: Vec::new(),
+            terminal_error_source: None,
         }
     }
 
@@ -221,6 +230,14 @@ impl TurnContext {
         let mut snapshot = self.last_request_snapshot.take()?;
         snapshot.terminal = Some(self.stop_diagnostics.clone());
         Some(snapshot)
+    }
+
+    /// Latch the producer of the error this turn is failing with. Called only
+    /// where the turn loop selects its final failure — immediately before a
+    /// terminal `Failed` return — so the first latch is the terminal one and
+    /// advisory errors or later-recovered attempts never write it.
+    pub fn latch_terminal_error_source(&mut self, source: super::events::TurnErrorSource) {
+        self.terminal_error_source = Some(source);
     }
 
     /// Add usage from an API response

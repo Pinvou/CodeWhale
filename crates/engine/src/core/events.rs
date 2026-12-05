@@ -54,6 +54,20 @@ pub enum TurnOutcomeStatus {
     Failed,
 }
 
+/// Producer of the error a failed turn ended with, classified by the turn
+/// loop where the failure became the terminal decision. This is engine-side
+/// evidence for hosts: a `Model` failure is the provider/model transport
+/// failing (retryable, a candidate for route re-derivation), while a
+/// `Runtime` failure is local engine work (budgets, route preparation,
+/// panics, shutdown) worth reporting or reproducing. It is deliberately not
+/// inferred from the error's display text, the selected route, or advisory
+/// error events, and it is not part of the wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnErrorSource {
+    Model,
+    Runtime,
+}
+
 /// Provider/model route resolved for a model-backed turn.
 ///
 /// Emitted at `RouteDispatched` so hosts retain provenance until the matching
@@ -565,6 +579,11 @@ pub enum Event {
         routed_usage_dropped_records: u64,
         status: TurnOutcomeStatus,
         error: Option<String>,
+        /// Source of this exact terminal error, when its producer classified
+        /// it. `None` for successful/interrupted turns and for failure paths
+        /// whose producer does not classify. Engine-event evidence only:
+        /// deliberately not projected onto the wire protocol.
+        error_source: Option<TurnErrorSource>,
         /// Tool catalog sent with this turn's model request.
         tool_catalog: Option<Vec<Tool>>,
         /// API base URL used by this turn's client.
