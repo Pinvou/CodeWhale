@@ -1280,6 +1280,30 @@ pub fn set_mcp_tool_approval_hint_for_test(
     };
 }
 
+/// MCP tool names classified as read-only discovery helpers instead of the
+/// conservative `[Network, RequiresApproval]` default.
+///
+/// Single source of truth for the generic helpers every MCP pool exposes.
+/// The registry adapter (`tools::registry::is_mcp_read_helper`) and the
+/// dispatch predicates (`core::engine::dispatch::mcp_tool_is_read_only` /
+/// `mcp_tool_is_parallel_safe`) all consume this one list, so approval
+/// posture, deferred loading, and parallel batching can never classify the
+/// same tool differently. The agreement pins in the dispatch tests fail if
+/// a path re-inlines its own copy.
+pub(crate) const MCP_READ_HELPER_TOOLS: &[&str] = &[
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "mcp_read_resource",
+    "read_mcp_resource",
+    "mcp_get_prompt",
+];
+
+/// Whether `name` is one of the generic read-only MCP discovery helpers.
+#[must_use]
+pub(crate) fn is_mcp_read_helper(name: &str) -> bool {
+    MCP_READ_HELPER_TOOLS.contains(&name)
+}
+
 fn approval_hint_for(tool: &McpTool, reviewed_plugin: bool) -> Option<McpToolApprovalHint> {
     let annotations = tool.annotations.unwrap_or_default();
     // An absent destructiveHint defaults to true in the MCP spec, but only
