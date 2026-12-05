@@ -1037,7 +1037,21 @@ fn default_resolver_yields_real_facts_from_bundled_catalog() {
         .resolve(&req(Some(ProviderKind::Moonshot), Some("kimi-k2.7-code")))
         .expect("Moonshot kimi-k2.7-code should resolve from the bundled catalog");
     assert_eq!(kimi_k27.limits().context_tokens, Some(262_144));
-    assert_eq!(kimi_k27.limits().output_tokens, Some(262_144));
+    assert_eq!(kimi_k27.limits().output_tokens, Some(32_768));
+
+    // The bundled 32,768 K2 output cap holds for the highspeed and K2.6
+    // rows too — the two edits that had no direct route-level pin
+    // (round-16 review).
+    for id in ["kimi-k2.7-code-highspeed", "kimi-k2.6"] {
+        let row = r
+            .resolve(&req(Some(ProviderKind::Moonshot), Some(id)))
+            .unwrap_or_else(|_| panic!("Moonshot {id} should resolve from the bundled catalog"));
+        assert_eq!(
+            row.limits().output_tokens,
+            Some(32_768),
+            "{id} resolves with the effective 32,768 cap"
+        );
+    }
 
     let kimi_k3 = r
         .resolve(&req(Some(ProviderKind::Moonshot), Some("kimi-k3")))

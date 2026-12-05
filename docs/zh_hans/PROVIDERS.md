@@ -392,7 +392,7 @@ Kimi 仍然仅支持 API 密钥；对 Kimi 的外部授权被拒绝。
 | `siliconflow` | `[providers.siliconflow]` | `SILICONFLOW_API_KEY` | `SILICONFLOW_BASE_URL`；默认 `https://api.siliconflow.com/v1` | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4-Flash` | OpenAI 兼容托管路由。官方文档使用 `.com` 端点。接受 `SILICONFLOW_MODEL`。推理别名 `deepseek-reasoner` 和 `deepseek-r1` 映射到 Pro；`deepseek-chat` 和 `deepseek-v3` 映射到 Flash。 |
 | `siliconflow-CN` | `[providers.siliconflow_cn]` | `SILICONFLOW_API_KEY` | `SILICONFLOW_BASE_URL`；默认 `https://api.siliconflow.cn/v1` | 使用 SiliconFlow 模型集 | 中国区 SiliconFlow 路由。未设置时回退到 `[providers.siliconflow]` 的 api_key / base_url / model。用 `provider = "siliconflow-CN"` 或 `CODEWHALE_PROVIDER=siliconflow-CN` 选择它。 |
 | `arcee` | `[providers.arcee]` | `ARCEE_API_KEY` | `ARCEE_BASE_URL`；默认 `https://api.arcee.ai/api/v1` | `trinity-large-thinking`, `trinity-large-preview` | Arcee AI 直连 OpenAI 兼容路由，按 256K 上下文 BF16 服务跟踪。接受 `ARCEE_MODEL`。OpenRouter 的 `arcee-ai/trinity-large-thinking` 仍是 OpenRouter 命名空间的模型 ID；直连 Arcee 使用裸 `trinity-large-thinking` ID。 |
-| `moonshot` | `[providers.moonshot]` | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `MOONSHOT_BASE_URL`, `KIMI_BASE_URL`；默认 `https://api.moonshot.ai/v1` | 直连 Moonshot：`kimi-k3`, `kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, `kimi-k2.6`；Kimi Code 会员：`k3`, `kimi-for-coding`, `kimi-for-coding-highspeed`（在 `https://api.kimi.com/coding/v1`） | Moonshot/Kimi 路由。`kimi` 和 `kimi-k2` 别名选择 `kimi-k2.7-code`；接受 `MOONSHOT_MODEL`, `KIMI_MODEL_NAME` 和 `KIMI_MODEL`。Kimi 思考通过 `reasoning_content` 流式返回；Codewhale 把它保留在 Thinking 单元格中，并为思考/工具调用连续性重放它。直连 K3 请使用精确的 `base_url = "https://api.moonshot.ai/v1"` 和 `model = "kimi-k3"`；它始终思考，接收顶层 `reasoning_effort = "low" | "high" | "max"`（`off` 规范化为 `low`），只使用 `max_completion_tokens`，并按 [K3 快速入门](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart)省略 `temperature`/`top_p`。Kimi Code K3 请使用来自 [Kimi Code 控制台](https://www.kimi.com/code/console)的密钥、精确的 `base_url = "https://api.kimi.com/coding/v1"` 和裸 `model = "k3"`；`off` 变成启用的 `low`，而正常分派的 `auto` 选择并发送具体的 Codewhale 层级。只有省略推理设置时才由提供商默认值控制。该会员路由默认安全地使用 262,144 上下文 token；[Kimi Code 模型层级表](https://www.kimi.com/code/docs/en/kimi-code/models.html)授予 Allegretto 及以上套餐最高 1M，这些套餐可将其表示为 `context_window = 1048576`。`k3[1m]` 仅限 Claude Code，Codewhale 拒绝它。`kimi-for-coding` 仍是有效的 K2.7 会员路由，`kimi-for-coding-highspeed` 是它自己的高速名册条目（262,144 上下文）；会员 id 在直连平台端点上被拒绝，`kimi-k3` 在会员端点上仍被拒绝。计费由路由解析到的端点决定，对照两个精确的产品端点各判断一次：直连 Moonshot（`https://api.moonshot.ai/v1` 或默认值）按用量计费并显示美元估算，精确的 Kimi Code 会员端点按 Kimi Code 额度计费且从不显示美元估算，其他任何情况——网关主机、邻近的 Kimi 托管路径——报告 `cost: unknown` 而不是借用任一产品。导入的没有 `base_url` 的 Kimi Code token 仍解析到会员端点，因此按 Kimi Code 额度计费，绝不累积美元。完成的回合（父或子代理）从构建其客户端时不可变的端点回执计费，绝不从之后重新读取的配置计费：`MOONSHOT_BASE_URL`/`KIMI_BASE_URL` 只合并到*活动*提供商的表中，回合内的提供商切换可以把常驻配置移离实际运行的路由。遗留的 `auth_mode = "kimi_oauth"` 在不探测 Kimi CLI 文件的情况下失败于 API 密钥指引。Codewhale 不冒充 `kimi_cli` 或 `kimi_code_cli`。**中国区密钥：** 贡献者现场证据（@vFONGv，PR #5229，Windows 10 上验证）报告中国区 Moonshot 密钥必须搭配 `base_url = "https://api.moonshot.cn/v1"`；留在默认国际主机（`https://api.moonshot.ai/v1`）上会认证失败。我们自己没有中国区密钥来验证这一点，因此记录为用户报告而非测试过的路由。另请注意，仅编辑 `base_url` 不会生效，直到为该提供商重新运行 `codewhale auth set`。 |
+| `moonshot` | `[providers.moonshot]` | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `MOONSHOT_BASE_URL`, `KIMI_BASE_URL`；默认 `https://api.moonshot.ai/v1` | 直连 Moonshot：`kimi-k2.7-code`（默认）, `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k2.7-code-highspeed`, `kimi-k2.6`；Kimi Code 会员：`k3`, `k3-256k`, `k3.1-pro`, `k3.1-pro-highspeed`, `kimi-for-coding`, `kimi-for-coding-highspeed`（在 `https://api.kimi.com/coding/v1`，海外别名 `https://api.kimi.ai/coding/v1`） | Moonshot/Kimi 路由。精确直连 `kimi-k3` 路由使用文档记录的 Formula 网页搜索工具/光纤循环；直连 `kimi-k2.6` 保留内建 `$web_search` 契约，精确的 Kimi Code 会员路由使用其结构化 `/search` 服务。邻近路径、K2.7 直连模型和跨产品模型 ID 不继承原生搜索；K3.1 系列 ID 未被记录为任一产品的原生搜索，保持未知。`kimi`、`kimi-k2` 和 `kimi-code` 别名选择 provider 默认值（`kimi-k2.7-code`），根级 `default_text_model` 设为这些别名拼法之一时仅在 `codewhale model resolve`/遥测解析链经由它解析——Moonshot 在请求链上是模型直通 provider，根级默认值会按原样发送，请求路径请使用显式 id 或 `/model` 选择器（字面旧 id `kimi-k2.7-code` 在任何链路都不迁移）；接受 `MOONSHOT_MODEL`, `KIMI_MODEL_NAME` 和 `KIMI_MODEL`。Kimi 思考通过 `reasoning_content` 流式返回；Codewhale 把它保留在 Thinking 单元格中，并为思考/工具调用连续性重放它。直连 K3 请使用精确的 `base_url = "https://api.moonshot.ai/v1"` 和 `model = "kimi-k3"`；它始终思考，接收顶层 `reasoning_effort = "low" | "high" | "max"`（`off` 规范化为 `low`），只使用 `max_completion_tokens`，并按 [K3 快速入门](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart)省略 `temperature`/`top_p`。Kimi Code K3 请使用来自 [Kimi Code 控制台](https://www.kimi.com/code/console)的密钥、精确的 `base_url = "https://api.kimi.com/coding/v1"` 和裸 `model = "k3"`；`off` 变成启用的 `low`，而正常分派的 `auto` 选择并发送具体的 Codewhale 层级。K3.1 家族继承这两类契约：direct `kimi-k3.1-pro` / `kimi-k3.1-pro-highspeed` 使用上述精确直连方言（models-overview 把三个 ID 列在同一 K3 系列栏；该家族始终思考并拒绝禁用思考的请求），并具有 K3 预算事实——1,048,576 上下文、131,072 系列默认上限和文档化的 1,048,576 路由输出上限；会员 `k3.1-pro` / `k3.1-pro-highspeed` 在两个会员主机上都使用 nested effort 方言并剥离采样字段，同时沿用裸 `k3` 的 262,144 安全基线和资格报告路径。K3 系列每 token 定价已从厂商[定价页](https://platform.kimi.ai/docs/pricing/chat)记录（2026-11-29）：`kimi-k3.1-pro` 为每百万 token 输入/输出 $2/$10，`kimi-k3.1-pro-highspeed` 为 $4/$20（中国平台为 ¥13/¥68 与 ¥26/¥136），因此直连 K3.1 回合与其它直连 Moonshot 路由一样报告美元估算。精确直连路由提供 1,048,576 输出事实时，direct K3 与 direct K3.1 都可在解析后的上下文/输入预留允许时保留最高到该上限的显式输出覆盖；自动请求仍为 65,536。精确直连 `kimi-k2.7-code[-highspeed]` 路由上的旧 `off` 会变成 `thinking: {type: enabled}`（平台文档记录 `enabled` 是这些模型唯一接受的 `thinking.type`），且不会保留可调 effort 字段；精确直连 `kimi-k2.6` 和两个会员编码 ID（`kimi-for-coding`、`kimi-for-coding-highspeed`）则发送 `thinking: {"type": "disabled"}`（models-overview 为 K2.6 记录了 disabled 形式；Kimi Code 模型表对这两个会员 ID 由 K2.8 Preview 无思考服务）。只有省略推理设置时才由提供商默认值控制。`tool_choice` 只在请求实际携带该字段时才被校验：`any`/`required` 在有厂商文档依据的 K3 系列路由上被接受（`any` 映射为 `required`），在其它精确 Moonshot 路由上被本地拒绝；思考生效时具名选择也会被拒绝。该会员路由默认安全地使用 262,144 上下文 token；[Kimi Code 模型层级表](https://www.kimi.com/code/docs/en/kimi-code/models.html)授予 Allegretto 及以上套餐最高 1M，这些套餐可将其表示为 `context_window = 1048576`。`k3[1m]` 仅限 Claude Code，Codewhale 拒绝它。`kimi-for-coding` 仍是有效的 K2.8 Preview 会员路由，`kimi-for-coding-highspeed` 是它自己的高速名册条目（262,144 上下文）；会员 id 在直连平台端点上被拒绝，`kimi-k3` 在会员端点上仍被拒绝；K3.1 拼写在相反端点上以同样方式被拒绝，指引中会点名已知配对。计费由路由解析到的端点决定，对照两个精确的产品端点各判断一次：直连 Moonshot（`https://api.moonshot.ai/v1`、中国区 `https://api.moonshot.cn/v1` 或默认值）按用量计费并显示美元估算，精确的 Kimi Code 会员端点按 Kimi Code 额度计费且从不显示美元估算，其他任何情况——网关主机、邻近的 Kimi 托管路径——报告 `cost: unknown` 而不是借用任一产品。导入的没有 `base_url` 的 Kimi Code token 仍解析到会员端点，因此按 Kimi Code 额度计费，绝不累积美元。完成的回合（父或子代理）从构建其客户端时不可变的端点回执计费，绝不从之后重新读取的配置计费：`MOONSHOT_BASE_URL`/`KIMI_BASE_URL` 只合并到*活动*提供商的表中，回合内的提供商切换可以把常驻配置移离实际运行的路由。遗留的 `auth_mode = "kimi_oauth"` 在不探测 Kimi CLI 文件的情况下失败于 API 密钥指引。Codewhale 不冒充 `kimi_cli` 或 `kimi_code_cli`。**中国区密钥：** 贡献者现场证据（@vFONGv，PR #5229，Windows 10 上验证）报告中国区 Moonshot 密钥必须搭配 `base_url = "https://api.moonshot.cn/v1"`；留在默认国际主机（`https://api.moonshot.ai/v1`）上会认证失败。我们自己没有中国区密钥来验证这一点，因此记录为用户报告而非测试过的路由。另请注意，仅编辑 `base_url` 不会生效，直到为该提供商重新运行 `codewhale auth set`。 |
 | `antigravity` | `[providers.antigravity]` | `ANTIGRAVITY_API_KEY` | `ANTIGRAVITY_BASE_URL`；默认 `https://cloudcode-pa.googleapis.com/v1internal` | 无公布——在云代码线协议存在之前请求失败关闭 | Antigravity（`agy` 1.1.13）凭据平面：经同意门控的只读导入官方 CLI 的 `state.vscdb` OAuth token（`antigravityUnifiedStateSync.oauthToken`），固定到精确的按 OS 应用 profile 路径。存储通过安全的不跟随（no-follow）边界以只读方式打开，并做 inode 复查；Codewhale 从不写入、刷新或重新认证。优先级：`ANTIGRAVITY_API_KEY` > 进程 `AGY_ADC_AUTH` > 经同意的文件。不是任何其他 harness 的嵌入。本环境未做真实调用。 |
 | `google` | `[providers.google]` | `GOOGLE_API_KEY`, `GEMINI_API_KEY` | `GOOGLE_BASE_URL`, `GEMINI_BASE_URL`；默认 `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.1-pro-preview`（默认）；`/model` 还列出 `gemini-3-pro-preview`, `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash` | Google Gemini 作为官方 OpenAI 兼容 Chat Completions 路由上的自有后端。思考模型在工具调用时捕获 `extra_content.google.thought_signature` 并在助手工具调用消息中重放它；重放一个未捕获签名的工具调用会失败关闭并给出可操作的错误，而不是让工具循环中断。`gemini-2.5-flash-lite` 默认关闭思考，并以警告降级。推理强度映射到文档化的 `google.thinking_config.thinking_level`（`low`/`high`）。该方言绑定精确的官方 base URL：指向其他网关的 `google` 行获得普通 OpenAI 语义且无签名要求。Codewhale 从不读取 Google OAuth 文件；只使用 AI Studio API 密钥。本环境未对真实端点做实时测试。 |
 | `zai` | `[providers.zai]` | `ZAI_API_KEY`, `Z_AI_API_KEY` | `ZAI_BASE_URL`, `Z_AI_BASE_URL`；默认 `https://api.z.ai/api/coding/paas/v4`；通用 API `https://api.z.ai/api/paas/v4` 和 `https://open.bigmodel.cn/api/paas/v4` | `GLM-5.3` 默认；`/model` 还列出 `GLM-5.2`, `GLM-5.1` 和 `GLM-5-Turbo` | Z.AI GLM Coding Plan 路由。三条第一方 Chat 路由（api.z.ai 的两个产品与 BigModel 通用平台端点）共享同一请求方言，因此推理控制——GLM-5.2 思考开关、分档 effort、以及把 `off` 改写为 `enabled` + `reasoning_effort: "low"` 的 GLM-5.3 强制思考改写——在 BigModel 上同样生效；`/preview` 等邻接路径保持 fail-closed。`GLM-5.3` 是默认值且是一等选择器行（`model = "GLM-5.3"` 或 `ZAI_MODEL=GLM-5.3`）；显式选择 `GLM-5.2` 保留它自己的 id。在 Z.ai 发布不同的 5.3 元数据之前，限制和推理选项继承自 `GLM-5.2`；它不带价格。未为 5.3 配置的账户上，真实调用仍可能以权利代码 1311 返回 429。 |
@@ -507,7 +507,7 @@ OpenRouter completions 和静态注册表行包括自 2026 年 4 月起通过 Op
 | `fireworks` | `accounts/fireworks/models/deepseek-v4-pro` | 是 | 是 |
 | `siliconflow` | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4-Flash` | 是 | 是 |
 | `arcee` | `trinity-large-thinking`, `trinity-large-preview`；提供商提示的自定义模型 ID 原样通过 | 是 | `trinity-large-thinking` 是；`trinity-large-preview` 否 |
-| `moonshot` | `kimi-k2.7-code`, `kimi-k2.6` | 是 | 是 |
+| `moonshot` | `kimi-k2.7-code`（默认）, `kimi-k2.6`, `kimi-k3`, `k3`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `k3.1-pro`, `k3.1-pro-highspeed`；裸 `k3` / `k3.1-pro` / `k3.1-pro-highspeed` 是 Kimi Code 会员拼法 | 是 | 是 |
 | `zai` | `GLM-5.3`, `GLM-5.2`, `GLM-5.1`, `GLM-5-Turbo`；提供商提示的自定义模型 ID 原样通过 | 是 | 是 |
 | `stepfun` | `step-3.7-flash` | 是 | 否 |
 | `minimax` | `MiniMax-M3`, `MiniMax-M2.7`, `MiniMax-M2.7-highspeed`, `MiniMax-M2.5`, `MiniMax-M2.5-highspeed`, `MiniMax-M2.1`, `MiniMax-M2.1-highspeed`, `MiniMax-M2` | 是 | 是 |
@@ -533,6 +533,33 @@ OpenRouter completions 和静态注册表行包括自 2026 年 4 月起通过 Op
 
 AtlasCloud 与配置层保持相同的默认模型，并为 Pro 和 Flash 行添加提供商范围的别名。其他 AtlasCloud 模型 ID 仍应通过 `ATLASCLOUD_MODEL`、配置或可用的实时模型列表来选择。
 
+## Moonshot/Kimi Chat Completions 工具 schema
+
+Moonshot 请求整形只覆盖 OpenAI 兼容 Chat Completions。有两块共享的部分会触及其他适配器：每个适配器都会应用的共享注册表规范化（见下文[共享注册表规范化](#共享注册表规范化所有提供商)），以及 Anthropic Messages 适配器只为 `true` 发送 `strict`。
+
+`function.strict = true` 或省略 `strict` 时，Codewhale 采用已发布 [MFJS 规范](https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.md)、[walle 校验器](https://github.com/MoonshotAI/walle)和当前受支持 Kimi 模型契约三者中更严格的交集。交集之外的纯注解会被移除；无法保留的约束不会被静默丢弃；不兼容的工具会逐个丢弃并告警，而不是让整个请求失败。服务端实测接受某 schema 不会放宽该契约。MCP 提供的工具，其参数 schema 无法由该交集表示时会从 Moonshot 请求中丢弃，直到提供它的 MCP 服务器修改为止。目前这包括携带边界（`minimum`、`maximum`、`minLength`、`maxLength`、`minItems`、`maxItems`）或 `dependentRequired` 或 `dependentSchemas` 的 schema——边界是真实约束，会校验失败而不是被移除，依赖关键字则失败关闭，超过 MFJS 资源预算（结构深度、字节大小、枚举/属性总量）的 schema 也以同样方式丢弃。该处理无法精确证明的组合也会同样失败关闭，而可证明的形状会以精确形式发送：彼此两两互斥的 `oneOf` 分支会改写为精确的 `anyOf`，可合并的嵌套 `allOf` 会折叠为精确交集，数组形式的 `type`（如 `["string", "null"]`）会展开为精确的 `anyOf`，成员类型一致的无 `type` `enum` 会从成员获得该类型。重叠的 `oneOf` 分支、不可合并的嵌套 `allOf` 和混合成员类型的 `enum`、嵌套 `allOf`、未展开位置上的数组形式 `type` 以及不带 `type` 的 `enum` 仍会丢弃整个工具。可选属性、可空属性、具体类型的联合，以及 Pydantic 和 zod 生成的 `default`、`enum`、`const` 值都可以正常发送。
+
+显式 `function.strict = false` 是官方非严格 API 入口。参数能证明 JSON object 根且未超出本地宽松泳道资源预算时，Codewhale 原样保留原始 schema 和 description，包括组合、边界、默认值及依赖关键字。`strict:false` schema 的根无法证明 object（或超出这些预算）时，该工具会被丢弃并告警，而不是猜测改写为另一种结构。本地 object 证明接受的关键字仍可能被 Moonshot 服务端拒绝（厂商 OpenAPI 文档无条件要求 `function.parameters` 符合 MFJS）；在宽松泳道上，该拒绝会让整个请求失败，而不是丢弃该工具。`moonshot_strict_tool_elimination` 配置键（仅限 Moonshot，默认 false）是该暴露面的终止开关：开启后，声明 `strict: false` 的工具失去宽松泳道，与其他工具一样经过严格 sanitizer——无法用严格交集表示的 schema 会逐个丢弃，而 schema 本身可用严格形式表示的 `strict: false` 工具则以严格净化后的形式发送，并保留其自身的非严格声明。
+
+## 所有提供商上的 `strict: false` 工具
+
+显式 `strict: false` 是对严格 schema 处理的、与提供商无关的退出开关，而不是仅限 Moonshot 的标记：
+
+- **Moonshot Chat Completions** 走上述宽松泳道：声明式 schema 在其根能证明为 JSON object 时发送，且该标志会被传输。
+- **其他所有提供商**都不会对该工具应用严格 schema 处理。开启 `strict_tool_mode = true` 时，每个符合严格条件的 schema 会被改写为严格子集，并在相应方言支持时以严格形式发送；声明了 `strict: false` 的工具在所有提供商上都豁免该处理，并保留其声明式 schema。该标志本身不会在 Moonshot Chat Completions 之外传输——非 Moonshot 的 Chat Completions 会剥离它，Anthropic Messages 只为 `true` 发送 `strict`，Responses 对所有工具均为非严格——因此该工具以普通的非严格函数发送，其 schema 按请求做一次规范化（共享注册表基线）。在非 beta 主机上无法接收 `strict` 键的本地 DeepSeek V4 方言（beta 为严格条件工具保留该键）会在剥离该标志*之前*运行同样的按请求规范化，因此该类工具在该泳道上发送的也是规范化后的 schema，而非原始声明形式。
+
+只有内置工具可以通过其实现（`ToolSpec::strict`）声明它；没有对应的 TOML 键，MCP 提供的工具始终采用上述默认的严格处理。
+
+### 共享注册表规范化（所有提供商）
+
+每个适配器对工具 schema 应用的注册表处理另外包括：
+
+- 位于具体父类型之下的可空联合（`{type: string, anyOf: [T, null]}`）不再获得 `nullable: true`；父类型本身已排除 null 分支。
+- 键与父节点冲突的单分支联合会被替换为精确交集（`enum: ["a", "b"]` 与分支的 `enum: ["b", "c"]` 得到 `enum: ["b"]`）。
+- 严格工具模式不再把 `default`、`enum`、`const` 字面量当作 schema 改写。
+- 携带 `default` 或 `$ref` 的可空联合或单分支联合、与组合兄弟（`oneOf`、`allOf`、条件关键字）并列的联合、非裸 null 分支，以及被拒绝的交集合并，都会原样保留其组合。
+- 结构深度超过 64 层的文档原样发送，不再经过无保护的递归规范化。
+
 ## 能力元数据
 
 `codewhale-tui doctor --json` 暴露 `capability` 对象。它是静态元数据，不是实时 API 探测。当前字段是：
@@ -548,7 +575,7 @@ AtlasCloud 与配置层保持相同的默认模型，并为 Pro 和 Flash 行添
 
 `max_output` 是可选的并且如实:当路由没有发布我们能担保的输出上限时,它是 `null`(并在线协议上的 capability 结构中被省略)--Kimi Code 会员 `kimi-for-coding` 家族是典型示例,因为会员目录拥有它们的限制。未知的输出上限永远不会用占位符回填,而且它不会对一轮请求的 `max_tokens` 应用**任何**兼容性钳制;只有具体的路由/供应上限才会收窄请求。目录中根本没有该模型的行是另一个事实--缺失不是许可,所以未编目的 id 会保持保守的上限。下表中只要不存在文档化的上限，"Max output 元数据"列就显示 `unknown`。
 
-确切的 Kimi Code 会员名册包含 `k3`、`k3-256k`、`kimi-for-coding` 和 `kimi-for-coding-highspeed`。两个 K3 id 共享相同的推理和固定采样契约；`k3-256k` 保持在 262,144 token，而裸 `k3` 可以使用有资格的 1M 覆盖。
+确切的 Kimi Code 会员名册包含 `k3`、`k3-256k`、`kimi-for-coding`、`kimi-for-coding-highspeed`、`k3.1-pro` 和 `k3.1-pro-highspeed`。K3/K3.1 会员 ID 共享 nested effort 和固定采样契约；`k3-256k` 保持在 262,144 token，而裸 `k3` 和 K3.1 ID 可以通过资格报告或显式 `context_window` 使用有资格的 1M 覆盖。会员端点也由精确的海外别名 `https://api.kimi.ai/coding/v1` 提供并按相同方式识别。直接平台的 K3.1 拼写是精确 Moonshot 直连路由上的 `kimi-k3.1-pro` 和 `kimi-k3.1-pro-highspeed`，它们继承 `kimi-k3` 的预算事实：1,048,576 上下文、131,072 系列 provider 默认值，以及文档化的 1,048,576 路由输出上限。具有这些精确直连路由事实时，K3 和 K3.1 的显式输出覆盖都可在解析后的上下文/输入预留允许时达到 1M，而自动请求保持 65,536。直连选择器/标签名册包含 K3.1 ID；厂商没有为该家族记录原生搜索，因此搜索能力保持未知。
 
 | 提供商/模型类别 | 上下文窗口 | Max output 元数据 | 思考支持 | 缓存遥测 | FIM 端点 |
 | --- | --- | --- | --- | --- | --- |
@@ -571,11 +598,13 @@ AtlasCloud 与配置层保持相同的默认模型，并为 Pro 和 Flash 行添
 | Wanjie Ark `reasoner` / `r1` 模型 ID | 128,000 | 未知（无文档化上限） | 是 | 否 | 代码中未记录 |
 | 直接 Arcee API `trinity-large-thinking` | 262,144 | 262,144 | 是 | 否 | 代码中未记录 |
 | 直接 Arcee API `trinity-large-preview` | 262,144 | 未知（无文档化上限） | doctor 能力元数据中否 | 否 | 代码中未记录 |
-| 直接 Moonshot `kimi-k3` | 1,048,576 | 文档化上限 1,048,576；提供商默认 131,072 | 是 | 否 | 精确路由使用 `max_completion_tokens` 并省略固定采样字段（[K3 快速入门](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart) |
-| Kimi Code 会员 `k3` | 安全基线 262,144；显式 entitle-plan 覆盖时为 1,048,576 | 保守默认上限 131,072；会员上限未发布 | 是 | 否 | 精确 `https://api.kimi.com/coding/v1` 路由 |
+| 直接 Moonshot `kimi-k3` | 1,048,576 | 文档化路由上限 1,048,576；提供商默认 131,072；Codewhale 自动请求上限 65,536；显式覆盖可在上下文/输入预留允许时达到路由上限 | 是 | 否 | 精确路由使用 `max_completion_tokens` 并省略固定采样字段（[K3 快速入门](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart)） |
+| Kimi Code 会员 `k3` | 安全基线 262,144；显式 entitled-plan 覆盖时为 1,048,576 | 保守默认上限 131,072；会员上限未发布 | 是 | 否 | 精确 `https://api.kimi.com/coding/v1` 路由 |
 | Kimi Code 会员 `k3-256k` | 262,144 固定 | 保守默认上限 131,072；会员上限未发布 | 是 | 否 | 精确 `https://api.kimi.com/coding/v1` 路由 |
 | 直接 Moonshot/Kimi K2.7/K2.6（`kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, `kimi-k2.6`） | 262,144 | 32,768 | 是 | 否 | 提供商报告的捆绑目录 |
 | Kimi Code 会员 `kimi-for-coding`, `kimi-for-coding-highspeed` | 262,144 | 未知——会员目录拥有这些限制，不声称客户端侧上限 | 是 | 否 | 精确 `https://api.kimi.com/coding/v1` 路由 |
+| Kimi Code 会员 `k3.1-pro`, `k3.1-pro-highspeed` | 262,144 安全基线（与裸 `k3` 一样取决于套餐）；资格报告或 `context_window = 1048576` 可表达最高 1,048,576 | 131,072 K3 系列默认上限；超过默认值的会员上限未发布 | 是 | 否 | 精确会员路由（两个主机）；嵌套 `thinking.effort` |
+| 直接 Moonshot `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` | 1,048,576（models-overview K3 系列栏，2026-11-16 核实） | 文档化路由上限 1,048,576；提供商默认 131,072；Codewhale 自动请求上限 65,536；显式覆盖可在上下文/输入预留允许时达到路由上限，与裸 `kimi-k3` 相同 | 是 | 否 | 精确 `https://api.moonshot.ai/v1` 路由 |
 | 直接 Z.AI `GLM-5.3`（默认） | 1,000,000 | 131,072 | 是 | 否 | GLM Coding 套餐上实时可用；限制继承自 `GLM-5.2`，直到 Z.ai 发布不同的 5.3 数字；无 USD 价格 |
 | 直接 Z.AI `GLM-5.2` | 1,000,000 | 131,072 | 是 | 否 | 代码中未记录 |
 | 直接 Z.AI `GLM-5.1` | 202,752 | 131,072 | 是 | 否 | 代码中未记录 |
@@ -630,8 +659,11 @@ DeepSeek 将于 2026-07-24 15:59 UTC 退役 `deepseek-chat` 和 `deepseek-reason
 
 - **Kimi Code 会员 K3**(精确 `https://api.kimi.com/coding/v1`，`model = "k3"` 或 `model = "k3-256k"`)——会员名册声明 K3 始终思考,所以不改变模型是什么就无法满足 `off`。钳制保留固定的 K3 身份。
 - **直接 Moonshot K3**（精确 `https://api.moonshot.ai/v1`，`model = "kimi-k3"`）——这个钳制是*防御性的*，不是文档化契约。直接平台不为 K3 发布 `off` 状态，Codewhale 也不会断言它无法针对给定密钥的 entitlement 验证的固定思考保证，因此请求的 `off` 被规范化为最低层级，同时实时 entitlement 保持未知。
+- **K3.1 家族的两类路由**（两个会员主机上的 `model = "k3.1-pro"` / `model = "k3.1-pro-highspeed"`，以及 direct `model = "kimi-k3.1-pro"` / `model = "kimi-k3.1-pro-highspeed"`）——同样规范化为最低层级，但这是*文档化*契约：厂商公布 K3.1 Pro 始终推理，并以 HTTP 400 拒绝 `off`/`none`/`disabled`，所以该钳制保留已确认的固定思考身份，而不是假定一个身份。
 
-正常分派的 `auto` 使用 Codewhale 的自动推理选择器并发送具体的层级；只有省略推理设置才会让提供商默认值控制。标记为 "omitted" 的提供商在该层级根本不会收到推理字段。
+精确直连 `kimi-k2.7-code[-highspeed]` 路由上的旧 `off` 会变成 `thinking: {type: enabled}`（平台文档记录 `enabled` 是这些模型唯一接受的 `thinking.type`），且不会保留可调 effort 字段；精确直连 `kimi-k2.6` 和两个会员编码 ID（`kimi-for-coding`、`kimi-for-coding-highspeed`）则发送 `thinking: {"type": "disabled"}`（models-overview 为 K2.6 记录了 disabled 形式；Kimi Code 模型表记录会员 id——K2.8 Preview 和 K2.7 Code Highspeed——的禁用思考请求由 K2.8 Preview 以无思考方式服务，因此在那里设置 `off` 会用非思考模型替换高速模型）。这些旧路由均不保留可调 effort 字段。正常分派的 `auto` 使用 Codewhale 的自动推理选择器并发送具体的层级；只有省略推理设置才会让提供商默认值控制。标记为 "omitted" 的提供商在该层级根本不会收到推理字段。
+
+在所有精确直连 Moonshot 路由上——K3、K3.1 以及旧版 `kimi-k2.6`、`kimi-k2.7-code[-highspeed]`——Codewhale 发送 `max_completion_tokens` 而不是已弃用的 `max_tokens`，并省略 `temperature` 和 `top_p`：平台为这些模型记录了固定采样参数（始终思考的模型为 temperature 1.0、top_p 0.95；K2.6 在思考模式固定 temperature 1.0、非思考模式固定 0.6）并弃用了 `max_tokens`。
 
 | 提供商 | `off` | `low`/`medium`/`high` | `max`/`xhigh` |
 | --- | --- | --- | --- |
@@ -640,6 +672,10 @@ DeepSeek 将于 2026-07-24 15:59 UTC 退役 `deepseek-chat` 和 `deepseek-reason
 | `together` + `thinkingmachines/inkling` | `reasoning_effort: "none"` | 精确的 `minimal`/`low`/`medium`/`high` `reasoning_effort` | `reasoning_effort: "max"` |
 | 精确 `https://api.moonshot.ai/v1` 上的直接 Moonshot `kimi-k3` | 顶层 `reasoning_effort: "low"`（生效的规范化） | 顶层 `reasoning_effort: "low"` / `"high"`（`medium` 变成 `high`） | 顶层 `reasoning_effort: "max"` |
 | 精确 `https://api.kimi.com/coding/v1` 上的 Kimi Code 会员 `k3`, `k3-256k` | `thinking: {type: enabled, effort: "low"}`（生效的规范化） | `thinking: {type: enabled, effort: "low" | "high"}` | `thinking: {type: enabled, effort: "max"}` |
+| 精确会员端点（两个主机）上的 Kimi Code 会员 `k3.1-pro`, `k3.1-pro-highspeed` | `thinking: {type: enabled, effort: "low"}`（文档化规范化） | `thinking: {type: enabled, effort: "low" | "high"}` | `thinking: {type: enabled, effort: "max"}` |
+| 精确直连端点上的直接 Moonshot `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` | 顶层 `reasoning_effort: "low"`（文档化规范化） | 顶层 `reasoning_effort: "low"` / `"high"`（`medium` 变成 `high`） | 顶层 `reasoning_effort: "max"` |
+| 精确直连平台端点上的直接 Moonshot `kimi-k2.7-code[-highspeed]` | `thinking: {type: enabled}`（文档记录：唯一被接受的 `thinking.type`；旧 `off` 规范化） | `thinking: {type: enabled}`；无可调 effort 字段 | `thinking: {type: enabled}`；无可调 effort 字段 |
+| 精确产品端点上的直接 Moonshot `kimi-k2.6` 和 Kimi Code 会员 `kimi-for-coding[-highspeed]` | `thinking: {type: disabled}`（旧 `off` 规范化；models-overview 为 K2.6 记录了 disabled 形式，Kimi Code 模型表对会员 ID 由 K2.8 Preview 无思考服务） | `thinking: {type: enabled}`；无可调 effort 字段 | `thinking: {type: enabled}`；无可调 effort 字段 |
 | 其他 `moonshot` 路由 | `thinking: {type: disabled}` | `thinking: {type: enabled}` | `thinking: {type: enabled}` |
 | `ollama` | `think: false` | `think: true` | `think: true` |
 | `ollama-cloud` | `reasoning_effort: "none"` | 精确的 `low`/`medium`/`high` `reasoning_effort` | `reasoning_effort: "max"` |

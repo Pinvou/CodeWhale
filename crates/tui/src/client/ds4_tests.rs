@@ -133,6 +133,54 @@ fn non_streaming_fixture_preserves_tool_call_and_usage() -> Result<()> {
 }
 
 #[test]
+fn ds4_normalizes_an_explicit_non_strict_tool_before_clearing_the_flag() -> Result<()> {
+    // The local DS4 route clears `strict` on every tool; the explicit
+    // relaxed normalization must run BEFORE that clear, or the raw declared
+    // schema ships on this documented route where every other generic lane
+    // ships the normalized one (round-10 fix). The suite pinned only the
+    // strict:Some(true) clearing — deleting the normalize loop (or moving
+    // it after the clear) passed the whole suite until this pin (round-17
+    // review): the fixture's dangling, unsorted `required` survives only
+    // the raw schema.
+    let client = ds4_client();
+    let mut req = request("high");
+    req.tools = Some(vec![Tool {
+        tool_type: Some("function".to_string()),
+        name: "read_file".to_string(),
+        description: "Read one file".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "mode": {"type": "string"}},
+            "required": ["mode", "path", "zz_ghost"],
+            "additionalProperties": false
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: Some(false),
+        cache_control: None,
+    }]);
+    let outbound = client.prepare_outbound_request(req, true)?;
+    let tool = &outbound.body["tools"][0];
+    assert!(
+        tool.get("strict").is_none(),
+        "the flag is stripped on the DS4 wire: {tool}"
+    );
+    let parameters = &tool["function"]["parameters"];
+    assert_eq!(
+        parameters["required"],
+        json!(["mode", "path"]),
+        "the schema is normalized (dangling name pruned, order canonical): {parameters}"
+    );
+    assert_eq!(
+        serde_json::to_string(&parameters["properties"]).unwrap(),
+        r#"{"mode":{"type":"string"},"path":{"type":"string"}}"#,
+        "the property keys are rebuilt in canonical order: {parameters}"
+    );
+    Ok(())
+}
+
+#[test]
 fn malformed_tool_arguments_remain_visible_for_feedback() -> Result<()> {
     let response = parse_chat_message(&json!({
         "id": "chatcmpl-ds4-malformed",

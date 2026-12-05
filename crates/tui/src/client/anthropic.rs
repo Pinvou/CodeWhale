@@ -84,9 +84,11 @@ impl DeepSeekClient {
         if let Some(tools) = request.tools.as_ref()
             && !tools.is_empty()
         {
-            // Every Messages lane ships input_schema exactly as the tool
-            // declared it, with one recorded exception: the genuine Anthropic
-            // endpoint has returned HTTP 400 "input_schema does not support
+            // Explicit strict:false tools first repeat the generic registry
+            // sanitize + canonicalize baseline. Every lane otherwise starts
+            // from the declared input_schema, with one recorded provider
+            // exception: the genuine Anthropic endpoint has returned HTTP 400
+            // "input_schema does not support
             // oneOf, allOf, or anyOf at the top level" since at least
             // 2025-07 (f8e757322 quotes a live failure; CHANGELOG 0.9.0;
             // anthropics/claude-code#4886/#30212), so the first-party lane —
@@ -104,22 +106,28 @@ impl DeepSeekClient {
             // dangling-required pruning) still applied there. Provider
             // identity stays in the gate beside the endpoint because
             // ANTHROPIC_BASE_URL overrides commonly front the genuine
-            // validator through a proxy. The other lanes ship verbatim:
-            // DeepSeek's
+            // validator through a proxy. Without the explicit non-strict
+            // baseline above, the other lanes ship verbatim: DeepSeek's
             // Anthropic-compatible line marks input_schema "Fully Supported"
             // (api-docs.deepseek.com/guides/anthropic_api, fetched
             // 2026-11-05), the Anthropic tool-use guide and its
             // structured-outputs restrictions list name no root-composition
-            // ban, and MiniMax / Model Studio document none. MCP tool
-            // schemas carry no registry sanitization upstream of this
-            // adapter, so on the narrowing lane this pass is their only
-            // normalization; the native-registry sanitizer is unchanged.
+            // ban, and MiniMax / Model Studio document none. Strict/default
+            // MCP tool schemas carry no registry sanitization upstream of this
+            // adapter, so on the narrowing lane the provider pass is their
+            // only normalization; the native-registry sanitizer is unchanged.
             let narrow_root_compositions = matches!(self.api_provider, ApiProvider::Anthropic)
                 || is_native_anthropic_base_url(&self.base_url);
             body["tools"] = json!(
                 tools
                     .iter()
                     .map(|tool| {
+                        // The explicit non-strict clone only happens when
+                        // normalization actually applies and the schema is
+                        // within the shared depth limit (review 4689524222);
+                        // otherwise the borrowed tool is used verbatim.
+                        let normalized = super::normalized_explicit_non_strict_tool(tool);
+                        let tool = normalized.as_ref().unwrap_or(tool);
                         // A schema-less MCP tool (no `inputSchema` in the
                         // server manifest) deserializes to JSON null and
                         // `McpTool::to_api_tools` forwards it verbatim; null
@@ -127,7 +135,8 @@ impl DeepSeekClient {
                         // it as declared. The narrowing lane already replaces
                         // non-object roots with `{}`; restore the same empty
                         // object here so every lane keeps the pre-#146
-                        // baseline while real schemas stay byte-verbatim.
+                        // baseline while real schemas stay byte-verbatim
+                        // (#177, rebased under the round-7 normalization).
                         let input_schema = if tool.input_schema.is_null() {
                             json!({})
                         } else {
@@ -153,8 +162,8 @@ impl DeepSeekClient {
                             "description": description,
                             "input_schema": schema,
                         });
-                        if let Some(strict) = tool.strict {
-                            value["strict"] = json!(strict);
+                        if tool.strict == Some(true) {
+                            value["strict"] = json!(true);
                         }
                         if let Some(cache) = tool.cache_control.as_ref() {
                             value["cache_control"] = json!({ "type": cache.cache_type });
@@ -1254,6 +1263,85 @@ mod tests {
         DeepSeekClient::new(&config).expect("Openmodel Messages client constructs")
     }
 
+    #[test]
+    fn explicit_non_strict_uses_generic_baseline_but_true_is_preserved() {
+        // Discrimination note (round-17 review): the genuine-Anthropic lane
+        // re-sanitizes every tool unconditionally, so this lane cannot
+        // distinguish the explicit relaxed pass from the baseline pass —
+        // deleting `normalized_explicit_non_strict_tool` keeps this test
+        // green by construction. The teeth for the explicit pass live on
+        // the verbatim lanes below
+        // (`explicit_non_strict_is_normalized_on_every_verbatim_lane`).
+        let mut tool = root_union_tool("apply_patch", "Patch files");
+        tool.strict = Some(false);
+        let mut request = request_with("claude-sonnet-4-6", None, None, None);
+        request.tools = Some(vec![tool.clone()]);
+        let body = test_client().build_anthropic_body(&request, true);
+        assert!(body["tools"][0].get("strict").is_none());
+        let mut expected = tool.input_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut expected);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut expected);
+        crate::tools::schema_sanitize::sanitize_for_anthropic_messages(&mut expected);
+        assert_eq!(body["tools"][0]["input_schema"], expected);
+        assert_ne!(body["tools"][0]["input_schema"], tool.input_schema);
+
+        tool.strict = Some(true);
+        request.tools = Some(vec![tool]);
+        let body = test_client().build_anthropic_body(&request, true);
+        assert_eq!(body["tools"][0]["strict"], json!(true));
+    }
+
+    #[test]
+    fn explicit_non_strict_is_normalized_on_every_verbatim_lane() {
+        // The genuine-Anthropic lane re-sanitizes every tool, so the test
+        // above cannot tell the explicit relaxed pass from that pass
+        // (round-9 review P2-8). On the verbatim lanes the relaxed
+        // normalization is the ONLY pass: without it the declared schema
+        // would ship raw.
+        let tool = Tool {
+            tool_type: None,
+            name: "relaxed".to_string(),
+            description: "Relaxed fixture".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "mode": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                },
+                "required": ["path", "ghost"]
+            }),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: Some(false),
+            cache_control: None,
+        };
+        let mut expected = tool.input_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut expected);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut expected);
+        assert_ne!(
+            expected, tool.input_schema,
+            "the fixture must be rewritten by the generic baseline"
+        );
+        for client in [
+            deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL),
+            minimax_test_client(),
+            modelstudio_test_client(crate::config::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL),
+            openmodel_test_client(),
+        ] {
+            let mut request = request_with("claude-sonnet-4-6", None, None, None);
+            request.tools = Some(vec![tool.clone()]);
+
+            let body = client.build_anthropic_body(&request, true);
+
+            assert!(body["tools"][0].get("strict").is_none());
+            assert_eq!(
+                body["tools"][0]["input_schema"], expected,
+                "an explicit relaxed tool ships the generic baseline, not the raw schema"
+            );
+        }
+    }
+
     fn root_union_tool(name: &str, description: &str) -> Tool {
         Tool {
             tool_type: None,
@@ -1281,6 +1369,51 @@ mod tests {
             strict: None,
             cache_control: None,
         }
+    }
+
+    #[test]
+    fn over_depth_relaxed_tool_ships_verbatim_on_every_lane() {
+        // The shared per-request normalizer declines past the structural
+        // depth limit because `canonicalize_schema` has no internal guard —
+        // deleting that guard must fail CI, not silently recurse. The
+        // fixture is over-deep ONLY on a visited path (the depth guard
+        // counts reserved property names as schemas since the round-16
+        // position-aware fix), and the tool declares strict:false so the
+        // normalizer is reached at all.
+        let mut deep = json!({"type": "string"});
+        for _ in 0..80 {
+            deep = json!({"type": "object", "properties": {"n": deep}});
+        }
+        let tool = Tool {
+            tool_type: None,
+            name: "deep_relaxed".to_string(),
+            description: "over depth".to_string(),
+            input_schema: deep,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: Some(false),
+            cache_control: None,
+        };
+        assert!(
+            crate::client::normalized_explicit_non_strict_tool(&tool).is_none(),
+            "the over-depth schema must decline normalization (and so ship \
+             byte-identical on every lane), never normalize"
+        );
+        // Wire-level half of the claim: the relaxed over-depth tool ships
+        // its declared schema byte-identically (both passes decline past
+        // the depth guard), with no strict key on the wire.
+        let mut request = request_with("claude-sonnet-4-6", None, None, None);
+        request.tools = Some(vec![tool.clone()]);
+        let body = test_client().build_anthropic_body(&request, true);
+        assert_eq!(
+            body["tools"][0]["input_schema"], tool.input_schema,
+            "the over-depth relaxed schema ships byte-identical on the wire"
+        );
+        assert!(
+            body["tools"][0].get("strict").is_none(),
+            "strict:false never reaches the Messages wire: {body}"
+        );
     }
 
     #[test]
@@ -1367,6 +1500,30 @@ mod tests {
             assert_eq!(
                 body["tools"][0]["description"], "",
                 "an empty-object schema synthesizes no constraint note: {body}"
+            );
+
+            // The relaxed variant of the same shape: an explicit
+            // `strict: false` schema-less tool must land on the same `{}` —
+            // a future sanitize pass that objectified null roots would
+            // otherwise silently change which branch produces the empty
+            // object (round-17 review).
+            let mut request = request_with("claude-sonnet-4-6", None, None, None);
+            request.tools = Some(vec![Tool {
+                tool_type: None,
+                name: "no_schema_relaxed".to_string(),
+                description: String::new(),
+                input_schema: serde_json::Value::Null,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: Some(false),
+                cache_control: None,
+            }]);
+            let body = client.build_anthropic_body(&request, true);
+            assert_eq!(
+                body["tools"][0]["input_schema"],
+                json!({}),
+                "a relaxed schema-less tool must still ship the empty object: {body}"
             );
         }
     }
