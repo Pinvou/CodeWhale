@@ -71,7 +71,8 @@ use output::new_shared_raw_output;
 use output::{
     BoundedOutputAccumulator, BoundedOutputSnapshot, PersistedShellArtifact, RAW_STREAM_MAX_BYTES,
     RAW_STREAM_SETTLED_TAIL_BYTES, RawOutputBuffer, SessionArtifactSpec, SharedRawOutput,
-    persist_shell_output_artifact, tail_from_buffer, tail_text, take_delta_from_buffer,
+    decode_shell_bytes, persist_shell_output_artifact, tail_from_buffer, tail_text,
+    take_delta_from_buffer,
 };
 
 const READONLY_ENV_MARKER: &str = "CODEWHALE_INTERNAL_READONLY_ARGV";
@@ -1810,8 +1811,8 @@ impl BackgroundShell {
         let stderr_len = stderr_bytes.len().saturating_add(stderr_omitted);
 
         (
-            String::from_utf8_lossy(&stdout_bytes).to_string(),
-            String::from_utf8_lossy(&stderr_bytes).to_string(),
+            decode_shell_bytes(&stdout_bytes),
+            decode_shell_bytes(&stderr_bytes),
             stdout_len,
             stderr_len,
         )
@@ -1916,8 +1917,8 @@ impl BackgroundShell {
         }
 
         (
-            String::from_utf8_lossy(&stdout_delta).to_string(),
-            String::from_utf8_lossy(&stderr_delta).to_string(),
+            decode_shell_bytes(&stdout_delta),
+            decode_shell_bytes(&stderr_delta),
             stdout_delta_len,
             stderr_delta_len,
             stdout_total,
@@ -3147,8 +3148,8 @@ impl ShellManager {
         let exit_code = status.and_then(|status| status.code);
         let stdout = recv_sync_reader_output(&stdout_rx);
         let stderr = recv_sync_reader_output(&stderr_rx);
-        let (stdout, stdout_meta) = truncate_with_meta(&String::from_utf8_lossy(&stdout));
-        let stderr = String::from_utf8_lossy(&stderr);
+        let (stdout, stdout_meta) = truncate_with_meta(&decode_shell_bytes(&stdout));
+        let stderr = decode_shell_bytes(&stderr);
         let sandbox_denied = completed
             && SandboxManager::was_denied(
                 sandbox_type,
