@@ -2968,10 +2968,15 @@ impl Engine {
         // Prompt composition is mode-agnostic. Keep the hash-guarded refresh
         // because embedders may still derive custom prompt bytes from session
         // context; bundled prompts remain byte-identical across modes.
+        let plan_visibility_changed =
+            (self.current_mode == AppMode::Plan) != (authority.mode == AppMode::Plan);
         let mode_changed = self.current_mode != authority.mode;
         self.current_mode = authority.mode;
         if mode_changed {
             self.refresh_system_prompt_with_reason("mode");
+        }
+        if plan_visibility_changed {
+            self.declare_prefix_change_if_unset("mode");
         }
         self.session.allow_shell = authority.allow_shell;
         self.config.allow_shell = authority.allow_shell;

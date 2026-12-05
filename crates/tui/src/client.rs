@@ -306,6 +306,7 @@ pub struct DeepSeekClient {
     rate_limiter: Arc<AsyncMutex<TokenBucket>>,
     request_concurrency: Option<ProviderConcurrencyLimiter>,
     shared_quota: Arc<SharedQuota>,
+    legacy_quota_key: Option<String>,
     operation_permit: Arc<std::sync::Mutex<std::sync::Weak<ProviderRequestPermit>>>,
     path_suffix: Option<String>,
     /// Unit tests keep the semantic route exact while sending the actual
@@ -436,6 +437,7 @@ struct TokenBucket {
 
 struct SharedQuota {
     key: String,
+    account_scoped: bool,
     last_used: std::sync::Mutex<Instant>,
     storage: Option<std::path::PathBuf>,
     pause: std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>,
@@ -450,8 +452,10 @@ struct SharedQuota {
 const QUOTA_SCOPE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_QUOTA_SCOPES: usize = 65_536;
 
-fn quota_registry() -> &'static std::sync::Mutex<HashMap<String, Arc<SharedQuota>>> {
-    static QUOTAS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<SharedQuota>>>> =
+type QuotaRegistry = HashMap<(String, Option<std::path::PathBuf>), Arc<SharedQuota>>;
+
+fn quota_registry() -> &'static std::sync::Mutex<QuotaRegistry> {
+    static QUOTAS: std::sync::OnceLock<std::sync::Mutex<QuotaRegistry>> =
         std::sync::OnceLock::new();
     QUOTAS.get_or_init(Default::default)
 }
@@ -460,7 +464,16 @@ fn shared_quota(
     key: String,
     limit: Option<usize>,
     storage: Option<std::path::PathBuf>,
+    account_scoped: bool,
 ) -> Result<Arc<SharedQuota>> {
+    // Account identity survives credential rotation. Keep separately chosen
+    // receipt directories from becoming aliases of the first client built.
+    let storage_scope = if account_scoped {
+        storage.clone()
+    } else {
+        None
+    };
+    let registry_key = (key.clone(), storage_scope);
     let mut quotas = quota_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -477,7 +490,7 @@ fn shared_quota(
                 < QUOTA_SCOPE_RETENTION
             || quota.remaining().is_some()
     });
-    if let Some(quota) = quotas.get(&key) {
+    if let Some(quota) = quotas.get(&registry_key) {
         quota.touch();
         if let (Some(limiter), Some(limit)) = (quota.concurrency.as_ref(), limit) {
             limiter.restrict(limit);
@@ -490,6 +503,7 @@ fn shared_quota(
     );
     let quota = Arc::new(SharedQuota {
         key: key.clone(),
+        account_scoped,
         last_used: std::sync::Mutex::new(Instant::now()),
         storage,
         pause: std::sync::Mutex::new(None),
@@ -500,7 +514,7 @@ fn shared_quota(
         episode: std::sync::Mutex::new((None, 0, 0)),
         adaptive: AsyncMutex::new(()),
     });
-    quotas.insert(key, quota.clone());
+    quotas.insert(registry_key, quota.clone());
     Ok(quota)
 }
 
@@ -512,11 +526,14 @@ impl SharedQuota {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
     }
     fn pause(&self, delay: Duration) {
-        self.touch();
         let deadline = chrono::Duration::from_std(delay)
             .ok()
             .and_then(|d| chrono::Utc::now().checked_add_signed(d))
             .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        self.extend_pause(deadline);
+    }
+    fn extend_pause(&self, deadline: chrono::DateTime<chrono::Utc>) {
+        self.touch();
         let mut pause = self
             .pause
             .lock()
@@ -532,26 +549,27 @@ impl SharedQuota {
     }
     async fn initialize(&self) -> Result<()> {
         self.touch();
-        self.loaded.get_or_try_init(|| async {
-            if cfg!(test) && self.storage.is_none() { return Ok::<(), String>(()); }
-            let storage = self.storage.clone().or_else(|| codewhale_paths::codewhale_home().ok().flatten().map(|p| p.join("rate-limit-recovery")));
-            let Some(storage) = storage else { return Ok(()); };
-            let path = storage.join(format!("{}.json", self.key));
-            let file = match tokio::fs::File::open(&path).await {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(_) => return Err("Cannot read saved provider recovery deadline; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".into()),
-            };
-            let mut limited = tokio::io::AsyncReadExt::take(file, 4097);
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut bytes).await
-                .map_err(|_| "Cannot read saved provider recovery deadline; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".to_owned())?;
-            if bytes.len() > 4096 { return Err("Saved provider recovery deadline is invalid; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".into()); }
-            let reset: chrono::DateTime<chrono::Utc> = serde_json::from_slice(&bytes)
-                .map_err(|_| "Saved provider recovery deadline is invalid; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".to_owned())?;
-            if let Ok(delay) = (reset - chrono::Utc::now()).to_std() { self.pause(delay); }
-            Ok(())
-        }).await.map(|_| ()).map_err(anyhow::Error::msg)
+        self.loaded
+            .get_or_try_init(|| async {
+                if cfg!(test) && self.storage.is_none() {
+                    return Ok::<(), String>(());
+                }
+                let Some(storage) = self.storage.clone().or_else(|| {
+                    codewhale_paths::codewhale_home()
+                        .ok()
+                        .flatten()
+                        .map(|path| path.join("rate-limit-recovery"))
+                }) else {
+                    return Ok(());
+                };
+                if let Some(deadline) = read_recovery_deadline(&storage, &self.key).await? {
+                    self.extend_pause(deadline);
+                }
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
     }
     async fn persist(&self) -> std::result::Result<(), String> {
         if cfg!(test) && self.storage.is_none() {
@@ -573,6 +591,23 @@ impl SharedQuota {
         }) else {
             return Ok(());
         };
+        if self.account_scoped {
+            let key = self.key.clone();
+            match tokio::task::spawn_blocking(move || {
+                reconcile_codex_recovery_deadline(&dir, &key, None, Some(reset))
+            })
+            .await
+            {
+                Ok(Ok(deadline)) => {
+                    if let Some(deadline) = deadline {
+                        self.extend_pause(deadline);
+                    }
+                    return Ok(());
+                }
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => return Err(RECOVERY_WRITE_ERROR.into()),
+            }
+        }
         let temporary = dir.join(format!("{}.{}.tmp", self.key, uuid::Uuid::new_v4()));
         let result = async {
             tokio::fs::create_dir_all(&dir).await?;
@@ -591,7 +626,7 @@ impl SharedQuota {
             logging::warn(
                 "Could not persist provider recovery deadline; in-memory pause remains active",
             );
-            return Err("Provider recovery deadline could not be saved; repair local recovery storage before continuing; see docs/rate-limit-recovery.md".into());
+            return Err(RECOVERY_WRITE_ERROR.into());
         }
         Ok(())
     }
@@ -666,6 +701,110 @@ impl SharedQuota {
         let mut bucket = self.limiter.lock().await;
         bucket.refill_per_sec = (bucket.refill_per_sec + 1.0).min(bucket.normal_refill_per_sec);
     }
+}
+
+const RECOVERY_READ_ERROR: &str = "Cannot read saved provider recovery deadline; repair local recovery storage before continuing; see docs/rate-limit-recovery.md";
+const RECOVERY_INVALID_ERROR: &str = "Saved provider recovery deadline is invalid; repair local recovery storage before continuing; see docs/rate-limit-recovery.md";
+const RECOVERY_WRITE_ERROR: &str = "Provider recovery deadline could not be saved; repair local recovery storage before continuing; see docs/rate-limit-recovery.md";
+
+async fn read_recovery_deadline(
+    storage: &std::path::Path,
+    key: &str,
+) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let file = match tokio::fs::File::open(storage.join(format!("{key}.json"))).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(RECOVERY_READ_ERROR.into()),
+    };
+    let mut limited = tokio::io::AsyncReadExt::take(file, 4097);
+    let mut bytes = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut bytes)
+        .await
+        .map_err(|_| RECOVERY_READ_ERROR.to_owned())?;
+    parse_recovery_deadline(&bytes)
+        .map(Some)
+        .map_err(str::to_owned)
+}
+
+fn parse_recovery_deadline(
+    bytes: &[u8],
+) -> std::result::Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    if bytes.len() > 4096 {
+        return Err(RECOVERY_INVALID_ERROR);
+    }
+    serde_json::from_slice(bytes).map_err(|_| RECOVERY_INVALID_ERROR)
+}
+
+// The legacy writer does not share this lock. Read its atomically replaced
+// receipt while the old bearer is still available. All account-scoped writers
+// serialize the read/compare/replace so they can never shorten a saved deadline.
+fn reconcile_codex_recovery_deadline(
+    directory: &std::path::Path,
+    key: &str,
+    legacy_key: Option<&str>,
+    new_deadline: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    use std::io::{Read as _, Write as _};
+
+    let read = |key: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let file = match std::fs::File::open(directory.join(format!("{key}.json"))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => anyhow::bail!(RECOVERY_READ_ERROR),
+        };
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| anyhow::anyhow!(RECOVERY_READ_ERROR))?;
+        Ok(Some(
+            parse_recovery_deadline(&bytes).map_err(anyhow::Error::msg)?,
+        ))
+    };
+    let legacy = match legacy_key.map(read).transpose() {
+        Ok(legacy) => legacy
+            .flatten()
+            .filter(|deadline| *deadline > chrono::Utc::now()),
+        Err(error) => {
+            // After migration the account receipt is the authoritative copy;
+            // the legacy file is a spent migration source and is never
+            // deleted. Once an active account deadline exists, an unreadable
+            // or invalid legacy receipt must not wedge dispatch or the
+            // pre-refresh migration. Keep reporting it while no active
+            // account deadline exists, so storage repair stays actionable.
+            match read(key) {
+                Ok(Some(current)) if current > chrono::Utc::now() => None,
+                _ => return Err(error),
+            }
+        }
+    };
+    let Some(incoming) = legacy.max(new_deadline) else {
+        return read(key);
+    };
+
+    let write_error = |_| anyhow::anyhow!(RECOVERY_WRITE_ERROR);
+    std::fs::create_dir_all(directory).map_err(write_error)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(format!("{key}.lock")))
+        .map_err(write_error)?;
+    let mut lock = fd_lock::RwLock::new(lock_file);
+    let _guard = lock.write().map_err(write_error)?;
+    let current = read(key)?;
+    if current.is_some_and(|current| current >= incoming) {
+        return Ok(current);
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(write_error)?;
+    temporary
+        .write_all(&serde_json::to_vec(&incoming)?)
+        .map_err(write_error)?;
+    temporary.as_file().sync_all().map_err(write_error)?;
+    temporary
+        .persist(directory.join(format!("{key}.json")))
+        .map_err(|_| anyhow::anyhow!(RECOVERY_WRITE_ERROR))?;
+    Ok(Some(incoming))
 }
 
 #[derive(Debug, Clone)]
@@ -890,6 +1029,7 @@ impl Clone for DeepSeekClient {
             rate_limiter: self.rate_limiter.clone(),
             request_concurrency: self.request_concurrency.clone(),
             shared_quota: self.shared_quota.clone(),
+            legacy_quota_key: self.legacy_quota_key.clone(),
             operation_permit: self.operation_permit.clone(),
             path_suffix: self.path_suffix.clone(),
             #[cfg(test)]
@@ -1103,15 +1243,32 @@ async fn bounded_error_text_until(
 
 fn validate_base_url_security(base_url: &str) -> Result<()> {
     let display_base_url = redact_url_for_display(base_url);
-    if base_url.starts_with("https://")
-        || base_url.starts_with("http://localhost")
-        || base_url.starts_with("http://127.0.0.1")
-        || base_url.starts_with("http://[::1]")
+    // Scheme spellings compare case-insensitively (RFC 3986 §3.1: schemes
+    // are case-normalized): the route gate lowercases before it judges, so
+    // an uppercase-scheme URL was admitted by the gate and then refused
+    // here — a session that can never start while the doctor reported the
+    // route ready (round 23).
+    let scheme_normalized = base_url.to_ascii_lowercase();
+    if scheme_normalized.starts_with("https://") {
+        return Ok(());
+    }
+    // Loopback admission is a HOST-BOUNDARY judgment, not a prefix match:
+    // the lowercase lookalike `http://localhost.evil.com` matched the old
+    // `starts_with("http://localhost")` arm and auto-allowed without the
+    // env hatch; uppercase spellings never matched the case-sensitive arms
+    // and were refused outright — the scheme normalization exists so the
+    // route gate and this validator answer case variants identically, not
+    // to widen admission. `base_url_uses_local_host` extracts the authority
+    // the request actually dials — userinfo and port stripped, IPv6
+    // brackets unwrapped, case folded — and matches loopback/unspecified
+    // addresses exactly, so a lookalike host falls through to the env
+    // hatch like any other remote host.
+    if scheme_normalized.starts_with("http://") && crate::config::base_url_uses_local_host(base_url)
     {
         return Ok(());
     }
 
-    if base_url.starts_with("http://")
+    if scheme_normalized.starts_with("http://")
         && std::env::var(ALLOW_INSECURE_HTTP_ENV)
             .or_else(|_| std::env::var(LEGACY_ALLOW_INSECURE_HTTP_ENV))
             .ok()
@@ -1124,7 +1281,7 @@ fn validate_base_url_security(base_url: &str) -> Result<()> {
         return Ok(());
     }
 
-    if base_url.starts_with("http://") {
+    if scheme_normalized.starts_with("http://") {
         anyhow::bail!(
             "Refusing insecure base URL '{display_base_url}'.\n\
              \n\
@@ -1233,16 +1390,13 @@ pub(crate) fn api_url(base_url: &str, path: &str) -> String {
 
 fn responses_api_url(base_url: &str, provider: ApiProvider) -> String {
     let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
+    // The same canonical URL sets the strict strip, the beta routing, and —
+    // once the stack's doctor layer wires it — the doctor's classifier
+    // (`config::DEEPSEEK_CANONICAL_*`), so the official-deepseek checks
+    // cannot drift from one another as the sets change.
     let official_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
-        && matches!(
-            normalized.as_str(),
-            "https://api.deepseek.com"
-                | "https://api.deepseek.com/v1"
-                | "https://api.deepseek.com/beta"
-                | "https://api.deepseeki.com"
-                | "https://api.deepseeki.com/v1"
-                | "https://api.deepseeki.com/beta"
-        );
+        && (crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&normalized.as_str())
+            || crate::config::DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&normalized.as_str()));
     if official_deepseek {
         format!("{}/responses", unversioned_base_url(base_url))
     } else {
@@ -1303,10 +1457,8 @@ fn chat_completions_url(
 }
 
 fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
-    matches!(
-        base_url.trim_end_matches('/').to_ascii_lowercase().as_str(),
-        "https://api.deepseek.com/beta" | "https://api.deepseeki.com/beta"
-    )
+    let trimmed = base_url.trim_end_matches('/').to_ascii_lowercase();
+    crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&trimmed.as_str())
 }
 
 fn body_uses_strict_tools(body: &Value) -> bool {
@@ -1484,26 +1636,64 @@ pub(crate) fn with_model_transport_environment(
     builder
 }
 
+/// The provider whose chat dialect a route's payload actually speaks for
+/// `model`: DS4 is configured as a named custom route so its endpoint and
+/// billing identity remain exact, but its chat payload deliberately speaks
+/// the first-party DeepSeek reasoning/tool dialect that DS4 implements —
+/// so the shape, not the route's provider typing alone, decides the chat
+/// body and the `tool_choice` suppression
+/// (`should_send_tool_choice_for_chat`). Free-standing so the stack's
+/// doctor layer can quote the same predicate the wire applies to the
+/// resolved route (the client method feeds from the identical config
+/// accessors; the doctor call site lands with the doctor layer).
+pub(crate) fn chat_shape_provider_for(
+    api_provider: ApiProvider,
+    provider_identity: &str,
+    base_url: &str,
+    model: &str,
+) -> ApiProvider {
+    if api_provider == ApiProvider::Custom
+        && provider_identity.eq_ignore_ascii_case("ds4")
+        && crate::config::base_url_uses_local_host(base_url)
+        && matches!(
+            model.trim().to_ascii_lowercase().as_str(),
+            "deepseek-v4-flash" | "deepseek-v4-pro"
+        )
+    {
+        ApiProvider::Deepseek
+    } else {
+        api_provider
+    }
+}
+
 impl DeepSeekClient {
     fn is_local_ds4_model(&self, model: &str) -> bool {
+        // Delegate to the same predicate the wire uses
+        // (`chat_shape_provider_for`; the doctor quotes it once the doctor
+        // layer lands), so the DS4 model list lives in one place. The
+        // `Custom` guard here is load-bearing, not redundant: the predicate
+        // passes a non-Custom provider through UNCHANGED, so a native
+        // Deepseek client would satisfy the `== ApiProvider::Deepseek`
+        // comparison below with none of the DS4 conditions met.
         self.api_provider == ApiProvider::Custom
-            && self.provider_identity.eq_ignore_ascii_case("ds4")
-            && crate::config::base_url_uses_local_host(&self.base_url)
-            && matches!(
-                model.trim().to_ascii_lowercase().as_str(),
-                "deepseek-v4-flash" | "deepseek-v4-pro"
-            )
+            && chat_shape_provider_for(
+                self.api_provider,
+                &self.provider_identity,
+                &self.base_url,
+                model,
+            ) == ApiProvider::Deepseek
     }
 
     /// DS4 is configured as a named custom route so its endpoint and billing
     /// identity remain exact, but its chat payload deliberately speaks the
     /// first-party DeepSeek reasoning/tool dialect that DS4 implements.
     fn chat_shape_provider(&self, model: &str) -> ApiProvider {
-        if self.is_local_ds4_model(model) {
-            ApiProvider::Deepseek
-        } else {
-            self.api_provider
-        }
+        chat_shape_provider_for(
+            self.api_provider,
+            &self.provider_identity,
+            &self.base_url,
+            model,
+        )
     }
 
     /// Create a DeepSeek client from CLI configuration.
@@ -1611,10 +1801,27 @@ impl DeepSeekClient {
         if api_provider == ApiProvider::OpencodeGo {
             validate_route(api_provider, &default_model).map_err(anyhow::Error::msg)?;
         }
-        let (api_key, codex_account_id) = if let Some(api_key) = exact_api_key {
+        validate_base_url_security(&base_url)?;
+        let http_headers = config.http_headers();
+        let auth_disabled =
+            auth_mode_disables_api_key(config.auth_mode_for_provider(api_provider).as_deref());
+        let build_headers = |key: &str| {
+            build_default_headers(
+                key,
+                &http_headers,
+                api_provider,
+                &base_url,
+                wire_format,
+                auth_disabled,
+            )
+        };
+        let recovery_directory = || recovery_storage_directory(config);
+        let (api_key, codex_account_id, trusted_codex_account) = if let Some(api_key) =
+            exact_api_key
+        {
             // A dedicated auxiliary endpoint owns this already-resolved key.
             // Re-reading main CLI overrides here could cross a credential boundary.
-            (api_key.to_owned(), None)
+            (api_key.to_owned(), None, false)
         } else if api_provider == ApiProvider::OpenaiCodex {
             // The official endpoint requires Codex OAuth credentials. A custom
             // endpoint prefers its own configured key, but an explicit
@@ -1623,25 +1830,52 @@ impl DeepSeekClient {
             // grant), so existing token-plus-custom-base-url setups keep
             // working. Only when no env token exists does the custom endpoint
             // fall back to the generic provider-scoped key resolver.
-            match config.codex_credentials() {
-                Ok(credentials) => (credentials.access_token, credentials.account_id),
+            match config.codex_credentials(|previous| {
+                // This hook runs only for owned credentials and only before
+                // their bearer rotates; it mirrors the account-scope gates of
+                // `trusted_codex_account_scope` for that one source and
+                // additionally skips alternate issuers and disabled auth.
+                if !previous.uses_official_codex_issuer()
+                    || config.model_http_policy.is_some()
+                    || auth_disabled
+                {
+                    return Ok(());
+                }
+                // The owned OAuth store holds the selected-generation lock.
+                // Save its legacy deadline before rotating away the bearer
+                // that is required to locate that receipt.
+                // Unusable old credentials never had a dispatch scope.
+                if HeaderValue::from_str(previous.access_token.trim()).is_err() {
+                    return Ok(());
+                }
+                let headers = build_headers(&previous.access_token)?;
+                let (key, legacy) =
+                    recovery_scope_keys(&base_url, &headers, previous.account_id.as_deref(), true)?;
+                if let (Some(directory), Some(legacy)) = (recovery_directory(), legacy) {
+                    reconcile_codex_recovery_deadline(&directory, &key, Some(&legacy), None)?;
+                }
+                Ok(())
+            }) {
+                Ok((credentials, trusted_account)) => (
+                    credentials.access_token,
+                    credentials.account_id,
+                    trusted_account,
+                ),
                 Err(error) => {
                     if config.provider_uses_custom_endpoint(ApiProvider::OpenaiCodex) {
-                        (config.deepseek_api_key()?, None)
+                        (config.deepseek_api_key()?, None, false)
                     } else {
                         return Err(error);
                     }
                 }
             }
         } else {
-            (config.deepseek_api_key()?, None)
+            (config.deepseek_api_key()?, None, false)
         };
         let model_bound_secret_values =
             Arc::new(configured_model_bound_secret_values(config, &api_key));
-        validate_base_url_security(&base_url)?;
         let retry = config.retry_policy();
         let stream_idle_timeout = Duration::from_secs(config.stream_chunk_timeout_secs());
-        let http_headers = config.http_headers();
         let sorted_headers: std::collections::BTreeMap<_, _> = http_headers.iter().collect();
         let operation_route_identity = crate::hashing::sha256_hex(&serde_json::to_vec(&(
             &provider_identity,
@@ -1673,8 +1907,6 @@ impl DeepSeekClient {
                     .any(|name| name.eq_ignore_ascii_case("idempotency-key")),
             "Static Idempotency-Key conflicts with host operation idempotency"
         );
-        let auth_disabled =
-            auth_mode_disables_api_key(config.auth_mode_for_provider(api_provider).as_deref());
         let insecure_skip_tls_verify = config.insecure_skip_tls_verify();
         let path_suffix = config
             .provider_config_for(api_provider)
@@ -1684,20 +1916,24 @@ impl DeepSeekClient {
             .and_then(|p| p.reasoning_stream_style.clone());
         let request_concurrency_limit = config.provider_max_concurrency(api_provider);
         // All models on a credential share a conservative quota group until a provider declares finer groups.
-        let effective_headers = build_default_headers(
-            &api_key,
-            &http_headers,
-            api_provider,
+        let effective_headers = build_headers(&api_key)?;
+        let (quota_key, legacy_quota_key) = recovery_scope_keys(
             &base_url,
-            wire_format,
-            auth_disabled,
+            &effective_headers,
+            codex_account_id.as_deref(),
+            trusted_codex_account_scope(trusted_codex_account, config),
         )?;
-        let quota_key =
-            recovery_scope_key(&base_url, &effective_headers, codex_account_id.as_deref())?;
+        let account_scoped = legacy_quota_key.is_some();
+        let storage = if account_scoped {
+            recovery_directory()
+        } else {
+            config.rate_limit_recovery_dir.clone()
+        };
         let shared_quota = shared_quota(
             quota_key,
             request_concurrency_limit,
-            config.rate_limit_recovery_dir.clone(),
+            storage,
+            account_scoped,
         )?;
 
         logging::info(format!("API provider: {}", api_provider.as_str()));
@@ -1794,6 +2030,7 @@ impl DeepSeekClient {
             rate_limiter: shared_quota.limiter.clone(),
             request_concurrency: shared_quota.concurrency.clone(),
             shared_quota,
+            legacy_quota_key,
             operation_permit: Arc::default(),
             path_suffix,
             #[cfg(test)]
@@ -2149,12 +2386,26 @@ impl DeepSeekClient {
     }
 }
 
+/// Version tag for the account-scoped receipt key recipe. The legacy
+/// credential key stays byte-compatible with older releases; only this
+/// account recipe is versioned.
+const CODEX_OAUTH_ACCOUNT_SCOPE_V1: &str = "codex-oauth-account-v1";
+
+/// Dispatch and the private doctor locator must agree on when an account
+/// scope may be selected. The pre-refresh migration derives the same gate per
+/// credential source inside `Config::codex_credentials`; its owned-store hook
+/// additionally skips alternate issuers and disabled auth before migrating.
+fn trusted_codex_account_scope(trusted_codex_account: bool, config: &Config) -> bool {
+    trusted_codex_account && config.model_http_policy.is_none()
+}
+
 /// One scope recipe for dispatch and the explicit, private doctor locator.
-fn recovery_scope_key(
+fn recovery_scope_keys(
     base_url: &str,
     effective_headers: &HeaderMap,
     codex_account_id: Option<&str>,
-) -> Result<String> {
+    trusted_codex_account: bool,
+) -> Result<(String, Option<String>)> {
     let mut quota_headers = std::collections::BTreeMap::<String, Vec<u8>>::new();
     for (name, value) in effective_headers {
         let name = name.as_str();
@@ -2183,16 +2434,43 @@ fn recovery_scope_key(
         .to_string()
         .trim_end_matches('/')
         .to_owned();
-    Ok(crate::hashing::sha256_hex(&serde_json::to_vec(&(
-        &quota_endpoint,
-        &quota_headers,
-    ))?))
+    let credential_key =
+        crate::hashing::sha256_hex(&serde_json::to_vec(&(&quota_endpoint, &quota_headers))?);
+    if trusted_codex_account
+        && quota_endpoint == crate::config::DEFAULT_OPENAI_CODEX_BASE_URL
+        && codex_account_id.is_some_and(|account| !account.trim().is_empty())
+        && !effective_headers.contains_key("chatgpt-account-id")
+        && !effective_headers.contains_key("host")
+        && quota_headers.remove(AUTHORIZATION.as_str()).is_some()
+    {
+        let account_key = crate::hashing::sha256_hex(&serde_json::to_vec(&(
+            CODEX_OAUTH_ACCOUNT_SCOPE_V1,
+            &quota_endpoint,
+            &quota_headers,
+        ))?);
+        return Ok((account_key, Some(credential_key)));
+    }
+    Ok((credential_key, None))
 }
 
-/// Locate only the currently selected route. Never construct a client, register
-/// quota state, load a receipt, refresh OAuth, or contact a provider. The result
-/// is private correlation metadata and belongs only in explicit local output.
-pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::PathBuf> {
+fn recovery_storage_directory(config: &Config) -> Option<std::path::PathBuf> {
+    config.rate_limit_recovery_dir.clone().or_else(|| {
+        codewhale_paths::codewhale_home()
+            .ok()
+            .flatten()
+            .map(|home| home.join("rate-limit-recovery"))
+    })
+}
+
+/// Locate only the currently selected route: the account receipt and, when it
+/// exists on disk, the selected bearer's legacy receipt — either file can be
+/// the one that needs inspection or repair. Never construct a client, register
+/// quota state, load a receipt's content, refresh OAuth, or contact a provider.
+/// The result is private correlation metadata and belongs only in explicit
+/// local output.
+pub(crate) fn recovery_receipt_location(
+    config: &Config,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     let mut config = config.clone();
     let provider = config.api_provider();
     let (base_url, wire_format) = if provider.metadata().is_some_and(|metadata| {
@@ -2211,11 +2489,11 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
         )
     };
     validate_base_url_security(&base_url)?;
-    let (api_key, account_id) = if provider == ApiProvider::OpenaiCodex {
+    let (api_key, account_id, trusted_codex_account) = if provider == ApiProvider::OpenaiCodex {
         if let Some(credentials) = crate::oauth::credentials_from_env() {
-            (credentials.access_token, credentials.account_id)
+            (credentials.access_token, credentials.account_id, false)
         } else if config.provider_uses_custom_endpoint(provider) {
-            (config.deepseek_api_key_read_only()?, None)
+            (config.deepseek_api_key_read_only()?, None, false)
         } else {
             // The runtime may refresh owned OAuth even when credentials_valid
             // is true. Do not enter that lifecycle from a read-only diagnostic.
@@ -2230,7 +2508,7 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
                 &path,
             )?;
             let credentials = crate::oauth::get_credentials(&grant)?;
-            (credentials.access_token, credentials.account_id)
+            (credentials.access_token, credentials.account_id, true)
         }
     } else {
         anyhow::ensure!(
@@ -2242,7 +2520,7 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
                     .is_some_and(crate::oauth::auth_mode_uses_xai_oauth),
             "Owned OAuth scope cannot be located without entering its credential lifecycle"
         );
-        (config.deepseek_api_key_read_only()?, None)
+        (config.deepseek_api_key_read_only()?, None, false)
     };
     let headers = build_default_headers(
         &api_key,
@@ -2252,16 +2530,26 @@ pub(crate) fn recovery_receipt_location(config: &Config) -> Result<std::path::Pa
         wire_format,
         auth_mode_disables_api_key(config.auth_mode_for_provider(provider).as_deref()),
     )?;
-    let key = recovery_scope_key(&base_url, &headers, account_id.as_deref())?;
-    let directory = config.rate_limit_recovery_dir.clone().or_else(|| {
-        codewhale_paths::codewhale_home()
-            .ok()
-            .flatten()
-            .map(|home| home.join("rate-limit-recovery"))
-    });
-    Ok(directory
-        .context("Recovery storage location is unavailable")?
-        .join(format!("{key}.json")))
+    let (key, legacy_key) = recovery_scope_keys(
+        &base_url,
+        &headers,
+        account_id.as_deref(),
+        trusted_codex_account_scope(trusted_codex_account, &config),
+    )?;
+    let directory =
+        recovery_storage_directory(&config).context("Recovery storage location is unavailable")?;
+    let receipt = directory.join(format!("{key}.json"));
+    let legacy_receipt = match legacy_key {
+        Some(legacy_key) => {
+            let legacy_receipt = directory.join(format!("{legacy_key}.json"));
+            // Errors here are the same unreadable-storage conditions the
+            // repair workflow addresses; surfacing them keeps the locator
+            // consistent with the dispatch read it mirrors.
+            legacy_receipt.try_exists()?.then_some(legacy_receipt)
+        }
+        None => None,
+    };
+    Ok((receipt, legacy_receipt))
 }
 
 fn build_default_headers(
@@ -2381,21 +2669,63 @@ fn provider_default_wire_format(api_provider: ApiProvider) -> WireFormat {
 /// Power-user toggle: `providers.<id>.wire = "openai" | "anthropic" | "responses"`.
 /// Legacy dialect kinds (`*Anthropic`) still force Messages. Custom providers
 /// honor `wire = "responses" | "anthropic" | "chat"` per-config (see
-/// `crates/config/src/provider.rs:Custom`). Everyone else keeps the descriptor's
-/// fixed policy (or Chat Completions).
-fn provider_wire_format_for_config(
+/// `crates/config/src/provider.rs:Custom`). Everyone else keeps the
+/// descriptor's fixed policy (or Chat Completions) — except the
+/// Fixed-wire family tables (Minimax, Modelstudio Token/Coding Plan),
+/// which honor `wire = "anthropic"`: for those kinds this function IS the
+/// dispatch wire (the non-ModelAware construction arm binds its answer
+/// directly), and the base-URL resolvers (`resolve_*_base_url_for_tui`)
+/// select the vendor Anthropic endpoint from the very same key — so the
+/// key must gate the dialect here too, or one spelling gets a chat
+/// dispatch into an Anthropic endpoint. The key is read from each
+/// provider's OWN config table — the same table its resolver reads —
+/// never through the catalog collapse: `catalog_identity` folds
+/// `ModelstudioCodingPlan` onto TokenPlan, and a catalog-keyed read made
+/// the Coding Plan session answer the Token Plan table (or vice versa)
+/// while its resolver answered the coding table (round 2). ModelAware
+/// kinds (Deepseek, OpencodeZen) are the other direction (round 23):
+/// dispatch re-derives the wire from the route candidate per model and
+/// never constructs through that arm, so a `wire = "anthropic"` on
+/// `[providers.deepseek]` used to flip THIS answer while every live
+/// dispatch path kept speaking chat — the doctor's round-22 wire-keyed
+/// verdict quoted a dialect no live client spoke (probed: the flag
+/// stripped on the chat wire while the doctor claimed the Messages wire
+/// forwarded it). Since the round-2 wave the DeepSeek resolver no longer
+/// reads the key either, so the key is inert end to end for ModelAware
+/// kinds: the vendor-Messages opt-in on DeepSeek is the
+/// `deepseek-anthropic` identity, not the wire key (a key-driven endpoint
+/// flip strands DeepSeek's forced chat endpoint key on the vendor
+/// Anthropic route — chat payloads on a Messages-only host). Keying the
+/// function on the table the resolver reads keeps construction on the
+/// dialect the endpoint was selected for; the doctor call site lands with
+/// the doctor layer, and `provider_capability_with_wire` (which applies
+/// the key to Custom only) does not yet mirror the built-in override. The
+/// Custom half of the override is unchanged and honored.
+pub(crate) fn provider_wire_format_for_config(
     api_provider: ApiProvider,
     config: Option<&crate::config::Config>,
 ) -> WireFormat {
     let catalog = api_provider.catalog_identity();
-    let wire = config.and_then(|cfg| cfg.provider_wire_dialect(catalog));
+    // The provider's OWN table — what its resolver reads — not the catalog
+    // collapse: `catalog_identity` folds ModelstudioCodingPlan onto
+    // TokenPlan, so a catalog-keyed read split the Coding Plan dialect from
+    // the endpoint its resolver selected (round 2).
+    let wire = config.and_then(|cfg| cfg.provider_wire_dialect(api_provider));
+    // The wire key selects the Anthropic dialect exactly where it also
+    // selects the endpoint: the Fixed(ChatCompletions) families, whose
+    // resolvers read the same key from the same table. ModelAware kinds are
+    // excluded, and since round 2 their resolver does not read the key
+    // either — see the round-23 note above.
+    let model_aware = api_provider.metadata().is_some_and(|provider| {
+        provider.wire_policy() == codewhale_config::provider::WirePolicy::ModelAware
+    });
     let prefers_anthropic = matches!(
         api_provider,
         ApiProvider::DeepseekAnthropic
             | ApiProvider::MinimaxAnthropic
             | ApiProvider::ModelstudioTokenPlanAnthropic
             | ApiProvider::ModelstudioCodingPlanAnthropic
-    ) || wire_dialect_prefers_anthropic(wire);
+    ) || (!model_aware && wire_dialect_prefers_anthropic(wire));
 
     if prefers_anthropic
         && matches!(
@@ -3463,8 +3793,31 @@ impl DeepSeekClient {
         }
     }
 
+    async fn initialize_quota(&self) -> Result<()> {
+        let (Some(directory), Some(legacy)) = (&self.shared_quota.storage, &self.legacy_quota_key)
+        else {
+            return self.shared_quota.initialize().await;
+        };
+        let directory = directory.clone();
+        let key = self.shared_quota.key.clone();
+        let legacy = legacy.clone();
+        // Both a newer process and a legacy writer using this bearer can have
+        // changed their receipt since the last dispatch.
+        let deadline = tokio::task::spawn_blocking(move || {
+            reconcile_codex_recovery_deadline(&directory, &key, Some(&legacy), None)
+        })
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Provider recovery task failed ({error}); {RECOVERY_READ_ERROR}")
+        })??;
+        if let Some(deadline) = deadline {
+            self.shared_quota.extend_pause(deadline);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn provider_quota_pause_remaining(&self) -> Result<Option<Duration>> {
-        self.shared_quota.initialize().await?;
+        self.initialize_quota().await?;
         Ok(self.shared_quota.remaining())
     }
 
@@ -3689,7 +4042,7 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        self.shared_quota.initialize().await?;
+        self.initialize_quota().await?;
         let operation_recovery = match self.operation_id {
             Some(id) => self.recovery_for_operation(id)?,
             None => crate::llm_client::rate_limit::operation(),
@@ -13419,6 +13772,71 @@ mod tests {
 
             assert!(validate_base_url_security("http://localhost:8080").is_ok());
             assert!(validate_base_url_security("http://127.0.0.1:8080").is_ok());
+            assert!(validate_base_url_security("http://[::1]:9000").is_ok());
+            // Round 27: loopback admission is a HOST-BOUNDARY judgment, not
+            // a prefix match. The lookalike hosts auto-allowed through the
+            // old `starts_with("http://localhost")` arms fall through to
+            // the env hatch like any other remote host, and the case-variant
+            // spellings the round-27 scheme normalization would have
+            // widened match the same exact-host rule.
+            let lookalike = validate_base_url_security("http://localhost.evil.com")
+                .expect_err("lookalike loopback host must not auto-allow");
+            assert!(lookalike.to_string().contains("Refusing insecure base URL"));
+            let case_variant = validate_base_url_security("HTTP://LOCALHOST.attacker.com")
+                .expect_err("case-variant lookalike must not auto-allow");
+            assert!(
+                case_variant
+                    .to_string()
+                    .contains("Refusing insecure base URL")
+            );
+            // Round 28: a backslash in the authority ends it for WHATWG —
+            // `http://evil.com\@localhost` dials evil.com with path
+            // `/@localhost/` — so the extractor refuses any authority
+            // containing `\` instead of reading the path's userinfo
+            // segment as the host. The reversed spelling fails closed
+            // too (the parse cannot name the dialed host either way).
+            let backslash = validate_base_url_security("http://evil.com\\@localhost")
+                .expect_err("backslash-disguised host must not auto-allow");
+            assert!(backslash.to_string().contains("Refusing insecure base URL"));
+            let double_backslash = validate_base_url_security("http://evil.com\\\\@localhost")
+                .expect_err("double-backslash disguise must not auto-allow");
+            assert!(
+                double_backslash
+                    .to_string()
+                    .contains("Refusing insecure base URL")
+            );
+            let backslash_remote = validate_base_url_security("http://localhost\\@evil.com")
+                .expect_err("backslash authority must not parse as loopback");
+            assert!(
+                backslash_remote
+                    .to_string()
+                    .contains("Refusing insecure base URL")
+            );
+            // Round 29: WHATWG ends the authority at `?` and `#` exactly
+            // like `/`, so `http://x#@localhost` dials host `x` while a
+            // `rsplit('@')` that walked through the `#` answered
+            // `localhost` and the loopback admission sent the bearer key
+            // to `x` in cleartext. The extractor splits on the full
+            // terminator set; the fragment's `@` is never a userinfo
+            // separator.
+            let fragment = validate_base_url_security("http://x#@localhost")
+                .expect_err("fragment-disguised host must not auto-allow");
+            assert!(fragment.to_string().contains("Refusing insecure base URL"));
+            let query = validate_base_url_security("http://x?@localhost")
+                .expect_err("query-disguised host must not auto-allow");
+            assert!(query.to_string().contains("Refusing insecure base URL"));
+            let fragment_port = validate_base_url_security("http://x:80#y@localhost")
+                .expect_err("port+fragment disguise must not auto-allow");
+            assert!(
+                fragment_port
+                    .to_string()
+                    .contains("Refusing insecure base URL")
+            );
+            // Other schemes keep refusing even on a loopback host: the
+            // local-host arm keys on the http scheme.
+            let ftp = validate_base_url_security("ftp://localhost/file")
+                .expect_err("non-http scheme must refuse");
+            assert!(ftp.to_string().contains("only HTTPS"));
         }
         // from base_url_security_allows_non_local_http_with_explicit_opt_in
         {
@@ -14266,6 +14684,47 @@ mod tests {
             .bind_request_to_protocol(minimal_zen_request("gpt-6-mini"))
             .expect("per-request routing keeps the bound wire");
         assert_eq!(request.model, "gpt-6-mini");
+    }
+
+    /// The `wire = "anthropic"` key must answer the same dialect dispatch
+    /// actually speaks. On the `Fixed(ChatCompletions)` family tables
+    /// (Minimax, Modelstudio Token/Coding Plan) the family answer of
+    /// `provider_wire_format_for_config` IS the dispatch wire — the
+    /// non-ModelAware construction arm (`from_parts`) binds it directly —
+    /// and the base-URL resolvers (`resolve_*_base_url_for_tui`) select the
+    /// vendor Anthropic endpoint for the very same key, so the dialect must
+    /// honor it or the session speaks chat into an Anthropic endpoint.
+    /// ModelAware kinds (Deepseek, OpencodeZen) re-derive the wire from the
+    /// route candidate per model and never construct through that arm
+    /// (round 23), so the key stays out of their family answer: honoring it
+    /// there only made diagnostics quote a dialect no live client spoke.
+    #[test]
+    fn wire_dialect_key_gates_fixed_family_dispatch_and_stays_out_of_model_aware() {
+        let minimax = toml::from_str::<crate::config::Config>(
+            r#"
+[providers.minimax]
+wire = "anthropic"
+"#,
+        )
+        .expect("minimax wire table parses");
+        assert_eq!(
+            provider_wire_format_for_config(ApiProvider::Minimax, Some(&minimax)),
+            WireFormat::AnthropicMessages,
+            "Fixed-family dispatch must honor the key its endpoint resolver honors"
+        );
+
+        let deepseek = toml::from_str::<crate::config::Config>(
+            r#"
+[providers.deepseek]
+wire = "anthropic"
+"#,
+        )
+        .expect("deepseek wire table parses");
+        assert_eq!(
+            provider_wire_format_for_config(ApiProvider::Deepseek, Some(&deepseek)),
+            WireFormat::ChatCompletions,
+            "ModelAware dispatch re-derives the wire from the route candidate (round 23); the key must not flip the family answer"
+        );
     }
 
     /// A `wire = "anthropic"` Custom table must reach a real

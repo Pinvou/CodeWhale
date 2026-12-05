@@ -13880,7 +13880,10 @@ async fn measure_production_mode_tool_catalogs() -> serde_json::Value {
         mode_metrics.insert(
             mode_name.to_string(),
             serde_json::json!({
-                "full": tool_catalog_surface_metrics(&build.surface.catalog),
+                "full": tool_catalog_surface_metrics(&super::tool_catalog::mode_visible_catalog(
+                    &build.surface.catalog,
+                    mode,
+                )),
                 "active": tool_catalog_surface_metrics(&active),
             }),
         );
@@ -13908,10 +13911,11 @@ fn metric_tool_names<'a>(
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
+    // Pinvou fork: Plan omits terminal tools from the outbound catalog and
+    // discovery. Upstream retains bash in the Plan catalog.
     let payload = measure_production_mode_tool_catalogs().await;
     let expected_active = HashSet::from([
         "agent",
-        "bash",
         "edit",
         "read",
         "todo_write",
@@ -13925,7 +13929,6 @@ async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
             "read",
             "write",
             "edit",
-            "bash",
             "agent",
             "tool_search",
             "create_goal",
@@ -13937,21 +13940,25 @@ async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
         for hidden in ["File", "Bash", "read_file", "write_file", "edit_file"] {
             assert!(!full.contains(hidden), "{mode} must hide {hidden}");
         }
+        let mut expected_mode_active = expected_active.clone();
+        if mode != "plan" {
+            expected_mode_active.insert("bash");
+        }
         assert_eq!(
             metric_tool_names(&payload, mode, "active"),
-            expected_active,
-            "{mode} must keep the same Pi-small request head"
+            expected_mode_active,
+            "{mode} must expose the expected Pi-small request head"
         );
     }
 
     let plan = metric_tool_names(&payload, "plan", "full");
-    for forbidden in ["Run", "fim_edit", "verify"] {
+    for forbidden in ["bash", "Run", "fim_edit", "verify"] {
         assert!(!plan.contains(forbidden), "Plan must exclude {forbidden}");
     }
 
     for mode in ["act", "operate"] {
         let full = metric_tool_names(&payload, mode, "full");
-        for required in ["Run", "verify", "fim_edit"] {
+        for required in ["bash", "Run", "verify", "fim_edit"] {
             assert!(full.contains(required), "{mode} must include {required}");
         }
     }
@@ -19279,6 +19286,35 @@ fn runtime_mode_policy_updates_engine_session_mirrors() {
     assert_eq!(
         engine.session.approval_mode,
         crate::tui::approval::ApprovalMode::Bypass
+    );
+}
+
+#[test]
+fn entering_plan_declares_tool_catalog_prefix_change() {
+    let _lock = lock_test_env();
+    let tmp = tempdir().expect("tempdir");
+    let config = EngineConfig {
+        workspace: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    let (mut engine, _handle) = Engine::new(config, &Config::default());
+    engine.current_mode = AppMode::Agent;
+    engine.session.pending_prefix_change_reason = None;
+    let prompt = engine.session.system_prompt.clone();
+    let plan = crate::core::authority::TurnAuthority::from_effective_fields(
+        AppMode::Plan,
+        false,
+        false,
+        false,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+
+    engine.apply_runtime_mode_policy(&plan);
+
+    assert_eq!(engine.session.system_prompt, prompt);
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("mode")
     );
 }
 
