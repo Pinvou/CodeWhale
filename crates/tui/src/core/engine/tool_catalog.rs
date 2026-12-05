@@ -421,7 +421,7 @@ pub(crate) fn remove_toolbox_drops(
 
 /// Why a catalog-shrink stale entry is reported under the unavailable
 /// vocabulary instead of the eviction note: the tool left the deferred
-/// catalog itself (disconnect, deny rule, mode switch), so the search-result
+/// catalog itself (disconnect, deny rule, or registry change), so the search-result
 /// recovery contract ("re-search to re-activate") would be a false promise
 /// for it. Oversize drops carry [`toolbox_oversize_reason`] instead.
 const TOOLBOX_CATALOG_SHRINK_REASON: &str = "Previously active in this conversation but no longer available in the tool catalog; searching cannot re-activate it while it stays unavailable.";
@@ -872,6 +872,8 @@ fn policy_tool_aliases(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// Pinvou fork: Plan omits command execution tools from the model-facing view.
+///
 /// A turn can switch modes while streaming. Keep the runtime catalog and
 /// activations for that transition, but use this view for model-facing requests
 /// and searches. Historical or guessed calls still go through dispatch policy.

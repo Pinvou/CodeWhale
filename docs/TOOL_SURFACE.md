@@ -19,6 +19,9 @@ Implementation sources:
 
 By default, Work and Operate turns start with these seven model-facing names.
 Plan starts with the same list without `bash`.
+Entering or leaving Plan can change the tools array and require the provider
+to rebuild the affected cache prefix. A re-pin attributed to the mode change
+is reported as `change:mode`.
 
 1. `read`
 2. `write`
@@ -103,14 +106,14 @@ user explicitly names them in `[tools].always_load`.
 
 A successful search activation is remembered by name for the current
 conversation. Upstream bounds the cache to eight deferred names and 16 KiB
-of serialized tool definitions with least-recently-used eviction; this fork
-disables that bound (effectively unbounded), so every activation stays
-advertised for the conversation's lifetime — under provider prompt-cache
-pricing, an eviction re-prefills the entire prefix while saving only the ~0.1x
-cached-read cost of the schemas it frees (see codewhale-hq/Codewhale#6969).
-No size ceiling remains: the activated set is the only clamp on the request
-tools array, so a session that activates very many large schemas can approach
-provider request-size or tool-count limits. Bookkeeping grows with the
+of serialized tool definitions with least-recently-used eviction. This fork
+disables size-based eviction. A tool hidden by the Plan request view stays
+cached while its runtime catalog entry remains eligible and can reappear
+when the mode allows it. Eviction can make the provider re-prefill the
+affected part of the cache prefix (see codewhale-hq/Codewhale#6969).
+The cache has no size ceiling, so a session that activates many large
+schemas can approach provider request-size or tool-count limits.
+Bookkeeping grows with the
 activated set too: revalidation and admission re-serialize cached tool
 definitions against the catalog on each pass, negligible at tens of tools but not free
 for activation-heavy sessions. The cache still revalidates every
@@ -151,22 +154,22 @@ conversation still has activated. An evicted deferred tool therefore stays
 off the wire and the note naming it stays truthful. Tools
 the model cannot get back by searching are reported differently:
 `tool_search` results surface them as unavailable references, naming
-whether the tool left the catalog (a disconnect, a changed allow/deny rule,
-a mode switch — any catalog-shrink cause) or outgrew the per-tool
-serialized-size budget. A cached tool that became
+whether the tool left the catalog (for example, after a disconnect or a change
+to an allow/deny rule or the tool registry) or its serialized definition could
+not be measured for cache admission. A cached tool that became
 eager is not reported at all — it stays directly callable. A catalog-shrink
-drop is reported only when a search observes it first: every search
-revalidates the cache before admitting its matches, so a cached-but-departed
-name surfaces in that result's unavailable references with the
-catalog-shrink reason, whether or not the query would have matched it. Any
-other first observer — a turn boundary's revalidation, a hydration batch,
+drop is reported only when a search observes it first: a successful search
+using the conversation cache revalidates it before admitting its matches.
+A cached-but-departed name appears in that result's unavailable references
+with the catalog-shrink reason, whether or not the query would have matched
+it. Any other first observer — a turn boundary's revalidation, a hydration batch,
 an executed tool's refresh, a retrieval admission, or the child surface's
 request rebuild — absorbs the drop silently: the name leaves the cache
 there, so no later search can name it and the model learns of it only when
-a search for the capability misses. An oversize drop observed by a
-non-search path is likewise silent in the moment but re-reported with its
-reason the next time a search returns the tool (a match ranked past the
-result cap re-reports nothing).
+a search for the capability misses. If revalidation outside search drops a
+cached entry because its definition cannot be measured, that drop is silent.
+A later search can report the reason if the tool matches within the result
+limit and the failure persists.
 
 Each subagent gets its own policy-filtered deferred catalog, always-present
 `tool_search`, and activation cache (unbounded in this fork, like the parent
@@ -343,6 +346,7 @@ misspelled filter is indistinguishable from a pass. (Three filters printed here
 before v0.9.4 named tests that did not exist.)
 
 The provider-free receipt must report the seven default-active names listed
-above. A separate repository-wide tool count may include deferred, dynamic,
+above for Work and Operate, and the same list without `bash` for Plan.
+A separate repository-wide tool count may include deferred, dynamic,
 feature-gated, and compatibility-only registrations; it is not the number of
 tools placed in the first-turn model catalog.

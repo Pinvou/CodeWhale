@@ -16,16 +16,15 @@ use std::path::PathBuf;
 /// router surface is not counted here.
 ///
 /// Pinvou fork: effectively unbounded. Upstream bounds the toolbox to 8
-/// names / 16 KiB with silent LRU eviction; under provider prompt-cache
-/// pricing every eviction mutates the request tools array and re-prefills the
-/// entire prefix (write premiums included), which costs orders of magnitude
-/// more than the ~0.1x cached-read saving it buys (codewhale-hq/Codewhale#6969),
-/// and the live incident class was a model fabricating results for tools that
-/// had silently vanished mid-task. This fork keeps the admission bookkeeping
-/// and the catalog-shrink revalidation exactly as upstream — a disconnected
-/// server, deny rule, mode switch, or eager promotion still drops entries —
-/// but the size bounds never fire, so an activated schema stays callable for
-/// the conversation's lifetime. `usize::MAX` itself cannot serve as the bound:
+/// names / 16 KiB with silent LRU eviction. Eviction changes the request tools
+/// array and can make the provider re-prefill the affected cache prefix
+/// (codewhale-hq/Codewhale#6969). Tools disappearing mid-task also led models
+/// to fabricate results for them. This fork keeps the admission bookkeeping
+/// and the catalog-shrink revalidation — a disconnected server, deny rule,
+/// registry change, or eager promotion still drops entries —
+/// but the size bounds never evict an otherwise eligible activation.
+/// Visibility and dispatch still follow the current policy.
+/// `usize::MAX` itself cannot serve as the bound:
 /// comparisons against the type extreme trip clippy's deny-by-default
 /// `absurd_extreme_comparisons` (rustc's `unused_comparisons` joins in only
 /// when the extreme is written as a numeric literal, not through a const
@@ -46,9 +45,10 @@ pub(crate) const TOOL_ACTIVATION_CACHE_MAX_SCHEMA_BYTES: usize = usize::MAX / 2;
 /// bounds (see the constants above), so in-fork the cache is unbounded and
 /// upstream's 8-name/16KiB LRU eviction never fires.
 ///
-/// Only names are retained. Every turn revalidates them against the currently
-/// filtered catalog, so a disconnected MCP server, changed allow/deny rule, or
-/// mode switch cannot resurrect a tool from an older authority posture.
+/// Only names are retained. Every turn revalidates them against its runtime
+/// catalog, so entries removed by a disconnected server, changed allow/deny
+/// rule, or registry change are dropped. A model-facing filter alone leaves
+/// an activation cached when its runtime entry remains eligible.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ToolActivationCache {
     /// Least-recently used at the front, most-recently used at the back.
@@ -61,8 +61,8 @@ pub(crate) struct ToolActivationCache {
 /// schema shrinks back under the per-tool budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolActivationStaleCause {
-    /// The tool left the filtered catalog entirely (MCP disconnect, deny
-    /// rule, mode switch).
+    /// The tool left the runtime catalog (MCP disconnect, deny rule, or
+    /// registry change).
     CatalogShrink,
     /// The tool is still in the catalog but its serialized definition
     /// (the whole `Tool`, not only its schema) exceeds the per-tool
@@ -243,7 +243,7 @@ impl ToolActivationCache {
     }
 
     /// Drop entries that are no longer deferred members of this turn's
-    /// filtered catalog and enforce both cache bounds, classifying every
+    /// runtime catalog and enforce both cache bounds, classifying every
     /// removal by recoverability. A tool that became eager is forgotten
     /// from the cache without being reported: it is directly callable, and
     /// the eager catalog entry must stay active. In the Pinvou fork the
@@ -346,7 +346,7 @@ impl ToolActivationCache {
         self.names.iter().map(String::as_str)
     }
 
-    /// Whether `name` is currently cached, and thus callable again.
+    /// Whether `name` is currently cached.
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.names.iter().any(|cached| cached == name)
     }

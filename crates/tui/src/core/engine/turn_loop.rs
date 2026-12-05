@@ -1625,8 +1625,8 @@ impl Engine {
         // same-conversation case.
         self.session.pending_toolbox_eviction_notes.clear();
         // Search activations belong to the conversation, not just the user
-        // turn. Revalidate names against this turn's already-filtered catalog
-        // before exposing them; stale mode/MCP/allow-list entries disappear.
+        // turn. Revalidate names against the runtime catalog before applying
+        // request visibility; entries lost to registry or policy changes disappear.
         let removals = self.session.tool_activation_cache.revalidate(&tool_catalog);
         super::tool_catalog::remove_toolbox_drops(
             &mut active_tool_names,

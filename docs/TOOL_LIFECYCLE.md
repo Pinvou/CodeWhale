@@ -294,6 +294,10 @@ separate, deliberate decision per name.
 
 ## 5. Active-catalog budget (per mode, per provider)
 
+> The current Pinvou maintenance branch uses six default-active tools in Plan
+> and seven in Work and Operate. See the [shipped tool surface](TOOL_SURFACE.md#default-active-contract)
+> for the maintenance-branch contract. The budget below describes the historical proposal.
+
 The active set is the first-turn cost. Do not duplicate the exact
 `DEFAULT_ACTIVE_NATIVE_TOOLS` count here: adjacent PRs in the v0.8.53 batch may
 add or remove active tools, and the source of truth is always
@@ -392,6 +396,10 @@ This is a lifecycle simplification, not a provider gate.
 ---
 
 ## 8. Prefix-cache safety + replay guarantee
+
+> For the current maintenance branch, a Plan visibility change can change
+> the tools prefix. See [cache change declarations](CACHE.md) for the
+> `change:mode` signal.
 
 ### Prefix-cache rules every diet PR MUST follow
 
