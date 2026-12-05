@@ -1266,6 +1266,149 @@ fn chat_route_tool_projection(
     }
 }
 
+/// Give digit-led Moonshot wire tool names the `_` prefix Kimi requires.
+///
+/// Kimi's function-call `name` pattern is `^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$`
+/// (platform.kimi.ai tool-use documents, fetched 2026-11-05): a leading digit
+/// sits outside the supported set, and [`to_api_tool_name`] only escapes
+/// characters the pattern cannot express at any position, so a digit-led name
+/// reaches the wire unchanged and the provider would reject the whole
+/// request. Only the Moonshot path mints — no other provider's documents
+/// carry the leading-character ban.
+///
+/// The mint must stay unambiguous on two axes:
+///
+/// * Collision: registry keys `3d_render` and `_3d_render` are distinct and
+///   can coexist; minting both onto `_3d_render` would advertise two schemas
+///   under one wire name, and dispatch's exact-match precedence would route
+///   every `_3d_render` call onto the underscore sibling. The digit-led tool
+///   is dropped from this request instead and reported like the schema drops,
+///   under its registry spelling, so the wire carries only the genuine
+///   underscore tool. The wall compares the whole registry catalog — encoded
+///   the same way as the mint — so a schema-dropped sibling cannot lend its
+///   spelling to a survivor either, and the encoded compare keeps a raw
+///   `_3d--render` sibling (which encodes to `_3d----render`) from falsely
+///   colliding with the minted `_3d--render` of digit-led `3d-render`.
+/// * Length: the documented pattern caps names at 128 characters and the
+///   mint adds one, so a digit-led name at the cap would mint past it and
+///   bait a whole-request 400; that tool is dropped too. (Today's Moonshot
+///   route also applies the shared 64-character limit upstream of this
+///   filter; the cap here keeps the mint honest independently of that table.)
+///
+/// Both walls run against the catalog that already survived schema
+/// projection and the shared name-limit check (the caller projects first),
+/// so an invalid sibling never suppresses a valid tool. Returns the
+/// surviving mint ownership — registry spelling to minted wire spelling —
+/// which the forced-choice rewrite uses to name the same spelling the tools
+/// array carries.
+fn prefix_digit_led_tool_names_for_moonshot(
+    chat_tools: &mut Vec<Value>,
+    registry_names: &[String],
+    omitted_tool_names: &mut Vec<String>,
+) -> HashMap<String, String> {
+    const MOONSHOT_MAX_NAME_LENGTH: usize = 128;
+    let wire_names: Vec<String> = chat_tools
+        .iter()
+        .filter_map(|tool| {
+            tool.get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut minted_names = HashMap::new();
+    chat_tools.retain_mut(|tool| {
+        let Some(function) = tool
+            .as_object_mut()
+            .and_then(|tool| tool.get_mut("function"))
+            .and_then(Value::as_object_mut)
+        else {
+            return true;
+        };
+        let Some(name) = function
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return true;
+        };
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        let minted = format!("_{name}");
+        if minted.len() > MOONSHOT_MAX_NAME_LENGTH {
+            tracing::warn!(
+                tool = %name,
+                wire_length = minted.len(),
+                "dropping Moonshot tool from this request: the minted wire name exceeds the documented 128-character maximum"
+            );
+            omitted_tool_names.push(name);
+            return false;
+        }
+        if wire_names.iter().any(|existing| existing == &minted)
+            || registry_names
+                .iter()
+                .any(|existing| to_api_tool_name(existing) == minted)
+        {
+            tracing::warn!(
+                tool = %name,
+                wire = %minted,
+                "dropping Moonshot tool from this request: the minted wire name collides with an existing catalog tool"
+            );
+            omitted_tool_names.push(name);
+            return false;
+        }
+        function.insert("name".into(), json!(minted.clone()));
+        minted_names.insert(name, minted);
+        true
+    });
+    minted_names
+}
+
+/// Prefix one replayed `function` object's `name` in place when it starts
+/// with an ASCII digit. The tools array goes through the collision-aware
+/// [`prefix_digit_led_tool_names_for_moonshot`] instead; this variant
+/// rewrites the replayed assistant `tool_calls`, which must carry the same
+/// wire spelling. Dispatch resolves the prefixed spelling back to the
+/// registry name (see the Moonshot digit-led recovery in
+/// `resolve_tool_definition`).
+fn prefix_digit_led_function_name(function: &mut serde_json::Map<String, Value>) {
+    let digit_led = function
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(|name| name.as_bytes().first())
+        .is_some_and(u8::is_ascii_digit);
+    if digit_led
+        && let Some(name) = function
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        function.insert("name".into(), json!(format!("_{name}")));
+    }
+}
+
+/// Re-prefix digit-led names on replayed assistant `tool_calls` for Moonshot.
+///
+/// Assistant turns persist the registry spelling (dispatch resolves the
+/// digit-led wire prefix back before executing), so the history carries
+/// `3d_render` while the tools array advertises `_3d_render`. Re-applying
+/// the prefix here keeps the replayed turns consistent with the tools array
+/// and inside Kimi's documented `name` pattern. Idempotent: names already
+/// carrying the wire prefix are not digit-led and stay untouched.
+fn prefix_digit_led_tool_call_names_for_moonshot(messages: &mut [Value]) {
+    for message in messages.iter_mut() {
+        let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for call in calls.iter_mut() {
+            if let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) {
+                prefix_digit_led_function_name(function);
+            }
+        }
+    }
+}
+
 /// The final Chat Completions wire payload for one request.
 ///
 /// Produced by [`build_chat_wire_body`], the single place where a
@@ -1379,6 +1522,7 @@ pub fn build_chat_wire_body_with_window_and_options(
         ),
     )?;
     let mut omitted_tool_names = Vec::new();
+    let mut moonshot_mint_owners: HashMap<String, String> = HashMap::new();
     let mut has_deepseek_web_tools = false;
     let tool_name_limit = tool_name_limit(provider, ToolNameWire::OpenAiCompatible);
     check_history_tool_names(
@@ -1432,6 +1576,21 @@ pub fn build_chat_wire_body_with_window_and_options(
                 }
             }
         }
+        if matches!(provider, ProviderKind::Moonshot) {
+            // Registry spellings of the FULL catalog, captured before any
+            // filtering: a minted wire name must not collide with a tool
+            // that exists in the registry even when that tool's schema
+            // dropped it from THIS request. Dispatch exact-matches the
+            // catalog, so advertising a survivor under a schema-dropped
+            // sibling's spelling would send the sibling's calls to the
+            // sibling's handler — the mint refuses the ambiguity instead.
+            let registry_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+            moonshot_mint_owners = prefix_digit_led_tool_names_for_moonshot(
+                &mut chat_tools,
+                &registry_names,
+                &mut omitted_tool_names,
+            );
+        }
         // When per-tool degradation (or the caller) left no tools, omit the
         // key entirely: an empty `tools` array — or a `tool_choice` pointing
         // at a dropped tool — is itself a fresh 400 on strict providers.
@@ -1454,7 +1613,7 @@ pub fn build_chat_wire_body_with_window_and_options(
     if let Some(choice) = request.tool_choice.as_ref() {
         validate_deepseek_web_tool_choice(choice, has_deepseek_web_tools)?;
         let mapped = map_tool_choice_for_chat(choice);
-        if let Some(mapped) = mapped
+        if let Some(mut mapped) = mapped
             && should_send_tool_choice_for_chat(
                 provider,
                 request.reasoning_effort.as_deref(),
@@ -1462,6 +1621,21 @@ pub fn build_chat_wire_body_with_window_and_options(
             )
             && body.get("tools").is_some()
         {
+            // A forced call must name the same wire spelling the tools array
+            // carries (see `prefix_digit_led_tool_names_for_moonshot`), both
+            // so the documented name pattern holds and so the provider
+            // resolves the choice against an advertised name. The ownership
+            // map decides: a digit-led forced name remaps only when THIS
+            // request minted it (a dropped tool already bailed in the
+            // omitted-tool check above, and an unknown name passes through
+            // unchanged like any other unresolvable choice).
+            if matches!(provider, ProviderKind::Moonshot)
+                && let Some(forced) = forced_tool_name(choice)
+                && let Some(minted) = moonshot_mint_owners.get(forced)
+                && let Some(function) = mapped.get_mut("function").and_then(Value::as_object_mut)
+            {
+                function.insert("name".into(), json!(minted));
+            }
             body["tool_choice"] = mapped;
         }
     }
@@ -2090,6 +2264,13 @@ impl<'a> PromptBuilder<'a> {
                      OpenAI-compatible endpoint, so the replayed tool history is unsigned"
                 );
             }
+        }
+        if provider == ProviderKind::Moonshot {
+            // Replayed assistant `tool_calls` must carry the same minted
+            // `_<digit>` wire spelling the tools array advertises; the
+            // session history persists the registry spelling dispatch
+            // resolved (see `prefix_digit_led_tool_call_names_for_moonshot`).
+            prefix_digit_led_tool_call_names_for_moonshot(&mut messages);
         }
         messages
     }
@@ -7685,6 +7866,299 @@ mod image_block_wire_tests {
             strict: None,
             cache_control: None,
         }
+    }
+
+    #[test]
+    fn moonshot_wire_prefixes_digit_led_tool_names_to_the_documented_pattern() {
+        // Kimi's function-call name pattern is
+        // `^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$` (platform.kimi.ai tool-use
+        // documents, fetched 2026-11-05): a leading digit sits outside the
+        // supported set and `to_api_tool_name` only escapes characters the
+        // pattern cannot express anywhere. The Moonshot path gives such a
+        // name a `_` prefix; every other provider keeps the name unmodified.
+        let mut request = request_with_image();
+        request.tools = Some(vec![
+            named_tool("3d_render"),
+            named_tool("mcp__server__tool"),
+        ]);
+        request.tool_choice = Some(json!({"type": "tool", "name": "3d_render"}));
+
+        let body = build_chat_wire_body(
+            &request,
+            ProviderKind::Moonshot,
+            codewhale_config::descriptors::defaults::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+            None,
+        )
+        .expect("Moonshot wire body");
+
+        let tools = body.body["tools"].as_array().expect("tools on the wire");
+        assert_eq!(tools[0]["function"]["name"], json!("_3d_render"));
+        assert_eq!(
+            tools[1]["function"]["name"],
+            json!("mcp__server__tool"),
+            "names already inside the pattern stay untouched"
+        );
+        assert_eq!(
+            body.body["tool_choice"]["function"]["name"],
+            json!("_3d_render"),
+            "a forced call must name the same wire spelling the tools array carries"
+        );
+        assert!(
+            body.omitted_tool_names.is_empty(),
+            "a clean mint drops nothing: {:?}",
+            body.omitted_tool_names
+        );
+
+        // A non-Moonshot provider has no documented leading-character ban and
+        // keeps the raw name.
+        let mut request = request_with_image();
+        request.tools = Some(vec![named_tool("3d_render")]);
+        let body = build_chat_wire_body(
+            &request,
+            ProviderKind::Openai,
+            "https://api.openai.com/v1",
+            false,
+            None,
+        )
+        .expect("OpenAI wire body");
+        assert_eq!(
+            body.body["tools"][0]["function"]["name"],
+            json!("3d_render"),
+            "other providers are not touched"
+        );
+    }
+
+    #[test]
+    fn moonshot_wire_drops_the_digit_led_tool_when_its_wire_name_collides() {
+        // Registry keys `3d_render` and `_3d_render` are distinct and can
+        // coexist; minting both onto `_3d_render` would advertise two schemas
+        // under one wire name, and dispatch's exact-match precedence would
+        // then route every `_3d_render` call onto the underscore sibling. The
+        // digit-led tool is dropped from THIS request instead: the array
+        // carries only the genuine underscore tool, the drop is reported
+        // under its registry spelling, and forcing the dropped name bails
+        // through the shared omitted-tool guard.
+        let mut request = request_with_image();
+        let mut underscore_probe = named_tool("_3d_render");
+        underscore_probe.description = "underscore probe".to_string();
+        request.tools = Some(vec![named_tool("3d_render"), underscore_probe]);
+
+        let body = build_chat_wire_body(
+            &request,
+            ProviderKind::Moonshot,
+            codewhale_config::descriptors::defaults::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+            None,
+        )
+        .expect("Moonshot wire body");
+
+        let tools = body.body["tools"].as_array().expect("tools on the wire");
+        assert_eq!(
+            tools.len(),
+            1,
+            "the colliding digit-led tool must be dropped: {tools:?}"
+        );
+        assert_eq!(tools[0]["function"]["name"], json!("_3d_render"));
+        assert_eq!(
+            tools[0]["function"]["description"],
+            json!("underscore probe"),
+            "the surviving entry must be the genuine underscore tool: {tools:?}"
+        );
+        assert_eq!(
+            body.omitted_tool_names,
+            vec!["3d_render".to_string()],
+            "the drop must be reported under its registry spelling"
+        );
+
+        let mut request = request_with_image();
+        request.tools = Some(vec![named_tool("3d_render"), named_tool("_3d_render")]);
+        request.tool_choice = Some(json!({"type": "tool", "name": "3d_render"}));
+        let error = build_chat_wire_body(
+            &request,
+            ProviderKind::Moonshot,
+            codewhale_config::descriptors::defaults::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+            None,
+        )
+        .err()
+        .expect("forcing a dropped tool must bail");
+        assert!(
+            error.to_string().contains("cannot force an omitted tool"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn moonshot_mint_collision_compares_encoded_registry_spellings() {
+        // The collision wall must compare the registry's names in the SAME
+        // encoding as the mint. Raw `3d-render` encodes to `3d--render` and
+        // mints to `_3d--render`; raw `_3d--render` encodes to
+        // `_3d----render`. Comparing the minted spelling against the RAW
+        // registry name `_3d--render` would falsely collide a pair that stays
+        // distinct on the wire and drop the digit-led tool for a custom
+        // catalog.
+        let mut request = request_with_image();
+        let mut hyphen_probe = named_tool("3d-render");
+        hyphen_probe.description = "hyphen probe".to_string();
+        request.tools = Some(vec![hyphen_probe, named_tool("_3d--render")]);
+
+        let body = build_chat_wire_body(
+            &request,
+            ProviderKind::Moonshot,
+            codewhale_config::descriptors::defaults::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+            None,
+        )
+        .expect("Moonshot wire body");
+
+        let tools = body.body["tools"].as_array().expect("tools on the wire");
+        assert_eq!(
+            tools.len(),
+            2,
+            "the encoded forms are distinct, so nothing is dropped: {tools:?}"
+        );
+        assert_eq!(
+            tools[0]["function"]["name"],
+            json!("_3d--render"),
+            "the digit-led tool carries its minted wire spelling"
+        );
+        assert_eq!(
+            tools[1]["function"]["name"],
+            json!("_3d----render"),
+            "the raw underscore tool keeps its own encoded spelling"
+        );
+        assert!(
+            body.omitted_tool_names.is_empty(),
+            "no name pair collides after encoding: {:?}",
+            body.omitted_tool_names
+        );
+    }
+
+    #[test]
+    fn moonshot_mint_drops_a_digit_led_tool_whose_minted_name_exceeds_the_maximum() {
+        // The documented pattern caps names at 128 characters and minting
+        // adds one, so a 128-character digit-led name would mint to 129 and
+        // bait a whole-request 400 — that tool is dropped instead. Exercised
+        // at the helper seam: today's Moonshot route also applies the shared
+        // 64-character limit upstream of the mint, so the builder can never
+        // reach this shape.
+        let name_128 = format!("3{}", "a".repeat(127));
+        assert_eq!(to_api_tool_name(&name_128).len(), 128);
+        let mut chat_tools = vec![json!({
+            "type": "function",
+            "function": {"name": to_api_tool_name(&name_128), "description": "d"}
+        })];
+        let mut omitted = Vec::new();
+
+        let minted =
+            super::prefix_digit_led_tool_names_for_moonshot(&mut chat_tools, &[], &mut omitted);
+
+        assert!(minted.is_empty(), "a dropped tool owns no mint: {minted:?}");
+        assert_eq!(
+            omitted,
+            vec![name_128],
+            "the drop reports the registry spelling"
+        );
+        assert!(
+            chat_tools.is_empty(),
+            "the overlong tool is removed from the wire"
+        );
+    }
+
+    #[test]
+    fn moonshot_replay_prefixes_digit_led_assistant_tool_call_names() {
+        // Assistant turns persist the registry spelling: dispatch resolves
+        // the digit-led wire prefix back before executing. The replay must
+        // re-apply the prefix so the history matches the tools array (see
+        // `moonshot_wire_prefixes_digit_led_tool_names_to_the_documented_pattern`)
+        // and stays inside Kimi's documented `name` pattern — a tool_call
+        // round-trip must not rename. Idempotent: a stored wire spelling is
+        // not digit-led and passes through unchanged.
+        let request = MessageRequest {
+            model: "kimi-latest".to_string(),
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        execution_id: None,
+                        id: "call-probe-1".to_string(),
+                        name: "3d_render".to_string(),
+                        input: json!({"path": "scene.glb"}),
+                        caller: None,
+                        thought_signature: None,
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        execution_id: None,
+                        tool_use_id: "call-probe-1".to_string(),
+                        content: "rendered".to_string(),
+                        is_error: None,
+                        content_blocks: None,
+                    }],
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        execution_id: None,
+                        id: "call-probe-2".to_string(),
+                        // A history entry that already carries the wire
+                        // prefix (pre-fixture sessions) is not digit-led and
+                        // must pass through untouched.
+                        name: "_3d_render".to_string(),
+                        input: json!({"path": "scene.glb"}),
+                        caller: None,
+                        thought_signature: None,
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        execution_id: None,
+                        tool_use_id: "call-probe-2".to_string(),
+                        content: "rendered".to_string(),
+                        is_error: None,
+                        content_blocks: None,
+                    }],
+                },
+            ],
+            max_tokens: 16,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+            safety_check: None,
+            title: None,
+        };
+
+        let messages =
+            super::build_chat_messages_for_request_and_provider(&request, ProviderKind::Moonshot);
+        assert_eq!(
+            messages[0]["tool_calls"][0]["function"]["name"],
+            json!("_3d_render"),
+            "the registry spelling is re-prefixed on the wire"
+        );
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["name"],
+            json!("_3d_render"),
+            "a stored wire spelling passes through unchanged"
+        );
+
+        // Other providers keep the registry spelling on the wire: the
+        // documented leading-character ban is Moonshot-only.
+        let messages =
+            super::build_chat_messages_for_request_and_provider(&request, ProviderKind::Openai);
+        assert_eq!(
+            messages[0]["tool_calls"][0]["function"]["name"],
+            json!("3d_render")
+        );
     }
 
     #[test]
