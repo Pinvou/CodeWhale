@@ -143,12 +143,16 @@ model = "locator-model"
         // This ignored-root warning really emits with the outer subscriber.
         let mut expected = load_config_from_cli(&cli).unwrap();
         assert!(events.load(Ordering::SeqCst) > 0);
-        let base_receipt = crate::client::recovery_receipt_location(&expected).unwrap();
+        let base_receipt = crate::client::recovery_receipt_location(&expected)
+            .unwrap()
+            .0;
         assert!(apply_selected_fleet_operator_for_launch(
             &mut expected, directory.path(), false, false,
         ).unwrap());
         assert_eq!(expected.provider.as_deref(), Some("locator-route"));
-        let selected_receipt = crate::client::recovery_receipt_location(&expected).unwrap();
+        let selected_receipt = crate::client::recovery_receipt_location(&expected)
+            .unwrap()
+            .0;
         assert_ne!(base_receipt, selected_receipt);
         let before = events.load(Ordering::SeqCst);
         let report = doctor_recovery_report(&cli);
@@ -222,7 +226,7 @@ base_url = "https://locator.example.invalid/v1"
     // An explicit route bypasses Fleet discovery, which is unrelated to encoding.
     let _provider = EnvVarGuard::set("CODEWHALE_PROVIDER", "custom");
     let config = load_config_from_cli(&cli).unwrap();
-    let exact_path = crate::client::recovery_receipt_location(&config).unwrap();
+    let exact_path = crate::client::recovery_receipt_location(&config).unwrap().0;
     assert!(exact_path.to_str().is_none());
     assert_eq!(
         doctor_recovery_report(&cli),
