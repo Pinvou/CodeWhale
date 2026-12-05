@@ -1625,8 +1625,8 @@ impl Engine {
         // same-conversation case.
         self.session.pending_toolbox_eviction_notes.clear();
         // Search activations belong to the conversation, not just the user
-        // turn. Revalidate names against this turn's already-filtered catalog
-        // before exposing them; stale mode/MCP/allow-list entries disappear.
+        // turn. Revalidate names against the runtime catalog before applying
+        // request visibility; entries lost to registry or policy changes disappear.
         let removals = self.session.tool_activation_cache.revalidate(&tool_catalog);
         super::tool_catalog::remove_toolbox_drops(
             &mut active_tool_names,
@@ -2159,8 +2159,11 @@ impl Engine {
             // helper that seeded this turn and that `/preview-request`
             // reports, so a deferred tool activated mid-turn is reflected
             // identically in both places.
-            let active_tools =
-                active_tools_for_request(&tool_catalog, &active_tool_names, strict_tool_mode);
+            let active_tools = active_tools_for_request(
+                &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
+                &active_tool_names,
+                strict_tool_mode,
+            );
 
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
             let effective_reasoning_effort = resolve_auto_effort(
@@ -5131,10 +5134,11 @@ impl Engine {
                         // yet", not "absent", and the model retries instead
                         // of declaring the capability missing.
                         let connecting_mcp_servers = self.mcp_boot_search_status().await;
-                        let result = super::tool_catalog::execute_tool_search_with_cache(
+                        let result = super::tool_catalog::execute_tool_search_in_mode_with_cache(
                             &tool_name,
                             &tool_input,
                             tool_catalog,
+                            *mode,
                             active_tool_names,
                             &mut self.session.tool_activation_cache,
                             connecting_mcp_servers.as_deref(),
@@ -6971,7 +6975,7 @@ fn should_pre_tool_snapshot(
         )
 }
 
-fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> bool {
+pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> bool {
     mode == AppMode::Plan
         && matches!(
             tool_name,
