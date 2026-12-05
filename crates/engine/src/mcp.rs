@@ -7424,6 +7424,18 @@ impl McpPool {
             let mut input_schema = tool.input_schema.clone();
             codewhale_models::schema_sanitize::sanitize(&mut input_schema);
             codewhale_models::schema_canonicalize::canonicalize_schema(&mut input_schema);
+            // A schema-less tool (`inputSchema` absent from the server
+            // manifest) deserializes to JSON null via `#[serde(default)]`, and
+            // both passes above no-op on a null root. Null is not "A JSON
+            // Schema object": the Chat Completions Exact lane clones the schema
+            // verbatim, so generic OpenAI-compatible providers would receive
+            // `"parameters": null`, while lanes that already replace non-object
+            // roots disagree with them. Baseline the fix here at the pool
+            // boundary so every downstream lane agrees; declared schemas are
+            // untouched.
+            if input_schema.is_null() {
+                input_schema = serde_json::json!({ "type": "object" });
+            }
             api_tools.push(codewhale_models::Tool {
                 tool_type: None,
                 name,
