@@ -1221,6 +1221,24 @@ fn primitive_image_mime(bytes: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// A payload the contract reader must refuse rather than decode lossily. Any
+/// NUL in the sniffed head marks a binary container (zip-based Office
+/// documents, OLE2, executables, images without a sniffable magic) or UTF-16
+/// text, whose ASCII range carries a NUL per code unit; a leading UTF-16 BOM
+/// is recognized even when the text that follows happens to avoid NULs (the
+/// UTF-32 BOMs carry NULs themselves and are caught by the NUL arm). The
+/// sniff is a heuristic, not a format detector: a binary whose first 8 KiB
+/// happen to be NUL-free passes — most zips carry a NUL early; a PDF's magic
+/// is ASCII and only its inner objects are binary, so an ASCII-headed PDF
+/// passes too (it takes the PDF extractor branch before this sniff runs).
+/// Single stray high bytes are left to the lossy decode — Latin-1 text with
+/// `ÿ` is still text.
+fn contract_read_payload_is_binary(bytes: &[u8]) -> bool {
+    const SNIFF_BYTES: usize = 8192;
+    let head = &bytes[..bytes.len().min(SNIFF_BYTES)];
+    head.contains(&0) || head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF])
+}
+
 #[derive(Debug)]
 struct ContractReadWindow {
     content: String,
@@ -2353,7 +2371,21 @@ impl ReadFileTool {
             ));
         }
 
-        let text: Cow<'_, str> = if has_pdf_extension(&file_path) || bytes.starts_with(b"%PDF") {
+        // The lossy decode below is tolerance for text with a stray invalid
+        // byte, not a license to shovel binary containers into the model: a
+        // .pptx/.docx/.zip or an executable decoded this way fills the whole
+        // read budget with replacement characters and tells the model
+        // nothing. Refuse those up front and point at the surfaces that can
+        // actually consume the payload.
+        let is_pdf = has_pdf_extension(&file_path) || bytes.starts_with(b"%PDF");
+        if !is_pdf && contract_read_payload_is_binary(&bytes) {
+            return Err(ToolError::execution_failed(format!(
+                "{} is a binary file ({}); read returns text only. Use `read_media` for images. With the `bash` tool, identify the file with `file` and, for zip-based documents (.pptx/.docx/.xlsx/.zip), list members with `unzip -l` and read them with `unzip -p`; without a shell, ask the user to provide the extracted text instead of re-reading.",
+                file_path.display(),
+                crate::image_attach::human_bytes(bytes.len())
+            )));
+        }
+        let text: Cow<'_, str> = if is_pdf {
             Cow::Owned(
                 extract_pdf_bytes_result(&bytes, pages, pdf_command)
                     .await?
