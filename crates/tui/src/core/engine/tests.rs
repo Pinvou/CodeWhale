@@ -34356,9 +34356,7 @@ async fn hydration_eviction_note_survives_a_leading_error_result() {
                 Some(synthetic_toolbox_outcome(
                     "call-fails",
                     "tool_a",
-                    Err(ToolError::ExecutionFailed {
-                        message: "boom".to_string(),
-                    }),
+                    Err(ToolError::execution_failed("boom")),
                 )),
                 Some(synthetic_toolbox_outcome(
                     "call-succeeds",

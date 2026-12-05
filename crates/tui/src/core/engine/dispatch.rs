@@ -190,7 +190,7 @@ pub(super) fn format_tool_error_with_schema(
             "Path escapes the workspace boundary: {}. Relative paths resolve against the primary workspace; use the absolute spelling of a folder listed under Accessible folders, or enable trust mode.",
             path.display()
         ),
-        ToolError::ExecutionFailed { message } => message.clone(),
+        ToolError::ExecutionFailed { message, .. } => message.clone(),
         ToolError::Timeout { seconds } => format!(
             "Tool '{tool_name}' timed out after {seconds}s. Try a narrower scope or a longer timeout."
         ),

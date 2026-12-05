@@ -61,7 +61,10 @@ pub enum ToolError {
     #[error("Failed to resolve path '{}': path escapes workspace", path.display())]
     PathEscape { path: PathBuf },
     #[error("Failed to execute tool: {message}")]
-    ExecutionFailed { message: String },
+    ExecutionFailed {
+        message: String,
+        metadata: Option<Value>,
+    },
     #[error("Failed to execute tool: operation timed out after {seconds}s")]
     Timeout { seconds: u64 },
     #[error("Tool execution cancelled: {message}")]
@@ -91,6 +94,25 @@ impl ToolError {
     pub fn execution_failed(msg: impl Into<String>) -> Self {
         Self::ExecutionFailed {
             message: msg.into(),
+            metadata: None,
+        }
+    }
+
+    /// An execution failure with the tool's structured result facts.
+    #[must_use]
+    pub fn execution_failed_with_metadata(msg: impl Into<String>, metadata: Value) -> Self {
+        Self::ExecutionFailed {
+            message: msg.into(),
+            metadata: Some(metadata),
+        }
+    }
+
+    /// Structured metadata attached by the failing tool.
+    #[must_use]
+    pub fn metadata(&self) -> Option<&Value> {
+        match self {
+            Self::ExecutionFailed { metadata, .. } => metadata.as_ref(),
+            _ => None,
         }
     }
 
@@ -859,7 +881,7 @@ mod tests {
         let err = ToolError::execution_failed("process crashed");
 
         assert!(
-            matches!(err, ToolError::ExecutionFailed { ref message } if message == "process crashed")
+            matches!(err, ToolError::ExecutionFailed { ref message, .. } if message == "process crashed")
         );
         assert_eq!(err.to_string(), "Failed to execute tool: process crashed");
     }
