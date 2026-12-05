@@ -1,5 +1,465 @@
 use super::*;
 
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn forkguard_rate_limit_owned_codex_refresh_preserves_live_legacy_receipt() {
+    let _env = crate::test_support::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set(
+        "CODEWHALE_HOME",
+        home.path().canonicalize().unwrap(),
+    );
+    let _access = crate::test_support::EnvVarGuard::remove("OPENAI_CODEX_ACCESS_TOKEN");
+    let _legacy_access = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
+    let storage = home.path().join("rate-limit-recovery");
+    std::fs::create_dir(&storage).unwrap();
+    let endpoint = crate::config::DEFAULT_OPENAI_CODEX_BASE_URL;
+    let issuer = crate::oauth::CHATGPT_OAUTH_ISSUER;
+    let client_id = crate::oauth::CHATGPT_OAUTH_CLIENT_ID;
+    let scope = format!("{issuer}::{client_id}");
+    let old_token = "old-access-fixture";
+    let new_token = "refreshed-access-fixture";
+    let now = chrono::Utc::now();
+
+    for (deadline, active) in [
+        (now + chrono::Duration::hours(1), true),
+        (now - chrono::Duration::hours(1), false),
+    ] {
+        let account = uuid::Uuid::new_v4().simple().to_string();
+        let generation = format!("chatgpt-auth-{account}.json");
+        let mut config = Config {
+            provider: Some(ApiProvider::OpenaiCodex.as_str().to_owned()),
+            rate_limit_recovery_dir: Some(storage.clone()),
+            ..Config::default()
+        };
+        config.mark_codewhale_owned_chatgpt_oauth(generation.clone());
+        config
+            .provider_config_for_mut(ApiProvider::OpenaiCodex)
+            .base_url = Some(endpoint.to_owned());
+        let stale = json!({(&scope): {
+            "access_token": old_token,
+            "refresh_token": "old-refresh-fixture",
+            "expires_at": "2000-01-01T00:00:00Z",
+            "account_id": account,
+            "oidc_issuer": issuer,
+            "oidc_client_id": client_id,
+        }});
+        codewhale_config::with_xai_oauth_lifecycle_lock(|store| {
+            store.write(&generation, &serde_json::to_vec(&stale)?, false)
+        })
+        .unwrap();
+
+        let headers = build_default_headers(
+            old_token,
+            &config.http_headers(),
+            ApiProvider::OpenaiCodex,
+            endpoint,
+            WireFormat::Responses,
+            false,
+        )
+        .unwrap();
+        let (key, legacy) = recovery_scope_keys(endpoint, &headers, Some(&account), true).unwrap();
+        let account_receipt = storage.join(format!("{key}.json"));
+        let legacy_receipt = storage.join(format!("{}.json", legacy.unwrap()));
+        let legacy_bytes = serde_json::to_vec(&deadline).unwrap();
+        std::fs::write(&legacy_receipt, &legacy_bytes).unwrap();
+        assert!(!account_receipt.exists());
+
+        let client = crate::oauth::with_test_oauth_form(move |url, form| {
+            assert_eq!(url, format!("{issuer}/oauth/token"));
+            assert!(form.contains(&("grant_type", "refresh_token")));
+            assert!(form.contains(&("refresh_token", "old-refresh-fixture")));
+            // The old token is about to be replaced. Check the disk receipt at
+            // the refresh boundary so per-dispatch migration cannot mask a gap.
+            if active {
+                let saved: chrono::DateTime<chrono::Utc> = serde_json::from_slice(&std::fs::read(&account_receipt).expect("live legacy deadline must be saved before refresh")).unwrap();
+                assert_eq!(saved, deadline);
+            } else {
+                assert!(!account_receipt.exists(), "expired legacy deadline was migrated");
+            }
+            Ok((200, json!({"access_token":new_token,"refresh_token":"next-refresh-fixture","expires_in":3600}).to_string()))
+        }, || DeepSeekClient::new(&config)).unwrap();
+
+        assert!(
+            client.api_key == new_token,
+            "client did not use the refreshed fixture bearer"
+        );
+        assert_eq!(client.shared_quota.key, key);
+        assert_eq!(std::fs::read(legacy_receipt).unwrap(), legacy_bytes);
+        let remaining = client.provider_quota_pause_remaining().await.unwrap();
+        if active {
+            assert_eq!(*client.shared_quota.pause.lock().unwrap(), Some(deadline));
+            assert!(remaining.is_some());
+        } else {
+            assert_eq!(remaining, None);
+            assert!(!storage.join(format!("{key}.json")).exists());
+        }
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_deadline() {
+    let _env = crate::test_support::lock_test_env();
+    let directory = tempfile::tempdir().unwrap();
+    let auth_path = directory.path().canonicalize().unwrap().join("auth.json");
+    let _path = crate::test_support::EnvVarGuard::set("OPENAI_CODEX_AUTH_FILE", &auth_path);
+    let _access = crate::test_support::EnvVarGuard::remove("OPENAI_CODEX_ACCESS_TOKEN");
+    let _legacy_access = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
+    let account = uuid::Uuid::new_v4().to_string();
+    let write_credentials = |token_label: &str, account_id: &str| {
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({"tokens": {
+                "access_token": token_label,
+                "account_id": account_id,
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_credentials(&crate::test_support::future_test_jwt("first"), &account);
+    let config = Config {
+        provider: Some("openai-codex".into()),
+        providers: Some(crate::config::ProvidersConfig {
+            openai_codex: crate::config::ProviderConfig {
+                auth_mode: Some("oauth".into()),
+                external_credentials: Some(
+                    codewhale_config::ExternalCredentialConsentToml::read_only(
+                        codewhale_config::ProviderKind::OpenaiCodex,
+                        codewhale_config::ExternalCredentialSource::CodexCli,
+                        auth_path.clone(),
+                    ),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        rate_limit_recovery_dir: Some(directory.path().to_owned()),
+        ..Default::default()
+    };
+    let first = DeepSeekClient::new(&config).unwrap();
+    let key = first.shared_quota.key.clone();
+    let legacy_for = |token: &str| {
+        let headers = build_default_headers(
+            token,
+            &config.http_headers(),
+            ApiProvider::OpenaiCodex,
+            &first.base_url,
+            first.wire_format,
+            false,
+        )
+        .unwrap();
+        recovery_scope_keys(&first.base_url, &headers, Some(&account), false)
+            .unwrap()
+            .0
+    };
+    let legacy_key = legacy_for(&first.api_key);
+    let old_path = directory.path().join(format!("{legacy_key}.json"));
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+    let old_bytes = serde_json::to_vec(&deadline).unwrap();
+    std::fs::write(&old_path, &old_bytes).unwrap();
+    // The account receipt is the canonical location even before its first
+    // migration; the available legacy receipt is reported alongside it.
+    let account_path = directory.path().join(format!("{key}.json"));
+    assert_eq!(
+        recovery_receipt_location(&config).unwrap(),
+        (account_path.clone(), Some(old_path.clone())),
+    );
+    assert!(
+        first
+            .provider_quota_pause_remaining()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let new_path = account_path;
+    assert!(first.shared_quota.remaining().unwrap() > Duration::from_secs(3595));
+    assert_eq!(std::fs::read(&old_path).unwrap(), old_bytes);
+    // Both receipt files exist after the dispatch migration; the locator
+    // reports the account receipt and keeps the legacy path available for
+    // repair workflows.
+    let (located, legacy_located) = recovery_receipt_location(&config).unwrap();
+    assert_eq!(located, new_path);
+    assert_eq!(legacy_located.as_deref(), Some(old_path.as_path()));
+    first.shared_quota.refused().await;
+    let first_capacity = first
+        .shared_quota
+        .concurrency
+        .as_ref()
+        .unwrap()
+        .gate
+        .capacity();
+
+    let rotated_token = crate::test_support::future_test_jwt("rotated");
+    write_credentials(&rotated_token, &account);
+    let rotated_legacy = legacy_for(&rotated_token);
+    let longer = deadline + chrono::Duration::hours(1);
+    std::fs::write(
+        directory.path().join(format!("{rotated_legacy}.json")),
+        serde_json::to_vec(&longer).unwrap(),
+    )
+    .unwrap();
+    let rotated = DeepSeekClient::new(&config).unwrap();
+    assert_ne!(first.api_key, rotated.api_key);
+    assert_ne!(
+        first.operation_route_identity,
+        rotated.operation_route_identity
+    );
+    assert!(Arc::ptr_eq(&first.shared_quota, &rotated.shared_quota));
+    assert_eq!(
+        rotated
+            .shared_quota
+            .concurrency
+            .as_ref()
+            .unwrap()
+            .gate
+            .capacity(),
+        first_capacity
+    );
+    assert_eq!(recovery_receipt_location(&config).unwrap().0, new_path);
+    assert!(
+        rotated
+            .provider_quota_pause_remaining()
+            .await
+            .unwrap()
+            .unwrap()
+            > Duration::from_secs(7195)
+    );
+    // A separate process holding only the first, shorter observation cannot
+    // replace the saved newer deadline, regardless of write order.
+    assert_eq!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, None, Some(deadline)).unwrap(),
+        Some(longer),
+    );
+    let other_storage = tempfile::tempdir().unwrap();
+    let mut separate_config = config.clone();
+    separate_config.rate_limit_recovery_dir = Some(other_storage.path().to_path_buf());
+    let separate = DeepSeekClient::new(&separate_config).unwrap();
+    assert!(!Arc::ptr_eq(&first.shared_quota, &separate.shared_quota));
+    assert!(separate.shared_quota.remaining().is_none());
+    drop(separate);
+    drop(first);
+    drop(rotated);
+    forget_quota_process_state_for_restart(&key);
+    let restarted = DeepSeekClient::new(&config).unwrap();
+    assert!(
+        restarted
+            .provider_quota_pause_remaining()
+            .await
+            .unwrap()
+            .unwrap()
+            > Duration::from_secs(7195)
+    );
+
+    let _account = crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCOUNT_ID", &account);
+    let override_token =
+        crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "env-token");
+    let environment = DeepSeekClient::new(&config).unwrap();
+    assert_ne!(environment.shared_quota.key, key);
+    assert!(!environment.shared_quota.account_scoped);
+    drop(override_token);
+    write_credentials(
+        &crate::test_support::future_test_jwt("other"),
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    let other_account = DeepSeekClient::new(&config).unwrap();
+    assert_ne!(other_account.shared_quota.key, key);
+    assert!(other_account.shared_quota.remaining().is_none());
+}
+
+// A migrated account receipt is the authoritative deadline copy; the legacy
+// receipt is a spent migration source that nothing deletes.
+#[test]
+fn forkguard_rate_limit_corrupt_legacy_receipt_yields_to_live_account_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = format!("account-{}", uuid::Uuid::new_v4().simple());
+    let legacy = format!("legacy-{}", uuid::Uuid::new_v4().simple());
+    let key_receipt = directory.path().join(format!("{key}.json"));
+    let legacy_receipt = directory.path().join(format!("{legacy}.json"));
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+    std::fs::write(&key_receipt, serde_json::to_vec(&deadline).unwrap()).unwrap();
+    std::fs::write(&legacy_receipt, b"damaged legacy fixture").unwrap();
+    // Dispatch and the pre-refresh migration must not wedge on the spent
+    // legacy file while the account receipt holds an active deadline.
+    assert_eq!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, Some(&legacy), None).unwrap(),
+        Some(deadline),
+    );
+    assert_eq!(
+        std::fs::read(&legacy_receipt).unwrap(),
+        b"damaged legacy fixture"
+    );
+    // Without an active account deadline the corrupt legacy receipt still
+    // fails loudly so storage repair stays actionable.
+    let expired = chrono::Utc::now() - chrono::Duration::hours(1);
+    std::fs::write(&key_receipt, serde_json::to_vec(&expired).unwrap()).unwrap();
+    assert!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, Some(&legacy), None).is_err()
+    );
+    std::fs::remove_file(&key_receipt).unwrap();
+    assert!(
+        reconcile_codex_recovery_deadline(directory.path(), &key, Some(&legacy), None).is_err()
+    );
+}
+
+#[derive(Debug)]
+struct ScopeGateNoPolicy;
+
+impl crate::config::ModelHttpPolicy for ScopeGateNoPolicy {
+    fn configure(
+        &self,
+        builder: reqwest::ClientBuilder,
+        _base_url: &str,
+    ) -> anyhow::Result<reqwest::ClientBuilder> {
+        Ok(builder)
+    }
+}
+
+// The pre-refresh migration only runs for an owned, official-issuer,
+// header-representable bearer without a host HTTP policy. Every other gate
+// keeps the saved files untouched at the refresh boundary.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn forkguard_rate_limit_pre_refresh_migration_respects_scope_gates() {
+    let _env = crate::test_support::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set(
+        "CODEWHALE_HOME",
+        home.path().canonicalize().unwrap(),
+    );
+    let _access = crate::test_support::EnvVarGuard::remove("OPENAI_CODEX_ACCESS_TOKEN");
+    let _legacy_access = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
+    let storage = home.path().join("rate-limit-recovery");
+    std::fs::create_dir(&storage).unwrap();
+    let endpoint = crate::config::DEFAULT_OPENAI_CODEX_BASE_URL;
+    let official_issuer = crate::oauth::CHATGPT_OAUTH_ISSUER;
+    let client_id = crate::oauth::CHATGPT_OAUTH_CLIENT_ID;
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+
+    for (label, issuer, http_policy, old_token) in [
+        (
+            "alternate issuer",
+            "https://issuer.example.invalid/oauth",
+            false,
+            "old-access-fixture",
+        ),
+        (
+            "model http policy",
+            official_issuer,
+            true,
+            "old-access-fixture",
+        ),
+        (
+            "unusable bearer",
+            official_issuer,
+            false,
+            "old\naccess-fixture",
+        ),
+    ] {
+        let account = uuid::Uuid::new_v4().simple().to_string();
+        let generation = format!("chatgpt-auth-{account}.json");
+        let mut config = Config {
+            provider: Some(ApiProvider::OpenaiCodex.as_str().to_owned()),
+            rate_limit_recovery_dir: Some(storage.clone()),
+            ..Config::default()
+        };
+        if http_policy {
+            config.model_http_policy = Some(std::sync::Arc::new(ScopeGateNoPolicy));
+        }
+        config.mark_codewhale_owned_chatgpt_oauth(generation.clone());
+        config
+            .provider_config_for_mut(ApiProvider::OpenaiCodex)
+            .base_url = Some(endpoint.to_owned());
+        let scope = format!("{issuer}::{client_id}");
+        let stale = json!({(&scope): {
+            "access_token": old_token,
+            "refresh_token": "old-refresh-fixture",
+            "expires_at": "2000-01-01T00:00:00Z",
+            "account_id": account,
+            "oidc_issuer": issuer,
+            "oidc_client_id": client_id,
+        }});
+        codewhale_config::with_xai_oauth_lifecycle_lock(|store| {
+            store.write(&generation, &serde_json::to_vec(&stale)?, false)
+        })
+        .unwrap();
+
+        // A live legacy deadline exists for the variants that can still
+        // locate their bearer; an unusable bearer never had a dispatch scope.
+        let legacy_receipt = if old_token.contains('\n') {
+            None
+        } else {
+            let headers = build_default_headers(
+                old_token,
+                &config.http_headers(),
+                ApiProvider::OpenaiCodex,
+                endpoint,
+                WireFormat::Responses,
+                false,
+            )
+            .unwrap();
+            // The migration source is the legacy credential key (`.1`); the
+            // account key (`.0`) must stay absent until a gate allows the copy.
+            let (_, legacy_key) =
+                recovery_scope_keys(endpoint, &headers, Some(&account), true).unwrap();
+            let legacy_receipt = storage.join(format!("{}.json", legacy_key.unwrap()));
+            std::fs::write(&legacy_receipt, serde_json::to_vec(&deadline).unwrap()).unwrap();
+            Some(legacy_receipt)
+        };
+        let before_files: std::collections::BTreeSet<std::path::PathBuf> =
+            std::fs::read_dir(&storage)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+        let fixture_label = label.to_owned();
+        let fixture_storage = storage.clone();
+        let new_token = "refreshed-access-fixture";
+        let client = crate::oauth::with_test_oauth_form(
+            move |url, form| {
+                assert_eq!(url, format!("{issuer}/oauth/token"));
+                assert!(form.contains(&("grant_type", "refresh_token")));
+                assert!(form.contains(&("refresh_token", "old-refresh-fixture")));
+                let now_files: std::collections::BTreeSet<std::path::PathBuf> =
+                    std::fs::read_dir(&fixture_storage)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .collect();
+                assert_eq!(
+                    now_files, before_files,
+                    "{fixture_label}: pre-refresh migration ran despite its scope gate"
+                );
+                Ok((200, json!({"access_token":new_token,"refresh_token":"next-refresh-fixture","expires_in":3600}).to_string()))
+            },
+            || DeepSeekClient::new(&config),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client.api_key, new_token,
+            "{label}: client did not use the refreshed fixture bearer"
+        );
+        if let Some(legacy_receipt) = legacy_receipt {
+            // The gate keeps the credential-bound scope: no continuity across
+            // the rotation and the legacy file stays exactly as written.
+            assert!(!client.shared_quota.account_scoped, "{label}");
+            assert_eq!(
+                std::fs::read(&legacy_receipt).unwrap(),
+                serde_json::to_vec(&deadline).unwrap()
+            );
+        } else {
+            // The unusable bearer still rotates into an account scope for the
+            // refreshed bearer; its lost legacy scope is disclosed upstream.
+            assert!(client.shared_quota.account_scoped, "{label}");
+        }
+        assert_eq!(
+            client.provider_quota_pause_remaining().await.unwrap(),
+            None,
+            "{label}: gated migration must not restore the legacy deadline"
+        );
+    }
+}
+
 // Credential environment is process-wide; keep this fixture on one runtime.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "current_thread")]
@@ -53,9 +513,9 @@ async fn forkguard_recovery_locator_matches_writer_without_changing_saved_state(
     let first_touch = *first.shared_quota.last_used.lock().unwrap();
     let second_touch = *second.shared_quota.last_used.lock().unwrap();
     let second_deadline = *second.shared_quota.pause.lock().unwrap();
-    assert_eq!(recovery_receipt_location(&config).unwrap(), first_path);
+    assert_eq!(recovery_receipt_location(&config).unwrap().0, first_path);
     assert_eq!(
-        recovery_receipt_location(&other_config).unwrap(),
+        recovery_receipt_location(&other_config).unwrap().0,
         second_path
     );
     assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes);
@@ -76,7 +536,8 @@ async fn forkguard_recovery_locator_matches_writer_without_changing_saved_state(
     let _account =
         crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCOUNT_ID", "locator-codex-account-a");
     let account_a = DeepSeekClient::new(&codex).unwrap();
-    let path_a = recovery_receipt_location(&codex).unwrap();
+    let (path_a, legacy_a) = recovery_receipt_location(&codex).unwrap();
+    assert_eq!(legacy_a, None);
     assert_eq!(
         path_a.file_stem().unwrap().to_str().unwrap(),
         account_a.shared_quota.key
@@ -84,7 +545,8 @@ async fn forkguard_recovery_locator_matches_writer_without_changing_saved_state(
     let _account_b =
         crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCOUNT_ID", "locator-codex-account-b");
     let account_b = DeepSeekClient::new(&codex).unwrap();
-    let path_b = recovery_receipt_location(&codex).unwrap();
+    let (path_b, legacy_b) = recovery_receipt_location(&codex).unwrap();
+    assert_eq!(legacy_b, None);
     assert_eq!(
         path_b.file_stem().unwrap().to_str().unwrap(),
         account_b.shared_quota.key
@@ -528,7 +990,13 @@ fn forkguard_rate_limit_identity_uses_effective_accounts_and_normalized_headers(
 async fn forkguard_rate_limit_restores_default_capacity_and_durable_deadlines() {
     let directory = tempfile::tempdir().unwrap();
     let key = uuid::Uuid::new_v4().to_string();
-    let quota = shared_quota(key.clone(), Some(16), Some(directory.path().to_owned())).unwrap();
+    let quota = shared_quota(
+        key.clone(),
+        Some(16),
+        Some(directory.path().to_owned()),
+        false,
+    )
+    .unwrap();
     quota.initialize().await.unwrap();
     quota.refused().await;
     assert_eq!(quota.concurrency.as_ref().unwrap().gate.capacity(), 8);
@@ -549,7 +1017,13 @@ async fn forkguard_rate_limit_restores_default_capacity_and_durable_deadlines() 
     quota.persist().await.unwrap();
     drop(quota);
     forget_quota_process_state_for_restart(&key);
-    let restored = shared_quota(key.clone(), Some(16), Some(directory.path().to_owned())).unwrap();
+    let restored = shared_quota(
+        key.clone(),
+        Some(16),
+        Some(directory.path().to_owned()),
+        false,
+    )
+    .unwrap();
     restored.initialize().await.unwrap();
     assert!(restored.remaining().unwrap() > Duration::from_secs(3595));
     drop(restored);
@@ -560,7 +1034,13 @@ async fn forkguard_rate_limit_restores_default_capacity_and_durable_deadlines() 
     )
     .await
     .unwrap();
-    let corrupt = shared_quota(key.clone(), Some(16), Some(directory.path().to_owned())).unwrap();
+    let corrupt = shared_quota(
+        key.clone(),
+        Some(16),
+        Some(directory.path().to_owned()),
+        false,
+    )
+    .unwrap();
     assert!(corrupt.initialize().await.is_err());
     // Repairing the receipt permits the next manual call; a failed load is not cached forever.
     tokio::fs::write(
@@ -576,6 +1056,7 @@ async fn forkguard_rate_limit_restores_default_capacity_and_durable_deadlines() 
         uuid::Uuid::new_v4().to_string(),
         Some(1),
         Some(blocked_directory.path().to_owned()),
+        false,
     )
     .unwrap();
     blocked.pause(Duration::from_secs(3600));
@@ -587,7 +1068,7 @@ async fn forkguard_rate_limit_restores_default_capacity_and_durable_deadlines() 
 async fn forkguard_rate_limit_keeps_extreme_deadline_across_storage_reload() {
     let directory = tempfile::tempdir().unwrap();
     let key = uuid::Uuid::new_v4().to_string();
-    let quota = shared_quota(key.clone(), None, Some(directory.path().to_owned())).unwrap();
+    let quota = shared_quota(key.clone(), None, Some(directory.path().to_owned()), false).unwrap();
     quota.initialize().await.unwrap();
     quota.pause(Duration::from_secs(u64::MAX));
     quota.persist().await.unwrap();
@@ -601,7 +1082,8 @@ async fn forkguard_rate_limit_keeps_extreme_deadline_across_storage_reload() {
     drop(quota);
     forget_quota_process_state_for_restart(&key);
 
-    let restored = shared_quota(key.clone(), None, Some(directory.path().to_owned())).unwrap();
+    let restored =
+        shared_quota(key.clone(), None, Some(directory.path().to_owned()), false).unwrap();
     restored.initialize().await.unwrap();
     let restored_deadline = *restored.pause.lock().unwrap();
     let near_maximum = chrono::DateTime::<chrono::Utc>::MAX_UTC - chrono::Duration::seconds(5);
@@ -663,6 +1145,7 @@ async fn forkguard_rate_limit_stalled_error_body_preserves_the_retry_after() {
         uuid::Uuid::new_v4().to_string(),
         None,
         Some(state.path().to_owned()),
+        false,
     )
     .unwrap();
     client.retry.rate_limit.recovery_budget_secs = 1;
@@ -1034,6 +1517,7 @@ async fn forkguard_rate_limit_recovery_expires_while_queued_for_a_provider_slot(
         uuid::Uuid::new_v4().to_string(),
         Some(1),
         Some(state.path().to_owned()),
+        false,
     )
     .unwrap();
     client.shared_quota = quota.clone();
@@ -1090,7 +1574,7 @@ async fn forkguard_rate_limit_rechecks_cooldown_after_admission_queues() {
             ..Default::default()
         })
         .unwrap();
-        let quota = shared_quota(uuid::Uuid::new_v4().to_string(), Some(1), None).unwrap();
+        let quota = shared_quota(uuid::Uuid::new_v4().to_string(), Some(1), None, false).unwrap();
         client.shared_quota = quota.clone();
         client.request_concurrency = quota.concurrency.clone();
         client.rate_limiter = quota.limiter.clone();
@@ -1163,9 +1647,9 @@ async fn forkguard_rate_limit_rechecks_cooldown_after_admission_queues() {
 #[tokio::test]
 async fn forkguard_rate_limit_scope_admission_and_leases() {
     let key = uuid::Uuid::new_v4().to_string();
-    let first = shared_quota(key.clone(), Some(4), None).unwrap();
-    let second = shared_quota(key, Some(2), None).unwrap();
-    let other = shared_quota(uuid::Uuid::new_v4().to_string(), Some(4), None).unwrap();
+    let first = shared_quota(key.clone(), Some(4), None, false).unwrap();
+    let second = shared_quota(key, Some(2), None, false).unwrap();
+    let other = shared_quota(uuid::Uuid::new_v4().to_string(), Some(4), None, false).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert!(!Arc::ptr_eq(&first, &other));
     first.pause(Duration::from_secs(3600));
@@ -1351,12 +1835,17 @@ async fn forkguard_rate_limit_auxiliary_apis_publish_distinct_runtime_identities
 // Simulate a process boundary without bypassing the production file reader.
 fn forget_quota_process_state_for_restart(key: &str) {
     let mut registry = quota_registry().lock().unwrap();
-    assert_eq!(
-        Arc::strong_count(registry.get(key).unwrap()),
-        1,
-        "no live client may be forgotten"
-    );
-    registry.remove(key);
+    registry.retain(|(scope, _), quota| {
+        if scope != key {
+            return true;
+        }
+        assert_eq!(
+            Arc::strong_count(quota),
+            1,
+            "no live client may be forgotten"
+        );
+        false
+    });
 }
 
 #[tokio::test]
@@ -1366,12 +1855,12 @@ async fn forkguard_rate_limit_episode_survives_last_auxiliary_client_drop() {
         max_attempts: 2,
         ..Default::default()
     };
-    let first = shared_quota(key.clone(), Some(16), None).unwrap();
+    let first = shared_quota(key.clone(), Some(16), None, false).unwrap();
     first.refused().await;
     assert!(first.admit_recovery(&policy).is_none());
     assert!(first.admit_recovery(&policy).is_some());
     drop(first);
-    let next = shared_quota(key, Some(16), None).unwrap();
+    let next = shared_quota(key, Some(16), None, false).unwrap();
     assert!(
         next.admit_recovery(&policy).is_some(),
         "client turnover cannot reset the process recovery episode"
@@ -1382,7 +1871,7 @@ async fn forkguard_rate_limit_episode_survives_last_auxiliary_client_drop() {
         next.admit_recovery(&policy).is_none(),
         "a real success ends the shared refusal episode"
     );
-    let isolated = shared_quota(uuid::Uuid::new_v4().to_string(), Some(16), None).unwrap();
+    let isolated = shared_quota(uuid::Uuid::new_v4().to_string(), Some(16), None, false).unwrap();
     assert_eq!(isolated.concurrency.as_ref().unwrap().gate.capacity(), 16);
 }
 

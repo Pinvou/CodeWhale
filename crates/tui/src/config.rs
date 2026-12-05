@@ -12143,9 +12143,16 @@ impl Config {
     /// must come from the same secure file handle; opening the external JSON a
     /// second time could pair identities across an atomic owner refresh or a
     /// hostile path swap.
-    pub(crate) fn codex_credentials(&self) -> Result<crate::oauth::CodexCredentials> {
+    /// The second value identifies the trusted account scope sources: the
+    /// official owned issuer or the explicitly consented Codex CLI store.
+    pub(crate) fn codex_credentials(
+        &self,
+        before_refresh: impl FnOnce(&crate::oauth::OwnedOAuthCredentials) -> Result<()>,
+    ) -> Result<(crate::oauth::CodexCredentials, bool)> {
         if let Some(credentials) = crate::oauth::credentials_from_env() {
-            return Ok(credentials);
+            // The independently configured account ID does not prove that an
+            // environment token belongs to that account after it changes.
+            return Ok((credentials, false));
         }
         anyhow::ensure!(
             self.api_provider() == ApiProvider::OpenaiCodex
@@ -12154,11 +12161,15 @@ impl Config {
         );
         if crate::oauth::credentials_valid(crate::oauth::OAuthProvider::Chatgpt, self) {
             let owned =
-                crate::oauth::get_owned_credentials(crate::oauth::OAuthProvider::Chatgpt, self)?;
-            return Ok(crate::oauth::CodexCredentials {
-                access_token: owned.access_token,
-                account_id: owned.account_id,
-            });
+                crate::oauth::get_owned_codex_credentials_before_refresh(self, before_refresh)?;
+            let official = owned.uses_official_codex_issuer();
+            return Ok((
+                crate::oauth::CodexCredentials {
+                    access_token: owned.access_token,
+                    account_id: owned.account_id,
+                },
+                official,
+            ));
         }
         let path = crate::oauth::auth_file_path();
         let grant = self.external_credential_read_grant(
@@ -12166,7 +12177,7 @@ impl Config {
             codewhale_config::ExternalCredentialSource::CodexCli,
             &path,
         )?;
-        crate::oauth::get_credentials(&grant)
+        Ok((crate::oauth::get_credentials(&grant)?, true))
     }
 
     /// ChatGPT account id for the already-selected Codex route. Environment
@@ -12174,9 +12185,9 @@ impl Config {
     /// exact provider/source/path consent tuple is valid.
     #[cfg(test)]
     pub(crate) fn codex_account_id(&self) -> Option<String> {
-        self.codex_credentials()
+        self.codex_credentials(|_| Ok(()))
             .ok()
-            .and_then(|credentials| credentials.account_id)
+            .and_then(|(credentials, _)| credentials.account_id)
     }
 }
 
