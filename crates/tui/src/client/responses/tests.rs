@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use codewhale_config::provider::WireFormat;
 use futures_util::StreamExt;
 
 use crate::config::{Config, ProviderConfig, ProvidersConfig, RetryConfig};
@@ -12,15 +13,6 @@ use crate::models::Role;
 use crate::models::SystemPrompt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-/// The catalog Codex endpoint: `provider_base_url_is_official` matches the
-/// exact URL, so this literal pins the official side of the fingerprint-less
-/// replay arm (the config crate keeps the constant crate-private).
-const OFFICIAL_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
-
-/// Placeholder endpoint for body-builder tests that do not exercise the
-/// fingerprint-less replay arm — its officialness only matters there.
-const BODY_TEST_BASE_URL: &str = "https://relay.example.test/v1";
 
 #[derive(Clone)]
 struct RetryThenSuccess {
@@ -605,7 +597,6 @@ fn concentrate_responses_body_sends_only_documented_fields() {
         ApiProvider::Concentrate,
         ApiProvider::Concentrate.as_str(),
         "fp-concentrate-endpoint",
-        BODY_TEST_BASE_URL,
     );
     let documented = [
         "model",
@@ -660,7 +651,6 @@ fn concentrate_responses_body_sends_only_documented_fields() {
         ApiProvider::Openai,
         ApiProvider::Openai.as_str(),
         "fp-generic-endpoint",
-        BODY_TEST_BASE_URL,
     );
     assert!(
         generic.get("store").is_some()
@@ -695,7 +685,6 @@ fn deepseek_flash_responses_body_uses_stateless_0731_contract() {
         ApiProvider::Deepseek,
         ApiProvider::Deepseek.as_str(),
         "fp-deepseek-endpoint",
-        BODY_TEST_BASE_URL,
     );
 
     assert_eq!(body["model"], "deepseek-v4-flash");
@@ -734,7 +723,6 @@ fn codex_responses_body_omits_the_output_cap_the_backend_rejects() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        OFFICIAL_CODEX_BASE_URL,
     );
     assert!(
         codex.get("max_output_tokens").is_none(),
@@ -750,7 +738,6 @@ fn codex_responses_body_omits_the_output_cap_the_backend_rejects() {
         ApiProvider::Deepseek,
         ApiProvider::Deepseek.as_str(),
         "fp-deepseek-endpoint",
-        BODY_TEST_BASE_URL,
     );
     assert_eq!(deepseek["max_output_tokens"], json!(4_096));
 }
@@ -795,7 +782,6 @@ fn codex_replays_only_exact_model_opaque_reasoning_state() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         ENDPOINT_FP,
-        OFFICIAL_CODEX_BASE_URL,
     );
     let exact_wire = exact.to_string();
     assert!(!exact_wire.contains(SENTINEL), "{exact}");
@@ -820,7 +806,6 @@ fn codex_replays_only_exact_model_opaque_reasoning_state() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         ENDPOINT_FP,
-        OFFICIAL_CODEX_BASE_URL,
     );
     assert!(!switched_model.to_string().contains(SENTINEL));
     assert!(
@@ -836,7 +821,6 @@ fn codex_replays_only_exact_model_opaque_reasoning_state() {
         ApiProvider::Deepseek,
         ApiProvider::Deepseek.as_str(),
         ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     let switched_wire = switched_provider.to_string();
     assert!(!switched_wire.contains(SENTINEL), "{switched_provider}");
@@ -904,7 +888,6 @@ fn codex_chain_drops_tool_calls_whose_reasoning_is_not_replayable() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        BODY_TEST_BASE_URL,
     );
     let input = body["input"].as_array().expect("input items");
     assert!(
@@ -944,7 +927,6 @@ fn codex_drops_orphaned_reasoning_items_without_a_following_output() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        BODY_TEST_BASE_URL,
     );
     let input = body["input"].as_array().expect("input items");
     assert!(
@@ -1004,11 +986,12 @@ async fn codex_stream_captures_encrypted_reasoning_as_opaque_state() {
     assert_eq!(state.model, "gpt-5.5");
     assert_eq!(state.id.as_deref(), Some("rs_1"));
     assert_eq!(state.encrypted_content, "enc_state");
-    assert_eq!(
-        state.endpoint,
-        Some(codewhale_config::catalog::base_url_fingerprint(
-            &client.base_url
-        )),
+    assert!(
+        client
+            .reasoning_scope
+            .as_ref()
+            .unwrap()
+            .verifies_item(&state),
         "the captured state is bound to the capturing endpoint"
     );
 }
@@ -1389,7 +1372,6 @@ fn responses_input_includes_user_role_tool_results() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        OFFICIAL_CODEX_BASE_URL,
     );
 
     assert_eq!(input[0]["type"], "reasoning");
@@ -1423,7 +1405,6 @@ fn responses_include_and_store_stay_in_lockstep_with_the_capture_set() {
             provider,
             provider.as_str(),
             "fp-lockstep-endpoint",
-            BODY_TEST_BASE_URL,
         );
         assert_eq!(
             body.get("include").is_some(),
@@ -1491,7 +1472,6 @@ fn concentrate_route_keeps_tool_chains() {
         ApiProvider::Concentrate,
         ApiProvider::Concentrate.as_str(),
         "fp-concentrate-endpoint",
-        BODY_TEST_BASE_URL,
     );
     let types: Vec<&str> = input
         .iter()
@@ -1572,7 +1552,6 @@ fn custom_provider_replay_scopes_to_the_exact_identity() {
         ApiProvider::Custom,
         GATEWAY_A,
         GATEWAY_A_FP,
-        BODY_TEST_BASE_URL,
     );
     let same_types: Vec<&str> = same
         .iter()
@@ -1592,7 +1571,6 @@ fn custom_provider_replay_scopes_to_the_exact_identity() {
         ApiProvider::Custom,
         GATEWAY_A,
         "fp-gateway-b-endpoint",
-        BODY_TEST_BASE_URL,
     );
     let switched_types: Vec<&str> = switched
         .iter()
@@ -1638,7 +1616,6 @@ fn responses_input_encodes_tool_call_names() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        OFFICIAL_CODEX_BASE_URL,
     );
 
     assert_eq!(input[0]["type"], "reasoning");
@@ -1772,7 +1749,6 @@ fn user_image_becomes_an_input_image_item() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        OFFICIAL_CODEX_BASE_URL,
     );
 
     let user = items
@@ -1833,7 +1809,6 @@ fn tool_result_image_becomes_native_function_output_content() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        OFFICIAL_CODEX_BASE_URL,
     );
     let output = items
         .iter()
@@ -1877,7 +1852,6 @@ fn responses_input_keeps_system_role_history_messages() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        OFFICIAL_CODEX_BASE_URL,
     );
 
     let system = items
@@ -1964,11 +1938,12 @@ async fn forkguard_custom_responses_stream_captures_encrypted_reasoning_as_opaqu
         state.model, "gpt-5.5",
         "the captured wire model is the replay gate's other key"
     );
-    assert_eq!(
-        state.endpoint,
-        Some(codewhale_config::catalog::base_url_fingerprint(
-            &client.base_url
-        )),
+    assert!(
+        client
+            .reasoning_scope
+            .as_ref()
+            .unwrap()
+            .verifies_item(&state),
         "the captured state is bound to the minting table's endpoint"
     );
 }
@@ -2152,7 +2127,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         MINTING_TABLE,
         MINTING_ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     let exact_wire = exact.to_string();
     assert!(!exact_wire.contains(SENTINEL), "{exact}");
@@ -2172,7 +2146,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         MINTING_TABLE,
         "fp-new-endpoint-after-base-url-edit",
-        BODY_TEST_BASE_URL,
     );
     assert!(
         !switched_endpoint.to_string().contains("enc_custom_payload"),
@@ -2212,7 +2185,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         MINTING_TABLE,
         MINTING_ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     let legacy_wire = legacy_state.to_string();
     assert!(!legacy_wire.contains(SENTINEL), "{legacy_state}");
@@ -2249,7 +2221,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         "custom",
         MINTING_ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     assert!(
         !legacy_root.to_string().contains("enc_legacy_root_payload"),
@@ -2277,7 +2248,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         "custom/other_relay",
         MINTING_ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     let switched_table_wire = switched_table.to_string();
     assert!(!switched_table_wire.contains(SENTINEL));
@@ -2315,7 +2285,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         MINTING_TABLE,
         MINTING_ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     let codex_state_wire = codex_state_on_custom.to_string();
     assert!(!codex_state_wire.contains(SENTINEL));
@@ -2330,7 +2299,6 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
         ApiProvider::Custom,
         MINTING_TABLE,
         MINTING_ENDPOINT_FP,
-        BODY_TEST_BASE_URL,
     );
     assert!(!switched_model.to_string().contains(SENTINEL));
     assert!(
@@ -2342,13 +2310,9 @@ fn forkguard_custom_responses_replays_only_exact_model_opaque_reasoning_state() 
     );
 }
 
-/// The legacy migration is fail-closed wherever the endpoint can move. A
-/// fingerprint-less state from a built-in provider keeps replaying only on
-/// that provider's official endpoint — the one origin the gate vouches for
-/// without a fingerprint — so pre-upgrade sessions on the official route
-/// keep their reasoning continuity.
+/// An official endpoint still needs an authorization binding.
 #[test]
-fn forkguard_fixed_endpoint_legacy_state_without_fingerprint_keeps_replaying() {
+fn forkguard_fixed_endpoint_legacy_state_without_scope_fails_closed() {
     const SENTINEL: &str = "readable private reasoning must not be replayed";
     const ENDPOINT_FP: &str = "fp-codex-endpoint";
     let mut request = minimal_responses_request();
@@ -2385,28 +2349,15 @@ fn forkguard_fixed_endpoint_legacy_state_without_fingerprint_keeps_replaying() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         ENDPOINT_FP,
-        OFFICIAL_CODEX_BASE_URL,
     );
-    assert_eq!(
-        body.pointer("/input/0/type"),
-        Some(&json!("reasoning")),
-        "fingerprint-less fixed-endpoint state must keep replaying: {body}"
-    );
-    assert_eq!(
-        body.pointer("/input/0/encrypted_content"),
-        Some(&json!("enc_legacy_codex_payload"))
-    );
+    assert!(!body.to_string().contains("enc_legacy_codex_payload"));
+    assert!(!body.to_string().contains(SENTINEL));
+    assert!(body.to_string().contains("Done."));
 }
 
-/// The carve-out above must not extend to a re-pointed built-in: config and
-/// env can move a built-in provider's base URL while its tag stays put
-/// (`OPENAI_CODEX_BASE_URL`, a root/base_url override, a CLI flag), so a
-/// fingerprint-less state carries no proof it came from the new endpoint.
-/// The same tag that keeps replaying on the official route must fail closed
-/// the moment the client points elsewhere — same rule, same direction as the
-/// Custom fail-closed arm above.
+/// The previous URL-only format cannot establish the authorization binding.
 #[test]
-fn forkguard_repointed_builtin_legacy_state_without_fingerprint_fails_closed() {
+fn forkguard_builtin_legacy_url_only_fingerprint_fails_closed() {
     const SENTINEL: &str = "readable private reasoning must not be replayed";
     let mut request = minimal_responses_request();
     request.messages.insert(
@@ -2423,7 +2374,9 @@ fn forkguard_repointed_builtin_legacy_state_without_fingerprint_fails_closed() {
                         model: request.model.clone(),
                         id: Some("rs_legacy_codex".to_string()),
                         encrypted_content: "enc_legacy_codex_payload".to_string(),
-                        endpoint: None,
+                        endpoint: Some(codewhale_config::catalog::base_url_fingerprint(
+                            "https://chatgpt.com/backend-api",
+                        )),
                     }),
                     redacted_data: None,
                     reasoning_details: None,
@@ -2442,11 +2395,10 @@ fn forkguard_repointed_builtin_legacy_state_without_fingerprint_fails_closed() {
         ApiProvider::OpenaiCodex,
         ApiProvider::OpenaiCodex.as_str(),
         "fp-codex-endpoint",
-        "https://proxy.example.test/backend-api",
     );
     assert!(
         !body.to_string().contains("enc_legacy_codex_payload"),
-        "a fingerprint-less built-in state must not replay onto a re-pointed endpoint: {body}"
+        "a URL-only fingerprint cannot authorize replay: {body}"
     );
     assert!(
         body.get("input")
@@ -2500,7 +2452,6 @@ fn forkguard_replay_never_rides_a_route_that_omits_the_include() {
         ApiProvider::Concentrate,
         ApiProvider::Concentrate.as_str(),
         "fp-concentrate-endpoint",
-        BODY_TEST_BASE_URL,
     );
     assert!(
         !body.to_string().contains("enc_concentrate_payload"),
@@ -2606,7 +2557,7 @@ async fn forkguard_custom_responses_captured_state_replays_on_the_next_turn() {
         },
     );
     let prepared = client
-        .prepare_outbound_request(follow_up, true)
+        .prepare_outbound_request(follow_up.clone(), true)
         .expect("second request prepares");
     let second = &prepared.body;
     assert_eq!(
@@ -2622,6 +2573,542 @@ async fn forkguard_custom_responses_captured_state_replays_on_the_next_turn() {
     assert_eq!(
         second.pointer("/input/0/id"),
         Some(&serde_json::json!("rs_custom"))
+    );
+
+    let original_url = format!("{}/v1", server.uri());
+    for (url, key) in [
+        (
+            format!("{original_url}?tenant=fixture-b"),
+            "custom-responses-key",
+        ),
+        (original_url, "replacement-fixture-key"),
+    ] {
+        let config = crate::test_support::custom_named_table_config(
+            "pinvou_responses",
+            Some("responses"),
+            &url,
+            key,
+            "gpt-6-sol",
+        );
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::Custom,
+            Some("gpt-6-sol"),
+        )
+        .expect("same table resolves with updated authorization context");
+        let changed = DeepSeekClient::from_candidate(&route.config, &route.candidate)
+            .expect("new scoped client builds");
+        let prepared = changed
+            .prepare_outbound_request(follow_up.clone(), true)
+            .unwrap();
+        let body = prepared.body.to_string();
+        assert!(
+            !body.contains("enc_custom_state"),
+            "opaque reasoning crossed its route binding"
+        );
+        assert!(
+            body.contains("Done."),
+            "plain conversation history remains usable"
+        );
+    }
+
+    #[derive(Debug)]
+    struct HostPolicy(Option<&'static [u8]>);
+
+    impl crate::config::ModelHttpPolicy for HostPolicy {
+        fn configure(
+            &self,
+            builder: reqwest::ClientBuilder,
+            _base_url: &str,
+        ) -> anyhow::Result<reqwest::ClientBuilder> {
+            Ok(
+                builder.default_headers(reqwest::header::HeaderMap::from_iter([(
+                    reqwest::header::AUTHORIZATION,
+                    reqwest::header::HeaderValue::from_static("Bearer host-fixture"),
+                )])),
+            )
+        }
+
+        fn responses_replay_scope(&self, _base_url: &str) -> Option<Vec<u8>> {
+            self.0.map(<[u8]>::to_vec)
+        }
+    }
+    let mut host_config = config;
+    host_config.model_http_policy = Some(Arc::new(HostPolicy(None)));
+    let host_route = crate::route_runtime::resolve_runtime_route(
+        &host_config,
+        ApiProvider::Custom,
+        Some("gpt-6-sol"),
+    )
+    .unwrap();
+    let host = DeepSeekClient::from_candidate(&host_route.config, &host_route.candidate).unwrap();
+    assert!(host.reasoning_endpoint_fingerprint().is_none());
+    let prepared = host
+        .prepare_outbound_request(follow_up.clone(), true)
+        .unwrap();
+    assert!(!prepared.body.to_string().contains("enc_custom_state"));
+
+    server.verify().await;
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer host-fixture",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let scoped_host = |proof| {
+        let mut config = host_config.clone();
+        config.model_http_policy = Some(Arc::new(HostPolicy(Some(proof))));
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::Custom,
+            Some("gpt-6-sol"),
+        )
+        .unwrap();
+        DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap()
+    };
+    let host = scoped_host(b"host-tenant-a");
+    let mut first = minimal_responses_request();
+    first.model = "gpt-6-sol".to_owned();
+    let first = host.prepare_outbound_request(first, true).unwrap();
+    let mut stream = host.handle_responses_stream(&first).await.unwrap();
+    let mut host_state = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::ContentBlockDelta {
+            delta: Delta::ReasoningStateDelta { state },
+            ..
+        } = event.unwrap()
+        {
+            host_state = Some(state);
+        }
+    }
+    assert!(host_state.is_some());
+    let ContentBlock::Thinking { state, .. } = &mut follow_up.messages[0].content[0] else {
+        panic!("expected captured state in the test request");
+    };
+    *state = host_state;
+    for (proof, expected_replay) in [
+        (b"host-tenant-a".as_slice(), true),
+        (b"host-tenant-b".as_slice(), false),
+    ] {
+        let prepared = scoped_host(proof)
+            .prepare_outbound_request(follow_up.clone(), true)
+            .unwrap();
+        assert_eq!(
+            prepared.body.to_string().contains("enc_custom_state"),
+            expected_replay
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_rejects_a_tool_before_exposing_it_without_continuation_proof() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"read_file\"}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "tool_continuation",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let request = client.prepare_outbound_request(request, true).unwrap();
+    let mut stream = client.handle_responses_stream(&request).await.unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(StreamEvent::MessageStart { .. }))
+    ));
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("Tool call skipped"));
+    let error = error.downcast_ref::<ErrorEnvelope>().unwrap();
+    assert_eq!(error.category, ErrorCategory::Tool);
+    assert_eq!(error.code, "responses_tool_continuation_unverified");
+    assert!(!error.recoverable);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn responses_exposes_a_native_tool_after_its_replayable_response_completes() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\",\"encrypted_content\":\"fixture_reasoning\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+        "{\"id\":\"rs_fixture\",\"encrypted_content\":\"fixture_reasoning\",\"type\":\"reasoning\"},",
+        "{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}",
+        "]}}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "tool_continuation",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let request = client.prepare_outbound_request(request, true).unwrap();
+    let response = client.handle_responses_message(&request).await.unwrap();
+    assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+    assert!(matches!(
+        response.content.as_slice(),
+        [ContentBlock::Thinking { state: Some(_), .. }, ContentBlock::ToolUse { id, input, .. }]
+        if id == "call_fixture|fc_fixture" && input == &json!({"value": 42})
+    ));
+}
+
+/// A route without a replay scope has nothing to verify tool batches
+/// against, so native tool calls must keep streaming live and the turn must
+/// complete — the pre-provenance degradation, not a refusal. `localhost` is
+/// a hostname, not a loopback IP literal, so transport gating leaves this
+/// client scope-less even in test builds.
+#[tokio::test]
+async fn responses_scopeless_route_streams_tool_calls_live_without_verification() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"value\\\"\"}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\":42}\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
+        // No verified reasoning exists on this route, so the completed echo
+        // would fail batch verification — the gate itself must be inert.
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}]}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "tool_continuation_unscoped",
+        Some("responses"),
+        &format!("http://localhost:{}/v1", server.address().port()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    assert!(
+        client.reasoning_endpoint_fingerprint().is_none(),
+        "the localhost fixture route must carry no replay scope"
+    );
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let request = client.prepare_outbound_request(request, true).unwrap();
+    let response = client.handle_responses_message(&request).await.unwrap();
+    assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+    assert!(matches!(
+        response.content.as_slice(),
+        [ContentBlock::Thinking { .. }, ContentBlock::ToolUse { id, input, .. }]
+        if id == "call_fixture|fc_fixture" && input == &json!({"value": 42})
+    ));
+}
+
+/// A scoped route whose gateway redirects a request without replayed items
+/// re-opens on the redirect-following legacy transports. The turn completes,
+/// and the redirected response cannot mint replay provenance.
+#[tokio::test]
+async fn responses_scoped_route_redirects_text_only_turns_to_the_legacy_policy() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Redirected.\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Redirected.\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Redirected.\"}]}]}}\n\n",
+    );
+    let location = format!("{}/v1/responses/stream", server.uri());
+    // The direct open observes the redirect once; the legacy re-open posts
+    // to the original URL again and its redirect policy follows it.
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", location))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses/stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "tool_continuation_redirect",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let request = client.prepare_outbound_request(request, true).unwrap();
+    let mut stream = client.handle_responses_stream(&request).await.unwrap();
+    let mut saw_text = false;
+    let mut saw_state = false;
+    while let Some(event) = stream.next().await {
+        match event.unwrap() {
+            StreamEvent::ContentBlockDelta {
+                delta: Delta::TextDelta { .. },
+                ..
+            } => saw_text = true,
+            StreamEvent::ContentBlockDelta {
+                delta: Delta::ReasoningStateDelta { .. },
+                ..
+            } => saw_state = true,
+            _ => {}
+        }
+    }
+    server.verify().await;
+    assert!(saw_text, "the redirected turn must still complete");
+    assert!(
+        !saw_state,
+        "a redirected response cannot establish replay provenance"
+    );
+}
+
+/// A scoped route carrying replayed reasoning must not follow a redirect:
+/// the encrypted blobs are scoped to the authenticated endpoint, so the
+/// request fails closed instead of riding to the redirect target.
+#[tokio::test]
+async fn responses_scoped_route_fails_closed_when_a_replayed_request_is_redirected() {
+    let server = MockServer::start().await;
+    let location = format!("{}/v1/responses/stream", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", location))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "tool_continuation_redirect",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let scope = client.reasoning_scope.as_ref().unwrap().clone();
+    let mut state = OpaqueReasoningState {
+        provider: client.reasoning_provider_tag(),
+        api: "openai-responses".to_string(),
+        model: "gpt-5.5".to_string(),
+        id: Some("rs_redirect".to_string()),
+        encrypted_content: "enc_redirect_payload".to_string(),
+        endpoint: None,
+    };
+    state.endpoint = scope.sign_item(&state);
+    request.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: None,
+                state: Some(state),
+                redacted_data: None,
+                reasoning_details: None,
+            },
+            // The replayed reasoning needs a following output item — an
+            // orphan reasoning item is dropped by the pairing pass.
+            ContentBlock::ToolUse {
+                id: "call_fixture|fc_fixture".to_string(),
+                name: "fixture_tool".to_string(),
+                input: json!({}),
+                caller: None,
+                thought_signature: None,
+            },
+        ],
+    });
+    let prepared = client.prepare_outbound_request(request, true).unwrap();
+    assert!(
+        prepared.body.to_string().contains("enc_redirect_payload"),
+        "the replayed item must ride the request: {}",
+        prepared.body
+    );
+    let error = match client.handle_responses_stream(&prepared).await {
+        Ok(_) => panic!("a replayed request must not follow a redirect"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("HTTP 307"), "{error}");
+}
+
+/// Gateway translations emit empty message items alongside tool calls. An
+/// item that streamed nothing must not fail an otherwise verifiable tool
+/// turn when its finalized text is empty too.
+#[tokio::test]
+async fn responses_verified_tool_turn_accepts_an_empty_message_item() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\",\"encrypted_content\":\"fixture_reasoning\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+        "{\"id\":\"rs_fixture\",\"encrypted_content\":\"fixture_reasoning\",\"type\":\"reasoning\"},",
+        "{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]},",
+        "{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}",
+        "]}}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "tool_continuation",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let request = client.prepare_outbound_request(request, true).unwrap();
+    let response = client.handle_responses_message(&request).await.unwrap();
+    assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+    assert!(matches!(
+        response.content.as_slice(),
+        [
+            ContentBlock::Thinking { state: Some(_), .. },
+            ContentBlock::Text { .. },
+            ContentBlock::ToolUse { .. }
+        ]
+    ));
+}
+
+/// Native-tool exclusivity follows replay-scope presence, not the provider
+/// predicate alone: a scope-less route keeps the legacy text-marker and REPL
+/// handling because its adapter never verifies tool batches.
+#[tokio::test]
+async fn native_tool_exclusivity_follows_replay_scope_presence() {
+    let _env_lock = crate::test_support::lock_test_env();
+    let scoped_config = crate::test_support::custom_named_table_config(
+        "tool_exclusivity_scoped",
+        Some("responses"),
+        "https://models.example.invalid/v1",
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route = crate::route_runtime::resolve_runtime_route(
+        &scoped_config,
+        ApiProvider::Custom,
+        Some("gpt-5.5"),
+    )
+    .unwrap();
+    let scoped = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    assert!(scoped.reasoning_endpoint_fingerprint().is_some());
+    assert!(
+        crate::core::model_client::ModelClient::prepare_stream_call(
+            &scoped,
+            minimal_responses_request()
+        )
+        .unwrap()
+        .requires_native_tool_calls
+    );
+
+    let unscoped_config = crate::test_support::custom_named_table_config(
+        "tool_exclusivity_unscoped",
+        Some("responses"),
+        "http://localhost:9/v1",
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route = crate::route_runtime::resolve_runtime_route(
+        &unscoped_config,
+        ApiProvider::Custom,
+        Some("gpt-5.5"),
+    )
+    .unwrap();
+    let unscoped = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    assert!(unscoped.reasoning_endpoint_fingerprint().is_none());
+    assert!(
+        !crate::core::model_client::ModelClient::prepare_stream_call(
+            &unscoped,
+            minimal_responses_request()
+        )
+        .unwrap()
+        .requires_native_tool_calls
     );
 }
 

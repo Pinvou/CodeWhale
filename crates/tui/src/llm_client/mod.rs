@@ -55,6 +55,7 @@ pub(crate) struct DeferredStreamPreparationError(pub anyhow::Error);
 pub struct PreparedStreamCall {
     pub request: MessageRequest,
     pub operation_identity: Option<String>,
+    pub(crate) requires_native_tool_calls: bool,
     transport: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -64,6 +65,7 @@ impl PreparedStreamCall {
         Self {
             request,
             operation_identity: None,
+            requires_native_tool_calls: false,
             transport: None,
         }
     }
@@ -76,6 +78,7 @@ impl PreparedStreamCall {
         Self {
             request,
             operation_identity: Some(identity),
+            requires_native_tool_calls: false,
             transport: Some(Arc::new(payload)),
         }
     }

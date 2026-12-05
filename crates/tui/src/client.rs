@@ -267,6 +267,9 @@ pub struct DeepSeekClient {
     // In-memory only: includes frozen auth/context headers without exposing
     // their values in receipts, logs, prompts, or persisted session state.
     operation_route_identity: String,
+    // The HMAC context is large and clients travel inline with resolved routes.
+    reasoning_scope: Option<Box<reasoning_scope::ReplayScope>>,
+    reasoning_http_clients: Option<(reqwest::Client, reqwest::Client)>,
     api_key: String,
     /// Exact configured credential values removed from model-bound tool
     /// results. Structural redaction handles config/JSON assignments, while
@@ -330,6 +333,7 @@ struct PreparedOperationStream {
     wire_format: WireFormat,
     auth_disabled: bool,
     path_suffix: Option<String>,
+    reasoning_scope_tag: Option<String>,
     prepared: PreparedOutboundRequest,
 }
 
@@ -1010,6 +1014,8 @@ impl Clone for DeepSeekClient {
             operation_id: self.operation_id,
             operation_recovery: self.operation_recovery.clone(),
             operation_route_identity: self.operation_route_identity.clone(),
+            reasoning_scope: self.reasoning_scope.clone(),
+            reasoning_http_clients: self.reasoning_http_clients.clone(),
             api_key: self.api_key.clone(),
             model_bound_secret_values: Arc::clone(&self.model_bound_secret_values),
             base_url: self.base_url.clone(),
@@ -1923,6 +1929,34 @@ impl DeepSeekClient {
             codex_account_id.as_deref(),
             trusted_codex_account_scope(trusted_codex_account, config),
         )?;
+        let reasoning_scope = if wire_format == WireFormat::Responses
+            && responses::responses_route_sends_encrypted_reasoning_include(api_provider)
+            && reasoning_scope::has_authenticated_transport(&base_url)
+        {
+            let host_scope = match config.model_http_policy.as_ref() {
+                None => Some(None),
+                Some(policy) => policy
+                    .responses_replay_scope(&base_url)
+                    .filter(|proof| !proof.is_empty())
+                    .map(Some),
+            };
+            host_scope.and_then(|proof| {
+                match reasoning_scope::for_route(
+                    &base_url,
+                    &effective_headers,
+                    codex_account_id.as_deref(),
+                    proof.as_deref(),
+                ) {
+                    Ok(scope) => Some(scope),
+                    Err(_) => {
+                        tracing::warn!("Responses replay unavailable because its private local key could not be established");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
         let account_scoped = legacy_quota_key.is_some();
         let storage = if account_scoped {
             recovery_directory()
@@ -1971,7 +2005,7 @@ impl DeepSeekClient {
             ));
         }
 
-        let build_client = |force_http1| -> Result<reqwest::Client> {
+        let build_client = |force_http1, direct_responses| -> Result<reqwest::Client> {
             let builder = Self::build_http_builder_with_auth_mode(
                 &api_key,
                 &http_headers,
@@ -1987,6 +2021,13 @@ impl DeepSeekClient {
                 })?,
                 None => builder,
             };
+            // Redirected Responses can change the actual endpoint, tenant or
+            // authentication. A bound client must send directly to its route.
+            let builder = if direct_responses {
+                builder.redirect(reqwest::redirect::Policy::none())
+            } else {
+                builder
+            };
             builder.build().map_err(|err| {
                 if config.model_http_policy.is_some() {
                     crate::error_taxonomy::ErrorEnvelope::model_transport_setup("client_builder")
@@ -1996,11 +2037,16 @@ impl DeepSeekClient {
                 }
             })
         };
-        let http_client = build_client(false)?;
+        let http_client = build_client(false, false)?;
         // Always keep an HTTP/1.1 twin for automatic stream-header fallback
         // when H2 stalls. When CODEWHALE_FORCE_HTTP1 is set, both clients are
         // HTTP/1.1 and the fallback is a no-op retry path.
-        let http1_client = build_client(true)?;
+        let http1_client = build_client(true, false)?;
+        let reasoning_http_clients = if reasoning_scope.is_some() {
+            Some((build_client(false, true)?, build_client(true, true)?))
+        } else {
+            None
+        };
 
         Ok(Self {
             http_client,
@@ -2010,6 +2056,8 @@ impl DeepSeekClient {
             operation_id: None,
             operation_recovery: Arc::new(std::sync::Mutex::new(HashMap::new())),
             operation_route_identity,
+            reasoning_scope: reasoning_scope.map(Box::new),
+            reasoning_http_clients,
             api_key,
             model_bound_secret_values,
             base_url,
@@ -2126,9 +2174,8 @@ impl DeepSeekClient {
     }
 
     /// Provider tag minted into captured [`OpaqueReasoningState`] and required
-    /// by the replay gate. Built-in backends replay under their provider slug
-    /// (the gate pairs it with the official-endpoint rule for fingerprint-less
-    /// states); every named Custom table shares the `custom` slug, so the tag
+    /// by the replay gate. Built-in backends replay under their provider slug.
+    /// Every named Custom table shares the `custom` slug, so the tag
     /// carries the frozen table identity — encrypted reasoning captured for
     /// one table must never replay onto another.
     pub(super) fn reasoning_provider_tag(&self) -> String {
@@ -2141,14 +2188,11 @@ impl DeepSeekClient {
         }
     }
 
-    /// Endpoint fingerprint minted into captured [`OpaqueReasoningState`] and
-    /// required by the replay gate: the tag pins the table name, not the URL
-    /// behind it, so a table whose `base_url` is edited between sessions must
-    /// stop replaying the previous endpoint's opaque blobs. Both capture and
-    /// replay derive this from the same frozen `base_url`, so an unchanged
-    /// endpoint always matches itself.
-    pub(super) fn reasoning_endpoint_fingerprint(&self) -> String {
-        base_url_fingerprint(&self.base_url)
+    /// Private binding of the frozen Responses route and its authorization context.
+    pub(super) fn reasoning_endpoint_fingerprint(&self) -> Option<&str> {
+        self.reasoning_scope
+            .as_deref()
+            .map(reasoning_scope::ReplayScope::tag)
     }
 
     /// Resolve `model` through the central route resolver and rebuild this
@@ -3076,12 +3120,14 @@ impl DeepSeekClient {
                 ))
             }
             WireFormat::Responses => {
+                if let Some(scope) = &self.reasoning_scope {
+                    scope.verify_request_items(&mut request);
+                }
                 let body = responses::build_responses_body_for_provider(
                     &request,
                     self.api_provider,
                     &self.reasoning_provider_tag(),
-                    &self.reasoning_endpoint_fingerprint(),
-                    &self.base_url,
+                    self.reasoning_endpoint_fingerprint().unwrap_or_default(),
                 );
                 let is_codex = self.api_provider == ApiProvider::OpenaiCodex;
                 let url = if is_codex {
@@ -3895,7 +3941,7 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        self.send_with_retry_policy(build, Some(total), self.retry.clone().into())
+        self.send_with_retry_policy(build, Some(total), self.retry.clone().into(), false)
             .await
     }
 
@@ -3910,7 +3956,23 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        self.send_with_retry_policy(build, None, self.retry.clone().into())
+        self.send_with_retry_policy(build, None, self.retry.clone().into(), false)
+            .await
+    }
+
+    /// Stream-open twin that hands raw `3xx` responses back to the caller
+    /// instead of classifying them. Only the verified-Responses replay open
+    /// uses this: its direct route must observe the redirect itself to
+    /// choose between the redirect-following legacy transports and a
+    /// fail-closed error.
+    pub(super) async fn send_stream_open_probing_redirects<F>(
+        &self,
+        build: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        self.send_with_retry_policy(build, None, self.retry.clone().into(), true)
             .await
     }
 
@@ -3919,16 +3981,23 @@ impl DeepSeekClient {
         build: F,
         attempt_total: Option<Duration>,
         retry_cfg: LlmRetryConfig,
+        pass_through_redirection: bool,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
         if self.isolated_request_state {
             return self
-                .send_with_isolated_retry(build, attempt_total, &retry_cfg)
+                .send_with_isolated_retry(
+                    build,
+                    attempt_total,
+                    &retry_cfg,
+                    pass_through_redirection,
+                )
                 .await;
         }
-        self.send_retry_loop(build, attempt_total, retry_cfg).await
+        self.send_retry_loop(build, attempt_total, retry_cfg, pass_through_redirection)
+            .await
     }
 
     async fn remember_retry_minimum(&self, error: &LlmError) -> std::result::Result<(), LlmError> {
@@ -4038,6 +4107,7 @@ impl DeepSeekClient {
         mut build: F,
         attempt_total: Option<Duration>,
         retry_cfg: LlmRetryConfig,
+        pass_through_redirection: bool,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
@@ -4259,6 +4329,13 @@ impl DeepSeekClient {
                             self.shared_quota.recovered().await;
                             return Ok(response);
                         }
+                        // The direct-route Responses open must observe raw
+                        // redirects to choose between the legacy re-open and a
+                        // fail-closed error; every other caller classifies a
+                        // 3xx like any non-success status.
+                        if pass_through_redirection && status.is_redirection() {
+                            return Ok(response);
+                        }
                         let retry_after = extract_retry_after(response.headers());
                         let quota_response = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
                         let recovery_deadline = if quota_response {
@@ -4465,6 +4542,7 @@ impl DeepSeekClient {
         mut build: F,
         attempt_total: Option<Duration>,
         retry_cfg: &LlmRetryConfig,
+        pass_through_redirection: bool,
     ) -> Result<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
@@ -4498,6 +4576,9 @@ impl DeepSeekClient {
                         .await?;
                     let status = response.status();
                     if status.is_success() {
+                        return Ok(response);
+                    }
+                    if pass_through_redirection && status.is_redirection() {
                         return Ok(response);
                     }
                     let retry_after = extract_retry_after(response.headers());
@@ -4644,6 +4725,7 @@ impl DeepSeekClient {
             },
             None,
             retry,
+            false,
         )
         .await
     }
@@ -5009,12 +5091,22 @@ impl LlmClient for DeepSeekClient {
         &self,
         request: MessageRequest,
     ) -> Result<crate::llm_client::PreparedStreamCall> {
+        // Native-tool exclusivity applies only where the adapter actually
+        // verifies tool batches against replay provenance. On a route without
+        // a replay scope there is nothing to verify, so text tool markers and
+        // inline REPL blocks keep their legacy handling instead of being
+        // disabled alongside a gate that never runs.
+        let requires_native_tool_calls = self.wire_format == WireFormat::Responses
+            && responses::responses_route_sends_encrypted_reasoning_include(self.api_provider)
+            && self.reasoning_scope.is_some();
         if self.request_idempotency_header.is_none() {
-            return Ok(crate::llm_client::PreparedStreamCall::plain(request));
+            let mut call = crate::llm_client::PreparedStreamCall::plain(request);
+            call.requires_native_tool_calls = requires_native_tool_calls;
+            return Ok(call);
         }
         let prepared = self.prepare_outbound_request(request.clone(), true)?;
         let identity = self.prepared_operation_identity(&prepared)?;
-        Ok(crate::llm_client::PreparedStreamCall::with_transport(
+        let mut call = crate::llm_client::PreparedStreamCall::with_transport(
             request,
             identity,
             PreparedOperationStream {
@@ -5022,9 +5114,15 @@ impl LlmClient for DeepSeekClient {
                 wire_format: self.wire_format,
                 auth_disabled: self.auth_disabled,
                 path_suffix: self.path_suffix.clone(),
+                reasoning_scope_tag: self
+                    .reasoning_scope
+                    .as_ref()
+                    .map(|scope| scope.tag().to_owned()),
                 prepared,
             },
-        ))
+        );
+        call.requires_native_tool_calls = requires_native_tool_calls;
+        Ok(call)
     }
 
     async fn create_prepared_message_stream_for_operation(
@@ -5046,7 +5144,9 @@ impl LlmClient for DeepSeekClient {
                 payload.route_identity == self.operation_route_identity
                     && payload.wire_format == self.wire_format
                     && payload.auth_disabled == self.auth_disabled
-                    && payload.path_suffix == self.path_suffix,
+                    && payload.path_suffix == self.path_suffix
+                    && payload.reasoning_scope_tag.as_deref()
+                        == self.reasoning_scope.as_ref().map(|scope| scope.tag()),
                 "Prepared operation belongs to another route"
             );
             Some(payload)
@@ -5885,6 +5985,7 @@ mod ds4_tests;
 mod operation_tests;
 mod prepared;
 mod provider_native_search;
+mod reasoning_scope;
 mod responses;
 mod role_placement;
 mod stream_entry;
@@ -8759,9 +8860,12 @@ mod tests {
         assert_eq!(state.id.as_deref(), Some("rs_zen"));
         assert_eq!(state.encrypted_content, "enc_zen_state");
         assert_eq!(state.model, "gpt-5.5");
-        assert_eq!(
-            state.endpoint,
-            Some(base_url_fingerprint(&client.base_url)),
+        assert!(
+            client
+                .reasoning_scope
+                .as_ref()
+                .unwrap()
+                .verifies_item(&state),
             "the captured state is bound to the Zen endpoint"
         );
     }

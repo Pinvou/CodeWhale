@@ -283,6 +283,8 @@
   "ScreenModeMouseCaptureOff": "Capture de la souris désactivée ; le terminal contrôle la sélection.",
   "ScreenModeUnchanged": "Écran inchangé : {reason}.",
   "ImageInputRejectedResent": "{model} n’accepte pas les images — elles ont été renvoyées sous forme de texte ; utilisez image_ocr pour les lire",
+  "ResponsesToolContinuationUnverified": "L'appel d'outil a été ignoré, car cette route Responses n'a pas pu vérifier que le tour pouvait continuer.",
+  "ResponsesTextToolMarkersNotExecuted": "Les marqueurs d'outils textuels et les blocs REPL en ligne ne sont pas exécutés sur cette route Responses.",
   "ConfigLabelShowThinking": "Raisonnement du modèle dans le chat",
   "ConfigLabelThinkingHighlight": "Surlignage du fond du raisonnement",
   "ConfigLabelShowToolDetails": "Niveau de détail des outils",

@@ -832,6 +832,7 @@ struct StreamOutcome {
     first_token_at: Option<Instant>,
     request_dispatched_at: Instant,
     stream_error: Option<TurnFailure>,
+    tool_continuation_refused: bool,
     rate_limit_interrupted: bool,
 }
 
@@ -2553,6 +2554,7 @@ impl Engine {
                 first_token_at,
                 request_dispatched_at,
                 stream_error,
+                tool_continuation_refused,
                 rate_limit_interrupted,
             } = crate::llm_client::rate_limit::with_observer(
                 observer,
@@ -2692,7 +2694,8 @@ impl Engine {
             // silently re-running the request would double-bill for it. A
             // stream that died after completing thinking must surface its
             // error like any other post-content death.
-            let stream_died_with_nothing = stream_errors > 0
+            let stream_died_with_nothing = !tool_continuation_refused
+                && stream_errors > 0
                 && tool_uses.is_empty()
                 && current_text_visible.trim().is_empty()
                 && current_thinking.trim().is_empty()
@@ -2899,7 +2902,58 @@ impl Engine {
                 });
             }
             let mut final_text = current_text_visible.clone();
-            if tool_uses.is_empty() && tool_parser::has_tool_call_markers(&current_text_raw) {
+            let requires_native_tool_calls = prepared_stream
+                .as_ref()
+                .is_some_and(|call| call.requires_native_tool_calls);
+            let has_text_tool_markers = tool_parser::has_tool_call_markers(&current_text_raw);
+            let has_repl_block = crate::repl::sandbox::has_repl_block(&current_text_visible);
+            let mut native_tool_batch_refused = false;
+            if requires_native_tool_calls
+                && !tool_uses.is_empty()
+                && current_text_raw != current_text_visible
+            {
+                let message = crate::localization::tr(
+                    crate::localization::resolve_locale(&self.config.locale_tag),
+                    crate::localization::MessageId::ResponsesToolContinuationUnverified,
+                )
+                .into_owned();
+                for tool in tool_uses.drain(..) {
+                    let _ = self
+                        .tx_event
+                        .send(Event::ToolCallComplete {
+                            id: tool.id,
+                            name: tool.name,
+                            result: Err(ToolError::invalid_input(message.clone())),
+                        })
+                        .await;
+                }
+                turn_error = Some(TurnFailure::model(message.clone()));
+                native_tool_batch_refused = true;
+                let _ = self
+                    .tx_event
+                    .send(Event::error(ErrorEnvelope::new(
+                        crate::error_taxonomy::ErrorCategory::Tool,
+                        crate::error_taxonomy::ErrorSeverity::Error,
+                        false,
+                        crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+                        message,
+                    )))
+                    .await;
+            }
+            if requires_native_tool_calls
+                && tool_uses.is_empty()
+                && (has_text_tool_markers || has_repl_block)
+            {
+                // Nothing failed here: the route simply does not execute
+                // text-channel tool calls, so the copy names the policy
+                // instead of reusing the refusal message.
+                let status = crate::localization::tr(
+                    crate::localization::resolve_locale(&self.config.locale_tag),
+                    crate::localization::MessageId::ResponsesTextToolMarkersNotExecuted,
+                );
+                let _ = self.tx_event.send(Event::status(status.into_owned())).await;
+            }
+            if !requires_native_tool_calls && tool_uses.is_empty() && has_text_tool_markers {
                 let parsed = tool_parser::parse_tool_calls(&current_text_raw);
                 final_text = parsed.clean_text;
                 for call in parsed.tool_calls {
@@ -2931,11 +2985,15 @@ impl Engine {
                 }
             }
 
-            repair_tool_arguments_with_request_owned_schemas(
-                &mut tool_uses,
-                &tool_catalog,
-                &turn.moonshot_mint_owners,
-            );
+            // Responses tools use finalized arguments validated by the
+            // adapter. Their persisted request must replay that input exactly.
+            if !requires_native_tool_calls {
+                repair_tool_arguments_with_request_owned_schemas(
+                    &mut tool_uses,
+                    &tool_catalog,
+                    &turn.moonshot_mint_owners,
+                );
+            }
 
             #[cfg(feature = "benchmark-eval-controls")]
             if (benchmark_tool_budget_fused || benchmark_tools_disabled_from_start)
@@ -3042,6 +3100,15 @@ impl Engine {
                 .await;
             }
 
+            // A refused tool batch is terminal. Resuming into steers, goal
+            // continuations, or child settlement would spend another provider
+            // request that the preserved refusal error would discard, so end
+            // the turn here the same way the no-content ladder does — after
+            // the partial assistant message is persisted.
+            if tool_continuation_refused || native_tool_batch_refused {
+                break;
+            }
+
             // A truncated response with no tool call cannot continue through
             // tool execution: surface the truncation as a bounded observation
             // and resume the loop so the model can act on it instead of the
@@ -3138,9 +3205,7 @@ impl Engine {
                 // for sustained work instead of forcing the model through a
                 // separate open/eval/configure control surface.
 
-                if has_sendable_assistant_content
-                    && crate::repl::sandbox::has_repl_block(&current_text_visible)
-                {
+                if !requires_native_tool_calls && has_sendable_assistant_content && has_repl_block {
                     let repl_blocks =
                         crate::repl::sandbox::extract_repl_blocks(&current_text_visible);
                     if self.repl_kernel.is_none() {
@@ -5857,6 +5922,7 @@ impl Engine {
         // breaking the existing pin invariants.
         let mut stream = stream;
         let mut stream_error: Option<TurnFailure> = None;
+        let mut tool_continuation_refused = false;
         let mut rate_limit_interrupted = false;
 
         let mut current_text_raw = String::new();
@@ -6024,6 +6090,22 @@ impl Engine {
                 }
                 Err(e) => {
                     stream_errors = stream_errors.saturating_add(1);
+                    if let Some(envelope) = e.downcast_ref::<ErrorEnvelope>()
+                        && envelope.code
+                            == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+                    {
+                        tool_continuation_refused = true;
+                        let mut envelope = envelope.clone();
+                        envelope.message = crate::localization::tr(
+                            crate::localization::resolve_locale(&self.config.locale_tag),
+                            crate::localization::MessageId::ResponsesToolContinuationUnverified,
+                        )
+                        .into_owned();
+                        stream_error
+                            .get_or_insert_with(|| TurnFailure::model(envelope.message.clone()));
+                        let _ = self.tx_event.send(Event::error(envelope)).await;
+                        break;
+                    }
                     let message = self.decorate_auth_error_message(e.to_string());
                     // #2990: wall-clock far ahead of the monotonic clock
                     // since the last chunk means the host slept mid-stream.
@@ -6657,6 +6739,7 @@ impl Engine {
             first_token_at,
             request_dispatched_at,
             stream_error,
+            tool_continuation_refused,
             rate_limit_interrupted,
         }
     }

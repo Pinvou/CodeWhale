@@ -43,11 +43,33 @@ cannot install one. Vision request authentication is still applied at request ti
 Speech synthesis uses the model client and is covered. Voice transcription,
 prompt suggestions, credential probes, MCP servers and separate Fleet worker
 processes are outside this in-process hook. Constructing a primary client
-invokes its hook twice (normal and HTTP/1 fallback); each vision client invokes
-its selected hook once. Policies should configure builders without assuming
+invokes its hook for normal and HTTP/1 fallback transports. Verified Responses
+replay uses a separate pair with the same host configuration. Each vision
+client invokes its selected hook once. Policies should configure builders without assuming
 one callback per logical request. Callback and host-modified builder failures
 expose only a safe setup stage; a host needing private diagnostics should
 record them inside its callback. They require host configuration correction,
 not credential recovery or automatic provider fallback.
-This capability changes transport only;
-it does not add prompt/session data or alter the KV-cache prefix.
+For the Responses API, an installed host policy can opt into opaque reasoning
+replay through `ModelHttpPolicy::responses_replay_scope`. Return a stable proof
+for the exact route's effective credentials and tenant, including host
+overrides. Both HTTPS transports must authenticate the intended endpoint and
+use this context. It must remain fixed for the lifetime of the client. Change
+the proof when the context changes; a changed proof takes effect in clients
+constructed afterwards, and an existing client keeps the context it was built
+with.
+Unknown or mutable context disables encrypted reasoning capture and replay.
+CodeWhale stores a keyed proof for each captured item. Requests that replay
+opaque reasoning use the bound endpoint directly. Requests without replayed
+items may follow the normal redirect policy, but a redirected response cannot
+establish a replay proof. The verified replay pair always sends directly; it
+overrides any redirect configuration the policy applies through `configure`.
+
+On routes that include encrypted reasoning and have a replay proof, CodeWhale
+waits for the complete native tool output before dispatch. It rejects a tool
+batch when the required reasoning cannot be verified or when its layout cannot
+be preserved on the next request. The runtime does not execute text tool
+markers or inline REPL blocks on these routes. Routes without a replay proof
+do not verify tool batches: native tool calls keep streaming live, and stored
+chains whose reasoning cannot replay are dropped from later requests. Plain
+text replies can still complete.

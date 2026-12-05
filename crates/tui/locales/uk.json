@@ -283,6 +283,8 @@
   "ScreenModeMouseCaptureOff": "Захоплення миші вимкнено; вибором керує термінал.",
   "ScreenModeUnchanged": "Екран без змін: {reason}.",
   "ImageInputRejectedResent": "{model} не приймає зображення — їх повторно надіслано як текст; скористайтеся image_ocr, щоб їх прочитати",
+  "ResponsesToolContinuationUnverified": "Виклик інструмента пропущено, тому що цей маршрут Responses не зміг перевірити можливість продовження.",
+  "ResponsesTextToolMarkersNotExecuted": "Текстові маркери інструментів і вбудовані REPL-блоки не виконуються на цьому маршруті Responses.",
   "ConfigLabelShowThinking": "Міркування моделі в чаті",
   "ConfigLabelThinkingHighlight": "Підсвічування тла міркувань",
   "ConfigLabelShowToolDetails": "Рівень деталізації інструментів",

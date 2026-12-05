@@ -283,6 +283,8 @@
   "ScreenModeMouseCaptureOff": "鼠标捕获已关闭；选择由终端管理。",
   "ScreenModeUnchanged": "屏幕未改变：{reason}。",
   "ImageInputRejectedResent": "{model} 不接受图像，已将图像替换为文本重新发送；请使用 image_ocr 读取图像",
+  "ResponsesToolContinuationUnverified": "已跳过工具调用，因为此 Responses 路由无法验证本轮工具调用能否继续。",
+  "ResponsesTextToolMarkersNotExecuted": "此 Responses 路由不执行文本工具标记和内联 REPL 块。",
   "ConfigLabelShowThinking": "对话中显示模型推理",
   "ConfigLabelThinkingHighlight": "推理背景高亮",
   "ConfigLabelShowToolDetails": "工具详情级别",
