@@ -1107,11 +1107,10 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 
 /// Whether the DeepSeek strict tool pipeline (schema reshaping plus
 /// `tool_choice: "required"`) acts on a route: the user flag AND the
-/// official-route gate. The engine turn-surface build, the child sub-agent
-/// surface, and the doctor are all meant to answer through this one
-/// predicate — at this layer the predicate and its pins land first, and
-/// their call sites land with this stack's engine, subagent, and doctor
-/// layers — so there is no second
+/// official-route gate. The engine turn-surface build and the child
+/// sub-agent surface both answer through this one predicate (their call
+/// sites landed with the split's engine and subagent layers); the doctor
+/// is the remaining surface — so there is no second
 /// composition to drift. The surfaces still choose their own
 /// ARGUMENTS: the engine feeds the session provider with the resolved
 /// route's URL, the child feeds its own config's provider and URL (the
@@ -1121,6 +1120,16 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// strips reshaping or downgrades `tool_choice`), and the doctor's route
 /// report names which surface it answered from — but "the surfaces can
 /// never disagree" holds for the predicate, not for the arguments.
+///
+/// Round 35 disclosure (fresh r8 review): the admitted provider family
+/// includes `DeepseekAnthropic`, so on the official Anthropic-compat
+/// endpoint this predicate admits the pipeline and the reshaped schemas
+/// ship `strict: true` on the Anthropic Messages wire — the same vendor
+/// host, but a lane where neither the beta routing nor the client's
+/// non-beta `function.strict` strip applies (only the beta Chat
+/// endpoints document strict mode). The two official lanes therefore
+/// apply different strict-field dispositions; disclosed here rather
+/// than defended.
 pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
     flag && route_is_official_deepseek_family(provider, base_url)
 }
@@ -3314,9 +3323,11 @@ pub struct Config {
     /// gate is `strict_tool_mode_for_route`), because the schema reshaping
     /// follows DeepSeek's strict documents and would otherwise strip
     /// keywords other providers document (e.g. OpenAI's
-    /// `minItems`/`maxItems`). At this stack layer every consuming surface
-    /// still keys on the bare flag — the route-gated wiring lands with this
-    /// stack's engine, subagent, and doctor layers. On gated routes
+    /// `minItems`/`maxItems`). Since this stack's engine and subagent
+    /// layers landed, the turn loop, preview, and child sub-agent surfaces
+    /// key on the route-gated predicate (`strict_tool_mode_for_route`);
+    /// the doctor's route report lands with the doctor layer. On gated
+    /// routes
     /// optional parameters are removed from the schema (reported in the
     /// tool description), non-numeric `const` values land on `enum`, and
     /// `dependentRequired` tables are stripped, per the strict contract.
@@ -3331,10 +3342,10 @@ pub struct Config {
     /// only when the route itself is out of scope. (The child sub-agent
     /// surface requests with `auto`, thinking-mode chat requests may drop
     /// `tool_choice` entirely, and the `/preview-request` surface keys on
-    /// the bare flag at this layer — pre-existing surfaces this field does
-    /// not change. The schema-reshaping contract already exists and is
-    /// flag-gated today; only the route-gated wiring of it lands with the
-    /// stack's later layers.)
+    /// the route-gated verdict the engine preview builds (this field does
+    /// not change those surfaces). The schema-reshaping contract and its
+    /// route-gated wiring both exist in this stack's engine and subagent
+    /// layers; the doctor's route report is the doctor layer's.)
     pub strict_tool_mode: Option<bool>,
     /// Additional user-owned system-prompt sources concatenated in declared
     /// order (#454). Paths are expanded via `expand_path` so `~` and env vars

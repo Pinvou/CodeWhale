@@ -10,7 +10,16 @@
 //!
 //! 1. Sort every `"required"` array alphabetically.
 //! 2. Sort every `"dependentRequired"` sub-array alphabetically.
-//! 3. Recurse into all nested objects and arrays.
+//! 3. Sort every draft-7 `"dependencies"` NAME-TABLE sub-array
+//!    alphabetically (round 32: array-form `dependencies` is
+//!    `dependentRequired` semantics, and its entries arrived in authored
+//!    order).
+//! 4. Recurse into all nested objects and arrays.
+//!
+//! EXCLUSION (round 32): the literal-keyed values — `enum` members,
+//! `const`, `default`, `examples`, a non-standard `example` — are INSTANCE
+//! DATA the tool can receive, so their subtrees ship byte-for-byte and are
+//! never key-rebuilt or array-sorted; see `INSTANCE_DATA_KEYS` below.
 //!
 //! `serde_json::Value::Object` uses `IndexMap` when `preserve_order` is
 //! enabled (which this crate does). We therefore rebuild the map with sorted
@@ -23,27 +32,52 @@ use serde_json::Value;
 /// After canonicalization, two schemas that are semantically equivalent
 /// (same keys, same `required` set, same `dependentRequired` sets) will
 /// serialize to byte-identical JSON regardless of the original field or
-/// array order.
+/// array order — EXCEPT inside the literal-keyed instance-data values the
+/// module doc's exclusion names, which keep their authored bytes.
 pub fn canonicalize_schema(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            // `enum`, `const`, and `default` carry INSTANCE data, not
-            // schema: an object under them is a literal argument, and a
-            // `required` key inside that literal is plugin data. Sorting
-            // its array or rebuilding its keys rewrites the only permitted
-            // value — `enum: [{"required": ["b","a"]}]` advertised as
-            // `["a","b"]` excludes the argument the plugin declared — so
-            // these subtrees are skipped entirely. Their bytes come from
-            // the manifest verbatim on every reconnect, so prefix-cache
-            // stability is preserved (review 5915330170, the registry
-            // companion to the sanitizer's enum/const instance-data rule).
-            const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default"];
+            // `enum`, `const`, `default`, `examples`, and `example` carry
+            // INSTANCE data, not schema: an object under them is a literal
+            // argument, and a `required` key inside that literal is plugin
+            // data. Sorting its array or rebuilding its keys rewrites the
+            // only permitted value — `enum: [{"required": ["b","a"]}]`
+            // advertised as `["a","b"]` excludes the argument the plugin
+            // declared — so these subtrees are skipped entirely. Their
+            // bytes come from the manifest verbatim on every reconnect, so
+            // prefix-cache stability is preserved (review 5915330170, the
+            // registry companion to the sanitizer's enum/const
+            // instance-data rule; round 25 adds the two example spellings
+            // the sanitizer's literal-key line already carries — without
+            // them the canonicalizer reordered bytes inside `examples`
+            // objects the sanitizer had just promised byte-for-byte).
+            const INSTANCE_DATA_KEYS: &[&str] =
+                &["enum", "const", "default", "examples", "example"];
             // Sort `required` arrays (they are sets per JSON Schema spec).
             if let Some(Value::Array(req)) = map.get_mut("required") {
                 sort_string_array(req);
             }
             // Sort `dependentRequired` sub-arrays.
             if let Some(Value::Object(deps)) = map.get_mut("dependentRequired") {
+                for dep_value in deps.values_mut() {
+                    if let Value::Array(arr) = dep_value {
+                        sort_string_array(arr);
+                    }
+                }
+            }
+            // Sort draft-7 `dependencies` NAME tables (round 31): the
+            // array spelling is semantically `dependentRequired` — a set
+            // of trigger names — and the keyword survives sanitize on the
+            // non-strict lanes (only the strict strip removes it), so two
+            // logically-equal schemas differing only in a table's authored
+            // order kept different bytes against the cache-stability
+            // contract. The SCHEMA-form values (draft-7's
+            // dependentSchemas spelling) walk as schema nodes through the
+            // exclusive arm below, which sorts their own `required`
+            // arrays — round 34 (fresh r7 review) joined `dependencies` to
+            // that arm, because the generic recursion used to re-enter
+            // the table and redispatch its trigger names as keywords.
+            if let Some(Value::Object(deps)) = map.get_mut("dependencies") {
                 for dep_value in deps.values_mut() {
                     if let Value::Array(arr) = dep_value {
                         sort_string_array(arr);
@@ -73,20 +107,49 @@ pub fn canonicalize_schema(value: &mut Value) {
                 // its enum literal and reordering `required`, reviews
                 // 5986731697/5986738054), and nested name maps were visited
                 // twice per level (work exponential in depth).
+                //
+                // Round 34 (fresh r7 review, probe-proven): `dependencies`
+                // and `dependentRequired` are name maps of exactly the same
+                // shape and join the exclusive traversal. The generic
+                // recursion re-entered `dependencies` and redispatched its
+                // TRIGGER names as keywords: a trigger named `properties`
+                // with a schema-form value was re-taken as a name→schema
+                // map, so a `const` literal inside the dependency body was
+                // canonicalized AS a schema (`{"const":{"required":["b","a"]}}`
+                // reordered to `["a","b"]` — bytes the instance-data rule
+                // declares semantic), the dependency schema's own
+                // `required` stayed unsorted under keyword-named triggers,
+                // and the r25 `examples`/`example` widening swallowed
+                // whole dependency schemas under triggers named
+                // `examples`. Array values are name tables (already
+                // sorted above); schema values walk as schema nodes; the
+                // map's trigger names sort like every other name map.
                 if matches!(
                     k.as_str(),
                     "properties"
                         | "patternProperties"
                         | "$defs"
                         | "definitions"
+                        // Round 41 (fresh r10 review): `$def` joins the
+                        // sanitizer's `STRICT_NAME_MAP_KEYS` and its
+                        // absence here sent definitions through the
+                        // generic recursion, where a definition NAMED
+                        // `enum`/`const`/`default` skipped as instance
+                        // data and its `required` never sorted — the same
+                        // breach round 34 fixed for `dependencies`.
+                        | "$def"
                         | "dependentSchemas"
+                        | "dependencies"
+                        | "dependentRequired"
                 ) && let Some(name_map) = v.as_object_mut()
                 {
                     let old = std::mem::take(name_map);
                     let mut entries: Vec<(String, Value)> = old.into_iter().collect();
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     for (_name, prop_schema) in entries.iter_mut() {
-                        canonicalize_schema(prop_schema);
+                        if prop_schema.is_object() {
+                            canonicalize_schema(prop_schema);
+                        }
                     }
                     for (name, prop_schema) in entries {
                         name_map.insert(name, prop_schema);
@@ -132,6 +195,65 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn dependencies_name_tables_sort_like_dependent_required() {
+        // Round 31 (fresh review): the draft-7 `dependencies` array
+        // spelling is `dependentRequired` semantics — a set of trigger
+        // names — and the keyword survives sanitize on the non-strict
+        // lanes, so authored order broke the identical-bytes contract for
+        // logically-equal schemas. Name tables sort; the SCHEMA-form
+        // values stay for the recursion (which sorts their `required`),
+        // and instance data stays untouched.
+        let mut schema = serde_json::json!({
+            "dependencies": {
+                "a": ["z", "x"],
+                "b": {"type": "object", "required": ["q", "p"]}
+            }
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(schema["dependencies"]["a"], serde_json::json!(["x", "z"]));
+        assert_eq!(
+            schema["dependencies"]["b"]["required"],
+            serde_json::json!(["p", "q"])
+        );
+    }
+
+    #[test]
+    fn examples_literals_are_instance_data_and_keep_their_bytes() {
+        // `examples`/`example` are instance data like `enum`/`const`/
+        // `default` (round 25): an object literal under them is plugin
+        // data whose key order and array order are the only permitted
+        // bytes, so canonicalize must not reorder them. The sanitizer's
+        // byte-for-byte example pins cover sanitize alone; this pin covers
+        // the registry chain (sanitize → canonicalize) those pins skipped.
+        let mut schema = json!({
+            "type": "object",
+            "required": ["z", "a"],
+            "properties": {
+                "q": {
+                    "type": "string",
+                    "examples": [{"b": 1, "a": [2, 1]}]
+                }
+            }
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(schema["required"], json!(["a", "z"]));
+        // Byte-level, not `Value` equality: serde_json Map comparison
+        // ignores object key order, and the regression this pin owns (the
+        // canonicalizer treating `examples` as schema and reordering the
+        // literal's keys) is exactly a reorder — a round-30 mutation
+        // removing the `examples`/`example` skip spellings left this pin
+        // green under `Value` equality while the bytes moved. (A byte
+        // compare on the pristine tree gives
+        // `[{"b":1,"a":[2,1]}]`; under the removal it is
+        // `[{"a":[2,1],"b":1}]`.)
+        assert_eq!(
+            schema["properties"]["q"]["examples"].to_string(),
+            r#"[{"b":1,"a":[2,1]}]"#,
+            "the examples literal keeps manifest order verbatim, byte for byte"
+        );
+    }
+
+    #[test]
     fn sorts_required_array() {
         let mut schema = json!({
             "type": "object",
@@ -140,6 +262,31 @@ mod tests {
         });
         canonicalize_schema(&mut schema);
         assert_eq!(schema["required"], json!(["a", "m", "z"]));
+    }
+
+    #[test]
+    fn dollar_def_name_maps_join_the_exclusive_traversal() {
+        // Round 41 (fresh r10 review): `$def` joins the sanitizer's
+        // `STRICT_NAME_MAP_KEYS` but not this exclusive list, so its
+        // definitions went through the generic recursion where a
+        // definition NAMED `enum`/`const`/`default` skipped as instance
+        // data and its `required` never sorted — two logically-equal
+        // schemas kept different bytes (the same breach round 34 fixed
+        // for `dependencies`).
+        let mut a = json!({
+            "$def": {"enum": {"type": "object", "required": ["b", "a"]}}
+        });
+        let mut b = json!({
+            "$def": {"enum": {"type": "object", "required": ["a", "b"]}}
+        });
+        canonicalize_schema(&mut a);
+        canonicalize_schema(&mut b);
+        assert_eq!(
+            a["$def"]["enum"]["required"],
+            json!(["a", "b"]),
+            "a definition under `$def` canonicalizes as a schema, not instance data: {a}"
+        );
+        assert_eq!(a, b, "equal schemas keep equal bytes");
     }
 
     #[test]
@@ -435,5 +582,78 @@ mod tests {
         assert_eq!(schema["enum"][1]["other"], json!(["q", "p"]));
         assert_eq!(schema["const"]["required"], json!(["d", "c"]));
         assert_eq!(schema["default"]["sorted"], json!(["k", "j"]));
+    }
+}
+
+#[cfg(test)]
+mod r34_dependency_traversal_pins {
+    use super::*;
+    use serde_json::json;
+
+    // Round 34 (fresh r7 review, probe-proven): `dependencies` and
+    // `dependentRequired` joined the exclusive name-map traversal. The
+    // generic recursion used to re-enter `dependencies` and redispatch
+    // its TRIGGER names as keywords: a trigger named `properties` with a
+    // schema-form value was re-taken as a name→schema map, canonicalizing
+    // the dependency body's `const` LITERAL as a schema (reordering
+    // `["b","a"]` inside the literal — bytes the instance-data rule
+    // declares semantic), the dependency schema's own `required` stayed
+    // unsorted under keyword-named triggers, and the r25
+    // `examples`/`example` widening swallowed whole dependency schemas
+    // under triggers named `examples`.
+    #[test]
+    fn dependency_trigger_names_are_never_redispatched_as_keywords() {
+        let mut schema = json!({
+            "type": "object",
+            "dependencies": {
+                "properties": {
+                    "type": "object",
+                    "const": {"properties": true, "required": ["b", "a"]}
+                }
+            }
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(
+            schema["dependencies"]["properties"]["const"],
+            json!({"properties": true, "required": ["b", "a"]}),
+            "the const literal is instance data and keeps its bytes: {schema}"
+        );
+
+        // The dependency SCHEMA's own required sorts regardless of the
+        // trigger's name (the byte-contract gap the old comment's claim
+        // papered over).
+        let mut left = json!({
+            "type": "object",
+            "dependencies": {"properties": {"type": "object", "required": ["b", "a"]}}
+        });
+        let mut right = json!({
+            "type": "object",
+            "dependencies": {"properties": {"type": "object", "required": ["a", "b"]}}
+        });
+        canonicalize_schema(&mut left);
+        canonicalize_schema(&mut right);
+        assert_eq!(
+            serde_json::to_string(&left).unwrap(),
+            serde_json::to_string(&right).unwrap(),
+            "the dependency schema's required sorts under a keyword-named trigger"
+        );
+
+        // A trigger named `examples` no longer swallows the dependency
+        // schema through the instance-data widening.
+        let mut left = json!({
+            "type": "object",
+            "dependencies": {"examples": {"type": "object", "required": ["b", "a"]}}
+        });
+        let mut right = json!({
+            "type": "object",
+            "dependencies": {"examples": {"type": "object", "required": ["a", "b"]}}
+        });
+        canonicalize_schema(&mut left);
+        canonicalize_schema(&mut right);
+        assert_eq!(
+            serde_json::to_string(&left).unwrap(),
+            serde_json::to_string(&right).unwrap(),
+            "the dependency schema canonicalizes under an examples-named trigger"
+        );
     }
 }
