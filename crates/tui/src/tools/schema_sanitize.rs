@@ -27986,3 +27986,493 @@ mod strict_fixwave_r41 {
         );
     }
 }
+
+// Round 42 (fresh r11 review, comment 7458671908): pins for the
+// live-proven findings. Every behavioral pin below was RED on the
+// pre-fix tree (`7c8be47e3`) and GREEN here; the keep-side pins were
+// GREEN before and after.
+#[cfg(test)]
+mod strict_fixwave_r42 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn run(schema: Value) -> (bool, Option<bool>, Value, String) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        let tool = &tools[0];
+        (
+            all,
+            tool.strict,
+            tool.input_schema.clone(),
+            tool.description.clone(),
+        )
+    }
+
+    // M-A (r11): the parent's own `type` conjunct binds null —
+    // `type ∧ (null ∪ string)` admits no null, and the collapse's
+    // `nullable: true` marker manufactured an admission (the Kimi lane
+    // rehydrates the marker into a REAL null branch on the wire). The
+    // guard now refuses the merge when the parent provably rejects null.
+    #[test]
+    fn the_parent_type_conjunct_refuses_the_nullable_collapse() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "string", "anyOf": [{"type": "null"}, {"type": "string"}]}
+            },
+            "required": ["x"]
+        });
+        sanitize(&mut s);
+        let x = &s["properties"]["x"];
+        assert!(
+            x.get("anyOf").is_some(),
+            "the authored union survives: {x}"
+        );
+        assert_ne!(
+            x.get("nullable"),
+            Some(&json!(true)),
+            "no marker may manufacture an admission the parent's type rejects: {x}"
+        );
+    }
+
+    // M-A's pinned-path twin: a parent enum without a null member binds
+    // null just the same — `enum{a,b} ∧ (null ∪ const{a})` admits `"a"`
+    // only, and the merged marker escaped the conjunct on the Kimi lane.
+    #[test]
+    fn the_parent_enum_without_null_refuses_the_nullable_collapse() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "x": {"enum": ["a", "b"], "anyOf": [{"type": "null"}, {"const": "a"}]}
+            },
+            "required": ["x"]
+        });
+        sanitize(&mut s);
+        let x = &s["properties"]["x"];
+        assert!(
+            x.get("anyOf").is_some(),
+            "the authored union survives: {x}"
+        );
+        assert_ne!(
+            x.get("nullable"),
+            Some(&json!(true)),
+            "no marker may widen past the parent's pins: {x}"
+        );
+    }
+
+    // M-A keep-side (must stay GREEN): a parent that ADMITS null keeps
+    // the lossless merge — the founding collapse shape, no parent type.
+    #[test]
+    fn the_plain_nullable_collapse_still_merges() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "x": {"anyOf": [{"type": "null"}, {"type": "string"}]}
+            },
+            "required": ["x"]
+        });
+        sanitize(&mut s);
+        let x = &s["properties"]["x"];
+        assert_eq!(
+            x.get("nullable"),
+            Some(&json!(true)),
+            "the lossless founding merge stays: {x}"
+        );
+    }
+
+    // M-B (r11): oneOf double-match — null validates BOTH branches, so
+    // exactly-one rejects it; the merged marker admitted it. The oneOf
+    // collapse with a null-family branch is dialect-fragile in both
+    // directions (widening under nullable semantics, narrowing under
+    // pure 2020-12), so it keeps the authored union unless the parent
+    // provably rejects null (dead-branch removal, lossless).
+    #[test]
+    fn the_oneof_double_match_keeps_the_authored_union() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "y": {"oneOf": [{"type": "null"}, {"type": "string", "nullable": true}]}
+            },
+            "required": ["y"]
+        });
+        sanitize(&mut s);
+        let y = &s["properties"]["y"];
+        assert!(
+            y.get("oneOf").is_some(),
+            "exactly-one semantics need the authored union: {y}"
+        );
+    }
+
+    // M-B keep-side: beside a parent that provably rejects null the
+    // null branch is dead weight and the merge stays lossless (the
+    // marker is suppressed by the parent's own refusal, and exactly-one
+    // degenerates to the survivor conjunct).
+    #[test]
+    fn the_oneof_collapse_beside_a_rejecting_parent_stays_lossless() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "y": {"type": "string", "nullable": false, "oneOf": [{"type": "null"}, {"type": "string"}]}
+            },
+            "required": ["y"]
+        });
+        sanitize(&mut s);
+        let y = &s["properties"]["y"];
+        assert_eq!(
+            y.get("type"),
+            Some(&json!("string")),
+            "the dead-branch merge stays lossless beside a rejecting parent: {y}"
+        );
+        assert_ne!(y.get("nullable"), Some(&json!(true)), "{y}");
+    }
+
+    // M-C (r11, validator-proven): `contains`' evaluated elements do not
+    // flow into an `unevaluatedItems` closure inside an allOf branch —
+    // the authored pair is callable by NOTHING — but co-locating them
+    // made contains the closure's evaluator and shipped callable.
+    #[test]
+    fn contains_and_unevaluated_items_never_co_locate() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "w": {"contains": {"type": "number"}, "allOf": [{"type": "array", "unevaluatedItems": false}]}
+            },
+            "required": ["w"]
+        });
+        sanitize(&mut s);
+        let w = &s["properties"]["w"];
+        assert!(
+            w.get("allOf").is_some(),
+            "the closure coupling keeps the authored composition: {w}"
+        );
+    }
+
+    // M-C's additionalProperties twin (validator-proven): the parent
+    // schema-form `additionalProperties` evaluates every key at the
+    // merged node, so the branch's `unevaluatedProperties` went vacuous
+    // and `{"k":"v"}` flipped authored-FAIL to merged-PASS.
+    #[test]
+    fn the_ap_up_closure_coupling_keeps_the_authored_union() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "z": {"additionalProperties": {"type": "string"}, "anyOf": [{"type": "null"}, {"type": "object", "unevaluatedProperties": {"type": "number"}}]}
+            },
+            "required": ["z"]
+        });
+        sanitize(&mut s);
+        let z = &s["properties"]["z"];
+        assert!(
+            z.get("anyOf").is_some(),
+            "the closure coupling keeps the authored union: {z}"
+        );
+    }
+
+    // M-D (r11): the parent's orphan `minContains: 2` was inert without
+    // an adjacent `contains`; the survivor's empty `contains` activated
+    // it at the merged node and arrays silently needed two elements
+    // where the authored union demanded one.
+    #[test]
+    fn orphan_counts_reject_an_incoming_contains() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "v": {"minContains": 2, "anyOf": [{"type": "null"}, {"type": "array", "contains": {}}]}
+            },
+            "required": ["v"]
+        });
+        sanitize(&mut s);
+        let v = &s["properties"]["v"];
+        assert!(
+            v.get("anyOf").is_some(),
+            "the count/contains co-location keeps the authored union: {v}"
+        );
+    }
+
+    // M-E (r11): an integral `multipleOf` makes the integer-line scan
+    // exhaustive over REAL-valued windows too (every wire multiple of an
+    // integral m is an integer) — the number-typed `[1, 2] x 5` window
+    // is provably empty and used to ship strict callable by nothing
+    // while its integer twin failed closed.
+    #[test]
+    fn a_number_typed_integral_multiple_window_fails_closed() {
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "minimum": 1, "maximum": 2, "multipleOf": 5}
+            },
+            "required": ["x"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            None,
+            "5k in [1, 2] is empty for real values too — the window fails closed"
+        );
+    }
+
+    // M-E keep-side: fractional multiples keep the abstention (real
+    // windows hold non-integer multiples the integer scan cannot see).
+    #[test]
+    fn a_number_typed_fractional_window_still_abstains() {
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "minimum": 1, "maximum": 2, "multipleOf": 0.01}
+            },
+            "required": ["x"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "1.28 is a real multiple of 0.01 inside [1, 2] — the abstention stands"
+        );
+    }
+
+    // M-F (r11): past the coverage branch cap the standdown abstained
+    // compatible while the composition arm refuses properties-bearing
+    // nodes — nothing judged a wide union whose every branch contradicts
+    // the node's own pin, and strict shipped callable by nothing.
+    #[test]
+    fn wide_unions_fail_closed_past_the_coverage_cap() {
+        let mut branches = Vec::new();
+        for _ in 0..513 {
+            branches.push(json!({
+                "type": "object",
+                "properties": {"x": {"const": "b"}},
+                "required": ["x"]
+            }));
+        }
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "type": "object",
+                    "properties": {"x": {"const": "a"}},
+                    "required": ["x"],
+                    "anyOf": branches
+                }
+            },
+            "required": ["u"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            None,
+            "past the cap, with properties, nothing else judges — fail closed"
+        );
+    }
+
+    // M-G (r11): two oversized enum-only sides kept the abstention, but
+    // the skipped judgment — enum-vs-enum membership — is exactly the
+    // contradiction; the budgeted hash scan is linear and now runs.
+    #[test]
+    fn two_oversized_disjoint_enums_fail_closed() {
+        let a: Vec<String> = (0..300).map(|i| format!("member-aaaa-{i:04}")).collect();
+        let b: Vec<String> = (0..300).map(|i| format!("member-bbbb-{i:04}")).collect();
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "e": {"anyOf": [{"enum": a}], "enum": b}
+            },
+            "required": ["e"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            None,
+            "the oversized pair's membership is decidable in linear time — fail closed"
+        );
+    }
+
+    // M-G keep-side (must stay GREEN): oversized enums that SHARE a
+    // member keep shipping.
+    #[test]
+    fn two_oversized_intersecting_enums_still_ship() {
+        let mut a: Vec<String> = (0..300).map(|i| format!("member-aaaa-{i:04}")).collect();
+        let mut b: Vec<String> = (0..300).map(|i| format!("member-bbbb-{i:04}")).collect();
+        a.push("shared".to_string());
+        b.push("shared".to_string());
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "e": {"anyOf": [{"enum": a}], "enum": b}
+            },
+            "required": ["e"],
+            "additionalProperties": false
+        }));
+        assert_eq!(strict, Some(true), "the shared member keeps the union alive");
+    }
+
+    // M-H (r11): the bare-window walk treated an INTEGER-typed dead
+    // anyOf branch as fatal for the whole tool while the NUMBER-typed
+    // twin shipped through the live branch (the gate's pinned leniency).
+    // A dead branch is harmless dead weight; the union is fatal only
+    // when EVERY branch is a provably-empty window.
+    #[test]
+    fn a_dead_integer_branch_is_harmless_dead_weight() {
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "u": {"anyOf": [{"type": "integer", "minimum": 10, "maximum": 5}, {"type": "string"}]},
+                "keep": {"type": "string"}
+            },
+            "required": ["u", "keep"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "the live string branch witnesses the union — the dead integer branch must not kill the tool"
+        );
+    }
+
+    // M-H keep-side (must stay GREEN): an ALL-dead union is still fatal.
+    #[test]
+    fn an_all_dead_union_stays_fatal() {
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "u": {"anyOf": [
+                    {"type": "integer", "minimum": 10, "maximum": 5},
+                    {"type": "integer", "minimum": 20, "maximum": 6}
+                ]},
+                "keep": {"type": "string"}
+            },
+            "required": ["u", "keep"],
+            "additionalProperties": false
+        }));
+        assert_eq!(strict, None, "every branch provably empty — the union admits nothing");
+    }
+
+    // M-H's items twin: an array that can be empty admits `[]`
+    // regardless of its element windows — the walk used to fail the
+    // tool on the items position without a floor.
+    #[test]
+    fn an_items_window_beside_an_empty_array_stays_live() {
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": {
+                "list": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 2, "multipleOf": 5}}
+            },
+            "required": ["list"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "`[]` satisfies the array — the items window is not fatal without a floor"
+        );
+    }
+
+    // G-1 (r11): the strict gate is the only judge pipeline without a
+    // document byte gate, and it re-runs every step — a multi-MB tool
+    // re-paid the full seven-pass gate per invocation, memo-ineligible.
+    // Past the sibling lanes' 120 KB line the gate now abstains to
+    // non-strict (availability, bounded pre-measure).
+    #[test]
+    fn the_strict_gate_skips_oversized_documents() {
+        let filler = "a".repeat(4096);
+        let mut props = serde_json::Map::new();
+        for i in 0..500 {
+            props.insert(
+                format!("p{i}"),
+                json!({"type": "string", "pattern": filler, "minLength": 1}),
+            );
+        }
+        let schema = json!({
+            "type": "object",
+            "properties": props,
+            "required": (0..500).map(|i| json!(format!("p{i}"))).collect::<Vec<_>>(),
+            "additionalProperties": false
+        });
+        let bytes = serde_json::to_string(&schema).unwrap().len();
+        assert!(bytes > 120_000, "fixture must be past the gate cap: {bytes}");
+        let (_all, strict, _shipped, _desc) = run(schema);
+        assert_eq!(
+            strict,
+            None,
+            "an oversized document ships unchanged and non-strict"
+        );
+    }
+
+    // G-1 keep-side: a mid-size document still judges and ships.
+    #[test]
+    fn a_midsize_schema_still_judges() {
+        let filler = "a".repeat(64);
+        let mut props = serde_json::Map::new();
+        for i in 0..200 {
+            props.insert(format!("p{i}"), json!({"type": "string", "minLength": 1, "default": filler}));
+        }
+        let (_all, strict, _shipped, _desc) = run(json!({
+            "type": "object",
+            "properties": props,
+            "required": (0..200).map(|i| json!(format!("p{i}"))).collect::<Vec<_>>(),
+            "additionalProperties": false
+        }));
+        assert_eq!(strict, Some(true), "under the cap the gate judges normally");
+    }
+
+    // G-3 (r11): the memo's clear-on-full policy thrashed catalogs with
+    // more than 256 distinct tools — every step re-judged essentially
+    // every tool. The table now evicts the OLDEST entry, so warm
+    // verdicts survive churn.
+    #[test]
+    fn the_memo_evicts_the_oldest_entry_instead_of_clearing() {
+        let entry = StrictGateMemoEntry {
+            strict: false,
+            normalized: None,
+            note: None,
+        };
+        let first_key = strict_gate_memo_key("\"first\"");
+        strict_gate_memo_record(&first_key, &entry);
+        for i in 0..STRICT_GATE_MEMO_MAX_ENTRIES {
+            let key = strict_gate_memo_key(&format!("\"churn-{i}\""));
+            strict_gate_memo_record(&key, &entry);
+        }
+        assert!(
+            strict_gate_memo_get(&first_key).is_some(),
+            "the first entry survives a full-table insert — FIFO eviction, not clear"
+        );
+    }
+
+    // D-1/C-6 (r11): the group-note verb read only the branches' own
+    // `type`+`required`; a kept root floor (`minProperties`) that
+    // rejects the groupless instance on the flattened wire makes "may
+    // be" a lie — the note must say "must".
+    #[test]
+    fn the_group_note_verb_bows_to_a_kept_root_floor() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "additionalProperties": false,
+            "minProperties": 1,
+            "oneOf": [{"required": ["a"]}, {"type": "object"}]
+        });
+        let note = sanitize_for_responses(&mut schema);
+        let note = note.unwrap_or_default();
+        assert!(
+            note.contains("must be provided"),
+            "the wire rejects the groupless instance (minProperties 1) — the verb is must: {note}"
+        );
+        assert!(
+            !note.contains("may be provided"),
+            "the old verb licensed a call the wire rejects: {note}"
+        );
+    }
+}
