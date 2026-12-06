@@ -1859,6 +1859,18 @@ impl<'a> Default for SchemaView<'a> {
 /// no surviving `required` accepts `{}` itself. A scalar-typed
 /// alternative or a `false` schema admits no empty instance and keeps the
 /// strong wording.
+/// Round 42 (fresh r11 review): whether the root's OWN kept floors
+/// reject the groupless instance. The composition flatten keeps
+/// `minProperties` on the wire, so with a floor ≥ 1 the groupless call
+/// is wire-rejected and the group note must say "must" regardless of
+/// the branches' own omission admission (the floors scope the OBJECT,
+/// not the group, so one arm flips the verb sentence-wide).
+fn root_floor_rejects_empty_instance(obj: &Map<String, Value>) -> bool {
+    obj.get("minProperties")
+        .and_then(Value::as_u64)
+        .is_some_and(|floor| floor >= 1)
+}
+
 fn alternative_admits_omission(item: &Value) -> bool {
     let Some(obj) = item.as_object() else {
         return item == &Value::Bool(true);
@@ -3277,7 +3289,9 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
                     let remainder = total - STRICT_NOTE_MAX_GROUPS;
                     list.push_str(&format!(" ... (+{remainder} more groups)"));
                 }
-                let optional = key != "allOf" && items.iter().any(alternative_admits_omission);
+                let optional = key != "allOf"
+                    && items.iter().any(alternative_admits_omission)
+                    && !root_floor_rejects_empty_instance(obj);
                 let verb = if optional { "may be" } else { "must be" };
                 specific_notes.insert(
                     key,
@@ -4526,6 +4540,50 @@ fn collapse_nullable_unions(schema: &mut Value) {
             if !parent_pinned_members_survive(obj, &survivor) {
                 continue;
             }
+            // Round 42 (fresh r11 review, live-proven): the parent's OWN
+            // keywords bind null too. Under the module's conjunctive
+            // reading the authored language is `parent ∧ (null ∪
+            // survivor)`, so a parent `type` that excludes null makes
+            // the null branch dead weight — and the merged
+            // `nullable: true` marker MANUFACTURED an admission the
+            // authored schema rejected:
+            // `{"type":"string","anyOf":[{"type":"null"},{"type":"string"}]}`
+            // shipped `{"type":"string","nullable":true}`, and the Kimi
+            // lane's rehydration turns that marker into a REAL null
+            // branch on the wire. (A parent whose own pins lack null is
+            // already refused by the pinned-members funnel above — a
+            // dead pinned member is exactly the round-34 shape — so the
+            // `type` spelling is the hole.) An authored `nullable:
+            // false` keeps the merge: the marker is suppressed beside
+            // it, so the merged shape refuses null exactly like the
+            // authored conjunct did. An unprovable parent spelling (no
+            // `type`, a wider array, `nullable: true`) keeps the merge
+            // where the surviving guards pass.
+            let parent_type_admits_null = match obj.get("type") {
+                Some(Value::String(spelling)) => spelling == "null",
+                Some(Value::Array(spellings)) => spellings
+                    .iter()
+                    .any(|spelling| spelling.as_str() == Some("null")),
+                _ => true,
+            };
+            if !parent_type_admits_null && obj.get("nullable") != Some(&Value::Bool(false)) {
+                continue;
+            }
+            // Round 42 (fresh r11 review, live-proven): the oneOf
+            // double-match. Under exactly-one semantics a null instance
+            // that also satisfies the survivor validates BOTH branches
+            // and is REFUSED —
+            // `{"oneOf":[{"type":"null"},{"type":"string","nullable":true}]}`
+            // admits only strings — while the merged marker admitted it.
+            // With a type-only survivor the merge is dialect-fragile in
+            // the other direction too (a pure 2020-12 consumer DROPS the
+            // null the union admitted). The oneOf collapse stays
+            // lossless only where the parent's own refusal suppresses
+            // the marker (`nullable: false`, or the type rejection
+            // above), so oneOf keeps the authored union otherwise.
+            if key == "oneOf" && obj.get("nullable") != Some(&Value::Bool(false)) {
+                continue;
+            }
             // Merging the survivor's keys over the parent is only honest
             // when nothing is lost: a key both sides carry with differing
             // values means the parent's constraint and the branch's
@@ -4708,11 +4766,44 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
         && !is_empty_container(branch_value)
         && match key {
             "additionalProperties" | "unevaluatedProperties" => {
-                obj.contains_key("properties") || obj.contains_key("patternProperties")
+                obj.contains_key("properties")
+                    || obj.contains_key("patternProperties")
+                    // Round 42 (fresh r11 review, validator-proven): a
+                    // schema-form `additionalProperties` is itself the
+                    // evaluator — co-located with an incoming
+                    // `unevaluatedProperties` it evaluates every key the
+                    // branch closure was refusing, the closure goes
+                    // vacuous, and `{"k": "v"}` flipped authored-FAIL to
+                    // merged-PASS. The bool-false form admits nothing
+                    // anyway and stays mergeable.
+                    || matches!(obj.get("additionalProperties"), Some(Value::Object(_)))
             }
-            _ => obj.contains_key("items") || obj.contains_key("prefixItems"),
+            // Round 42 (fresh r11 review, validator-proven): `contains`
+            // is the array evaluator whose annotations reach
+            // `unevaluatedItems` only at the SAME object — the authored
+            // composition (a `contains` beside an allOf-branch closure)
+            // is callable by NOTHING, and the co-location shipped
+            // callable.
+            _ => {
+                obj.contains_key("items")
+                    || obj.contains_key("prefixItems")
+                    || obj.contains_key("contains")
+            }
         };
     if incoming_closure {
+        return true;
+    }
+    // Round 42 (fresh r11 review, live-proven): the counts/contains pair
+    // re-scopes from the `contains` side even when the incoming value is
+    // empty — the round-33 keep-side ("`contains: {}` without counts
+    // stays mergeable") reads the PARENT's counts, and an empty
+    // `contains` arriving at a node whose orphan `minContains`/
+    // `maxContains` were inert activates them: `{"minContains": 2,
+    // "anyOf": [null, {"type": "array", "contains": {}}]}` merged into
+    // arrays needing two elements where the authored union demanded one.
+    if key == "contains"
+        && (obj.contains_key("minContains") || obj.contains_key("maxContains"))
+    {
         return true;
     }
     // Round 35 (fresh r8 review, live-proven): merging a string-domain
@@ -9870,7 +9961,9 @@ fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> 
             // require (review 4604994801). allOf keeps the strong
             // wording — every branch constrains the same instance, so
             // each surviving group genuinely is required.
-            let optional = key != "allOf" && items.iter().any(alternative_admits_omission);
+            let optional = key != "allOf"
+                && items.iter().any(alternative_admits_omission)
+                && !root_floor_rejects_empty_instance(obj);
             let verb = if optional { "may be" } else { "must be" };
             notes.push(format!(
                 "{prefix} of these parameter groups {verb} provided: {list}."
@@ -11646,6 +11739,14 @@ mod tests {
 
     #[test]
     fn collapses_nullable_oneof() {
+        // Round 42 (fresh r11 review, live-proven): the oneOf null
+        // collapse is dialect-fragile in BOTH directions — under
+        // exactly-one semantics a survivor that admits null double-matches
+        // the null branch (authored refuses null, the merged marker
+        // admits it), and with a type-only survivor a pure 2020-12
+        // consumer DROPS the null the union admitted. The oneOf collapse
+        // keeps the authored union; the anyOf twin above stays lossless
+        // and keeps merging.
         let mut schema = json!({
             "oneOf": [
                 {"type": "null"},
@@ -11653,9 +11754,8 @@ mod tests {
             ]
         });
         sanitize(&mut schema);
-        assert_eq!(schema["type"], "integer");
-        assert_eq!(schema["minimum"], 0);
-        assert_eq!(schema["nullable"], true);
+        assert!(schema.get("oneOf").is_some(), "the union survives: {schema}");
+        assert_ne!(schema.get("nullable"), Some(&json!(true)));
     }
 
     #[test]
@@ -16087,9 +16187,14 @@ mod tests {
     #[test]
     fn sanitize_still_collapses_when_branch_keys_agree_or_the_parent_asserts_nothing() {
         // Equal-value keys merge losslessly, and an empty parent container
-        // asserts nothing — both keep collapsing.
+        // asserts nothing — both keep collapsing. Round 42 (fresh r11
+        // review): both legs now carry an UNTYPED parent — a `type:
+        // "object"` parent binds null, and the merge's `nullable: true`
+        // marker manufactured an admission the authored conjunct
+        // rejected (the collapse now refuses typed parents; the
+        // equal-value/empty-container intents these legs isolate live
+        // in the untyped spellings).
         let mut agreeing = json!({
-            "type": "object",
             "properties": {"a": {"type": "string"}},
             "anyOf": [
                 {"type": "object", "properties": {"a": {"type": "string"}}},
@@ -16101,7 +16206,6 @@ mod tests {
         assert!(agreeing.get("anyOf").is_none());
 
         let mut asserting_nothing = json!({
-            "type": "object",
             "properties": {},
             "anyOf": [
                 {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
@@ -23662,8 +23766,10 @@ mod strict_fixwave_r31 {
         assert_eq!(strict, None);
         // Keep-side: `additionalProperties: true` constrains nothing, so
         // the documented lossless collapse still serves the merge.
+        // Round 42: the parent `type` dropped — it binds null and the
+        // collapse refuses typed parents now; this leg isolates the
+        // true-form closure's mergeability.
         let mut schema = json!({
-            "type": "object",
             "properties": {},
             "additionalProperties": true,
             "anyOf": [
@@ -24313,8 +24419,10 @@ mod strict_fixwave_r32 {
         // stays mergeable (the additionalProperties true-form line), and
         // a parent with NO closure still collapses losslessly — the
         // collision must not over-fail the documented nullable merge.
+        // Round 42: the parent `type` dropped — it binds null and the
+        // collapse refuses typed parents now; these legs isolate the
+        // true-form/closure-free mergeability.
         let mut open = json!({
-            "type": "object",
             "properties": {},
             "unevaluatedProperties": true,
             "anyOf": [
@@ -24329,7 +24437,6 @@ mod strict_fixwave_r32 {
             "the true-form closure merges ({open})"
         );
         let mut plain = json!({
-            "type": "object",
             "properties": {},
             "anyOf": [
                 {"type": "null"},
@@ -24772,9 +24879,10 @@ mod strict_fixwave_r35 {
         }
         // Keep-side (the r6 refutation): `contains: {}` WITHOUT counts is
         // genuinely inert (both spellings require ≥1 element) and keeps
-        // merging.
+        // merging. Round 42: the parent `type` dropped — it binds null
+        // and the collapse refuses typed parents now; this leg isolates
+        // the count-free keep-side.
         let mut schema = json!({
-            "type": "array",
             "contains": {},
             "anyOf": [
                 {"type": "null"},
@@ -24849,8 +24957,10 @@ mod strict_fixwave_r35 {
             "the patternProperties feeder must keep the union: {schema}"
         );
         // Keep-side: `true` constrains nothing and stays mergeable.
+        // Round 42: the parent `type` dropped — it binds null and the
+        // collapse refuses typed parents now; this leg isolates the
+        // true-form closure's mergeability.
         let mut schema = json!({
-            "type": "object",
             "additionalProperties": true,
             "anyOf": [
                 {"type": "null"},
@@ -24865,7 +24975,6 @@ mod strict_fixwave_r35 {
         // Keep-side: the documented lossless collapse (injected empty
         // properties, no closure) is untouched.
         let mut schema = json!({
-            "type": "object",
             "anyOf": [
                 {"type": "null"},
                 {"type": "object", "properties": {"tags": {"type": "array"}}}
@@ -26598,9 +26707,10 @@ mod strict_fixwave_r40 {
         );
 
         // Keep-side: a closure arriving where NO feeder is declared
-        // still merges (nothing to re-scope).
+        // still merges (nothing to re-scope). Round 42: the parent
+        // `type` dropped — it binds null and the collapse refuses typed
+        // parents now; this leg isolates the feeder-less mergeability.
         let merged = wave_sanitized(json!({
-            "type": "object",
             "anyOf": [
                 {"type": "null"},
                 {"type": "object", "additionalProperties": false}
@@ -26710,8 +26820,10 @@ mod strict_fixwave_r40 {
 
         // Keep-side (r33 arm + r35 freeze): an empty `contains` without
         // counts pairs with nothing and keeps merging losslessly.
+        // Round 42: the parent `type` dropped — it binds null and the
+        // collapse refuses typed parents now; this leg isolates the
+        // counts-less keep-side.
         let merged = wave_sanitized(json!({
-            "type": "array",
             "anyOf": [
                 {"type": "null"},
                 {"type": "array", "contains": {}}
@@ -26775,12 +26887,15 @@ mod strict_fixwave_r40 {
             "if-survivor/then-parent merged lossily: {kept3}"
         );
 
-        // Keep-side: an inert `then: {}` beside a PINNED parent's `if`
-        // merges — the empty conditional constrains nothing, so only the
-        // live pairings refuse. (Beside a pin-free parent the
-        // SURVIVOR_NULL_SUBSCHEMA_KEYS refusal governs any
-        // conditional-bearing survivor, empty or not — the pinned path
-        // is where this wave's pairing table alone decides.)
+        // Keep-side: an inert `then: {}` beside a PINNED parent's `if`.
+        // Round 42 (fresh r11 review): this leg used to expect a merge,
+        // but the pinned/typed parent binds null — the parent's `type`
+        // and its null-less `enum` make the null branch dead weight, and
+        // the merge's `nullable: true` marker manufactured an admission
+        // past both conjuncts. The parent-null guards now refuse BEFORE
+        // the pairing table; the pairing-alone decision lives in the
+        // unpinned spellings (the mirror legs above) and the empty
+        // `then` itself stays inert.
         let merged = wave_sanitized(json!({
             "type": "object",
             "enum": [{"mode": "fast"}],
@@ -26791,10 +26906,11 @@ mod strict_fixwave_r40 {
             ]
         }));
         assert!(
-            merged.get("anyOf").is_none(),
-            "empty then refused — over-firing: {merged}"
+            merged.get("anyOf").is_some(),
+            "the typed/pinned parent binds null — the collapse keeps the union: {merged}"
         );
-        assert!(merged.get("if").is_some() && merged.get("then").is_some());
+        assert_ne!(merged.get("nullable"), Some(&Value::Bool(true)));
+        assert!(merged.get("if").is_some());
     }
 
     // ------------------------------------------------------------------
