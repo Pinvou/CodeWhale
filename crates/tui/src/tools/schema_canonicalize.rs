@@ -11,12 +11,14 @@
 //! 1. Sort every `"required"` array alphabetically.
 //! 2. Sort every `"dependentRequired"` sub-array alphabetically.
 //! 3. Sort every draft-7 `"dependencies"` NAME-TABLE sub-array
-//!    alphabetically (round 32: array-form `dependencies` is
+//!    alphabetically (round 31: array-form `dependencies` is
 //!    `dependentRequired` semantics, and its entries arrived in authored
-//!    order).
+//!    order — the round attribution follows the implementing inline
+//!    comment and the pin).
 //! 4. Recurse into all nested objects and arrays.
 //!
-//! EXCLUSION (round 32): the literal-keyed values — `enum` members,
+//! EXCLUSION (the instance-data rule; round 25 added the two `examples`
+//! spellings the sanitizer's literal-key line already carries): the literal-keyed values — `enum` members,
 //! `const`, `default`, `examples`, a non-standard `example` — are INSTANCE
 //! DATA the tool can receive, so their subtrees ship byte-for-byte and are
 //! never key-rebuilt or array-sorted; see `INSTANCE_DATA_KEYS` below.

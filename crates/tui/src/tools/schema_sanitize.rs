@@ -366,7 +366,7 @@ fn sanitize_in_instance(
 /// can spawn — answer; every targeted action errors) describes what
 /// WOULD break if the gate arm were ever removed. The titular surface
 /// is dead, so the tool ships unchanged and non-strict (pinned beside
-/// the real schema, `tools/subagent/mod.rs`).
+/// the real schema, in `tools/subagent/tests.rs`).
 /// `Web` runtime-requires `query` for `search`, `url` for `fetch`, and
 /// `port` for `wait` (`tools/web_tool.rs` dispatch) — all three actions
 /// are dead, and after the optional-removal pass the generic removal note
@@ -870,7 +870,8 @@ const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
 /// only thing the cap had to bound). The stored KEY is now a fixed-
 /// width digest (see `strict_gate_memo_key`), so the entry's
 /// normalized clone is the only per-entry footprint: ≤ 120 KB × the
-/// 256-entry table, and a full table clears.
+/// 256-entry table; a full table evicts its OLDEST entry (round 42 —
+/// the clear-on-full policy re-judged every tool mid-churn).
 const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
 
 thread_local! {
@@ -3619,11 +3620,14 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
 /// collapses away before either pass runs. `ships` reports whether the
 /// node survives the optional-removal pass — only then does its
 /// constraint still reach the wire. A null `const` is a required nullable
-/// wearing another keyword, and a schema-form `dependencies` value is
-/// semantically `dependentSchemas` (which the gate fails closed), so its
-/// draft-7 spelling fails closed too rather than shipping strict with the
-/// cross-schema requirement silently gone; the name-table form is
-/// `dependentRequired`, whose strip only widens and stays a strip.
+/// wearing another keyword, and a draft-7 `dependencies` value fails
+/// closed in BOTH spellings: the schema form is semantically
+/// `dependentSchemas` (which the gate fails closed), and the name-table
+/// form is `dependentRequired` — false in composition, where the strip
+/// composed with optional-removal and the enforced
+/// `additionalProperties: false` into a shipped schema that FORBADE the
+/// parameter the conditional requirement demands (round 33, live-proven;
+/// the inline comment below carries the full trace).
 fn has_unrepresentable_stripped_constraint(schema: &Value, ships: bool) -> bool {
     let Some(obj) = schema.as_object() else {
         return schema.as_array().is_some_and(|values| {
@@ -5688,8 +5692,17 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     // 4,000-literal flat alternation while the hostile nested bounded
     // repeat stayed under the default, which is why the screen, not the
     // limit, is the deterministic cost bound). Round 31: the budget
-    // tick sits HERE, behind the cap and every screen — a source that
-    // can never reach a verdict no longer spends the pool.
+    // tick sits HERE, behind the cap and every screen — a source the
+    // screens REJECT never spends the pool. Round 42 residual,
+    // disclosed: a source that passes every screen yet fails the Rust
+    // parse still spends its tick before `Regex::new` declines it —
+    // that family is wire-ACCEPT/Rust-REJECT (lookbehind, backreferences,
+    // literal-brace spellings), legal on the wire and unscreenable by
+    // construction — and the compile budget exists to bound compile
+    // WORK, which a tick after the parse would not. The exposure is
+    // bounded twice: `Final(None)` negative-caches the source for the
+    // thread's lifetime, and the drained-budget guard keeps any verdict
+    // reached past the pool out of the gate memo.
     let budget_left = PATTERN_COMPILES_THIS_TOOL.with(|counter| {
         let compiles = counter.get();
         if compiles < STRICT_PATTERN_COMPILE_BUDGET {
@@ -14968,7 +14981,7 @@ mod tests {
     fn strict_walker_key_families_are_pinned() {
         // The walkers share these sets through the constants; iterating a
         // constant cannot catch a deleted member, so pin both exact sets
-        // against literals (the same manifest pattern the census uses for
+        // against literals (the same manifest pattern the census will use for
         // the context notes).
         assert_eq!(
             STRICT_NAME_MAP_KEYS,
@@ -18689,36 +18702,12 @@ fn sanitize_kimi_parameters_candidate(
 /// at-least-one, pinned as intended by
 /// `kimi_parameters_converts_nested_oneof_to_supported_anyof`; the
 /// `ConflictingNestedUnion` guard covers only the both-keywords spelling),
-/// then repair empty `items` nodes.
-/// (Round 35 doc repair, fresh r8 review: the "Drop every empty `items`…"
-/// block below sat glued onto THIS item while its owner —
-/// `remove_empty_mfjs_items_schemas`, whose body comment's "provenance
-/// below" pointer it also orphaned — carried a different doc.)
-/// Drop every empty `items` schema node (`"items": {}`) from a Kimi
-/// parameters document.
-///
-/// Empty-schema nodes sit exactly where schema values live: property values,
-/// `items`, object-form `additionalProperties`, `anyOf` branches, and `$defs`
-/// entries. `properties` itself is a name map, so its own emptiness is legal
-/// and only its values are visited. `oneOf` needs no visit: this runs after
-/// `normalize_kimi_compatibility` has converted every non-root `oneOf` to
-/// `anyOf`, and root composition was already flattened before that.
-/// Schema values under keywords MFJS rejects (`contains`, `prefixItems`,
-/// `patternProperties`, `not`, `if`/`then`/`else`, `propertyNames`,
-/// `unevaluatedProperties`, `unevaluatedItems`, nested `allOf`, tuple-form
-/// `items`) need no visit: the keyword itself fails closed —
-/// `UnsupportedKeyword`, `UnsupportedNestedAllOf` for a nested `allOf`, or
-/// `InvalidSchemaNode` for tuple-form `items` — before a stranded empty
-/// `items` node inside one could matter. `dependentSchemas` is the one
-/// exception in shape: `strip_dependent_keywords` removes it (with its
-/// subtree) rather than failing closed, so it cannot strand one either.
-///
-/// Children are visited before the node's own `items` check so a nested
-/// repair can empty the parent (`"items": {"items": {}}` is vacuously true
-/// once the inner keyword is gone, so dropping the outer keyword is still
-/// semantics-preserving). Every removal keeps the document equivalent: an
-/// absent `items` keyword already means unconstrained items, so a legal
-/// document passes through unchanged.
+/// then hand the document to the empty-`items` repair —
+/// `remove_empty_mfjs_items_schemas`, whose doc carries that pass's own
+/// contract. (Round 42, fresh r11 review: the repair's doc block sat
+/// glued below the round-35 repair note here in stale pre-repair
+/// wording while claiming the glue had been moved; the foreign block is
+/// gone and the pointer remains.)
 fn normalize_kimi_compatibility(
     schema: &mut Value,
     is_root: bool,

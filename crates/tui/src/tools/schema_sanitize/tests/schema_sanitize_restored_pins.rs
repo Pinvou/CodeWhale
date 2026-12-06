@@ -15,6 +15,26 @@
 // notes (the R2 diagnostic wording truth-up and the xAI root-enum/not
 // note disclosure); the remaining re-grafts stay verbatim.
 //
+// Round 42 (fresh r11 review) — reconciliation completions: the census
+// above scopes itself to base `mod tests` fns, so it owes two notes.
+// (1) Base `kimi_tests` ALSO lost one pin to the PR's mechanisms —
+// `kimi_sanitize_preserves_type_injected_into_nested_anyof_item`
+// (base line ~8408): the round-34/35 N-10 contract deliberately
+// inverted its expectation (branches stay untyped, the parent type is
+// restored), and the replacement coverage is
+// `kimi_sanitize_leaves_a_nested_union_branch_untyped` /
+// `kimi_sanitize_pushes_type_into_anyof_items` /
+// `kimi_sanitize_injects_missing_anyof_item_types`. So the full
+// arithmetic is: base `mod tests` dropped 83 = 80 re-grafted here + 2
+// superseded (above) + 1 kimi_tests survivor; base `kimi_tests` dropped
+// 1 more, superseded by N-10 (this note). (2) Eight pins that STAYED in
+// head's modules carry bodies re-contracted to the PR's deliberate
+// contracts (six in `mod tests` — the nullable-marking → optional-
+// removal family — and two in `kimi_tests`: the N-10 parent-restore
+// re-cut and the `$def` screening addition in the observed-keywords
+// probe); the adaptations are forced by the documented behavior changes
+// and visible in the diff.
+//
 // WIRING (applied by the integrating lane, not by this file): inside
 // `mod tests` in `schema_sanitize.rs`, declare
 //
