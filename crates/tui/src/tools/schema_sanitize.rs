@@ -698,10 +698,6 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // (SipHash of the serialized bytes plus its length), so the
         // stored key no longer scales with the schema and the entry
         // footprint alone carries the bound.
-        let memo_key = serde_json::to_string(&tool.input_schema)
-            .ok()
-            .filter(|serialized| serialized.len() <= STRICT_GATE_MEMO_MAX_SCHEMA_BYTES)
-            .map(|serialized| strict_gate_memo_key(&serialized));
         // Round 34 (fresh r7 review, live-proven): the name disposition is a
         // function of the tool NAME, not the schema bytes, so it runs AHEAD
         // of the bytes-keyed memo. The memo get used to fire first: a tool
@@ -713,7 +709,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // through the real funnel; the name-gated-alone and agent-first
         // order controls stayed closed, isolating the bypass). The name
         // branch still records nothing: an ordinary tool with the same
-        // bytes must judge on its own merits.
+        // bytes must judge on its own merits. Round 42: it also runs
+        // ahead of the KEY CONSTRUCTION — a name-determined verdict has
+        // no reason to serialize the schema first.
         if STRICT_UNUSABLE_TOOLS.contains(&tool.name.as_str()) {
             // The runtime demands parameters the schema marks optional (see
             // the list above); the removal pass would leave the tool strict
@@ -726,6 +724,40 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
             all_strict = false;
             continue;
         }
+        // Round 42 (fresh r11 review, measured): a cheap incremental
+        // pre-measure caps the gate's input BEFORE any serialization —
+        // `serialized_len_capped` walks the tree counting bytes and
+        // aborts at the cap, so a multi-MB schema pays O(cap), not the
+        // full serialization the old memo-key path paid first (all three
+        // byte gates were check-after-allocation). The gate itself (7
+        // full-tree passes + 2 deep clones + judge calls whose per-call
+        // work scales with document bytes) gains the same document
+        // ceiling as the sibling lanes: a ~2 MB tool measured 40 ms per
+        // invocation, memo-ineligible, re-paid EVERY step — this fork
+        // disables the only upstream schema-size bound
+        // (`core/session.rs` sentinels). Past the cap the tool ships
+        // unchanged and non-strict (availability, the conservative
+        // direction; the cap is the same 120 KB the xAI/MFJS document
+        // gates draw).
+        let mut measured = 0usize;
+        serialized_len_capped(
+            &tool.input_schema,
+            STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
+            &mut measured,
+        );
+        if measured > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES {
+            tracing::debug!(
+                tool = %tool.name,
+                "strict mode: schema past the gate's document cap; shipping unchanged and non-strict"
+            );
+            tool.strict = None;
+            all_strict = false;
+            continue;
+        }
+        let memo_key = serde_json::to_string(&tool.input_schema)
+            .ok()
+            .filter(|serialized| serialized.len() <= STRICT_GATE_MEMO_MAX_SCHEMA_BYTES)
+            .map(|serialized| strict_gate_memo_key(&serialized));
         if let Some(entry) = memo_key.as_ref().and_then(|key| strict_gate_memo_get(key)) {
             apply_strict_gate_verdict(tool, &entry, &mut all_strict);
             continue;
@@ -844,6 +876,14 @@ const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
 thread_local! {
     static STRICT_GATE_MEMO: std::cell::RefCell<std::collections::HashMap<String, StrictGateMemoEntry>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    // Round 42 (fresh r11 review): insertion order for the eviction
+    // policy — the old full-table CLEAR thrashed catalogs with more
+    // than 256 distinct tools (every step re-judged essentially every
+    // tool mid-churn); the OLDEST entry goes instead, so warm verdicts
+    // survive churn and the 256-entry bound stays.
+    static STRICT_GATE_MEMO_ORDER:
+        std::cell::RefCell<std::collections::VecDeque<String>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     // Round 41 (fresh r10 review): the digest's SipHash key, drawn once
     // per thread. `DefaultHasher::new()` seeds the FIXED constants
     // (0, 0) — only `RandomState` randomizes — so the old
@@ -884,10 +924,21 @@ fn strict_gate_memo_key(serialized: &str) -> String {
 fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
     STRICT_GATE_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if memo.len() >= STRICT_GATE_MEMO_MAX_ENTRIES && !memo.contains_key(key) {
-            memo.clear();
+        if memo.contains_key(key) {
+            memo.insert(key.to_string(), entry.clone());
+            return;
+        }
+        if memo.len() >= STRICT_GATE_MEMO_MAX_ENTRIES {
+            // Round 42 (fresh r11 review): evict the OLDEST entry — the
+            // full-table clear re-judged every tool mid-churn.
+            if let Some(oldest) =
+                STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().pop_front())
+            {
+                memo.remove(&oldest);
+            }
         }
         memo.insert(key.to_string(), entry.clone());
+        STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().push_back(key.to_string()));
     });
 }
 
@@ -1189,9 +1240,14 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
     // flattening fallback path (sanitize_for_responses) like a union the
     // rehearsal declined — no flattening verdict is rendered for a
     // document the lane refuses to walk.
-    let parameters_byte_gate = serde_json::to_vec(parameters)
-        .map(|bytes| bytes.len() <= XAI_REHEARSAL_MAX_SCHEMA_BYTES)
-        .unwrap_or(true);
+    // Round 42 (fresh r11 review): the gate measures with the
+    // incremental early-exit walker instead of a full serialization —
+    // the old `to_vec` paid the whole allocation before the compare,
+    // and an over-cap document now costs O(cap), not its own size. The
+    // admitted/declined split is unchanged.
+    let mut measured = 0usize;
+    serialized_len_capped(parameters, XAI_REHEARSAL_MAX_SCHEMA_BYTES, &mut measured);
+    let parameters_byte_gate = measured <= XAI_REHEARSAL_MAX_SCHEMA_BYTES;
     if parameters_byte_gate
         && root_union_is_all_object_branches(parameters)
         && union_branches_keep_required(parameters)
@@ -3878,8 +3934,24 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                         // (the abstention the branch caps elsewhere draw).
                         // The cap check runs BEFORE the pair budget is
                         // taken so a stood-down arm borrows nothing.
+                        // Round 42 (fresh r11 review, live-proven): the
+                        // standdown abstained compatible where nothing
+                        // else judges — the composition arm REFUSES
+                        // properties-bearing nodes, so a wide union whose
+                        // every branch contradicts the node's own pin
+                        // shipped strict callable by nothing (513
+                        // branches of `x: "b"` beside a node pin
+                        // `x: "a"`). Properties-bearing nodes fail closed
+                        // past the cap (the declared properties are
+                        // judged constraints, the same round-23 line the
+                        // exhaustion bounds draw); without them the
+                        // composition arms genuinely judge and the old
+                        // standdown stands.
                         const STRICT_COVERAGE_BRANCH_CAP: usize = 512;
                         if branches.len() > STRICT_COVERAGE_BRANCH_CAP {
+                            if obj.contains_key("properties") {
+                                return true;
+                            }
                             return false;
                         }
                         let mut budget = pair_budget_take();
@@ -4801,9 +4873,7 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     // `maxContains` were inert activates them: `{"minContains": 2,
     // "anyOf": [null, {"type": "array", "contains": {}}]}` merged into
     // arrays needing two elements where the authored union demanded one.
-    if key == "contains"
-        && (obj.contains_key("minContains") || obj.contains_key("maxContains"))
-    {
+    if key == "contains" && (obj.contains_key("minContains") || obj.contains_key("maxContains")) {
         return true;
     }
     // Round 35 (fresh r8 review, live-proven): merging a string-domain
@@ -7180,6 +7250,46 @@ fn enum_members_within_judge_cap(members: &[Value]) -> bool {
 /// [`enum_members_within_judge_cap`].
 const ENUM_PAIR_MEMBER_BYTES_CAP: usize = 4_096;
 
+/// Round 42 (fresh r11 review, live-proven): the OVERSIZED-enum
+/// membership scan. The old both-oversized abstention reasoned "nothing
+/// else could contradict" — but the skipped judgment (enum-vs-enum
+/// membership) is exactly the contradiction: two disjoint 300-member
+/// enum-only sides shipped strict callable by nothing. The round-24
+/// hash is linear in the byte-capped total, so the scan runs here with
+/// a shared byte budget; `None` (a member too large to hash, or the
+/// budget exhausted) is the honest fail-closed direction — the enums
+/// are judged constraints themselves.
+const OVERSIZED_ENUM_SCAN_BUDGET: usize = 65_536;
+fn oversized_enum_disjoint_within_budget(a: &[Value], b: &[Value]) -> Option<bool> {
+    let mut budget = OVERSIZED_ENUM_SCAN_BUDGET;
+    let mut set = std::collections::HashSet::new();
+    for member in a {
+        let mut member_len = 0usize;
+        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+        if member_len > ENUM_PAIR_MEMBER_BYTES_CAP {
+            return None;
+        }
+        budget = budget.checked_sub(member_len)?;
+        let mut bytes = Vec::new();
+        pinned_canonical_bytes(member, &mut bytes);
+        set.insert(bytes);
+    }
+    for member in b {
+        let mut member_len = 0usize;
+        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+        if member_len > ENUM_PAIR_MEMBER_BYTES_CAP {
+            return None;
+        }
+        budget = budget.checked_sub(member_len)?;
+        let mut bytes = Vec::new();
+        pinned_canonical_bytes(member, &mut bytes);
+        if set.contains(&bytes) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Whether a schema node carries any keyword the strict judges actually
 /// judge (a declared type, pins, bounds, pattern/format, items, a
 /// properties map, or a union): the exhaustion guards use it to keep
@@ -8060,33 +8170,46 @@ fn schema_pair_satisfiable(
         // side's constraints and — when both sides pin — share at least
         // one value with it.
         if let Some(members) = pinned.get("enum").and_then(Value::as_array) {
-            if let Some(other_members) = other.get("enum").and_then(Value::as_array)
-                && enum_pair_chaseable
-            {
-                // Round 24: the membership scan hashes the other side's
-                // canonical bytes instead of comparing every pair — the
-                // quadratic value-equality scan is what the member-count
-                // cap was guarding, and the hash is linear in the
-                // byte-capped total, so disjointness stays exact for the
-                // oversized-count shapes that used to abstain (a
-                // 300-vs-300-member pair whose every member differs now
-                // fails closed through the scan, and a shared member —
-                // across number spellings, via the exact canonical
-                // encoding — keeps the union shipping).
-                let other_set: std::collections::HashSet<Vec<u8>> = other_members
-                    .iter()
-                    .map(|member| {
+            if let Some(other_members) = other.get("enum").and_then(Value::as_array) {
+                if enum_pair_chaseable {
+                    // Round 24: the membership scan hashes the other side's
+                    // canonical bytes instead of comparing every pair — the
+                    // quadratic value-equality scan is what the member-count
+                    // cap was guarding, and the hash is linear in the
+                    // byte-capped total, so disjointness stays exact for the
+                    // oversized-count shapes that used to abstain (a
+                    // 300-vs-300-member pair whose every member differs now
+                    // fails closed through the scan, and a shared member —
+                    // across number spellings, via the exact canonical
+                    // encoding — keeps the union shipping).
+                    let other_set: std::collections::HashSet<Vec<u8>> = other_members
+                        .iter()
+                        .map(|member| {
+                            let mut bytes = Vec::new();
+                            pinned_canonical_bytes(member, &mut bytes);
+                            bytes
+                        })
+                        .collect();
+                    if !members.iter().any(|member| {
                         let mut bytes = Vec::new();
                         pinned_canonical_bytes(member, &mut bytes);
-                        bytes
-                    })
-                    .collect();
-                if !members.iter().any(|member| {
-                    let mut bytes = Vec::new();
-                    pinned_canonical_bytes(member, &mut bytes);
-                    other_set.contains(&bytes)
-                }) {
-                    return false;
+                        other_set.contains(&bytes)
+                    }) {
+                        return false;
+                    }
+                } else {
+                    // Round 42 (fresh r11 review, live-proven): the
+                    // both-oversized abstention is gone — the skipped
+                    // judgment (enum-vs-enum membership) is exactly the
+                    // contradiction, and the budgeted scan decides in
+                    // linear time; past its budget the honest verdict is
+                    // fail-closed.
+                    match oversized_enum_disjoint_within_budget(members, other_members) {
+                        Some(true) => {}
+                        // Disjoint, or the scan could not run to a
+                        // decision: either way the pair admits nothing.
+                        _ => return false,
+                    }
                 }
             }
             // Round 23: past the caps the membership and value scans below
@@ -8095,8 +8218,8 @@ fn schema_pair_satisfiable(
             // side's `maximum`). When a judged non-enum constraint is in
             // play AND the pinned-side value scan cannot run either, the
             // honest verdict is fail-closed; a runnable value scan still
-            // gets to prove compatibility first. Two oversized enum-only
-            // sides keep the abstention.
+            // gets to prove compatibility first. (The enum-only oversized
+            // pair is decided by the round-42 budgeted scan above.)
             if !enum_pair_chaseable
                 && pair_has_non_enum_constraints
                 && !enum_members_within_judge_cap(members)
@@ -8499,17 +8622,30 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
         // declaration and joins the gate; wider arrays (integer+null,
         // integer+number) keep abstaining — null instances ignore bounds
         // and real instances make the scan unprovable.
-        let declares_integer_only = match obj.get("type") {
-            Some(Value::String(spelling)) => spelling == "integer",
-            Some(Value::Array(spellings)) => {
-                spellings.len() == 1 && spellings[0].as_str().is_some_and(|s| s == "integer")
-            }
-            _ => false,
+        // Round 42 (fresh r11 review, live-proven): a `number`-typed node
+        // joins behind an INTEGRAL `multipleOf` — every wire multiple of
+        // an integral m is an integer, so the integer-line scan stays
+        // exhaustive over real-valued windows (`[1, 2] x 5` is provably
+        // empty; the integer twin already failed closed). Fractional
+        // multiples and multiple-less number windows hold non-integers
+        // and keep abstaining.
+        let declared_type = match obj.get("type") {
+            Some(Value::String(spelling)) => Some(spelling.as_str()),
+            Some(Value::Array(spellings)) if spellings.len() == 1 => spellings[0].as_str(),
+            _ => None,
         };
-        if !declares_integer_only {
+        let declares_integer_only = declared_type == Some("integer");
+        let declares_number_only = declared_type == Some("number");
+        if !declares_integer_only && !declares_number_only {
             return false;
         }
         if obj.contains_key("enum") || obj.contains_key("const") || obj.contains_key("anyOf") {
+            return false;
+        }
+        let multiple_of = obj.get("multipleOf").and_then(Value::as_f64);
+        if declares_number_only
+            && !multiple_of.is_some_and(|m| m.is_finite() && m > 0.0 && m.fract() == 0.0)
+        {
             return false;
         }
         // Round 34 (fresh r7 review, live-proven residuals): the window's
@@ -8532,10 +8668,12 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
             // crossed window `numeric_bounds_contradiction` catches
             // already fails the tool closed; this arm adds the
             // exclusive/fractional emptiness the old read could not
-            // see.)
+            // see.) Round 42: for the number-typed gate the candidates
+            // are exactly the wire multiples of an integral m — all
+            // integers — so the line read is exhaustive here too.
             return true;
         }
-        let Some(multiple) = obj.get("multipleOf").and_then(Value::as_f64) else {
+        let Some(multiple) = multiple_of else {
             return false;
         };
         if !multiple.is_finite() || multiple <= 0.0 {
@@ -8627,6 +8765,39 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
                     || key.as_str().starts_with("x-")
                 {
                     continue;
+                }
+                // Round 42 (fresh r11 review, live-proven): union
+                // semantics — a dead branch is harmless dead weight (the
+                // gate's pinned leniency), but the walk killed the whole
+                // tool on a single dead INTEGER branch while its
+                // NUMBER-typed twin shipped through the live branch. The
+                // union is fatal only when EVERY branch is a
+                // provably-empty window; anything else defers to the
+                // composition gate's own union arms.
+                if matches!(key.as_str(), "anyOf" | "oneOf") {
+                    if let Some(branches) = value.as_array()
+                        && !branches.is_empty()
+                        && branches
+                            .iter()
+                            .all(|branch| branch.as_object().is_some_and(node_window_empty))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                // Round 42: an array that can be empty admits `[]`
+                // regardless of its element windows — the items window is
+                // fatal only behind a floor (`minItems`, or `contains`
+                // whose default `minContains` is 1).
+                if matches!(key.as_str(), "items" | "prefixItems") {
+                    let floor = obj
+                        .get("minItems")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .max(obj.get("minContains").and_then(Value::as_u64).unwrap_or(0));
+                    if floor == 0 && !obj.contains_key("contains") {
+                        continue;
+                    }
                 }
                 if walk(value) {
                     return true;
@@ -8785,9 +8956,12 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
     //
     // The scan stays an INTEGER scan: a real-valued window holds
     // fractions between the points (`[1, 2] x 0.01` admits 1.28
-    // exactly), so it runs only when a side forces integers or the
-    // tightened window holds the single point; a number-typed pair
-    // keeps the crossing arms' read.
+    // exactly), so it runs only when a side forces integers, the
+    // tightened window holds the single point — or, round 42 (fresh r11
+    // review), every `multipleOf` in play is INTEGRAL: every wire
+    // multiple of an integral m is an integer, so the integer-line scan
+    // stays exhaustive over real-valued windows then too. Fractional
+    // multiples keep a number-typed pair on the crossing arms' read.
     let integer_scan_sound_for = |obj: &Map<String, Value>| match obj.get("type") {
         Some(Value::String(spelling)) => spelling == "integer",
         Some(Value::Array(spellings)) => {
@@ -8853,8 +9027,12 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         };
         match (scan_lower, scan_upper) {
             (Some(lower), Some(upper)) if lower <= upper => {
-                let integer_scan_sound =
-                    lower == upper || integer_scan_sound_for(a) || integer_scan_sound_for(b);
+                let multiples_all_integral =
+                    multiples.iter().all(|m| m.is_finite() && m.fract() == 0.0);
+                let integer_scan_sound = lower == upper
+                    || integer_scan_sound_for(a)
+                    || integer_scan_sound_for(b)
+                    || multiples_all_integral;
                 if integer_scan_sound
                     && upper
                         .checked_sub(lower)
@@ -11639,7 +11817,14 @@ mod strict_fixwave_r21 {
         // two-node pin above covers, at a width the recursion could not
         // survive.
         let mut defs = serde_json::Map::new();
-        let links = 100_000usize;
+        // Round 42: the width dropped under the strict gate's 120 KB
+        // document cap — a 100k-def document is ~9 MB serialized and the
+        // gate now abstains it to non-strict before the cycle check
+        // runs (the sibling xAI/MFJS lanes already refused such
+        // documents at the same line). The cycle-check intent survives
+        // at this width: a per-node-recursive regression still recurses
+        // once per def and the trailing cycle must still fail closed.
+        let links = 800usize;
         for i in 0..links {
             let target = if i + 1 < links {
                 format!("#/$defs/d{}", i + 1)
@@ -11667,9 +11852,12 @@ mod strict_fixwave_r21 {
     fn strict_mode_cycle_check_stays_quiet_on_a_wide_acyclic_def_chain() {
         // The same width without the cycle keeps shipping: the shared
         // settled set must not read shared exploration as a cycle, and
-        // the walk must terminate in linear time.
+        // the walk must terminate in linear time. Round 42: the width
+        // sits under the strict gate's 120 KB document cap (a 50k-def
+        // document is ~4.5 MB and the gate abstains it to non-strict —
+        // the second leg pins that new ceiling explicitly).
         let mut defs = serde_json::Map::new();
-        let links = 50_000usize;
+        let links = 800usize;
         for i in 0..links {
             let target = if i + 1 < links {
                 format!("#/$defs/d{}", i + 1)
@@ -11691,6 +11879,34 @@ mod strict_fixwave_r21 {
         let (all, strict) = verdict(authored);
         assert!(all);
         assert_eq!(strict, Some(true));
+
+        // Round 42: past the gate's document cap the tool ships
+        // unchanged and non-strict — the availability ceiling the
+        // sibling lanes already draw, bounding the per-step gate cost
+        // (a multi-MB tool re-paid the full pipeline every step,
+        // memo-ineligible).
+        let mut huge_defs = serde_json::Map::new();
+        let links = 50_000usize;
+        for i in 0..links {
+            let target = if i + 1 < links {
+                format!("#/$defs/d{}", i + 1)
+            } else {
+                "#/$defs/concrete".to_string()
+            };
+            huge_defs.insert(
+                format!("d{}", i),
+                json!({"type": "object", "properties": {"p": {"$ref": target}}, "required": ["p"]}),
+            );
+        }
+        huge_defs.insert("concrete".to_string(), json!({"type": "string"}));
+        let (huge_all, huge_strict) = verdict(json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/concrete"}},
+            "required": ["x"],
+            "$defs": Value::Object(huge_defs)
+        }));
+        assert!(!huge_all);
+        assert_eq!(huge_strict, None);
     }
 }
 
@@ -11754,7 +11970,10 @@ mod tests {
             ]
         });
         sanitize(&mut schema);
-        assert!(schema.get("oneOf").is_some(), "the union survives: {schema}");
+        assert!(
+            schema.get("oneOf").is_some(),
+            "the union survives: {schema}"
+        );
         assert_ne!(schema.get("nullable"), Some(&json!(true)));
     }
 
@@ -26518,8 +26737,13 @@ mod strict_fixwave_r39 {
         }));
         assert!(!all, "no integer lies in [10.5, 10.9]");
         assert_eq!(strict, None);
-        // A real-admitting window declines the scan: the gate leaves a
-        // number-typed node alone and the tool ships strict.
+        // Round 42 (fresh r11 review): the number-typed twin of the same
+        // window now fails closed too — every wire multiple of an
+        // integral 2 is an integer, so the integer-line read is
+        // exhaustive over the real-valued window, and no multiple of 2
+        // lies in [10.5, 10.9]. The old abstention shipped strict
+        // callable by nothing (this fixture WAS the provably-empty
+        // keep-side the r11 review flagged).
         let (all2, strict2) = verdict(json!({
             "type": "object",
             "properties": {"n": {
@@ -26530,8 +26754,25 @@ mod strict_fixwave_r39 {
             }},
             "required": ["n"]
         }));
-        assert!(all2, "a number-typed window abstains the scan: {strict2:?}");
-        assert_eq!(strict2, Some(true));
+        assert!(!all2, "the number-typed twin fails closed: {strict2:?}");
+        assert_eq!(strict2, None);
+        // Fractional multiples keep the abstention: real-valued windows
+        // hold non-integer multiples the integer scan cannot see.
+        let (all_frac, strict_frac) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1,
+                "maximum": 2,
+                "multipleOf": 0.01
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all_frac,
+            "a fractional multiple keeps the abstention: {strict_frac:?}"
+        );
+        assert_eq!(strict_frac, Some(true));
         // The ["integer","null"] spelling fails closed via the null
         // family (the strict subset cannot represent null instances) —
         // a different wall than this gate.
@@ -27513,11 +27754,22 @@ mod strict_fixwave_r40_perf {
         };
         let mut wide = vec![union_tool(600)];
         let wide_all = prepare_tools_for_strict_mode(&mut wide);
+        // Round 42 (fresh r11 review, live-proven): the standdown used
+        // to abstain compatible, but the composition arm REFUSES
+        // properties-bearing nodes — nothing judged a wide union whose
+        // branches contradict the node's own pins, and strict shipped
+        // callable by nothing. Past the cap a properties-bearing union
+        // now fails closed: this satisfiable shape pays the disclosed
+        // availability cost (a >512-branch tool schema is pathological
+        // in practice), and the r11 review's 513-contradicting-branches
+        // fixture — the hole the old abstention left open — ships
+        // non-strict.
         assert!(
-            wide_all,
-            "past the cap the composition arms judge satisfiability, and the union is satisfiable"
+            !wide_all,
+            "past the cap a properties-bearing union fails closed: {:?}",
+            wide[0].strict
         );
-        assert_eq!(wide[0].strict, Some(true));
+        assert_eq!(wide[0].strict, None);
 
         let mut narrow = vec![union_tool(8)];
         let narrow_all = prepare_tools_for_strict_mode(&mut narrow);
@@ -28154,10 +28406,7 @@ mod strict_fixwave_r42 {
         });
         sanitize(&mut s);
         let x = &s["properties"]["x"];
-        assert!(
-            x.get("anyOf").is_some(),
-            "the authored union survives: {x}"
-        );
+        assert!(x.get("anyOf").is_some(), "the authored union survives: {x}");
         assert_ne!(
             x.get("nullable"),
             Some(&json!(true)),
@@ -28179,10 +28428,7 @@ mod strict_fixwave_r42 {
         });
         sanitize(&mut s);
         let x = &s["properties"]["x"];
-        assert!(
-            x.get("anyOf").is_some(),
-            "the authored union survives: {x}"
-        );
+        assert!(x.get("anyOf").is_some(), "the authored union survives: {x}");
         assert_ne!(
             x.get("nullable"),
             Some(&json!(true)),
@@ -28335,8 +28581,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict,
-            None,
+            strict, None,
             "5k in [1, 2] is empty for real values too — the window fails closed"
         );
     }
@@ -28388,8 +28633,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict,
-            None,
+            strict, None,
             "past the cap, with properties, nothing else judges — fail closed"
         );
     }
@@ -28410,8 +28654,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict,
-            None,
+            strict, None,
             "the oversized pair's membership is decidable in linear time — fail closed"
         );
     }
@@ -28432,7 +28675,11 @@ mod strict_fixwave_r42 {
             "required": ["e"],
             "additionalProperties": false
         }));
-        assert_eq!(strict, Some(true), "the shared member keeps the union alive");
+        assert_eq!(
+            strict,
+            Some(true),
+            "the shared member keeps the union alive"
+        );
     }
 
     // M-H (r11): the bare-window walk treated an INTEGER-typed dead
@@ -28473,7 +28720,10 @@ mod strict_fixwave_r42 {
             "required": ["u", "keep"],
             "additionalProperties": false
         }));
-        assert_eq!(strict, None, "every branch provably empty — the union admits nothing");
+        assert_eq!(
+            strict, None,
+            "every branch provably empty — the union admits nothing"
+        );
     }
 
     // M-H's items twin: an array that can be empty admits `[]`
@@ -28518,11 +28768,13 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         });
         let bytes = serde_json::to_string(&schema).unwrap().len();
-        assert!(bytes > 120_000, "fixture must be past the gate cap: {bytes}");
+        assert!(
+            bytes > 120_000,
+            "fixture must be past the gate cap: {bytes}"
+        );
         let (_all, strict, _shipped, _desc) = run(schema);
         assert_eq!(
-            strict,
-            None,
+            strict, None,
             "an oversized document ships unchanged and non-strict"
         );
     }
@@ -28533,7 +28785,10 @@ mod strict_fixwave_r42 {
         let filler = "a".repeat(64);
         let mut props = serde_json::Map::new();
         for i in 0..200 {
-            props.insert(format!("p{i}"), json!({"type": "string", "minLength": 1, "default": filler}));
+            props.insert(
+                format!("p{i}"),
+                json!({"type": "string", "minLength": 1, "default": filler}),
+            );
         }
         let (_all, strict, _shipped, _desc) = run(json!({
             "type": "object",
@@ -28561,9 +28816,22 @@ mod strict_fixwave_r42 {
             let key = strict_gate_memo_key(&format!("\"churn-{i}\""));
             strict_gate_memo_record(&key, &entry);
         }
+        // FIFO: the FIRST entry is legitimately evicted by the churn
+        // (it is the oldest when the table is full) — what the old
+        // clear-on-full destroyed was every OTHER entry. An early-churn
+        // entry still hits after a full-table insert; under the clear
+        // policy the table held only the last key.
+        let early_churn = strict_gate_memo_key("\"churn-10\"");
         assert!(
-            strict_gate_memo_get(&first_key).is_some(),
-            "the first entry survives a full-table insert — FIFO eviction, not clear"
+            strict_gate_memo_get(&early_churn).is_some(),
+            "an early-churn entry survives a full-table insert — FIFO eviction, not clear"
+        );
+        let latest =
+            strict_gate_memo_key(&format!("\"churn-{}\"", STRICT_GATE_MEMO_MAX_ENTRIES - 1));
+        assert!(strict_gate_memo_get(&latest).is_some());
+        assert!(
+            strict_gate_memo_get(&first_key).is_none(),
+            "the oldest goes"
         );
     }
 
