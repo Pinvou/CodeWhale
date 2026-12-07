@@ -9614,11 +9614,13 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
             // One serialized size per distinct reference per pass: many
             // candidates commonly point at the same `$defs` entry, and
             // re-serializing it per candidate was the quadratic hot path.
-            let added = *inlined_sizes.entry(reference.to_string()).or_insert_with(|| {
-                serde_json::to_vec(resolved)
-                    .map(|encoded| encoded.len())
-                    .unwrap_or(usize::MAX)
-            });
+            let added = *inlined_sizes
+                .entry(reference.to_string())
+                .or_insert_with(|| {
+                    serde_json::to_vec(resolved)
+                        .map(|encoded| encoded.len())
+                        .unwrap_or(usize::MAX)
+                });
             if inlined_bytes.saturating_add(added) > MFJS_MAX_SCHEMA_BYTES {
                 continue;
             }

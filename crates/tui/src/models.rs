@@ -409,9 +409,7 @@ pub fn max_output_tokens_for_model(model: &str) -> Option<u32> {
         // the 131,072 default generation size. Automatic request sizing is
         // unaffected: `effective_max_output_tokens` still caps a documented
         // ceiling at the ordinary 64K request cap.
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => {
-            Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
-        }
+        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS),
         // The membership spellings are plan-tier dependent and the
         // vendor-prefixed spellings name a third-party gateway rather than the
         // direct platform, so neither inherits the direct maximum from a model

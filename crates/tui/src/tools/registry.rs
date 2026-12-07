@@ -1977,8 +1977,7 @@ mod raw_budget_tests {
         // pin cannot pass by the strict lane quietly gaining these keywords.
         let mut strict_probe = bounds.clone();
         assert!(
-            crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_probe)
-                .is_err(),
+            crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_probe).is_err(),
             "the fixture must stay outside the MFJS strict subset"
         );
 
