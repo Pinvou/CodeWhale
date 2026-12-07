@@ -529,14 +529,13 @@ pub fn build_purge_tool() -> Tool {
         allowed_callers: None,
         defer_loading: None,
         input_examples: None,
-        // The purge tool is ad-hoc: it never enters the tool catalog, so it
-        // never passes `prepare_tools_for_strict_mode`, the single funnel that
-        // reshapes a schema into the strict subset. This schema has optional
-        // properties and no `additionalProperties: false`, so shipping
-        // `strict: true` made every purge request 400. `run_purge` also has no
-        // config or base URL, so it cannot answer
-        // `config::strict_tool_mode_for_route`; the safe direction is to send
-        // no strict flag rather than reshape the schema without the route gate.
+        // Never strict. Shipping `Some(true)` here sent a strict-flagged
+        // schema with three optional properties absent from `required` and
+        // no `additionalProperties: false` on every route — including the
+        // routes where the turn surface deliberately withholds strict
+        // shaping. See the `run_purge` comment for why the tool is kept
+        // out of the strict pipeline entirely rather than routed through
+        // `prepare_tools_for_strict_mode`.
         strict: None,
         cache_control: None,
     }
@@ -575,6 +574,29 @@ pub async fn run_purge(
     });
 
     // 3. Build the tool definition and the request.
+    //
+    // `purge_context` used to ship a hardcoded `strict: Some(true)` on every
+    // route: a strict-flagged schema with three optional properties (`block`,
+    // `pattern`, `with`) absent from `required` and no
+    // `additionalProperties: false` — precisely the shape
+    // `prepare_tools_for_strict_mode` exists to reshape or fail closed on —
+    // reaching the wire on routes where the turn surface deliberately
+    // withholds strict shaping.
+    //
+    // It deliberately does NOT enter the funnel even on the documented beta
+    // route. Measured verdict of `prepare_tools_for_strict_mode` on this
+    // schema: the gate ACCEPTS it and rewrites it to
+    // `{"op":…,"msg":…}` with `required: ["msg","op"]` and
+    // `additionalProperties: false` — i.e. it REMOVES `block`, `pattern`
+    // and `with`, the exact parameters the `replace` operation needs, so
+    // `/purge` would silently lose condensing and keep only `remove`. The
+    // sanitizer's own answer for "the runtime demands parameters the schema
+    // marks optional" is its name-gated `STRICT_UNUSABLE_TOOLS` list, which
+    // ships such a tool unchanged and non-strict; `purge_context` belongs to
+    // that class but lives in `schema_sanitize.rs`, outside this change's
+    // file ownership. So the ad-hoc tool takes the same disposition directly:
+    // un-reshaped, non-strict, every route. Fail-closed, and `replace` keeps
+    // working.
     let purge_tool = build_purge_tool();
     let request = MessageRequest {
         model: model.to_string(),
@@ -854,6 +876,51 @@ mod tests {
         let prompt = build_purge_prompt(&msgs);
         assert!(!prompt.contains("let me think"));
         assert!(prompt.contains("Text (4 chars)"));
+    }
+
+    #[tokio::test]
+    async fn purge_tool_never_ships_a_strict_flag() {
+        // `run_purge` used to build its MessageRequest directly with a
+        // hardcoded `strict: Some(true)`, so `/purge` shipped a strict-flagged
+        // schema with three optional properties absent from `required` and no
+        // `additionalProperties: false` on EVERY route — including the routes
+        // where the engine turn surface deliberately withholds strict shaping
+        // — and never entered the sanitizer funnel. It must now ship
+        // un-reshaped and non-strict everywhere: the funnel's own verdict on
+        // this schema removes `block`/`pattern`/`with`, the parameters
+        // `replace` needs.
+        let _cost_guard = crate::cost_status::test_scope();
+        let mock = MockLlmClient::new(vec![]);
+        mock.push_message_response(msg_response_with_tool_call(json!([
+            {"op": "remove", "msg": 2}
+        ])));
+        let messages = vec![
+            msg_text("user", "hello"),
+            msg_text("assistant", "remove me"),
+            msg_text("user", "bye"),
+        ];
+
+        run_purge(&mock, ApiProvider::Deepseek, &messages, "mock", None, 4096)
+            .await
+            .expect("purge should complete");
+
+        let request = mock.last_request().expect("recorded request");
+        let tools = request.tools.expect("purge ships its ad-hoc tool");
+        assert_eq!(tools.len(), 1);
+        assert!(
+            tools[0].strict.is_none(),
+            "the ad-hoc purge tool must never carry a strict flag: {:?}",
+            tools[0].strict
+        );
+        // The authored schema survives intact, so `replace` keeps its
+        // `block`/`pattern`/`with` parameters.
+        let item = &tools[0].input_schema["properties"]["operations"]["items"];
+        for property in ["block", "pattern", "with"] {
+            assert!(
+                item["properties"].get(property).is_some(),
+                "{property} must survive: {item}"
+            );
+        }
     }
 
     #[test]
