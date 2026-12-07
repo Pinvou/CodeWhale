@@ -556,9 +556,29 @@ fn sanitize_in_instance(
         };
         for (key, v) in obj.iter_mut() {
             if matches!(key.as_str(), "oneOf" | "anyOf" | "allOf") {
+                // Round 43 (fresh r12 review, L07, live-proven): every
+                // branch of a composition applies to the SAME instance, so
+                // a SIBLING branch's `properties` declares names at this
+                // scope. `{"allOf":[{"properties":{"confirm":{…}}},
+                // {"required":["confirm"]}]}` gutted branch 2 to `{}` —
+                // the authored contract demanded `confirm` and the shipped
+                // one made it optional, on every lane that ships nested
+                // composition verbatim. Widen the inherited name context
+                // with every sibling branch's declared names instead of
+                // guessing; a branch that declares its own `properties`
+                // still resolves strictly locally (declared_local), so the
+                // founding bet is untouched for that shape.
+                let mut branch_properties = local_properties.clone();
+                if let Some(branches) = v.as_array() {
+                    for branch in branches {
+                        if let Some(props) = branch.get("properties").and_then(Value::as_object) {
+                            branch_properties.extend(props.keys().cloned());
+                        }
+                    }
+                }
                 sanitize_in_instance(
                     v,
-                    &local_properties,
+                    &branch_properties,
                     allow_required_prune,
                     under_negation,
                     negated_definitions,
@@ -4063,7 +4083,7 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
         return combine_constraint_notes(constraint_note, dependent_note);
     };
 
-    merge_root_composition_properties(obj);
+    let lost_variants = merge_root_composition_properties(obj);
     obj.insert("type".into(), Value::String("object".to_string()));
     obj.remove("oneOf");
     obj.remove("anyOf");
@@ -4092,7 +4112,10 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
     // schema's own post-collapse declaration — so it keeps local authority.
     prune_dangling_required(schema, &[], true);
     let note = combine_constraint_notes(constraint_note, dependent_note);
-    combine_constraint_notes(note, root_enum_not_note)
+    let note = combine_constraint_notes(note, root_enum_not_note);
+    // Round 43 (fresh r12 review, L13): the per-name first-wins discard
+    // rides its own sentence — the group labels cannot express it.
+    combine_constraint_notes(note, root_composition_lost_variant_note(&lost_variants))
 }
 
 /// Optional parameter names whose removal would strand the model
@@ -4223,7 +4246,7 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
         .filter(|key| obj.contains_key(**key))
         .copied()
         .collect();
-    merge_root_composition_properties(obj);
+    let lost_variants = merge_root_composition_properties(obj);
     obj.remove("oneOf");
     obj.remove("anyOf");
     obj.remove("allOf");
@@ -4242,7 +4265,7 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
     // Aggregating across ALL stripped keywords keeps the model informed of
     // every dropped constraint (review 5898539144: the pass strips all
     // three, but a first-match note advertised only the first).
-    let notes: Vec<String> = stripped_compositions
+    let mut notes: Vec<String> = stripped_compositions
         .iter()
         .map(|key| {
             specific_notes
@@ -4251,6 +4274,9 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
                 .unwrap_or_else(|| root_composition_generic_note(key).to_string())
         })
         .collect();
+    // Round 43 (fresh r12 review, L13): the per-name first-wins discard
+    // rides its own sentence — the group labels above cannot express it.
+    notes.extend(root_composition_lost_variant_note(&lost_variants));
     if notes.is_empty() {
         None
     } else {
@@ -5430,9 +5456,15 @@ fn collapse_nullable_unions(schema: &mut Value) {
         // Inspect the branches by reference: the pass runs on the strict
         // clone per request and again inside the registry's cached
         // sanitize, and cloning the whole branch array just to count null
-        // members cloned subtrees the collapse would never touch. Only the
-        // surviving branch is cloned, and only when the collapse actually
-        // fires.
+        // members cloned subtrees the collapse would never touch. Round 43
+        // (fresh r12 review, L05 MINOR): the survivor is inspected by
+        // reference through EVERY guard and cloned only once the collapse
+        // has actually been admitted — the old code cloned the survivor
+        // subtree before `pinned_value_sets_disjoint`,
+        // `parent_pinned_members_survive`, `parent_type_admits_null`,
+        // the oneOf gate and the collision check, so a schema every guard
+        // refused still paid a full deep clone per nullable-union node,
+        // contradicting this comment.
         let collapse = match obj.get(key).and_then(Value::as_array) {
             Some(arr) if arr.len() == 2 => {
                 let (a, b) = (&arr[0], &arr[1]);
@@ -5463,7 +5495,7 @@ fn collapse_nullable_unions(schema: &mut Value) {
                         .and_then(Value::as_str)
                         .is_some_and(|schema_type| schema_type != "null");
                     if has_concrete_non_null_type {
-                        Some(survivor.clone())
+                        Some(survivor)
                     } else {
                         None
                     }
@@ -5518,7 +5550,7 @@ fn collapse_nullable_unions(schema: &mut Value) {
             // the authored union admitted (dead for every null call). Every
             // parent pinned member must clear the survivor's judged
             // constraints before the merge may claim to lose nothing.
-            if !parent_pinned_members_survive(obj, &survivor) {
+            if !parent_pinned_members_survive(obj, survivor) {
                 continue;
             }
             // Round 42 (fresh r11 review, live-proven): the oneOf
@@ -5569,6 +5601,11 @@ fn collapse_nullable_unions(schema: &mut Value) {
             // `{"type":"string","anyOf":[{"type":"null"},{"type":"string"}]}`
             // shipping a rehydratable marker — is closed by the honest
             // absence, not by refusing availability).
+            // Round 43 (fresh r12 review, L05 MINOR): every guard above
+            // has now admitted the collapse, so the survivor clone is
+            // paid here and only here — the old code cloned before the
+            // guard battery and paid a deep clone per refused node.
+            let survivor = survivor.clone();
             let parent_excludes_null = schema_provably_excludes_null(obj);
             let parent_declines_null = obj.get("nullable") == Some(&Value::Bool(false));
             let mut outer = obj.clone();
@@ -11873,6 +11910,38 @@ fn inject_properties_on_bare_objects(schema: &mut Value) {
     obj.insert("properties".into(), Value::Object(Map::new()));
 }
 
+/// Whether this object schema can supply a property name its own
+/// `properties` map does not declare, through a source the prune cannot
+/// enumerate as a name.
+///
+/// Round 43 (fresh r12 review, L07): `patternProperties` supplies names by
+/// pattern (unenumerable); a schema-form `additionalProperties` supplies
+/// every name outside `properties`; `unevaluatedProperties` closes over
+/// the evaluated set the same way; and a `$ref`/`$dynamicRef`/
+/// `$recursiveRef` sibling resolves to a target whose own `properties`
+/// declare names this node never lists. None of these can be resolved
+/// against `enclosing_properties`, so the prune keeps the authored
+/// `required` verbatim.
+///
+/// Round 43 rebase adaptation: the abstention fires only for the
+/// CONSTRAINING SPELLINGS the module's own family doctrine treats as
+/// assertive — `true` constrains nothing, empty tables assert nothing,
+/// and the BOOL-FALSE catch-alls keep the founding bet, because the
+/// DeepSeek normalization contract prunes a dangling name beside
+/// `additionalProperties: false` and ships the documented normalized
+/// schema (the ds4 pin), and the strict pipeline's collapse-landed
+/// narrowing count needs the prune to clear a `required` beside
+/// `additionalProperties: true` before the single-branch collapse can
+/// land (the r27 pin).
+fn node_offers_unlisted_names(obj: &Map<String, Value>) -> bool {
+    obj.iter().any(|(key, value)| match key.as_str() {
+        "patternProperties" => matches!(value, Value::Object(map) if !map.is_empty()),
+        "additionalProperties" | "unevaluatedProperties" => matches!(value, Value::Object(_)),
+        "$ref" | "$dynamicRef" | "$recursiveRef" => true,
+        _ => false,
+    })
+}
+
 /// Remove entries from `required` that aren't keys in `properties`.
 ///
 /// An object with no local `properties` declaration at all (a required-only
@@ -11904,6 +11973,16 @@ fn prune_dangling_required(
     if !obj.contains_key("required") {
         return;
     }
+    // Round 43 (fresh r12 review, L07, live-proven): the founding bet — a
+    // `required` name this node's `properties` does not declare is
+    // Pydantic-shaped junk — is only sound where no OTHER name source can
+    // supply the name at the same instance scope. Where one can, the entry
+    // is a real constraint and dropping it silently widens the shipped
+    // contract. Abstain instead: the authored `required` survives
+    // verbatim, which is the fail-closed direction (availability only).
+    if node_offers_unlisted_names(obj) {
+        return;
+    }
     // Collect known property names first (immutable borrow), then prune.
     // A set, not a Vec: schemas reach this per request from every active
     // tool, and a Vec turns each `required` entry into a full scan.
@@ -11915,11 +11994,45 @@ fn prune_dangling_required(
     // Set membership keeps the required prune linear in the schema size on
     // the shared (uncapped-by-bytes) registry lane instead of an
     // O(required × properties) scan per node (round-5 review).
+    //
+    // Round 43 (fresh r12 review, L07, live-proven): this node's OWN
+    // in-place composition branches apply to the SAME instance, so a
+    // branch's `properties` declares names at this scope even when the
+    // node itself declares none. `{"required":["a"],"oneOf":[{"properties":
+    // {"a":{…}}},{"properties":{"b":{…}}}]}` shipped `a` optional, because
+    // the prune ran before the flatten could merge the branch map — and the
+    // post-merge prune cannot restore what is already gone.
+    //
+    // Round 43 rebase adaptation: a SINGLE-branch composition is excluded.
+    // That branch is landed onto this node by the very next
+    // `collapse_single_element_unions` step, and the parent pipeline's
+    // documented prune-then-collapse order — the prune's bet firing BEFORE
+    // the landing, the round-45 `required`-universe refusal governing the
+    // merge — is the contract the strict lane's collapse-landed narrowing
+    // count freezes (the r27 pin). Its names therefore resolve POST-merge
+    // through the landed properties; only a union that stays a union
+    // (multi-branch) needs the pre-merge resolution.
+    let branch_keys: Vec<String> = ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_array))
+        .filter(|branches| branches.len() != 1)
+        .flat_map(|branches| branches.iter())
+        .filter_map(|branch| branch.get("properties").and_then(Value::as_object))
+        .flat_map(|props| props.keys().cloned())
+        .collect();
     let known_keys: std::collections::HashSet<&str> =
         if obj.contains_key("properties") && declared_local {
-            local_keys.iter().map(String::as_str).collect()
+            local_keys
+                .iter()
+                .map(String::as_str)
+                .chain(branch_keys.iter().map(String::as_str))
+                .collect()
         } else {
-            enclosing_properties.iter().map(String::as_str).collect()
+            enclosing_properties
+                .iter()
+                .map(String::as_str)
+                .chain(branch_keys.iter().map(String::as_str))
+                .collect()
         };
     let Some(required) = obj.get_mut("required").and_then(|v| v.as_array_mut()) else {
         return;
@@ -12358,7 +12471,7 @@ fn required_name_set(obj: &Map<String, Value>) -> std::collections::HashSet<Stri
     required_names(obj).into_iter().collect()
 }
 
-fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
+fn merge_root_composition_properties(obj: &mut Map<String, Value>) -> Vec<String> {
     // Round 34 (fresh r7 review, live-proven): the round-33 guard — skip
     // branch keys the root's own `properties` does not already declare
     // when the root carries a closure — rested on a false premise. Per
@@ -12390,7 +12503,32 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
     // closed by the round-7 matrix); a branch property carrying one
     // lands in the root map still constraining. Keys the root already
     // declares keep the root's schema (first-wins, unchanged).
+    // Round 43 (fresh r12 review, L13): the first-wins merge below is the
+    // NARROWING direction — a later branch's differing schema for the same
+    // name is dropped, so `{"x":1}` (valid under the authored union) is
+    // rejected by the endpoint. The round-41 truth-up admitted the note
+    // channel "does NOT name a property whose differing schema the
+    // first-wins merge discarded"; the names are collected here so the
+    // flatten call sites can name them.
+    //
+    // SCOPE (the narrower correct fix): only a BRANCH-vs-BRANCH discard for
+    // a name the ROOT does not already declare is reported. A name the root
+    // declares is a different case — the root's own `properties` applies
+    // to every instance, so the branch redeclaration is discarded on top of
+    // a constraint that already ships, and whether the discarded variant was
+    // implied by the winner needs a subsumption test this pass does not
+    // have. Reporting it unconditionally produced FALSE POSITIVES (the
+    // "root-implied shared required union" pins, where `c:{}` beside
+    // `c:{type:string}` loses nothing for any root-valid instance). Those
+    // names keep the pre-existing silence — no worse than base, and the
+    // confirmed L13 shape (no root `properties`) is fully disclosed.
+    let root_declared: std::collections::HashSet<String> = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|props| props.keys().cloned().collect())
+        .unwrap_or_default();
     let mut merged = Map::new();
+    let mut lost_variants: Vec<String> = Vec::new();
     for key in ["oneOf", "anyOf", "allOf"] {
         let Some(items) = obj.get(key).and_then(Value::as_array) else {
             continue;
@@ -12400,19 +12538,75 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
                 continue;
             };
             for (name, schema) in properties {
+                if !root_declared.contains(name)
+                    && merged.get(name).is_some_and(|winner| winner != schema)
+                {
+                    lost_variants.push(name.clone());
+                }
                 merged.entry(name.clone()).or_insert_with(|| schema.clone());
             }
         }
     }
 
     if merged.is_empty() {
-        return;
+        return lost_variants;
     }
 
     let properties = ensure_properties_object(obj);
     for (name, schema) in merged {
         properties.entry(name).or_insert(schema);
     }
+    lost_variants
+}
+
+/// The model-facing disclosure for a root-composition flatten whose
+/// first-wins property merge discarded a LATER branch's differing schema
+/// for the same parameter name (round 43, fresh r12 review, L13).
+///
+/// Names are schema-controlled — hostile MCP schemas reach the pipeline
+/// verbatim — so each gets the same neutralization, truncation and cap the
+/// required-group labels get. `hidden` counts only the names never
+/// considered, so the note never claims a total it does not show.
+fn root_composition_lost_variant_note(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut unique: Vec<&String> = names.iter().collect();
+    unique.sort();
+    unique.dedup();
+    let mut labels: Vec<String> = unique
+        .iter()
+        .take(STRICT_NOTE_MAX_NAMES)
+        .map(|name| {
+            let neutralized: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_control() || is_line_or_bidi_separator(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let truncated: String = neutralized
+                .chars()
+                .take(STRICT_NOTE_MAX_NAME_CHARS)
+                .collect();
+            format!("`{}`", truncated.replace('`', "'"))
+        })
+        .collect();
+    labels.sort();
+    labels.dedup();
+    let mut list = labels.join(", ");
+    let hidden = unique.len().saturating_sub(STRICT_NOTE_MAX_NAMES);
+    if hidden > 0 {
+        list.push_str(&format!(" ... (+{hidden} more)"));
+    }
+    Some(format!(
+        "Where two original argument alternatives declared the same parameter with different \
+         schemas, only the first alternative's schema is sent, so a value matching a later \
+         alternative is rejected: {list}."
+    ))
 }
 
 fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> {
@@ -12432,6 +12626,16 @@ fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> 
         ("allOf", "All"),
     ] {
         let Some(items) = obj.get(key).and_then(Value::as_array) else {
+            // Round 43 (fresh r12 review, L13): a PRESENT-but-malformed
+            // (non-array) root composition is removed by the flatten
+            // exactly like an array one, and the Anthropic lane already
+            // discloses it (`stripped_compositions` selects on presence).
+            // This path used to `continue` and ship `properties: {}`
+            // with no note — the authored branch property erased with zero
+            // disclosure, and two lanes disagreeing on one identical shape.
+            if obj.contains_key(key) {
+                notes.push(root_composition_generic_note(key).to_string());
+            }
             continue;
         };
         // Select first, render after: the label render is bounded per
@@ -12492,6 +12696,16 @@ fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> 
             // alternatives) stays silent: "exactly one of nothing" is
             // not a contract the flatten relaxed.
             notes.push(root_composition_generic_note(key).to_string());
+        } else if key != "allOf" {
+            // Round 43 (fresh r12 review, L13): the round-29 comment
+            // reasoned about the SENTENCE ("exactly one of nothing") rather
+            // than the accepted set. `oneOf: []` / `anyOf: []` admit NO
+            // instance at all — there is no branch to match — so removing
+            // the keyword turns an unsatisfiable schema into
+            // `{"type":"object","properties":{}}`, which admits every
+            // object. That is the maximal widening, not a no-op. `allOf:
+            // []` is genuinely vacuous (the identity) and stays silent.
+            notes.push(EMPTY_ROOT_UNION_NOTE.to_string());
         }
     }
     if notes.is_empty() {
@@ -12500,6 +12714,11 @@ fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> 
         Some(notes.join(" "))
     }
 }
+
+/// Round 43 (fresh r12 review, L13): the disclosure for a root
+/// `oneOf`/`anyOf` that carried ZERO branches. Static text — nothing
+/// schema-controlled reaches it.
+const EMPTY_ROOT_UNION_NOTE: &str = "The original schema's top-level union listed no alternatives and admitted no arguments at all; it was removed, and the remaining schema applies.";
 
 /// The `required` names of one root-composition branch as a raw
 /// selection key: the neutralized name list (control/line/bidi
@@ -12692,6 +12911,186 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------------
+    // Split E (fresh r12 review): rewrites that are not lossless.
+    // ---------------------------------------------------------------
+
+    // L07 (a)/(b): the dangling-required prune read only `properties` and
+    // the inherited enclosing names. A node carrying `additionalProperties`
+    // supplies EVERY name outside `properties`, so `alpha` was a real
+    // constraint — pruning it made `{}` valid where the authored schema
+    // rejected it. Ships on Responses / xAI / Anthropic / registry lanes.
+    #[test]
+    fn prune_keeps_required_under_an_additional_properties_schema() {
+        let mut schema = json!({
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "required": ["alpha"]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["required"],
+            json!(["alpha"]),
+            "a name supplyable through additionalProperties is not dangling: {schema}"
+        );
+    }
+
+    // L07 (a): `patternProperties` supplies names by PATTERN, which the
+    // prune cannot enumerate — the same widening, same lanes.
+    #[test]
+    fn prune_keeps_required_under_pattern_properties() {
+        let mut schema = json!({
+            "type": "object",
+            "patternProperties": {"^a": {"type": "string"}},
+            "required": ["alpha"]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["required"],
+            json!(["alpha"]),
+            "a name reachable through patternProperties is not dangling: {schema}"
+        );
+    }
+
+    // L07: a `$ref` sibling resolves to a target whose own `properties`
+    // declare names this node never lists.
+    #[test]
+    fn prune_keeps_required_beside_a_ref_sibling() {
+        let mut schema = json!({
+            "type": "object",
+            "$ref": "#/$defs/base",
+            "required": ["alpha"],
+            "$defs": {"base": {"type": "object", "properties": {"alpha": {"type": "string"}}}}
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["required"],
+            json!(["alpha"]),
+            "a name declared by the ref target is not dangling: {schema}"
+        );
+    }
+
+    // L07 (c): every branch of a composition applies to the SAME instance,
+    // so a SIBLING branch's `properties` declares names at this scope.
+    // Branch 2 used to be gutted to `{}`, making `confirm` optional.
+    #[test]
+    fn prune_keeps_a_branch_required_name_a_sibling_branch_declares() {
+        let mut schema = json!({
+            "type": "object",
+            "allOf": [
+                {"properties": {"confirm": {"type": "string"}}},
+                {"required": ["confirm"]}
+            ]
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["allOf"][1],
+            json!({"required": ["confirm"]}),
+            "the sibling branch declares the name, so it is not dangling: {schema}"
+        );
+    }
+
+    // L05: an `unevaluated*` closure inside a BRANCH sees only branch-local
+    // annotations. Hoisted to the parent node it becomes adjacent to the
+    // parent's in-place applicators, so `{"a":1}` flipped authored-FAIL to
+    // merged-PASS. Confirmed with jsonschema 4.26.0 Draft 2020-12.
+    #[test]
+    fn unevaluated_closure_refuses_the_collapse_beside_a_parent_all_of() {
+        let mut schema = json!({
+            "allOf": [{"properties": {"a": {}}}],
+            "anyOf": [
+                {"type": "null"},
+                {"type": "object", "unevaluatedProperties": false}
+            ]
+        });
+        sanitize(&mut schema);
+        assert!(
+            schema.get("anyOf").is_some(),
+            "hoisting the closure beside the parent allOf would widen it: {schema}"
+        );
+        assert!(
+            schema.get("nullable").is_none(),
+            "the collapse must not fire at all: {schema}"
+        );
+    }
+
+    // L13 #1: `sanitize` pruned the ROOT `required` against an empty
+    // enclosing set because the declaring `properties` live in branches
+    // that merge AFTERWARDS; the post-merge prune cannot restore what is
+    // already gone. `a` shipped optional with no note.
+    #[test]
+    fn root_required_survives_the_pre_merge_prune_under_a_root_union() {
+        let mut schema = json!({
+            "type": "object",
+            "required": ["a"],
+            "oneOf": [
+                {"properties": {"a": {"type": "string"}}},
+                {"properties": {"b": {"type": "string"}}}
+            ]
+        });
+        sanitize_for_responses(&mut schema);
+        assert_eq!(
+            schema["required"],
+            json!(["a"]),
+            "the branch properties declare `a` at the root scope: {schema}"
+        );
+    }
+
+    // L13 #2: `{"oneOf":[]}` admits NO instance at all. Removing the keyword
+    // turns an unsatisfiable schema into an accept-anything object — the
+    // maximal widening, which the round-29 comment called a no-op because it
+    // reasoned about the sentence rather than the accepted set.
+    #[test]
+    fn empty_root_union_discloses_the_accept_anything_flatten() {
+        let mut schema = json!({"oneOf": []});
+        let note = sanitize_for_responses(&mut schema);
+        let note = note.expect("an empty union admits nothing — the flatten must say so");
+        assert!(
+            note.contains("no alternatives"),
+            "the note must name the empty union: {note}"
+        );
+    }
+
+    // L13 #3: a present-but-non-array root composition was removed with NO
+    // note on Responses/xAI/Kimi while Anthropic disclosed the identical
+    // shape. The authored branch property `a` was erased silently.
+    #[test]
+    fn malformed_root_composition_discloses_its_removal() {
+        let mut schema = json!({
+            "oneOf": {"type": "object", "properties": {"a": {"type": "string"}}}
+        });
+        let note = sanitize_for_responses(&mut schema);
+        let note = note.expect("a malformed root composition is still stripped");
+        assert!(
+            note.contains("top-level `oneOf`"),
+            "the note must disclose the removal: {note}"
+        );
+    }
+
+    // L13 #4: the first-wins merge discards a later branch's differing
+    // schema for the same name, so `{"x":1}` — valid authored input — is
+    // rejected by the endpoint. The note must NAME the discarded variant;
+    // the round-41 truth-up admitted it could not.
+    #[test]
+    fn first_wins_property_collision_names_the_discarded_variant() {
+        let mut schema = json!({
+            "oneOf": [
+                {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+                {"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}
+            ]
+        });
+        let note = sanitize_for_responses(&mut schema);
+        assert_eq!(schema["properties"]["x"], json!({"type": "string"}));
+        let note = note.expect("the discarded variant must be disclosed");
+        assert!(
+            note.contains("`x`"),
+            "the note must name the property: {note}"
+        );
+        assert!(
+            note.contains("only the first alternative's schema is sent"),
+            "the note must describe the discard: {note}"
+        );
+    }
     #[test]
     fn collapses_nullable_anyof() {
         let mut schema = json!({
@@ -14973,10 +15372,15 @@ mod tests {
         // The aggregated note pass (review 5898539144) discloses every
         // dropped composition keyword: the oneOf single surviving group AND
         // the stripped allOf group.
+        // Round 43 (fresh r12 review, L13 #4): the first-wins property merge
+        // discarded a later branch's differing schema for `mode`, so the note
+        // now names it. The pre-r43 expectation asserted the group labels only
+        // — the round-41 truth-up admitted that channel "does NOT name a
+        // property whose differing schema the first-wins merge discarded".
         assert_eq!(
             note.as_deref(),
             Some(
-                "Exactly one of these parameter groups must be provided: `mode`. All of these parameter groups must be provided: `extra`."
+                "Exactly one of these parameter groups must be provided: `mode`. All of these parameter groups must be provided: `extra`. Where two original argument alternatives declared the same parameter with different schemas, only the first alternative's schema is sent, so a value matching a later alternative is rejected: `mode`."
             )
         );
     }
@@ -15020,10 +15424,15 @@ mod tests {
         // Merged single-group disclosure (#143): the flattening pass now
         // discloses one surviving distinct required group instead of staying
         // silent below the two-group gate.
+        // Round-35 adaptation (fresh r8 review): the silent root `enum`/`not`
+        // strip on this lane joined the note — a constrained root shipped an
+        // admit-anything object with no disclosure; the removal now states
+        // itself like every other removal on this lane. Round 43 (fresh r12
+        // review, L13 #4): the first-wins discard is named as well.
         assert_eq!(
             note.as_deref(),
             Some(
-                "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies."
+                "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies. Where two original argument alternatives declared the same parameter with different schemas, only the first alternative's schema is sent, so a value matching a later alternative is rejected: `kind`."
             )
         );
     }
@@ -15124,13 +15533,36 @@ mod tests {
             lone.get("oneOf").is_none(),
             "malformed oneOf must be removed: {lone}"
         );
-        assert_eq!(note, None);
+        // Round 43 (fresh r12 review, L13 #3): a present-but-non-array root
+        // composition is removed by the flatten exactly like an array one, and
+        // the Anthropic lane already disclosed this identical shape
+        // (`stripped_compositions` selects on presence). This lane used to
+        // `continue` past it and ship `properties: {}` with NO note — the
+        // authored branch property erased with zero disclosure, and two lanes
+        // disagreeing on one shape. The pre-r43 expectation froze that silence.
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed)."
+            ),
+            "a malformed root composition is still stripped, so it must still disclose: {note:?}"
+        );
     }
 
     #[test]
     fn xai_sanitize_flattens_empty_root_union() {
         // An empty union describes nothing; the flattening pass turns the
         // root into a plain object schema as before.
+        //
+        // Round 43 (fresh r12 review, L13 #2): the round-29 expectation froze
+        // NOTE-SILENCE, reasoning about the SENTENCE ("exactly one of nothing")
+        // rather than the accepted set. `oneOf: []` / `anyOf: []` admit NO
+        // instance at all — there is no branch to match — so removing the
+        // keyword turns an unsatisfiable schema into
+        // `{"type":"object","properties":{}}`, which admits every object. That
+        // is the maximal widening, not a no-op, and a tool the author made
+        // uncallable becomes callable with arbitrary arguments. `allOf: []` is
+        // genuinely vacuous (the identity) and still stays silent.
         let mut schema = json!({"oneOf": []});
 
         let note = sanitize_for_xai_parameters(&mut schema);
@@ -15140,7 +15572,13 @@ mod tests {
             schema.get("oneOf").is_none(),
             "empty union must be removed: {schema}"
         );
-        assert_eq!(note, None);
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "The original schema's top-level union listed no alternatives and admitted no arguments at all; it was removed, and the remaining schema applies."
+            ),
+            "an empty union admits nothing — the accept-anything flatten must disclose: {note:?}"
+        );
     }
 
     #[test]
@@ -15755,9 +16193,14 @@ mod tests {
         // Merged single-group disclosure (#143): the flattening pass now
         // discloses one surviving distinct required group instead of staying
         // silent below the two-group gate.
+        // Round 43 (fresh r12 review, L13 #4): the first-wins property merge
+        // discarded the noop branch's differing `kind` schema, so the note
+        // names it.
         assert_eq!(
             note.as_deref(),
-            Some("Exactly one of these parameter groups must be provided: `kind`.")
+            Some(
+                "Exactly one of these parameter groups must be provided: `kind`. Where two original argument alternatives declared the same parameter with different schemas, only the first alternative's schema is sent, so a value matching a later alternative is rejected: `kind`."
+            )
         );
         let validator = jsonschema::options()
             .with_draft(jsonschema::Draft::Draft202012)

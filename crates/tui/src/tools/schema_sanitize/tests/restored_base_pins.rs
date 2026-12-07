@@ -1268,10 +1268,15 @@ fn xai_sanitize_flattens_object_union_with_root_all_of_sibling() {
     // The aggregated note pass (review 5898539144) discloses every
     // dropped composition keyword: the oneOf single surviving group AND
     // the stripped allOf group.
+    // Round 43 (fresh r12 review, L13 #4): the first-wins property merge
+    // discarded a later branch's differing schema for `mode`, so the note
+    // now names it. The pre-r43 expectation asserted the group labels only
+    // — the round-41 truth-up admitted that channel "does NOT name a
+    // property whose differing schema the first-wins merge discarded".
     assert_eq!(
         note.as_deref(),
         Some(
-            "Exactly one of these parameter groups must be provided: `mode`. All of these parameter groups must be provided: `extra`."
+            "Exactly one of these parameter groups must be provided: `mode`. All of these parameter groups must be provided: `extra`. Where two original argument alternatives declared the same parameter with different schemas, only the first alternative's schema is sent, so a value matching a later alternative is rejected: `mode`."
         )
     );
 }
@@ -1318,7 +1323,7 @@ fn xai_sanitize_flattens_object_union_with_root_enum_and_not_siblings() {
     assert_eq!(
         note.as_deref(),
         Some(
-            "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies."
+            "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies. Where two original argument alternatives declared the same parameter with different schemas, only the first alternative's schema is sent, so a value matching a later alternative is rejected: `kind`."
         )
     );
 }
@@ -1419,16 +1424,36 @@ fn xai_sanitize_flattens_malformed_union_values() {
         lone.get("oneOf").is_none(),
         "malformed oneOf must be removed: {lone}"
     );
-    assert_eq!(note, None);
+    // Round 43 (fresh r12 review, L13 #3): a present-but-non-array root
+    // composition is removed by the flatten exactly like an array one, and
+    // the Anthropic lane already disclosed this identical shape
+    // (`stripped_compositions` selects on presence). This lane used to
+    // `continue` past it and ship `properties: {}` with NO note — the
+    // authored branch property erased with zero disclosure, and two lanes
+    // disagreeing on one shape. The pre-r43 expectation froze that silence.
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed)."
+        ),
+        "a malformed root composition is still stripped, so it must still disclose: {note:?}"
+    );
 }
 
 #[test]
 fn xai_sanitize_flattens_empty_root_union() {
     // An empty union describes nothing; the flattening pass turns the
-    // root into a plain object schema as before. (Round 29: it also
-    // stays NOTE-SILENT — "exactly one of zero alternatives" is not a
-    // contract the flatten relaxed; required-less compositions with
-    // branches do disclose now.)
+    // root into a plain object schema as before.
+    //
+    // Round 43 (fresh r12 review, L13 #2): the round-29 expectation froze
+    // NOTE-SILENCE, reasoning about the SENTENCE ("exactly one of nothing")
+    // rather than the accepted set. `oneOf: []` / `anyOf: []` admit NO
+    // instance at all — there is no branch to match — so removing the
+    // keyword turns an unsatisfiable schema into
+    // `{"type":"object","properties":{}}`, which admits every object. That
+    // is the maximal widening, not a no-op, and a tool the author made
+    // uncallable becomes callable with arbitrary arguments. `allOf: []` is
+    // genuinely vacuous (the identity) and still stays silent.
     let mut schema = json!({"oneOf": []});
 
     let note = sanitize_for_xai_parameters(&mut schema);
@@ -1438,7 +1463,13 @@ fn xai_sanitize_flattens_empty_root_union() {
         schema.get("oneOf").is_none(),
         "empty union must be removed: {schema}"
     );
-    assert_eq!(note, None);
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "The original schema's top-level union listed no alternatives and admitted no arguments at all; it was removed, and the remaining schema applies."
+        ),
+        "an empty union admits nothing — the accept-anything flatten must disclose: {note:?}"
+    );
 }
 
 #[test]
@@ -2071,7 +2102,9 @@ fn xai_sanitize_flattens_union_whose_branch_carries_dead_inner_oneof() {
     // silent below the two-group gate.
     assert_eq!(
         note.as_deref(),
-        Some("Exactly one of these parameter groups must be provided: `kind`.")
+        Some(
+            "Exactly one of these parameter groups must be provided: `kind`. Where two original argument alternatives declared the same parameter with different schemas, only the first alternative's schema is sent, so a value matching a later alternative is rejected: `kind`."
+        )
     );
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
