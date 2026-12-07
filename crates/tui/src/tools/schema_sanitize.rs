@@ -17966,6 +17966,16 @@ mod tests {
 
     mod restored_base_pins;
 
+    // Fork-guard behaviour pins for the fork-retained provider-schema
+    // shaping lane. Every test fn inside carries the guard's behaviour-name
+    // prefix so `scripts/fork-guard.sh` Layer 2's name filter actually
+    // selects them (docs/fork-policy.md §3 item 3). The MODULE name
+    // deliberately does not carry that prefix: the guard counts distinct
+    // prefixed identifiers, and a prefixed module name would inflate the
+    // count without adding a behaviour.
+    #[path = "schema_sanitize_forkguard.rs"]
+    mod strict_shaping_fork_pins;
+
     #[test]
     fn strict_sanitize_removes_optional_properties_and_reports_them() {
         // The strict contract is "every property is required". The strict
