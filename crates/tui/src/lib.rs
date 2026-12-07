@@ -7541,13 +7541,6 @@ fn doctor_api_target(config: &Config) -> DoctorApiTarget {
 fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus {
     let flag = config.strict_tool_mode.unwrap_or(false);
     if !flag {
-        return DoctorStrictToolModeStatus {
-            enabled: false,
-            status: "disabled",
-            function_strict_sent: false,
-            message: "disabled".to_string(),
-            recommended_base_url: None,
-        };
     }
 
     // Answer through the SAME predicate and the SAME route arguments the
@@ -7650,23 +7643,30 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
                 recommended_base_url: None,
             }
         }
-        return DoctorStrictToolModeStatus {
-            enabled: true,
-            status: "custom_endpoint",
-            function_strict_sent: false,
-            message: "enabled, but withheld: this route is not an official DeepSeek /beta \
-                      endpoint, so schemas are not reshaped and function.strict is not sent"
-                .to_string(),
-            recommended_base_url: None,
-        };
     }
 
-    DoctorStrictToolModeStatus {
-        enabled: true,
-        status: "ready",
-        function_strict_sent: true,
-        message: "enabled; DeepSeek strict schemas use the beta endpoint".to_string(),
-        recommended_base_url: None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeepSeekBaseUrlKind {
+    Beta,
+    NonBeta,
+}
+
+fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
+    let normalized = base_url.trim_end_matches('/');
+    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta")
+        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/beta")
+    {
+        Some(DeepSeekBaseUrlKind::Beta)
+    } else if normalized.eq_ignore_ascii_case("https://api.deepseek.com")
+        || normalized.eq_ignore_ascii_case("https://api.deepseek.com/v1")
+        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com")
+        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/v1")
+    {
+        Some(DeepSeekBaseUrlKind::NonBeta)
+    } else {
+        None
     }
 }
 

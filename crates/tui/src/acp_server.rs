@@ -1980,7 +1980,7 @@ impl AcpServer {
             .map(str::to_string);
 
         let (tools, strict_tool_mode) =
-            acp_tools_for_request(&tool_registry, &execution_config, request_route.provider);
+            acp_tools_for_request(tool_registry, &execution_config, request_route.provider);
         let (route_limits, image_input) =
             resolve_acp_route_facts(&execution_config, request_route.provider, &model);
         let system = frozen_acp_system_prompt(
@@ -2042,10 +2042,17 @@ fn acp_tools_for_request(
     provider: ApiProvider,
 ) -> (Vec<crate::models::Tool>, bool) {
     let mut tools = tool_registry.to_api_tools();
+    let wire_format =
+        crate::client::provider_wire_format_for_config(provider, Some(execution_config));
+    let path_suffix = execution_config
+        .provider_config_for(provider)
+        .and_then(|p| p.path_suffix.clone());
     let strict_tool_mode = crate::config::strict_tool_mode_for_route(
         execution_config.strict_tool_mode.unwrap_or(false),
         provider,
         &execution_config.deepseek_base_url(),
+        wire_format,
+        path_suffix.as_deref(),
     );
     if strict_tool_mode {
         crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools);

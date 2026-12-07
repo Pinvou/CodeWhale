@@ -14053,7 +14053,7 @@ fn strict_tool_mode_for_route_holds_to_the_documented_beta_endpoint() {
             "{base_url} is still an official host — the narrowing must not touch the host gate"
         );
         assert!(
-            !super::strict_tool_mode_for_route(true, ApiProvider::Deepseek, base_url),
+            !super::strict_tool_mode_for_route(true, ApiProvider::Deepseek, base_url, WireFormat::ChatCompletions, None),
             "{base_url} does not document strict mode; the pipeline must be withheld"
         );
     }
@@ -14067,14 +14067,16 @@ fn strict_tool_mode_for_route_holds_to_the_documented_beta_endpoint() {
         "https://api.deepseeki.com/beta",
     ] {
         assert!(
-            super::strict_tool_mode_for_route(true, ApiProvider::Deepseek, base_url),
+            super::strict_tool_mode_for_route(true, ApiProvider::Deepseek, base_url, WireFormat::ChatCompletions, None),
             "{base_url} is the documented beta endpoint"
         );
     }
     assert!(super::strict_tool_mode_for_route(
         true,
         ApiProvider::DeepseekCN,
-        "https://api.deepseek.com/beta"
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None
     ));
 }
 
@@ -14090,7 +14092,7 @@ fn strict_tool_mode_for_route_excludes_the_anthropic_compat_lane() {
         "https://api.deepseek.com",
     ] {
         assert!(
-            !super::strict_tool_mode_for_route(true, ApiProvider::DeepseekAnthropic, base_url),
+            !super::strict_tool_mode_for_route(true, ApiProvider::DeepseekAnthropic, base_url, WireFormat::ChatCompletions, None),
             "the Messages lane must never carry the strict pipeline: {base_url}"
         );
     }

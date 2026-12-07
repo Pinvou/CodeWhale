@@ -7625,10 +7625,15 @@ impl crate::core::model_client::ModelClient for BlockingModelClient {
 /// Passing the raw `engine.config.strict_tool_mode` here let every test
 /// surface bypass the gate `engine.rs` applies.
 fn test_surface_strict_tool_mode(engine: &Engine) -> bool {
+    // The fixwave fixtures predate the wire/path dimension: they pin the
+    // URL-level gate on the canonical beta Chat Completions lane, so the
+    // wire and path-suffix arguments take the lane those fixtures model.
     crate::config::strict_tool_mode_for_route(
         engine.config.strict_tool_mode,
         engine.api_provider,
         &engine.api_config.deepseek_base_url(),
+        codewhale_config::provider::WireFormat::ChatCompletions,
+        None,
     )
 }
 
