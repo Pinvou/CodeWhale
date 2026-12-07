@@ -1979,7 +1979,8 @@ impl AcpServer {
             })
             .map(str::to_string);
 
-        let tools = tool_registry.to_api_tools();
+        let (tools, strict_tool_mode) =
+            acp_tools_for_request(&tool_registry, &execution_config, request_route.provider);
         let (route_limits, image_input) =
             resolve_acp_route_facts(&execution_config, request_route.provider, &model);
         let system = frozen_acp_system_prompt(
@@ -2009,6 +2010,8 @@ impl AcpServer {
             tools: Some(tools.clone()),
             tool_choice: if tools.is_empty() {
                 None
+            } else if strict_tool_mode {
+                Some(json!("required"))
             } else {
                 Some(json!({ "type": "auto" }))
             },
@@ -2022,6 +2025,32 @@ impl AcpServer {
 
         client.create_message_stream(request).await
     }
+}
+
+/// The `tools` field of one ACP prompt turn, gated by the strict route
+/// predicate and shaped by the shared sanitizer funnel.
+///
+/// The ACP prompt turn used to build `tools` straight from
+/// `tool_registry.to_api_tools()`, bypassing both the strict route gate and
+/// the funnel every other tool-bearing production request goes through. ACP
+/// has no active-set concept (the whole registry is advertised), so
+/// `prepare_tools_for_strict_mode` is applied directly rather than via
+/// `active_tools_for_request`.
+fn acp_tools_for_request(
+    tool_registry: &ToolRegistry,
+    execution_config: &Config,
+    provider: ApiProvider,
+) -> (Vec<crate::models::Tool>, bool) {
+    let mut tools = tool_registry.to_api_tools();
+    let strict_tool_mode = crate::config::strict_tool_mode_for_route(
+        execution_config.strict_tool_mode.unwrap_or(false),
+        provider,
+        &execution_config.deepseek_base_url(),
+    );
+    if strict_tool_mode {
+        crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools);
+    }
+    (tools, strict_tool_mode)
 }
 
 fn resolve_acp_route_facts(
@@ -2668,6 +2697,52 @@ mod tests {
         assert_eq!(content[1]["content"]["type"], "image");
         assert_eq!(content[1]["content"]["mimeType"], "image/png");
         assert_eq!(content[1]["content"]["data"], "QUJD");
+    }
+
+    /// The ACP prompt turn used to send `tool_registry.to_api_tools()`
+    /// verbatim with `tool_choice` hardcoded to `auto` — no route gate, no
+    /// sanitizer funnel. With the flag ON and the route outside the
+    /// documented DeepSeek beta subset the gate must withhold the pipeline,
+    /// exactly as the engine turn surface does.
+    #[test]
+    fn acp_tools_are_withheld_off_the_documented_strict_route() {
+        let context = ToolContext::new(std::env::temp_dir());
+        let mut registry = ToolRegistry::new(context);
+        registry.register(std::sync::Arc::new(crate::tools::file::ReadFileTool));
+
+        for (provider, base_url, expect_strict) in [
+            (ApiProvider::Deepseek, "https://llm.example.com/v1", false),
+            (ApiProvider::Deepseek, "https://api.deepseek.com/v1", false),
+            (
+                ApiProvider::DeepseekAnthropic,
+                "https://api.deepseek.com",
+                false,
+            ),
+            (ApiProvider::Deepseek, "https://api.deepseek.com/beta", true),
+        ] {
+            let execution_config = Config {
+                api_key: Some("test-key".to_string()),
+                provider: Some(provider.as_str().to_string()),
+                base_url: Some(base_url.to_string()),
+                strict_tool_mode: Some(true),
+                ..Config::default()
+            };
+
+            let (tools, strict_tool_mode) =
+                acp_tools_for_request(&registry, &execution_config, provider);
+
+            assert_eq!(
+                strict_tool_mode, expect_strict,
+                "{provider:?} on {base_url}"
+            );
+            if !expect_strict {
+                assert!(
+                    tools.iter().all(|tool| tool.strict.is_none()),
+                    "no tool may ship a strict flag off the documented subset: \
+                     {provider:?} on {base_url}"
+                );
+            }
+        }
     }
 
     /// #5864: `serve --acp` implemented `initialize` and `session/new` and
