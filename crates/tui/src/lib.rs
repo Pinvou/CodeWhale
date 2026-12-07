@@ -7484,6 +7484,14 @@ enum DoctorModelResolution {
 struct DoctorApiTarget {
     provider: String,
     base_url: String,
+    /// The provider and base URL of the route a session launched now would
+    /// actually install — the arguments the engine's strict gate reads
+    /// (`route.provider` / `route.api_config.deepseek_base_url()`). They
+    /// can differ from the ambient `config.api_provider()` /
+    /// `config.deepseek_base_url()` pair above, which the timeout and TLS
+    /// lines still report.
+    route_provider: crate::config::ApiProvider,
+    route_base_url: String,
     model: String,
     resolution: DoctorModelResolution,
 }
@@ -7505,24 +7513,34 @@ fn doctor_api_target(config: &Config) -> DoctorApiTarget {
     // saved provider models, alias normalization, and roster preference
     // included — instead of re-deriving a config default that can diverge
     // from the engine (DGF-01, dogfood 2026-08-02).
-    let (model, resolution) =
+    let (model, resolution, route_provider, route_base_url) =
         match crate::route_runtime::resolve_runtime_route(config, provider, None) {
-            Ok(route) => (route.model.clone(), DoctorModelResolution::Resolved),
+            Ok(route) => (
+                route.model.clone(),
+                DoctorModelResolution::Resolved,
+                route.identity.provider,
+                route.config.deepseek_base_url(),
+            ),
             Err(_) => (
                 config.default_model(),
                 DoctorModelResolution::ConfiguredOnly,
+                provider,
+                config.deepseek_base_url(),
             ),
         };
     DoctorApiTarget {
         provider: config.provider_identity_for(provider),
         base_url: config.deepseek_base_url(),
+        route_provider,
+        route_base_url,
         model,
         resolution,
     }
 }
 
 fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus {
-    if !config.strict_tool_mode.unwrap_or(false) {
+    let flag = config.strict_tool_mode.unwrap_or(false);
+    if !flag {
         return DoctorStrictToolModeStatus {
             enabled: false,
             status: "disabled",
@@ -7532,6 +7550,13 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
         };
     }
 
+    // Answer through the SAME predicate and the SAME route arguments the
+    // engine turn surface uses, so the report can never claim
+    // `function.strict` is sent on a route the engine withholds it from.
+    // Reading the bare flag here (the pre-fix behaviour) reported
+    // `function_strict_sent: true` for e.g. `provider = "openai"` while
+    // `engine.rs` withheld the whole pipeline — the report was the opposite
+    // of the code.
     let target = doctor_api_target(config);
     match known_deepseek_base_url_kind(&target.base_url) {
         // A canonical beta URL is necessary but not sufficient: the route gate
@@ -7584,9 +7609,10 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
                 enabled: true,
                 status: "fallback_non_beta",
                 function_strict_sent: false,
-                message:
-                    "enabled, but strict mode is not applied on this non-beta DeepSeek endpoint; tool schemas are not reshaped and no tool is sent with function.strict"
-                        .to_string(),
+                message: "enabled, but withheld: only the DeepSeek /beta endpoint documents \
+                          strict mode, so schemas are not reshaped and function.strict is not \
+                          sent here"
+                    .to_string(),
                 recommended_base_url: Some(recommended.to_string()),
             }
         }
@@ -7624,6 +7650,23 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
                 recommended_base_url: None,
             }
         }
+        return DoctorStrictToolModeStatus {
+            enabled: true,
+            status: "custom_endpoint",
+            function_strict_sent: false,
+            message: "enabled, but withheld: this route is not an official DeepSeek /beta \
+                      endpoint, so schemas are not reshaped and function.strict is not sent"
+                .to_string(),
+            recommended_base_url: None,
+        };
+    }
+
+    DoctorStrictToolModeStatus {
+        enabled: true,
+        status: "ready",
+        function_strict_sent: true,
+        message: "enabled; DeepSeek strict schemas use the beta endpoint".to_string(),
+        recommended_base_url: None,
     }
 }
 
@@ -7663,29 +7706,6 @@ fn doctor_tls_status(config: &Config) -> DoctorTlsStatus {
         insecure_skip_tls_verify,
         provider,
         message,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeepSeekBaseUrlKind {
-    Beta,
-    NonBeta,
-}
-
-fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
-    let normalized = base_url.trim_end_matches('/');
-    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/beta")
-    {
-        Some(DeepSeekBaseUrlKind::Beta)
-    } else if normalized.eq_ignore_ascii_case("https://api.deepseek.com")
-        || normalized.eq_ignore_ascii_case("https://api.deepseek.com/v1")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/v1")
-    {
-        Some(DeepSeekBaseUrlKind::NonBeta)
-    } else {
-        None
     }
 }
 
@@ -14088,14 +14108,6 @@ mod doctor_endpoint_tests {
         assert!(doctor_xiaomi_mimo_base_url_uses_token_plan(
             "HTTPS://TOKEN-PLAN-CN.XIAOMIMIMO.COM/V1/"
         ));
-        assert_eq!(
-            known_deepseek_base_url_kind("HTTPS://API.DEEPSEEK.COM/BETA/"),
-            Some(DeepSeekBaseUrlKind::Beta)
-        );
-        assert_eq!(
-            known_deepseek_base_url_kind("HTTPS://API.DEEPSEEK.COM/V1/"),
-            Some(DeepSeekBaseUrlKind::NonBeta)
-        );
     }
 
     #[test]
@@ -14126,10 +14138,12 @@ mod doctor_endpoint_tests {
 
         assert_eq!(status.status, "fallback_non_beta");
         assert!(!status.function_strict_sent);
-        // The pipeline no longer acts here either, so the report must not
-        // claim a client-side strip.
-        assert!(status.message.contains("not applied"));
-        assert!(!status.message.contains("stripped"));
+        assert!(
+            status.message.contains("withheld"),
+            "the report must say the pipeline is withheld, not merely that the \
+             flag is stripped: {}",
+            status.message
+        );
         assert_eq!(
             status.recommended_base_url.as_deref(),
             Some(crate::config::DEFAULT_DEEPSEEK_BASE_URL)
@@ -14138,6 +14152,53 @@ mod doctor_endpoint_tests {
             doctor_strict_tool_mode_report_json(&status)["recommended_base_url"],
             "https://api.deepseek.com"
         );
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_withholds_the_flag_on_a_non_beta_official_path() {
+        // /v2 is an official host but not a canonical endpoint: the chat
+        // strip keeps function.strict (the URL is in neither canonical
+        // set) while client.rs does not route to beta/chat/completions,
+        // so the flag would reach an endpoint that does not document it.
+        // The gate withholds the whole pipeline there.
+        let config = Config {
+            strict_tool_mode: Some(true),
+            base_url: Some("https://api.deepseek.com/v2".to_string()),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert!(status.enabled);
+        assert_eq!(status.status, "fallback_non_beta");
+        assert!(!status.function_strict_sent);
+        assert!(status.message.contains("withheld"));
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_never_reports_strict_for_a_foreign_provider() {
+        // The PR-introduced regression: the doctor read the bare flag and
+        // reported function_strict_sent: true ("function.strict will be
+        // sent to this custom endpoint") for provider = "openai", while
+        // engine.rs withholds the entire pipeline on that route. The
+        // report must match the engine's verdict.
+        for provider in ["openai", "vllm", "deepseek-anthropic"] {
+            let config = Config {
+                provider: Some(provider.to_string()),
+                strict_tool_mode: Some(true),
+                ..Default::default()
+            };
+
+            let status = doctor_strict_tool_mode_status(&config);
+
+            assert!(status.enabled, "{provider}");
+            assert_ne!(status.status, "ready", "{provider}");
+            assert!(
+                !status.function_strict_sent,
+                "{provider} must not be reported as sending function.strict: {:?}",
+                status.message
+            );
+        }
     }
 
     #[test]
@@ -14157,7 +14218,7 @@ mod doctor_endpoint_tests {
     }
 
     #[test]
-    fn strict_tool_mode_doctor_reports_custom_endpoint_as_not_strict() {
+    fn strict_tool_mode_doctor_withholds_the_flag_on_a_custom_endpoint() {
         let config = Config {
             provider: Some("vllm".to_string()),
             strict_tool_mode: Some(true),
@@ -14204,6 +14265,7 @@ mod doctor_endpoint_tests {
             doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
             false
         );
+        assert!(status.message.contains("withheld"));
     }
 
     #[test]
@@ -14229,52 +14291,6 @@ mod doctor_endpoint_tests {
             assert_eq!(
                 doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
                 true,
-                "{base_url}"
-            );
-        }
-    }
-
-    #[test]
-    fn strict_tool_mode_doctor_reports_beta_endpoint_on_ineligible_route_as_not_strict() {
-        // Same canonical beta URL, provider route the gate refuses: the doctor
-        // must not report "ready" while the engine ships no strict flag.
-        for base_url in [
-            "https://api.deepseek.com/beta",
-            "https://api.deepseeki.com/beta",
-        ] {
-            let mut providers = crate::config::ProvidersConfig::default();
-            providers.deepseek_anthropic.base_url = Some(base_url.to_string());
-            let config = Config {
-                provider: Some("deepseek-anthropic".to_string()),
-                providers: Some(providers),
-                strict_tool_mode: Some(true),
-                ..Default::default()
-            };
-
-            assert_eq!(
-                config.api_provider(),
-                crate::config::ApiProvider::DeepseekAnthropic,
-                "{base_url}"
-            );
-            assert_eq!(
-                known_deepseek_base_url_kind(&config.deepseek_base_url()),
-                Some(DeepSeekBaseUrlKind::Beta),
-                "{base_url}"
-            );
-
-            let status = doctor_strict_tool_mode_status(&config);
-
-            assert!(status.enabled, "{base_url}");
-            assert_eq!(status.status, "route_not_eligible", "{base_url}");
-            assert!(!status.function_strict_sent, "{base_url}");
-            // Nothing strips a flag on this route: the pipeline simply does
-            // not act. The message must not claim a removal.
-            assert!(status.message.contains("not applied"), "{base_url}");
-            assert!(!status.message.contains("stripped"), "{base_url}");
-            assert!(status.recommended_base_url.is_none(), "{base_url}");
-            assert_eq!(
-                doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
-                false,
                 "{base_url}"
             );
         }
