@@ -1052,6 +1052,15 @@ const STRICT_UNREPRESENTABLE_KEYWORDS: &[&str] = &[
     "additionalItems",
 ];
 
+/// The `type` spellings the DeepSeek strict-mode contract documents.
+/// The contract enumerates a CLOSED list and states that a schema
+/// containing a JSON Schema type the server does not support returns an
+/// error (<https://api-docs.deepseek.com/guides/tool_calls/>, "`strict`
+/// Mode (Beta)"). `null` is absent on purpose: it is not a supported type
+/// anywhere, and the null family has its own arms.
+const STRICT_DOCUMENTED_TYPES: &[&str] =
+    &["object", "string", "number", "integer", "boolean", "array"];
+
 /// The name-map keys whose map values are schemas keyed by NAME. Every
 /// walker in this file draws the same line through these keys: their
 /// values are visited as schemas, never as name maps themselves. This
@@ -4876,11 +4885,21 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
         match obj.get("type") {
             Some(Value::String(schema_type)) if schema_type == "null" => return true,
             Some(Value::Array(_)) => return true,
-            // Non-null strings fall through unjudged: the gate cannot
-            // enumerate the spellings the server accepts, so an
-            // undocumented one ships rather than being guessed at (the
-            // const/enum cross-checks below treat unknown spellings as
-            // compatible for the same reason).
+            // Split C (fresh review of PR #183): the contract enumerates a
+            // CLOSED type list and errors on a JSON Schema type the server
+            // does not support, so the old rationale here ("the gate cannot
+            // enumerate the spellings the server accepts") was contradicted
+            // by the document it cited — and the residual it licensed
+            // shipped `{"type": "int64"}` verbatim under `strict: true`,
+            // the same "shipping it verbatim bets on undocumented wire
+            // behavior" class `$dynamicRef` fails closed on. The array form
+            // is refused wholesale by the arm above, which is strictly
+            // stronger than checking each member against this list.
+            Some(Value::String(schema_type))
+                if !STRICT_DOCUMENTED_TYPES.contains(&schema_type.as_str()) =>
+            {
+                return true;
+            }
             Some(value) if !value.is_string() => return true,
             _ => {}
         }
@@ -7627,10 +7646,15 @@ fn branch_shape_unrepresentable(branch: &Value) -> bool {
     }
     match obj.get("type") {
         // The whole array form and non-string junk values fail at node
-        // level; an unknown single-string spelling ships there (the
-        // disclosed residual) and must not poison here — the union
-        // verdict would otherwise be stricter than the node verdict.
+        // level, and so does a single-string spelling outside the
+        // documented closed list (split C) — an undocumented spelling
+        // beside a live branch would otherwise ship verbatim under
+        // `strict: true`, and the documented unsupported-type error fires
+        // at schema-validation time on the whole tool.
         Some(Value::Array(_)) => return true,
+        Some(Value::String(spelling)) if !STRICT_DOCUMENTED_TYPES.contains(&spelling.as_str()) => {
+            return true;
+        }
         Some(value) if !value.is_string() => return true,
         _ => {}
     }
@@ -46596,5 +46620,105 @@ mod strict_fail_closed_additional_items {
             Some(true),
             "a property named additionalItems is not the keyword"
         );
+    }
+}
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 4: undocumented `type` spellings
+// shipped verbatim. The refusal pins were RED on the pre-fix tree
+// (`871639e2d0`); the keep-side pin freezes the documented closed list.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_type_spellings {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn an_undocumented_type_spelling_fails_closed() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"type": "int64"}},
+                "required": ["a"]
+            })),
+            Some(false),
+            "an undocumented type spelling must fail closed"
+        );
+    }
+
+    #[test]
+    fn an_undocumented_array_type_member_fails_closed() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"type": ["string", "int64"]}},
+                "required": ["a"]
+            })),
+            Some(false),
+            "an undocumented array type member must fail closed"
+        );
+    }
+
+    #[test]
+    fn an_undocumented_type_spelling_in_a_branch_fails_closed() {
+        // A live sibling branch must not launder an undocumented spelling
+        // into the shipped union.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {"anyOf": [{"type": "int64"}, {"type": "string"}]}
+                },
+                "required": ["a"]
+            })),
+            Some(false),
+            "an undocumented type spelling in a branch must fail closed"
+        );
+    }
+
+    #[test]
+    fn every_documented_type_spelling_still_ships() {
+        for spelling in ["object", "string", "number", "integer", "boolean", "array"] {
+            let node = match spelling {
+                "object" => json!({
+                    "type": "object",
+                    "properties": {"z": {"type": "string"}},
+                    "required": ["z"]
+                }),
+                "array" => json!({"type": "array", "items": {"type": "string"}}),
+                other => json!({"type": other}),
+            };
+            assert_eq!(
+                verdict(json!({
+                    "type": "object",
+                    "properties": {"a": node},
+                    "required": ["a"]
+                })),
+                Some(true),
+                "the documented {spelling} spelling must keep shipping"
+            );
+        }
     }
 }
