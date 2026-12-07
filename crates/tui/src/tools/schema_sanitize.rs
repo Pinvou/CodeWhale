@@ -45476,3 +45476,104 @@ mod strict_fixwave_r48_perf {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 1: the reference-family keywords
+// round 29 missed. Both refusal pins below were RED on the pre-fix tree
+// (`871639e2d0`) and are GREEN here; the keep-side pins freeze the
+// position-not-spelling rule.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_ref_family {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn the_missing_reference_family_keywords_fail_closed() {
+        for keyword in ["$recursiveRef", "$anchor", "$dynamicAnchor"] {
+            let mut target = serde_json::Map::new();
+            target.insert("type".into(), json!("string"));
+            target.insert(keyword.into(), json!("#"));
+            assert_eq!(
+                verdict(json!({
+                    "type": "object",
+                    "properties": {"a": Value::Object(target)},
+                    "required": ["a"]
+                })),
+                Some(false),
+                "{keyword} must fail the tool closed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reference_family_keywords_are_read_by_position_not_spelling() {
+        // A property literally NAMED after one of the keywords is a name in
+        // a name-map slot, never a keyword.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "$recursiveRef": {"type": "string"},
+                    "$anchor": {"type": "string"},
+                    "$dynamicAnchor": {"type": "string"}
+                },
+                "required": ["$recursiveRef", "$anchor", "$dynamicAnchor"]
+            })),
+            Some(true),
+            "a property named like a reference keyword is not that keyword"
+        );
+        // The same spellings inside literal data (enum/const/default/examples)
+        // are instance data, never keywords.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "string",
+                        "enum": ["$recursiveRef", "$anchor", "$dynamicAnchor"],
+                        "default": "$anchor",
+                        "examples": ["$dynamicAnchor", {"$recursiveRef": "#"}],
+                        "const": "$recursiveRef"
+                    }
+                },
+                "required": ["a"]
+            })),
+            Some(true),
+            "keyword spellings inside literal data are data, not keywords"
+        );
+        // A definition named like a keyword is a name in a name map.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/$anchor"}},
+                "required": ["a"],
+                "$defs": {"$anchor": {"type": "string"}}
+            })),
+            Some(true),
+            "a definition named like a keyword is not that keyword"
+        );
+    }
+}
