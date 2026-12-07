@@ -42732,6 +42732,124 @@ mod strict_fixwave_r43 {
         tools[0].strict
     }
 
+    /// A required string property carrying `pattern` beside `enum`.
+    fn patterned(pattern: &str, member: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "u": {"type": "string", "pattern": pattern, "enum": [member]}
+            },
+            "required": ["u"]
+        })
+    }
+
+    #[test]
+    fn an_unjudgeable_present_pattern_cannot_certify_its_members() {
+        // The funnel itself: a `pattern` keyword is present and no
+        // compiled oracle came with it, so the value cannot be certified
+        // against a constraint the judge could not evaluate. A node
+        // WITHOUT the keyword keeps the exact oracle path.
+        let with_pattern = json!({"type": "string", "pattern": "^\\d+$"});
+        let without_pattern = json!({"type": "string"});
+        assert!(
+            !value_satisfies_string_constraints(
+                "zzz",
+                with_pattern.as_object().expect("map"),
+                None
+            ),
+            "a present-but-uncompiled pattern cannot certify the member"
+        );
+        assert!(
+            value_satisfies_string_constraints(
+                "zzz",
+                without_pattern.as_object().expect("map"),
+                None
+            ),
+            "no pattern keyword at all keeps the exact oracle path"
+        );
+    }
+
+    #[test]
+    fn a_screened_pattern_no_longer_ships_its_violating_member() {
+        // B1 trigger 1: `\\d` is drift-screened, so the judge compiled
+        // nothing and the only member (`zzz`) used to clear — shipping
+        // `strict: true` on a node whose wire pattern rejects every
+        // member. The keyword is present, so the member cannot be
+        // certified: fail closed.
+        assert_eq!(
+            verdict(patterned("^\\d+$", "zzz")),
+            None,
+            "a screened pattern can no longer certify a member the wire rejects"
+        );
+    }
+
+    #[test]
+    fn a_wire_legal_lookaround_pattern_no_longer_ships_its_violating_member() {
+        // B1 trigger 2: `(?=b)` passes every screen and fails
+        // `Regex::new` (wire-ACCEPT / Rust-REJECT), so the abstention
+        // used to admit `aaa` — a member the wire's own lookahead
+        // rejects, on a node admitting no instance.
+        assert_eq!(
+            verdict(patterned("(?=b)", "aaa")),
+            None,
+            "an uncompilable wire-legal pattern cannot certify its members"
+        );
+    }
+
+    #[test]
+    fn a_screened_pattern_no_longer_disarms_the_astral_refusal() {
+        // B1 trigger 3: the astral refusal at
+        // `value_satisfies_string_constraints` is gated on a COMPILED
+        // pattern, so a screened pattern (`\\w`) disarmed it and an
+        // emoji member shipped strict though ECMA's non-`u` `\\w` is
+        // ASCII-only. A present-but-uncompiled pattern now refuses before
+        // the astral arm is even reached.
+        assert_eq!(
+            verdict(patterned("^\\w$", "\u{1F600}")),
+            None,
+            "a screened pattern must not disarm the astral refusal"
+        );
+    }
+
+    #[test]
+    fn a_wire_syntax_error_pattern_fails_closed() {
+        // B1 trigger 4: `(?m)^a` is a wire SyntaxError (ECMA-262 has no
+        // inline flags) — the endpoint rejects the schema at
+        // schema-validation time, so shipping it under `strict: true`
+        // bets on undocumented wire behaviour.
+        assert_eq!(
+            verdict(patterned("(?m)^a", "abc")),
+            None,
+            "a wire-SyntaxError source fails the tool closed"
+        );
+    }
+
+    #[test]
+    fn a_judgeable_pattern_and_a_pattern_free_node_keep_shipping() {
+        // Keep-sides: a pattern the judge CAN compile still decides its
+        // members both ways, and a node with no `pattern` keyword at all
+        // is never refused for one.
+        assert_eq!(
+            verdict(patterned("^[0-9]+$", "123")),
+            Some(true),
+            "a matching member under a judgeable pattern keeps strict"
+        );
+        assert_eq!(
+            verdict(patterned("^[0-9]+$", "abc")),
+            None,
+            "a violating member under a judgeable pattern still fails closed"
+        );
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"u": {"type": "string", "enum": ["zzz"]}},
+                "required": ["u"]
+            })),
+            Some(true),
+            "no pattern keyword is never a refusal"
+        );
+    }
+
     #[test]
     fn wrapper_witness_refuses_a_jointly_empty_multipleof_trio() {
         // Round 43 (fresh review, live-proven): wrapper_witness composed three
