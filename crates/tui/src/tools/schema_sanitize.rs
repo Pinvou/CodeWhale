@@ -1221,9 +1221,10 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // gates draw — round 40 raised it from the original 64 KB raw
         // KEY cap, which left mid-size judge-heavy catalogs unmemoized)
         // skip the memo and re-pay the full gate every step, and a full
-        // table evicts its oldest entry (round 42 — hostile catalog churn
-        // cannot grow it without bound). Round 40: the KEY itself is a
-        // fixed-width digest
+        // table evicts one entry rather than clearing it (round 42), so
+        // hostile catalog churn cannot grow it without bound (which entry
+        // goes is `strict_gate_memo_record`'s policy, not this comment's
+        // contract). Round 40: the KEY itself is a fixed-width digest
         // (SipHash of the serialized bytes plus its length), so the
         // stored key no longer scales with the schema and the entry
         // footprint alone carries the bound.
@@ -1397,6 +1398,13 @@ struct StrictGateMemoEntry {
     note: Option<String>,
 }
 
+/// Round 42 (fresh r11 review): the memo table's ENTRY bound — the
+/// number of distinct schema digests one thread keeps judged verdicts
+/// for. It bounds the table's footprint (`STRICT_GATE_MEMO_MAX_SCHEMA_BYTES`
+/// per eligible entry) and, with the eviction policy in
+/// `strict_gate_memo_record`, keeps a hostile or churning catalog from
+/// growing the table without bound. A full table evicts one entry rather
+/// than clearing (round 42).
 const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
 
 /// Round 40 (fresh r9 review): memoization ELIGIBILITY bound on the
@@ -2697,18 +2705,25 @@ fn numbers_provably_disjoint(x: &serde_json::Number, y: &serde_json::Number) -> 
 /// R1/R2 arms are pairwise over branches, so an adversarial
 /// all-discriminated union cost O(B²)-O(B³) witness extractions per tool
 /// per request with no cap at all — the MFJS branch cap covers only the
-/// Moonshot lane. Past the cap the walk abstains, which is the
-/// NO-MUTATION answer: the rehearsal's verdict decides between
-/// pass-through and the flattening fallback, and no verdict keeps the
-/// authored schema exactly as it arrived.
+/// Moonshot lane. Past the cap the walk abstains (`oneof_node_defect`
+/// returns `None`). Round 35 truth-up (fresh r8 review): the abstention
+/// is NOT a no-mutation answer — `None` routes
+/// `sanitize_for_xai_parameters` into its pass-through arm, which calls
+/// `drop_dependent_keywords(parameters)` and `sanitize(parameters)` on
+/// the real parameters, so dependent keywords are dropped and the schema
+/// is normalized. What the abstention preserves is the UNION STRUCTURE:
+/// no verdict means the union is not flattened. The rehearsal's verdict
+/// decides between pass-through and the flattening fallback; only the
+/// latter rewrites the authored union.
 const XAI_DEFECT_BRANCH_CAP: usize = 500;
 
 /// Pair-proof budget for the R2 admission scan (round 31): past the
 /// branch cap a hostile under-cap union — every pair provably
 /// discriminated by its own pin — still paid B² proof walks per node.
 /// Each pair's proof walks both branches, so the budget bounds the total
-/// witness work; exhaustion abstains to pass-through, the same
-/// no-mutation line as the branch cap.
+/// witness work; exhaustion abstains (`None`), the same
+/// union-structure-preserving — not mutation-free — line as the branch
+/// cap (see its round-35 truth-up).
 const XAI_DEFECT_PAIR_PROOF_CAP: usize = 20_000;
 
 /// Round 48 (fresh review): the per-NODE work budget for one R2
@@ -2727,10 +2742,11 @@ const XAI_DEFECT_PAIR_PROOF_CAP: usize = 20_000;
 ///
 /// `pinned_value_set` charges its member count against this budget;
 /// exhaustion makes the scan ABSTAIN (`None` from
-/// `unions_lack_pairwise_discrimination` — pass-through, the no-mutation
-/// answer every cap here draws) rather than routing the union to the
-/// flattening fallback. It is refilled per node at the scan's entry, so a
-/// hostile node cannot drain a later node's proof.
+/// `unions_lack_pairwise_discrimination` — pass-through, the
+/// union-structure-preserving, not mutation-free, answer every cap here
+/// draws) rather than routing the union to the flattening fallback. It is
+/// refilled per node at the scan's entry, so a hostile node cannot drain a
+/// later node's proof.
 const XAI_DEFECT_PAIR_WORK_CAP: usize = 2_000_000;
 
 thread_local! {
@@ -3532,8 +3548,9 @@ fn nested_entries_discriminated(
 ///
 /// Round 40 (r9 review wave): restored from base; rounds 31-32 added
 /// the `XAI_DEFECT_PAIR_PROOF_CAP` budget over the ordered-pair scan —
-/// exhaustion returns `None` (abstention, the no-mutation answer the
-/// caps draw) instead of completing the every-pair proof.
+/// exhaustion returns `None` (abstention, the union-structure-preserving
+/// — not mutation-free — line the caps draw) instead of completing the
+/// every-pair proof.
 fn unions_lack_pairwise_discrimination(
     branches: &[Value],
     enclosing: &serde_json::Map<String, Value>,
@@ -3562,7 +3579,7 @@ fn unions_lack_pairwise_discrimination(
             proofs += 1;
             if proofs > XAI_DEFECT_PAIR_PROOF_CAP {
                 // Round 31: exhaustion abstains to pass-through — the
-                // no-mutation answer, like the branch cap.
+                // union-structure-preserving answer, like the branch cap.
                 return None;
             }
             let discriminated = admission.pair_discriminated(
@@ -3575,8 +3592,9 @@ fn unions_lack_pairwise_discrimination(
             );
             if xai_pair_proof_work_left() == 0 {
                 // Round 48: the per-proof work drained — abstain to
-                // PASS-THROUGH (the no-mutation answer the branch cap and
-                // the pair cap draw), never to the flattening fallback.
+                // PASS-THROUGH (the union-structure-preserving, not
+                // mutation-free, answer the branch cap and the pair cap
+                // draw), never to the flattening fallback.
                 return None;
             }
             if !discriminated {
@@ -3606,8 +3624,8 @@ fn oneof_node_defect(
     path: &str,
     walk: &mut DefectWalk,
 ) -> Option<String> {
-    // Round 31: past the branch cap the walk abstains — pass-through is
-    // the no-mutation answer (see the cap's doc).
+    // Round 31: past the branch cap the walk abstains — pass-through
+    // preserves the union structure but still mutates (see the cap's doc).
     if branches.len() > XAI_DEFECT_BRANCH_CAP {
         return None;
     }
@@ -3615,8 +3633,9 @@ fn oneof_node_defect(
     // Round 32: the pairwise scan is proof-work like the R2 admission arm
     // — a hostile under-cap union paid the full B²/2 deep `Value`
     // compares per node per request outside every budget. The same
-    // pair-proof cap bounds it; exhaustion abstains to pass-through, the
-    // no-mutation answer the branch cap and the pair-proof cap draw.
+    // pair-proof cap bounds it; exhaustion abstains (`None`), the
+    // union-structure-preserving — not mutation-free — line the branch cap
+    // and the pair-proof cap draw.
     let mut proofs = 0usize;
     for (left, left_branch) in branches.iter().enumerate() {
         for (right, right_branch) in branches.iter().enumerate().skip(left + 1) {
@@ -3929,15 +3948,24 @@ fn is_object_branch(branch: &Value) -> bool {
 /// Whether the shared normalization pass keeps every branch `required` of the
 /// root union intact.
 ///
-/// `prune_dangling_required` drops `required` entries the branch's own
-/// `properties` does not declare, and `inject_properties_on_bare_objects`
-/// gives a bare object branch an empty `properties` first — so a branch whose
-/// group constraint is a bare `required` over the root's shared `properties`
-/// reaches the wire constraint-free. In an exactly-one `oneOf`, identically
-/// gutted branches accept the same instances, so the union admits no
-/// instance at all; such a union must fall back to the flattening pass,
-/// which re-derives the parameter-groups note from the pristine schema
-/// before the prune runs.
+/// This predicate is a CONSERVATIVE belt, not a prediction: it asks
+/// `branch_required_would_be_pruned`, which resolves a branch's `required`
+/// names against the branch's OWN `properties` only. The real passes no
+/// longer gut the canonical bare-`required`-over-root-`properties` branch:
+/// `inject_properties_on_bare_objects` returns early for a required-bearing
+/// node (so no synthetic empty map is injected), and `prune_dangling_required`
+/// resolves a properties-less branch against `enclosing_properties` whenever
+/// `declared_local` is false — pinned by
+/// `required_only_composition_branches_resolve_against_the_enclosing_properties`.
+///
+/// The refusal therefore over-fires on that shape: it routes the union to the
+/// flattening pass, which re-derives the parameter-groups note from the
+/// pristine schema before any prune runs and keeps the tool satisfiable. That
+/// is the deliberate direction (an exactly-one `oneOf` whose branches were
+/// identically gutted would admit no instance at all) and it is pinned by
+/// `xai_sanitize_flattens_union_with_bare_required_branches` and
+/// `xai_sanitize_flattens_union_whose_bare_required_groups_live_in_root_properties`.
+/// Narrowing the predicate to mirror the real prune would re-cut those pins.
 fn union_branches_keep_required(schema: &Value) -> bool {
     let Some(obj) = schema.as_object() else {
         return true;
@@ -9239,6 +9267,46 @@ fn wrapper_witness(
     witness
 }
 
+/// Whether BOTH sides carry top-level string-domain constraints
+/// (`pattern`/`format`) whose languages the pair judge cannot prove
+/// identical — the round-34/round-35 refusal predicate
+/// [`schema_pair_satisfiable`] runs on the raw sides and again on the
+/// `$ref`-resolved sides. Flat and non-recursive: it reads only the two
+/// nodes' own top-level `pattern`/`format` keys, takes no `root`,
+/// `depth` or `budget`, and resolves no `$ref`s. The rationale — which
+/// pairs are unjudgeable, and the provably-same and pinned keep-sides —
+/// is the last two paragraphs of [`schema_pair_satisfiable`]'s doc.
+fn pair_sides_carry_unjudgeable_string_domains(a: &Value, b: &Value) -> bool {
+    fn domains(side: &Value) -> Option<Vec<(&str, &Value)>> {
+        let obj = side.as_object()?;
+        let mut found = Vec::new();
+        if let Some(p) = obj.get("pattern") {
+            found.push(("pattern", p));
+        }
+        if let Some(f) = obj.get("format") {
+            found.push(("format", f));
+        }
+        if found.is_empty() { None } else { Some(found) }
+    }
+    let (Some(side_domains), Some(other_domains)) = (domains(a), domains(b)) else {
+        return false;
+    };
+    let provably_same = side_domains.len() == other_domains.len()
+        && side_domains.iter().zip(other_domains.iter()).all(
+            |((mechanism_a, value_a), (mechanism_b, value_b))| {
+                mechanism_a == mechanism_b && value_a == value_b
+            },
+        );
+    if provably_same {
+        return false;
+    }
+    let side_pinned = |side: &Value| {
+        side.as_object()
+            .is_some_and(|obj| obj.contains_key("enum") || obj.contains_key("const"))
+    };
+    !(side_pinned(a) || side_pinned(b))
+}
+
 /// Whether SOME value can satisfy two schema nodes at once — the pair a
 /// union instance must satisfy jointly. Only provable contradictions
 /// return `false`: the gate's charter fails closed exactly where no
@@ -9293,37 +9361,6 @@ fn wrapper_witness(
 /// one — a satisfiable pin-free pair of equivalent-but-differently-
 /// spelled domains loses strict (fail-closed availability, never
 /// callable-by-nothing).
-fn pair_sides_carry_unjudgeable_string_domains(a: &Value, b: &Value) -> bool {
-    fn domains(side: &Value) -> Option<Vec<(&str, &Value)>> {
-        let obj = side.as_object()?;
-        let mut found = Vec::new();
-        if let Some(p) = obj.get("pattern") {
-            found.push(("pattern", p));
-        }
-        if let Some(f) = obj.get("format") {
-            found.push(("format", f));
-        }
-        if found.is_empty() { None } else { Some(found) }
-    }
-    let (Some(side_domains), Some(other_domains)) = (domains(a), domains(b)) else {
-        return false;
-    };
-    let provably_same = side_domains.len() == other_domains.len()
-        && side_domains.iter().zip(other_domains.iter()).all(
-            |((mechanism_a, value_a), (mechanism_b, value_b))| {
-                mechanism_a == mechanism_b && value_a == value_b
-            },
-        );
-    if provably_same {
-        return false;
-    }
-    let side_pinned = |side: &Value| {
-        side.as_object()
-            .is_some_and(|obj| obj.contains_key("enum") || obj.contains_key("const"))
-    };
-    !(side_pinned(a) || side_pinned(b))
-}
-
 fn schema_pair_satisfiable(
     a: &Value,
     b: &Value,
@@ -37878,9 +37915,11 @@ mod strict_fixwave_r31 {
         // arms are pairwise over branches with no cap — a 600-branch
         // all-discriminated union (distinct `kind` consts, the cheapest
         // proof per pair) paid O(B²) proof walks per node per request,
-        // recurring. Past the branch cap the walk abstains, which is the
-        // NO-MUTATION answer: pass-through keeps the authored union
-        // exactly as it arrived, and no defect is claimed.
+        // recurring. Past the branch cap the walk abstains, and no defect
+        // is claimed. Round 35 truth-up: the abstention is not mutation-
+        // free — pass-through preserves the authored union STRUCTURE but
+        // still runs `drop_dependent_keywords` + `sanitize` on the real
+        // parameters (see `XAI_DEFECT_BRANCH_CAP`'s doc).
         let branches: Vec<Value> = (0..600)
             .map(|kind| {
                 json!({
@@ -44899,8 +44938,8 @@ mod strict_fixwave_r48_covxai {
         // cap) and 60-member enums (the 256 cap) all pass while Arm 2
         // re-invokes `pinned_value_set` per (pair x other-branch). The
         // per-node work budget must drain and the scan must ABSTAIN
-        // (pass-through, the no-mutation answer) rather than route the union
-        // to the flattening fallback.
+        // (pass-through, the union-structure-preserving — not mutation-free
+        // — answer) rather than route the union to the flattening fallback.
         let branches: Vec<Value> = (0..141)
             .map(|b| {
                 let members: Vec<Value> = (0..60).map(|m| json!(format!("b{b}m{m}"))).collect();
