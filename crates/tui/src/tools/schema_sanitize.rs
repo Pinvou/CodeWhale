@@ -856,6 +856,7 @@ const STRICT_UNUSABLE_TOOLS: &[&str] = &[
     "agents/followup",
     "agent",
     "Web",
+    "purge_context",
 ];
 
 /// Tools that stay strict but lose specific capabilities to the
@@ -20437,7 +20438,8 @@ mod tests {
                 "agents/message",
                 "agents/followup",
                 "agent",
-                "Web"
+                "Web",
+                "purge_context"
             ]
         );
     }
@@ -20810,6 +20812,29 @@ mod tests {
                         "trigger_id": {"type": "string"}
                     },
                     "required": ["action"]
+                }),
+            ),
+            (
+                "purge_context",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "operations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "op": {"type": "string", "enum": ["remove", "replace"]},
+                                    "msg": {"type": "integer"},
+                                    "block": {"type": "integer"},
+                                    "pattern": {"type": "string"},
+                                    "with": {"type": "string"}
+                                },
+                                "required": ["op", "msg"]
+                            }
+                        }
+                    },
+                    "required": ["operations"]
                 }),
             ),
         ] {
