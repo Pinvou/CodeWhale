@@ -45577,3 +45577,108 @@ mod strict_fail_closed_ref_family {
         );
     }
 }
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 2: the claim that a `$ref` chain
+// launders the lexical guards. It does not, and these pins freeze why.
+//
+// `ref_targets_name_map` / `pointer_traverses_literal_data` are applied to
+// the occurrence's own pointer, and `ref_chain_target` follows every hop —
+// but every hop node is itself a document node in a schema position, so the
+// walk visits it as an occurrence and applies both guards to ITS `$ref`.
+// The only nodes the walk does not visit are literal-key values and name-map
+// containers, and reaching one requires a hop pointer that traverses a
+// literal key or lands on a name map — which is exactly what the writing
+// site's guard refuses.
+//
+// These pins were GREEN on the pre-fix tree (`871639e2d0`) as well as here;
+// they are regression coverage, not a fix. Every `$ref` site is placed
+// under `$defs` rather than `/properties` so the terminal `/properties`
+// is never a source node in the expansion graph and
+// `has_structural_ref_cycle` cannot close a loop — only the lexical guard
+// can refuse, so a pin that goes red means the guard itself regressed.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_ref_chain {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn a_ref_chain_hop_into_a_name_map_fails_closed() {
+        // The direct spelling `{"$ref": "#/properties"}` already fails
+        // closed; a one-hop chain must not launder it.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["a"],
+                "$defs": {
+                    "a": {"$ref": "#/$defs/b"},
+                    "b": {"$ref": "#/properties"}
+                }
+            })),
+            Some(false),
+            "a chain hop landing on a name map must fail closed"
+        );
+    }
+
+    #[test]
+    fn a_ref_chain_hop_into_literal_data_fails_closed() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "q": {"enum": [{"type": ["string", "number"]}]},
+                    "a": {"type": "string"}
+                },
+                "required": ["q", "a"],
+                "$defs": {
+                    "a": {"$ref": "#/$defs/b"},
+                    "b": {"$ref": "#/properties/q/enum/0"}
+                }
+            })),
+            Some(false),
+            "a chain hop landing in literal data must fail closed"
+        );
+    }
+
+    #[test]
+    fn a_ref_chain_through_schema_positions_still_ships() {
+        // Keep-side: hops that stay in schema positions are unaffected.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/a"}},
+                "required": ["a"],
+                "$defs": {
+                    "a": {"$ref": "#/$defs/b"},
+                    "b": {"type": "string"}
+                }
+            })),
+            Some(true),
+            "a schema-position chain must keep shipping"
+        );
+    }
+}
