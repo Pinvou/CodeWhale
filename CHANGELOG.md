@@ -39,10 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Messages-only host).
 - Keyless Bing search hardened against two silent failure modes: mainland
   cn-edge result collapse for multi-token CJK queries (detected and retried
-  once with `ensearch=1` on the international index, recorded
+  at most once with `ensearch=1` on the international index, recorded
   in the receipt — including a retry that fired but did not improve the
-  answer) and HTTP-200 bot-challenge interstitials (now an actionable
-  error instead of a silent "no results"). The `format=rss` channel is
+  answer; the retry's answer is adopted when non-empty, without a
+  relevance re-check) and HTTP-200 bot-challenge interstitials (now an
+  actionable error instead of a silent "no results" on the direct Bing
+  lane; behind a provider-native chain they report through the
+  backends-unavailable guidance). The `format=rss` channel is
   tried first and falls back to the unchanged HTML channel; a non-RSS
   answer is parsed as that HTML channel instead of being challenge-checked
   unparsed, a blank RSS answer still falls through to the HTML channel

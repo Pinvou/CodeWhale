@@ -1552,8 +1552,12 @@ async fn run_scrape_search_with_endpoints(
 
     check_policy(decider, BING_HOST)?;
     // The Bing leg runs against the same attempt deadline as this whole
-    // fallback: the DDG time already spent is accounted for by the deadline
-    // itself, not by subtracting elapsed arithmetic off a stale budget.
+    // fallback, and its retry gate and cut compute against that deadline
+    // rather than against stale elapsed arithmetic. The leg's first-request
+    // client caps are still anchored at this lane's entry (they do not
+    // shrink after the DDG leg has consumed time); the chain wrapper bounds
+    // the attempt either way, so nothing answered is ever lost to a hung
+    // request.
     match run_bing_search(
         &client,
         &query.query,
@@ -2385,11 +2389,15 @@ struct BingSearchOutcome {
 }
 
 /// How the degenerate-results `ensearch=1` retry ended. `Replaced` earns
-/// the `RelevanceRetry` receipt; `Failed` earns `RelevanceRetryFailed`, so
-/// consumers can tell "retry fired but the answer stayed junk" (hung and
-/// cut, non-2xx, wrong shape, or empty) apart from "no retry was possible"
-/// (results looked fine, or the budget gate closed) — both of the latter
-/// return the first answer with no receipt.
+/// the `RelevanceRetry` receipt; `Failed` earns `RelevanceRetryFailed`. The
+/// split is shape-only: any retry that returned parseable results counts as
+/// `Replaced` — the retry's entries are not re-checked against the query, so
+/// a non-empty but still-degenerate answer is adopted as `Replaced` — while
+/// `Failed` covers "fired but returned nothing usable" (hung and cut,
+/// non-2xx, wrong shape, or empty). `NotAttempted` covers "no retry was
+/// possible" (results looked fine, or the budget gate closed); it and
+/// `Failed` return the first answer, and only `NotAttempted` carries no
+/// receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelevanceRetryOutcome {
     NotAttempted,
@@ -2610,9 +2618,12 @@ async fn bing_get(
 /// wrapper. The wrapper cuts the whole attempt at the same attempt deadline
 /// this lane reserves against, so reserving `remaining - RETRY_YIELD_MARGIN`
 /// guarantees the retry's inner cut fires strictly before the wrapper's
-/// timer. Without the margin both timers elapse at the same instant and the
-/// wrapper — which cancels the entire attempt — deterministically wins a
-/// true hang, turning an already-answered search into a Timeout.
+/// timer. Without the margin both timers target the same instant, and which
+/// one fires first rests on timing coincidence (tick boundaries, poll
+/// order) rather than on structure — a tie the wrapper, which cancels the
+/// entire attempt and turns an already-answered search into a Timeout,
+/// must not be allowed to win. The margin keeps the lane's cut in a
+/// strictly earlier window regardless of timer granularity.
 const RETRY_YIELD_MARGIN: Duration = Duration::from_millis(50);
 
 /// Cut point for the `ensearch` retry, anchored at the attempt deadline this
@@ -4931,6 +4942,7 @@ mod tests {
     // pages.
     const BING_RSS_SANTI_RELEVANT: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: 三体 刘慈欣</title><link>http://www.bing.com:80/search?q=%e4%b8%89%e4%bd%93</link><description>Search results</description><item><title>三体（刘慈欣创作的系列小说）_百度百科</title><link>https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303</link><description>《三体》是刘慈欣创作的系列长篇科幻小说。</description></item><item><title>三体全集（全三册） - 刘慈欣 - 微信读书</title><link>https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a</link><description>每个人的书架上都该有套《三体》！</description></item></channel></rss>"#;
     const BING_RSS_SANTI_DICTIONARY_JUNK: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: 三体 刘慈欣</title><link>http://www.bing.com:80/search</link><description>Search results</description><item><title>三_汉字字典_在线查字</title><link>https://zidian.example.com/san</link><description>三字的笔顺、组词与释义。</description></item><item><title>三的笔画顺序_基本解释</title><link>https://zidian.example.com/bihua</link><description>三：数名，二加一。</description></item></channel></rss>"#;
+    const BING_RSS_SANTI_INTERNATIONAL_JUNK: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing international: 三体 刘慈欣</title><link>http://www.bing.com/search</link><description>Search results</description><item><title>三 strokes and radicals reference</title><link>https://global.example.com/san-strokes</link><description>How to write the character 三.</description></item><item><title>三 pronunciation dictionary entry</title><link>https://global.example.com/san-pronunciation</link><description>The character 三 read aloud.</description></item></channel></rss>"#;
     const BING_RSS_EMPTY: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: rust async</title><link>http://www.bing.com:80/search</link><description>Search results</description></channel></rss>"#;
     const BING_HTML_ONE_RESULT: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://example.com/html-channel">Html fallback result</a></h2><div class="b_caption"><p>From the html channel.</p></div></li></ol></body></html>"#;
     const BING_CHALLENGE_PAGE: &str = r#"<html><head><title>Verify</title></head><body><div>Please verify you are human: enter the captcha. 请完成验证</div></body></html>"#;
@@ -5431,6 +5443,148 @@ mod tests {
                 .iter()
                 .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
             "a failed retry must not claim the results were replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_html_channel_failed_retry_records_the_unimproved_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The HTML leg mirrors the rss leg's failed-retry receipt: an rss
+        // 500 falls through, the html SERP answers degenerate, and the
+        // `ensearch=1` html retry itself fails with a 500 — the collapsed
+        // html answer stands, and the receipt must say the retry fired
+        // without improving it.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<html><body><ol><li class="b_algo"><h2><a href="https://zidian.example.com/san">三_汉字字典_在线查字</a></h2><div class="b_caption"><p>三字的笔顺、组词与释义。</p></div></li></ol></body></html>"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a failed html retry must not fail the answered search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            3,
+            "rss 500, degenerate html, then the failed ensearch retry"
+        );
+        assert_eq!(raw.results.len(), 1, "the first (junky) answer is kept");
+        assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetryFailed { .. })),
+            "the html leg's unimproved retry must be receipted: {:?}",
+            raw.degraded
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "a failed retry must not claim the results were replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_still_degenerate_retry_replaces_under_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Adoption is shape-only: the retry's answer is adopted when it is
+        // non-empty, without a relevance re-check. The collapsed rss answer
+        // is junk and the `ensearch=1` retry answers with a different
+        // still-degenerate junk feed — the retry's entries replace the
+        // first answer under the success-flavored RelevanceRetry receipt.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_INTERNATIONAL_JUNK),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a still-degenerate retry answer must not fail the search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "initial rss request, then the retry");
+        assert_eq!(
+            raw.results.len(),
+            2,
+            "the retry's entries replace the first answer"
+        );
+        assert_eq!(raw.results[0].title, "三 strokes and radicals reference");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "an adopted retry records the relevance_retry receipt: {:?}",
+            raw.degraded
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetryFailed { .. })),
+            "a replaced answer must not carry the failed-retry receipt"
         );
     }
 
