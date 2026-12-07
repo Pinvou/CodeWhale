@@ -14031,6 +14031,78 @@ fn strict_tool_mode_for_route_combines_the_flag_with_the_official_route_gate() {
 }
 
 #[test]
+fn strict_tool_mode_for_route_holds_to_the_documented_beta_endpoint() {
+    // The strict contract is documented on /beta only, so the gate is
+    // endpoint-scoped, not host-scoped. Before this narrowing, every
+    // official-host path admitted the pipeline: on /v1 the schemas were
+    // destructively reshaped and tool_choice: "required" was set while
+    // client/chat.rs stripped function.strict before the wire (pinned by
+    // client.rs's route-boundary test) — the reshaping cost was paid for
+    // no strict decoding at all.
+    for base_url in [
+        "https://api.deepseek.com",
+        "https://api.deepseek.com/",
+        "https://api.deepseek.com/v1",
+        "https://api.deepseek.com/v2",
+        "https://api.deepseek.com/anthropic",
+        "https://api.deepseeki.com",
+        "https://api.deepseeki.com/v1",
+    ] {
+        assert!(
+            super::url_is_official_deepseek_host(base_url),
+            "{base_url} is still an official host — the narrowing must not touch the host gate"
+        );
+        assert!(
+            !super::strict_tool_mode_for_route(true, ApiProvider::Deepseek, base_url),
+            "{base_url} does not document strict mode; the pipeline must be withheld"
+        );
+    }
+
+    // The documented subset stays admitted, including the spellings the
+    // wire surfaces normalize the same way (trailing slash, uppercase).
+    for base_url in [
+        "https://api.deepseek.com/beta",
+        "https://api.deepseek.com/beta/",
+        "HTTPS://API.DEEPSEEK.COM/BETA",
+        "https://api.deepseeki.com/beta",
+    ] {
+        assert!(
+            super::strict_tool_mode_for_route(true, ApiProvider::Deepseek, base_url),
+            "{base_url} is the documented beta endpoint"
+        );
+    }
+    assert!(super::strict_tool_mode_for_route(
+        true,
+        ApiProvider::DeepseekCN,
+        "https://api.deepseek.com/beta"
+    ));
+}
+
+#[test]
+fn strict_tool_mode_for_route_excludes_the_anthropic_compat_lane() {
+    // DeepseekAnthropic speaks the Anthropic Messages wire, which documents
+    // neither strict mode nor beta routing and has no strict strip
+    // (client/anthropic.rs serializes tool.strict verbatim). Admitting it
+    // shipped an undocumented strict: true on every tool-bearing request.
+    for base_url in [
+        "https://api.deepseek.com/anthropic",
+        "https://api.deepseek.com/beta",
+        "https://api.deepseek.com",
+    ] {
+        assert!(
+            !super::strict_tool_mode_for_route(true, ApiProvider::DeepseekAnthropic, base_url),
+            "the Messages lane must never carry the strict pipeline: {base_url}"
+        );
+    }
+    // The host-scope predicate itself is unchanged — the Anthropic lane is
+    // an official DeepSeek host, it just is not a strict-mode lane.
+    assert!(super::route_is_official_deepseek_family(
+        ApiProvider::DeepseekAnthropic,
+        "https://api.deepseek.com/anthropic"
+    ));
+}
+
+#[test]
 fn official_host_gate_rejects_an_interior_empty_path_segment() {
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com//v1"

@@ -978,11 +978,12 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
     }
 }
 
-/// Whether the route is an official DeepSeek-family endpoint — a necessary
-/// condition for the DeepSeek strict tool pipeline, but not a sufficient
-/// one: [`strict_tool_mode_for_route`] additionally requires membership in
-/// the canonical `/beta` list, because only those routes keep
-/// `function.strict` on the wire.
+/// Whether the route is an official DeepSeek-family endpoint.
+///
+/// This is the **host-scope** half of the strict pipeline's gate, not the
+/// gate itself: [`route_supports_deepseek_strict_tools`] narrows it to the
+/// endpoints and wires that actually document strict mode. The strict
+/// pipeline may act only where that narrower predicate admits.
 ///
 /// The pipeline (`prepare_tools_for_strict_mode` plus
 /// `tool_choice: "required"`) encodes DeepSeek's beta strict contract: every
@@ -1116,28 +1117,9 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
     official_host("https://api.deepseek.com") || official_host("https://api.deepseeki.com")
 }
 
-/// Whether the DeepSeek strict tool pipeline (schema reshaping plus
-/// `tool_choice: "required"`) acts on a route: the user flag AND the
-/// official-route gate AND canonical `/beta` membership. The engine
-/// turn-surface build and the child
-/// sub-agent surface both answer through this one predicate (their call
-/// sites landed with the split's engine and subagent layers), and the
-/// doctor's custom-endpoint report answers through it too — so there is no
-/// second composition to drift. The surfaces still choose their own
-/// ARGUMENTS, but each composes them from ONE route: the engine feeds
-/// `route.provider` with `route.api_config.base_url_for_route(route.provider)`
-/// and the child feeds its client's effective provider with
-/// `api_config.base_url_for_route(that provider)` (the per-turn children
-/// receive the route-scoped config, off-turn follow-ups the engine session
-/// config), the doctor its launch identity's provider and resolved URL.
-/// Neither surface uses `Config::deepseek_base_url()`: that is
-/// `base_url_for_route(self.api_provider())`, so pairing it with another
-/// provider's identity would let the two arguments describe two different
-/// routes. Every divergence so far fails closed (an out-of-scope judgment
-/// only ever strips reshaping or downgrades `tool_choice`), and the
-/// doctor's route report names which surface it answered from — but "the
-/// surfaces can never disagree" holds for the predicate, not for the
-/// arguments.
+/// Whether `base_url` is one of the canonical official DeepSeek **beta**
+/// Chat Completions endpoints — the only lane that documents
+/// `function.strict`.
 ///
 /// The canonical-beta arm is what makes the pipeline's contract and the
 /// wire's contract the same contract. The chat wire
@@ -1198,9 +1180,37 @@ fn base_url_is_canonical_deepseek_beta(base_url: &str) -> bool {
     DEEPSEEK_CANONICAL_BETA_URLS.contains(&normalized.as_str())
 }
 
-#[cfg(test)]
-mod strict_tool_mode_canonical_beta_pins {
-    use super::*;
+/// Whether the route is one the strict tool contract is **documented** on:
+/// an official DeepSeek Chat Completions provider on the official **beta**
+/// endpoint.
+///
+/// [`route_is_official_deepseek_family`] answers a broader question — "is
+/// this an official DeepSeek host?" — and is deliberately kept for it. This
+/// predicate is the strict pipeline's scope, which is narrower in two ways:
+///
+/// 1. **Endpoint, not just host.** DeepSeek documents strict mode on
+///    `/beta` only. On a canonical non-beta endpoint (`/v1`) the reshaping
+///    is destructive (optional properties removed, `minItems`/`maxItems`/`…
+///    stripped) while `client/chat.rs` strips `function.strict` before the
+///    wire — the caller pays the reshaping and receives no strict decoding.
+///    On a non-canonical official path (`/v2`) the flag survives the strip
+///    but `client.rs` does not route to `beta/chat/completions`, so the
+///    flag reaches an endpoint that does not document it. Both are outside
+///    the documented subset, so both are withheld.
+/// 2. **Wire, not just vendor.** `ApiProvider::DeepseekAnthropic` speaks the
+///    Anthropic Messages wire, which documents neither strict mode nor beta
+///    routing and has no `strict` strip (`client/anthropic.rs` serializes
+///    `tool.strict` verbatim). Admitting it shipped an undocumented
+///    `strict: true` on every tool-bearing request, so it is excluded here.
+///
+/// Withholding is the availability-preserving direction: the tools still
+/// ship, just un-reshaped and non-strict, exactly as a route with the flag
+/// off.
+pub fn route_supports_deepseek_strict_tools(provider: ApiProvider, base_url: &str) -> bool {
+    matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
+        && route_is_official_deepseek_family(provider, base_url)
+        && is_canonical_deepseek_beta_base_url(base_url)
+}
 
     /// The route gate admits ONLY the canonical `/beta` endpoints. The
     /// pipeline narrows schemas (optional properties removed,
