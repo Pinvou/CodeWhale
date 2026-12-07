@@ -1022,6 +1022,14 @@ const STRICT_UNREPRESENTABLE_KEYWORDS: &[&str] = &[
     "$dynamicAnchor",
     "$recursiveAnchor",
     "$vocabulary",
+    // Split C (fresh review of PR #183): `additionalItems` shipped
+    // verbatim under a strict flag while its own companion
+    // `prefixItems` fails closed — the numeric-window walk declared the
+    // position dead and skipped it while the composition gate descended
+    // into it as a live schema. The strict endpoint's support for it is
+    // undocumented, so it joins `prefixItems` in the unrepresentable
+    // family rather than keeping two contradictory classifications.
+    "additionalItems",
 ];
 
 /// The name-map keys whose map values are schemas keyed by NAME. Every
@@ -10701,20 +10709,20 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
                 if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
                     continue;
                 }
-                // Round 35 (fresh r8 review): annotation keys, `x-`
-                // extension keys, and `additionalItems` are not live
-                // constraint positions on the shipped subset —
-                // `title`/`description` values are never schemas in any
-                // draft this module reads, an `x-` key is the extension
-                // convention (unknown keywords are ignored per 2020-12
-                // §6.1.1... they ship verbatim unjudged), and
-                // `additionalItems` ships verbatim unjudged (it is in
-                // neither the unrepresentable family nor the widening
-                // strip), so a constraint-shaped object there failed a
-                // satisfiable tool closed for a position the wire never
-                // reads — the M-10 sibling the round-34 fix left live.
-                if matches!(key.as_str(), "title" | "description" | "additionalItems")
-                    || key.as_str().starts_with("x-")
+                // Round 35 (fresh r8 review): annotation keys and `x-`
+                // extension keys are not live constraint positions on the
+                // shipped subset — `title`/`description` values are never
+                // schemas in any draft this module reads, and an `x-` key is
+                // the extension convention (unknown keywords are ignored per
+                // 2020-12 §6.1.1... they ship verbatim unjudged), so a
+                // constraint-shaped object there failed a satisfiable tool
+                // closed for a position the wire never reads.
+                // Split C (fresh review): `additionalItems` left this skip
+                // list — it now sits in `STRICT_UNREPRESENTABLE_KEYWORDS`
+                // and fails the tool closed at the composition gate, which
+                // runs before this walk, so the position is unreachable here
+                // and the two classifications no longer contradict.
+                if matches!(key.as_str(), "title" | "description") || key.as_str().starts_with("x-")
                 {
                     continue;
                 }
@@ -19479,6 +19487,8 @@ mod tests {
             "$dynamicAnchor",
             "$recursiveAnchor",
             "$vocabulary",
+            // Split C (fresh review): `additionalItems` beside `prefixItems`.
+            "additionalItems",
         ];
         assert_eq!(STRICT_UNREPRESENTABLE_KEYWORDS.to_vec(), EXPECTED.to_vec());
     }
@@ -40458,9 +40468,11 @@ mod strict_fixwave_r39 {
         );
     }
 
-    // Round 35 (fresh r8 review): the window walk skips annotation keys
-    // and `additionalItems` — constraint-shaped objects there are not
-    // live positions on the shipped subset.
+    // Round 35 (fresh r8 review): the window walk skips annotation keys —
+    // constraint-shaped objects there are not live positions on the shipped
+    // subset. Split C (fresh review): `additionalItems` left that skip list;
+    // it now fails the tool closed at the composition gate, which runs
+    // before this walk, so the position is unreachable here.
     #[test]
     fn window_walk_skips_annotation_and_dead_positions() {
         let (all, strict) = verdict(json!({
@@ -40475,7 +40487,7 @@ mod strict_fixwave_r39 {
             "an extension key is not a live constraint position: {strict:?}"
         );
         assert_eq!(strict, Some(true));
-        let (all2, _strict2) = verdict(json!({
+        let (all2, strict2) = verdict(json!({
             "type": "object",
             "properties": {"a": {"type": "string"}},
             "required": ["a"],
@@ -40483,9 +40495,10 @@ mod strict_fixwave_r39 {
             "additionalItems": {"type": "integer", "minimum": 10.1, "maximum": 10.9, "multipleOf": 2}
         }));
         assert!(
-            all2,
-            "additionalItems ships unjudged, so its body is not walked"
+            !all2,
+            "additionalItems fails the tool closed at the composition gate, before this walk"
         );
+        assert_eq!(strict2, Some(false));
     }
 
     // Round 35 (fresh r8 review): the single-member array spelling
@@ -45679,6 +45692,76 @@ mod strict_fail_closed_ref_chain {
             })),
             Some(true),
             "a schema-position chain must keep shipping"
+        );
+    }
+}
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 3: `additionalItems` classified
+// contradictorily — the composition gate descended into it as a live schema
+// position while the numeric-window walk declared it dead, and it sat in
+// neither the unrepresentable family nor the widening strip, so it shipped
+// verbatim under `strict: true` unlike its companion `prefixItems`.
+// The refusal pin was RED on the pre-fix tree (`871639e2d0`).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_additional_items {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn additional_items_fails_closed_like_prefix_items() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "additionalItems": {"type": "integer"}
+                    }
+                },
+                "required": ["a"]
+            })),
+            Some(false),
+            "additionalItems must fail the tool closed"
+        );
+    }
+
+    #[test]
+    fn a_property_named_additional_items_is_not_the_keyword() {
+        // Position, not spelling: a property named `additionalItems` is a
+        // name in a name-map slot.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"additionalItems": {"type": "string"}},
+                "required": ["additionalItems"]
+            })),
+            Some(true),
+            "a property named additionalItems is not the keyword"
         );
     }
 }
