@@ -13338,15 +13338,27 @@ async fn run_subagent(
             .client
             .effective_route_envelope(&runtime.model, chrono::Utc::now());
         // The strict pipeline encodes DeepSeek's strict-mode contract, so it
-        // acts only on official DeepSeek-family routes — the same predicate
-        // the parent turn applies. Elsewhere it would strip keywords the
-        // other provider documents (`minItems`/`maxItems` on OpenAI) and
-        // remove optional properties no other contract asks to remove. The
-        // child feeds its own config's URL — resolved FOR the client's
-        // effective provider, because `Config::deepseek_base_url()` resolves
-        // for the config's OWN provider and would pair the client's route
-        // provider with another route's URL; no config means no official
-        // route, and the gate fails closed like every divergence.
+        // acts only on the documented DeepSeek beta Chat Completions routes —
+        // the same predicate the parent turn applies. Elsewhere it would strip
+        // keywords the other provider documents (`minItems`/`maxItems` on
+        // OpenAI) and remove optional properties no other contract asks to
+        // remove.
+        //
+        // Both arguments describe the client's effective route: the PROVIDER
+        // comes from `effective_route_envelope`, because that is what picks
+        // the wire, while the URL is resolved from the child's own
+        // `api_config` with `base_url_for_route(request_route.provider)`.
+        // Using `Config::deepseek_base_url()` instead would key on the
+        // CONFIG's provider and could pair the client's route provider with
+        // another route's URL. Per-turn children receive the route-scoped
+        // config the parent used (`engine.rs` threads `route.api_config` into
+        // `with_api_config` beside `route.client.clone()`); off-turn
+        // follow-ups receive the engine session config. No config means
+        // `flag` is `false` AND the URL is `""`, and every provider or URL
+        // outside the documented subset is withheld.
+        //
+        // Withheld means the child still receives its full tool catalog,
+        // un-reshaped and non-strict.
         let strict_tool_mode = {
             let flag = runtime
                 .api_config

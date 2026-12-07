@@ -7621,6 +7621,17 @@ impl crate::core::model_client::ModelClient for BlockingModelClient {
     }
 }
 
+/// The route-gated strict verdict the production surface build carries.
+/// Passing the raw `engine.config.strict_tool_mode` here let every test
+/// surface bypass the gate `engine.rs` applies.
+fn test_surface_strict_tool_mode(engine: &Engine) -> bool {
+    crate::config::strict_tool_mode_for_route(
+        engine.config.strict_tool_mode,
+        engine.api_provider,
+        &engine.api_config.deepseek_base_url(),
+    )
+}
+
 fn test_tool_surface(
     engine: &Engine,
     registry: crate::tools::ToolRegistry,
@@ -7633,7 +7644,7 @@ fn test_tool_surface(
         mode,
         &engine.config.tools_always_load,
         &[],
-        engine.config.strict_tool_mode,
+        test_surface_strict_tool_mode(engine),
         engine.config.allowed_tools.clone(),
         engine.config.disallowed_tools.clone(),
         engine.config.max_tool_calls,
@@ -32146,7 +32157,7 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
         AppMode::Agent,
         &HashSet::new(),
         &[REQUEST_USER_INPUT_NAME],
-        engine.config.strict_tool_mode,
+        test_surface_strict_tool_mode(&engine),
         engine.config.allowed_tools.clone(),
         engine.config.disallowed_tools.clone(),
         engine.config.max_tool_calls,
@@ -36893,7 +36904,9 @@ async fn engine_surface_gates_the_strict_flag_on_the_official_route() {
             .build_turn_tool_registry_and_catalog(
                 &policy,
                 &[],
-                None,
+                // The default `agent` tool is name-gated and reverts the whole
+                // catalog to non-strict. Keep this route pin on a shapeable tool.
+                Some(vec!["read".to_string()]),
                 SubAgentWiring::Inert,
                 McpAccess::PassiveSnapshot,
                 route,
@@ -36904,6 +36917,21 @@ async fn engine_surface_gates_the_strict_flag_on_the_official_route() {
             build.surface.strict_tool_mode, expect_strict,
             "the surface must carry the route-gated verdict, not the raw flag"
         );
+        // Assert the SHIPPED tools too, not only the policy field: a funnel
+        // that ignored its `strict_tool_mode` argument (always or never
+        // shaping) leaves the assertion above green.
+        let active = build.surface.active.clone().unwrap_or_default();
+        if expect_strict {
+            assert!(
+                active.iter().any(|tool| tool.strict == Some(true)),
+                "the documented beta route must reshape and flag the catalog"
+            );
+        } else {
+            assert!(
+                active.iter().all(|tool| tool.strict.is_none()),
+                "no tool may ship a strict flag off the documented subset"
+            );
+        }
     }
 }
 
