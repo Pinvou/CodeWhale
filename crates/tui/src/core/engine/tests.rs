@@ -32190,7 +32190,42 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
 #[tokio::test]
 async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_available() {
     use crate::llm_client::mock::{MockLlmClient, canned};
-    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+    use crate::llm_client::{LlmClient, PreparedStreamCall, StreamEventBox};
+    use crate::models::{
+        ContentBlockStart, Delta, MessageRequest, MessageResponse, OpaqueReasoningState,
+    };
+
+    struct VerifiedResponsesFixture(std::sync::Arc<MockLlmClient>);
+
+    impl LlmClient for VerifiedResponsesFixture {
+        fn provider_name(&self) -> &'static str {
+            LlmClient::provider_name(self.0.as_ref())
+        }
+
+        fn model(&self) -> &str {
+            LlmClient::model(self.0.as_ref())
+        }
+
+        fn prepare_stream_call(
+            &self,
+            request: MessageRequest,
+        ) -> anyhow::Result<PreparedStreamCall> {
+            let mut prepared = PreparedStreamCall::plain(request);
+            prepared.requires_native_tool_calls = true;
+            Ok(prepared)
+        }
+
+        async fn create_message(&self, request: MessageRequest) -> anyhow::Result<MessageResponse> {
+            LlmClient::create_message(self.0.as_ref(), request).await
+        }
+
+        async fn create_message_stream(
+            &self,
+            request: MessageRequest,
+        ) -> anyhow::Result<StreamEventBox> {
+            LlmClient::create_message_stream(self.0.as_ref(), request).await
+        }
+    }
 
     for (with_block_stop, with_terminal_tool_delta) in [(true, false), (false, true)] {
         let workspace = tempdir().expect("tempdir");
@@ -32228,14 +32263,12 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
                 canned::block_stop(2),
             ],
         );
-        let model = std::sync::Arc::new(
-            MockLlmClient::new(vec![
-                response,
-                canned::simple_text_turn("Plain text still works."),
-            ])
-            .with_verified_native_tools(),
-        );
-        let client: crate::core::model_client::SharedModelClient = model.clone();
+        let model = std::sync::Arc::new(MockLlmClient::new(vec![
+            response,
+            canned::simple_text_turn("Plain text still works."),
+        ]));
+        let client: crate::core::model_client::SharedModelClient =
+            std::sync::Arc::new(VerifiedResponsesFixture(model.clone()));
         let (mut engine, handle) = Engine::new_with_model_client(
             deterministic_engine_config(workspace.path()),
             &Config::default(),
