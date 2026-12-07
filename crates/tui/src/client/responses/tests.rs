@@ -905,6 +905,102 @@ fn codex_chain_drops_tool_calls_whose_reasoning_is_not_replayable() {
             .any(|item| item["type"] == "message" && item["role"] == "user"),
         "the plain user turn must survive: {body}"
     );
+
+    // The next valid assistant chain can reuse a bare call ID allocated by a
+    // previous response, while preserving its own Responses item identity.
+    request.messages.extend([
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                codex_reasoning_block("gpt-5.6"),
+                ContentBlock::Text {
+                    text: "older visible assistant text".to_owned(),
+                    cache_control: None,
+                },
+                ContentBlock::ToolUse {
+                    id: "call_mixed|fc_mixed".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({"path": "old"}),
+                    caller: None,
+                    thought_signature: None,
+                },
+            ],
+        },
+        Message {
+            role: Role::User,
+            content: serde_json::from_value(json!([
+                {"type":"tool_result", "tool_use_id":"call_mixed|fc_mixed", "content":"stale output from mixed assistant"},
+                {"type":"text", "text":"<image path=\"tool-image.png\">"},
+                {"type":"image_url", "image_url":{"url":"data:image/png;base64,T09P"}},
+                {"type":"text", "text":"</image>"},
+                {"type":"text", "text":"<image path=\"blind-tool-image.png\">"},
+                {"type":"text", "text":"[image content omitted: the active model (blind) does not accept image input.]"},
+                {"type":"text", "text":"</image>"},
+                {"type":"text", "text":"<image path=\"legacy-note\">"},
+                {"type":"text", "text":"Independent imported user text"},
+                {"type":"text", "text":"</image>"},
+            ])).unwrap(),
+        },
+        Message {
+            role: Role::User,
+            content: serde_json::from_value(json!([
+                {"type":"text", "text":"<image path=\"user-image.png\">"},
+                {"type":"image_url", "image_url":{"url":"data:image/png;base64,VVNFUg=="}},
+                {"type":"text", "text":"</image>"},
+            ])).unwrap(),
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                codex_reasoning_block("gpt-5.6"),
+                ContentBlock::ToolUse {
+                    id: "call_orphan|fc_new".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({"path": "new"}),
+                    caller: None,
+                    thought_signature: None,
+                },
+            ],
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_orphan|fc_new".to_owned(),
+                content: "fresh result".to_owned(),
+                is_error: None,
+                content_blocks: None,
+            }],
+        },
+    ]);
+    let body = build_responses_body_for_provider(
+        &request,
+        ApiProvider::OpenaiCodex,
+        ApiProvider::OpenaiCodex.as_str(),
+        "fp-codex-endpoint",
+    );
+    let input = body["input"].as_array().expect("input items");
+    assert!(
+        input.windows(2).any(|pair| {
+            pair[0]["type"] == "function_call"
+                && pair[0]["id"] == "fc_new"
+                && pair[0]["call_id"] == "call_orphan"
+                && pair[1]
+                    == json!({
+                        "type": "function_call_output",
+                        "call_id": "call_orphan",
+                        "output": "fresh result",
+                    })
+        }),
+        "the fresh result must survive with its own call: {body}"
+    );
+    assert!(!body.to_string().contains("stale output"));
+    assert!(!body.to_string().contains("fc_mixed"));
+    assert!(body.to_string().contains("older visible assistant text"));
+    assert!(!body.to_string().contains("tool-image.png"));
+    assert!(!body.to_string().contains("image content omitted:"));
+    assert!(!body.to_string().contains("data:image/png;base64,T09P"));
+    assert!(body.to_string().contains("Independent imported user text"));
+    assert!(body.to_string().contains("data:image/png;base64,VVNFUg=="));
 }
 
 /// Reasoning items with no following output (an interrupted reasoning-only
@@ -2756,6 +2852,88 @@ async fn responses_rejects_a_tool_before_exposing_it_without_continuation_proof(
 }
 
 #[tokio::test]
+async fn responses_validates_scoped_alias_tool_batches() {
+    let _env_lock = crate::test_support::lock_test_env();
+    let tool = json!({
+        "type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+        "name": "fixture_tool", "status": "completed", "arguments": "{}",
+    });
+    for (
+        resolved_model,
+        output_tokens,
+        reasoning_tokens,
+        duplicate_item,
+        terminal_only,
+        should_refuse,
+    ) in [
+        ("gateway-app", 5, 0, false, false, false),
+        ("gateway-app", 5, 3, false, false, true),
+        ("gateway-app", 0, 3, false, false, true),
+        ("gpt-5.5", 5, 0, false, false, true),
+        ("gateway-app", 5, 0, true, false, true),
+        ("gateway-app", 5, 0, false, true, true),
+    ] {
+        let server = MockServer::start().await;
+        let mut output = vec![tool.clone()];
+        if duplicate_item {
+            let mut repeated = tool.clone();
+            repeated["call_id"] = json!("second_call");
+            output.push(repeated);
+        }
+        let mut events = Vec::new();
+        if !terminal_only {
+            for item in &output {
+                events.push(json!({"type": "response.output_item.added", "item": item}));
+                events.push(json!({"type": "response.output_item.done", "item": item}));
+            }
+        }
+        events.push(json!({"type": "response.completed", "response": {
+            "status": "completed", "output": output, "model": resolved_model,
+            "usage": { "output_tokens": output_tokens, "output_tokens_details": { "reasoning_tokens": reasoning_tokens } },
+        }}));
+        let sse = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = crate::test_support::custom_named_table_config(
+            "alias_continuation",
+            Some("responses"),
+            &format!("{}/v1", server.uri()),
+            "fixture-key",
+            "gateway-app",
+        );
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::Custom,
+            Some("gateway-app"),
+        )
+        .unwrap();
+        let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+        assert!(client.reasoning_scope.is_some());
+        let mut request = minimal_responses_request();
+        request.model = "gateway-app".to_owned();
+        let request = client.prepare_outbound_request(request, true).unwrap();
+        let response = client.handle_responses_message(&request).await;
+        if should_refuse {
+            let error = response.unwrap_err().downcast::<ErrorEnvelope>().unwrap();
+            assert_eq!(error.code, "responses_tool_continuation_unverified");
+        } else {
+            assert_eq!(response.unwrap().stop_reason.as_deref(), Some("tool_use"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn responses_exposes_a_native_tool_after_its_replayable_response_completes() {
     let server = MockServer::start().await;
     let sse = concat!(
@@ -2792,34 +2970,53 @@ async fn responses_exposes_a_native_tool_after_its_replayable_response_completes
     let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
     let mut request = minimal_responses_request();
     request.model = "gpt-5.5".to_owned();
-    let request = client.prepare_outbound_request(request, true).unwrap();
-    let response = client.handle_responses_message(&request).await.unwrap();
+    let prepared = client
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap();
+    let response = client.handle_responses_message(&prepared).await.unwrap();
     assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
     assert!(matches!(
         response.content.as_slice(),
         [ContentBlock::Thinking { state: Some(_), .. }, ContentBlock::ToolUse { id, input, .. }]
         if id == "call_fixture|fc_fixture" && input == &json!({"value": 42})
     ));
+    request.messages.extend([
+        Message {
+            role: Role::Assistant,
+            content: response.content,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_fixture|fc_fixture".to_owned(),
+                content: "tool receipt".to_owned(),
+                is_error: None,
+                content_blocks: None,
+            }],
+        },
+    ]);
+    let prepared = client.prepare_outbound_request(request, true).unwrap();
+    let input = prepared.body["input"].as_array().unwrap();
+    assert!(input.windows(3).any(|chain| chain[0]["id"] == "rs_fixture"
+        && chain[1]["id"] == "fc_fixture"
+        && chain[1]["arguments"] == "{\"value\":42}"
+        && chain[2]["call_id"] == "call_fixture"
+        && chain[2]["output"] == "tool receipt"));
 }
 
-/// A route without a replay scope has nothing to verify tool batches
-/// against, so native tool calls must keep streaming live and the turn must
-/// complete — the pre-provenance degradation, not a refusal. `localhost` is
-/// a hostname, not a loopback IP literal, so transport gating leaves this
-/// client scope-less even in test builds.
+/// `localhost` has no replay scope even in test builds. A finalized native
+/// batch with matching output still cannot continue without a verified origin.
 #[tokio::test]
-async fn responses_scopeless_route_streams_tool_calls_live_without_verification() {
+async fn responses_scopeless_route_refuses_reasoning_tools_before_dispatch() {
     let server = MockServer::start().await;
     let sse = concat!(
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
-        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\",\"summary\":[],\"encrypted_content\":\"opaque-fixture\"}}\n\n",
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\"}}\n\n",
         "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"value\\\"\"}\n\n",
         "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\":42}\"}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
-        // No verified reasoning exists on this route, so the completed echo
-        // would fail batch verification — the gate itself must be inert.
-        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_fixture\",\"summary\":[],\"encrypted_content\":\"opaque-fixture\"},{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}]}}\n\n",
         "data: [DONE]\n\n",
     );
     Mock::given(method("POST"))
@@ -2851,13 +3048,30 @@ async fn responses_scopeless_route_streams_tool_calls_live_without_verification(
     let mut request = minimal_responses_request();
     request.model = "gpt-5.5".to_owned();
     let request = client.prepare_outbound_request(request, true).unwrap();
-    let response = client.handle_responses_message(&request).await.unwrap();
-    assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
-    assert!(matches!(
-        response.content.as_slice(),
-        [ContentBlock::Thinking { .. }, ContentBlock::ToolUse { id, input, .. }]
-        if id == "call_fixture|fc_fixture" && input == &json!({"value": 42})
-    ));
+    let mut stream = client.handle_responses_stream(&request).await.unwrap();
+    let mut reported_usage = false;
+    let error = loop {
+        let next = stream.next().await.expect("terminal tool refusal");
+        match next {
+            Err(error) => break error,
+            Ok(StreamEvent::ContentBlockStart {
+                content_block: ContentBlockStart::ToolUse { .. },
+                ..
+            }) => panic!("tool became visible before its continuation was verified"),
+            Ok(StreamEvent::MessageDelta { delta, usage }) => {
+                assert!(delta.stop_reason.is_none());
+                let usage = usage.expect("usage without tool commitment");
+                assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+                reported_usage = true;
+            }
+            Ok(_) => {}
+        }
+    };
+    let error = error.downcast_ref::<ErrorEnvelope>().unwrap();
+    assert_eq!(error.code, "responses_tool_continuation_unverified");
+    assert!(!error.recoverable);
+    assert!(reported_usage);
+    assert!(stream.next().await.is_none());
 }
 
 /// A scoped route whose gateway redirects a request without replayed items
@@ -2939,7 +3153,11 @@ async fn responses_scoped_route_fails_closed_when_a_replayed_request_is_redirect
     let location = format!("{}/v1/responses/stream", server.uri());
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .respond_with(ResponseTemplate::new(307).insert_header("Location", location))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", location)
+                .set_body_string("fixture redirect body must stay private"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2999,13 +3217,13 @@ async fn responses_scoped_route_fails_closed_when_a_replayed_request_is_redirect
         Err(error) => error,
     };
     assert!(error.to_string().contains("HTTP 307"), "{error}");
+    assert!(!error.to_string().contains("fixture redirect body"));
 }
 
-/// Gateway translations emit empty message items alongside tool calls. An
-/// item that streamed nothing must not fail an otherwise verifiable tool
-/// turn when its finalized text is empty too.
+/// An empty assistant message item still occupies a position in a native
+/// tool response. The saved assistant message cannot reproduce that item.
 #[tokio::test]
-async fn responses_verified_tool_turn_accepts_an_empty_message_item() {
+async fn responses_refuses_tool_turn_with_an_empty_message_item() {
     let server = MockServer::start().await;
     let sse = concat!(
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
@@ -3045,23 +3263,28 @@ async fn responses_verified_tool_turn_accepts_an_empty_message_item() {
     let mut request = minimal_responses_request();
     request.model = "gpt-5.5".to_owned();
     let request = client.prepare_outbound_request(request, true).unwrap();
-    let response = client.handle_responses_message(&request).await.unwrap();
-    assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
-    assert!(matches!(
-        response.content.as_slice(),
-        [
-            ContentBlock::Thinking { state: Some(_), .. },
-            ContentBlock::Text { .. },
-            ContentBlock::ToolUse { .. }
-        ]
-    ));
+    let mut stream = client.handle_responses_stream(&request).await.unwrap();
+    let mut refusal = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(StreamEvent::ContentBlockStart {
+                content_block: ContentBlockStart::ToolUse { .. },
+                ..
+            }) => panic!("tool was released"),
+            Ok(_) => {}
+            Err(error) => refusal = error.downcast::<ErrorEnvelope>().ok(),
+        }
+    }
+    assert_eq!(
+        refusal.unwrap().code,
+        "responses_tool_continuation_unverified"
+    );
 }
 
-/// Native-tool exclusivity follows replay-scope presence, not the provider
-/// predicate alone: a scope-less route keeps the legacy text-marker and REPL
-/// handling because its adapter never verifies tool batches.
+/// Both scoped and scope-less reasoning routes must use the verified native
+/// tool path so the engine cannot execute a text-marker fallback.
 #[tokio::test]
-async fn native_tool_exclusivity_follows_replay_scope_presence() {
+async fn native_tool_exclusivity_also_applies_without_replay_scope() {
     let _env_lock = crate::test_support::lock_test_env();
     let scoped_config = crate::test_support::custom_named_table_config(
         "tool_exclusivity_scoped",
@@ -3103,7 +3326,7 @@ async fn native_tool_exclusivity_follows_replay_scope_presence() {
     let unscoped = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
     assert!(unscoped.reasoning_endpoint_fingerprint().is_none());
     assert!(
-        !crate::core::model_client::ModelClient::prepare_stream_call(
+        crate::core::model_client::ModelClient::prepare_stream_call(
             &unscoped,
             minimal_responses_request()
         )

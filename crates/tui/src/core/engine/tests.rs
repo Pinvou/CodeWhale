@@ -32187,6 +32187,115 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
     );
 }
 
+#[tokio::test]
+async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_available() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    for (with_block_stop, with_terminal_tool_delta) in [(true, false), (false, true)] {
+        let workspace = tempdir().expect("tempdir");
+        let mut response = canned::tool_call_turn("partial|fc_partial", "read_file", "{}");
+        response.retain(|event| match event {
+            StreamEvent::ContentBlockStop { .. } => with_block_stop,
+            StreamEvent::MessageDelta { .. } => with_terminal_tool_delta,
+            _ => true,
+        });
+        response.splice(
+            1..1,
+            [
+                StreamEvent::ContentBlockStart {
+                    index: 1,
+                    content_block: ContentBlockStart::Thinking {
+                        thinking: String::new(),
+                    },
+                },
+                StreamEvent::ContentBlockDelta {
+                    index: 1,
+                    delta: Delta::ReasoningStateDelta {
+                        state: OpaqueReasoningState {
+                            provider: "fixture".to_owned(),
+                            api: "openai-responses".to_owned(),
+                            model: "fixture".to_owned(),
+                            id: Some("rs_fixture".to_owned()),
+                            encrypted_content: "opaque-rejected-state".to_owned(),
+                            endpoint: Some("fixture-proof".to_owned()),
+                        },
+                    },
+                },
+                canned::block_stop(1),
+                canned::text_block_start(2),
+                canned::text_delta(2, "Visible prefix from the refused batch."),
+                canned::block_stop(2),
+            ],
+        );
+        let model = std::sync::Arc::new(
+            MockLlmClient::new(vec![
+                response,
+                canned::simple_text_turn("Plain text still works."),
+            ])
+            .with_verified_native_tools(),
+        );
+        let client: crate::core::model_client::SharedModelClient = model.clone();
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            client,
+        );
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+        let (status, _) = engine.run_turn(&mut turn, surface, None, None).await;
+        assert_eq!(status, TurnOutcomeStatus::Failed);
+        assert_eq!(model.call_count(), 1);
+        assert!(
+            !engine
+                .session
+                .messages
+                .iter()
+                .any(|message| message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolUse { .. }
+                            | ContentBlock::ToolResult { .. }
+                            | ContentBlock::Thinking { state: Some(_), .. }
+                    )
+                }))
+        );
+        assert!(engine.session.messages.iter().flat_map(|message| &message.content).any(|block| {
+            matches!(block, ContentBlock::Text { text, .. } if text == "Visible prefix from the refused batch.")
+        }));
+        let mut counts = (0, 0);
+        let mut events = handle.rx_event.write().await;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::ToolCallStarted { id, .. } if id == "partial|fc_partial" => counts.0 += 1,
+                Event::ToolCallComplete {
+                    id, result: Err(_), ..
+                } if id == "partial|fc_partial" => counts.1 += 1,
+                _ => {}
+            }
+        }
+        let expected = usize::from(with_block_stop);
+        assert_eq!(counts, (expected, expected));
+        drop(events);
+
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+        let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+        assert_eq!(
+            status,
+            TurnOutcomeStatus::Completed,
+            "plain text: {error:?}"
+        );
+        assert_eq!(model.call_count(), 2);
+    }
+}
+
 /// R1: a turn that keeps calling tools past its model-step ceiling ends as a
 /// reported failure naming the limit — never as a silent completion.
 #[tokio::test]
@@ -34356,9 +34465,7 @@ async fn hydration_eviction_note_survives_a_leading_error_result() {
                 Some(synthetic_toolbox_outcome(
                     "call-fails",
                     "tool_a",
-                    Err(ToolError::ExecutionFailed {
-                        message: "boom".to_string(),
-                    }),
+                    Err(ToolError::execution_failed("boom")),
                 )),
                 Some(synthetic_toolbox_outcome(
                     "call-succeeds",

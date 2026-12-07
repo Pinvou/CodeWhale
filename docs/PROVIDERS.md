@@ -277,10 +277,10 @@ replay of old opaque state. With OpenCode Zen, its default per-process
 session header changes when the process restarts. Sessions created before
 this binding was added remain readable.
 An earlier tool turn that depended on opaque reasoning may need to be started
-again. On a route with a working replay proof, a tool turn whose reasoning
-cannot be verified is refused before the tool runs; routes without a replay
-proof keep executing tool calls and drop unprovable chains from later
-requests. The session stores an individual keyed proof for each captured item.
+again. On Responses routes that request encrypted reasoning, native tools
+require a replay scope and any required reasoning must verify before dispatch. Plain text
+replies can still complete. The session stores an individual keyed proof for
+each captured item.
 The proof contains no credentials, raw headers, or query values. The
 `responses-replay-key` file in the CodeWhale home is private to the local
 account. If the key cannot be read, or a session is restored without that

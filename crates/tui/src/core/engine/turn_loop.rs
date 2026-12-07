@@ -815,6 +815,7 @@ struct StreamOutcome {
     /// blocks are parked here instead of being overwritten by the next one.
     completed_thinking: Vec<ContentBlock>,
     tool_uses: Vec<ToolUseState>,
+    unfinished_native_tools: std::collections::HashSet<String>,
     /// Mint ownership from this request's pre-stream receipt (Moonshot
     /// only; empty otherwise). Dispatch claims minted spellings only
     /// through it (review 5915692444).
@@ -1146,6 +1147,22 @@ fn merge_stream_usage(total: &mut Usage, update: Usage) {
             &mut current.tool_search_requests,
             update.tool_search_requests,
         );
+    }
+}
+
+fn clear_opaque_responses_reasoning(blocks: &mut [ContentBlock]) {
+    for block in blocks {
+        if let ContentBlock::Thinking { state, .. } = block {
+            *state = None;
+        }
+    }
+}
+
+fn benchmark_native_tool_refused() -> ToolResult {
+    ToolResult {
+        content: "Tool call skipped because the tool budget forbids it.".to_owned(),
+        success: false,
+        metadata: Some(json!({"side_effect_status": "not_started"})),
     }
 }
 
@@ -2538,10 +2555,11 @@ impl Engine {
                 current_text_visible,
                 current_thinking,
                 current_thinking_signature,
-                current_thinking_state,
+                mut current_thinking_state,
                 current_thinking_details,
                 mut completed_thinking,
                 mut tool_uses,
+                unfinished_native_tools,
                 moonshot_mint_owners,
                 usage,
                 usage_reported,
@@ -2573,6 +2591,17 @@ impl Engine {
             )
             .await;
             turn_error = turn_error.or(stream_error);
+            let requires_native_tool_calls = prepared_stream
+                .as_ref()
+                .is_some_and(|call| call.requires_native_tool_calls);
+            if requires_native_tool_calls
+                && (tool_continuation_refused || turn_error.is_some() || pending_resume.is_some())
+            {
+                // A failed or interrupted stream has no verified final
+                // layout. The retry may reuse its visible prefix only.
+                current_thinking_state = None;
+                clear_opaque_responses_reasoning(&mut completed_thinking);
+            }
             // Dispatch claims minted response spellings only through the
             // ownership the request that is being answered actually
             // advertised (review 5915692444).
@@ -2773,14 +2802,16 @@ impl Engine {
                                 cache_control: None,
                             });
                         }
-                        for tool in &tool_uses {
-                            resume_blocks.push(ContentBlock::ToolUse {
-                                id: tool.id.clone(),
-                                name: tool.name.clone(),
-                                input: tool.input.clone(),
-                                caller: tool.caller.clone(),
-                                thought_signature: tool.thought_signature.clone(),
-                            });
+                        if !requires_native_tool_calls {
+                            for tool in &tool_uses {
+                                resume_blocks.push(ContentBlock::ToolUse {
+                                    id: tool.id.clone(),
+                                    name: tool.name.clone(),
+                                    input: tool.input.clone(),
+                                    caller: tool.caller.clone(),
+                                    thought_signature: tool.thought_signature.clone(),
+                                });
+                            }
                         }
                         let has_sendable_assistant_content = resume_blocks.iter().any(|block| {
                             matches!(
@@ -2902,15 +2933,18 @@ impl Engine {
                 });
             }
             let mut final_text = current_text_visible.clone();
-            let requires_native_tool_calls = prepared_stream
-                .as_ref()
-                .is_some_and(|call| call.requires_native_tool_calls);
             let has_text_tool_markers = tool_parser::has_tool_call_markers(&current_text_raw);
             let has_repl_block = crate::repl::sandbox::has_repl_block(&current_text_visible);
             let mut native_tool_batch_refused = false;
             if requires_native_tool_calls
                 && !tool_uses.is_empty()
-                && current_text_raw != current_text_visible
+                && (current_text_raw != current_text_visible
+                    || turn_error.is_some()
+                    || !unfinished_native_tools.is_empty()
+                    || stop_reason.as_deref() != Some("tool_use")
+                    || tool_uses
+                        .iter()
+                        .any(|tool| tool.input_parse_error.is_some()))
             {
                 let message = crate::localization::tr(
                     crate::localization::resolve_locale(&self.config.locale_tag),
@@ -2918,6 +2952,9 @@ impl Engine {
                 )
                 .into_owned();
                 for tool in tool_uses.drain(..) {
+                    if unfinished_native_tools.contains(&tool.id) {
+                        continue;
+                    }
                     let _ = self
                         .tx_event
                         .send(Event::ToolCallComplete {
@@ -3000,7 +3037,18 @@ impl Engine {
                 && !tool_uses.is_empty()
             {
                 let discarded = tool_uses.len();
-                tool_uses.clear();
+                for tool in tool_uses.drain(..) {
+                    if requires_native_tool_calls {
+                        let _ = self
+                            .tx_event
+                            .send(Event::ToolCallComplete {
+                                id: tool.id,
+                                name: tool.name,
+                                result: Ok(benchmark_native_tool_refused()),
+                            })
+                            .await;
+                    }
+                }
                 benchmark_final_only_violations = benchmark_final_only_violations.saturating_add(1);
                 emit_tool_audit_for_policy(
                     true,
@@ -3027,6 +3075,10 @@ impl Engine {
                     turn.next_step();
                     continue;
                 }
+            }
+
+            if native_tool_batch_refused {
+                clear_opaque_responses_reasoning(&mut content_blocks);
             }
 
             if !final_text.is_empty() {
@@ -3749,7 +3801,7 @@ impl Engine {
             #[cfg(not(feature = "benchmark-eval-controls"))]
             let _ = benchmark_budget_exhausted;
 
-            if !benchmark_skipped_over_budget_tool_ids.is_empty() {
+            if !requires_native_tool_calls && !benchmark_skipped_over_budget_tool_ids.is_empty() {
                 tool_uses.retain(|tool| {
                     !benchmark_skipped_over_budget_tool_ids.contains(tool.id.as_str())
                 });
@@ -3798,6 +3850,35 @@ impl Engine {
                 &tool_policy,
             )
             .await;
+
+            if requires_native_tool_calls {
+                // The provider must see the entire verified native call sequence.
+                // Record refusals for the calls that the budget prevented from running.
+                for tool in tool_uses.iter().filter(|tool| {
+                    benchmark_skipped_over_budget_tool_ids.contains(tool.id.as_str())
+                }) {
+                    let refusal = benchmark_native_tool_refused();
+                    let _ = self
+                        .tx_event
+                        .send(Event::ToolCallComplete {
+                            id: tool.id.clone(),
+                            name: tool.name.clone(),
+                            result: Ok(refusal.clone()),
+                        })
+                        .await;
+                    self.add_session_message(Message {
+                        role: Role::User,
+                        content: tool_result_message_content(
+                            tool.id.clone(),
+                            refusal.content,
+                            Some(true),
+                            None,
+                            None,
+                        ),
+                    })
+                    .await;
+                }
+            }
 
             #[cfg(feature = "benchmark-eval-controls")]
             if benchmark_budget_exhausted && benchmark_final_only_on_budget {
@@ -6051,6 +6132,14 @@ impl Engine {
 
             // Guard: max wall-clock duration
             if stream_start.elapsed() > max_duration {
+                if prepared_stream.requires_native_tool_calls
+                    && let Ok(StreamEvent::MessageDelta {
+                        usage: Some(delta), ..
+                    }) = &event_result
+                {
+                    usage_reported |= usage_has_reported_data(delta);
+                    merge_stream_usage(&mut usage, delta.clone());
+                }
                 let envelope = StreamError::DurationLimit {
                     limit_secs: max_duration_secs,
                 }
@@ -6613,7 +6702,14 @@ impl Engine {
                             ));
                         }
                         if !tool_state.input_buffer.trim().is_empty() {
-                            if let Some(value) = parse_tool_input(&tool_state.input_buffer) {
+                            let parsed = if prepared_stream.requires_native_tool_calls {
+                                serde_json::from_str::<Value>(&tool_state.input_buffer)
+                                    .ok()
+                                    .filter(Value::is_object)
+                            } else {
+                                parse_tool_input(&tool_state.input_buffer)
+                            };
+                            if let Some(value) = parsed {
                                 tool_state.input = value;
                                 if self.active_turn_tool_security.is_some() {
                                     crate::logging::info(
@@ -6672,7 +6768,11 @@ impl Engine {
                             .send(Event::ToolCallStarted {
                                 id: tool_state.id.clone(),
                                 name: tool_state.name.clone(),
-                                input: final_tool_input(tool_state),
+                                input: if prepared_stream.requires_native_tool_calls {
+                                    tool_state.input.clone()
+                                } else {
+                                    final_tool_input(tool_state)
+                                },
                             })
                             .await;
                     }
@@ -6718,6 +6818,15 @@ impl Engine {
                 }
             }
         }
+        let unfinished_native_tools = if prepared_stream.requires_native_tool_calls {
+            current_tool_indices
+                .values()
+                .filter_map(|index| tool_uses.get(*index))
+                .map(|tool| tool.id.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         StreamOutcome {
             current_text_raw,
             current_text_visible,
@@ -6727,6 +6836,7 @@ impl Engine {
             current_thinking_details,
             completed_thinking,
             tool_uses,
+            unfinished_native_tools,
             moonshot_mint_owners,
             usage,
             usage_reported,

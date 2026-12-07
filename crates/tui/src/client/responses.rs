@@ -204,6 +204,10 @@ impl DeepSeekClient {
         let route_includes_reasoning =
             responses_route_sends_encrypted_reasoning_include(self.api_provider);
         let reasoning_capable_model = crate::models::model_supports_reasoning(&wire_model);
+        let requested_reasoning = body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| effort != "none");
         // Encrypted-reasoning capture applies to every Responses route whose
         // request carries `include: ["reasoning.encrypted_content"]` — the
         // same predicate the body builder uses to send the include — and
@@ -298,18 +302,16 @@ impl DeepSeekClient {
         } else {
             (direct_response, reasoning_origin)
         };
-        // Tool-batch verification engages only where replay provenance is
-        // verifiable. Without a replay scope (plain-HTTP gateways, a host
-        // policy without a stable proof, an unreadable replay key) or on a
-        // response that arrived through the redirect fallback, there is
-        // nothing to verify against, so tool turns stream live and degrade
-        // the way they did before keyed proofs existed: executed now, and
-        // chain-dropped from later requests if their reasoning cannot
-        // replay.
-        let verify_tool_batches = route_includes_reasoning && reasoning_origin.is_some();
+        // A missing replay scope cannot prove that necessary reasoning will
+        // survive the next request. Keep buffering on the redirect fallback
+        // as well, so a tool cannot run before this check.
+        let verify_tool_batches = route_includes_reasoning;
 
         let status = response.status();
         crate::client::record_provider_response(self.api_provider, status.as_u16());
+        if status.is_redirection() && has_replayed_reasoning {
+            anyhow::bail!("Responses replay endpoint refused a redirect (HTTP {status})");
+        }
         if !status.is_success() {
             let raw = bounded_error_text(response, ERROR_BODY_MAX_BYTES).await;
             anyhow::bail!("Responses API error (HTTP {status}): {raw}");
@@ -344,15 +346,17 @@ impl DeepSeekClient {
             let mut reasoning_text_emitted = false;
             let mut reasoning_items = 0usize;
             let mut verified_reasoning_items = 0usize;
+            let mut response_used_reasoning = false;
             let mut opened_output_item: Option<(String, String)> = None;
             let mut current_tool_item = None;
-            let mut current_output_text = String::new();
             let mut tool_order_is_replayable = true;
             let mut verified_tool_response = false;
             let mut finalized_items = Vec::new();
             let mut saw_text_item = false;
             let mut saw_tool_call = false;
+            let mut saw_unopened_tool_call = false;
             let mut call_ids = HashSet::new();
+            let mut output_item_ids = HashSet::new();
             let mut buffered_tool_events = Vec::new();
             let mut tool_buffer_start = None;
 
@@ -447,12 +451,15 @@ impl DeepSeekClient {
                                     opened_output_item = item.get("id").and_then(Value::as_str)
                                         .filter(|id| !id.is_empty() && id.trim() == *id)
                                         .map(|id| (id.to_owned(), item_type.to_owned()));
+                                    if verify_tool_batches {
+                                        tool_order_is_replayable &= opened_output_item.as_ref()
+                                            .is_some_and(|(id, _)| output_item_ids.insert(id.clone()));
+                                    }
 
                                     match item_type {
                                         "message" => {
                                             tool_order_is_replayable &= !saw_text_item && !saw_tool_call && current_block_index.is_none();
                                             saw_text_item = true;
-                                            current_output_text.clear();
                                             content_block_counter += 1;
                                             if let Some(event) = buffer_tool_event(
                                                 verify_tool_batches && saw_tool_call,
@@ -586,12 +593,8 @@ impl DeepSeekClient {
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
                                 {
-                                    if verify_tool_batches {
-                                        if opened_output_item.as_ref().is_some_and(|(_, kind)| kind == "message") {
-                                            current_output_text.push_str(delta_text);
-                                        } else {
-                                            tool_order_is_replayable = false;
-                                        }
+                                    if verify_tool_batches && !opened_output_item.as_ref().is_some_and(|(_, kind)| kind == "message") {
+                                        tool_order_is_replayable = false;
                                     }
                                     if let Some(event) = buffer_tool_event(
                                         verify_tool_batches && saw_tool_call,
@@ -676,6 +679,11 @@ impl DeepSeekClient {
                                 }
                             }
                             "response.output_item.done" => {
+                                if event.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
+                                    && current_tool_item.is_none()
+                                {
+                                    saw_unopened_tool_call = true;
+                                }
                                 let matching_item = event.get("item").filter(|item| {
                                     current_block_index.is_some() && opened_output_item.as_ref().is_some_and(|(id, kind)| {
                                         item.get("id").and_then(Value::as_str) == Some(id.as_str())
@@ -685,9 +693,6 @@ impl DeepSeekClient {
                                 opened_output_item = None;
                                 if verify_tool_batches {
                                     if let Some(item) = matching_item {
-                                        if item.get("type").and_then(Value::as_str) == Some("message") {
-                                            tool_order_is_replayable &= finalized_text_matches(item, &current_output_text);
-                                        }
                                         finalized_items.push(completed_item_fingerprint(item));
                                     } else {
                                         tool_order_is_replayable = false;
@@ -766,20 +771,38 @@ impl DeepSeekClient {
                                 }
                             }
                             "response.completed" | "response.incomplete" => {
+                                let output = event.pointer("/response/output").and_then(Value::as_array);
+                                saw_unopened_tool_call |= !saw_tool_call && output.is_some_and(|items| {
+                                    items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+                                });
                                 verified_tool_response = event_type == "response.completed"
                                     && event.pointer("/response/status").and_then(Value::as_str) == Some("completed")
-                                    && event.pointer("/response/output").and_then(Value::as_array).is_some_and(|items| {
+                                    && output.is_some_and(|items| {
                                         items.iter().map(completed_item_fingerprint)
                                             .eq(finalized_items.iter().cloned())
                                     });
                                 if let Some(resp) = event.get("response") {
+                                    response_used_reasoning = resp.get("model").and_then(Value::as_str)
+                                        .is_some_and(crate::models::model_supports_reasoning);
                                     if let Some(usage_val) = resp.get("usage") {
-                                        usage_data =
-                                            Some(parse_responses_usage(usage_val));
+                                        // A positive assertion matters for safe replay even when
+                                        // the gateway's totals make it unusable for billing.
+                                        response_used_reasoning |= usage_val.pointer("/output_tokens_details/reasoning_tokens")
+                                            .and_then(Value::as_u64).is_some_and(|tokens| tokens > 0);
+                                        usage_data = Some(parse_responses_usage(usage_val));
+                                    }
+                                    // Usage also belongs to responses whose tools are refused.
+                                    // Report it without releasing the terminal tool stop reason.
+                                    let defer_tool_response = verify_tool_batches && (saw_tool_call || saw_unopened_tool_call);
+                                    if defer_tool_response && let Some(usage) = usage_data.take() {
+                                        yield Ok(StreamEvent::MessageDelta {
+                                            delta: MessageDelta { stop_reason: None, stop_sequence: None },
+                                            usage: Some(usage),
+                                        });
                                     }
                                     let stop_reason = responses_stop_reason(resp, saw_tool_call);
                                     if let Some(event) = buffer_tool_event(
-                                        verify_tool_batches && saw_tool_call,
+                                        defer_tool_response,
                                         &mut buffered_tool_events,
                                         StreamEvent::MessageDelta {
                                         delta: MessageDelta {
@@ -817,14 +840,19 @@ impl DeepSeekClient {
                 }
             }
 
-            if verify_tool_batches && saw_tool_call {
-                let requires_reasoning = reasoning_capable_model || reasoning_items > 0;
+            if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
+                let requires_reasoning = requested_reasoning || reasoning_capable_model
+                    || response_used_reasoning || reasoning_items > 0;
                 // Stored assistant messages put thinking before all calls.
                 // A response with multiple reasoning groups cannot be replayed
-                // in its original order by that representation.
-                if !verified_tool_response
+                // in its original order. Assistant message items also lose their
+                // identity and content-part boundaries in that representation.
+                if reasoning_origin.is_none()
+                    || !verified_tool_response
+                    || saw_unopened_tool_call
                     || current_block_index.is_some()
                     || !tool_order_is_replayable
+                    || saw_text_item
                     || (requires_reasoning && (reasoning_items != 1 || verified_reasoning_items != 1))
                 {
                     yield Err(tool_continuation_unverified());
@@ -1098,34 +1126,6 @@ fn completed_item_fingerprint(item: &Value) -> String {
     crate::hashing::sha256_hex(canonical.to_string())
 }
 
-fn finalized_text_matches(item: &Value, mut streamed_text: &str) -> bool {
-    if item.get("role").and_then(Value::as_str) != Some("assistant") {
-        return false;
-    }
-    let Some(content) = item.get("content").and_then(Value::as_array) else {
-        return false;
-    };
-    // Streamed deltas and finalized parts must consume the same text
-    // prefix-for-prefix. A message item that streamed nothing therefore only
-    // matches when every finalized part is empty — gateway translations emit
-    // empty text parts alongside tool calls, and that shape must not fail an
-    // otherwise verifiable tool turn.
-    for part in content {
-        if part.get("type").and_then(Value::as_str) != Some("output_text") {
-            return false;
-        }
-        let Some(remainder) = part
-            .get("text")
-            .and_then(Value::as_str)
-            .and_then(|text| streamed_text.strip_prefix(text))
-        else {
-            return false;
-        };
-        streamed_text = remainder;
-    }
-    streamed_text.is_empty()
-}
-
 fn tool_continuation_unverified() -> anyhow::Error {
     ErrorEnvelope::new(
         ErrorCategory::Tool,
@@ -1171,7 +1171,7 @@ pub(super) fn convert_messages_to_responses_input(
     // catalog, and the loop would otherwise repeat it per assistant message.
     let reasoning_capable_model = crate::models::model_supports_reasoning(&request.model);
     let mut items = Vec::new();
-    let mut orphaned_call_ids: HashSet<String> = HashSet::new();
+    let mut orphaned_tool_ids: HashSet<String> = HashSet::new();
     let mut dropped_chains: usize = 0;
 
     for msg in &request.messages {
@@ -1181,7 +1181,9 @@ pub(super) fn convert_messages_to_responses_input(
         match placement {
             RolePlacement::User => {
                 let mut content_items = Vec::new();
-                for block in &msg.content {
+                let mut blocks = msg.content.as_slice();
+                while let Some((block, rest)) = blocks.split_first() {
+                    blocks = rest;
                     match block {
                         ContentBlock::Text { text, .. } => {
                             content_items.push(json!({
@@ -1210,7 +1212,24 @@ pub(super) fn convert_messages_to_responses_input(
                                 content_items = Vec::new();
                             }
                             let (call_id, _item_id) = parse_tool_use_id(tool_use_id);
-                            if orphaned_call_ids.contains(&call_id) {
+                            if orphaned_tool_ids.contains(tool_use_id.as_str()) {
+                                // The engine appends tool images as sibling
+                                // blocks, so they share the result's provenance.
+                                while let [
+                                    ContentBlock::Text { text: start, .. },
+                                    media,
+                                    ContentBlock::Text { text: end, .. },
+                                    rest @ ..,
+                                ] = blocks
+                                    && start.starts_with("<image path=\"")
+                                    && start.ends_with("\">")
+                                    && end == "</image>"
+                                    && (matches!(media, ContentBlock::ImageUrl { .. })
+                                        || matches!(media, ContentBlock::Text { text, .. }
+                                            if text.starts_with("[image content omitted: the active model (")))
+                                {
+                                    blocks = rest;
+                                }
                                 continue;
                             }
                             items.push(json!({
@@ -1231,11 +1250,12 @@ pub(super) fn convert_messages_to_responses_input(
                 }
             }
             RolePlacement::Assistant | RolePlacement::InterruptedAssistant => {
+                orphaned_tool_ids.clear();
                 // Tool calls whose producing reasoning is not replayable on
                 // this route would ship as orphaned `function_call` items —
                 // an automatic 400 on reasoning models. Drop the whole chain
                 // instead; the tool outputs are filtered out of the following
-                // user/tool messages via `orphaned_call_ids`. The gate applies
+                // user/tool messages by their full composite identity. The gate applies
                 // to reasoning-capable request models and to any stored
                 // message that carries reasoning blocks — a `function_call`
                 // produced by a reasoning response needs its reasoning item
@@ -1246,21 +1266,24 @@ pub(super) fn convert_messages_to_responses_input(
                 // itself accepts.
                 let mut chain_dropped = false;
                 if replays_encrypted_reasoning
-                    && (reasoning_capable_model || message_thinking_requires_replay(msg))
                     && message_has_tool_calls(msg)
-                    && !message_has_replayable_reasoning(
-                        msg,
-                        reasoning_provider_tag,
-                        reasoning_endpoint_fingerprint,
-                        &request.model,
-                    )
+                    && (msg
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { .. }))
+                        || ((reasoning_capable_model || message_thinking_requires_replay(msg))
+                            && !message_has_replayable_reasoning(
+                                msg,
+                                reasoning_provider_tag,
+                                reasoning_endpoint_fingerprint,
+                                &request.model,
+                            )))
                 {
                     chain_dropped = true;
                     dropped_chains += 1;
                     for block in &msg.content {
                         if let ContentBlock::ToolUse { id, .. } = block {
-                            let (call_id, _item_id) = parse_tool_use_id(id);
-                            orphaned_call_ids.insert(call_id);
+                            orphaned_tool_ids.insert(id.clone());
                         }
                     }
                 }
@@ -1291,13 +1314,17 @@ pub(super) fn convert_messages_to_responses_input(
                             if chain_dropped {
                                 continue;
                             }
-                            let (call_id, _item_id) = parse_tool_use_id(id);
-                            items.push(json!({
+                            let (call_id, item_id) = parse_tool_use_id(id);
+                            let mut item = json!({
                                 "type": "function_call",
                                 "call_id": call_id,
                                 "name": to_api_tool_name(name),
                                 "arguments": serde_json::to_string(input).unwrap_or_default(),
-                            }));
+                            });
+                            if replays_encrypted_reasoning && !item_id.is_empty() {
+                                item["id"] = json!(item_id);
+                            }
+                            items.push(item);
                         }
                         ContentBlock::Thinking {
                             thinking,
@@ -1361,7 +1388,7 @@ pub(super) fn convert_messages_to_responses_input(
                             } = block
                             {
                                 let (call_id, _item_id) = parse_tool_use_id(tool_use_id);
-                                if orphaned_call_ids.contains(&call_id) {
+                                if orphaned_tool_ids.contains(tool_use_id.as_str()) {
                                     // The call was chain-dropped with its
                                     // reasoning; shipping the bare output is
                                     // another pairing 400.
@@ -1417,7 +1444,7 @@ pub(super) fn convert_messages_to_responses_input(
         // until compaction retires the turns, and per-message warns would
         // spam verbose logs for a single root cause.
         logging::warn(format!(
-            "Responses replay dropped {dropped_chains} assistant tool chain(s) whose encrypted reasoning is unavailable for this route/model/endpoint (captured on a different model, endpoint tag or fingerprint, or by an older build); their tool calls and outputs are omitted to keep the request valid"
+            "Responses replay dropped {dropped_chains} assistant tool chain(s) with unavailable reasoning or unsupported output layout; their tool calls and outputs are omitted to keep the request valid"
         ));
     }
 

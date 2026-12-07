@@ -96,6 +96,7 @@ pub struct MockLlmClient {
     calls: AtomicUsize,
     provider_name: &'static str,
     model: String,
+    requires_native_tool_calls: bool,
     /// If set, [`LlmClient::create_message`] returns this verbatim. Otherwise
     /// it falls back to streaming + collection. Useful for non-streaming
     /// compaction-style calls.
@@ -112,6 +113,7 @@ impl MockLlmClient {
             calls: AtomicUsize::new(0),
             provider_name: "mock",
             model: "mock-model".to_string(),
+            requires_native_tool_calls: false,
             canned_messages: Mutex::new(VecDeque::new()),
         }
     }
@@ -127,6 +129,12 @@ impl MockLlmClient {
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_verified_native_tools(mut self) -> Self {
+        self.requires_native_tool_calls = true;
         self
     }
 
@@ -229,6 +237,11 @@ impl MockLlmClient {
 }
 
 impl LlmClient for MockLlmClient {
+    fn prepare_stream_call(&self, request: MessageRequest) -> Result<super::PreparedStreamCall> {
+        let mut prepared = super::PreparedStreamCall::plain(request);
+        prepared.requires_native_tool_calls = self.requires_native_tool_calls;
+        Ok(prepared)
+    }
     fn provider_name(&self) -> &'static str {
         self.provider_name
     }

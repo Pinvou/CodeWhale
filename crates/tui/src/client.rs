@@ -5091,14 +5091,10 @@ impl LlmClient for DeepSeekClient {
         &self,
         request: MessageRequest,
     ) -> Result<crate::llm_client::PreparedStreamCall> {
-        // Native-tool exclusivity applies only where the adapter actually
-        // verifies tool batches against replay provenance. On a route without
-        // a replay scope there is nothing to verify, so text tool markers and
-        // inline REPL blocks keep their legacy handling instead of being
-        // disabled alongside a gate that never runs.
+        // Text markers and inline REPL blocks must not bypass the adapter's
+        // native-tool verification, including when the replay scope is absent.
         let requires_native_tool_calls = self.wire_format == WireFormat::Responses
-            && responses::responses_route_sends_encrypted_reasoning_include(self.api_provider)
-            && self.reasoning_scope.is_some();
+            && responses::responses_route_sends_encrypted_reasoning_include(self.api_provider);
         if self.request_idempotency_header.is_none() {
             let mut call = crate::llm_client::PreparedStreamCall::plain(request);
             call.requires_native_tool_calls = requires_native_tool_calls;

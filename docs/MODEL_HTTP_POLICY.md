@@ -65,11 +65,13 @@ items may follow the normal redirect policy, but a redirected response cannot
 establish a replay proof. The verified replay pair always sends directly; it
 overrides any redirect configuration the policy applies through `configure`.
 
-On routes that include encrypted reasoning and have a replay proof, CodeWhale
-waits for the complete native tool output before dispatch. It rejects a tool
-batch when the required reasoning cannot be verified or when its layout cannot
-be preserved on the next request. The runtime does not execute text tool
-markers or inline REPL blocks on these routes. Routes without a replay proof
-do not verify tool batches: native tool calls keep streaming live, and stored
-chains whose reasoning cannot replay are dropped from later requests. Plain
+On routes that include encrypted reasoning, CodeWhale waits for the complete
+native tool output before dispatch. It rejects a tool batch when the required
+reasoning cannot be verified or when its layout cannot be preserved on the next
+request. A batch that mixes an assistant message item with tool calls cannot
+be replayed by the current transcript format and its tools are refused. Saved
+mixed batches contribute their visible text to the next request, with the
+unreplayable tool chain omitted. Without a replay scope, this route refuses
+native tools before dispatch, including after a redirect. The runtime
+does not execute text tool markers or inline REPL blocks on these routes. Plain
 text replies can still complete.

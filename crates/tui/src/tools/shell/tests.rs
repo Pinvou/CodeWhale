@@ -219,6 +219,9 @@ fn contract_bash_nonzero_is_an_error_with_status_after_output() {
             .to_string()
             .ends_with("before\n\nCommand exited with code 7")
     );
+    let metadata = error.metadata().expect("nonzero exit metadata");
+    assert_eq!(metadata["status"], "Failed");
+    assert_eq!(metadata["exit_code"], 7);
 }
 
 #[cfg(unix)]
@@ -507,6 +510,9 @@ async fn lowercase_bash_timeout_uses_seconds_and_fails() {
             .contains("Command timed out after 0.01 seconds"),
         "{error}"
     );
+    let metadata = error.metadata().expect("timeout metadata");
+    assert_eq!(metadata["status"], "TimedOut");
+    assert_eq!(metadata.get("exit_code"), Some(&Value::Null));
 }
 
 fn execute_shell(
@@ -3189,15 +3195,18 @@ async fn lowercase_bash_preserves_observed_foreground_cancellation() {
             .await
             .expect("foreground waiter observed the cancellation");
         let error = result.expect_err("stopped command has a terminal error");
-        match (stopped_elsewhere, error) {
-            (false, ToolError::Cancelled { message })
-            | (true, ToolError::ExecutionFailed { message }) => {
-                assert!(message.ends_with("Command aborted"), "{message}");
+        let message = match (stopped_elsewhere, &error) {
+            (false, ToolError::Cancelled { message }) => message,
+            (true, ToolError::ExecutionFailed { message, .. }) => {
+                let metadata = error.metadata().expect("externally stopped shell metadata");
+                assert_eq!(metadata["status"], "Killed");
+                message
             }
             (stopped_elsewhere, error) => {
                 panic!("unexpected error for stopped_elsewhere={stopped_elsewhere}: {error:?}");
             }
-        }
+        };
+        assert!(message.ends_with("Command aborted"), "{message}");
         let job = shell_manager
             .lock()
             .expect("shell manager")
@@ -3283,9 +3292,11 @@ async fn lowercase_bash_preserves_natural_exit_during_late_cancellation() {
         .await
         .expect("waiter resolves after the late cancellation")
         .expect_err("nonzero exits remain errors");
-    match error {
-        ToolError::ExecutionFailed { message } => {
+    match &error {
+        ToolError::ExecutionFailed { message, .. } => {
             assert!(message.ends_with("Command exited with code 7"), "{message}");
+            let metadata = error.metadata().expect("natural failure metadata");
+            assert_eq!(metadata["exit_code"], 7);
         }
         error => panic!("late cancellation replaced the natural failure: {error:?}"),
     }
