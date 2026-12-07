@@ -61,14 +61,17 @@ base_url = "https://api.deepseek.com/beta"
 #   GLM-5-Turbo                   — direct Z.AI fast model (scout fast sibling of 5.2)
 #   step-3.7-flash                — default direct StepFun / StepFlash model ID
 #   kimi-k3                         — direct Moonshot K3 model ID (1M context)
-#   kimi-k3.1-pro[-highspeed]       — direct Moonshot K3.1 model IDs (1M context)
+#   kimi-k3.1-pro                   — direct Moonshot K3.1 model ID (1M context)
+#   kimi-k3.1-pro-highspeed         — direct Moonshot K3.1 high-speed model ID (1M context)
 #   kimi-k2.6                       — previous-generation direct Moonshot model ID
-#   kimi-k2.7-code[-highspeed]      — previous-generation direct Moonshot/Kimi model IDs
+#   kimi-k2.7-code                  — default direct Moonshot model ID
+#   kimi-k2.7-code-highspeed        — previous-generation direct Moonshot/Kimi high-speed model ID
 #   (vendor note, recorded 2026-11-29: the K2 series is closed to newly
 #   registered accounts since 2026-10-31 and the vendor plans full K2
 #   retirement by the end of 2026-12 — pick a K3-series id for new setups)
 #   k3                              — Kimi Code membership K3 API model ID
-#   k3.1-pro[-highspeed]            — Kimi Code membership K3.1 API model IDs
+#   k3.1-pro                        — Kimi Code membership K3.1 API model ID
+#   k3.1-pro-highspeed              — Kimi Code membership K3.1 high-speed API model ID
 #   kimi-for-coding                 — Kimi Code membership K2.8 Preview compatibility ID
 #   kimi-for-coding-highspeed       — Kimi Code membership high-speed roster ID
 #   gpt-4.1                         — default generic OpenAI-compatible model ID

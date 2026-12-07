@@ -257,7 +257,10 @@ fn known_context_window_for_model(model_lower: &str) -> Option<u32> {
         // like `kimi-k3`. The membership spellings are plan-tier dependent
         // like bare `k3` and inherit the same safe membership baseline, with
         // 1M reached through the entitlement report / explicit override.
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => Some(KIMI_K3_CONTEXT_WINDOW_TOKENS),
+        "moonshotai/kimi-k3.1-pro"
+        | "moonshotai/kimi-k3.1-pro-highspeed"
+        | "kimi-k3.1-pro"
+        | "kimi-k3.1-pro-highspeed" => Some(KIMI_K3_CONTEXT_WINDOW_TOKENS),
         "k3.1-pro" | "k3.1-pro-highspeed" => Some(KIMI_CODE_K3_CONTEXT_WINDOW_TOKENS),
         // `kimi-k2.7-code-highspeed` is the same model on the direct
         // platform's high-speed tier (262,144 context), per
@@ -398,13 +401,26 @@ pub fn max_output_tokens_for_model(model: &str) -> Option<u32> {
         "moonshotai/kimi-k3" | "kimi-k3" | "k3" | "k3-256k" | "opencode-go/kimi-k3" => {
             Some(KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS)
         }
-        // Static K3.1 rows use the family's conservative default generation
-        // ceiling. Concrete route facts may promote this to the documented 1M
-        // maximum; membership and gateways never inherit that promotion from
-        // a model spelling alone.
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" | "k3.1-pro" | "k3.1-pro-highspeed" => {
-            Some(KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS)
+        // Direct-platform K3.1 rows carry the documented 1,048,576 K3-series
+        // route output maximum (models-overview's K3-series column, verified
+        // 2026-11-16). This static row is what an offline / no-route-fact
+        // route resolves through, so an explicit operator override must be
+        // honored up to that maximum instead of being silently downgraded to
+        // the 131,072 default generation size. Automatic request sizing is
+        // unaffected: `effective_max_output_tokens` still caps a documented
+        // ceiling at the ordinary 64K request cap.
+        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => {
+            Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
         }
+        // The membership spellings are plan-tier dependent and the
+        // vendor-prefixed spellings name a third-party gateway rather than the
+        // direct platform, so neither inherits the direct maximum from a model
+        // spelling alone: they keep the family's conservative default
+        // generation ceiling, and only a concrete route fact promotes them.
+        "moonshotai/kimi-k3.1-pro"
+        | "moonshotai/kimi-k3.1-pro-highspeed"
+        | "k3.1-pro"
+        | "k3.1-pro-highspeed" => Some(KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS),
         // Kimi K2.7 Code has a 256K context window but its documented default
         // maximum generation is 32K. Keeping those separate prevents the
         // input budget from collapsing to the 1K emergency floor (#4368). The
@@ -1380,9 +1396,10 @@ mod tests {
         assert_eq!(max_output_tokens_for_model("kimi-k3"), Some(131_072));
         // The K3.1 family sits in the same K3-series column for context: the
         // direct spellings carry `kimi-k3`'s 1M, the membership spellings
-        // bare `k3`'s plan-dependent safe floor. Static output rows stay at
-        // the conservative 131,072 default; concrete route facts may promote
-        // them to the family's larger documented maximum.
+        // bare `k3`'s plan-dependent safe floor. The direct spellings also
+        // carry the documented 1,048,576 output maximum, so an explicit
+        // override is honored offline instead of being downgraded to the
+        // 131,072 vendor default; the membership spellings stay conservative.
         assert_eq!(context_window_for_model("kimi-k3.1-pro"), Some(1_048_576));
         assert_eq!(
             context_window_for_model("kimi-k3.1-pro-highspeed"),
@@ -1393,10 +1410,13 @@ mod tests {
             context_window_for_model("k3.1-pro-highspeed"),
             Some(262_144)
         );
-        assert_eq!(max_output_tokens_for_model("kimi-k3.1-pro"), Some(131_072));
+        assert_eq!(
+            max_output_tokens_for_model("kimi-k3.1-pro"),
+            Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
+        );
         assert_eq!(
             max_output_tokens_for_model("kimi-k3.1-pro-highspeed"),
-            Some(131_072)
+            Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
         );
         assert_eq!(max_output_tokens_for_model("k3.1-pro"), Some(131_072));
         assert_eq!(

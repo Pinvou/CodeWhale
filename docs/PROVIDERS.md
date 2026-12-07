@@ -221,6 +221,11 @@ table below. The wire protocol values above are derived from
 `openmodel` override to `AnthropicMessages`; and `opencode-zen` resolves the
 protocol from the selected model's curated offering.
 
+Every route that speaks the Responses wire requires a terminal event. A
+Responses stream that ends without `data: [DONE]`, `response.completed`, or
+`response.incomplete` fails the request with `Responses API stream closed
+before a terminal response event or [DONE]` rather than completing the turn.
+
 ## Auth And Env Rules
 
 For hosted providers, `codewhale auth set --provider <id>` saves an API key for
@@ -661,7 +666,7 @@ overlay and lets DSH resolve its own keys.
 | `siliconflow` | `[providers.siliconflow]` | `SILICONFLOW_API_KEY` | `SILICONFLOW_BASE_URL`; default `https://api.siliconflow.com/v1` | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4-Flash` | OpenAI-compatible hosted route. Official docs use the `.com` endpoint. `SILICONFLOW_MODEL` is accepted. Reasoning aliases `deepseek-reasoner` and `deepseek-r1` map to Pro; `deepseek-chat` and `deepseek-v3` map to Flash. |
 | `siliconflow-CN` | `[providers.siliconflow_cn]` | `SILICONFLOW_API_KEY` | `SILICONFLOW_BASE_URL`; default `https://api.siliconflow.cn/v1` | Uses the SiliconFlow model set | China regional SiliconFlow route. Falls back to `[providers.siliconflow]` for api_key / base_url / model when unset. Select it with `provider = "siliconflow-CN"` or `CODEWHALE_PROVIDER=siliconflow-CN`. |
 | `arcee` | `[providers.arcee]` | `ARCEE_API_KEY` | `ARCEE_BASE_URL`; default `https://api.arcee.ai/api/v1` | `trinity-large-thinking`, `trinity-large-preview` | Arcee AI direct OpenAI-compatible route, tracked as 256K-context BF16 serving. `ARCEE_MODEL` is accepted. OpenRouter's `arcee-ai/trinity-large-thinking` remains the OpenRouter namespaced model ID; direct Arcee uses the bare `trinity-large-thinking` ID. |
-| `moonshot` | `[providers.moonshot]` | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `MOONSHOT_BASE_URL`, `KIMI_BASE_URL`; default `https://api.moonshot.ai/v1` | Direct Moonshot: `kimi-k2.7-code` (default), `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k2.7-code-highspeed`, `kimi-k2.6`; Kimi Code membership: `k3`, `k3-256k`, `k3.1-pro`, `k3.1-pro-highspeed`, `kimi-for-coding`, `kimi-for-coding-highspeed` at `https://api.kimi.com/coding/v1` (also served at the exact overseas alias `https://api.kimi.ai/coding/v1`) | Moonshot/Kimi route. Exact direct `kimi-k3` routes use the documented Formula web-search tool/fiber loop; direct `kimi-k2.6` retains the built-in `$web_search` contract, and exact Kimi Code membership routes use their structured `/search` service. Adjacent paths, K2.7 direct models, and cross-product model IDs do not inherit native search; the K3.1 ids are documented for neither product's native search and stay unknown. `kimi`, `kimi-k2`, and `kimi-code` aliases select the provider default (`kimi-k2.7-code`), and a root-level `default_text_model` set to one of those alias spellings resolves through it by the `codewhale model resolve`/telemetry resolution chain only — Moonshot is a model pass-through provider on the request chain, so a root default ships verbatim there and an explicit id (or a `/model` selection) is the reliable request-path spelling (the literal legacy id `kimi-k2.7-code` does not migrate anywhere); `MOONSHOT_MODEL`, `KIMI_MODEL_NAME`, and `KIMI_MODEL` are accepted. Kimi thinking streams through `reasoning_content`; Codewhale keeps it in Thinking cells and replays it for thinking/tool-call continuity. For direct K3, use exact `base_url = "https://api.moonshot.ai/v1"` and `model = "kimi-k3"`; it is always-thinking and receives top-level `reasoning_effort = "low" | "high" | "max"` (`off` normalizes to `low`), uses only `max_completion_tokens`, and omits `temperature`/`top_p` per the [K3 quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart). For Kimi Code K3, use a key from the [Kimi Code console](https://www.kimi.com/code/console), exact `base_url = "https://api.kimi.com/coding/v1"`, and bare `model = "k3"`; `off` becomes enabled `low`, while normal dispatched `auto` selects and sends a concrete Codewhale tier. The K3.1 family inherits both contracts: direct `kimi-k3.1-pro` / `kimi-k3.1-pro-highspeed` take the exact direct-route dialect above (models-overview lists all three ids in the same K3-series column; the family is always-thinking and rejects disabled-thinking requests) and carry the K3 budget facts — 1,048,576 context, the 131,072 series default ceiling, and the documented 1,048,576 route output maximum — while membership `k3.1-pro` / `k3.1-pro-highspeed` take the membership nested-effort dialect with its sampling strip on either host plus bare `k3`'s 262,144 safe baseline and entitlement-report path. K3-series per-token pricing is recorded from the vendor's [pricing page](https://platform.kimi.ai/docs/pricing/chat) (2026-11-29): $2/$10 per MTok input/output for `kimi-k3.1-pro` and $4/$20 for `kimi-k3.1-pro-highspeed` (¥13/¥68 and ¥26/¥136 on the China platform), so a direct K3.1 turn reports a dollar estimate like the other direct Moonshot routes. With the exact direct route's 1,048,576 output fact, both direct K3 and direct K3.1 preserve an explicit output override up to that maximum within the resolved context/input headroom; automatic requests stay at 65,536. On exact direct `kimi-k2.7-code[-highspeed]` routes, legacy `off` becomes `thinking: {type: enabled}` — the platform documents `enabled` as the only `thinking.type` these models accept — and no adjustable effort field remains; exact direct `kimi-k2.6` and both membership coding ids, `kimi-for-coding` and `kimi-for-coding-highspeed`, instead send `thinking: {"type": "disabled"}` (models-overview documents the disabled form for K2.6; the Kimi Code model table serves the membership ids without thinking on K2.8 Preview). Only an omitted reasoning setting leaves the provider default in control. `tool_choice` is validated only when the request actually carries the field: `any`/`required` are accepted on the documented K3-series routes (where `any` maps onto `required`) and refused locally on the other exact Moonshot routes, and a named choice is refused while thinking is in effect. That membership route defaults safely to 262,144 context tokens; the [Kimi Code model-tier table](https://www.kimi.com/code/docs/en/kimi-code/models.html) grants Allegretto and higher plans up to 1M, which those plans may express as `context_window = 1048576`. `k3[1m]` is Claude Code-only and Codewhale rejects it. `kimi-for-coding` remains the valid K2.8 Preview membership route, and `kimi-for-coding-highspeed` is its own high-speed roster entry (262,144 context); membership ids are rejected on the direct platform endpoint, and `kimi-k3` stays rejected on the membership endpoint; the K3.1 spellings are rejected on the opposite endpoint the same way, with the known pairing named in the guidance. Billing is decided by the endpoint the route resolves to, judged once against the two exact product endpoints: direct Moonshot (`https://api.moonshot.ai/v1`, the China-region `https://api.moonshot.cn/v1`, or the default) bills metered with dollar estimates, the exact Kimi Code membership endpoint bills as Kimi Code quota and never shows dollar estimates, and anything else — a gateway host, a neighboring Kimi-hosted path — reports `cost: unknown` rather than borrowing either product. An imported Kimi Code token with no `base_url` in its table still resolves to the membership endpoint, so it bills as Kimi Code quota and never accrues dollars. A completed turn, parent or sub-agent, is billed from the immutable endpoint receipt its own client was built with, never from a later config re-read: `MOONSHOT_BASE_URL`/`KIMI_BASE_URL` are merged into the *active* provider's table only, and an in-turn provider switch can move the ambient config off the route that actually ran. Legacy `auth_mode = "kimi_oauth"` fails to API-key guidance without probing Kimi CLI files. Codewhale does not impersonate `kimi_cli` or `kimi_code_cli`. **China-region keys:** contributor field evidence (@vFONGv, PR #5229, verified on Windows 10) reports that a China-region Moonshot key must be paired with `base_url = "https://api.moonshot.cn/v1"`; left on the default international host (`https://api.moonshot.ai/v1`) it fails authentication. We have no China-region key to verify this ourselves, so it is recorded as a user report rather than a tested route. Note also that editing `base_url` alone does not take effect until `codewhale auth set` is re-run for that provider. |
+| `moonshot` | `[providers.moonshot]` | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `MOONSHOT_BASE_URL`, `KIMI_BASE_URL`; default `https://api.moonshot.ai/v1` | Direct Moonshot: `kimi-k2.7-code` (default), `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k2.7-code-highspeed`, `kimi-k2.6`; Kimi Code membership: `k3`, `k3-256k`, `k3.1-pro`, `k3.1-pro-highspeed`, `kimi-for-coding`, `kimi-for-coding-highspeed` at `https://api.kimi.com/coding/v1` (also served at the exact overseas alias `https://api.kimi.ai/coding/v1`) | Moonshot/Kimi route. Exact direct `kimi-k3` routes use the documented Formula web-search tool/fiber loop; direct `kimi-k2.6` retains the built-in `$web_search` contract, and exact Kimi Code membership routes use their structured `/search` service. Adjacent paths, K2.7 direct models, and cross-product model IDs do not inherit native search; the K3.1 ids are documented for neither product's native search and stay unknown. `kimi`, `kimi-k2`, and `kimi-code` aliases select the provider default (`kimi-k2.7-code`), and a root-level `default_text_model` set to one of those alias spellings resolves through it by the `codewhale model resolve`/telemetry resolution chain only — Moonshot is a model pass-through provider on the request chain, so a root default ships verbatim there and an explicit id (or a `/model` selection) is the reliable request-path spelling (the literal legacy id `kimi-k2.7-code` does not migrate anywhere); `MOONSHOT_MODEL`, `KIMI_MODEL_NAME`, and `KIMI_MODEL` are accepted. Kimi thinking streams through `reasoning_content`; Codewhale keeps it in Thinking cells and replays it for thinking/tool-call continuity. For direct K3, use exact `base_url = "https://api.moonshot.ai/v1"` and `model = "kimi-k3"`; it is always-thinking and receives top-level `reasoning_effort = "low" | "high" | "max"` (`off` normalizes to `low`), uses only `max_completion_tokens`, and omits `temperature`/`top_p` per the [K3 quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-quickstart). For Kimi Code K3, use a key from the [Kimi Code console](https://www.kimi.com/code/console), exact `base_url = "https://api.kimi.com/coding/v1"`, and bare `model = "k3"`; `off` becomes enabled `low`, while normal dispatched `auto` selects and sends a concrete Codewhale tier. The K3.1 family inherits both contracts: direct `kimi-k3.1-pro` / `kimi-k3.1-pro-highspeed` take the exact direct-route dialect above (models-overview lists all three ids in the same K3-series column; the family is always-thinking and rejects disabled-thinking requests) and carry the K3 budget facts — 1,048,576 context and the documented 1,048,576 output maximum, which is now also their static/offline ceiling, so an explicit output override is honored up to it even when the route reports no output limit (bare `kimi-k3` still needs the route's 1,048,576 output fact and otherwise keeps the 131,072 series default ceiling) — while membership `k3.1-pro` / `k3.1-pro-highspeed` take the membership nested-effort dialect with its sampling strip on either host plus bare `k3`'s 262,144 safe baseline and entitlement-report path. K3-series per-token pricing is recorded from the vendor's [pricing page](https://platform.kimi.ai/docs/pricing/chat) (2026-11-29): $2/$10 per MTok input/output for `kimi-k3.1-pro` and $4/$20 for `kimi-k3.1-pro-highspeed` (¥13/¥68 and ¥26/¥136 on the China platform), so a direct K3.1 turn reports a dollar estimate like the other direct Moonshot routes. Direct K3.1 preserves an explicit output override up to that maximum within the resolved context/input headroom even with no route facts; direct K3 still needs the exact direct route's 1,048,576 output fact for the same. Automatic requests stay at 65,536. On exact direct `kimi-k2.7-code[-highspeed]` routes, legacy `off` becomes `thinking: {type: enabled}` — the platform documents `enabled` as the only `thinking.type` these models accept — and no adjustable effort field remains; exact direct `kimi-k2.6` and both membership coding ids, `kimi-for-coding` and `kimi-for-coding-highspeed`, instead send `thinking: {"type": "disabled"}` (models-overview documents the disabled form for K2.6; the Kimi Code model table serves the membership ids without thinking on K2.8 Preview). Only an omitted reasoning setting leaves the provider default in control. `tool_choice` is validated only when the request actually carries the field: `any`/`required` are accepted on the documented K3-series routes (where `any` maps onto `required`) and refused locally on the other exact Moonshot routes, and a named choice is refused while thinking is in effect. That membership route defaults safely to 262,144 context tokens; the [Kimi Code model-tier table](https://www.kimi.com/code/docs/en/kimi-code/models.html) grants Allegretto and higher plans up to 1M, which those plans may express as `context_window = 1048576`. `k3[1m]` is Claude Code-only and Codewhale rejects it. `kimi-for-coding` remains the valid K2.8 Preview membership route, and `kimi-for-coding-highspeed` is its own high-speed roster entry (262,144 context); membership ids are rejected on the direct platform endpoint, and `kimi-k3` stays rejected on the membership endpoint; the K3.1 spellings are rejected on the opposite endpoint the same way, with the known pairing named in the guidance. Billing is decided by the endpoint the route resolves to, judged once against the two exact product endpoints: direct Moonshot (`https://api.moonshot.ai/v1`, the China-region `https://api.moonshot.cn/v1`, or the default) bills metered with dollar estimates, the exact Kimi Code membership endpoint bills as Kimi Code quota and never shows dollar estimates, and anything else — a gateway host, a neighboring Kimi-hosted path — reports `cost: unknown` rather than borrowing either product. An imported Kimi Code token with no `base_url` in its table still resolves to the membership endpoint, so it bills as Kimi Code quota and never accrues dollars. A completed turn, parent or sub-agent, is billed from the immutable endpoint receipt its own client was built with, never from a later config re-read: `MOONSHOT_BASE_URL`/`KIMI_BASE_URL` are merged into the *active* provider's table only, and an in-turn provider switch can move the ambient config off the route that actually ran. Legacy `auth_mode = "kimi_oauth"` fails to API-key guidance without probing Kimi CLI files. Codewhale does not impersonate `kimi_cli` or `kimi_code_cli`. **China-region keys:** contributor field evidence (@vFONGv, PR #5229, verified on Windows 10) reports that a China-region Moonshot key must be paired with `base_url = "https://api.moonshot.cn/v1"`; left on the default international host (`https://api.moonshot.ai/v1`) it fails authentication. We have no China-region key to verify this ourselves, so it is recorded as a user report rather than a tested route. Note also that editing `base_url` alone does not take effect until `codewhale auth set` is re-run for that provider. |
 | `google` | `[providers.google]` | `GOOGLE_API_KEY`, `GEMINI_API_KEY` | `GOOGLE_BASE_URL`, `GEMINI_BASE_URL`; default `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.1-pro-preview` (default); `/model` also lists `gemini-3-pro-preview`, `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash` | Google Gemini as its own backend on the official OpenAI-compatible Chat Completions route. Thinking models capture `extra_content.google.thought_signature` on tool calls and replay it with the assistant tool-call messages; replaying a tool call whose signature was not captured fails closed with an actionable error instead of letting the tool loop break. `gemini-2.5-flash-lite` ships thinking off and degrades with a warning instead. Reasoning effort maps onto the documented `google.thinking_config.thinking_level` (`low`/`high`). The dialect binds to the exact official base URL: a `google` row pointed at another gateway gets plain OpenAI semantics and no signature requirements. Codewhale never reads Google OAuth files; only an AI Studio API key is used. Not live-tested against the real endpoint in this environment. |
 | `zai` | `[providers.zai]` | `ZAI_API_KEY`, `Z_AI_API_KEY` | `ZAI_BASE_URL`, `Z_AI_BASE_URL`; default `https://api.z.ai/api/coding/paas/v4`; general APIs `https://api.z.ai/api/paas/v4` and `https://open.bigmodel.cn/api/paas/v4` | `GLM-5.3` default; `/model` also lists `GLM-5.3-Flash`, `GLM-5.2`, `GLM-5.1`, and `GLM-5-Turbo` | Z.AI GLM Coding Plan route. All three first-party Chat routes (both api.z.ai products and BigModel's general platform endpoint) share one request dialect, so reasoning controls — the GLM-5.2 thinking toggle, tiered effort, and the forced-thinking GLM-5.3 rewrite that sends `off` as `enabled` + `reasoning_effort: "low"` — apply on BigModel too; neighboring paths such as `/preview` stay fail-closed. The two general API products expose structured provider-native web search (`search-prime` globally, `search_std` in China); Coding Plan and compatible custom endpoints do not inherit it. `GLM-5.3` is the default and a first-class picker row (`model = "GLM-5.3"` or `ZAI_MODEL=GLM-5.3`); `GLM-5.3-Flash` is the 1M multimodal fast sibling (`model = "GLM-5.3-Flash"`). An explicit `GLM-5.2` selection keeps its own id. Limits and reasoning options for 5.3 are inherited from `GLM-5.2` until Z.ai publishes distinct 5.3 metadata; 5.3 carries no price. Flash ships the published $0.15/$0.50 list. A live call can still 429 with entitlement code 1311 on accounts that are not provisioned for 5.3. |
 | `stepfun` | `[providers.stepfun]` | `STEPFUN_API_KEY`, `STEP_API_KEY` | `STEPFUN_BASE_URL`, `STEP_BASE_URL`; default `https://api.stepfun.ai/v1`; Coding Plan endpoint `https://api.stepfun.ai/step_plan/v1` | `step-3.7-flash` | StepFun / StepFlash direct OpenAI-compatible route. `/provider` setup asks which billing route the key belongs to — pay-as-you-go or Step Plan — validates the key against the chosen endpoint, and writes the answer to `[providers.stepfun].base_url` only. A base URL that is neither recognized route is left alone and the question is skipped. You can also set `[providers.stepfun].base_url` or `STEP_BASE_URL` to the Coding Plan URL by hand. Offline accounting labels recognized routes as `stepfun-payg` or `stepfun-plan` without persisting the raw endpoint, and only the standard PAYG route receives token pricing. `STEPFUN_MODEL` and `STEP_MODEL` are accepted. |
@@ -944,22 +949,30 @@ supported Kimi model contracts. Pure annotations outside that intersection are
 removed, constraints that cannot be preserved are not silently discarded, and
 an incompatible tool is dropped individually with a warning instead of failing
 the whole request. Live acceptance by a server does not widen this contract.
-MCP-supplied tools whose parameter schemas the intersection cannot
-represent are dropped from Moonshot requests until the supplying MCP server
-changes them. Today that is a schema carrying bounds (`minimum`, `maximum`,
-`minLength`, `maxLength`, `minItems`, `maxItems`), `dependentRequired` or
-`dependentSchemas` — bounds are real constraints and fail validation instead
-of being removed, the dependent keywords fail closed, and a schema exceeding
-the MFJS resource budgets (structural depth, byte size, enum/property totals)
-is dropped the same way. Composition the
+MCP-supplied tools do not take this strict path at all: the supplying server
+owns the schema, so every MCP tool declares `strict: false` and travels the
+relaxed lane described below — the schema ships verbatim when its root proves
+a JSON object and it stays inside the local relaxed budgets, and is dropped
+individually with the standard receipt when it does not. A schema carrying
+bounds (`minimum`, `maximum`, `minLength`, `maxLength`, `minItems`,
+`maxItems`), `dependentRequired` or `dependentSchemas` therefore reaches the
+wire instead of dropping the tool. Turning on `moonshot_strict_tool_elimination`
+sends MCP tools back through this strict path, where bounds are real
+constraints and fail validation instead of being removed, the dependent
+keywords fail closed, and a schema exceeding the MFJS resource budgets
+(structural depth, byte size, enum/property totals) is dropped the same way.
+Composition the
 pass cannot prove exactly fails closed the same way, but provable shapes
 ship exact forms: `oneOf` branches that exclude each other pairwise rewrite
 to the exact `anyOf`, a nested `allOf` whose branches merge folds to the
 exact intersection, an array-form `type` such as `["string", "null"]` expands
 to the exact `anyOf`, and a type-less `enum` whose members all share one type
-gains that type. Overlapping `oneOf` branches, an unmergeable nested `allOf`,
-an `enum` mixing member types, a nested `allOf`, an array-form `type` in an
-unexpanded position, and an `enum` without a `type` still drop the tool.
+gains that type. Overlapping `oneOf` branches, a `oneOf` beside an existing
+`anyOf`, a nested `allOf` whose branches do not merge exactly (including one
+carrying a sibling keyword other than `description` or `$defs`, or a
+conflicting `description` or `$defs` entry), a type-less `enum` whose members
+mix types or include an unsupported literal, and an array-form `type` in an
+unexpanded position still drop the tool.
 Optional and nullable properties, unions of concrete types, and the
 `default`, `enum`, and `const` values Pydantic and zod generate do ship.
 
@@ -980,6 +993,27 @@ the same strict sanitizer as every other tool — a schema the strict
 intersection cannot represent drops per-tool, and a `strict: false` tool
 whose schema IS representable ships the strict-sanitized form with its own
 non-strict declaration intact.
+
+Tool-call arguments and tool names get the same per-request treatment. A
+completed Moonshot tool call executes only when its accumulated arguments
+parse as strict JSON and form a JSON object; an empty, malformed, or
+non-object argument payload (an array, a number, `null`, or a string) is
+refused with a malformed-arguments error instead of running. Other providers
+keep the argument-repair ladder and accept non-object payloads. On every
+provider, an argument stream that ends without normal completion — a stream
+error, a rate-limit interruption, or cancellation — is refused the same way
+rather than executed.
+
+Tool names are rewritten for the Kimi wire. A name that starts with a digit
+is advertised with a leading `_`. A tool is dropped from that request, with a
+warning naming its registry spelling, when its final wire name does not match
+`^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$`, when its minted name collides with another
+tool already in the catalog, or when two tools would share one decoded
+identity. A response name this request did not advertise does not fail the
+turn: it is kept with its decoded identity and then resolves as an ordinary
+tool name or reports the standard unknown-tool error. One exception applies
+on Moonshot: a `_<digit>`-prefixed name that this request did not mint is not
+dispatched at all, even when a catalog tool carries that exact spelling.
 
 ## `strict: false` tools on every provider
 
@@ -1005,27 +1039,28 @@ schema handling, not a Moonshot-only marker:
   declared form.
 
 Only a built-in tool can declare it, through the tool's implementation
-(`ToolSpec::strict`); there is no TOML key for it, and MCP-supplied tools
-always take the default strict handling described above.
+(`ToolSpec::strict`); there is no TOML key for it. MCP-supplied tools declare
+it implicitly: every MCP tool takes the relaxed lane, because the supplying
+server — not Codewhale — owns its schema.
 
 ### Shared registry normalization (all providers)
 
-The registry pass every adapter applies to tool schemas additionally:
+The registry pass every adapter applies to tool schemas:
 
 - A nullable union under a concrete parent type (`{type: string, anyOf: [T,
-  null]}`) no longer gains `nullable: true`; the parent type already
+  null]}`) does not gain `nullable: true`; the parent type already
   excludes the null branch.
 - A single-branch union whose keys collide with its parent becomes the exact
   intersection (`enum: ["a", "b"]` over a branch with `enum: ["b", "c"]`
   yields `enum: ["b"]`).
-- Strict tool mode no longer rewrites `default`, `enum`, and `const` literals
-  as if they were schemas.
+- Strict tool mode keeps `default`, `enum`, and `const` literals as literals
+  rather than rewriting them as schemas.
 - A nullable or single-branch union that carries `default` or `$ref`, a
   union beside composition siblings (`oneOf`, `allOf`, conditionals), a
   non-bare null branch, and a declined intersection merge keep their
   composition verbatim.
-- Documents structurally deeper than 64 levels ship verbatim instead of
-  being normalized through unguarded recursion.
+- Documents structurally deeper than 64 levels ship verbatim; the pass does
+  not normalize them through unguarded recursion.
 
 ## Capability Metadata
 
@@ -1068,11 +1103,13 @@ and fixed-sampling contract; `k3-256k` stays at 262,144 tokens, while bare
 is also served at the exact overseas alias `https://api.kimi.ai/coding/v1`,
 recognized identically. The direct-platform K3.1 spellings are
 `kimi-k3.1-pro` and `kimi-k3.1-pro-highspeed` on the exact Moonshot direct
-route. They inherit `kimi-k3`'s budget facts: 1,048,576 context, the series'
-131,072 provider default, and the documented 1,048,576 route output maximum.
-With those exact direct route facts, explicit output overrides can reach 1M
-for both K3 and K3.1 within the resolved context/input headroom, while
-automatic requests stay at 65,536. The direct
+route. They inherit `kimi-k3`'s budget facts: 1,048,576 context and the
+documented 1,048,576 output maximum, which is now also their static/offline
+ceiling — an explicit output override is honored up to it even when the route
+reports no output limit, within the resolved context/input headroom. Bare
+`kimi-k3` still keeps the series' 131,072 provider default until the route
+itself reports the 1,048,576 maximum. Automatic requests stay at 65,536 for
+both. The direct
 picker/label rosters include the K3.1 ids; the vendor documents no native
 search for the family, so its search capability stays unknown.
 
@@ -1104,7 +1141,7 @@ search for the family, so its search capability stays unknown.
 | Direct Moonshot/Kimi K2.7/K2.6 (`kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, `kimi-k2.6`) | 262,144 | 32,768 | yes | no | provider-reported bundled catalog |
 | Kimi Code membership `kimi-for-coding`, `kimi-for-coding-highspeed` | 262,144 | unknown — the membership catalog owns these limits and no client-side ceiling is claimed | yes | no | exact `https://api.kimi.com/coding/v1` route |
 | Kimi Code membership `k3.1-pro`, `k3.1-pro-highspeed` | 262,144 safe baseline (plan-tier dependent like bare `k3`); the Kimi Code model-tier table documents up to 1,048,576 on entitled plans, expressible through the entitlement report or `context_window = 1048576` | 131,072 K3-series default ceiling; membership maximum beyond the default is not published | yes | no | exact membership route (both hosts); nested `thinking.effort` |
-| Direct Moonshot `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` | 1,048,576 (models-overview K3-series column, verified 2026-11-16) | 1,048,576 documented route maximum; 131,072 provider default; 65,536 automatic Codewhale request cap; explicit overrides may reach the route maximum within context/input headroom, mirroring bare `kimi-k3` | yes | no | exact `https://api.moonshot.ai/v1` route |
+| Direct Moonshot `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` | 1,048,576 (models-overview K3-series column, verified 2026-11-16) | 1,048,576 documented maximum, which is also the static/offline ceiling; 65,536 automatic Codewhale request cap; explicit overrides may reach the maximum within context/input headroom even when the route reports no output limit (bare `kimi-k3` still needs the route fact) | yes | no | exact `https://api.moonshot.ai/v1` route |
 | Direct Z.AI `GLM-5.3` (default) | 1,000,000 | 131,072 | yes | no | live on the GLM Coding Plan; limits inherited from `GLM-5.2` until Z.ai publishes distinct 5.3 numbers; no USD price |
 | Direct Z.AI `GLM-5.3-Flash` | 1,000,000 | 131,072 | yes | no | natively multimodal; $0.15/$0.50 list (2026-08-26); faster/explore sibling of `GLM-5.3` |
 | Direct Z.AI `GLM-5.2` | 1,000,000 | 131,072 | yes | no | not documented in code |

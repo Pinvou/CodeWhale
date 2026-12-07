@@ -1640,23 +1640,40 @@ fn moonshot_wire_name_is_valid(name: &str) -> bool {
 /// leading-character ban.
 ///
 /// The mapping must stay reversible on two axes (review threads on
-/// 5896144003). Collision: when the catalog already carries the minted
+/// 5896144003). Collision: when THIS request already advertises the minted
 /// spelling (registry keys `3d_render` and `_3d_render` are distinct and can
-/// coexist — review 5886233560), both would advertise as `_3d_render` and
-/// every response call spelling `_3d_render` would resolve onto the
-/// underscore sibling through exact-match precedence — the digit-led tool is
-/// dropped from THIS request instead. Length: the pattern admits at most 128
-/// characters, so a 128-character digit-led name mints to 129 and the
-/// provider would 400 the whole request — that tool is dropped too. Both
-/// drops run against the catalog that already survived schema sanitization
-/// (the caller sanitizes first), so an invalid sibling never suppresses a
-/// valid tool. Returns the dropped tools' REGISTRY spellings plus the
-/// surviving mint spellings (registry -> wire), which the forced-choice
-/// check uses to tell a shadowed name from a live one.
+/// coexist — review 5886233560), both would advertise as `_3d_render`,
+/// `moonshot_response_tool_owners` could not map that decoded identity to
+/// one owner, and `resolve_tool_definition`'s mint claim would beat the raw
+/// twin's own exact lookup — so the digit-led tool is dropped from THIS
+/// request instead. Length: the pattern admits at most 128 characters, so a
+/// 128-character digit-led name mints to 129 and the provider would 400 the
+/// whole request — that tool is dropped too. Both drops run against the
+/// tools THIS request actually carries (the caller sanitizes first), so a
+/// sibling schema sanitization already removed is not on the wire and can
+/// never suppress a valid tool.
+///
+/// A removed sibling also cannot LEND its spelling to a survivor, because
+/// response resolution never consults the full registry: the request-owned
+/// owner map is built from the ADVERTISED tools array
+/// (`moonshot_response_tool_owners`) and a response spelling resolves through
+/// it (`moonshot_response_tool_name`), while `resolve_tool_definition`
+/// (crates/tui/src/core/engine/turn_loop.rs) gives a request-owned mint claim
+/// precedence over the raw exact lookup and refuses an unowned `_<digit>`
+/// spelling outright instead of falling through to the fuzzy resolver. A
+/// survivor advertised under `_3d_render` therefore always dispatches
+/// `3d_render`, never the removed `_3d_render` handler. Returns the dropped
+/// tools' REGISTRY spellings plus the surviving mint spellings (registry ->
+/// wire), which the forced-choice check uses to tell a shadowed name from a
+/// live one.
 fn prefix_digit_led_tool_names_for_moonshot(
     chat_tools: &mut Vec<Value>,
-    registry_names: &[String],
 ) -> (Vec<String>, std::collections::HashMap<String, String>) {
+    // The collision space is exactly the wire spellings THIS request still
+    // carries after schema sanitization. Each survivor's wire name is
+    // `to_api_tool_name(registry_name)` (see `tool_to_chat`), so this set
+    // already covers every sibling that can be reached by a response — and
+    // excludes the ones sanitization dropped.
     let wire_names: std::collections::HashSet<String> = chat_tools
         .iter()
         .filter_map(|tool| {
@@ -1665,12 +1682,6 @@ fn prefix_digit_led_tool_names_for_moonshot(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         })
-        .collect();
-    // Encode each registry spelling once instead of re-encoding it for every
-    // digit-led comparison (review 6061318874).
-    let encoded_registry_names: std::collections::HashSet<String> = registry_names
-        .iter()
-        .map(|existing| to_api_tool_name(existing))
         .collect();
     let mut dropped = Vec::new();
     let mut minted_names = std::collections::HashMap::new();
@@ -1716,10 +1727,7 @@ fn prefix_digit_led_tool_names_for_moonshot(
             dropped.push(try_from_api_tool_name(&name).unwrap_or(name));
             return false;
         }
-        if digit_led
-            && (wire_names.contains(&final_name)
-                || encoded_registry_names.contains(&final_name))
-        {
+        if digit_led && wire_names.contains(&final_name) {
             let shown =
                 crate::core::events::bounded_tool_projection_warning_names(std::slice::from_ref(&name))
                     .pop()
@@ -2176,21 +2184,19 @@ pub(crate) fn build_chat_wire_body_with_policy(
         // preserves it verbatim. Per-tool degradation keeps one incompatible
         // tool from sinking the whole request.
         if matches!(provider, crate::config::ApiProvider::Moonshot) {
-            // Registry spellings of the FULL catalog, captured before any
-            // filtering: a minted wire name must not collide with a tool
-            // that exists in the registry even when that tool's schema
-            // dropped it from THIS request. Dispatch exact-matches the
-            // registry, so advertising a survivor under a schema-dropped
-            // sibling's spelling sends the sibling's calls to the
-            // sibling's handler (review 5910671961).
-            let registry_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-            // Schema sanitization runs FIRST and records registry spellings:
-            // the collision check below must count only tools that survive
-            // it, or an invalid `_3d_render` sibling would suppress a valid
-            // `3d_render` as a phantom collision and neither tool would be
-            // advertised (review thread on 5896144003) — while the registry
-            // capture above keeps a schema-dropped sibling from lending its
-            // spelling to a survivor (review 5910671961).
+            // Schema sanitization runs FIRST and records registry spellings.
+            // The mint collision check below therefore counts only the tools
+            // that survive it: an invalid `_3d_render` sibling must not
+            // suppress a valid `3d_render` as a phantom collision, or neither
+            // tool would be advertised (review thread on 5896144003). The
+            // earlier full-registry capture (review 5910671961) was removed:
+            // it dropped a LIVE tool over a sibling this request never
+            // carries, and it was unnecessary because a removed sibling can
+            // never answer for the minted spelling — the response owner map
+            // is built from THIS request's advertised tools
+            // (`moonshot_response_tool_owners` /`moonshot_response_tool_name`)
+            // and `resolve_tool_definition` claims a request-owned mint before
+            // the raw exact lookup, refusing any unowned `_<digit>` spelling.
             omitted_tool_names =
                 sanitize_moonshot_chat_tools(&mut chat_tools, moonshot_strict_tool_elimination);
             moonshot_offered_registry_names = chat_tools
@@ -2212,7 +2218,7 @@ pub(crate) fn build_chat_wire_body_with_policy(
                 })
                 .collect();
             let (collision_dropped, minted_names) =
-                prefix_digit_led_tool_names_for_moonshot(&mut chat_tools, &registry_names);
+                prefix_digit_led_tool_names_for_moonshot(&mut chat_tools);
             omitted_tool_names.extend(collision_dropped);
             moonshot_minted_names = minted_names;
             let duplicate_dropped =
@@ -10102,17 +10108,21 @@ mod alias_thinking_detection_tests {
     }
 
     #[test]
-    fn moonshot_wire_refuses_the_ambiguity_when_a_schema_dropped_sibling_holds_the_minted_name() {
+    fn moonshot_wire_advertises_the_survivor_when_a_schema_dropped_sibling_held_the_minted_name() {
         // Registry keys `3d_render` and `_3d_render` can coexist while the
-        // underscore sibling's schema drops it from THIS request. The mint
-        // once read only the surviving wire names (review 5896144003) and
-        // advertised the valid digit-led tool under the minted spelling —
-        // but dispatch exact-matches the FULL registry, where the
-        // schema-dropped sibling still holds `_3d_render`: an ordinary call
-        // to the advertised survivor selected the sibling's handler (review
-        // 5910671961). The ambiguity is therefore refused — the mint
-        // collision check now counts the whole registry catalog, so the
-        // survivor is dropped too and neither name is advertised.
+        // underscore sibling's schema drops it from THIS request. The
+        // collision check counts only the tools this request still carries,
+        // so the valid digit-led tool keeps its minted spelling instead of
+        // being suppressed by a sibling that is not on the wire.
+        //
+        // This test previously pinned the opposite (review 5910671961): the
+        // collision set was the PRE-sanitize registry catalog, so the
+        // schema-dropped `_3d_render` matched the mint and the LIVE
+        // `3d_render` was deleted too — leaving the request with no tools at
+        // all. Nothing can misroute in the new shape: the response owner map
+        // is built from the advertised tools array and
+        // `resolve_tool_definition` claims a request-owned mint before the
+        // raw exact lookup, so `_3d_render` always answers for `3d_render`.
         let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
         request.reasoning_effort = Some("off".to_string());
         let mut invalid_underscore = digit_led_name_probe_tool("_3d_render");
@@ -10137,46 +10147,127 @@ mod alias_thinking_detection_tests {
             .body
             .get("tools")
             .and_then(serde_json::Value::as_array)
-            .map(|tools| tools.len())
-            .unwrap_or(0);
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(
-            tools,
-            0,
-            "the ambiguity is refused: neither tool is advertised: {:?}",
-            body.body.get("tools")
+            tools.len(),
+            1,
+            "the live digit-led tool survives its schema-dropped sibling: {tools:?}"
+        );
+        assert_eq!(
+            tools[0]["function"]["name"],
+            json!("_3d_render"),
+            "the survivor is advertised under its minted spelling"
         );
         assert_eq!(
             body.omitted_tool_names,
-            vec!["_3d_render".to_string(), "3d_render".to_string()],
-            "the schema drop and the collision drop are both reported under registry spellings"
+            vec!["_3d_render".to_string()],
+            "only the schema drop is reported, under its registry spelling"
+        );
+        assert_eq!(
+            body.moonshot_mint_owners
+                .get("3d_render")
+                .map(String::as_str),
+            Some("_3d_render"),
+            "the survivor owns its mint in the post-filter map"
         );
 
-        // Forcing either spelling fails: the dropped underscore registry
-        // spelling is not offered (review 5897491074), and the digit-led
-        // survivor has no minted alias to answer for it.
-        for forced in ["_3d_render", "3d_render"] {
-            let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
-            request.reasoning_effort = Some("off".to_string());
-            let mut invalid_underscore = digit_led_name_probe_tool("_3d_render");
-            invalid_underscore.input_schema = json!({"type": "string"});
-            request.tools = Some(vec![
-                digit_led_name_probe_tool("3d_render"),
-                invalid_underscore,
-            ]);
-            request.tool_choice = Some(json!({"type": "tool", "name": forced}));
-            let error = crate::client::chat::build_chat_wire_body(
-                &request,
-                ApiProvider::Moonshot,
-                crate::config::DEFAULT_MOONSHOT_BASE_URL,
-                false,
-            )
-            .err()
-            .expect("forcing a refused tool must bail");
-            assert!(
-                error.to_string().contains("not offered"),
-                "the bail must name the offered predicate: {error}"
-            );
-        }
+        // Forcing the surviving digit-led registry name maps onto its minted
+        // wire spelling...
+        let mut forced_request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        forced_request.reasoning_effort = Some("off".to_string());
+        let mut invalid_underscore = digit_led_name_probe_tool("_3d_render");
+        invalid_underscore.input_schema = json!({"type": "string"});
+        forced_request.tools = Some(vec![
+            digit_led_name_probe_tool("3d_render"),
+            invalid_underscore,
+        ]);
+        forced_request.tool_choice = Some(json!({"type": "tool", "name": "3d_render"}));
+        let forced_body = crate::client::chat::build_chat_wire_body(
+            &forced_request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("forcing the surviving digit-led tool must proceed");
+        assert_eq!(
+            forced_body.body["tool_choice"]["function"]["name"],
+            json!("_3d_render"),
+            "the forced choice rides the same minted wire spelling"
+        );
+
+        // ...while forcing the schema-dropped underscore registry spelling
+        // still fails: it is not offered and no minted alias answers for it
+        // (review 5897491074).
+        let mut refused_request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        refused_request.reasoning_effort = Some("off".to_string());
+        let mut invalid_underscore = digit_led_name_probe_tool("_3d_render");
+        invalid_underscore.input_schema = json!({"type": "string"});
+        refused_request.tools = Some(vec![
+            digit_led_name_probe_tool("3d_render"),
+            invalid_underscore,
+        ]);
+        refused_request.tool_choice = Some(json!({"type": "tool", "name": "_3d_render"}));
+        let error = crate::client::chat::build_chat_wire_body(
+            &refused_request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .err()
+        .expect("forcing the schema-dropped sibling must bail");
+        assert!(
+            error.to_string().contains("not offered"),
+            "the bail must name the offered predicate: {error}"
+        );
+    }
+
+    #[test]
+    fn schema_dropped_sibling_never_suppresses_or_lends_to_a_live_digit_led_tool() {
+        // Regression: the mint collision check must read the tools THIS
+        // request carries, never the pre-sanitize registry catalog. A
+        // sibling that schema sanitization already removed must not delete a
+        // live tool, and must not lend its handler to the minted spelling
+        // either — the response owner map is built from the advertised tools
+        // array and `moonshot_response_tool_name` resolves through it, so
+        // `_3d_render` answers for `3d_render` and nothing else.
+        let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        request.reasoning_effort = Some("off".to_string());
+        let mut invalid_underscore = digit_led_name_probe_tool("_3d_render");
+        invalid_underscore.input_schema = json!({"type": "string"});
+        request.tools = Some(vec![
+            digit_led_name_probe_tool("3d_render"),
+            invalid_underscore,
+        ]);
+
+        let body = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("Moonshot wire body");
+
+        let advertised = body
+            .body
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            advertised.len(),
+            1,
+            "a schema-dropped sibling must not suppress a live tool: {advertised:?}"
+        );
+
+        let owners = super::moonshot_response_tool_owners(&body.body, &body.moonshot_mint_owners)
+            .expect("the advertised tools array must map to owners");
+        assert_eq!(
+            super::moonshot_response_tool_name("_3d_render", &owners)
+                .expect("the minted spelling must resolve to this request's owner"),
+            "3d_render",
+            "the minted spelling must resolve to the survivor, never to the removed sibling"
+        );
     }
 
     #[test]
@@ -15749,12 +15840,7 @@ mod moonshot_mint_report_tests {
                 "function": {"name": "3d-x00002E-render", "parameters": {"type": "object", "properties": {}}}
             }),
         ];
-        let registry_names = vec![
-            "_3d-x00002E-render".to_string(),
-            "3d-x00002E-render".to_string(),
-        ];
-        let (dropped, _minted) =
-            prefix_digit_led_tool_names_for_moonshot(&mut chat_tools, &registry_names);
+        let (dropped, _minted) = prefix_digit_led_tool_names_for_moonshot(&mut chat_tools);
         assert_eq!(
             dropped,
             vec!["3d.render".to_string()],

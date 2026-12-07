@@ -2683,6 +2683,12 @@ fn relaxed_walle_flagged_builtins_ship_wire_exact_schemas() {
     // snapshot and must be a conscious decision recorded next to the
     // live-smoke caveat in the PR body. The keyword-drift gate above catches
     // NEW keywords; these byte-exact snapshots catch CHANGED ones.
+    //
+    // Round-18 review P1: the registry now canonicalizes relaxed tools too
+    // (order-normalization for prefix stability, not a strict-subset
+    // projection), so "verbatim" means the declared CONTENT — every keyword,
+    // bound and branch survives — with `required` arrays sorted. The
+    // fixtures below therefore carry sorted `required` arrays.
     let tmp = tempdir().expect("tempdir");
     let runtime = {
         let client_config = crate::config::Config {
@@ -3118,8 +3124,8 @@ fn apply_patch_relaxed_wire_parameters() -> Value {
                         })
                     }),
                     "required": json!([
-                        "path",
-                        "content"
+                        "content",
+                        "path"
                     ])
                 })
             }),
@@ -3137,8 +3143,8 @@ fn apply_patch_relaxed_wire_parameters() -> Value {
                         })
                     }),
                     "required": json!([
-                        "path",
-                        "content"
+                        "content",
+                        "path"
                     ])
                 })
             }),
@@ -3337,12 +3343,12 @@ fn handle_read_relaxed_wire_parameters() -> Value {
                         "type": "object",
                         "required": json!([
                             "kind",
-                            "session_id",
-                            "name",
-                            "type",
                             "length",
+                            "name",
                             "repr_preview",
-                            "sha256"
+                            "session_id",
+                            "sha256",
+                            "type"
                         ]),
                         "properties": json!({
                             "kind": json!({
@@ -3400,8 +3406,8 @@ fn handle_read_relaxed_wire_parameters() -> Value {
                 "type": "object",
                 "description": "One-based inclusive line range.",
                 "required": json!([
-                    "start",
-                    "end"
+                    "end",
+                    "start"
                 ]),
                 "properties": json!({
                     "start": json!({

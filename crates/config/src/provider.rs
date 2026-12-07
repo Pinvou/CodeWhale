@@ -582,11 +582,21 @@ pub fn migrates_legacy_ollama_cloud_route(kind: ProviderKind, base_url: &str) ->
 /// Direct K3 owns a different reasoning-control dialect from the Kimi Code
 /// membership endpoint. Keep this route guard exact so custom gateways and
 /// neighboring Moonshot paths do not inherit direct-K3 wire semantics.
+///
+/// The bare official hosts (`https://api.moonshot.ai`, `https://api.moonshot.cn`,
+/// no path) count as first-party too, mirroring the MiniMax arm: the client
+/// normalizes a version-less base URL by appending `/v1`, so a bare-host
+/// configuration dials the same documented endpoint as its `/v1` spelling and
+/// must not be classified as a gateway. Repeated trailing slashes count too,
+/// because the transport trims them all before appending `/v1`. Neighboring
+/// spellings — explicit ports, other paths, HTTP downgrades — stay fail-closed.
 #[must_use]
 pub fn is_exact_moonshot_platform_route(kind: ProviderKind, base_url: &str) -> bool {
     kind == ProviderKind::Moonshot
         && (is_exact_https_route(base_url, "api.moonshot.ai", "v1")
-            || is_exact_https_route(base_url, "api.moonshot.cn", "v1"))
+            || is_exact_https_route(base_url, "api.moonshot.cn", "v1")
+            || is_bare_https_authority(base_url, "api.moonshot.ai")
+            || is_bare_https_authority(base_url, "api.moonshot.cn"))
 }
 
 /// Whether a configured route is exactly xAI's first-party OpenAI-compatible

@@ -102,6 +102,8 @@ DeepSeek 仍是默认提供商，但 `ProviderKind::ALL` 中的每个条目都�
 
 每条路由的默认 base URL 和模型列在下方随附的提供商表中。上面的线协议值源自 `crates/config/src/provider.rs`：`ChatCompletions` 是默认值，`openai-codex` 覆盖为 `Responses`；`deepseek-anthropic`、`anthropic` 和 `openmodel` 覆盖为 `AnthropicMessages`；而 `opencode-zen` 根据所选模型的精选供应解析协议。
 
+每条使用 Responses 线协议的路由都要求终止事件。Responses 流在没有 `data: [DONE]`、`response.completed` 或 `response.incomplete` 的情况下结束时，会以 `Responses API stream closed before a terminal response event or [DONE]` 让请求失败，而不是完成该回合。
+
 ## 认证与环境变量规则
 
 对于托管提供商，`codewhale auth set --provider <id>` 会为该提供商保存一个 API 密钥。API 密钥环境变量是已保存配置和密钥环凭据之后的回退输入；显式的进程级 `--api-key` 在该次启动中仍然优先。
@@ -537,9 +539,13 @@ AtlasCloud 与配置层保持相同的默认模型，并为 Pro 和 Flash 行添
 
 Moonshot 请求整形只覆盖 OpenAI 兼容 Chat Completions。有两块共享的部分会触及其他适配器：每个适配器都会应用的共享注册表规范化（见下文[共享注册表规范化](#共享注册表规范化所有提供商)），以及 Anthropic Messages 适配器只为 `true` 发送 `strict`。
 
-`function.strict = true` 或省略 `strict` 时，Codewhale 采用已发布 [MFJS 规范](https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.md)、[walle 校验器](https://github.com/MoonshotAI/walle)和当前受支持 Kimi 模型契约三者中更严格的交集。交集之外的纯注解会被移除；无法保留的约束不会被静默丢弃；不兼容的工具会逐个丢弃并告警，而不是让整个请求失败。服务端实测接受某 schema 不会放宽该契约。MCP 提供的工具，其参数 schema 无法由该交集表示时会从 Moonshot 请求中丢弃，直到提供它的 MCP 服务器修改为止。目前这包括携带边界（`minimum`、`maximum`、`minLength`、`maxLength`、`minItems`、`maxItems`）或 `dependentRequired` 或 `dependentSchemas` 的 schema——边界是真实约束，会校验失败而不是被移除，依赖关键字则失败关闭，超过 MFJS 资源预算（结构深度、字节大小、枚举/属性总量）的 schema 也以同样方式丢弃。该处理无法精确证明的组合也会同样失败关闭，而可证明的形状会以精确形式发送：彼此两两互斥的 `oneOf` 分支会改写为精确的 `anyOf`，可合并的嵌套 `allOf` 会折叠为精确交集，数组形式的 `type`（如 `["string", "null"]`）会展开为精确的 `anyOf`，成员类型一致的无 `type` `enum` 会从成员获得该类型。重叠的 `oneOf` 分支、不可合并的嵌套 `allOf` 和混合成员类型的 `enum`、嵌套 `allOf`、未展开位置上的数组形式 `type` 以及不带 `type` 的 `enum` 仍会丢弃整个工具。可选属性、可空属性、具体类型的联合，以及 Pydantic 和 zod 生成的 `default`、`enum`、`const` 值都可以正常发送。
+`function.strict = true` 或省略 `strict` 时，Codewhale 采用已发布 [MFJS 规范](https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.md)、[walle 校验器](https://github.com/MoonshotAI/walle)和当前受支持 Kimi 模型契约三者中更严格的交集。交集之外的纯注解会被移除；无法保留的约束不会被静默丢弃；不兼容的工具会逐个丢弃并告警，而不是让整个请求失败。服务端实测接受某 schema 不会放宽该契约。MCP 提供的工具根本不走这条严格路径：schema 由提供它的服务器拥有，因此每个 MCP 工具都声明 `strict: false` 并走下文描述的宽松泳道——参数能证明 JSON object 根且未超出本地宽松预算时原样发送，无法证明（或超出预算）时逐个丢弃并给出标准回执。于是携带边界（`minimum`、`maximum`、`minLength`、`maxLength`、`minItems`、`maxItems`）或 `dependentRequired` 或 `dependentSchemas` 的 schema 会上线，而不是丢弃整个工具。开启 `moonshot_strict_tool_elimination` 后，MCP 工具回到这条严格路径：边界是真实约束，会校验失败而不是被移除，依赖关键字则失败关闭，超过 MFJS 资源预算（结构深度、字节大小、枚举/属性总量）的 schema 也以同样方式丢弃。该处理无法精确证明的组合也会同样失败关闭，而可证明的形状会以精确形式发送：彼此两两互斥的 `oneOf` 分支会改写为精确的 `anyOf`，可合并的嵌套 `allOf` 会折叠为精确交集，数组形式的 `type`（如 `["string", "null"]`）会展开为精确的 `anyOf`，成员类型一致的无 `type` `enum` 会从成员获得该类型。重叠的 `oneOf` 分支、与已有 `anyOf` 并列的 `oneOf`、无法精确合并的嵌套 `allOf`（包括带有 `description` 或 `$defs` 之外兄弟关键字的，或 `description`、`$defs` 条目相互冲突的）、成员类型混合或包含不受支持字面量的无 `type` `enum`，以及未展开位置上的数组形式 `type` 仍会丢弃整个工具。可选属性、可空属性、具体类型的联合，以及 Pydantic 和 zod 生成的 `default`、`enum`、`const` 值都可以正常发送。
 
 显式 `function.strict = false` 是官方非严格 API 入口。参数能证明 JSON object 根且未超出本地宽松泳道资源预算时，Codewhale 原样保留原始 schema 和 description，包括组合、边界、默认值及依赖关键字。`strict:false` schema 的根无法证明 object（或超出这些预算）时，该工具会被丢弃并告警，而不是猜测改写为另一种结构。本地 object 证明接受的关键字仍可能被 Moonshot 服务端拒绝（厂商 OpenAPI 文档无条件要求 `function.parameters` 符合 MFJS）；在宽松泳道上，该拒绝会让整个请求失败，而不是丢弃该工具。`moonshot_strict_tool_elimination` 配置键（仅限 Moonshot，默认 false）是该暴露面的终止开关：开启后，声明 `strict: false` 的工具失去宽松泳道，与其他工具一样经过严格 sanitizer——无法用严格交集表示的 schema 会逐个丢弃，而 schema 本身可用严格形式表示的 `strict: false` 工具则以严格净化后的形式发送，并保留其自身的非严格声明。
+
+工具调用参数与工具名同样按请求处理。已完成的 Moonshot 工具调用只有在累积的参数能作为严格 JSON 解析且构成 JSON object 时才会执行；空、格式错误或非 object 的参数（数组、数字、`null` 或字符串）会以 malformed-arguments 错误被拒绝，而不是执行。其他提供商保留参数修复阶梯，并接受非 object 负载。在所有提供商上，未正常结束就中断的参数流——流错误、速率限制中断或取消——同样会被拒绝，而不是执行。
+
+工具名会为 Kimi 线协议改写。以数字开头的名字在广告时加前缀 `_`。当最终线协议名不匹配 `^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$`、铸造出的名字与目录中已有工具冲突，或两个工具会共享同一个解码身份时，该工具会从本次请求中丢弃，并以其注册表拼法告警。本次请求未广告的响应名不会让整个回合失败：它会以解码后的身份保留，随后作为普通工具名解析或报告标准的未知工具错误。Moonshot 上有一个例外：本次请求未铸造的 `_<digit>` 前缀名完全不会被调度，即使目录中恰有同拼法的工具。
 
 ## 所有提供商上的 `strict: false` 工具
 
@@ -548,17 +554,17 @@ Moonshot 请求整形只覆盖 OpenAI 兼容 Chat Completions。有两块共享�
 - **Moonshot Chat Completions** 走上述宽松泳道：声明式 schema 在其根能证明为 JSON object 时发送，且该标志会被传输。
 - **其他所有提供商**都不会对该工具应用严格 schema 处理。开启 `strict_tool_mode = true` 时，每个符合严格条件的 schema 会被改写为严格子集，并在相应方言支持时以严格形式发送；声明了 `strict: false` 的工具在所有提供商上都豁免该处理，并保留其声明式 schema。该标志本身不会在 Moonshot Chat Completions 之外传输——非 Moonshot 的 Chat Completions 会剥离它，Anthropic Messages 只为 `true` 发送 `strict`，Responses 对所有工具均为非严格——因此该工具以普通的非严格函数发送，其 schema 按请求做一次规范化（共享注册表基线）。在非 beta 主机上无法接收 `strict` 键的本地 DeepSeek V4 方言（beta 为严格条件工具保留该键）会在剥离该标志*之前*运行同样的按请求规范化，因此该类工具在该泳道上发送的也是规范化后的 schema，而非原始声明形式。
 
-只有内置工具可以通过其实现（`ToolSpec::strict`）声明它；没有对应的 TOML 键，MCP 提供的工具始终采用上述默认的严格处理。
+只有内置工具可以通过其实现（`ToolSpec::strict`）声明它；没有对应的 TOML 键。MCP 提供的工具隐式声明它：每个 MCP 工具都走宽松泳道，因为拥有其 schema 的是提供它的服务器，而不是 Codewhale。
 
 ### 共享注册表规范化（所有提供商）
 
-每个适配器对工具 schema 应用的注册表处理另外包括：
+每个适配器对工具 schema 应用的注册表处理包括：
 
-- 位于具体父类型之下的可空联合（`{type: string, anyOf: [T, null]}`）不再获得 `nullable: true`；父类型本身已排除 null 分支。
+- 位于具体父类型之下的可空联合（`{type: string, anyOf: [T, null]}`）不会获得 `nullable: true`；父类型本身已排除 null 分支。
 - 键与父节点冲突的单分支联合会被替换为精确交集（`enum: ["a", "b"]` 与分支的 `enum: ["b", "c"]` 得到 `enum: ["b"]`）。
-- 严格工具模式不再把 `default`、`enum`、`const` 字面量当作 schema 改写。
+- 严格工具模式把 `default`、`enum`、`const` 字面量保留为字面量，而不是把它们当作 schema 改写。
 - 携带 `default` 或 `$ref` 的可空联合或单分支联合、与组合兄弟（`oneOf`、`allOf`、条件关键字）并列的联合、非裸 null 分支，以及被拒绝的交集合并，都会原样保留其组合。
-- 结构深度超过 64 层的文档原样发送，不再经过无保护的递归规范化。
+- 结构深度超过 64 层的文档原样发送；该处理不会对它们做无保护的递归规范化。
 
 ## 能力元数据
 

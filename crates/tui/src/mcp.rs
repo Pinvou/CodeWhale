@@ -4188,7 +4188,18 @@ impl McpPool {
                 allowed_callers: Some(vec!["direct".to_string()]),
                 defer_loading: Some(false),
                 input_examples: None,
-                strict: None,
+                // Real MCP tools opt into the provider-independent relaxed
+                // lane for the same reason `McpToolAdapter` does (round-18
+                // review P1): the supplying server owns this schema, so it
+                // cannot be guaranteed inside the strict subset and must not
+                // drop the whole tool when it carries bounds or dependent
+                // keywords. This catalog is the engine-side parallel of the
+                // registry adapter path, so both must declare the same
+                // strictness or the same server tool drops on one lane and
+                // ships on the other. The synthetic meta-tools below keep the
+                // default strict handling: their schemas are Codewhale-owned
+                // and already strict-representable.
+                strict: Some(false),
                 cache_control: None,
             });
         }

@@ -1901,9 +1901,18 @@ fn provider_owned_hand_pricing_at(
         ),
         // `k3` (Kimi Code membership) is deliberately absent: it is quota
         // billed and must never inherit the direct-platform kimi-k3 rate.
+        // The direct K3.1 spellings belong here for the same reason `kimi-k3`
+        // does: they own hand-written rows in `pricing_for_model_at`, so the
+        // provider-owned fallback must reach them or a direct K3.1 turn reports
+        // no dollar estimate. The membership `k3.1-pro` spellings stay absent.
         ApiProvider::Moonshot => matches!(
             model_lower.as_str(),
-            "kimi-k2.6" | "kimi-k2.7-code" | "kimi-k2.7-code-highspeed" | "kimi-k3"
+            "kimi-k2.6"
+                | "kimi-k2.7-code"
+                | "kimi-k2.7-code-highspeed"
+                | "kimi-k3"
+                | "kimi-k3.1-pro"
+                | "kimi-k3.1-pro-highspeed"
         ),
         ApiProvider::Minimax | ApiProvider::MinimaxAnthropic => matches!(
             model_lower.as_str(),

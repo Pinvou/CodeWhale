@@ -1805,7 +1805,9 @@ rejected by Moonshot's server (the vendor's OpenAPI document requires
 `function.parameters` to conform to MFJS without qualification); on the
 relaxed lane that rejection fails the whole request rather than dropping the
 tool. Only a built-in tool can declare
-it, through its implementation; it is not a TOML key. The opt-out is
+it, through its implementation; it is not a TOML key. MCP-supplied tools
+declare it implicitly: every MCP tool takes the relaxed lane, because the
+supplying server — not Codewhale — owns its schema. The opt-out is
 provider-independent: with `strict_tool_mode = true`, a `strict: false` tool
 is exempt from the strict pass on every provider, not only on Moonshot.
 Note one deliberate conflict: strict mode sends `tool_choice: "required"` on
@@ -1826,6 +1828,21 @@ discovery tool (`tool_search`) is itself dropped from every Moonshot request
 — its schema carries numeric `minimum`/`maximum` bounds the strict sanitizer
 rejects — so deferred tool discovery is unavailable on that route; each drop
 is warned per-tool in the UI.
+Moonshot tool calls carry two further per-request behaviors. A completed tool
+call executes only when its accumulated arguments parse as strict JSON and
+form a JSON object; an empty, malformed, or non-object payload is refused with
+a malformed-arguments error instead of running, while other providers keep the
+argument-repair ladder and accept non-object payloads. On every provider, an
+argument stream that ends without normal completion — a stream error, a
+rate-limit interruption, or cancellation — is refused the same way rather than
+executed. Tool names are rewritten for the Kimi wire: a digit-led name is
+advertised with a leading `_`, and a tool is dropped from that request with a
+warning when its final wire name does not match
+`^[a-zA-Z_][a-zA-Z0-9-_]{0,127}$`, when its minted name collides with another
+catalog tool, or when two tools would share one decoded identity. A response
+name this request did not advertise does not fail the turn; on Moonshot,
+however, a `_<digit>`-prefixed name that this request did not mint is not
+dispatched at all.
 See [PROVIDERS.md](PROVIDERS.md#moonshotkimi-chat-completions-tool-schemas)
 and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 

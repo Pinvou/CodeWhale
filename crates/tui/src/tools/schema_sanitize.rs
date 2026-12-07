@@ -551,9 +551,17 @@ pub fn sanitize_for_strict(schema: &mut Value) {
 /// the flattening pass's own.
 pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
     if !schema_within_structural_depth_limit(parameters) {
-        return parameters
+        let note = parameters
             .as_object()
             .and_then(root_composition_constraint_note);
+        // xAI accepts an object root or a root union whose branches are all
+        // object schemas; any other root composition 400s. Strip the shallow
+        // root composition on the shapes it rejects, exactly as the in-limit
+        // path reaches `sanitize_for_responses` for them.
+        if !root_union_is_all_object_branches(parameters) {
+            strip_root_composition_shallow(parameters);
+        }
+        return note;
     }
     if root_union_is_all_object_branches(parameters) && union_branches_keep_required(parameters) {
         // Decide on the EFFECTIVE post-normalization shape: the recursive
@@ -2081,9 +2089,14 @@ fn branch_required_would_be_pruned(branch: &Value) -> bool {
 /// meaningful `required` groups are dropped.
 pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
     if !schema_within_structural_depth_limit(schema) {
-        return schema
+        let note = schema
             .as_object()
             .and_then(root_composition_constraint_note);
+        // The recursive cleanup cannot run here, but the root composition
+        // strip this lane requires is shallow — apply it so an over-deep
+        // tool does not ship a shape the endpoint rejects outright.
+        strip_root_composition_shallow(schema);
+        return note;
     }
     let constraint_note = schema
         .as_object()
@@ -2193,6 +2206,15 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
                     .unwrap_or_else(|| root_composition_generic_note(key).to_string())
             })
             .collect();
+        // The endpoint rejects a root composition outright, so strip it on
+        // the over-depth path too — the merge is shallow, and the note above
+        // already reads the arms before they go.
+        if strip_root_composition_shallow(schema)
+            && let Some(obj) = schema.as_object_mut()
+            && !obj.contains_key("type")
+        {
+            obj.insert("type".into(), Value::String("object".to_string()));
+        }
         return (!notes.is_empty()).then(|| notes.join(" "));
     }
 
@@ -3025,6 +3047,33 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
     for (name, schema) in merged {
         properties.entry(name).or_insert(schema);
     }
+}
+
+/// Apply only the ROOT-level composition strip a provider requires, without
+/// recursing. Used on the over-depth path, where the recursive cleanup
+/// cannot run: shipping a root composition the endpoint rejects fails the
+/// WHOLE request, so an over-deep tool used to be the one shape that turned
+/// a per-tool problem into a request-fatal one while the returned note still
+/// claimed the keyword "was removed".
+///
+/// `merge_root_composition_properties` is shallow — it reads the root arms'
+/// own `properties` maps and clones those entries — so it is safe at any
+/// depth. Returns whether anything was stripped.
+fn strip_root_composition_shallow(schema: &mut Value) -> bool {
+    let Some(obj) = schema.as_object_mut() else {
+        return false;
+    };
+    if !["oneOf", "anyOf", "allOf"]
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return false;
+    }
+    merge_root_composition_properties(obj);
+    obj.remove("oneOf");
+    obj.remove("anyOf");
+    obj.remove("allOf");
+    true
 }
 
 fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> {
@@ -9547,6 +9596,8 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
         }
         let document = parameters.clone();
         let mut inlined_bytes = 0usize;
+        let mut inlined_sizes: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for path in candidates {
             let Some(node) = parameters.pointer_mut(&path) else {
                 continue;
@@ -9560,9 +9611,14 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
             let Some(resolved) = resolve_inline_ref_target(&document, reference) else {
                 continue;
             };
-            let added = serde_json::to_vec(&resolved)
-                .map(|encoded| encoded.len())
-                .unwrap_or(usize::MAX);
+            // One serialized size per distinct reference per pass: many
+            // candidates commonly point at the same `$defs` entry, and
+            // re-serializing it per candidate was the quadratic hot path.
+            let added = *inlined_sizes.entry(reference.to_string()).or_insert_with(|| {
+                serde_json::to_vec(resolved)
+                    .map(|encoded| encoded.len())
+                    .unwrap_or(usize::MAX)
+            });
             if inlined_bytes.saturating_add(added) > MFJS_MAX_SCHEMA_BYTES {
                 continue;
             }
@@ -9671,7 +9727,17 @@ fn encode_pointer_segment(segment: &str) -> String {
 /// friendlier verdict; a slash-bearing `$defs` NAME still fails later at
 /// the validator's addressable-keys check (round-17 review records the
 /// asymmetry).
-fn resolve_inline_ref_target(document: &Value, reference: &str) -> Option<Value> {
+/// Resolve a `#/$defs/...` reference (following a chain of single-key
+/// `$ref` targets) to a BORROWED node of `document`.
+///
+/// The inlining pass used to receive an owned clone and then serialize it to
+/// measure the byte cost, so every candidate paid a full deep clone plus a
+/// full serialization BEFORE the budget check could reject it. With many
+/// references pointing at one large `$defs` entry that is O(refs ×
+/// target_size) work — quadratic in document size — for a result the budget
+/// then discards. Borrowing keeps the measurement free of the clone and lets
+/// the caller cache one serialized size per distinct reference.
+fn resolve_inline_ref_target<'a>(document: &'a Value, reference: &str) -> Option<&'a Value> {
     let mut visited = HashSet::new();
     let mut reference = reference;
     loop {
@@ -9688,7 +9754,7 @@ fn resolve_inline_ref_target(document: &Value, reference: &str) -> Option<Value>
                 // A target that itself carries instance data beside its own
                 // content is fine — the exactness guard at the call site
                 // handles collisions.
-                return Some(target.clone());
+                return Some(target);
             }
             Some(next) => {
                 if target_obj.len() != 1 {
@@ -10081,6 +10147,18 @@ fn fold_typed_parent_union(obj: &mut Map<String, Value>) -> Option<()> {
         .collect();
     let parent_excludes_null = schema_provably_excludes_null(obj);
     let branches = obj.get("anyOf")?.as_array()?.clone();
+    // The fold merges the parent constraints into every surviving branch, so
+    // its real cost is branches × merge work. `merge_schema_intersection`
+    // starts a fresh work counter per call, which let a 500-branch union
+    // spend 500 × `MFJS_MAX_MERGE_WORK` with no ceiling of its own — only the
+    // document byte budget bounded it, and each branch also deep-cloned the
+    // parent constraints uncharged. Cap the branch count exactly as the enum
+    // distribution does, and charge ONE shared counter across all branches so
+    // the cap means what it says. Declining keeps the old fail-closed verdict.
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return None;
+    }
+    let mut fold_merge_work = 0usize;
     let mut kept: Vec<Value> = Vec::with_capacity(branches.len());
     for branch in branches {
         let Some(branch_obj) = branch.as_object() else {
@@ -10112,7 +10190,11 @@ fn fold_typed_parent_union(obj: &mut Map<String, Value>) -> Option<()> {
             }
             _ => {}
         }
-        let mut merged = merge_schema_intersection(parent_constraints.clone(), branch_obj)?;
+        let mut merged = merge_schema_intersection_bounded(
+            parent_constraints.clone(),
+            branch_obj,
+            &mut fold_merge_work,
+        )?;
         if !merged.contains_key("type") {
             merged.insert("type".to_string(), Value::String("object".to_string()));
         }
@@ -10547,6 +10629,9 @@ fn distribute_enum_across_branches(
             .into_iter()
             .map(|index| values[index].clone())
             .collect();
+        // Whether the admitted subset carries null decides which
+        // null-admission markers the written branch may keep (see below).
+        let subset_admits_null = subset_values.iter().any(Value::is_null);
         // A branch that admits by being type-less gains the members'
         // MFJS type, mirroring the `const` inference: an untyped
         // arm carrying only `enum` would fail `MissingType` although the
@@ -10563,6 +10648,38 @@ fn distribute_enum_across_branches(
             branch_obj.insert("enum".to_string(), Value::Array(subset_values));
             if let Some(schema_type) = inferred_type {
                 branch_obj.insert("type".to_string(), Value::String(schema_type.to_string()));
+            }
+        }
+        // The written `enum` pins this branch to exactly its admitted
+        // subset, but a null-admission marker that survives the pin is
+        // re-expanded by the child normalize pass into a bare
+        // `{type:"null"}` arm that the pin does not constrain:
+        // `{anyOf:[{type:"string",nullable:true},{type:"integer"}],
+        // enum:["a",1]}` shipped as
+        // `{anyOf:[{anyOf:[{type:"string",enum:["a"]},{type:"null"}]},
+        // {type:"integer",enum:[1]}]}`, re-admitting the null the node
+        // enum forbade — a silent widening past a green validator. The
+        // subset is the exact intersection, so a marker the subset does
+        // not admit is dropped here: `nullable: true`, and a `null` member
+        // of an array-form `type`. A subset that does admit null keeps
+        // both; a type array left with no member has no exact writable
+        // form, so the whole distribution declines (fail closed).
+        if !subset_admits_null {
+            if branch_obj.get("nullable") == Some(&Value::Bool(true)) {
+                branch_obj.remove("nullable");
+            }
+            if let Some(Value::Array(members)) = branch_obj.get("type") {
+                let retained: Vec<Value> = members
+                    .iter()
+                    .filter(|member| member.as_str() != Some("null"))
+                    .cloned()
+                    .collect();
+                if retained.is_empty() {
+                    return Ok(false);
+                }
+                if retained.len() != members.len() {
+                    branch_obj.insert("type".to_string(), Value::Array(retained));
+                }
             }
         }
         kept.push(Value::Object(branch_obj));
