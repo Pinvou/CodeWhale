@@ -14151,15 +14151,25 @@ mod doctor_endpoint_tests {
         // The route gate requires canonical `/beta` membership, so a custom
         // endpoint never ships `function.strict` — the same verdict the engine
         // and child sub-agent surfaces reach through `strict_tool_mode_for_route`.
-        assert_eq!(
-            status.function_strict_sent,
-            crate::config::strict_tool_mode_for_route(
-                true,
-                config.api_provider(),
-                &config.deepseek_base_url()
-            )
-        );
         assert!(!status.function_strict_sent);
+        // Pin the predicate itself rather than re-deriving the doctor's own
+        // call: the doctor invokes it with exactly this route, so comparing
+        // the two would be a tautology. These neighbouring cases discriminate.
+        assert!(!crate::config::strict_tool_mode_for_route(
+            true,
+            config.api_provider(),
+            "https://llm.example.com/v1"
+        ));
+        assert!(!crate::config::strict_tool_mode_for_route(
+            true,
+            crate::config::ApiProvider::Openai,
+            "https://api.deepseek.com/beta"
+        ));
+        assert!(crate::config::strict_tool_mode_for_route(
+            true,
+            crate::config::ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta"
+        ));
         // Nothing strips a flag on a custom endpoint: the pipeline simply
         // does not act on the route. The message must not claim a removal.
         assert!(status.message.contains("custom endpoint"));
@@ -14189,17 +14199,6 @@ mod doctor_endpoint_tests {
             assert!(status.enabled, "{base_url}");
             assert_eq!(status.status, "ready", "{base_url}");
             assert!(status.function_strict_sent, "{base_url}");
-            // The Beta arm answers through the route gate, so the report and the
-            // predicate the engine uses cannot disagree.
-            assert_eq!(
-                status.function_strict_sent,
-                crate::config::strict_tool_mode_for_route(
-                    true,
-                    config.api_provider(),
-                    &config.deepseek_base_url()
-                ),
-                "{base_url}"
-            );
             assert!(status.message.contains("beta endpoint"), "{base_url}");
             assert!(status.recommended_base_url.is_none(), "{base_url}");
             assert_eq!(
@@ -14243,15 +14242,6 @@ mod doctor_endpoint_tests {
             assert!(status.enabled, "{base_url}");
             assert_eq!(status.status, "route_not_eligible", "{base_url}");
             assert!(!status.function_strict_sent, "{base_url}");
-            assert_eq!(
-                status.function_strict_sent,
-                crate::config::strict_tool_mode_for_route(
-                    true,
-                    config.api_provider(),
-                    &config.deepseek_base_url()
-                ),
-                "{base_url}"
-            );
             // Nothing strips a flag on this route: the pipeline simply does
             // not act. The message must not claim a removal.
             assert!(status.message.contains("not applied"), "{base_url}");
