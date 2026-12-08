@@ -4706,18 +4706,15 @@ pub(super) fn tool_to_chat_for_base_url(tool: &Tool, base_url: &str) -> Value {
 }
 
 fn deepseek_base_url_supports_strict_tools(base_url: &str) -> bool {
-    // The canonical URL sets are shared with the beta routing (and the
-    // stack's doctor layer will classify from the same constants once its
-    // PR wires it: `config::DEEPSEEK_CANONICAL_*`), so the strip set
-    // cannot drift from the surfaces that report on it. Only the beta
-    // endpoints document strict mode, so the strip fires on canonical
-    // non-beta URLs only. Official paths outside the canonical sets keep
-    // the flag the route gate set, and the doctor reports the flag as sent
-    // on such routes (its out-of-canonical verdict).
-    let trimmed = base_url.trim_end_matches('/').to_ascii_lowercase();
-    let is_beta = crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&trimmed.as_str());
-    let is_canonical_deepseek =
-        is_beta || crate::config::DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&trimmed.as_str());
+    // Both canonical halves come from the config crate, as does the doctor's
+    // classifier (`known_deepseek_base_url_kind`) and the beta routing, so the
+    // strip set cannot drift from the surfaces that report on it. Only the
+    // beta endpoints document strict mode, so the strip fires on canonical
+    // non-beta URLs only. Official paths outside the canonical sets keep the
+    // flag the route gate set, and the doctor reports the flag as sent on such
+    // routes (its out-of-canonical verdict).
+    let is_beta = crate::config::deepseek_base_url_is_canonical_beta(base_url);
+    let is_canonical_deepseek = crate::config::deepseek_base_url_is_canonical(base_url);
     !is_canonical_deepseek || is_beta
 }
 

@@ -4893,6 +4893,30 @@ pub fn deepseek_base_url_is_canonical_beta(base_url: &str) -> bool {
         .any(|url| url.eq_ignore_ascii_case(trimmed))
 }
 
+/// Whether `base_url` is one of the canonical DeepSeek non-beta chat
+/// endpoints — the routes whose wire strips `function.strict`. Same
+/// normalization as [`deepseek_base_url_is_canonical_beta`], so a consumer
+/// needing both halves asks the config crate for each instead of re-listing
+/// the URLs.
+#[must_use]
+pub fn deepseek_base_url_is_canonical_non_beta(base_url: &str) -> bool {
+    let trimmed = base_url.trim_end_matches('/');
+    DEEPSEEK_CANONICAL_NON_BETA_URLS
+        .iter()
+        .any(|url| url.eq_ignore_ascii_case(trimmed))
+}
+
+/// Whether `base_url` is any canonical DeepSeek endpoint, beta or not — the
+/// union both canonical lists cover. This is the same set
+/// [`provider_base_url_is_official`]'s DeepSeek arm consumes, so a consumer
+/// that needs "canonical DeepSeek" rather than one half of it cannot drift
+/// from officialness by hand-listing URLs.
+#[must_use]
+pub fn deepseek_base_url_is_canonical(base_url: &str) -> bool {
+    deepseek_base_url_is_canonical_beta(base_url)
+        || deepseek_base_url_is_canonical_non_beta(base_url)
+}
+
 /// Whether `base_url` belongs to the provider's official endpoint family.
 ///
 /// Some providers publish multiple stable paths for the same credential and
