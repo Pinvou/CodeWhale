@@ -9503,6 +9503,9 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         }
         joined
     };
+    // Round 45: set only when a SOUND joint scan actually admitted a
+    // witness for the bounded window; the end-of-function guard reads it.
+    let mut sound_scan_admitted = false;
     if !multiples.is_empty()
         && let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) = (
             joint_edge(
@@ -9546,8 +9549,36 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                     && upper
                         .checked_sub(lower)
                         .is_some_and(|span| span < WINDOW_SCAN_SPAN)
-                    && window_admits_all_wire_multiples(lower, upper, &multiples) == Some(false)
                 {
+                    match window_admits_all_wire_multiples(lower, upper, &multiples) {
+                        Some(false) => return true,
+                        Some(true) => sound_scan_admitted = true,
+                        None => {}
+                    }
+                }
+                // Round 45 (fresh review, live-proven): an UNSOUND scan on a
+                // BOUNDED joint window must not certify the pair. `multipleOf`
+                // is a lattice, not an interval, so the bounds-only crossing
+                // arms below cannot see the emptiness the lattice causes —
+                // and they are exactly what control reaches when the scan is
+                // skipped. Live witnesses (each shipped `strict: true` on a
+                // language admitting nothing):
+                //   [1,1.4] with multipleOf 0.5 vs 0.3  -> no common multiple
+                //   [1,1.2] with multipleOf 0.7          -> no multiple at all
+                //   [1,2]   with multipleOf 0.7 vs 3     -> no multiple of 3
+                //   the exclusive-bound spelling of the first
+                // The old comment called this an abstention, but the
+                // abstention direction was CERTIFY SATISFIABLE — the one
+                // direction that ships a callable-by-nothing tool. A bounded
+                // window with a multipleOf in play and no sound scan is
+                // undecidable here, so it takes the module's unjudgeable
+                // direction and refuses.
+                //
+                // Unbounded windows are untouched: a positive finite
+                // `multipleOf` has infinitely many multiples inside any
+                // half-open window, so a witness always exists there and no
+                // refusal is warranted.
+                if !integer_scan_sound {
                     return true;
                 }
             }
@@ -9559,11 +9590,42 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         }
     }
 
+    // Round 45 (fresh review, live-proven): a multipleOf in play with no
+    // SOUND scan that admitted a witness cannot certify the pair. `multipleOf`
+    // is a lattice, not an interval, so the bounds-only crossing arms below
+    // cannot see the emptiness the lattice causes — and they are what control
+    // reaches when the joint scan never ran (a FRACTIONAL edge leaves
+    // `joint_edge` without an exact value, so the arm above is skipped
+    // entirely) or ran undecidably. Live witnesses that shipped
+    // `strict: true` on a language admitting nothing:
+    //   [1,1.4] multipleOf 0.5 vs 0.3   -> no common multiple
+    //   [1,1.2] multipleOf 0.7          -> no multiple at all
+    //   [1,2]   multipleOf 0.7 vs 3      -> no multiple of 3
+    //   the exclusive-bound spelling of the first
+    // The old comment called this an abstention, but the abstention direction
+    // was CERTIFY SATISFIABLE — the one direction that ships a
+    // callable-by-nothing tool. A BOUNDED window takes the module's
+    // unjudgeable direction and refuses; an unbounded one is untouched,
+    // because a positive finite multipleOf has infinitely many multiples
+    // inside any half-open window, so a witness always exists there.
+    let undecidable_bounded_multiple = |a: &Map<String, Value>, b: &Map<String, Value>| {
+        if multiples.is_empty() || sound_scan_admitted {
+            return false;
+        }
+        let has_lower = ["minimum", "exclusiveMinimum"]
+            .iter()
+            .any(|key| a.contains_key(*key) || b.contains_key(*key));
+        let has_upper = ["maximum", "exclusiveMaximum"]
+            .iter()
+            .any(|key| a.contains_key(*key) || b.contains_key(*key));
+        has_lower && has_upper
+    };
+
     let (Some(a_lower), Some(b_upper)) = (
         edge(a, "minimum", "exclusiveMinimum", i128::max, f64::max),
         edge(b, "maximum", "exclusiveMaximum", i128::min, f64::min),
     ) else {
-        return false;
+        return undecidable_bounded_multiple(a, b);
     };
     if let (Some(lower), Some(upper)) = (a_lower.exact, b_upper.exact) {
         return lower > upper || (lower == upper && !(a_lower.inclusive && b_upper.inclusive));
@@ -9583,7 +9645,7 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
     {
         return true;
     }
-    false
+    undecidable_bounded_multiple(a, b)
 }
 
 /// Whether an `anyOf` branch is a schema the strict documents describe: a
@@ -30093,5 +30155,138 @@ mod strict_fixwave_r44_defs {
         let all = prepare_tools_for_strict_mode(&mut tools);
         assert!(!all, "a conflicting alias pair must fail closed");
         assert!(tools[0].strict.is_none());
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r45_multiples {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    /// A union node whose own property `p` and its single branch's
+    /// property `p` must be satisfied JOINTLY (union semantics: node
+    /// keywords AND some branch).
+    fn joint_pair(node_p: Value, branch_p: Value) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "type": "object",
+                    "properties": {"p": node_p},
+                    "required": ["p"],
+                    "additionalProperties": false,
+                    "anyOf": [{
+                        "type": "object",
+                        "properties": {"p": branch_p},
+                        "required": ["p"],
+                        "additionalProperties": false
+                    }]
+                }
+            },
+            "required": ["u"],
+            "additionalProperties": false
+        })
+    }
+
+    #[test]
+    fn a_fractional_multiple_of_pair_cannot_certify_an_empty_window() {
+        // Round 45 (fresh review, live-proven): the joint multipleOf scan is
+        // gated on integer soundness; when it is skipped the bounds-only
+        // crossing arms certified the pair, and `multipleOf` is a lattice,
+        // not an interval, so the lattice's emptiness was invisible.
+        // Every shape below admits NO common instance and must fail closed.
+        let empty_cases = [
+            // multiples of 0.5 in [1,1.4] = {1.0}; of 0.3 = {1.2}; disjoint
+            (
+                json!({"type":"number","minimum":1,"maximum":1.4,"multipleOf":0.5}),
+                json!({"type":"number","minimum":1,"maximum":1.4,"multipleOf":0.3}),
+            ),
+            // multiples of 0.7 in [1,1.2]: none at all
+            (
+                json!({"type":"number","minimum":1,"maximum":1.2,"multipleOf":0.7}),
+                json!({"type":"number","minimum":1,"maximum":1.2}),
+            ),
+            // multiples of 3 in [1,2]: none
+            (
+                json!({"type":"number","minimum":1,"maximum":2,"multipleOf":0.7}),
+                json!({"type":"number","minimum":1,"maximum":2,"multipleOf":3}),
+            ),
+            // the exclusive-bound spelling of the first case
+            (
+                json!({"type":"number","exclusiveMinimum":1,"maximum":1.4,"multipleOf":0.5}),
+                json!({"type":"number","exclusiveMinimum":1,"maximum":1.4,"multipleOf":0.3}),
+            ),
+        ];
+        for (node_p, branch_p) in empty_cases {
+            let (all, strict) = verdict(joint_pair(node_p.clone(), branch_p.clone()));
+            assert!(
+                !all && strict.is_none(),
+                "an empty fractional-multipleOf pair must fail closed: node={node_p} branch={branch_p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_satisfiable_fractional_multiple_of_pair_still_refuses_rather_than_guessing() {
+        // The same arm refuses a genuinely satisfiable fractional pair —
+        // the disclosed availability cost. The judge cannot decide a
+        // real-valued lattice exactly here, and certifying is the one
+        // direction that ships a callable-by-nothing tool.
+        let (all, strict) = verdict(joint_pair(
+            json!({"type":"number","minimum":1,"maximum":2,"multipleOf":0.5}),
+            json!({"type":"number","minimum":1,"maximum":2,"multipleOf":0.1}),
+        ));
+        assert!(
+            !all && strict.is_none(),
+            "an undecidable fractional lattice refuses"
+        );
+    }
+
+    #[test]
+    fn an_integral_multiple_of_pair_keeps_its_exact_scan() {
+        // Keep side: the sound integer scan still decides, and a satisfiable
+        // integral pair keeps strict.
+        let (all, strict) = verdict(joint_pair(
+            json!({"type":"integer","minimum":1,"maximum":20,"multipleOf":5}),
+            json!({"type":"integer","minimum":1,"maximum":20,"multipleOf":3}),
+        ));
+        assert!(
+            all && strict == Some(true),
+            "a satisfiable integral pair keeps strict (15 is a common multiple)"
+        );
+    }
+
+    #[test]
+    fn an_unbounded_window_with_a_multiple_of_keeps_strict() {
+        // Keep side: a positive finite multipleOf has infinitely many
+        // multiples inside any half-open window, so no refusal is warranted
+        // when the joint window is unbounded.
+        let (all, strict) = verdict(joint_pair(
+            json!({"type":"number","minimum":1,"multipleOf":0.5}),
+            json!({"type":"number","minimum":1,"multipleOf":0.3}),
+        ));
+        assert!(
+            all && strict == Some(true),
+            "an unbounded window with a multipleOf keeps strict"
+        );
     }
 }
