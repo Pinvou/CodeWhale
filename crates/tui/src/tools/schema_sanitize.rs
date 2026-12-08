@@ -3646,6 +3646,13 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     if has_unsatisfiable_bare_numeric_window(&normalized) {
         return None;
     }
+    // Round 44: the string twin of the numeric window above — a pin-free
+    // `pattern` was judged nowhere, so a wire-SyntaxError spelling (or one
+    // beside a documented `format`) shipped `strict: true` on a language
+    // the endpoint rejects.
+    if has_unsatisfiable_bare_string_domain(&normalized) {
+        return None;
+    }
     removed_optionals.sort();
     removed_optionals.dedup();
     Some((normalized, removed_optionals, widened_consts, narrowed_maps))
@@ -8786,6 +8793,138 @@ fn numeric_bounds_contradiction(obj: &Map<String, Value>) -> bool {
 /// judgment (the pass answers false — the pre-fix behavior — rather than
 /// guessing). Windows are closed bounds for the scan; a span past
 /// `WINDOW_SCAN_SPAN` abstains, keeping the loop finite and tiny.
+/// Round 44 (fresh review, live-proven): the STRING twin of
+/// `has_unsatisfiable_bare_numeric_window`.
+///
+/// A pin-free node's `pattern` was never screened. The whole drift-screen
+/// pipeline lives in [`compiled_documented_pattern`], whose every call site is
+/// a PINNED-value judge path (the node `enum`/`const` arms, the pair/chase/
+/// branch arms, and the property leaves). A node carrying `pattern` and no
+/// `enum`/`const` never calls it, so a wire-`SyntaxError` spelling shipped
+/// `strict: true` on a pattern the endpoint cannot compile — every call
+/// rejected. Round 33 closed exactly this shape for the NUMERIC domain
+/// ("a pin-free node's numeric window is judged nowhere") and left the string
+/// twin open; the round-43 guard in [`value_satisfies_string_constraints`]
+/// refuses a PINNED member beside an unjudgeable pattern, which is the same
+/// rule one path over.
+///
+/// Two arms, both fail-closed:
+///
+/// * a present-but-unjudgeable `pattern` (a drift screen, an over-cap source,
+///   or a drained compile budget) refuses — the direction round 43 already
+///   takes for the pinned member;
+/// * a `pattern` beside a DOCUMENTED `format` refuses: the pair's
+///   satisfiability is undecidable with the available oracle (`^a$ ∧ uuid`
+///   is empty, `.* ∧ uuid` is not), so the module's unjudgeable direction
+///   applies. The availability cost is accepted deliberately and disclosed —
+///   the alternative certifies an empty language and 400s every call.
+///
+/// Only nodes whose `pattern` actually SHIPS are judged: the enforce pass
+/// strips `pattern` off every non-string-typed node, so those abstain.
+fn has_unsatisfiable_bare_string_domain(schema: &Value) -> bool {
+    /// Schema-valued positions, walked as schemas. `enum`/`const`/`default`/
+    /// `examples`/`example` are instance data and are deliberately absent.
+    const SCHEMA_KEYS: &[&str] = &[
+        "items",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "contentSchema",
+    ];
+    const SCHEMA_ARRAY_KEYS: &[&str] = &["prefixItems", "allOf", "anyOf", "oneOf"];
+    const SCHEMA_MAP_KEYS: &[&str] = &[
+        "properties",
+        "patternProperties",
+        "$defs",
+        "$def",
+        "definitions",
+        "dependentSchemas",
+    ];
+
+    fn node_refuses(obj: &Map<String, Value>) -> bool {
+        // The enforce pass removes `pattern` from every node that does not
+        // declare `string`, so only a string-declaring (or untyped) node
+        // ships the constraint.
+        let declares_string = match obj.get("type") {
+            Some(Value::String(spelling)) => spelling == "string",
+            Some(Value::Array(spellings)) => spellings
+                .iter()
+                .any(|spelling| spelling.as_str() == Some("string")),
+            None => true,
+            Some(_) => false,
+        };
+        if !declares_string || !obj.get("pattern").is_some_and(Value::is_string) {
+            return false;
+        }
+        // Arm 1 — a present-but-unjudgeable pattern. `compiled_documented_pattern`
+        // returns `None` only for an unjudgeable source here: the node is known
+        // to carry a string `pattern`.
+        if compiled_documented_pattern(obj).is_none() {
+            return true;
+        }
+        // Arm 2 — a judged pattern beside a documented (binding) format.
+        // The strip pass keeps exactly these five spellings; every other
+        // `format` value is removed before the gate, so it cannot bind.
+        obj.get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|format| {
+                matches!(
+                    format,
+                    "email" | "hostname" | "ipv4" | "ipv6" | "uuid"
+                )
+            })
+    }
+
+    fn walk(schema: &Value) -> bool {
+        let Some(obj) = schema.as_object() else {
+            return schema
+                .as_array()
+                .is_some_and(|values| values.iter().any(walk));
+        };
+        if node_refuses(obj) {
+            return true;
+        }
+        for key in SCHEMA_KEYS {
+            if let Some(child) = obj.get(*key)
+                && walk(child)
+            {
+                return true;
+            }
+        }
+        for key in SCHEMA_ARRAY_KEYS {
+            if let Some(children) = obj.get(*key).and_then(Value::as_array)
+                && children.iter().any(walk)
+            {
+                return true;
+            }
+        }
+        for key in SCHEMA_MAP_KEYS {
+            if let Some(children) = obj.get(*key).and_then(Value::as_object)
+                && children.values().any(walk)
+            {
+                return true;
+            }
+        }
+        // A schema-form `dependencies` value is a schema; the name-table form
+        // is an array of names and is skipped by the array arm's `walk`.
+        if let Some(table) = obj.get("dependencies").and_then(Value::as_object)
+            && table.values().any(walk)
+        {
+            return true;
+        }
+        false
+    }
+
+    walk(schema)
+}
+
 fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
     // The first integer INSIDE the window at the lower edge, across both
     // spellings (the stricter/larger of the pair when both bind). An
@@ -25021,7 +25160,7 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            !all && strict == None,
+            !all && strict.is_none(),
             "round 43: the screened pattern beside a pinned member fails closed"
         );
     }
@@ -25065,7 +25204,7 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            !all && strict == None,
+            !all && strict.is_none(),
             "round 43: the unjudgeable pattern beside a pinned member fails closed"
         );
     }
@@ -25114,7 +25253,7 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            !all && strict == None,
+            !all && strict.is_none(),
             "round 43: the screened pattern beside a pinned member fails closed"
         );
     }
@@ -29584,3 +29723,145 @@ mod strict_fixwave_r43_coverage {
         );
     }
 }
+#[cfg(test)]
+mod strict_fixwave_r44 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![probe_tool("probe", schema)];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    /// A required string leaf carrying `pattern` and NO enum/const.
+    fn free_leaf(pattern: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"p": {"type": "string", "pattern": pattern}},
+            "required": ["p"],
+            "additionalProperties": false
+        })
+    }
+
+    #[test]
+    fn a_pin_free_pattern_is_screened_like_a_pinned_one() {
+        // Round 44 (fresh review, live-proven): the drift screens live in
+        // `compiled_documented_pattern`, whose every call site is a PINNED
+        // judge path, so a pattern-only leaf shipped `strict: true` on
+        // spellings the wire cannot compile. Each spelling below is a wire
+        // SyntaxError or a Rust-only construct; the pinned twin already
+        // refused them, the free leaf must refuse them too.
+        for pattern in [
+            "(?i)a",
+            "(?P<n>a)",
+            "[[:alpha:]]",
+            "a**",
+            "^*",
+            "[a&&b]",
+            "\\<id",
+            "\\Aa",
+            "a{1, 2}",
+            "\\p{L}",
+            "\\d",
+            "\\b",
+            "(?<=a)x",
+            "a{,3}",
+            "\\1",
+            "(?=a)",
+        ] {
+            let (all, strict) = verdict(free_leaf(pattern));
+            assert!(
+                !all && strict.is_none(),
+                "the screened pin-free pattern must fail closed: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_judgeable_pin_free_pattern_keeps_strict() {
+        // Keep side: the screening must not cost a legal pattern its strict.
+        // NB: `\\d` is NOT a legal keep-side spelling — Rust reads it as a
+        // Unicode-wide class where ECMA reads ASCII-only, so the drift screen
+        // abstains it. The ASCII class below is the wire-identical spelling.
+        for pattern in ["^a", "^[a-z]+$", "[0-9]{3}-[0-9]{4}", "a{1,3}"] {
+            let (all, strict) = verdict(free_leaf(pattern));
+            assert!(
+                all && strict == Some(true),
+                "a judgeable pin-free pattern keeps strict: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_beside_a_documented_format_fails_closed() {
+        // Round 44: `^a$ ∧ uuid` is empty and `.* ∧ uuid` is not — the
+        // pair is undecidable with the available oracle, so it refuses
+        // rather than certify an empty language.
+        for (format, pattern) in [
+            ("uuid", "^a$"),
+            ("ipv4", "^a$"),
+            ("hostname", "^a b$"),
+            ("uuid", "^[0-9a-f]{8}$"),
+            ("email", "^not-an-email$"),
+        ] {
+            let (all, strict) = verdict(json!({
+                "type": "object",
+                "properties": {
+                    "p": {"type": "string", "format": format, "pattern": pattern}
+                },
+                "required": ["p"],
+                "additionalProperties": false
+            }));
+            assert!(
+                !all && strict.is_none(),
+                "pattern beside documented format {format} must fail closed: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_beside_an_undocumented_format_still_ships() {
+        // Keep side: the strip pass removes every format outside the
+        // documented five, so such a node ships no format constraint and
+        // the pattern alone is judged.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {
+                "p": {"type": "string", "format": "date-time", "pattern": "^a"}
+            },
+            "required": ["p"],
+            "additionalProperties": false
+        }));
+        assert!(all && strict == Some(true));
+    }
+
+    #[test]
+    fn a_pattern_on_a_non_string_node_is_not_judged() {
+        // Keep side: the enforce pass strips `pattern` off every
+        // non-string-typed node, so the arm must abstain there rather than
+        // refuse a schema that ships no pattern at all.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"p": {"type": "integer", "pattern": "(?i)a"}},
+            "required": ["p"],
+            "additionalProperties": false
+        }));
+        assert!(all && strict == Some(true));
+    }
+}
+
