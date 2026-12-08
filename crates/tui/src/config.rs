@@ -1008,11 +1008,13 @@ pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) 
     url_is_official_deepseek_host(base_url)
 }
 
-// The canonical official DeepSeek URL sets live in the config crate as the
-// single source (`codewhale_config::DEEPSEEK_CANONICAL_*`): the official
-// matcher there consumes the same lists, so the two crates' copies of the
-// six-URL set cannot drift again (round 2 — the set existed in both crates
-// with no cross-pin).
+// The canonical DeepSeek URL sets live in the config crate as the single
+// source (`codewhale_config::DEEPSEEK_CANONICAL_*`), and the official
+// matcher there derives from the same lists, so the two crates' copies of
+// the six-URL set cannot drift again (round 2 — the set existed in both
+// crates with no cross-pin). Membership is about the wire: the legacy compat
+// host is canonical here and non-official for the config crate's
+// model-namespace and credential axes.
 pub(crate) use codewhale_config::{DEEPSEEK_CANONICAL_BETA_URLS, DEEPSEEK_CANONICAL_NON_BETA_URLS};
 
 /// Whether the URL sits on an official DeepSeek host: the scheme-and-host
