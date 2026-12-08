@@ -1446,11 +1446,18 @@ pub(super) fn convert_messages_to_responses_input(
     if dropped_chains > 0 {
         // One summary per request instead of one line per affected message:
         // stale history re-fires the condition on every subsequent request
-        // until compaction retires the turns, and per-message warns would
-        // spam verbose logs for a single root cause.
-        logging::warn(format!(
-            "Responses replay dropped {dropped_chains} assistant tool chain(s) with unavailable reasoning or unsupported output layout; their tool calls and outputs are omitted to keep the request valid"
-        ));
+        // until compaction retires the turns. The default TUI log and the
+        // explicit verbose output should each get at most one summary.
+        if logging::is_verbose() {
+            logging::warn(format!(
+                "Responses replay dropped {dropped_chains} assistant tool chain(s) with unavailable reasoning or unsupported output layout; their tool calls and outputs are omitted to keep the request valid"
+            ));
+        } else {
+            tracing::warn!(
+                dropped_chains,
+                "Responses replay omitted historical tool calls and outputs because their reasoning or output layout could not be replayed"
+            );
+        }
     }
 
     if !is_deepseek {

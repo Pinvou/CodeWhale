@@ -279,8 +279,11 @@ same account. With OpenCode Zen, its default per-process session header changes
 when the process restarts. Sessions created before this binding was added
 remain readable.
 An earlier tool turn that depended on opaque reasoning may need to be started
-again. On Responses routes that request encrypted reasoning, native tools
-require a replay scope and any required reasoning must verify before dispatch. Plain text
+again. By default the terminal UI records the count and a generic explanation
+when preparing a request that omits tool chains. Run `codewhale doctor` to find
+the runtime log directory.
+On Responses routes that request encrypted reasoning, native tools require a
+replay scope and any required reasoning must verify before dispatch. Plain text
 replies can still complete. The session stores an individual keyed proof for
 each captured item. See [Model HTTP policy](MODEL_HTTP_POLICY.md) for the local
 replay trust boundary.
