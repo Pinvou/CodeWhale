@@ -32383,3 +32383,377 @@ mod strict_fixwave_r48_collapse {
         );
     }
 }
+
+#[cfg(test)]
+mod strict_fixwave_r48_covxai {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn strict_of(schema: Value) -> Option<bool> {
+        let mut tools = vec![probe_tool("probe", schema)];
+        prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    // ---- Finding 1: the one-lattice + two-interval trio -------------------
+
+    #[test]
+    fn wrapper_witness_refuses_the_one_lattice_two_interval_trio() {
+        // The `unprovable_domains >= 2` screen does not fire: only `other`
+        // carries a domain (the `multipleOf` lattice), the alternative and
+        // the sibling carry bounds only. ONE lattice beside TWO intervals is
+        // still Helly number 3, so the pairwise fall-through checks all
+        // three PAIRS — each formed from the two sides
+        // `numeric_windows_cross` is given — and never the JOINT window.
+        // [1,20] admits 7, [15,30] admits 21, [15,20] is non-empty; the
+        // joint [15,20] admits no multiple of 7.
+        let w = json!({
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 30,
+            "anyOf": [{"type": "integer", "minimum": 1, "maximum": 20}]
+        });
+        let other = json!({"type": "integer", "multipleOf": 7});
+        let root = Value::Null;
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(
+            !schema_pair_satisfiable(&w, &other, &root, 0, &mut budget),
+            "a jointly-empty multipleOf trio must not witness satisfiable"
+        );
+    }
+
+    #[test]
+    fn wrapper_witness_keeps_a_trio_whose_joint_window_admits_a_multiple() {
+        // Keep-side: the SAME shape with a lattice the joint window does
+        // admit (15 and 20 are multiples of 5). The joint-window decision
+        // must not be a blanket refusal.
+        let w = json!({
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 30,
+            "anyOf": [{"type": "integer", "minimum": 1, "maximum": 20}]
+        });
+        let other = json!({"type": "integer", "multipleOf": 5});
+        let root = Value::Null;
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(
+            schema_pair_satisfiable(&w, &other, &root, 0, &mut budget),
+            "a trio whose joint window holds a common multiple stays satisfiable"
+        );
+    }
+
+    #[test]
+    fn coverage_arm_refuses_a_jointly_empty_multipleof_window() {
+        // The same trio reached through the coverage arm
+        // (`branch_properties_value_compatible`), where a certified
+        // covering branch ships the union `strict: true` callable by
+        // nothing.
+        let strict = strict_of(json!({
+            "type": "object",
+            "properties": {
+                "cfg": {
+                    "type": "object",
+                    "properties": {
+                        "n": {
+                            "type": "integer",
+                            "minimum": 15,
+                            "maximum": 30,
+                            "anyOf": [{"type": "integer", "minimum": 1, "maximum": 20}]
+                        }
+                    },
+                    "required": ["n"],
+                    "additionalProperties": false,
+                    "anyOf": [{
+                        "type": "object",
+                        "properties": {"n": {"type": "integer", "multipleOf": 7}},
+                        "required": ["n"],
+                        "additionalProperties": false
+                    }]
+                }
+            },
+            "required": ["cfg"],
+            "additionalProperties": false
+        }));
+        assert_ne!(
+            strict,
+            Some(true),
+            "a jointly-empty multipleOf window must never ship strict"
+        );
+    }
+
+    // ---- Finding 2: the sibling-branch `required` demand -----------------
+
+    #[test]
+    fn dead_oneof_drop_consults_a_sibling_branch_required() {
+        // Inside a nested composition branch the drop's demand guard reads
+        // only the object whose `properties` map is scanned (plus the ROOT
+        // compositions at depth 0), so a SIBLING branch's `required` is
+        // invisible: the name the sibling alternative still demands was
+        // deleted here, turning a valid exactly-one into a schema the
+        // provider rejects, with a note claiming a removal that did not
+        // happen.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "oneOf": [
+                        {"type": "object",
+                         "properties": {"p": {"oneOf": [{}, {"description": "legacy"}]}}},
+                        {"type": "object",
+                         "required": ["p"],
+                         "properties": {"p": {"type": "string"}}}
+                    ]
+                }
+            }
+        });
+        let _note = sanitize_for_xai_parameters(&mut schema);
+        let branch_one = &schema["properties"]["payload"]["oneOf"][0];
+        assert!(
+            branch_one["properties"].get("p").is_some(),
+            "a sibling branch still requires `p`: the dead-oneOf drop must not \
+             delete it from this branch (branch 1 became {branch_one})"
+        );
+    }
+
+    // ---- Finding 3: the per-node pair-proof work budget -------------------
+
+    #[test]
+    fn hostile_union_pair_proof_abstains_on_the_work_budget() {
+        // `XAI_DEFECT_PAIR_PROOF_CAP` counts PAIRS, not the work one proof
+        // pays: 141 branches (the 500 cap), 19,740 ordered pairs (the 20,000
+        // cap) and 60-member enums (the 256 cap) all pass while Arm 2
+        // re-invokes `pinned_value_set` per (pair x other-branch). The
+        // per-node work budget must drain and the scan must ABSTAIN
+        // (pass-through, the no-mutation answer) rather than route the union
+        // to the flattening fallback.
+        let branches: Vec<Value> = (0..141)
+            .map(|b| {
+                let members: Vec<Value> = (0..60).map(|m| json!(format!("b{b}m{m}"))).collect();
+                json!({
+                    "type": "object",
+                    "required": ["k"],
+                    "properties": {"k": {"enum": members}}
+                })
+            })
+            .collect();
+        let enclosing = serde_json::Map::new();
+        let started = std::time::Instant::now();
+        let verdict = unions_lack_pairwise_discrimination(&branches, &enclosing, "root");
+        let elapsed = started.elapsed();
+        assert!(
+            verdict.is_none(),
+            "an exhausted pair-proof scan must abstain, got {verdict:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "the pair-proof walk must stay bounded, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_small_discriminated_union_is_still_judged() {
+        // Keep-side for the work budget: a genuinely discriminated small
+        // union must still complete the every-pair proof and report no
+        // defect.
+        let branches: Vec<Value> = (0..3)
+            .map(|b| {
+                let members: Vec<Value> = (0..4).map(|m| json!(format!("b{b}m{m}"))).collect();
+                json!({
+                    "type": "object",
+                    "required": ["k"],
+                    "properties": {"k": {"enum": members}}
+                })
+            })
+            .collect();
+        let enclosing = serde_json::Map::new();
+        assert!(
+            unions_lack_pairwise_discrimination(&branches, &enclosing, "root").is_none(),
+            "a small discriminated union must not report a defect"
+        );
+    }
+
+    #[test]
+    fn pinned_value_set_skips_the_enum_only_self_scan() {
+        // The `const`-intersect-`enum` retain ran on the ENUM-ONLY case
+        // too, where `values` IS `allowed` — an N(N+1)/2 self-scan that is
+        // semantically a no-op.
+        let enum_only = json!({"enum": ["a", "b"]});
+        assert_eq!(
+            pinned_value_set(&enum_only),
+            Some(vec![json!("a"), json!("b")]),
+            "the enum-only set is its own allowed list"
+        );
+        // The co-present spelling the retain exists for still narrows.
+        let both = json!({"const": "a", "enum": ["a", "b"]});
+        assert_eq!(
+            pinned_value_set(&both),
+            Some(vec![json!("a")]),
+            "a co-present enum still narrows the const"
+        );
+        let disjoint = json!({"const": "z", "enum": ["a", "b"]});
+        assert_eq!(
+            pinned_value_set(&disjoint),
+            None,
+            "a const outside the enum admits nothing"
+        );
+    }
+
+    // ---- Finding 4: `example` (singular) in the strip list ---------------
+
+    #[test]
+    fn strip_annotation_keywords_removes_the_singular_example() {
+        let mut stripped = json!({
+            "oneOf": [
+                {"type": "string", "example": "a"},
+                {"type": "string", "example": "b"}
+            ]
+        });
+        strip_annotation_keywords(&mut stripped);
+        let branches = stripped["oneOf"].as_array().expect("branches");
+        assert_eq!(
+            branches[0], branches[1],
+            "branches differing only by `example` must be equal after stripping"
+        );
+    }
+
+    // ---- Finding 5: the note dedups and sorts ----------------------------
+
+    #[test]
+    fn xai_dead_oneof_note_dedups_and_sorts_dropped_names() {
+        // `dropped` accumulates one entry per drop SITE with no dedup, so a
+        // name dropped in two sibling branches rendered twice and inflated
+        // the "+N more" remainder.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "oneOf": [
+                        {"type": "object",
+                         "properties": {"p": {"oneOf": [{}, {"description": "legacy"}]}}},
+                        {"type": "object",
+                         "properties": {"p": {"oneOf": [{}, {"description": "other"}]}}}
+                    ]
+                }
+            }
+        });
+        let note = sanitize_for_xai_parameters(&mut schema)
+            .expect("the dead-oneOf drop must run on this shape");
+        assert_eq!(
+            note.matches("`p`").count(),
+            1,
+            "a name dropped at two sites must render once: {note}"
+        );
+        assert!(
+            !note.contains("more removed parameter"),
+            "the remainder must count the DEDUPED list: {note}"
+        );
+    }
+
+    // ---- Finding 6: the definition MAP is not a schema node ---------------
+
+    #[test]
+    fn dead_oneof_drop_walks_the_definition_map_values() {
+        // The descent passed the name->schema MAP itself into the schema
+        // recursion, so the definition NAMES were read as keywords and the
+        // definitions were never visited.
+        for spelling in ["$defs", "$def", "definitions"] {
+            let mut schema = json!({
+                "type": "object",
+                spelling: {
+                    "D": {
+                        "type": "object",
+                        "properties": {"p": {"oneOf": [{}, {"description": "legacy"}]}}
+                    }
+                }
+            });
+            let mut dropped = Vec::new();
+            xai_drop_dead_nested_oneofs(&mut schema, &mut dropped, 0, &[]);
+            assert!(
+                dropped.contains(&"p".to_string()),
+                "a dead union under `{spelling}` must be dropped, got {dropped:?}"
+            );
+        }
+    }
+
+    // ---- Finding 8: `NumericForcing::Unknown` is not "does not force" ---
+
+    #[test]
+    fn unknown_numeric_forcing_refuses_a_crossing_wrapper_window() {
+        // The wrapper's forcing is `Unknown` (the five-level `anyOf` chain
+        // exhausts the depth budget). `Unknown` used to read as "does not
+        // force" here, so the crossing judgment the skipped traversal would
+        // have paid was skipped and the pair was certified satisfiable.
+        let w = json!({
+            "minimum": 20,
+            "maximum": 30,
+            "anyOf": [{"anyOf": [{"anyOf": [{"anyOf": [{"anyOf": [{"type": "integer"}]}]}]}]}]
+        });
+        let other = json!({"minimum": 1, "maximum": 10});
+        let root = Value::Null;
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(
+            !schema_pair_satisfiable(&w, &other, &root, 0, &mut budget),
+            "an unknown forcing beside crossing windows must refuse"
+        );
+    }
+
+    #[test]
+    fn unknown_numeric_forcing_keeps_a_non_crossing_wrapper_window() {
+        // Keep-side: the same unknown forcing beside windows that do NOT
+        // cross keeps its verdict — the refusal is the crossing, not the
+        // unknown.
+        let w = json!({
+            "minimum": 20,
+            "maximum": 30,
+            "anyOf": [{"anyOf": [{"anyOf": [{"anyOf": [{"anyOf": [{"type": "integer"}]}]}]}]}]
+        });
+        let other = json!({"minimum": 25, "maximum": 40});
+        let root = Value::Null;
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(
+            schema_pair_satisfiable(&w, &other, &root, 0, &mut budget),
+            "an unknown forcing beside non-crossing windows stays satisfiable"
+        );
+    }
+
+    // ---- Finding 9: the aggregate witness work bound ---------------------
+
+    #[test]
+    fn witness_funnel_work_drains_the_shared_pair_budget() {
+        // `WITNESS_WORK_CAP` bounds ONE `wrapper_witness` call and the pair
+        // budget bounds the number of calls; nothing bounded their product.
+        // The funnel work this call paid is charged to the tool's pair
+        // budget, so an exhausted call leaves it drained and every later
+        // pair judgment in the tool takes the exhaustion arm (fail closed
+        // beside a judged constraint).
+        let members: Vec<Value> = (0..50).map(Value::from).collect();
+        let alternatives: Vec<Value> = (0..256).map(|_| json!({"enum": members.clone()})).collect();
+        let w = json!({"anyOf": alternatives, "minimum": 0, "maximum": 1000});
+        // A string side: every numeric member fails it, so the `.any` walk
+        // visits all 256 alternatives and pays the whole cap.
+        let other = json!({"type": "string"});
+        let root = Value::Null;
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        let _ = schema_pair_satisfiable(&w, &other, &root, 0, &mut budget);
+        assert_eq!(
+            budget, 0,
+            "the aggregate funnel work must drain the shared pair budget"
+        );
+    }
+}
