@@ -1104,14 +1104,15 @@ async fn strict_preview_prepares_with_auto_on_a_route_that_refuses_forced_choice
     // selecting through the shared route-aware gate — prepared with `auto`.
     // The preview now consults the same selector, so the manifest shows the
     // available body the live turn actually sends.
-    let entry = crate::config::ProviderConfig {
-        api_key: Some("sk-test-k26-preview".to_string()),
-        base_url: Some(crate::config::DEFAULT_MOONSHOT_BASE_URL.to_string()),
-        model: Some(crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string()),
-        ..crate::config::ProviderConfig::default()
+    let providers = crate::config::ProvidersConfig {
+        moonshot: crate::config::ProviderConfig {
+            api_key: Some("sk-test-k26-preview".to_string()),
+            base_url: Some(crate::config::DEFAULT_MOONSHOT_BASE_URL.to_string()),
+            model: Some(crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string()),
+            ..crate::config::ProviderConfig::default()
+        },
+        ..crate::config::ProvidersConfig::default()
     };
-    let mut providers = crate::config::ProvidersConfig::default();
-    providers.moonshot = entry;
     let config = crate::config::Config {
         provider: Some("moonshot".to_string()),
         providers: Some(providers),
