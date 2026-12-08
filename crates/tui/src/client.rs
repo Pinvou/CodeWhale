@@ -1445,7 +1445,7 @@ fn chat_completions_url(
     body: &Value,
 ) -> String {
     let uses_deepseek_beta = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
-        && is_official_deepseek_beta_base_url(route_base_url)
+        && codewhale_config::deepseek_base_url_is_canonical_beta(route_base_url)
         && body_uses_strict_tools(body)
         && path_suffix.is_none();
     let path = if uses_deepseek_beta {
@@ -1454,11 +1454,6 @@ fn chat_completions_url(
         "chat/completions"
     };
     api_url_with_suffix(transport_base_url, path, path_suffix)
-}
-
-fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
-    let trimmed = base_url.trim_end_matches('/').to_ascii_lowercase();
-    crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&trimmed.as_str())
 }
 
 fn body_uses_strict_tools(body: &Value) -> bool {

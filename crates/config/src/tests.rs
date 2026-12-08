@@ -6893,44 +6893,6 @@ fn loopback_custom_deepseek_base_url_does_not_probe_secret_store_by_default() {
 }
 
 #[test]
-fn deepseek_legacy_compat_host_does_not_reuse_ambient_or_saved_official_credentials() {
-    let _lock = env_lock();
-    let _env = EnvGuard::without_deepseek_runtime_overrides();
-    // Safety: test-only env mutation guarded by env_lock().
-    unsafe { env::set_var("DEEPSEEK_API_KEY", "ambient-official-key") };
-    let store = Arc::new(RecordingSecretsStore::with_value("saved-official-key"));
-    let secrets = Secrets::new(store.clone());
-    let mut config = ConfigToml::default();
-    config.providers.deepseek.base_url = Some("https://api.deepseeki.com/v1".to_string());
-
-    let resolved =
-        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
-
-    assert_eq!(resolved.base_url, "https://api.deepseeki.com/v1");
-    assert_eq!(resolved.api_key, None);
-    assert_eq!(resolved.api_key_source, None);
-    assert!(
-        store.gets.lock().unwrap().is_empty(),
-        "the legacy compat host must not read DeepSeek's global secret slot"
-    );
-
-    // Control: the official host still resolves the saved credential, so the
-    // pin above is about the host, not about an empty store.
-    let official_store = Arc::new(RecordingSecretsStore::with_value("saved-official-key"));
-    let official_secrets = Secrets::new(official_store.clone());
-    let mut official = ConfigToml::default();
-    official.providers.deepseek.base_url = Some("https://api.deepseek.com/v1".to_string());
-
-    let official_resolved = official
-        .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &official_secrets);
-
-    assert_eq!(
-        official_resolved.api_key.as_deref(),
-        Some("saved-official-key")
-    );
-}
-
-#[test]
 fn remote_custom_provider_endpoint_does_not_reuse_ambient_official_credentials() {
     let _lock = env_lock();
     let _env = EnvGuard::without_deepseek_runtime_overrides();
@@ -7123,35 +7085,9 @@ fn deepseek_official_endpoint_family_shares_canonical_model_namespace() {
             base_url
         ));
     }
-    // The legacy compat host the TUI strict/beta routing already
-    // recognizes (docs/REBRAND.md — not an official endpoint) is NOT in
-    // the official family: officialness scopes the model-id namespace,
-    // route resolution and credential resolution, and folding it in
-    // (CodeWhale#182) turned an existing Chat route on that host into the
-    // built-in Responses candidate, which the app-server's Chat-only
-    // ingress rejected with HTTP 400. The credential axis is pinned by
-    // `deepseek_legacy_compat_host_does_not_reuse_ambient_or_saved_official_credentials`.
-    for base_url in [
-        "https://api.deepseeki.com",
-        "https://api.deepseeki.com/v1/",
-        "https://api.deepseeki.com/beta",
-    ] {
-        assert!(!provider_base_url_is_official(
-            ProviderKind::Deepseek,
-            base_url
-        ));
-        assert!(provider_preserves_custom_base_url_model(
-            ProviderKind::Deepseek,
-            base_url
-        ));
-    }
     assert!(!provider_base_url_is_official(
         ProviderKind::Deepseek,
         "https://api.deepseek.com.evil.example/v1"
-    ));
-    assert!(!provider_base_url_is_official(
-        ProviderKind::Deepseek,
-        "https://api.deepseeki.com.evil.example/v1"
     ));
     // Round 27: no whitespace trimming — the TUI strict route gate rejects
     // padded URLs outright, and a padded URL must not reach the official
@@ -9736,39 +9672,19 @@ fn deepseek_canonical_sets_stay_populated_beta_disjoint_non_beta() {
 }
 
 #[test]
-fn deepseek_official_family_is_the_canonical_lists_minus_legacy_compat_hosts() {
-    // The matcher's DeepSeek arm derives from these lists, so a list edit
-    // must reach officialness automatically: officialness is exactly
-    // canonical membership minus the legacy compat hosts, in both
-    // directions. A hand-copied official URL set would pass every literal
-    // pin in this file while silently drifting from the lists
-    // (CodeWhale#182 round 2 MINOR-4).
+fn deepseek_official_family_is_exactly_the_canonical_lists() {
+    // The matcher's DeepSeek arm consumes these lists, so a list edit must
+    // reach officialness automatically: officialness is exactly canonical
+    // membership, in both directions. A hand-copied official URL set would
+    // pass every literal pin in this file while silently drifting from the
+    // lists.
     for url in DEEPSEEK_CANONICAL_BETA_URLS
         .iter()
         .chain(DEEPSEEK_CANONICAL_NON_BETA_URLS.iter())
     {
-        assert_eq!(
+        assert!(
             provider_base_url_is_official(ProviderKind::Deepseek, url),
-            !deepseek_url_is_legacy_compat_host(url),
-            "{url}: official must equal canonical membership minus the legacy compat hosts"
-        );
-    }
-
-    // Membership pins: the compat host must stay canonical (the TUI's
-    // strict/beta routing reads these lists) and must stay non-official.
-    for url in [
-        "https://api.deepseeki.com",
-        "https://api.deepseeki.com/v1",
-        "https://api.deepseeki.com/beta",
-    ] {
-        assert!(
-            DEEPSEEK_CANONICAL_BETA_URLS.contains(&url)
-                || DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&url),
-            "{url} must stay canonical for the TUI strict/beta routing"
-        );
-        assert!(
-            !provider_base_url_is_official(ProviderKind::Deepseek, url),
-            "{url} must stay non-official"
+            "{url}: every canonical DeepSeek URL is official"
         );
     }
 
@@ -9791,12 +9707,55 @@ fn deepseek_official_family_is_the_canonical_lists_minus_legacy_compat_hosts() {
     }
     for url in [
         "https://api.deepseek.com/v2",
-        "https://api.deepseeki.com/v2",
         "https://llm.example.com/v1",
+        "https://api.deepseek.com.evil.example/v1",
     ] {
         assert!(
             !provider_base_url_is_official(ProviderKind::Deepseek, url),
             "{url} is not canonical, so it cannot be official"
+        );
+    }
+}
+
+#[test]
+fn deepseek_canonical_beta_predicate_answers_beta_list_membership_only() {
+    // The app-server's `/beta` strict-keep gate and the TUI's beta routing
+    // both read this predicate, so it must answer exactly beta-list
+    // membership under the normalization `provider_base_url_is_official`
+    // uses — and must never widen to a canonical non-beta URL, a padded URL,
+    // or a foreign host that merely ends in `/beta`.
+    for url in DEEPSEEK_CANONICAL_BETA_URLS {
+        assert!(
+            deepseek_base_url_is_canonical_beta(url),
+            "{url} is a canonical beta endpoint"
+        );
+        assert!(
+            deepseek_base_url_is_canonical_beta(&format!("{url}/")),
+            "{url}/ keeps the answer after the trailing-slash trim"
+        );
+        assert!(
+            deepseek_base_url_is_canonical_beta(&url.to_ascii_uppercase()),
+            "{url} keeps the answer under ASCII case folding"
+        );
+    }
+    for url in DEEPSEEK_CANONICAL_NON_BETA_URLS {
+        assert!(
+            !deepseek_base_url_is_canonical_beta(url),
+            "{url} is a canonical non-beta endpoint"
+        );
+    }
+    for url in [
+        "https://api.deepseek.com/beta/v2",
+        "https://api.deepseek.com/beta?x=1",
+        "https://llm.example.com/beta",
+        "https://api.deepseek.com.evil.example/beta",
+        " https://api.deepseek.com/beta",
+        "https://api.deepseek.com/beta ",
+        "",
+    ] {
+        assert!(
+            !deepseek_base_url_is_canonical_beta(url),
+            "{url:?} is not a canonical beta endpoint"
         );
     }
 }

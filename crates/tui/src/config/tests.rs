@@ -13749,8 +13749,6 @@ fn strict_pipeline_scope_is_official_deepseek_family_routes() {
             "https://api.deepseek.com/v1",
             "https://api.deepseek.com/beta",
             "https://api.deepseek.com/anthropic",
-            "https://api.deepseeki.com",
-            "https://api.deepseeki.com/beta",
             // Case-insensitive host matching is the documented gate behavior;
             // pin the unpadded uppercase form so the lowercase branch keeps a
             // positive case of its own (the padded negatives below exercise
@@ -13859,9 +13857,6 @@ fn official_host_gate_rejects_query_and_fragment_urls() {
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com/v1#x"
     ));
-    assert!(!url_is_official_deepseek_host(
-        "https://api.deepseeki.com/v1?debug"
-    ));
     assert!(!strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
@@ -13932,10 +13927,9 @@ fn official_host_gate_rejects_invisible_characters_and_dot_segments() {
     ));
     // Same-arm spellings the earlier pins did not cover (round 25): a
     // host-then-userinfo URL (only the user@host direction was pinned),
-    // an empty-port spelling (only an explicit port was pinned), a DEL
+    // an empty-port spelling (only an explicit port was pinned) and a DEL
     // byte (the 0x21..=0x7E printable band excludes 0x7F, but only
-    // lower control bytes were pinned), and the lookalike host on the
-    // second official host.
+    // lower control bytes were pinned).
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com@evil.example/beta"
     ));
@@ -13944,15 +13938,6 @@ fn official_host_gate_rejects_invisible_characters_and_dot_segments() {
     ));
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com/v1\u{7f}"
-    ));
-    assert!(!url_is_official_deepseek_host(
-        "https://api.deepseeki.com.evil.example/v1"
-    ));
-    assert!(!url_is_official_deepseek_host(
-        " https://api.deepseeki.com/beta"
-    ));
-    assert!(!url_is_official_deepseek_host(
-        "https://api.deepseeki.com/beta?x=1"
     ));
 }
 

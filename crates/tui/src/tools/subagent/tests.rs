@@ -18682,6 +18682,7 @@ fn normalize_requested_subagent_model_rejects_cross_namespace_for_sakana() {
         "deepseek-v4-flash",
         "model",
         crate::config::ApiProvider::Sakana,
+        crate::config::ApiProvider::Sakana.default_base_url(),
     )
     .expect_err("Sakana must reject DeepSeek-only model ids at spawn");
     assert!(
@@ -18866,7 +18867,8 @@ fn normalize_requested_subagent_model_is_provider_aware() {
         normalize_requested_subagent_model(
             "kimi-k2.5",
             "model",
-            crate::config::ApiProvider::Moonshot
+            crate::config::ApiProvider::Moonshot,
+            crate::config::ApiProvider::Moonshot.default_base_url()
         )
         .expect("Moonshot accepts its own ids"),
         "kimi-k2.5"
@@ -18875,7 +18877,8 @@ fn normalize_requested_subagent_model_is_provider_aware() {
         normalize_requested_subagent_model(
             "qwen3:32b",
             "model",
-            crate::config::ApiProvider::Ollama
+            crate::config::ApiProvider::Ollama,
+            crate::config::ApiProvider::Ollama.default_base_url()
         )
         .expect("Ollama tags pass through"),
         "qwen3:32b"
@@ -18884,7 +18887,8 @@ fn normalize_requested_subagent_model_is_provider_aware() {
         normalize_requested_subagent_model(
             "kimi-k2.5",
             "model",
-            crate::config::ApiProvider::Deepseek
+            crate::config::ApiProvider::Deepseek,
+            crate::config::ApiProvider::Deepseek.default_base_url()
         )
         .is_err(),
         "official DeepSeek API rejects foreign ids"

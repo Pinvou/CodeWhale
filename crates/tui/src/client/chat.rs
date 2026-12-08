@@ -3655,10 +3655,12 @@ fn deepseek_base_url_supports_strict_tools(base_url: &str) -> bool {
     // non-beta URLs only. Official paths outside the canonical sets keep
     // the flag the route gate set, and the doctor reports the flag as sent
     // on such routes (its out-of-canonical verdict).
-    let trimmed = base_url.trim_end_matches('/').to_ascii_lowercase();
-    let is_beta = crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&trimmed.as_str());
-    let is_canonical_deepseek =
-        is_beta || crate::config::DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&trimmed.as_str());
+    let is_beta = codewhale_config::deepseek_base_url_is_canonical_beta(base_url);
+    let trimmed = base_url.trim_end_matches('/');
+    let is_canonical_deepseek = is_beta
+        || crate::config::DEEPSEEK_CANONICAL_NON_BETA_URLS
+            .iter()
+            .any(|url| url.eq_ignore_ascii_case(trimmed));
     !is_canonical_deepseek || is_beta
 }
 

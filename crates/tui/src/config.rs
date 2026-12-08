@@ -993,11 +993,7 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
 ///
 /// Source: the DeepSeek strict function-calling contract, "`strict` Mode
 /// (Beta)" (<https://api-docs.deepseek.com/guides/tool_calls/>, fetched
-/// 2026-11-05). `api.deepseeki.com` is not an official host — the docs never
-/// mention it, and `docs/REBRAND.md` records it as a legacy typo kept only in
-/// URL heuristics for existing configs (see `docs/REBRAND.md`); it is accepted
-/// here to mirror the compat set the rest of the codebase already recognizes
-/// (`client.rs`, `client/chat.rs`, the doctor layer).
+/// 2026-11-05).
 pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) -> bool {
     if !matches!(
         provider,
@@ -1104,7 +1100,7 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
             .split('/')
             .any(|segment| segment == "." || segment == "..")
     };
-    official_host("https://api.deepseek.com") || official_host("https://api.deepseeki.com")
+    official_host("https://api.deepseek.com")
 }
 
 /// Whether the DeepSeek strict tool pipeline (schema reshaping plus
@@ -3312,7 +3308,7 @@ pub struct Config {
     /// When true, set `tool_choice: "required"` and opt compatible function
     /// schemas into DeepSeek beta strict mode — meant to be effective only
     /// on official DeepSeek-family routes (provider-typed DeepSeek on the
-    /// `api.deepseek.com` / legacy `api.deepseeki.com` hosts; the scope
+    /// `api.deepseek.com` host; the scope
     /// gate is `strict_tool_mode_for_route`), because the schema reshaping
     /// follows DeepSeek's strict documents and would otherwise strip
     /// keywords other providers document (e.g. OpenAI's
@@ -5396,12 +5392,6 @@ impl Config {
             .as_deref()
             .filter(|base| base.contains("integrate.api.nvidia.com"))
             .map(|_| ApiProvider::NvidiaNim)
-            .or_else(|| {
-                self.base_url
-                    .as_deref()
-                    .filter(|base| base.contains("api.deepseeki.com"))
-                    .map(|_| ApiProvider::DeepseekCN)
-            })
             .unwrap_or(ApiProvider::Deepseek)
     }
 
@@ -10966,11 +10956,7 @@ fn model_for_provider(provider: ApiProvider, normalized: String) -> String {
 
 fn normalize_base_url(base: &str) -> String {
     let trimmed = base.trim_end_matches('/');
-    let deepseek_domains = ["api.deepseek.com", "api.deepseeki.com"];
-    if deepseek_domains
-        .iter()
-        .any(|domain| trimmed.contains(domain))
-    {
+    if trimmed.contains("api.deepseek.com") {
         return trimmed.trim_end_matches("/v1").to_string();
     }
     trimmed.to_string()

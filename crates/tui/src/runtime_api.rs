@@ -6526,9 +6526,17 @@ async fn switch_provider(
     // Mirrors `set_config`'s `model` branch, which validates against the
     // active route — except here we validate against the target provider,
     // because the active route is about to change.
+    let target_base_url = {
+        let config = state.config.read();
+        config.base_url_for_route(target)
+    };
     let model_override: Option<String> = match req.model.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(raw) => Some(normalize_runtime_config_model(target, raw)?),
+        Some(raw) => Some(normalize_runtime_config_model(
+            target,
+            &target_base_url,
+            raw,
+        )?),
     };
 
     // Resolve the target provider identity *before* mutating config, so
@@ -6771,14 +6779,23 @@ async fn set_config(
     let active_route = {
         let config = state.config.read();
         let provider = config.api_provider();
-        (provider, config.provider_identity_for(provider))
+        (
+            provider,
+            config.provider_identity_for(provider),
+            config.base_url_for_route(provider),
+        )
     };
     match key.as_str() {
         "model" => {
-            value = normalize_runtime_config_model(active_route.0, &value)?;
+            value = normalize_runtime_config_model(active_route.0, &active_route.2, &value)?;
         }
         "default_model" => {
-            value = normalize_runtime_config_model(ApiProvider::Deepseek, &value)?;
+            let deepseek_base_url = {
+                let config = state.config.read();
+                config.base_url_for_route(ApiProvider::Deepseek)
+            };
+            value =
+                normalize_runtime_config_model(ApiProvider::Deepseek, &deepseek_base_url, &value)?;
         }
         _ => {}
     }
@@ -6979,12 +6996,33 @@ async fn set_config(
     }))
 }
 
-fn normalize_runtime_config_model(provider: ApiProvider, value: &str) -> Result<String, ApiError> {
+fn normalize_runtime_config_model(
+    provider: ApiProvider,
+    base_url: &str,
+    value: &str,
+) -> Result<String, ApiError> {
     let value = value.trim();
-    validate_route(provider, value).map_err(ApiError::bad_request)?;
     if value.eq_ignore_ascii_case("auto") {
         return Ok("auto".to_string());
     }
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: accept the raw id
+    // verbatim instead of rejecting an id this route cannot prove foreign.
+    // Official endpoints keep the provider-owned gate below.
+    if codewhale_config::provider_preserves_custom_base_url_model(
+        provider
+            .kind()
+            .unwrap_or(codewhale_config::ProviderKind::Deepseek),
+        base_url,
+    ) {
+        return crate::config::normalize_custom_model_id(value).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Invalid model '{value}' for provider '{}'.",
+                provider.as_str()
+            ))
+        });
+    }
+    validate_route(provider, value).map_err(ApiError::bad_request)?;
     normalize_model_name_for_provider(provider, value).ok_or_else(|| {
         ApiError::bad_request(format!(
             "Invalid model '{value}' for provider '{}'.",

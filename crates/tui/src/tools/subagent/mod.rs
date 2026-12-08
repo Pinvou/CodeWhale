@@ -15105,8 +15105,12 @@ fn resolve_spawn_model_selection(
     request: &SpawnRequest,
 ) -> Result<SpawnModelSelection, ToolError> {
     if let Some(model) = request.model.as_deref() {
-        let model =
-            normalize_requested_subagent_model(model, "model", runtime.client.api_provider())?;
+        let model = normalize_requested_subagent_model(
+            model,
+            "model",
+            runtime.client.api_provider(),
+            runtime.client.base_url(),
+        )?;
         return Ok(SpawnModelSelection {
             model_route: ModelRoute::Fixed(model),
             source: SpawnRouteSource::TaskModel,
@@ -15285,10 +15289,28 @@ pub(crate) fn normalize_requested_subagent_model(
     value: &str,
     field: &str,
     provider: crate::config::ApiProvider,
+    base_url: &str,
 ) -> Result<String, ToolError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(format!("{field} cannot be blank")));
+    }
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: this gate must not reject
+    // an id the route it dispatches to cannot prove foreign. Official endpoints
+    // keep the provider-owned gate below.
+    if codewhale_config::provider_preserves_custom_base_url_model(
+        provider
+            .kind()
+            .unwrap_or(codewhale_config::ProviderKind::Deepseek),
+        base_url,
+    ) {
+        return crate::config::normalize_custom_model_id(trimmed).ok_or_else(|| {
+            ToolError::invalid_input(format!(
+                "Invalid {field} '{trimmed}' for provider {}",
+                provider_name_for_error(provider)
+            ))
+        });
     }
     // #3018: Use provider-aware validation so non-DeepSeek providers can
     // accept their own model IDs instead of failing with "Expected a
@@ -15357,6 +15379,7 @@ pub(crate) fn configured_model_for_role_or_type(
                 model,
                 &format!("subagents.{key}.model"),
                 runtime.client.api_provider(),
+                runtime.client.base_url(),
             )
             .map(Some);
         }

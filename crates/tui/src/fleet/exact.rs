@@ -244,27 +244,39 @@ pub(crate) fn preflight_route(
             detail,
         })?;
 
+    let mut scoped = config.clone();
+    scoped.scope_to_provider_identity(&identity);
+    let base_url = scoped.deepseek_base_url();
+
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: the route may not reject
+    // an id it cannot prove foreign. Official endpoints keep the provider-owned
+    // gate. Judged on the endpoint this route is actually dispatched to.
+    let endpoint_owns_model_ids = scoped.provider_uses_custom_endpoint(identity.provider);
+
     // The canonical wire model, resolved once. The receipt and the child spawn
     // both read this value, so they cannot disagree about what actually ran.
-    let wire_model = crate::config::requested_model_for_provider(identity.provider, model.trim())
-        .ok_or_else(|| PreflightError::ModelUnresolved {
+    let wire_model = if endpoint_owns_model_ids {
+        crate::config::normalize_custom_model_id(model.trim())
+    } else {
+        crate::config::requested_model_for_provider(identity.provider, model.trim())
+    }
+    .ok_or_else(|| PreflightError::ModelUnresolved {
         member: member_id.to_string(),
         provider: identity.key.clone(),
         model: model.to_string(),
         detail: "not a known model for this provider".to_string(),
     })?;
-    crate::config::validate_route(identity.provider, &wire_model).map_err(|detail| {
-        PreflightError::ModelUnresolved {
-            member: member_id.to_string(),
-            provider: identity.key.clone(),
-            model: wire_model.clone(),
-            detail,
-        }
-    })?;
-
-    let mut scoped = config.clone();
-    scoped.scope_to_provider_identity(&identity);
-    let base_url = scoped.deepseek_base_url();
+    if !endpoint_owns_model_ids {
+        crate::config::validate_route(identity.provider, &wire_model).map_err(|detail| {
+            PreflightError::ModelUnresolved {
+                member: member_id.to_string(),
+                provider: identity.key.clone(),
+                model: wire_model.clone(),
+                detail,
+            }
+        })?;
+    }
 
     // Locally decided. A concrete loopback/self-hosted route is keyless by
     // design, and that is a valid, first-class state — not a downgrade and
