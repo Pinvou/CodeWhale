@@ -273,14 +273,17 @@ Instead, choose the closest shipped route and override its endpoint/model:
 For Responses routes, encrypted reasoning is replayed only with the same
 provider table, wire model, authenticated HTTPS endpoint and authorization
 context. Changing the tenant, credentials, or effective headers prevents
-replay of old opaque state. With OpenCode Zen, its default per-process
-session header changes when the process restarts. Sessions created before
-this binding was added remain readable.
+replay of old opaque state. The scope uses effective header values, so a new
+client using a refreshed bearer token can lose replay access even under the
+same account. With OpenCode Zen, its default per-process session header changes
+when the process restarts. Sessions created before this binding was added
+remain readable.
 An earlier tool turn that depended on opaque reasoning may need to be started
 again. On Responses routes that request encrypted reasoning, native tools
 require a replay scope and any required reasoning must verify before dispatch. Plain text
 replies can still complete. The session stores an individual keyed proof for
-each captured item.
+each captured item. See [Model HTTP policy](MODEL_HTTP_POLICY.md) for the local
+replay trust boundary.
 The proof contains no credentials, raw headers, or query values. The
 `responses-replay-key` file in the CodeWhale home is private to the local
 account. If the key cannot be read, or a session is restored without that

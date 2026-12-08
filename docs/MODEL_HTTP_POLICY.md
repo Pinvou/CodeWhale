@@ -61,11 +61,20 @@ context is unknown or can change during the client's lifetime.
 Both HTTPS transports must authenticate the intended endpoint and use this
 context. A changed proof takes effect when constructing a new client. An
 existing client keeps the context it was built with.
-CodeWhale stores a keyed proof for each captured item. Requests that replay
-opaque reasoning use the bound endpoint directly. Requests without replayed
-items may follow the normal redirect policy, but a redirected response cannot
-establish a replay proof. The verified replay pair always sends directly; it
-overrides any redirect configuration the policy applies through `configure`.
+
+The route scope binds the endpoint, effective headers, configured account, and
+host proof. The private local HMAC key authenticates each captured item's scope,
+provider and model identity, item ID, and opaque bytes. A transcript can be
+edited or copied independently of the key. On replay, the current runtime
+requires a valid proof for the exact item under its current scope and key.
+The trust boundary relies on keeping the local key private and on the host
+proof accurately describing any effective credential or tenant overrides.
+
+Requests that replay opaque reasoning use the bound endpoint directly. Requests
+without replayed items may follow the normal redirect policy, but a redirected
+response cannot establish a replay proof. The verified replay pair always sends
+directly and overrides any redirect configuration the policy applies through
+`configure`.
 
 On routes that include encrypted reasoning, CodeWhale waits for the complete
 native tool output before dispatch. It rejects a tool batch when the required
