@@ -19017,6 +19017,7 @@ fn normalize_requested_subagent_model_rejects_cross_namespace_for_sakana() {
         "deepseek-v4-flash",
         "model",
         crate::config::ApiProvider::Sakana,
+        crate::config::ApiProvider::Sakana.default_base_url(),
     )
     .expect_err("Sakana must reject DeepSeek-only model ids at spawn");
     assert!(
@@ -19201,7 +19202,8 @@ fn normalize_requested_subagent_model_is_provider_aware() {
         normalize_requested_subagent_model(
             "kimi-k2.5",
             "model",
-            crate::config::ApiProvider::Moonshot
+            crate::config::ApiProvider::Moonshot,
+            crate::config::ApiProvider::Moonshot.default_base_url()
         )
         .expect("Moonshot accepts its own ids"),
         "kimi-k2.5"
@@ -19210,7 +19212,8 @@ fn normalize_requested_subagent_model_is_provider_aware() {
         normalize_requested_subagent_model(
             "qwen3:32b",
             "model",
-            crate::config::ApiProvider::Ollama
+            crate::config::ApiProvider::Ollama,
+            crate::config::ApiProvider::Ollama.default_base_url()
         )
         .expect("Ollama tags pass through"),
         "qwen3:32b"
@@ -19219,10 +19222,73 @@ fn normalize_requested_subagent_model_is_provider_aware() {
         normalize_requested_subagent_model(
             "kimi-k2.5",
             "model",
-            crate::config::ApiProvider::Deepseek
+            crate::config::ApiProvider::Deepseek,
+            crate::config::ApiProvider::Deepseek.default_base_url()
         )
         .is_err(),
         "official DeepSeek API rejects foreign ids"
+    );
+}
+
+/// A custom endpoint owns its model-id namespace, so it forwards an id it
+/// cannot prove foreign verbatim. The closed Chat-Completions rosters must
+/// stay closed even on a custom base URL: OpenCode Go publishes one roster
+/// across two wire protocols and is deliberately bound to Chat Completions,
+/// so admitting a Messages-only id here would let the fleet preflight report
+/// a member ready for a route the resolver refuses.
+#[test]
+fn custom_endpoint_owns_model_ids_but_closed_rosters_stay_closed() {
+    // DeepSeek on a custom endpoint: a foreign id the official gate rejects is
+    // forwarded verbatim.
+    assert_eq!(
+        normalize_requested_subagent_model(
+            "kimi-k2.5",
+            "model",
+            crate::config::ApiProvider::Deepseek,
+            "https://llm.example.com/v1"
+        )
+        .expect("a custom DeepSeek-compatible endpoint owns its model-id namespace"),
+        "kimi-k2.5"
+    );
+
+    // OpenCode Go on a custom endpoint: still rejected, because the roster is a
+    // protocol boundary rather than an endpoint namespace.
+    let err = normalize_requested_subagent_model(
+        "claude-sonnet-4-5",
+        "model",
+        crate::config::ApiProvider::OpencodeGo,
+        "https://llm.example.com/v1",
+    )
+    .expect_err("a custom base URL must not reopen OpenCode Go's Chat-Completions roster");
+    assert!(
+        err.to_string().contains("claude-sonnet-4-5"),
+        "error should name the model: {err}"
+    );
+
+    // Control: an allowlisted OpenCode Go id still passes on a custom endpoint.
+    assert!(
+        normalize_requested_subagent_model(
+            "grok-4.5",
+            "model",
+            crate::config::ApiProvider::OpencodeGo,
+            "https://llm.example.com/v1",
+        )
+        .is_ok(),
+        "an allowlisted OpenCode Go id is unaffected"
+    );
+
+    // A blank id is still rejected, with a message that does not point at the
+    // official catalog a custom endpoint does not serve.
+    let err = normalize_requested_subagent_model(
+        "   ",
+        "model",
+        crate::config::ApiProvider::Deepseek,
+        "https://llm.example.com/v1",
+    )
+    .expect_err("a blank id is rejected on a custom endpoint too");
+    assert!(
+        !err.to_string().contains("accepted:"),
+        "a custom endpoint has no official catalog to list: {err}"
     );
 }
 

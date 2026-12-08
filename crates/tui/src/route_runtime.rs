@@ -916,6 +916,47 @@ fn set_model_for_route(config: &mut Config, provider: ApiProvider, model: &str) 
     config.set_provider_model_override(provider, Some(model.to_string()));
 }
 
+/// The base URL a client built for `provider` will actually dispatch to.
+///
+/// `prepared_route_config` drops a legacy root `base_url` that names another
+/// vendor (and pins the NvidiaNim default) before the client is built, so
+/// `Config::base_url_for_route` can report a host the request never reaches —
+/// for example `provider = "deepseek"` with a stale root
+/// `base_url = "https://openrouter.ai/api/v1"` dispatches to the DeepSeek
+/// default. The endpoint the resolver picks comes from this prepared config
+/// and does not depend on the model selector, so no model is needed here.
+///
+/// Namespace and credential gates must judge this URL, not the configured one,
+/// or they can widen a guard for a request that goes to the official endpoint.
+pub(crate) fn dispatch_base_url_for(config: &Config, provider: ApiProvider) -> String {
+    // Same identity resolution as `resolve_runtime_route`, so this cannot
+    // disagree with the route a client is actually built from.
+    let identity = if provider == ApiProvider::Custom {
+        config.active_provider_identity(provider)
+    } else {
+        config.resolve_persisted_provider_identity(Some(provider.as_str()), Some(provider.as_str()))
+    };
+    match identity {
+        Ok(identity) => prepared_route_config(config, &identity, None).deepseek_base_url(),
+        // An unresolvable identity cannot produce a client, so no request will
+        // be dispatched and the gate verdict is moot; report the configured URL
+        // rather than failing a caller that only needs a namespace decision.
+        Err(_) => config.base_url_for_route(provider),
+    }
+}
+
+/// Whether the endpoint `provider`'s route actually dispatches to owns its
+/// model-id namespace, so a namespace gate may forward a raw id verbatim.
+///
+/// Judged on the dispatch URL from [`dispatch_base_url_for`], never on
+/// `Config::base_url_for_route`: the two disagree whenever a legacy root
+/// `base_url` names another vendor, and judging the configured URL would
+/// accept a foreign id for a request sent to the official endpoint.
+pub(crate) fn dispatch_endpoint_owns_model_ids(config: &Config, provider: ApiProvider) -> bool {
+    let base_url = dispatch_base_url_for(config, provider);
+    crate::config::endpoint_owns_model_ids(provider, &base_url)
+}
+
 fn root_base_url_belongs_to_non_deepseek_provider(base_url: &str) -> bool {
     let lower = base_url.to_ascii_lowercase();
     [

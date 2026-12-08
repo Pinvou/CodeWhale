@@ -6607,7 +6607,17 @@ async fn switch_provider(
     // because the active route is about to change.
     let model_override: Option<String> = match req.model.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(raw) => Some(normalize_runtime_config_model(target, raw)?),
+        Some(raw) => {
+            let endpoint_owns_model_ids = {
+                let config = state.config.read();
+                crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, target)
+            };
+            Some(normalize_runtime_config_model(
+                target,
+                endpoint_owns_model_ids,
+                raw,
+            )?)
+        }
     };
 
     // Resolve the target provider identity *before* mutating config, so
@@ -6856,14 +6866,24 @@ async fn set_config(
     let active_route = {
         let config = state.config.read();
         let provider = config.api_provider();
-        (provider, config.provider_identity_for(provider))
+        (
+            provider,
+            config.provider_identity_for(provider),
+            crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, provider),
+        )
     };
     match key.as_str() {
         "model" => {
-            value = normalize_runtime_config_model(active_route.0, &value)?;
+            value = normalize_runtime_config_model(active_route.0, active_route.2, &value)?;
         }
+        // `default_model` writes root `default_text_model`, which
+        // `Config::default_model()` honours for every provider and guards per
+        // provider. Validating it against the DeepSeek route is a pre-existing
+        // mis-scope that this change deliberately does not widen: it keeps the
+        // provider-owned gate so the key cannot accept an id the active
+        // provider's guards would reject.
         "default_model" => {
-            value = normalize_runtime_config_model(ApiProvider::Deepseek, &value)?;
+            value = normalize_runtime_config_model(ApiProvider::Deepseek, false, &value)?;
         }
         "tool_schema_policy" => {
             value = crate::config::ToolSchemaPolicy::parse(&value)
@@ -7079,12 +7099,34 @@ async fn set_config(
     }))
 }
 
-fn normalize_runtime_config_model(provider: ApiProvider, value: &str) -> Result<String, ApiError> {
+fn normalize_runtime_config_model(
+    provider: ApiProvider,
+    endpoint_owns_model_ids: bool,
+    value: &str,
+) -> Result<String, ApiError> {
     let value = value.trim();
-    validate_route(provider, value).map_err(ApiError::bad_request)?;
+    // `validate_route` accepts `auto` outright, so hoisting the shortcut
+    // above the gate below changes nothing for it.
     if value.eq_ignore_ascii_case("auto") {
         return Ok("auto".to_string());
     }
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: accept the raw id
+    // verbatim instead of rejecting an id this route cannot prove foreign.
+    // Official endpoints keep the provider-owned gate below, and the closed
+    // Chat-Completions rosters stay closed — see
+    // `config::endpoint_owns_model_ids`. Callers must derive the flag from
+    // `route_runtime::dispatch_endpoint_owns_model_ids`, never from
+    // `Config::base_url_for_route`.
+    if endpoint_owns_model_ids {
+        return crate::config::normalize_custom_model_id(value).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Invalid model '{value}' for provider '{}'.",
+                provider.as_str()
+            ))
+        });
+    }
+    validate_route(provider, value).map_err(ApiError::bad_request)?;
     normalize_model_name_for_provider(provider, value).ok_or_else(|| {
         ApiError::bad_request(format!(
             "Invalid model '{value}' for provider '{}'.",

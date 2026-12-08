@@ -10275,6 +10275,27 @@ fn provider_preserves_custom_base_url_model(provider: ApiProvider, base_url: &st
     base_url_is_custom_for_provider(provider, base_url)
 }
 
+/// Whether `base_url` is an endpoint that owns its own model-id namespace, so
+/// a namespace gate may forward a raw id instead of rejecting one it cannot
+/// prove belongs to `provider`.
+///
+/// Mirrors `codewhale_config`'s `resolve_runtime_options_with_secrets` and the
+/// route resolver's `opencode_go_chat_model_id` seam: OpenCode Go publishes one
+/// roster across two wire protocols and is deliberately bound to Chat
+/// Completions, so a custom base URL must never reopen generic pass-through for
+/// its Messages-only ids. Every other provider passes raw ids through once its
+/// endpoint is outside the official family.
+///
+/// Callers must pass the URL the request is actually dispatched to — see
+/// `route_runtime::dispatch_endpoint_owns_model_ids`, which resolves it. A
+/// configured URL can name a host the request never reaches.
+pub(crate) fn endpoint_owns_model_ids(provider: ApiProvider, base_url: &str) -> bool {
+    if provider == ApiProvider::OpencodeGo {
+        return false;
+    }
+    provider_preserves_custom_base_url_model(provider, base_url)
+}
+
 fn moonshot_base_url_uses_kimi_code(base_url: &str) -> bool {
     // The exact gate trims insignificant surrounding whitespace; this loose
     // copy must stay a superset of it, so trim here too.
