@@ -3653,6 +3653,14 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     if has_unsatisfiable_bare_string_domain(&normalized) {
         return None;
     }
+    // Round 44: ship the ONE definition spelling DeepSeek's strict-mode
+    // documents use. `$defs`/`definitions` are walked as name maps but never
+    // renamed, so a standard Pydantic/MCP tool shipped an undocumented
+    // spelling under `strict: true` with every `$ref` dangling. An
+    // unresolvable alias conflict fails the tool closed.
+    if !rename_definition_spellings_to_def(&mut normalized) {
+        return None;
+    }
     removed_optionals.sort();
     removed_optionals.dedup();
     Some((normalized, removed_optionals, widened_consts, narrowed_maps))
@@ -8793,6 +8801,135 @@ fn numeric_bounds_contradiction(obj: &Map<String, Value>) -> bool {
 /// judgment (the pass answers false — the pre-fix behavior — rather than
 /// guessing). Windows are closed bounds for the scan; a span past
 /// `WINDOW_SCAN_SPAN` abstains, keeping the loop finite and tiny.
+/// Round 44: rewrite the definition-table spellings to the ONE spelling
+/// DeepSeek's strict-mode documents use.
+///
+/// DeepSeek's tool-calling documentation names only `$def` — "You can use
+/// $def to define reusable modules and then use $ref to reference them",
+/// with the example `"$ref": "#/$def/author"` — and states that "The server
+/// will validate the JSON Schema of the Function provided by the user. If the
+/// schema does not conform to the specifications or contains JSON schema
+/// types that are not supported by the server, an error message will be
+/// returned." `$defs` and `definitions` are never mentioned.
+///
+/// The strict lane already walks all three as name maps
+/// (`STRICT_NAME_MAP_KEYS`), but never renames, so a standard
+/// Pydantic/MCP tool emitting `$defs` + `$ref: "#/$defs/X"` shipped an
+/// undocumented spelling under `strict: true` and every `$ref` dangled.
+///
+/// Returns `false` when the node carries BOTH spellings with a
+/// conflicting entry for the same name — the two tables are aliases in
+/// different dialects, so an author who wrote both means two different
+/// definitions under one name, which no rename can resolve. The caller
+/// fails that tool closed.
+fn rename_definition_spellings_to_def(schema: &mut Value) -> bool {
+    const SCHEMA_KEYS: &[&str] = &[
+        "items",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "contentSchema",
+    ];
+    const SCHEMA_ARRAY_KEYS: &[&str] = &["prefixItems", "allOf", "anyOf", "oneOf"];
+    const SCHEMA_MAP_KEYS: &[&str] = &[
+        "properties",
+        "patternProperties",
+        "$defs",
+        "$def",
+        "definitions",
+        "dependentSchemas",
+    ];
+
+    fn rewrite_ref(value: &mut Value) {
+        let Some(text) = value.as_str() else {
+            return;
+        };
+        for (from, to) in [("#/$defs/", "#/$def/"), ("#/definitions/", "#/$def/")] {
+            if let Some(rest) = text.strip_prefix(from) {
+                *value = Value::String(format!("{to}{rest}"));
+                return;
+            }
+        }
+    }
+
+    fn walk(schema: &mut Value) -> bool {
+        let Some(obj) = schema.as_object_mut() else {
+            return match schema.as_array_mut() {
+                Some(values) => values.iter_mut().all(walk),
+                None => true,
+            };
+        };
+
+        // Merge the three alias spellings into the documented one.
+        let mut merged: Option<Map<String, Value>> =
+            obj.get("$def").and_then(Value::as_object).cloned();
+        for alias in ["$defs", "definitions"] {
+            let Some(table) = obj.remove(alias) else {
+                continue;
+            };
+            let Some(table) = table.as_object() else {
+                // A non-object alias is malformed in its own right; leave the
+                // node alone and let the gate's malformed-value arms see it.
+                obj.insert(alias.to_string(), table);
+                continue;
+            };
+            let target = merged.get_or_insert_with(Map::new);
+            for (name, body) in table.iter() {
+                if let Some(existing) = target.get(name)
+                    && existing != body
+                {
+                    // Two different definitions under one name across the
+                    // alias spellings: unresolvable, fail closed.
+                    return false;
+                }
+                target.insert(name.clone(), body.clone());
+            }
+        }
+        if let Some(merged) = merged {
+            obj.insert("$def".to_string(), Value::Object(merged));
+        }
+
+        if let Some(reference) = obj.get_mut("$ref") {
+            rewrite_ref(reference);
+        }
+        if let Some(reference) = obj.get_mut("$dynamicRef") {
+            rewrite_ref(reference);
+        }
+
+        for key in SCHEMA_KEYS {
+            if let Some(child) = obj.get_mut(*key)
+                && !walk(child)
+            {
+                return false;
+            }
+        }
+        for key in SCHEMA_ARRAY_KEYS {
+            if let Some(children) = obj.get_mut(*key).and_then(Value::as_array_mut)
+                && !children.iter_mut().all(walk)
+            {
+                return false;
+            }
+        }
+        for key in SCHEMA_MAP_KEYS {
+            if let Some(children) = obj.get_mut(*key).and_then(Value::as_object_mut)
+                && !children.values_mut().all(walk)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    walk(schema)
+}
+
 /// Round 44 (fresh review, live-proven): the STRING twin of
 /// `has_unsatisfiable_bare_numeric_window`.
 ///
@@ -13488,9 +13625,22 @@ mod tests {
         )];
         assert!(prepare_tools_for_strict_mode(&mut named));
         assert_eq!(named[0].strict, Some(true));
+        // Round 44: the table ships under the ONE spelling DeepSeek's
+        // strict-mode documents use (`$def`), and the `$ref` is rewritten
+        // with it. The pin's subject — a definition NAMED after a keyword
+        // survives, its name is not a keyword occurrence — is unchanged.
+        assert!(
+            named[0].input_schema.get("$defs").is_none(),
+            "the undocumented spelling must not ship"
+        );
         assert_eq!(
-            named[0].input_schema["$defs"]["not"],
+            named[0].input_schema["$def"]["not"],
             json!({"type": "string"})
+        );
+        assert_eq!(
+            named[0].input_schema["properties"]["span"]["$ref"],
+            json!("#/$def/not"),
+            "the $ref must follow the renamed table"
         );
 
         let mut structural = vec![test_tool(
@@ -29857,5 +30007,91 @@ mod strict_fixwave_r44 {
             "additionalProperties": false
         }));
         assert!(all && strict == Some(true));
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r44_defs {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn shipped(schema: Value) -> Value {
+        let mut tools = vec![probe_tool("probe", schema)];
+        prepare_tools_for_strict_mode(&mut tools);
+        tools[0].input_schema.clone()
+    }
+
+    #[test]
+    fn the_undocumented_definition_spellings_are_renamed_to_def() {
+        // DeepSeek documents only `$def` + `$ref: "#/$def/..."` and validates
+        // the schema server-side. `$defs`/`definitions` shipped undocumented
+        // under strict:true with every $ref dangling.
+        for alias in ["$defs", "definitions"] {
+            let out = shipped(json!({
+                "type": "object",
+                "properties": {
+                    "p": {"$ref": format!("#/{alias}/author")}
+                },
+                "required": ["p"],
+                alias: {"author": {"type": "string"}}
+            }));
+            assert!(
+                out.get(alias).is_none(),
+                "the {alias} table must not ship: {out}"
+            );
+            assert!(
+                out.get("$def").is_some_and(Value::is_object),
+                "the documented $def table must ship: {out}"
+            );
+            assert_eq!(
+                out["properties"]["p"]["$ref"], "#/$def/author",
+                "the $ref must be rewritten to the documented spelling: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_documented_def_spelling_is_left_alone() {
+        // Keep side: an already-documented schema is untouched.
+        let out = shipped(json!({
+            "type": "object",
+            "properties": {"p": {"$ref": "#/$def/author"}},
+            "required": ["p"],
+            "$def": {"author": {"type": "string"}}
+        }));
+        assert_eq!(out["properties"]["p"]["$ref"], "#/$def/author");
+        assert_eq!(out["$def"]["author"]["type"], "string");
+    }
+
+    #[test]
+    fn a_conflicting_alias_pair_fails_closed() {
+        // `$def` and `$defs` are aliases in different dialects; two
+        // different bodies under one name cannot be resolved by any rename.
+        let mut tools = vec![probe_tool(
+            "probe",
+            json!({
+                "type": "object",
+                "properties": {"p": {"type": "string"}},
+                "required": ["p"],
+                "$def": {"author": {"type": "string"}},
+                "$defs": {"author": {"type": "integer"}}
+            }),
+        )];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        assert!(!all, "a conflicting alias pair must fail closed");
+        assert!(tools[0].strict.is_none());
     }
 }
