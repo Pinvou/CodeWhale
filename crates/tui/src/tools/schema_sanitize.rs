@@ -6109,10 +6109,13 @@ fn pair_budget_remaining_for_test() -> usize {
 /// node carries no pattern or one this judge cannot evaluate. The strict
 /// documents specify `pattern` with ECMA-262 regular expressions, and the
 /// `regex` crate deliberately rejects the ECMA spellings it cannot
-/// guarantee (lookaround, backreferences): such a pattern still ships and
-/// binds on the wire, but the judge abstains rather than guess — the same
-/// "cannot enumerate, don't fail it for free" line the unknown-type
-/// spellings draw. Compilation is hoisted to the caller (the enum arm
+/// guarantee (lookaround, backreferences). Such a source is UNJUDGEABLE:
+/// since rounds 43/44 both consumers of this `None` REFUSE — the
+/// pinned-member arm and the pin-free node arm in
+/// `has_unsatisfiable_bare_string_domain` — so the tool loses strict mode
+/// instead of advertising a pattern the endpoint may reject. The judge
+/// never answers a pattern it could not compile. Compilation is hoisted
+/// to the caller (the enum arm
 /// judges every member against one node pattern), so a hostile schema
 /// pays one compile per node, not one per member.
 ///
@@ -6322,8 +6325,9 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     // Rust's `\d`, not the wire's), and `\p{…}`/`\P{…}` are Unicode
     // property escapes on this side while non-`u` ECMA-262 degrades them
     // to literals. All of them decide members differently than the wire,
-    // so the judge abstains and lets the pattern bind there alone — the
-    // same line the ECMA-only spellings draw.
+    // so the source is unjudgeable and the tool fails closed rather than
+    // shipping the pattern unjudged — the same line the ECMA-only
+    // spellings draw.
     if pattern.contains("(?i")
         || pattern.contains("\\b")
         || pattern.contains("\\B")
@@ -6336,8 +6340,9 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
         // Round 27: the bare property-shorthand spellings the brace scans
         // missed — `\pL` (the wire's IdentityEscape reads literal `p` plus
         // letter where Rust reads the Unicode class). Subsumes the brace
-        // forms above; over-abstention is the conservative direction, the
-        // pattern still ships and binds on the wire.
+        // forms above; over-abstention is the conservative direction, and
+        // an unjudgeable source now fails the tool closed (rounds 43/44)
+        // rather than shipping the pattern unjudged.
         || pattern.contains("\\p")
         || pattern.contains("\\P")
         // Round 27: the remaining judge-decides-differently families, each
@@ -6405,8 +6410,8 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     // RegularExpressionClassChar excludes LineTerminator, so
     // `new RegExp("[a\nb]")` never compiles there — while this side
     // compiles the class and judges members against it. The same drift
-    // family as the flags above: the judge abstains and lets the wire
-    // reject the schema on its own terms.
+    // family as the flags above: the source is unjudgeable, so the tool
+    // fails closed rather than shipping a pattern the wire would reject.
     if pattern
         .chars()
         .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
@@ -6434,8 +6439,9 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     // shape's NFA happened to fit it, not because the limit skips the
     // NFA.) The screen multiplies every `{n,m}` upper
     // bound it can read cheaply from the source; past the bound the judge
-    // abstains — the pattern still ships and binds on the wire, the same
-    // line the ECMA-only spellings draw, and nothing that ships changes.
+    // abstains: the source is unjudgeable, so both consumers of the
+    // `None` refuse and the tool loses strict mode (rounds 43/44) — the
+    // same line the ECMA-only spellings draw.
     // The scan overestimates for alternation (which adds states rather
     // than multiplying them) and misreads braces inside classes, so it
     // moves some fine patterns to the abstain line — the conservative
@@ -6624,7 +6630,7 @@ fn parse_repeat_bound(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
 /// `(?<=`, `(?<!`, `(?<name>` — all begin with a character outside this
 /// set, so non-capturing groups and named groups keep judging;
 /// lookaround never reaches a verdict at all (the regex crate refuses to
-/// compile it), taking the compile-error → abstain → ship arm.
+/// compile it), taking the compile-error → unjudgeable → refuse arm.
 fn has_rust_only_flag_group(pattern: &str) -> bool {
     // Round 28: `R` (CRLF mode) completes the set — regex-syntax 0.8's
     // full flag alphabet is `i m s U u R x` (+ `-`), and the missing `R`
@@ -6769,8 +6775,9 @@ fn has_wire_illegal_capture_name(pattern: &str) -> bool {
                 // takes the conservative whole line: any NON-ASCII byte
                 // inside a capture name abstains the pattern.
                 // ECMA-legal unicode identifier captures lose their
-                // judging (the abstain-ship line the drift screens draw —
-                // the pattern still ships and binds on the wire); the
+                // judging (the unjudgeable line the drift screens draw —
+                // the tool loses strict mode rather than shipping the
+                // pattern unjudged); the
                 // wire-illegal families — non-ASCII digits,
                 // superscripts, marks in first position — all lose the
                 // false verdicts. ASCII names (`(?<nx>x)`) keep judging.
@@ -6792,7 +6799,8 @@ fn has_wire_illegal_capture_name(pattern: &str) -> bool {
 /// (`[a*+]`) are literal on both sides and keep judging; a valid counted
 /// group (`{n[,m]}`) counts as a quantifier for adjacency, literal
 /// braces do not. Over-abstention is the conservative direction — the
-/// pattern still ships and binds on the wire.
+/// source is unjudgeable, so the tool fails closed instead of shipping
+/// the pattern unjudged (rounds 43/44).
 fn has_stacked_quantifier(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     let mut index = 0usize;
@@ -6951,7 +6959,8 @@ fn has_stacked_quantifier(pattern: &str) -> bool {
 /// pairs mean anything (outside one, `-`, `&`, and `~` are literals on
 /// both sides), and the scan over-abstains on spellings like `[--0]`
 /// (a legitimate range here, literals there) — the conservative
-/// direction, the pattern still ships and binds on the wire.
+/// direction, and the tool fails closed rather than shipping the
+/// pattern unjudged (rounds 43/44).
 fn has_class_set_operation(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     let mut index = 0usize;
@@ -19773,9 +19782,8 @@ mod tests {
         // shape from abstain-compatible (member shipped strict unjudged:
         // the round-23 review's oversize-pattern witness) to exact
         // judging: `abc` violates the 5 KB all-z pattern and fails the
-        // tool closed. Past the source cap the abstention remains (the
-        // pattern still ships and binds on the wire), pinned by the twin
-        // below.
+        // tool closed. Past the source cap the source stays unjudgeable and
+        // the tool fails closed too, pinned by the twin below.
         let judged_pattern = format!("{}$", "z".repeat(4_999));
         let mut tool = test_tool(
             "probe",
@@ -24156,10 +24164,10 @@ mod strict_fixwave_r26 {
         // is ASCII-only — the probe showed `\p{L}{3}` judging `"abc"` a
         // clearing member (wire: no match) and an anchored spelling would
         // judge wire-matchable members violating. The abstention covers
-        // the whole family: the pattern still ships and binds on the wire
-        // (the disclosed `\b` line) but the judge stops making verdicts
-        // with the wrong dialect — which an abstained pattern proves by
-        // never compiling.
+        // the whole family: the source is unjudgeable (the disclosed `\b`
+        // line), so the judge stops making verdicts with the wrong dialect
+        // — which an unjudgeable pattern proves by never compiling — and the
+        // tool fails closed instead of shipping the pattern unjudged.
         for (name, pattern) in [
             ("property-class", "\\p{L}{3}"),
             ("negated-property-class", "\\P{L}{3}"),
@@ -24177,8 +24185,9 @@ mod strict_fixwave_r26 {
                 "{name}: the unicode-class family must abstain — no compile, \
                  no memo entry, the pattern binds on the wire alone"
             );
-            // And end to end: abstention ships the tool strict with the
-            // pattern unjudged — the same line the ECMA-only spellings draw.
+            // And end to end: the unjudgeable pattern refuses the tool
+            // rather than shipping it strict unjudged — the same line the
+            // ECMA-only spellings draw.
             let schema = json!({
                 "type": "object",
                 "properties": {
