@@ -3081,10 +3081,12 @@ async fn responses_scopeless_route_refuses_reasoning_tools_before_dispatch() {
 async fn responses_scoped_route_redirects_text_only_turns_to_the_legacy_policy() {
     let server = MockServer::start().await;
     let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_redirected\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_redirected\",\"summary\":[],\"encrypted_content\":\"opaque-redirected-fixture\"}}\n\n",
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\"}}\n\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Redirected.\"}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Redirected.\"}]}}\n\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Redirected.\"}]}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_redirected\",\"summary\":[],\"encrypted_content\":\"opaque-redirected-fixture\"},{\"type\":\"message\",\"id\":\"msg_fixture\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Redirected.\"}]}]}}\n\n",
     );
     let location = format!("{}/v1/responses/stream", server.uri());
     // The direct open observes the redirect once; the legacy re-open posts
@@ -3117,6 +3119,10 @@ async fn responses_scoped_route_redirects_text_only_turns_to_the_legacy_policy()
         crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
             .unwrap();
     let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    assert!(
+        client.reasoning_endpoint_fingerprint().is_some(),
+        "the initial route must be able to mint replay provenance"
+    );
     let mut request = minimal_responses_request();
     request.model = "gpt-5.5".to_owned();
     let request = client.prepare_outbound_request(request, true).unwrap();
