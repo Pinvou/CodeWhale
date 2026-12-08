@@ -133,6 +133,11 @@ pub(super) fn to_api_tool_name(name: &str) -> String {
 }
 
 pub(super) fn from_api_tool_name(name: &str) -> String {
+    // Accept legacy responses that omit the escape delimiters.
+    decode_bare_hex_escapes(&decode_delimited_tool_name(name))
+}
+
+fn decode_delimited_tool_name(name: &str) -> String {
     let mut out = String::new();
     let mut iter = name.chars().peekable();
     while let Some(ch) = iter.next() {
@@ -175,11 +180,7 @@ pub(super) fn from_api_tool_name(name: &str) -> String {
         out.push('-');
     }
 
-    // Second pass: decode bare hex escapes (e.g. `x00002E`) that the model
-    // may produce when it mangles the `-x00002E-` delimiter form.  Only
-    // decode when the resulting character is one that `to_api_tool_name`
-    // would have encoded (not alphanumeric, not `_`, not `-`).
-    decode_bare_hex_escapes(&out)
+    out
 }
 
 /// Decode bare `x[0-9A-Fa-f]{6}` sequences (optionally followed by `-`)

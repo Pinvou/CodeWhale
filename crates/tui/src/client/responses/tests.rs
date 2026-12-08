@@ -2935,15 +2935,17 @@ async fn responses_validates_scoped_alias_tool_batches() {
 
 #[tokio::test]
 async fn responses_exposes_a_native_tool_after_its_replayable_response_completes() {
+    const TOOL_NAME: &str = "mcp__fixture_literal-x00002E";
+    const WIRE_NAME: &str = "mcp__fixture_literal--x00002E";
     let server = MockServer::start().await;
     let sse = concat!(
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\",\"encrypted_content\":\"fixture_reasoning\"}}\n\n",
-        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\"}}\n\n",
-        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"mcp__fixture_literal--x00002E\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"mcp__fixture_literal--x00002E\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
         "{\"id\":\"rs_fixture\",\"encrypted_content\":\"fixture_reasoning\",\"type\":\"reasoning\"},",
-        "{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"fixture_tool\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}",
+        "{\"type\":\"function_call\",\"id\":\"fc_fixture\",\"call_id\":\"call_fixture\",\"name\":\"mcp__fixture_literal--x00002E\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":42}\"}",
         "]}}\n\n",
     );
     Mock::given(method("POST"))
@@ -2970,15 +2972,31 @@ async fn responses_exposes_a_native_tool_after_its_replayable_response_completes
     let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
     let mut request = minimal_responses_request();
     request.model = "gpt-5.5".to_owned();
+    request.tools = Some(vec![Tool {
+        tool_type: None,
+        name: crate::mcp::McpPool::mcp_model_tool_name("_fixture", "literal-x00002E"),
+        description: "Return a fixture value.".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "value": { "type": "integer" } },
+            "required": ["value"],
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    }]);
     let prepared = client
         .prepare_outbound_request(request.clone(), true)
         .unwrap();
+    assert_eq!(prepared.body["tools"][0]["name"], WIRE_NAME);
     let response = client.handle_responses_message(&prepared).await.unwrap();
     assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
     assert!(matches!(
         response.content.as_slice(),
-        [ContentBlock::Thinking { state: Some(_), .. }, ContentBlock::ToolUse { id, input, .. }]
-        if id == "call_fixture|fc_fixture" && input == &json!({"value": 42})
+        [ContentBlock::Thinking { state: Some(_), .. }, ContentBlock::ToolUse { id, name, input, .. }]
+        if id == "call_fixture|fc_fixture" && name == TOOL_NAME && input == &json!({"value": 42})
     ));
     request.messages.extend([
         Message {
@@ -2999,9 +3017,25 @@ async fn responses_exposes_a_native_tool_after_its_replayable_response_completes
     let input = prepared.body["input"].as_array().unwrap();
     assert!(input.windows(3).any(|chain| chain[0]["id"] == "rs_fixture"
         && chain[1]["id"] == "fc_fixture"
+        && chain[1]["name"] == WIRE_NAME
         && chain[1]["arguments"] == "{\"value\":42}"
         && chain[2]["call_id"] == "call_fixture"
         && chain[2]["output"] == "tool receipt"));
+}
+
+#[test]
+fn responses_finalized_tool_arguments_reject_noncanonical_names() {
+    for name in ["fixture-tool", "fixture-x00002e-tool"] {
+        let event = json!({"item": {
+            "type": "function_call",
+            "id": "fc_fixture",
+            "call_id": "call_fixture",
+            "name": name,
+            "status": "completed",
+            "arguments": "{}",
+        }});
+        assert!(completed_tool_arguments(&event, "fc_fixture", "call_fixture", name).is_none());
+    }
 }
 
 /// `localhost` has no replay scope even in test builds. A finalized native

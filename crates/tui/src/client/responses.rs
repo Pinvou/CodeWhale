@@ -25,8 +25,8 @@ use super::prepared::WireDialect;
 use super::role_placement::{RolePlacement, role_placement};
 use super::wire::{extract_sse_data_value, next_sse_line};
 use super::{
-    DeepSeekClient, ERROR_BODY_MAX_BYTES, bounded_error_text, from_api_tool_name,
-    system_to_instructions, to_api_tool_name,
+    DeepSeekClient, ERROR_BODY_MAX_BYTES, bounded_error_text, decode_delimited_tool_name,
+    from_api_tool_name, system_to_instructions, to_api_tool_name,
 };
 
 /// Base URL path for the Codex Responses endpoint.
@@ -498,6 +498,11 @@ impl DeepSeekClient {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("")
                                                 .to_string();
+                                            let tool_name = if verify_tool_batches {
+                                                decode_delimited_tool_name(&name)
+                                            } else {
+                                                from_api_tool_name(&name)
+                                            };
                                             if verify_tool_batches {
                                                 tool_order_is_replayable &= !item_id.is_empty()
                                                     && !call_id.is_empty()
@@ -521,7 +526,7 @@ impl DeepSeekClient {
                                                 content_block:
                                                     ContentBlockStart::ToolUse {
                                                         id: composite_id,
-                                                        name: from_api_tool_name(&name),
+                                                        name: tool_name,
                                                         input: json!({}),
                                                         caller: None,
                                                     thought_signature: None,
@@ -1106,7 +1111,7 @@ fn completed_tool_arguments<'a>(
         || name.is_empty()
         || call_id.trim() != call_id
         || name.trim() != name
-        || to_api_tool_name(&from_api_tool_name(name)) != name
+        || to_api_tool_name(&decode_delimited_tool_name(name)) != name
         || item
             .get("status")
             .is_some_and(|status| status.as_str() != Some("completed"))
