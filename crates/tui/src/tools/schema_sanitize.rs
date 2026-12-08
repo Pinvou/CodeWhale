@@ -12041,6 +12041,7 @@ pub enum KimiParameterSchemaError {
     RootReferenceConflict,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MfjsLiteralKind {
     Integer,
     Number,
@@ -12048,6 +12049,16 @@ enum MfjsLiteralKind {
 }
 
 fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParameterSchemaError> {
+    // Round 48 (fresh review): the whole-document clone below is only needed
+    // to resolve a root `$ref`. Checking for one first keeps the per-request
+    // hot path free of a full copy for every root-$ref-free schema (the
+    // overwhelmingly common shape).
+    let Some(root) = parameters.as_object() else {
+        return Err(KimiParameterSchemaError::RootMustBeObject);
+    };
+    if !root.contains_key("$ref") {
+        return Ok(());
+    }
     let document = parameters.clone();
     let Some(document_root) = document.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
@@ -12266,17 +12277,29 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
         .filter(|target| target.is_object())
 }
 
-/// Normalize a tool's function schema for Kimi / Moonshot API compatibility.
+/// Push a node's own `type` value down into its `anyOf` / `oneOf` branches.
 ///
 /// Kimi's API enforces stricter JSON Schema validation: when a schema uses
 /// `anyOf` / `oneOf`, the `type` field must be placed inside each item rather
-/// than on the parent object.  This function walks the schema root and any
-/// nested objects, pushing `"type": "object"` down into `anyOf` / `oneOf`
-/// items when present.
+/// than on the parent object. This function removes the node's own `type`
+/// and inserts THAT value into each branch — whatever the node declares, so
+/// `{"type":"string","anyOf":[{}]}` pushes `"string"`, not a fixed
+/// `"object"`.
 ///
-/// Invariant: only mutates objects that carry a top-level `type` + an
-/// `anyOf` or `oneOf` array — pure schemas without conditional alternatives
-/// are left untouched.
+/// The walk visits only the schema-value positions `properties`, `$defs`,
+/// `items`, object-form `additionalProperties`, `anyOf` and `oneOf` — not
+/// "any nested object".
+///
+/// Invariant: only objects carrying a `type` together with an `anyOf` or
+/// `oneOf` array are mutated — pure schemas without conditional alternatives
+/// are left untouched. On such a node the walk also drops an empty
+/// `properties` map after a successful push, because MFJS permits only
+/// annotations beside `anyOf`.
+///
+/// This is ONE step of the MFJS pass, not a complete one: it does not strip
+/// advisory keywords, repair empty `items`, or validate. The production
+/// pipeline runs it inside `sanitize_kimi_parameters_candidate`; a caller
+/// outside that pipeline gets a schema no validator has checked.
 pub fn sanitize_for_kimi(schema: &mut serde_json::Value) {
     // Round 35 (fresh r8 review, live-proven): the type push below skips
     // `$ref` branches on the premise that the definition carries the
@@ -12439,6 +12462,20 @@ fn sanitize_for_kimi_walk(
 pub fn sanitize_for_kimi_parameters(
     parameters: &mut Value,
 ) -> Result<Option<String>, KimiParameterSchemaError> {
+    // Round 48 (fresh review): the 120,000-byte document bound used to be
+    // applied by `validate_mfjs_parameters` only AFTER the clone below and
+    // all five mutation passes had already run, so a hostile multi-megabyte
+    // schema paid two full copies plus five walks before any bound applied.
+    // The bound is a DoS guard on the document, so it is measured here
+    // first — an oversized input is rejected before it is copied or walked.
+    // (The validator keeps its own post-mutation check: it is the authority
+    // on the shape that would actually ship.)
+    if serde_json::to_vec(parameters)
+        .map(|encoded| encoded.len() > MFJS_MAX_SCHEMA_BYTES)
+        .unwrap_or(true)
+    {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     // Work on a clone so a rejected schema remains byte-for-byte unchanged for
     // callers that retain the catalog and retry against another provider.
     let mut candidate = parameters.clone();
@@ -12467,10 +12504,32 @@ fn validate_mfjs_enum(
 
     let values_match_type = match schema_type {
         "string" => values.iter().all(Value::is_string),
+        // Round 48 (fresh review): `mfjs_integer_value` accepts an integral
+        // FLOAT (`1.0`) under `type: "integer"`, so `[1, 1.0]` ships — a
+        // mixed int/float literal pair under the same no-mixed-types clause
+        // the `"number"` arm below now enforces. This arm is left as-is
+        // deliberately: tightening it would newly refuse integral-float
+        // enums that ship today on a real provider lane, and the residual
+        // is disclosed here rather than widening or narrowing the wire on
+        // an unverified server rule.
         "integer" => values
             .iter()
             .all(|value| mfjs_integer_value(value).is_some()),
-        "number" => values.iter().all(Value::is_number),
+        // Round 48 (fresh review): `Value::is_number` alone accepted
+        // `{"type":"number","enum":[1, 2.5]}`, mixing an int literal with a
+        // float literal. The specification's enum clause (quoted at the
+        // fail-closed pin in `kimi_tests`) supports only float/int/str
+        // scalars "并且不支持混合类型 (List 中的每个枚举值的类型必须相同)" —
+        // every member must share one type. Uniformity is decided on the
+        // JSON literal kind (`mfjs_literal_kind`), so an all-int enum and an
+        // all-float enum both keep shipping under `type: "number"`; only a
+        // MIXED one drops the tool closed.
+        "number" => {
+            let mut kinds = values.iter().map(mfjs_literal_kind);
+            let first = kinds.next().flatten();
+            first.is_some_and(|kind| kind != MfjsLiteralKind::String)
+                && kinds.all(|kind| kind == first)
+        }
         _ => false,
     };
     if !values_match_type {
@@ -20353,11 +20412,20 @@ fn sanitize_kimi_parameters_candidate(
     // there instead.
 
     // JSON Schema reads an empty `items` schema as "items are unconstrained",
-    // which is exactly the MFJS-legal shape with the keyword absent. MFJS
-    // itself has no empty schema node and fails the whole tool with
-    // MissingType, so repair the equivalent shape instead of dropping the
-    // tool from the request (the Pinvou browser `evaluate_script` catalog
-    // historically shipped `args: {"type": "array", "items": {}}`).
+    // which is exactly the MFJS-legal shape with the keyword absent. The
+    // engine-local validator requires a concrete `type` on every node, so
+    // `{}` would fail the whole tool with MissingType; repair the equivalent
+    // absent-keyword shape instead of dropping the tool from the request
+    // (the Pinvou browser `evaluate_script` catalog historically shipped
+    // `args: {"type": "array", "items": {}}`).
+    //
+    // Round 48 (fresh review): the premise is ENGINE-LOCAL, not a document
+    // clause. The specification never states that `type` is mandatory, and
+    // it gives `additionalProperties` the DEFAULT value `{}` — which is why
+    // `validate_schema` admits an empty node there through `allow_empty` and
+    // nowhere else (see the call site below). Only the local rule is being
+    // compensated for here, so this repair is semantics-preserving either
+    // way: it removes a keyword whose absence already means "unconstrained".
     remove_empty_mfjs_items_schemas(parameters);
 
     let Some(root) = parameters.as_object() else {
@@ -20546,6 +20614,14 @@ const MFJS_MAX_ANY_OF_ITEMS: usize = 500;
 const MFJS_MAX_OBJECT_DEPTH: usize = 30;
 const MFJS_MAX_TOTAL_PROPERTIES: usize = 3_000;
 const MFJS_MAX_TOTAL_ENUM_VALUES: usize = 1_000;
+// Round 48 (fresh review): the enum-text budget below is measured ONLY
+// for enums longer than this threshold, so a 250-member enum of long
+// strings passes while the same strings at 251 members fail — an
+// availability cliff with no stated basis in the document or in walle's
+// defaults. It is bounded rather than removed: `MFJS_MAX_SCHEMA_BYTES`
+// caps the whole serialized document first, so no member count can push
+// the measured cost past that byte cap, and dropping the threshold would
+// newly refuse documents that ship today. Disclosed instead of changed.
 const MFJS_ENUM_LENGTH_CHECK_THRESHOLD: usize = 250;
 const MFJS_MAX_ENUM_STRING_LENGTH: usize = 75_000;
 const MFJS_MAX_SCHEMA_BYTES: usize = 120_000;
@@ -20760,6 +20836,17 @@ impl<'a> MfjsValidationState<'a> {
         if let Some(additional) = obj.get("additionalProperties") {
             match additional {
                 Value::Bool(_) => {}
+                // Round 48 (fresh review): this is the ONE position that
+                // passes `allow_empty = true`, and it is not arbitrary — the
+                // specification gives `additionalProperties` the default
+                // value `{}` ("additionalProperties 的默认值为 {}",
+                // <https://github.com/MoonshotAI/walle/blob/main/docs/
+                // mfjs-spec.zh.md>, fetched 2026-11-05), so an empty node
+                // there is the documented default shape rather than a shape
+                // the document lacks. Every other schema-value position
+                // (property values, `anyOf` branches, `$defs` entries,
+                // `items`) passes `false` and fails `{}` with MissingType
+                // under the engine-local concrete-`type` rule.
                 Value::Object(_) => self.validate_schema(
                     additional,
                     false,
@@ -32754,6 +32841,148 @@ mod strict_fixwave_r48_covxai {
         assert_eq!(
             budget, 0,
             "the aggregate funnel work must drain the shared pair budget"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r48_tail {
+    //! Round-48 pins from the from-scratch review of this branch, Kimi / MFJS
+    //! lane: the mixed int/float `number` enum the specification refuses, and
+    //! the 120,000-byte bound applied before the mutation passes. Each pin
+    //! reddens on the pre-round-48 shape it covers.
+    use super::*;
+    use serde_json::json;
+
+    /// The specification's enum clause, quoted verbatim at the fail-closed
+    /// pin in `kimi_tests`: enum values are float/int/str scalars and
+    /// "不支持混合类型 (List 中的每个枚举值的类型必须相同)". Pre-round-48 the
+    /// `"number"` arm only checked `Value::is_number`, so
+    /// `{"type":"number","enum":[1, 2.5]}` validated — an int literal beside
+    /// a float literal, the exact mixed-type shape the clause refuses. The
+    /// enum is never stripped, so the tool must drop closed instead.
+    #[test]
+    fn a_number_enum_mixing_int_and_float_literals_fails_closed() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "ratio": {"type": "number", "enum": [1, 2.5]}
+            },
+            "required": ["ratio"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a mixed int/float number enum is outside the documented subset");
+        assert_eq!(
+            error,
+            KimiParameterSchemaError::InvalidKeywordValue,
+            "the enum keyword stays and the validator refuses the tool"
+        );
+    }
+
+    /// Keep-side: uniformity is decided on the JSON literal kind, so an
+    /// all-int and an all-float `number` enum both keep shipping. Only the
+    /// MIXED shape above drops.
+    #[test]
+    fn homogeneous_number_enums_keep_shipping() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "number", "enum": [1, 2]},
+                "ratio": {"type": "number", "enum": [0.5, 1.5]}
+            },
+            "required": ["count", "ratio"]
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("all-int and all-float number enums are the documented shapes");
+        assert_eq!(schema["properties"]["count"]["enum"], json!([1, 2]));
+        assert_eq!(schema["properties"]["ratio"]["enum"], json!([0.5, 1.5]));
+    }
+
+    /// The 120,000-byte bound is a DoS guard on the INPUT, so it now runs
+    /// before the clone and the five mutation passes. This fixture is over
+    /// the cap as authored but well under it after the advisory strip
+    /// removes the `title` blob — pre-round-48 the document paid two full
+    /// copies plus five walks and then SHIPPED; it must now be refused
+    /// cheaply, with the caller's document untouched.
+    #[test]
+    fn an_oversized_document_is_refused_before_the_mutation_passes() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "blob": {
+                    "type": "string",
+                    "title": "t".repeat(130_000)
+                }
+            },
+            "required": ["blob"]
+        });
+        let authored = schema.clone();
+        assert!(
+            serde_json::to_vec(&schema).unwrap().len() > MFJS_MAX_SCHEMA_BYTES,
+            "fixture precondition: the authored document is over the byte bound"
+        );
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("an over-budget input is refused before it is copied or walked");
+        assert_eq!(error, KimiParameterSchemaError::ResourceLimitExceeded);
+        assert_eq!(
+            schema, authored,
+            "the rejected document stays byte-for-byte unchanged"
+        );
+    }
+
+    /// Keep-side for the bound's new position: a document that sits under
+    /// the cap still takes the full pipeline, including the root-`$ref`
+    /// inlining the conditional clone guards.
+    #[test]
+    fn an_in_budget_document_still_takes_the_full_pipeline() {
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {
+                "Body": {
+                    "type": "object",
+                    "properties": {"mode": {"type": "string"}},
+                    "required": ["mode"]
+                }
+            },
+            "$ref": "#/$defs/Body"
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("an in-budget root-$ref document still resolves and validates");
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["mode"]["type"], "string");
+        assert!(
+            schema.get("$ref").is_none(),
+            "the root reference is inlined"
+        );
+    }
+
+    /// `kimi_parameters_preserves_optional_and_nullable_recursive_termination`
+    /// names "optional" recursion, but both of its fixtures mark the
+    /// recursive link REQUIRED inside `Node`, so what it actually pins is a
+    /// root-optional link into a required-recursive definition. A genuinely
+    /// optional recursion — `Node` carrying no `required` at all — had no
+    /// pin. The specification supports recursive `$defs`/`$ref` structure
+    /// definitions, and the prepass's `NonTerminatingReference` line is a
+    /// satisfiability guard rather than a document rule, so this shape ships.
+    #[test]
+    fn an_optional_recursion_without_a_required_link_still_ships() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "node": {"$ref": "#/$defs/Node"}
+            },
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"next": {"$ref": "#/$defs/Node"}}
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("a definition whose recursive link is optional terminates and ships");
+        assert_eq!(
+            schema["$defs"]["Node"]["properties"]["next"]["$ref"], "#/$defs/Node",
+            "the optional recursive reference survives the pipeline"
         );
     }
 }
