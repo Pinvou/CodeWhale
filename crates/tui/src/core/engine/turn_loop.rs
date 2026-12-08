@@ -2590,12 +2590,15 @@ impl Engine {
                 ),
             )
             .await;
+            // Tool replay is verified for this response. An earlier stream's
+            // failure belongs to the turn outcome, not this response's layout.
+            let stream_failed = stream_error.is_some();
             turn_error = turn_error.or(stream_error);
             let requires_native_tool_calls = prepared_stream
                 .as_ref()
                 .is_some_and(|call| call.requires_native_tool_calls);
             if requires_native_tool_calls
-                && (tool_continuation_refused || turn_error.is_some() || pending_resume.is_some())
+                && (tool_continuation_refused || stream_failed || pending_resume.is_some())
             {
                 // A failed or interrupted stream has no verified final
                 // layout. The retry may reuse its visible prefix only.
@@ -2939,7 +2942,7 @@ impl Engine {
             if requires_native_tool_calls
                 && !tool_uses.is_empty()
                 && (current_text_raw != current_text_visible
-                    || turn_error.is_some()
+                    || stream_failed
                     || !unfinished_native_tools.is_empty()
                     || stop_reason.as_deref() != Some("tool_use")
                     || tool_uses

@@ -32187,45 +32187,64 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
     );
 }
 
+struct VerifiedResponsesFixture {
+    model: Arc<crate::llm_client::mock::MockLlmClient>,
+    first_stream_error: std::sync::Mutex<Option<&'static str>>,
+}
+
+impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
+    fn provider_name(&self) -> &'static str {
+        crate::llm_client::LlmClient::provider_name(self.model.as_ref())
+    }
+
+    fn model(&self) -> &str {
+        crate::llm_client::LlmClient::model(self.model.as_ref())
+    }
+
+    fn prepare_stream_call(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::llm_client::PreparedStreamCall> {
+        let mut prepared = crate::llm_client::PreparedStreamCall::plain(request);
+        prepared.requires_native_tool_calls = true;
+        Ok(prepared)
+    }
+
+    async fn create_message(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::models::MessageResponse> {
+        crate::llm_client::LlmClient::create_message(self.model.as_ref(), request).await
+    }
+
+    async fn create_message_stream(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::llm_client::StreamEventBox> {
+        use futures_util::StreamExt;
+
+        let stream =
+            crate::llm_client::LlmClient::create_message_stream(self.model.as_ref(), request)
+                .await?;
+        let Some(message) = self.first_stream_error.lock().unwrap().take() else {
+            return Ok(stream);
+        };
+        let prefix = stream.take_while(|event| {
+            std::future::ready(!matches!(
+                event,
+                Ok(StreamEvent::MessageDelta { .. } | StreamEvent::MessageStop)
+            ))
+        });
+        Ok(Box::pin(prefix.chain(futures_util::stream::once(
+            async move { Err(crate::llm_client::LlmError::ModelError(message.to_owned()).into()) },
+        ))))
+    }
+}
+
 #[tokio::test]
 async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_available() {
     use crate::llm_client::mock::{MockLlmClient, canned};
-    use crate::llm_client::{LlmClient, PreparedStreamCall, StreamEventBox};
-    use crate::models::{
-        ContentBlockStart, Delta, MessageRequest, MessageResponse, OpaqueReasoningState,
-    };
-
-    struct VerifiedResponsesFixture(std::sync::Arc<MockLlmClient>);
-
-    impl LlmClient for VerifiedResponsesFixture {
-        fn provider_name(&self) -> &'static str {
-            LlmClient::provider_name(self.0.as_ref())
-        }
-
-        fn model(&self) -> &str {
-            LlmClient::model(self.0.as_ref())
-        }
-
-        fn prepare_stream_call(
-            &self,
-            request: MessageRequest,
-        ) -> anyhow::Result<PreparedStreamCall> {
-            let mut prepared = PreparedStreamCall::plain(request);
-            prepared.requires_native_tool_calls = true;
-            Ok(prepared)
-        }
-
-        async fn create_message(&self, request: MessageRequest) -> anyhow::Result<MessageResponse> {
-            LlmClient::create_message(self.0.as_ref(), request).await
-        }
-
-        async fn create_message_stream(
-            &self,
-            request: MessageRequest,
-        ) -> anyhow::Result<StreamEventBox> {
-            LlmClient::create_message_stream(self.0.as_ref(), request).await
-        }
-    }
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
 
     for (with_block_stop, with_terminal_tool_delta) in [(true, false), (false, true)] {
         let workspace = tempdir().expect("tempdir");
@@ -32268,7 +32287,10 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
             canned::simple_text_turn("Plain text still works."),
         ]));
         let client: crate::core::model_client::SharedModelClient =
-            std::sync::Arc::new(VerifiedResponsesFixture(model.clone()));
+            Arc::new(VerifiedResponsesFixture {
+                model: model.clone(),
+                first_stream_error: std::sync::Mutex::new(None),
+            });
         let (mut engine, handle) = Engine::new_with_model_client(
             deterministic_engine_config(workspace.path()),
             &Config::default(),
@@ -32327,6 +32349,128 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
         );
         assert_eq!(model.call_count(), 2);
     }
+}
+
+#[tokio::test]
+async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    const FIRST_ERROR: &str = "fixture provider failed after visible text";
+    const STEER: &str = "Read the fixture file before answering.";
+    const TOOL_ID: &str = "verified_read|fc_verified_read";
+    const FILE_TEXT: &str = "verified read result";
+    let workspace = tempdir().expect("workspace");
+    fs::write(workspace.path().join("fixture.txt"), FILE_TEXT).unwrap();
+    let model = Arc::new(MockLlmClient::new(Vec::new()));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(FIRST_ERROR)),
+    });
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client,
+    );
+    let target = engine.begin_steer_turn();
+    let tx_steer = handle.tx_steer.clone();
+    let steer_control = Arc::clone(&handle.steer_control);
+    model.push_factory(move |_| {
+        let id = "responses-after-error".to_owned();
+        steer_control
+            .lock()
+            .unwrap()
+            .register(id.clone(), target)
+            .unwrap();
+        tx_steer
+            .try_send(SteerMessage {
+                id,
+                target,
+                content: STEER.to_owned(),
+            })
+            .unwrap();
+        canned::simple_text_turn("Visible prefix from the failed response.")
+    });
+    let mut response = canned::tool_call_turn(TOOL_ID, "read", r#"{"path":"fixture.txt"}"#);
+    response.splice(
+        1..1,
+        [
+            StreamEvent::ContentBlockStart {
+                index: 1,
+                content_block: ContentBlockStart::Thinking {
+                    thinking: String::new(),
+                },
+            },
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: Delta::ReasoningStateDelta {
+                    state: OpaqueReasoningState {
+                        provider: "fixture".to_owned(),
+                        api: "openai-responses".to_owned(),
+                        model: "fixture".to_owned(),
+                        id: Some("rs_verified_read".to_owned()),
+                        encrypted_content: "opaque-verified-read".to_owned(),
+                        endpoint: Some("fixture-proof".to_owned()),
+                    },
+                },
+            },
+            canned::block_stop(1),
+        ],
+    );
+    model.push_turn(response);
+    model.push_turn(canned::simple_text_turn("The read completed."));
+    let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+        workspace.path().to_owned(),
+    ));
+    registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+    let tools = registry.to_api_tools_with_cache(true);
+    let surface = test_tool_surface(&engine, registry, Some(tools), AppMode::Agent);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    engine.finish_steer_turn(target);
+
+    let requests = model.captured_requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "a previous failed stream must not refuse the clean tool response"
+    );
+    assert!(
+        requests[1]
+            .tools
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool.name == "read")),
+        "the continued request must advertise the real read tool"
+    );
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .flat_map(|msg| &msg.content)
+            .any(|block| { matches!(block, ContentBlock::Text { text, .. } if text == STEER) })
+    );
+    let mut continuation = requests[2].messages.iter().flat_map(|msg| &msg.content);
+    let (content, is_error) = continuation
+        .clone()
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if tool_use_id == TOOL_ID => Some((content, is_error)),
+            _ => None,
+        })
+        .expect("the verified tool result must reach the next request");
+    assert!(
+        !is_error.unwrap_or(false) && content.contains(FILE_TEXT),
+        "{content}"
+    );
+    assert!(continuation.any(|block| {
+        matches!(block, ContentBlock::Thinking { state: Some(state), .. } if state.encrypted_content == "opaque-verified-read")
+    }));
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some_and(|message| message.contains(FIRST_ERROR)));
 }
 
 /// R1: a turn that keeps calling tools past its model-step ceiling ends as a
