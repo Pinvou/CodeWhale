@@ -529,7 +529,15 @@ pub fn build_purge_tool() -> Tool {
         allowed_callers: None,
         defer_loading: None,
         input_examples: None,
-        strict: Some(true),
+        // The purge tool is ad-hoc: it never enters the tool catalog, so it
+        // never passes `prepare_tools_for_strict_mode`, the single funnel that
+        // reshapes a schema into the strict subset. This schema has optional
+        // properties and no `additionalProperties: false`, so shipping
+        // `strict: true` made every purge request 400. `run_purge` also has no
+        // config or base URL, so it cannot answer
+        // `config::strict_tool_mode_for_route`; the safe direction is to send
+        // no strict flag rather than reshape the schema without the route gate.
+        strict: None,
         cache_control: None,
     }
 }
@@ -860,6 +868,8 @@ mod tests {
         let required = ops_item["required"].as_array().unwrap();
         assert!(required.contains(&json!("op")));
         assert!(required.contains(&json!("msg")));
+        // Never ship strict outside `prepare_tools_for_strict_mode`.
+        assert_eq!(tool.strict, None);
     }
 
     use crate::llm_client::mock::MockLlmClient;

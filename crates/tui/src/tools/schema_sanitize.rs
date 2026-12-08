@@ -8874,12 +8874,7 @@ fn has_unsatisfiable_bare_string_domain(schema: &Value) -> bool {
         // `format` value is removed before the gate, so it cannot bind.
         obj.get("format")
             .and_then(Value::as_str)
-            .is_some_and(|format| {
-                matches!(
-                    format,
-                    "email" | "hostname" | "ipv4" | "ipv6" | "uuid"
-                )
-            })
+            .is_some_and(|format| matches!(format, "email" | "hostname" | "ipv4" | "ipv6" | "uuid"))
     }
 
     fn walk(schema: &Value) -> bool {
@@ -29864,4 +29859,3 @@ mod strict_fixwave_r44 {
         assert!(all && strict == Some(true));
     }
 }
-

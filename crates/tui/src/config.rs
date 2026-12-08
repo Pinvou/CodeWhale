@@ -1111,9 +1111,9 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// `tool_choice: "required"`) acts on a route: the user flag AND the
 /// official-route gate. The engine turn-surface build and the child
 /// sub-agent surface both answer through this one predicate (their call
-/// sites landed with the split's engine and subagent layers); the doctor
-/// is the remaining surface — so there is no second
-/// composition to drift. The surfaces still choose their own
+/// sites landed with the split's engine and subagent layers), and the
+/// doctor's custom-endpoint report answers through it too — so there is no
+/// second composition to drift. The surfaces still choose their own
 /// ARGUMENTS: the engine feeds the session provider with the resolved
 /// route's URL, the child feeds its own config's provider and URL (the
 /// per-turn children receive the route-scoped config, off-turn follow-ups
@@ -1123,17 +1123,19 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// report names which surface it answered from — but "the surfaces can
 /// never disagree" holds for the predicate, not for the arguments.
 ///
-/// Round 35 disclosure (fresh r8 review): the admitted provider family
-/// includes `DeepseekAnthropic`, so on the official Anthropic-compat
-/// endpoint this predicate admits the pipeline and the reshaped schemas
-/// ship `strict: true` on the Anthropic Messages wire — the same vendor
-/// host, but a lane where neither the beta routing nor the client's
-/// non-beta `function.strict` strip applies (only the beta Chat
-/// endpoints document strict mode). The two official lanes therefore
-/// apply different strict-field dispositions; disclosed here rather
-/// than defended.
+/// Round 35 (fresh r8 review): `DeepseekAnthropic` is NOT admitted. DeepSeek
+/// documents strict mode only for the `/beta` Chat Completions host
+/// (<https://api-docs.deepseek.com/guides/tool_calls/>); the Anthropic-compat
+/// base `https://api.deepseek.com/anthropic` is not that host, and the strict
+/// section never mentions the Anthropic API format. On that lane neither the
+/// beta routing nor the client's non-beta `function.strict` strip applies
+/// (`body_uses_strict_tools` reads only `/function/strict`), so admitting the
+/// route shipped `strict: true` on the Anthropic Messages wire unobserved.
+/// The route therefore falls through to the same non-strict result every other
+/// non-official route gets.
 pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
-    flag && route_is_official_deepseek_family(provider, base_url)
+    flag && !matches!(provider, ApiProvider::DeepseekAnthropic)
+        && route_is_official_deepseek_family(provider, base_url)
 }
 
 /// Reject a provider/model tuple that we can be confident is invalid *before*
@@ -3327,8 +3329,9 @@ pub struct Config {
     /// keywords other providers document (e.g. OpenAI's
     /// `minItems`/`maxItems`). Since this stack's engine and subagent
     /// layers landed, the turn loop, preview, and child sub-agent surfaces
-    /// key on the route-gated predicate (`strict_tool_mode_for_route`);
-    /// the doctor's route report lands with the doctor layer. On gated
+    /// key on the route-gated predicate (`strict_tool_mode_for_route`), and
+    /// the doctor's custom-endpoint report answers through the same
+    /// predicate. On gated
     /// routes
     /// optional parameters are removed from the schema (reported in the
     /// tool description), non-numeric `const` values land on `enum`, and
@@ -3347,7 +3350,8 @@ pub struct Config {
     /// the route-gated verdict the engine preview builds (this field does
     /// not change those surfaces). The schema-reshaping contract and its
     /// route-gated wiring both exist in this stack's engine and subagent
-    /// layers; the doctor's route report is the doctor layer's.)
+    /// layers; the doctor's route report answers through the same
+    /// predicate.)
     pub strict_tool_mode: Option<bool>,
     /// Additional user-owned system-prompt sources concatenated in declared
     /// order (#454). Paths are expanded via `expand_path` so `~` and env vars

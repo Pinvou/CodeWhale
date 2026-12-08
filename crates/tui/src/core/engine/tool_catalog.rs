@@ -918,18 +918,39 @@ pub(crate) fn active_tools_for_request(
     }
     let mut tools = active_tools_for_step(catalog, active);
     if strict_tool_mode {
-        // `prepare_tools_for_strict_mode` returns whether EVERY tool shipped
-        // `strict: true`. The return is intentionally not consulted: a
-        // per-tool fail-closed outcome (a schema that needs an undocumented
+        // ALL-OR-NOTHING. DeepSeek's strict-mode documentation states the
+        // requirement outright: "In the tools parameter, ALL function need
+        // to set the strict property to true." The previous code read that
+        // stated requirement as undocumented and shipped a MIXED set —
+        // a per-tool fail-closed outcome (a schema needing an undocumented
         // keyword, or a runtime demanding parameters the strict removal
-        // takes away) ships that tool unchanged without the flag beside
-        // `strict: true` siblings, while `tool_choice` follows the route
-        // gate rather than per-tool results. The documents describe strict
-        // mode with every function flagged and leave the server's mixed-set
-        // behavior undocumented; if a probe ever shows the endpoint
-        // rejecting or silently downgrading mixed sets, this discarded
-        // boolean is the lever for an all-or-nothing policy.
-        crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools);
+        // takes away) shipped that tool without the flag beside
+        // `strict: true` siblings.
+        //
+        // Fail-closed is the common case, not the rare one: required
+        // nullables, `not`/`if`/`then`/`else`/`contains`/`prefixItems`/
+        // `propertyNames`/`unevaluated*`/`$id`/`$dynamicRef`,
+        // `patternProperties`, `oneOf`/`allOf`/`dependentSchemas`, type
+        // arrays and null enum members all fail the gate, so a realistic
+        // MCP catalog almost always contains at least one such tool and the
+        // mixed set was the NORMAL case.
+        //
+        // The funnel reshapes schemas as it judges them (optional-property
+        // removal, forced `additionalProperties: false`), so a partial
+        // outcome cannot simply have its flags cleared — the reshaped tool
+        // would ship a NARROWED contract. The pristine pre-funnel set is
+        // restored wholesale instead: every tool keeps its authored schema
+        // and no tool carries `strict`. The cost is that one unshapeable
+        // tool costs the whole catalog strict mode; that is the documented
+        // requirement, and a non-strict request is always usable.
+        let pristine = tools.clone();
+        let all_strict = crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools);
+        if !all_strict {
+            tools = pristine;
+            for tool in &mut tools {
+                tool.strict = None;
+            }
+        }
     }
     Some(tools)
 }
@@ -1957,4 +1978,99 @@ fn plan_visibility_keeps_work_catalog_available() {
 
     let request = active_tools_for_request(&work, &active, true).expect("Work tools");
     assert!(request.iter().any(|tool| tool.name == "bash"));
+}
+#[cfg(test)]
+#[test]
+fn one_unshapeable_tool_costs_the_whole_catalog_strict_mode() {
+    use serde_json::json;
+
+    // DeepSeek's strict-mode doc: "In the tools parameter, ALL function
+    // need to set the strict property to true." A catalog mixing one
+    // shapeable tool with one unshapeable tool must ship EVERY tool
+    // non-strict — and with its AUTHORED schema, because the funnel
+    // reshapes schemas as it judges them.
+    let shapeable = json!({
+        "type": "function",
+        "name": "shapeable",
+        "description": "shapeable",
+        "input_schema": {
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"]
+        }
+    });
+    // `not` is in STRICT_UNREPRESENTABLE_KEYWORDS, so this tool fails the gate.
+    let unshapeable = json!({
+        "type": "function",
+        "name": "unshapeable",
+        "description": "unshapeable",
+        "input_schema": {
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "not": {"required": ["p"]}
+        }
+    });
+    let catalog: Vec<Tool> = [&shapeable, &unshapeable]
+        .into_iter()
+        .map(|value| serde_json::from_value(value.clone()).expect("tool definition"))
+        .collect();
+    let active = HashSet::from(["shapeable".to_string(), "unshapeable".to_string()]);
+
+    let request = active_tools_for_request(&catalog, &active, true).expect("catalog is non-empty");
+
+    assert_eq!(request.len(), 2, "both tools still ship");
+    for tool in &request {
+        assert!(
+            tool.strict.is_none(),
+            "no tool may carry strict in a mixed catalog: {}",
+            tool.name
+        );
+    }
+    // The shapeable tool must keep its AUTHORED schema: the funnel would
+    // otherwise have injected `additionalProperties: false` and removed
+    // optionals, shipping a narrowed contract under no strict flag.
+    let shapeable_out = request
+        .iter()
+        .find(|tool| tool.name == "shapeable")
+        .expect("shapeable tool");
+    assert!(
+        shapeable_out
+            .input_schema
+            .get("additionalProperties")
+            .is_none(),
+        "the pristine schema must be restored, not the funnel's reshape: {}",
+        shapeable_out.input_schema
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_fully_shapeable_catalog_still_ships_strict() {
+    use serde_json::json;
+
+    // Keep side: all-or-nothing must not cost a clean catalog its strict.
+    let tool = json!({
+        "type": "function",
+        "name": "clean",
+        "description": "clean",
+        "input_schema": {
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"]
+        }
+    });
+    let catalog: Vec<Tool> = [&tool]
+        .into_iter()
+        .map(|value| serde_json::from_value(value.clone()).expect("tool definition"))
+        .collect();
+    let active = HashSet::from(["clean".to_string()]);
+
+    let request = active_tools_for_request(&catalog, &active, true).expect("catalog is non-empty");
+    assert_eq!(request.len(), 1);
+    assert_eq!(
+        request[0].strict,
+        Some(true),
+        "a fully shapeable catalog keeps strict"
+    );
 }

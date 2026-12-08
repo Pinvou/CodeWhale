@@ -7551,13 +7551,29 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
                 recommended_base_url: Some(recommended.to_string()),
             }
         }
-        None => DoctorStrictToolModeStatus {
-            enabled: true,
-            status: "custom_endpoint",
-            function_strict_sent: true,
-            message: "enabled; function.strict will be sent to this custom endpoint".to_string(),
-            recommended_base_url: None,
-        },
+        // A custom endpoint only ships `function.strict` when the route gate
+        // admits it, so answer through `strict_tool_mode_for_route` — the same
+        // predicate the engine and child sub-agent surfaces use — rather than
+        // a second rule here. The doctor feeds its launch identity (provider
+        // plus resolved base URL), so its report cannot drift from the wire.
+        None => {
+            let function_strict_sent = crate::config::strict_tool_mode_for_route(
+                config.strict_tool_mode.unwrap_or(false),
+                config.api_provider(),
+                &target.base_url,
+            );
+            DoctorStrictToolModeStatus {
+                enabled: true,
+                status: "custom_endpoint",
+                function_strict_sent,
+                message: if function_strict_sent {
+                    "enabled; function.strict will be sent to this custom endpoint".to_string()
+                } else {
+                    "enabled, but function.strict is stripped for this custom endpoint".to_string()
+                },
+                recommended_base_url: None,
+            }
+        }
     }
 }
 
@@ -14087,7 +14103,7 @@ mod doctor_endpoint_tests {
     }
 
     #[test]
-    fn strict_tool_mode_doctor_marks_custom_endpoint_as_forwarded() {
+    fn strict_tool_mode_doctor_marks_custom_endpoint_as_stripped() {
         let config = Config {
             provider: Some("vllm".to_string()),
             strict_tool_mode: Some(true),
@@ -14097,8 +14113,24 @@ mod doctor_endpoint_tests {
         let status = doctor_strict_tool_mode_status(&config);
 
         assert_eq!(status.status, "custom_endpoint");
-        assert!(status.function_strict_sent);
+        // The route gate keys on the official DeepSeek family, so a non-official
+        // provider never ships `function.strict` — the same verdict the engine
+        // and child sub-agent surfaces reach through `strict_tool_mode_for_route`.
+        assert_eq!(
+            status.function_strict_sent,
+            crate::config::strict_tool_mode_for_route(
+                true,
+                config.api_provider(),
+                &config.deepseek_base_url()
+            )
+        );
+        assert!(!status.function_strict_sent);
         assert!(status.message.contains("custom endpoint"));
+        assert!(status.message.contains("stripped"));
+        assert_eq!(
+            doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
+            false
+        );
     }
 
     #[test]
