@@ -1535,6 +1535,13 @@ fn xai_dead_oneof_note(parameters: &mut Value, demanded: &[String]) -> Option<St
     if dropped.is_empty() {
         return None;
     }
+    // Round 48 (fresh review): `dropped` carries one entry per DROP SITE,
+    // so a name dropped in two sibling branches rendered twice and
+    // inflated the `+N more` remainder. `required_group_label` already
+    // dedups before capping and counting (the round-28 fix for this exact
+    // class); the note now does the same.
+    dropped.sort();
+    dropped.dedup();
     // The names are schema-authored and this note is appended to the tool
     // description the model reads, so they go through the same neutralising
     // and capping contract the strict lane uses (round 43, fresh review): the
@@ -1805,6 +1812,12 @@ impl<'a> PairAdmission<'a> {
             // fallback (fail closed).
             if let (Some(left_set), Some(right_set)) =
                 (pinned_value_set(left_entry), pinned_value_set(right_entry))
+                // Round 48 (fresh review): the inner sweep re-invokes
+                // `pinned_value_set` per (candidate x other-branch), which
+                // is the O(B x N^2) multiplier the pair cap does not bound.
+                // Past the per-node work budget the arm stands down and the
+                // caller abstains (pass-through) instead of paying it.
+                && xai_pair_proof_work_left() > 0
                 // The same enclosing bound as Arm 1 (review 5940770432):
                 // a sibling composition on the container could reject the
                 // pinned witness just as it rejects the omission witness.
@@ -2445,6 +2458,45 @@ const XAI_DEFECT_BRANCH_CAP: usize = 500;
 /// no-mutation line as the branch cap.
 const XAI_DEFECT_PAIR_PROOF_CAP: usize = 20_000;
 
+/// Round 48 (fresh review): the per-NODE work budget for one R2
+/// ordered-pair proof scan — the bound `XAI_DEFECT_PAIR_PROOF_CAP` is not.
+///
+/// The pair cap counts PAIRS, and every other cap in this lane counts
+/// counts (branches <= 500, ordered pairs <= 20_000, document <= 120_000
+/// bytes) or set members (<= 256). None of them bounds the work ONE proof
+/// pays: a 141-branch union of 100-member enum branches sat under all three
+/// caps and still paid ~1.4x10^10 `schema_value_equal` comparisons per node
+/// per request, because Arm 2 re-invokes `pinned_value_set` per (pair x
+/// other-branch) inside `left_set.iter().any(...)` and the pair cap is
+/// per node. `sanitize_for_xai_parameters` runs per request over the tool
+/// catalog, so a hostile third-party MCP tool schema made every xAI-routed
+/// request pay tens of seconds of synchronous CPU.
+///
+/// `pinned_value_set` charges its member count against this budget;
+/// exhaustion makes the scan ABSTAIN (`None` from
+/// `unions_lack_pairwise_discrimination` — pass-through, the no-mutation
+/// answer every cap here draws) rather than routing the union to the
+/// flattening fallback. It is refilled per node at the scan's entry, so a
+/// hostile node cannot drain a later node's proof.
+const XAI_DEFECT_PAIR_WORK_CAP: usize = 2_000_000;
+
+thread_local! {
+    /// The per-node pair-proof work left (round 48). `0` reads as
+    /// exhausted.
+    static XAI_PAIR_PROOF_WORK_LEFT: std::cell::Cell<usize> =
+        std::cell::Cell::new(XAI_DEFECT_PAIR_WORK_CAP);
+}
+
+/// The per-node pair-proof work left; `0` reads as exhausted (round 48).
+fn xai_pair_proof_work_left() -> usize {
+    XAI_PAIR_PROOF_WORK_LEFT.with(std::cell::Cell::get)
+}
+
+/// Refill the per-node pair-proof work budget (round 48).
+fn xai_pair_proof_work_refill() {
+    XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.set(XAI_DEFECT_PAIR_WORK_CAP));
+}
+
 /// Round 33 (fresh r6 review): the xAI rehearsal's document byte gate —
 /// the lane's analogue of the Kimi validator's MFJS byte cap. The walk's
 /// call caps bound COUNTS, not per-proof BYTES; past this gate the lane
@@ -2567,7 +2619,7 @@ fn xai_drop_dead_nested_oneofs(
     let Some(obj) = schema.as_object_mut() else {
         if let Value::Array(items) = schema {
             for item in items {
-                xai_drop_dead_nested_oneofs(item, dropped, depth + 1, demanded);
+                xai_drop_dead_nested_oneofs(item, dropped, depth + 1, &[]);
             }
         }
         return;
@@ -2586,9 +2638,21 @@ fn xai_drop_dead_nested_oneofs(
     // fallback strips the compositions before this walk runs, so their
     // `required` groups survive only in the note — thread them into the
     // sibling-level demand set at the depth they were read from.
-    if depth == 0 {
-        required.extend(demanded.iter().cloned());
-    }
+    //
+    // Round 48 (fresh review): the demand set is SCOPED, not global. The
+    // root compositions' names arrive at depth 0; every descent that is NOT
+    // into a composition branch now passes an EMPTY set (a property's own
+    // schema is not a sibling of the root's branches), and every descent
+    // into `anyOf`/`oneOf`/`allOf` items passes the union of those items'
+    // own `required` names. That is the sibling-branch demand the drop
+    // could not see: reached at depth >= 1 through a composition descent,
+    // the SIBLING branch's `required` was in neither `required` nor
+    // `has_same_instance_applicator` (which reads the object whose
+    // `properties` map is scanned, and the PARENT holding the `oneOf` is
+    // skipped entirely), so a property a sibling alternative still demands
+    // was deleted — turning a valid exactly-one into a wire-invalid union
+    // and emitting a note claiming a removal that did not happen.
+    required.extend(demanded.iter().cloned());
     // Round 41 (live-proven): a same-instance applicator can demand a
     // dropped name through a branch's own `required`
     // (`allOf:[{required:["x"]}, ...]` beside `properties.x`), and the
@@ -2615,7 +2679,7 @@ fn xai_drop_dead_nested_oneofs(
             {
                 dead_names.push(name.clone());
             } else {
-                xai_drop_dead_nested_oneofs(property_schema, dropped, depth + 1, demanded);
+                xai_drop_dead_nested_oneofs(property_schema, dropped, depth + 1, &[]);
             }
         }
         for name in &dead_names {
@@ -2628,6 +2692,9 @@ fn xai_drop_dead_nested_oneofs(
     // silently deleted a conditional constraint. `items`/
     // `additionalProperties` stay (a nested object's optional removal is
     // the same disclosed widening as at the root).
+    // Round 48 (fresh review): `$def` joins the descent list — it is the
+    // spelling round 44 made the documented and shipped one, and every
+    // other name-map walker in this module already visits it.
     for key in [
         "items",
         "additionalProperties",
@@ -2635,17 +2702,50 @@ fn xai_drop_dead_nested_oneofs(
         "oneOf",
         "allOf",
         "$defs",
+        "$def",
         "definitions",
     ] {
         if let Some(child) = obj.get_mut(key) {
-            if key == "anyOf" || key == "oneOf" || key == "allOf" {
+            if matches!(key, "anyOf" | "oneOf" | "allOf") {
+                // Round 48: the SIBLING branches' own `required` names are
+                // this scope's demand set — see the doc above.
+                let sibling_demanded: Vec<String> = child
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("required"))
+                            .filter_map(Value::as_array)
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if let Value::Array(items) = child {
                     for item in items {
-                        xai_drop_dead_nested_oneofs(item, dropped, depth + 1, demanded);
+                        xai_drop_dead_nested_oneofs(item, dropped, depth + 1, &sibling_demanded);
                     }
                 }
+            } else if matches!(key, "$defs" | "$def" | "definitions") {
+                // Round 48: the name→schema MAP itself is not a schema
+                // node. Walking it as one read the definition NAMES as
+                // keywords and never descended into the definitions
+                // themselves, so a dead union under `$defs`/`$def`/
+                // `definitions` was never dropped. Every value of a
+                // definition map IS a schema, so iterate the values — the
+                // same line `DefectWalk::compute_defect` and
+                // `strip_annotation_keywords` draw. Availability only:
+                // the mis-reads could keep a name alive, never drop one.
+                if let Value::Object(map) = child {
+                    for definition in map.values_mut() {
+                        xai_drop_dead_nested_oneofs(definition, dropped, depth + 1, &[]);
+                    }
+                } else {
+                    xai_drop_dead_nested_oneofs(child, dropped, depth + 1, &[]);
+                }
             } else {
-                xai_drop_dead_nested_oneofs(child, dropped, depth + 1, demanded);
+                xai_drop_dead_nested_oneofs(child, dropped, depth + 1, &[]);
             }
         }
     }
@@ -3052,6 +3152,16 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
             return None;
         }
     }
+    // Round 48 (fresh review): charge this call's scan to the per-node
+    // pair-proof work budget. Exhaustion does NOT change this function's
+    // own verdict direction (a decline here routes the union to the
+    // flattening fallback, which MUTATES) — the caller reads the drained
+    // budget and abstains to pass-through instead.
+    let charge = values_arr.map_or(1, Vec::len);
+    XAI_PAIR_PROOF_WORK_LEFT.with(|cell| {
+        let left = cell.get();
+        cell.set(left.saturating_sub(charge));
+    });
     let mut values = if let Some(pinned) = obj.get("const") {
         vec![pinned.clone()]
     } else {
@@ -3063,7 +3173,15 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
     };
     // `const` and `enum` constrain jointly: a co-present `enum` admits the
     // pinned const only when the const is one of its members.
-    if let Some(allowed) = obj.get("enum").and_then(Value::as_array) {
+    //
+    // Round 48 (fresh review): the retain ran on the ENUM-ONLY case too,
+    // where `values` IS `allowed` — an N(N+1)/2 self-scan that is
+    // semantically a no-op (5,050 `schema_value_equal` calls on a
+    // 100-member enum, re-paid on every `pinned_value_set` call). The
+    // block is scoped to the co-present spelling its comment describes.
+    if obj.contains_key("const")
+        && let Some(allowed) = obj.get("enum").and_then(Value::as_array)
+    {
         values.retain(|candidate| {
             allowed
                 .iter()
@@ -3270,6 +3388,17 @@ fn strip_annotation_keywords(value: &mut Value) {
                 "description",
                 "default",
                 "examples",
+                // Round 48 (fresh review): the SINGULAR spelling was
+                // missing from the removal list while this same
+                // function's literal arm already treats `example` as
+                // instance data and `oneof_branches_provably_overlap`
+                // treats it as inert. `oneOf: [{"type":"string",
+                // "example":"a"}, {"type":"string","example":"b"}]`
+                // therefore stayed unequal on the rehearsal clone, R1
+                // missed, no other arm fired, and xAI received two
+                // validation-equivalent branches — an exactly-one that
+                // admits nothing.
+                "example",
                 "$comment",
                 "deprecated",
                 "readOnly",
@@ -3490,6 +3619,9 @@ fn unions_lack_pairwise_discrimination(
     };
     let groups: Vec<Vec<&str>> = branches.iter().map(branch_required_names).collect();
     let mut proofs = 0usize;
+    // Round 48 (fresh review): the per-node work budget the pair cap is
+    // not — see `XAI_DEFECT_PAIR_WORK_CAP`.
+    xai_pair_proof_work_refill();
     for (left, left_group) in groups.iter().enumerate() {
         for (right, right_group) in groups.iter().enumerate() {
             if left == right {
@@ -3501,14 +3633,21 @@ fn unions_lack_pairwise_discrimination(
                 // no-mutation answer, like the branch cap.
                 return None;
             }
-            if !admission.pair_discriminated(
+            let discriminated = admission.pair_discriminated(
                 left,
                 &branches[left],
                 &branches[right],
                 left_group,
                 right_group,
                 0,
-            ) {
+            );
+            if xai_pair_proof_work_left() == 0 {
+                // Round 48: the per-proof work drained — abstain to
+                // PASS-THROUGH (the no-mutation answer the branch cap and
+                // the pair cap draw), never to the flattening fallback.
+                return None;
+            }
+            if !discriminated {
                 return Some(format!(
                     "R2 branches {left} and {right} are not pairwise discriminated \
                      over the root-valid domain at {path}"
@@ -4239,7 +4378,11 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                             return false;
                         }
                         let mut budget = pair_budget_take();
-                        let covered = !branches.iter().any(|branch| {
+                        // Round 48 (fresh review): this reads true when NO
+                        // branch covers the node's key set — the
+                        // fail-closed arm. The old name said the
+                        // opposite of what it holds.
+                        let no_branch_covers = !branches.iter().any(|branch| {
                             branch_property_closure(branch, root).is_some_and(|closure| {
                                 closure == node_set
                                     // Key equality is necessary, not sufficient: an
@@ -4263,7 +4406,7 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                             })
                         });
                         pair_budget_give_back(budget);
-                        covered
+                        no_branch_covers
                     })
             })
         {
@@ -8434,8 +8577,16 @@ fn wrapper_witness(
                     PINNED_OBJECT_JUDGE_DEPTH,
                 )
         };
+    // Round 48 (fresh review): `side_carries_unprovable_domain` reads only
+    // the side it is given, so the sibling's and other's verdicts are
+    // loop-invariant across the alternative walk. Hoisted out of it — the
+    // screen below used to re-walk both sides (to `DOMAIN_SCAN_DEPTH`) once
+    // per alternative.
+    let sibling_unprovable =
+        sibling.is_some_and(|side| side_carries_unprovable_domain(side, DOMAIN_SCAN_DEPTH));
+    let other_unprovable = side_carries_unprovable_domain(other, DOMAIN_SCAN_DEPTH);
     let mut witness_work = 0usize;
-    alternatives.iter().any(|alternative| {
+    let witness = alternatives.iter().any(|alternative| {
         let alternative_judgment = side_judgment(alternative);
         // The FIRST pinned side among {alternative, sibling, other} owns
         // the enumeration: every instance of a pinned side is one of its
@@ -8490,19 +8641,51 @@ fn wrapper_witness(
         // at ANY depth, see `side_carries_unprovable_domain`), the trio
         // intersection is exactly what cannot be proven here, and an
         // unprovable witness is not a satisfiability witness -- fail closed.
-        let unprovable_domains = [Some(alternative), sibling, Some(other)]
+        let unprovable_domains = usize::from(side_carries_unprovable_domain(
+            alternative,
+            DOMAIN_SCAN_DEPTH,
+        )) + usize::from(sibling_unprovable)
+            + usize::from(other_unprovable);
+        if unprovable_domains >= 2 {
+            return false;
+        }
+        // Round 48 (fresh review, live-proven): ONE lattice side beside TWO
+        // interval sides is still Helly number 3, so the `>= 2` screen
+        // above does not catch it and the pairwise fall-through below
+        // checks all three PAIRS and never the JOINT window — each pair's
+        // window is formed from the TWO sides `numeric_windows_cross` is
+        // given, so every pair admits a multiple while the three-way window
+        // admits none. The caller then adds the third pair separately.
+        // `{integer, 15..=30, anyOf:[{integer, 1..=20}]}` beside
+        // `{integer, multipleOf: 7}` certified satisfiable that way and
+        // shipped a covering branch `strict: true` callable by nothing.
+        // The joint window of all three sides is decided here against every
+        // side's `multipleOf`; a bounded window no SOUND scan admitted
+        // refuses, the same fail-closed line `numeric_windows_cross` draws
+        // for the pair. A genuinely satisfiable trio (a joint window that
+        // does hold a common multiple) keeps its pairwise verdict.
+        let trio_sides: Vec<&Map<String, Value>> = [Some(alternative), sibling, Some(other)]
             .into_iter()
             .flatten()
-            .filter(|side| side_carries_unprovable_domain(side, DOMAIN_SCAN_DEPTH))
-            .count();
-        if unprovable_domains >= 2 {
+            .filter_map(Value::as_object)
+            .collect();
+        if joint_windows_cross(&trio_sides) {
             return false;
         }
         schema_pair_satisfiable(alternative, other, root, depth + 1, budget)
             && sibling.is_none_or(|sibling| {
                 schema_pair_satisfiable(alternative, sibling, root, depth + 1, budget)
             })
-    })
+    });
+    // Round 48 (fresh review): `WITNESS_WORK_CAP` bounds ONE
+    // `wrapper_witness` CALL and the pair budget bounds the number of
+    // calls; nothing bounded their product (1024 x 4096 funnel judgments
+    // per tool). Charge the funnel work this call paid to the tool's pair
+    // budget, so an exhausted call drains it and every later pair judgment
+    // in this tool takes the exhaustion arm — fail closed beside a judged
+    // constraint, the direction the budget already draws.
+    *budget = budget.saturating_sub(witness_work);
+    witness
 }
 /// Whether SOME value can satisfy two schema nodes at once — the pair a
 /// union instance must satisfy jointly. Only provable contradictions
@@ -8785,9 +8968,17 @@ fn schema_pair_satisfiable(
         // empty numeric domain. When the wrapper's branches FORCE a
         // numeric domain, the sibling and other windows range over that
         // domain, so the crossing is judged here directly.
+        // Round 48 (fresh review): `Unknown` used to read as "does not
+        // force" here, contradicting both the `NumericForcing` doc ("Unknown
+        // lets the caller fail closed beside contradicting bounds") and the
+        // sibling caller in the composition arm, which treats `Unknown`
+        // beside contradicting bounds as fail-closed. `Unknown` marks a
+        // forcing the hop/depth budget exhausted, so the crossing judgment
+        // the skipped traversal would have paid is exactly the one that
+        // must not be skipped — refuse when the windows cross.
         if matches!(
             branch_forces_numeric_checked(wrapper, root, 4),
-            NumericForcing::Forces
+            NumericForcing::Forces | NumericForcing::Unknown
         ) && let (Some(sibling_obj), Some(other_obj)) = (sibling.as_object(), other.as_object())
             && (numeric_windows_cross(sibling_obj, other_obj)
                 || numeric_windows_cross(other_obj, sibling_obj))
@@ -9042,15 +9233,18 @@ fn schema_pair_satisfiable(
     // string-pinned enums beside them) are satisfied by that string; a
     // crossing arm that ignored the domain failed the whole union closed
     // for nothing. The same domain line the per-node crossing arm draws.
-    // Round 33 (fresh r6 review, live-proven): a side FORCES numeric
-    // through its wrapper branches too — `anyOf:[{$ref:w},{$ref:w}]` with
-    // `minimum:20` beside the wrapper's `maximum:10` answered satisfiable
-    // because neither RAW side carried `"type"`, while the branches force
-    // number/integer through their definitions. The forcing check reads
-    // the same branch-resolution the composition arm's bounds judgment
-    // uses; `Unknown` (unresolvable ref, depth exhaustion) abstains the
-    // forcing — the crossing stays declined there, the conservative
-    // direction for the pair verdict itself.
+    // The forcing this arm reads is the sides' OWN declared type.
+    //
+    // Round 48 (fresh review): the round-33 fix for a side forcing numeric
+    // through its WRAPPER branches lives in the `anyOf` arm above — it
+    // reads `branch_forces_numeric_checked(wrapper, root, 4)` on the
+    // wrapper and judges `numeric_windows_cross(sibling, other)` there.
+    // The `anyOf` clause this arm used to carry was UNREACHABLE: the
+    // `for (wrapper, other) in [(a, b), (b, a)]` loop above returns on
+    // every side that carries an `anyOf` array (past the alternative cap
+    // it returns `false`, otherwise it returns the wrapper witness or the
+    // sibling pair verdict), so no `anyOf`-bearing side ever reaches this
+    // arm. The clause and its misattributed comment are deleted here.
     let window_bounds_present = [a_obj, b_obj].iter().any(|obj| {
         obj.keys().any(|key| {
             matches!(
@@ -9064,18 +9258,7 @@ fn schema_pair_satisfiable(
             matches!(
                 obj.get("type").and_then(Value::as_str),
                 Some("number" | "integer")
-            ) || obj
-                .get("anyOf")
-                .and_then(Value::as_array)
-                .is_some_and(|branches| {
-                    !branches.is_empty()
-                        && branches.iter().all(|branch| {
-                            matches!(
-                                branch_forces_numeric_checked(branch, root, 4),
-                                NumericForcing::Forces
-                            )
-                        })
-                })
+            )
         });
     !(numeric_forced
         && (numeric_windows_cross(a_obj, b_obj) || numeric_windows_cross(b_obj, a_obj)))
@@ -10373,6 +10556,190 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         return true;
     }
     undecidable_bounded_multiple(a, b)
+}
+
+/// Round 48 (fresh review, live-proven): whether the JOINT numeric window
+/// of every side in a composition trio admits no common number — the N-way
+/// generalization of the pair decision [`numeric_windows_cross`] makes for
+/// exactly two sides.
+///
+/// Intervals are Helly number 2, so the pairwise composition
+/// `wrapper_witness` falls through to is sound for bounds. A `multipleOf`
+/// lattice is not: ONE lattice side beside TWO interval sides makes the
+/// trio Helly number 3, and `numeric_windows_cross` forms the joint window
+/// of THE TWO SIDES IT IS GIVEN — so each pair's window is satisfiable while
+/// the three-way window is not. This forms the joint edges from EVERY
+/// side's own exact edges, tightens each by its own inclusivity, and asks
+/// the same bounded integer scan (`window_admits_all_wire_multiples`) and
+/// the same round-45 per-multiple + joint-lcm fractional lattice decision
+/// the pair runs. A BOUNDED window with a `multipleOf` in play that no
+/// SOUND scan admitted refuses — the fail-closed line
+/// `numeric_windows_cross`'s `undecidable_bounded_multiple` guard draws.
+/// An unbounded window is untouched: a positive finite `multipleOf` has
+/// infinitely many multiples inside any half-open window.
+///
+/// The pair function is left exactly as it is — its verdicts are pinned
+/// across the suite, and the trio site is the only caller that needs the
+/// N-way window.
+fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
+    let multiples: Vec<f64> = sides
+        .iter()
+        .filter_map(|obj| obj.get("multipleOf"))
+        .filter_map(Value::as_f64)
+        .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
+        .collect();
+    if multiples.is_empty() {
+        return false;
+    }
+    // The stricter of both documented spellings per side; at a tie the
+    // exclusive spelling is the stricter one (the value must clear it, not
+    // merely reach it) — the rule `numeric_windows_cross`'s `edge` draws.
+    let lower_edge = |obj: &Map<String, Value>| -> Option<(i128, bool)> {
+        let inclusive = obj.get("minimum").and_then(bounds_number);
+        let exclusive = obj.get("exclusiveMinimum").and_then(bounds_number);
+        match (inclusive, exclusive) {
+            (Some(inclusive), Some(exclusive)) => {
+                Some((i128::max(inclusive, exclusive), inclusive > exclusive))
+            }
+            (Some(inclusive), None) => Some((inclusive, true)),
+            (None, Some(exclusive)) => Some((exclusive, false)),
+            (None, None) => None,
+        }
+    };
+    let upper_edge = |obj: &Map<String, Value>| -> Option<(i128, bool)> {
+        let inclusive = obj.get("maximum").and_then(bounds_number);
+        let exclusive = obj.get("exclusiveMaximum").and_then(bounds_number);
+        match (inclusive, exclusive) {
+            (Some(inclusive), Some(exclusive)) => {
+                Some((i128::min(inclusive, exclusive), inclusive < exclusive))
+            }
+            (Some(inclusive), None) => Some((inclusive, true)),
+            (None, Some(exclusive)) => Some((exclusive, false)),
+            (None, None) => None,
+        }
+    };
+    // The joint of every side's exact edge: the stricter value wins, and at
+    // a tie both sides' inclusivity must hold.
+    let joint = |edges: Vec<Option<(i128, bool)>>, larger_wins: bool| -> Option<(i128, bool)> {
+        let mut joined: Option<(i128, bool)> = None;
+        for (exact, inclusive) in edges.into_iter().flatten() {
+            joined = Some(match joined {
+                None => (exact, inclusive),
+                Some((previous, previous_inclusive)) => {
+                    if exact == previous {
+                        (exact, previous_inclusive && inclusive)
+                    } else if (exact > previous) == larger_wins {
+                        (exact, inclusive)
+                    } else {
+                        (previous, previous_inclusive)
+                    }
+                }
+            });
+        }
+        joined
+    };
+    let has_lower = sides
+        .iter()
+        .any(|obj| obj.contains_key("minimum") || obj.contains_key("exclusiveMinimum"));
+    let has_upper = sides
+        .iter()
+        .any(|obj| obj.contains_key("maximum") || obj.contains_key("exclusiveMaximum"));
+    let joint_lower = joint(sides.iter().map(|obj| lower_edge(obj)).collect(), true);
+    let joint_upper = joint(sides.iter().map(|obj| upper_edge(obj)).collect(), false);
+    // A `multipleOf` in play with no SOUND scan that admitted a witness
+    // cannot certify the trio: a BOUNDED window refuses, an unbounded one
+    // is untouched.
+    let undecidable_bounded_multiple =
+        |sound_scan_admitted: bool| !sound_scan_admitted && has_lower && has_upper;
+    let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) =
+        (joint_lower, joint_upper)
+    else {
+        return undecidable_bounded_multiple(false);
+    };
+    let scan_lower = if lower_inclusive {
+        Some(lower)
+    } else {
+        lower.checked_add(1)
+    };
+    let scan_upper = if upper_inclusive {
+        Some(upper)
+    } else {
+        upper.checked_sub(1)
+    };
+    let mut sound_scan_admitted = false;
+    match (scan_lower, scan_upper) {
+        (Some(lower), Some(upper)) if lower <= upper => {
+            let multiples_all_integral =
+                multiples.iter().all(|m| m.is_finite() && m.fract() == 0.0);
+            let integer_scan_sound = lower == upper
+                || sides.iter().any(|obj| match obj.get("type") {
+                    Some(Value::String(spelling)) => spelling == "integer",
+                    Some(Value::Array(spellings)) => {
+                        spellings.len() == 1
+                            && spellings[0].as_str().is_some_and(|s| s == "integer")
+                    }
+                    _ => false,
+                })
+                || multiples_all_integral;
+            if integer_scan_sound
+                && upper
+                    .checked_sub(lower)
+                    .is_some_and(|span| span < WINDOW_SCAN_SPAN)
+            {
+                match window_admits_all_wire_multiples(lower, upper, &multiples) {
+                    Some(false) => return true,
+                    Some(true) => sound_scan_admitted = true,
+                    None => {}
+                }
+            }
+            if !integer_scan_sound {
+                // Round 45's fractional lattice decision, the same one
+                // `numeric_windows_cross` runs: per multiple, then the
+                // joint lcm step. A candidate is only declared absent when
+                // it clears the window by more than the float tolerance, so
+                // a genuinely satisfiable trio is never emptied by rounding.
+                let lower_f = lower as f64;
+                let upper_f = upper as f64;
+                let span = upper_f - lower_f;
+                let tolerance = (span.abs() + 1.0) * 1e-9;
+                let admits = |step: f64| -> bool {
+                    bounded_window_admits_multiple(lower_f, false, upper_f, false, step)
+                        .unwrap_or(true)
+                };
+                if multiples.iter().any(|step| !admits(*step)) {
+                    return true;
+                }
+                if multiples.len() >= 2 {
+                    let mut step = multiples[0];
+                    for other in &multiples[1..] {
+                        let product = step * other;
+                        if !product.is_finite() {
+                            step = f64::NAN;
+                            break;
+                        }
+                        let (mut x, mut y) = (step.abs(), other.abs());
+                        let mut guard = 0u32;
+                        while y > 1e-12 && guard < 64 {
+                            let next = x - (x / y).floor() * y;
+                            x = y;
+                            y = next;
+                            guard += 1;
+                        }
+                        step = if x > 1e-12 { product / x } else { f64::NAN };
+                    }
+                    if step.is_finite() && step > span + tolerance && !admits(step) {
+                        return true;
+                    }
+                }
+                sound_scan_admitted = true;
+            }
+        }
+        // The tightened joint window is empty (or the span was negative all
+        // along): no numeric instance satisfies every side.
+        (Some(_), Some(_)) => return true,
+        _ => {}
+    }
+    undecidable_bounded_multiple(sound_scan_admitted)
 }
 
 /// Whether an `anyOf` branch is a schema the strict documents describe: a
@@ -25442,9 +25809,21 @@ mod strict_fixwave_r31 {
         );
         // The literal-skip alignment: annotations inside instance data
         // stay verbatim on the clone.
-        let mut clone = json!({"example": {"title": "literal", "type": 1}});
+        //
+        // Round 48 (fresh review): this assertion used `example` as the
+        // literal-data representative. `example` is annotation-only on the
+        // wire and the removal loop already stripped its plural and its
+        // `default` sibling, so the representative was never consistent
+        // with the family it stood for — and leaving `example` unstripped
+        // kept `oneOf: [{"type":"string","example":"a"}, {"type":"string",
+        // "example":"b"}]` unequal on the rehearsal clone, so R1 missed and
+        // xAI received two validation-equivalent exactly-one branches that
+        // admit nothing. `example` now joins `examples`/`default` in the
+        // removal loop; `const` — a genuinely live literal-skip spelling —
+        // carries the assertion's intent.
+        let mut clone = json!({"const": {"title": "literal", "type": 1}});
         strip_annotation_keywords(&mut clone);
-        assert_eq!(clone["example"]["title"], json!("literal"));
+        assert_eq!(clone["const"]["title"], json!("literal"));
     }
 
     #[test]
