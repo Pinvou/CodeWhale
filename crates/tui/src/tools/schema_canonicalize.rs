@@ -53,8 +53,15 @@ pub fn canonicalize_schema(value: &mut Value) {
             // the sanitizer's literal-key line already carries — without
             // them the canonicalizer reordered bytes inside `examples`
             // objects the sanitizer had just promised byte-for-byte).
-            const INSTANCE_DATA_KEYS: &[&str] =
-                &["enum", "const", "default", "examples", "example"];
+            //
+            // The list itself is NOT hand-copied: it is the sanitizer's own
+            // `pub(crate) STRICT_LITERAL_KEYS`, whose doc says it exists to
+            // retire "the hand-copied invariant class this constant exists
+            // to retire". A local copy here drifted silently against it —
+            // round 25 had to widen this very list by hand when the
+            // sanitizer's grew the two `examples` spellings — so the two
+            // sets now share one definition and cannot desynchronize.
+            const INSTANCE_DATA_KEYS: &[&str] = crate::tools::schema_sanitize::STRICT_LITERAL_KEYS;
             // Sort `required` arrays (they are sets per JSON Schema spec).
             if let Some(Value::Array(req)) = map.get_mut("required") {
                 sort_string_array(req);
@@ -126,6 +133,22 @@ pub fn canonicalize_schema(value: &mut Value) {
                 // `examples`. Array values are name tables (already
                 // sorted above); schema values walk as schema nodes; the
                 // map's trigger names sort like every other name map.
+                //
+                // Round 48 (fresh review): the array-value skip below used to
+                // apply to EVERY key in this arm, not just the two
+                // dependency tables the comment above describes. The six
+                // schema-name maps (`properties`, `patternProperties`,
+                // `$defs`, `definitions`, `$def`, `dependentSchemas`)
+                // are walked unconditionally — an array value there is not a
+                // JSON Schema shape, but the base tree walked it, and
+                // stopping silently made two documents differing only in
+                // `$defs.x[0].required` order keep different bytes against
+                // this module's prefix-cache-stability contract on every
+                // provider lane. Only `dependencies` / `dependentRequired`
+                // skip array values, and for the reason the round-34
+                // comment gives: their arrays are NAME TABLES already sorted
+                // by the two blocks above.
+                let skip_array_values = matches!(k.as_str(), "dependencies" | "dependentRequired");
                 if matches!(
                     k.as_str(),
                     "properties"
@@ -149,7 +172,7 @@ pub fn canonicalize_schema(value: &mut Value) {
                     let mut entries: Vec<(String, Value)> = old.into_iter().collect();
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     for (_name, prop_schema) in entries.iter_mut() {
-                        if prop_schema.is_object() {
+                        if prop_schema.is_object() || !skip_array_values {
                             canonicalize_schema(prop_schema);
                         }
                     }
@@ -657,5 +680,107 @@ mod r34_dependency_traversal_pins {
             serde_json::to_string(&right).unwrap(),
             "the dependency schema canonicalizes under an examples-named trigger"
         );
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r48_tail {
+    //! Round-48 pins from the from-scratch review of this branch: the
+    //! array-value scope of the exclusive name-map arm and the shared
+    //! instance-data key list. Each pin reddens on the pre-round-48 shape
+    //! it covers.
+    use super::*;
+    use serde_json::json;
+
+    /// `{"<keyword>": <value>}` built explicitly — `json!` treats a bare
+    /// identifier key as a literal name, not as the variable's value.
+    fn single_key(keyword: &str, value: Value) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert(keyword.to_string(), value);
+        Value::Object(map)
+    }
+
+    /// The six SCHEMA name maps walk array-valued entries, so two documents
+    /// differing only in an element's `required` order still produce
+    /// identical bytes. Pre-round-48 the arm guarded the walk with
+    /// `is_object()` for every key, so these kept different bytes on every
+    /// provider lane (`canonicalize_schema` runs for all tools at
+    /// `tools/registry.rs`).
+    #[test]
+    fn array_valued_schema_name_map_entries_still_canonicalize() {
+        for keyword in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "$def",
+            "dependentSchemas",
+        ] {
+            let mut left = single_key(
+                keyword,
+                json!({"x": [{"type": "object", "required": ["b", "a"]}]}),
+            );
+            let mut right = single_key(
+                keyword,
+                json!({"x": [{"type": "object", "required": ["a", "b"]}]}),
+            );
+            canonicalize_schema(&mut left);
+            canonicalize_schema(&mut right);
+            assert_eq!(
+                left[keyword]["x"][0]["required"],
+                json!(["a", "b"]),
+                "{keyword}: an array-valued entry's elements canonicalize as schema nodes"
+            );
+            assert_eq!(
+                serde_json::to_string(&left).unwrap(),
+                serde_json::to_string(&right).unwrap(),
+                "{keyword}: logically-equal documents must keep identical bytes"
+            );
+        }
+    }
+
+    /// The two DEPENDENCY tables keep skipping array values: their arrays are
+    /// name tables the blocks above already sorted, and walking them as
+    /// schema nodes would reorder an element's own `required` — bytes that
+    /// are trigger names / instance data, not a schema contract. This pin
+    /// reddens if `skip_array_values` is dropped.
+    #[test]
+    fn dependency_name_table_arrays_are_not_walked_as_schemas() {
+        for keyword in ["dependencies", "dependentRequired"] {
+            let mut schema = single_key(keyword, json!({"a": [{"required": ["b", "a"]}]}));
+            canonicalize_schema(&mut schema);
+            assert_eq!(
+                schema[keyword]["a"][0]["required"],
+                json!(["b", "a"]),
+                "{keyword}: an array value is a name table, not a schema node"
+            );
+        }
+    }
+
+    /// The instance-data skip list is the sanitizer's own constant, not a
+    /// hand copy. A local duplicate drifted once already (round 25 had to
+    /// widen it by hand). Two halves, each covering a different failure
+    /// mode: the `assert_eq!` reddens if the SANITIZER's set drifts from
+    /// the five documented members, and the walk half reddens if the
+    /// CANONICALIZER stops skipping any member that set names — which is
+    /// what a reintroduced private list would do. A private list that
+    /// happens to be exactly equal is invisible to any pin; the import is
+    /// what prevents that case, and this pin keeps both halves honest.
+    #[test]
+    fn the_instance_data_skip_list_is_the_sanitizers_own_constant() {
+        assert_eq!(
+            crate::tools::schema_sanitize::STRICT_LITERAL_KEYS,
+            &["enum", "const", "default", "examples", "example"],
+            "the shared literal-key set keeps its documented members"
+        );
+        // And the walk honors every member the shared constant names.
+        for &keyword in crate::tools::schema_sanitize::STRICT_LITERAL_KEYS {
+            let mut schema = single_key(keyword, json!({"required": ["b", "a"]}));
+            canonicalize_schema(&mut schema);
+            assert_eq!(
+                schema[keyword]["required"],
+                json!(["b", "a"]),
+                "{keyword}: instance data keeps its authored bytes"
+            );
+        }
     }
 }
