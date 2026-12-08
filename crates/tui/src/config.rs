@@ -976,8 +976,11 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
     }
 }
 
-/// Whether the route is an official DeepSeek-family endpoint — the only place
-/// the DeepSeek strict tool pipeline may act on the wire.
+/// Whether the route is an official DeepSeek-family endpoint — a necessary
+/// condition for the DeepSeek strict tool pipeline, but not a sufficient
+/// one: [`strict_tool_mode_for_route`] additionally requires membership in
+/// the canonical `/beta` list, because only those routes keep
+/// `function.strict` on the wire.
 ///
 /// The pipeline (`prepare_tools_for_strict_mode` plus
 /// `tool_choice: "required"`) encodes DeepSeek's beta strict contract: every
@@ -1023,10 +1026,9 @@ pub(crate) use codewhale_config::{DEEPSEEK_CANONICAL_BETA_URLS, DEEPSEEK_CANONIC
 /// followed by a path (`/`), so `api.deepseek.com.evil.example`, userinfo
 /// tricks, explicit ports, and lookalike hosts all fail. No whitespace
 /// trimming anywhere in the match: the client's strict-host sets and the
-/// doctor's classifier string-match the URL without trimming, so
-/// admitting a padded URL here alone would put the pipeline in scope on a
-/// route the wire does not canonicalize — the flag would leak past the
-/// non-beta strip. A padded URL (leading, trailing, or interior
+/// doctor's classifier string-match the URL without trimming, so a padded
+/// URL must not count as an official host — it names a route the wire does
+/// not canonicalize. A padded URL (leading, trailing, or interior
 /// whitespace) degrades to out-of-scope instead.
 pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
     if base_url.chars().any(char::is_whitespace) {
@@ -1052,22 +1054,26 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
         // The path must be text the wire surfaces describe: the client splices
         // its path suffix onto the configured URL and the strip/beta sets
         // string-match the text, so a path the HTTP layer would canonicalize
-        // or percent-encode admits the pipeline in scope on a route no
-        // surface's string model describes. Invisible characters (U+200B,
+        // or percent-encode must not put the pipeline in scope on a route no
+        // surface's string model describes. (The canonical-beta arm of
+        // `strict_tool_mode_for_route` rejects these spellings too, by literal
+        // membership on the normalized URL; this keeps the host gate's own
+        // answer aligned with it.) Invisible characters (U+200B,
         // U+FEFF and friends are not `char::is_whitespace`), control bytes,
         // and dot segments (`/beta/../v1` lands on the canonical non-beta
         // path after URL normalization — the one endpoint class where the
-        // flag must be stripped) all degrade to out of scope, the same line
+        // wire strips the flag) all degrade to out of scope, the same line
         // the whitespace and query/fragment rejections draw. The literal
         // segment compare misses the ENCODED spellings of exactly that
         // class: WHATWG URL normalization (the parser under reqwest)
         // percent-decodes `%2e` for dot-segment detection, so
-        // `/beta/%2e%2e/v1` lands on `/v1/...` with the flag kept, and it
+        // `/beta/%2e%2e/v1` lands on `/v1/...` rather than on the beta
+        // endpoint, and it
         // folds backslashes into path separators for special schemes, so
         // `/beta\..\v1` normalizes the same way. Every official endpoint
         // path is plain letters and slashes, so any `%` escape or `\` in
         // the path degrades to out of scope outright — the conservative
-        // direction: the flag is withheld, never leaked.
+        // direction: the pipeline is withheld, never leaked.
         if !rest.bytes().all(|byte| (0x21..=0x7E).contains(&byte)) {
             return false;
         }
@@ -1076,8 +1082,8 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
         }
         // An empty path segment merges away under slash-collapsing proxies:
         // `https://api.deepseek.com//v1` lands on the canonical non-beta
-        // `/v1` endpoint while the strict flag was kept for the literal
-        // path — the same normalization drift the dot-segment and
+        // `/v1` endpoint, not on the beta endpoint the strict pipeline
+        // assumes — the same normalization drift the dot-segment and
         // percent-encoded rejections close. A single trailing slash stays
         // legal (the route identity folds it), so only INTERIOR empty
         // segments reject.
@@ -1087,7 +1093,8 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
         // (0x22/0x3C/0x3E/0x60/0x7B/0x7D) — join the same rejection: the
         // admitted string and the wire's request path disagreed
         // (`/beta<x>` serializes as `/beta%3Cx%3E`), landing a 404 on the
-        // official host with the flag kept. The comment above claims "a
+        // official host instead of the beta endpoint the pipeline assumes.
+        // The comment above claims "a
         // path the HTTP layer would canonicalize or percent-encode" is
         // excluded; these six bytes are the last spellings where that was
         // false (round 23).
@@ -1109,7 +1116,8 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 
 /// Whether the DeepSeek strict tool pipeline (schema reshaping plus
 /// `tool_choice: "required"`) acts on a route: the user flag AND the
-/// official-route gate. The engine turn-surface build and the child
+/// official-route gate AND canonical `/beta` membership. The engine
+/// turn-surface build and the child
 /// sub-agent surface both answer through this one predicate (their call
 /// sites landed with the split's engine and subagent layers), and the
 /// doctor's custom-endpoint report answers through it too — so there is no
@@ -1122,6 +1130,20 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// strips reshaping or downgrades `tool_choice`), and the doctor's route
 /// report names which surface it answered from — but "the surfaces can
 /// never disagree" holds for the predicate, not for the arguments.
+///
+/// The canonical-beta arm is what makes the pipeline's contract and the
+/// wire's contract the same contract. The chat wire
+/// (`deepseek_base_url_supports_strict_tools`, `client/chat.rs`) strips
+/// `function.strict` on `DEEPSEEK_CANONICAL_NON_BETA_URLS` and keeps it on
+/// official-host paths outside both canonical lists — while the request there
+/// still goes to the non-beta `chat/completions` path. A host-level gate
+/// alone therefore reshaped schemas (a NARROWED contract: optional properties
+/// removed, `additionalProperties: false` forced, keywords stripped) and
+/// forced `tool_choice: "required"` on routes where no strict flag ships at
+/// all, and shipped `strict: true` to an endpoint that does not document it.
+/// Only `DEEPSEEK_CANONICAL_BETA_URLS` both keeps the flag and routes to
+/// `beta/chat/completions`, so that list — normalized exactly the way the
+/// wire normalizes — is the scope.
 ///
 /// Round 35 (fresh r8 review): `DeepseekAnthropic` is NOT admitted. DeepSeek
 /// documents strict mode only for the `/beta` Chat Completions host
@@ -1136,6 +1158,111 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
     flag && !matches!(provider, ApiProvider::DeepseekAnthropic)
         && route_is_official_deepseek_family(provider, base_url)
+        && base_url_is_canonical_deepseek_beta(base_url)
+}
+
+/// Whether `base_url` is one of the canonical DeepSeek `/beta` endpoints —
+/// the only routes where the wire keeps `function.strict` AND the request is
+/// routed to `beta/chat/completions`. Normalizes exactly the way the chat
+/// wire does (`deepseek_base_url_supports_strict_tools`: trailing `/`
+/// trimmed, ASCII-lowercased, no whitespace trim), so the gate and the wire
+/// cannot disagree about which routes honor the flag. Every other spelling
+/// falls out of scope: non-beta canonical URLs, official-host paths outside
+/// both canonical lists, padded URLs, query/fragment URLs, and custom
+/// endpoints.
+fn base_url_is_canonical_deepseek_beta(base_url: &str) -> bool {
+    let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
+    DEEPSEEK_CANONICAL_BETA_URLS.contains(&normalized.as_str())
+}
+
+#[cfg(test)]
+mod strict_tool_mode_canonical_beta_pins {
+    use super::*;
+
+    /// The route gate admits ONLY the canonical `/beta` endpoints. The
+    /// pipeline narrows schemas (optional properties removed,
+    /// `additionalProperties: false` forced, keywords stripped) and forces
+    /// `tool_choice: "required"`, so admitting a route whose wire strips or
+    /// misroutes `function.strict` would ship a narrowed contract with no
+    /// strict flag to justify it — or ship `strict: true` to an endpoint
+    /// that does not document it.
+    #[test]
+    fn strict_tool_mode_for_route_admits_only_canonical_beta_urls() {
+        // Admitted: the canonical beta endpoints, plus the trailing-slash
+        // and uppercase spellings the client normalizes the same way.
+        for url in [
+            "https://api.deepseek.com/beta",
+            "https://api.deepseeki.com/beta",
+            "https://api.deepseek.com/beta/",
+            "HTTPS://API.DEEPSEEK.COM/BETA",
+            "HTTPS://API.DEEPSEEK.COM/BETA/",
+        ] {
+            assert!(
+                strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                "{url} is a canonical beta route"
+            );
+        }
+        // The predicate keys on the shared constants, so the two canonical
+        // lists cannot drift from it.
+        for url in DEEPSEEK_CANONICAL_BETA_URLS {
+            assert!(
+                strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                "{url} is a canonical beta route"
+            );
+        }
+        for url in DEEPSEEK_CANONICAL_NON_BETA_URLS {
+            assert!(
+                !strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                "{url} is not a canonical beta route"
+            );
+        }
+        // Rejected: non-beta canonical endpoints, official-host paths outside
+        // both canonical lists, custom endpoints, and the padded / query /
+        // fragment spellings no wire surface matches.
+        for url in [
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/v1",
+            "https://api.deepseeki.com",
+            "https://api.deepseeki.com/v1",
+            "https://api.deepseek.com/foo",
+            "https://api.deepseek.com/v1/extra",
+            "https://api.deepseek.com/anthropic",
+            "https://llm.example.com/v1",
+            "http://127.0.0.1:9/v1",
+            " https://api.deepseek.com/beta",
+            "https://api.deepseek.com/beta ",
+            "https://api.deepseek.com/beta?x=1",
+            "https://api.deepseek.com/beta#f",
+        ] {
+            assert!(
+                !strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                "{url} is not a canonical beta route"
+            );
+        }
+        // The provider-family restriction and the `DeepseekAnthropic`
+        // exclusion both still hold on the admitted URL.
+        assert!(strict_tool_mode_for_route(
+            true,
+            ApiProvider::DeepseekCN,
+            "https://api.deepseek.com/beta"
+        ));
+        assert!(!strict_tool_mode_for_route(
+            true,
+            ApiProvider::DeepseekAnthropic,
+            "https://api.deepseek.com/beta"
+        ));
+        assert!(!strict_tool_mode_for_route(
+            true,
+            ApiProvider::Openai,
+            "https://api.deepseek.com/beta"
+        ));
+        // The user flag alone never enables the pipeline.
+        assert!(!strict_tool_mode_for_route(
+            false,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta"
+        ));
+    }
 }
 
 /// Reject a provider/model tuple that we can be confident is invalid *before*
@@ -3322,12 +3449,16 @@ pub struct Config {
     pub memory_path: Option<String>,
     /// When true, set `tool_choice: "required"` and opt compatible function
     /// schemas into DeepSeek beta strict mode — meant to be effective only
-    /// on official DeepSeek-family routes (provider-typed DeepSeek on the
-    /// `api.deepseek.com` / legacy `api.deepseeki.com` hosts; the scope
-    /// gate is `strict_tool_mode_for_route`), because the schema reshaping
-    /// follows DeepSeek's strict documents and would otherwise strip
-    /// keywords other providers document (e.g. OpenAI's
-    /// `minItems`/`maxItems`). Since this stack's engine and subagent
+    /// on the canonical DeepSeek `/beta` endpoints (provider-typed DeepSeek
+    /// on `https://api.deepseek.com/beta` / legacy
+    /// `https://api.deepseeki.com/beta`; the scope gate is
+    /// `strict_tool_mode_for_route`), because the schema reshaping follows
+    /// DeepSeek's strict documents and would otherwise strip keywords other
+    /// providers document (e.g. OpenAI's `minItems`/`maxItems`), and
+    /// because only those endpoints keep `function.strict` on the wire.
+    /// Non-beta canonical URLs, official-host paths outside the canonical
+    /// lists, and custom endpoints are out of scope: nothing is reshaped and
+    /// no tool is sent with `strict`. Since this stack's engine and subagent
     /// layers landed, the turn loop, preview, and child sub-agent surfaces
     /// key on the route-gated predicate (`strict_tool_mode_for_route`), and
     /// the doctor's custom-endpoint report answers through the same

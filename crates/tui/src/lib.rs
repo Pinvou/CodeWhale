@@ -7546,7 +7546,7 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
                 status: "fallback_non_beta",
                 function_strict_sent: false,
                 message:
-                    "enabled, but function.strict is stripped for this non-beta DeepSeek endpoint"
+                    "enabled, but strict mode is not applied on this non-beta DeepSeek endpoint; tool schemas are not reshaped and no tool is sent with function.strict"
                         .to_string(),
                 recommended_base_url: Some(recommended.to_string()),
             }
@@ -7556,6 +7556,9 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
         // predicate the engine and child sub-agent surfaces use — rather than
         // a second rule here. The doctor feeds its launch identity (provider
         // plus resolved base URL), so its report cannot drift from the wire.
+        // The gate requires canonical `/beta` membership, so this arm can
+        // only ever answer false: nothing strips a flag on a custom endpoint,
+        // the pipeline simply does not act on the route.
         None => {
             let function_strict_sent = crate::config::strict_tool_mode_for_route(
                 config.strict_tool_mode.unwrap_or(false),
@@ -7569,7 +7572,7 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
                 message: if function_strict_sent {
                     "enabled; function.strict will be sent to this custom endpoint".to_string()
                 } else {
-                    "enabled, but function.strict is stripped for this custom endpoint".to_string()
+                    "enabled, but strict mode is not applied on this custom endpoint; tool schemas are not reshaped and no tool is sent with function.strict".to_string()
                 },
                 recommended_base_url: None,
             }
@@ -14076,6 +14079,10 @@ mod doctor_endpoint_tests {
 
         assert_eq!(status.status, "fallback_non_beta");
         assert!(!status.function_strict_sent);
+        // The pipeline no longer acts here either, so the report must not
+        // claim a client-side strip.
+        assert!(status.message.contains("not applied"));
+        assert!(!status.message.contains("stripped"));
         assert_eq!(
             status.recommended_base_url.as_deref(),
             Some(crate::config::DEFAULT_DEEPSEEK_BASE_URL)
@@ -14103,7 +14110,7 @@ mod doctor_endpoint_tests {
     }
 
     #[test]
-    fn strict_tool_mode_doctor_marks_custom_endpoint_as_stripped() {
+    fn strict_tool_mode_doctor_reports_custom_endpoint_as_not_strict() {
         let config = Config {
             provider: Some("vllm".to_string()),
             strict_tool_mode: Some(true),
@@ -14113,8 +14120,8 @@ mod doctor_endpoint_tests {
         let status = doctor_strict_tool_mode_status(&config);
 
         assert_eq!(status.status, "custom_endpoint");
-        // The route gate keys on the official DeepSeek family, so a non-official
-        // provider never ships `function.strict` — the same verdict the engine
+        // The route gate requires canonical `/beta` membership, so a custom
+        // endpoint never ships `function.strict` — the same verdict the engine
         // and child sub-agent surfaces reach through `strict_tool_mode_for_route`.
         assert_eq!(
             status.function_strict_sent,
@@ -14125,12 +14132,43 @@ mod doctor_endpoint_tests {
             )
         );
         assert!(!status.function_strict_sent);
+        // Nothing strips a flag on a custom endpoint: the pipeline simply
+        // does not act on the route. The message must not claim a removal.
         assert!(status.message.contains("custom endpoint"));
-        assert!(status.message.contains("stripped"));
+        assert!(status.message.contains("not applied"));
+        assert!(!status.message.contains("stripped"));
         assert_eq!(
             doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
             false
         );
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_reports_explicit_beta_endpoint_as_strict() {
+        for base_url in [
+            "https://api.deepseek.com/beta",
+            "https://api.deepseek.com/beta/",
+            "HTTPS://API.DEEPSEEK.COM/BETA",
+        ] {
+            let config = Config {
+                strict_tool_mode: Some(true),
+                base_url: Some(base_url.to_string()),
+                ..Default::default()
+            };
+
+            let status = doctor_strict_tool_mode_status(&config);
+
+            assert!(status.enabled, "{base_url}");
+            assert_eq!(status.status, "ready", "{base_url}");
+            assert!(status.function_strict_sent, "{base_url}");
+            assert!(status.message.contains("beta endpoint"), "{base_url}");
+            assert!(status.recommended_base_url.is_none(), "{base_url}");
+            assert_eq!(
+                doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
+                true,
+                "{base_url}"
+            );
+        }
     }
 
     #[test]

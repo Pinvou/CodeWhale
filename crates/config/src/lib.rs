@@ -4877,11 +4877,15 @@ pub const DEEPSEEK_CANONICAL_BETA_URLS: &[&str] = &[
 /// The canonical DeepSeek non-beta chat endpoints, lowercase with any
 /// trailing `/` trimmed: the chat wire strips `function.strict` here
 /// (only `/beta` supports it) and the doctor reports `fallback_non_beta`.
-/// The strict host gate (`url_is_official_deepseek_host` in the TUI) is
-/// deliberately broader than both canonical lists — any path on the hosts
-/// it recognizes — and every URL in these lists is pinned to pass that
-/// gate in the TUI's `config` tests. As with the beta list, membership
-/// says nothing about officialness.
+/// The TUI's strict route gate (`strict_tool_mode_for_route`) does not act
+/// on these URLs at all — it requires membership in
+/// [`DEEPSEEK_CANONICAL_BETA_URLS`], because only those routes keep the
+/// flag and reach `beta/chat/completions`. The host gate it composes with
+/// (`url_is_official_deepseek_host` in the TUI) stays deliberately broader
+/// than both canonical lists — any path on the hosts it recognizes — and
+/// every URL in these lists is pinned to pass that host gate in the TUI's
+/// `config` tests. As with the beta list, membership says nothing about
+/// officialness.
 pub const DEEPSEEK_CANONICAL_NON_BETA_URLS: &[&str] = &[
     "https://api.deepseek.com",
     "https://api.deepseek.com/v1",
