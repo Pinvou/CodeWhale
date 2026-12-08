@@ -9923,6 +9923,15 @@ fn rewrite_alias_reference(reference: &str) -> Option<String> {
 /// the document, wherever it sits -- a reference under an extension key the
 /// merge walk does not descend still points at a table the merge renamed, so
 /// correctness follows the POINTER path, not the reference own location.
+///
+/// One position family is exempt: under `enum` / `const` / `default` /
+/// `examples` the document is INSTANCE data, not schema (the same literal-key
+/// set the dependent-keyword strip walk has honored since round 13). A
+/// `$ref`-shaped key inside an accepted enum value is a literal string the
+/// provider must receive byte-for-byte — rewriting it to the documented
+/// table spelling silently rejected values the declared schema admits (the
+/// round-48 review P2), and the post-rename re-check cannot catch it because
+/// it skips literal keys the same way.
 fn rewrite_alias_references_everywhere(schema: &mut Value) {
     match schema {
         Value::Object(obj) => {
@@ -9933,7 +9942,10 @@ fn rewrite_alias_references_everywhere(schema: &mut Value) {
                     *text = rewritten;
                 }
             }
-            for (_, child) in obj.iter_mut() {
+            for (key, child) in obj.iter_mut() {
+                if matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
+                    continue;
+                }
                 rewrite_alias_references_everywhere(child);
             }
         }
@@ -10612,12 +10624,15 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
     //
     // The scan stays an INTEGER scan: a real-valued window holds
     // fractions between the points (`[1, 2] x 0.01` admits 1.28
-    // exactly), so it runs only when a side forces integers, the
-    // tightened window holds the single point — or, round 42 (fresh r11
-    // review), every `multipleOf` in play is INTEGRAL: every wire
-    // multiple of an integral m is an integer, so the integer-line scan
-    // stays exhaustive over real-valued windows then too. Fractional
-    // multiples keep a number-typed pair on the crossing arms' read.
+    // exactly), so it runs only when a side forces integers — or, round
+    // 42 (fresh r11 review), every `multipleOf` in play is INTEGRAL:
+    // every wire multiple of an integral m is an integer, so the
+    // integer-line scan stays exhaustive over real-valued windows then
+    // too. The round-48 review withdrew the third arm ("the tightened
+    // window holds the single point"): a ±1-tightened single point is
+    // still a full unit interval for real instances, whose witnesses the
+    // point walk misses. Fractional multiples keep a continuous pair on
+    // the raw-bounds lattice decision.
     let integer_scan_sound_for = |obj: &Map<String, Value>| match obj.get("type") {
         Some(Value::String(spelling)) => spelling == "integer",
         Some(Value::Array(spellings)) => {
@@ -10684,20 +10699,87 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         } else {
             upper.checked_sub(1)
         };
+        // Round 48 review P2 (fractional witnesses survive): the ±1
+        // exclusive-edge tightening — and with it the whole integer-line
+        // scan — is only sound when every admissible instance is an
+        // INTEGER. A side forcing `integer`, or an integral multipleOf
+        // (every wire multiple of it is an integer), gives that guarantee.
+        // The old single-point arm read the TIGHTENED `lower == upper` as
+        // a guarantee, which continuous windows refute: the raw window
+        // (0,1] tightens to [1,1] and the point walk then misses the
+        // witnesses 0.6 / 0.7 that the raw bounds hold. Continuous
+        // windows keep their raw bounds and openness for the fractional
+        // lattice decision below.
+        let multiples_all_integral = multiples.iter().all(|m| m.is_finite() && m.fract() == 0.0);
+        let integer_guaranteed =
+            integer_scan_sound_for(a) || integer_scan_sound_for(b) || multiples_all_integral;
+        // The fractional lattice decision on the RAW bounds and their real
+        // openness, shared by the nonempty-tightened arm (no integer
+        // guarantee) and the emptied-tightened arm (continuous window).
+        // Returns true when the raw window provably admits no common
+        // multiple; false means a witness survives.
+        let decide_fractional_lattice = || -> bool {
+            let lower_f = lower as f64;
+            let upper_f = upper as f64;
+            let span = upper_f - lower_f;
+            let tolerance = (span.abs() + 1.0) * 1e-9;
+            // Round 47: BOTH edges are read. The pre-round-47 shape
+            // tested only the upper edge, so the `-1e-9` slack in
+            // `ceil(lower_f / step - 1e-9)` could land the candidate
+            // below the window (`1 / 1e300 - 1e-9` rounds up to `-0.0`)
+            // and certify an empty lattice satisfiable. An undecidable
+            // read still abstains compatible here; the end-of-function
+            // bounded-window guard owns the refusal. The openness flags
+            // are the raw edges' own — a hard-coded exclusive read used
+            // to deny an inclusive bound's witness that sits exactly on
+            // it.
+            let admits = |step: f64| -> bool {
+                bounded_window_admits_multiple(
+                    lower_f,
+                    lower_inclusive,
+                    upper_f,
+                    upper_inclusive,
+                    step,
+                )
+                .unwrap_or(true)
+            };
+            if multiples.iter().any(|step| !admits(*step)) {
+                return true;
+            }
+            if multiples.len() >= 2 {
+                let mut step = multiples[0];
+                for other in &multiples[1..] {
+                    let product = step * other;
+                    if !product.is_finite() {
+                        step = f64::NAN;
+                        break;
+                    }
+                    // gcd by the Euclidean iteration; abstain on a
+                    // non-converging or degenerate read.
+                    let (mut x, mut y) = (step.abs(), other.abs());
+                    let mut guard = 0u32;
+                    while y > 1e-12 && guard < 64 {
+                        let next = x - (x / y).floor() * y;
+                        x = y;
+                        y = next;
+                        guard += 1;
+                    }
+                    step = if x > 1e-12 { product / x } else { f64::NAN };
+                }
+                if step.is_finite() && step > span + tolerance && !admits(step) {
+                    return true;
+                }
+            }
+            false
+        };
         match (scan_lower, scan_upper) {
-            (Some(lower), Some(upper)) if lower <= upper => {
-                let multiples_all_integral =
-                    multiples.iter().all(|m| m.is_finite() && m.fract() == 0.0);
-                let integer_scan_sound = lower == upper
-                    || integer_scan_sound_for(a)
-                    || integer_scan_sound_for(b)
-                    || multiples_all_integral;
-                if integer_scan_sound
-                    && upper
-                        .checked_sub(lower)
+            (Some(scan_lower), Some(scan_upper)) if scan_lower <= scan_upper => {
+                if integer_guaranteed
+                    && scan_upper
+                        .checked_sub(scan_lower)
                         .is_some_and(|span| span < WINDOW_SCAN_SPAN)
                 {
-                    match window_admits_all_wire_multiples(lower, upper, &multiples) {
+                    match window_admits_all_wire_multiples(scan_lower, scan_upper, &multiples) {
                         Some(false) => return true,
                         Some(true) => sound_scan_admitted = true,
                         None => {}
@@ -10707,88 +10789,38 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                 // scan must not silently fall through to the bounds-only
                 // crossing arms below. `multipleOf` is a lattice, not an
                 // interval, so bounds alone cannot see the emptiness the
-                // lattice causes — and the arms are exactly what control
-                // reaches when the scan is skipped. Live witnesses that
-                // shipped `strict: true` on a language admitting nothing:
-                //   [1,1.2] with multipleOf 0.7        -> no multiple at all
-                //   [1,2]   with multipleOf 3          -> no multiple of 3
-                //   [1,1.4] with multipleOf 0.5 vs 0.3 -> no COMMON multiple
-                //   the exclusive-bound spelling of the last
-                //
-                // A blanket refusal is WRONG here: round 41 deliberately
-                // restored availability for a real-valued window the
-                // integer-point scan emptied (`[1, 2] x 0.01` admits 1.28
-                // exactly), and that pin must keep passing. So this decides
-                // the fractional lattice directly instead of refusing:
-                //
-                //  * per multiple — a witness must be a multiple of EVERY
-                //    side's `multipleOf`, so if any single m admits no
-                //    multiple inside the tightened window the pair is empty;
-                //  * jointly — the common multiples of m1 and m2 form the
-                //    lattice `lcm(m1, m2) * Z`, so when that step exceeds
-                //    the window width at most one candidate exists, and it
-                //    is checked directly.
-                //
-                // Both read with a conservative margin: a candidate is only
-                // declared absent when it clears the window by more than the
-                // float tolerance, so a genuinely satisfiable pair is never
-                // emptied by rounding. Borderline lattices keep abstaining —
-                // the disclosed residual.
-                if !integer_scan_sound {
-                    let lower_f = lower as f64;
-                    let upper_f = upper as f64;
-                    let span = upper_f - lower_f;
-                    let tolerance = (span.abs() + 1.0) * 1e-9;
-                    // Round 47: BOTH edges are read. The pre-round-47 shape
-                    // tested only the upper edge, so the `-1e-9` slack in
-                    // `ceil(lower_f / step - 1e-9)` could land the candidate
-                    // below the window (`1 / 1e300 - 1e-9` rounds up to `-0.0`)
-                    // and certify an empty lattice satisfiable. An undecidable
-                    // read still abstains compatible here; the end-of-function
-                    // bounded-window guard owns the refusal.
-                    let admits = |step: f64| -> bool {
-                        bounded_window_admits_multiple(lower_f, false, upper_f, false, step)
-                            .unwrap_or(true)
-                    };
-                    if multiples.iter().any(|step| !admits(*step)) {
+                // lattice causes. The round-45/47 fractional lattice
+                // decision now runs on the RAW bounds through
+                // `decide_fractional_lattice` — the same witnesses it
+                // refuses ([1,1.2] x 0.7, [1,2] x 3, [1,1.4] x {0.5,0.3}
+                // and the exclusive-bound spelling of the first) still
+                // cross, and the round-41 availability pin (`[1, 2] x 0.01`
+                // admits 1.28) keeps passing on the raw inclusive bounds.
+                if !integer_guaranteed {
+                    if decide_fractional_lattice() {
                         return true;
                     }
-                    if multiples.len() >= 2 {
-                        let mut step = multiples[0];
-                        for other in &multiples[1..] {
-                            let product = step * other;
-                            if !product.is_finite() {
-                                step = f64::NAN;
-                                break;
-                            }
-                            // gcd by the Euclidean iteration; abstain on a
-                            // non-converging or degenerate read.
-                            let (mut x, mut y) = (step.abs(), other.abs());
-                            let mut guard = 0u32;
-                            while y > 1e-12 && guard < 64 {
-                                let next = x - (x / y).floor() * y;
-                                x = y;
-                                y = next;
-                                guard += 1;
-                            }
-                            step = if x > 1e-12 { product / x } else { f64::NAN };
-                        }
-                        if step.is_finite() && step > span + tolerance && !admits(step) {
-                            return true;
-                        }
-                    }
-                    // The lattice scan decided the window admits a common
-                    // multiple, so the end-of-function guard must not treat
-                    // this pair as undecidable. This is what keeps the round
-                    // 41 availability pin (`[1, 2] x 0.01` admits 1.28)
-                    // passing while the empty lattices above refuse.
+                    // The lattice decision admitted a witness, so the
+                    // end-of-function guard must not treat this pair as
+                    // undecidable.
                     sound_scan_admitted = true;
                 }
             }
-            // The tightened joint window is empty (or the span was
-            // negative all along): no numeric instance satisfies both
-            // sides — the honest crossing.
-            (Some(_), Some(_)) => return true,
+            // The integer-tightened joint window is empty. Under an integer
+            // guarantee the real window is empty too — the honest crossing.
+            // A continuous window keeps raw witnesses PAST the ±1
+            // tightening ((0,1] tightens to an empty [1,0] while 0.6
+            // remains admissible), so the fractional lattice decides on the
+            // raw bounds instead of crossing here (round-48 review P2).
+            (Some(_), Some(_)) => {
+                if integer_guaranteed {
+                    return true;
+                }
+                if decide_fractional_lattice() {
+                    return true;
+                }
+                sound_scan_admitted = true;
+            }
             _ => {}
         }
     }
@@ -10959,77 +10991,98 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
     } else {
         upper.checked_sub(1)
     };
+    // Round 48 review P2 (fractional witnesses survive): the same
+    // integer-guarantee read `numeric_windows_cross` runs. The old
+    // single-point arm (`lower == upper` on the TIGHTENED bounds) was not
+    // sound for continuous windows — (0,1] tightens to [1,1] and the point
+    // walk misses the raw window's witnesses 0.6 / 0.7.
+    let multiples_all_integral = multiples.iter().all(|m| m.is_finite() && m.fract() == 0.0);
+    let integer_guaranteed = sides.iter().any(|obj| match obj.get("type") {
+        Some(Value::String(spelling)) => spelling == "integer",
+        Some(Value::Array(spellings)) => {
+            spellings.len() == 1 && spellings[0].as_str().is_some_and(|s| s == "integer")
+        }
+        _ => false,
+    }) || multiples_all_integral;
+    // The fractional lattice decision on the RAW bounds and their real
+    // openness (round 45's per-multiple pass, then the joint lcm step; a
+    // candidate is only declared absent when it clears the window by more
+    // than the float tolerance, so a genuinely satisfiable trio is never
+    // emptied by rounding). Returns true when the raw window provably
+    // admits no common multiple.
+    let decide_fractional_lattice = || -> bool {
+        let lower_f = lower as f64;
+        let upper_f = upper as f64;
+        let span = upper_f - lower_f;
+        let tolerance = (span.abs() + 1.0) * 1e-9;
+        let admits = |step: f64| -> bool {
+            bounded_window_admits_multiple(lower_f, lower_inclusive, upper_f, upper_inclusive, step)
+                .unwrap_or(true)
+        };
+        if multiples.iter().any(|step| !admits(*step)) {
+            return true;
+        }
+        if multiples.len() >= 2 {
+            let mut step = multiples[0];
+            for other in &multiples[1..] {
+                let product = step * other;
+                if !product.is_finite() {
+                    step = f64::NAN;
+                    break;
+                }
+                // gcd by the Euclidean iteration; abstain on a
+                // non-converging or degenerate read.
+                let (mut x, mut y) = (step.abs(), other.abs());
+                let mut guard = 0u32;
+                while y > 1e-12 && guard < 64 {
+                    let next = x - (x / y).floor() * y;
+                    x = y;
+                    y = next;
+                    guard += 1;
+                }
+                step = if x > 1e-12 { product / x } else { f64::NAN };
+            }
+            if step.is_finite() && step > span + tolerance && !admits(step) {
+                return true;
+            }
+        }
+        false
+    };
     let mut sound_scan_admitted = false;
     match (scan_lower, scan_upper) {
-        (Some(lower), Some(upper)) if lower <= upper => {
-            let multiples_all_integral =
-                multiples.iter().all(|m| m.is_finite() && m.fract() == 0.0);
-            let integer_scan_sound = lower == upper
-                || sides.iter().any(|obj| match obj.get("type") {
-                    Some(Value::String(spelling)) => spelling == "integer",
-                    Some(Value::Array(spellings)) => {
-                        spellings.len() == 1
-                            && spellings[0].as_str().is_some_and(|s| s == "integer")
-                    }
-                    _ => false,
-                })
-                || multiples_all_integral;
-            if integer_scan_sound
-                && upper
-                    .checked_sub(lower)
+        (Some(scan_lower), Some(scan_upper)) if scan_lower <= scan_upper => {
+            if integer_guaranteed
+                && scan_upper
+                    .checked_sub(scan_lower)
                     .is_some_and(|span| span < WINDOW_SCAN_SPAN)
             {
-                match window_admits_all_wire_multiples(lower, upper, &multiples) {
+                match window_admits_all_wire_multiples(scan_lower, scan_upper, &multiples) {
                     Some(false) => return true,
                     Some(true) => sound_scan_admitted = true,
                     None => {}
                 }
             }
-            if !integer_scan_sound {
-                // Round 45's fractional lattice decision, the same one
-                // `numeric_windows_cross` runs: per multiple, then the
-                // joint lcm step. A candidate is only declared absent when
-                // it clears the window by more than the float tolerance, so
-                // a genuinely satisfiable trio is never emptied by rounding.
-                let lower_f = lower as f64;
-                let upper_f = upper as f64;
-                let span = upper_f - lower_f;
-                let tolerance = (span.abs() + 1.0) * 1e-9;
-                let admits = |step: f64| -> bool {
-                    bounded_window_admits_multiple(lower_f, false, upper_f, false, step)
-                        .unwrap_or(true)
-                };
-                if multiples.iter().any(|step| !admits(*step)) {
+            if !integer_guaranteed {
+                if decide_fractional_lattice() {
                     return true;
-                }
-                if multiples.len() >= 2 {
-                    let mut step = multiples[0];
-                    for other in &multiples[1..] {
-                        let product = step * other;
-                        if !product.is_finite() {
-                            step = f64::NAN;
-                            break;
-                        }
-                        let (mut x, mut y) = (step.abs(), other.abs());
-                        let mut guard = 0u32;
-                        while y > 1e-12 && guard < 64 {
-                            let next = x - (x / y).floor() * y;
-                            x = y;
-                            y = next;
-                            guard += 1;
-                        }
-                        step = if x > 1e-12 { product / x } else { f64::NAN };
-                    }
-                    if step.is_finite() && step > span + tolerance && !admits(step) {
-                        return true;
-                    }
                 }
                 sound_scan_admitted = true;
             }
         }
-        // The tightened joint window is empty (or the span was negative all
-        // along): no numeric instance satisfies every side.
-        (Some(_), Some(_)) => return true,
+        // The integer-tightened joint window is empty: under an integer
+        // guarantee no numeric instance satisfies every side — the honest
+        // crossing. A continuous window keeps raw witnesses past the ±1
+        // tightening, so the raw-bounds lattice decides (round-48 review
+        // P2).
+        (Some(_), Some(_)) => {
+            if integer_guaranteed {
+                return true;
+            }
+            if decide_fractional_lattice() {
+                return true;
+            }
+            sound_scan_admitted = true;
+        }
         _ => {}
     }
     undecidable_bounded_multiple(sound_scan_admitted)
@@ -30074,9 +30127,10 @@ mod strict_fixwave_r41 {
     // a real-valued window holds fractions between the scan points —
     // `[1, 2] x 0.01` admits 1.28 exactly, so the integer scan's
     // all-non-multiple verdict refused a satisfiable pair and the tool
-    // lost strict. A number-typed window keeps the old read (the
-    // crossing arms only): the integer scan runs when a side forces
-    // integers or the window holds the single point.
+    // lost strict. A number-typed window keeps the fractional read: the
+    // integer scan runs only under an integer guarantee (round 48
+    // withdrew the "tightened window holds the single point" arm — a
+    // ±1-tightened point is a full unit interval for real instances).
     #[test]
     fn a_number_typed_joint_window_keeps_the_fractional_reading() {
         let (all, strict) = verdict(json!({
@@ -30095,6 +30149,83 @@ mod strict_fixwave_r41 {
             strict,
             Some(true),
             "1.28 is a wire multiple of 0.01 inside [1, 2]; the integer-point scan must not empty a real-valued window — all={all} strict={strict:?}"
+        );
+    }
+
+    // Round 48 review P2 (fractional witnesses survive the ±1 tightening):
+    // the hoisted parent window (0,1] tightened to the single integer
+    // point [1,1], and the `lower == upper` sufficiency read made the
+    // integer-point scan decide the pair — 1 is a multiple of neither
+    // 0.6 nor 0.7, so BOTH union branches were judged callable-by-nothing
+    // and the tool lost strict. The raw continuous window keeps its
+    // witnesses; the branch pairing runs per branch against the hoisted
+    // bounds, so each branch's own multiple admits inside it.
+    #[test]
+    fn a_continuous_hoisted_window_keeps_its_fractional_witnesses() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "anyOf": [
+                    {"type": "number", "multipleOf": 0.6},
+                    {"type": "number", "multipleOf": 0.7}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "0.6 and 0.7 are witnesses inside the raw (0,1] window; the ±1 tightening must not hand the pair to the integer-point scan — all={all} strict={strict:?}"
+        );
+    }
+
+    // Contrast (round 48 review P2): the same shape under an INTEGER
+    // guarantee. (0,1) holds no integer, the ±1 tightening is exact, and
+    // the emptied-tightened crossing fires — the fail-closed read is the
+    // correct one there. And a genuine integer single point still ships:
+    // it is decided by the guarantee arm, not by the withdrawn
+    // single-point read.
+    #[test]
+    fn an_integer_window_crosses_where_no_integer_exists() {
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1,
+                "anyOf": [
+                    {"type": "integer", "multipleOf": 0.6},
+                    {"type": "integer", "multipleOf": 0.7}
+                ]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_ne!(
+            strict,
+            Some(true),
+            "no integer exists in (0,1); the integer-guaranteed crossing must fail the pair closed — all={all} strict={strict:?}"
+        );
+
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1,
+                "multipleOf": 1
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "the integer single point 1 is a multiple of 1: the guarantee arm decides it satisfiable — all={all} strict={strict:?}"
         );
     }
 
@@ -31630,6 +31761,78 @@ mod strict_fixwave_r44_defs {
         }));
         assert_eq!(out["properties"]["p"]["$ref"], "#/$def/author");
         assert_eq!(out["$def"]["author"]["type"], "string");
+    }
+
+    #[test]
+    fn an_enum_instance_dollar_ref_is_instance_data_not_a_schema_reference() {
+        // Round-48 review P2 (literal-data boundary): the alias rewrite
+        // follows the pointer path through the whole document, so a
+        // `$ref`-shaped key inside an ADMITTED enum value was rewritten to
+        // the documented table spelling — silently rejecting instance
+        // values the declared schema admits (the property's own `$ref`
+        // names a plain string, so any string is legal data). The rewrite
+        // must keep the literal-data positions byte-for-byte.
+        let out = shipped(json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "object",
+                    "properties": {"$ref": {"type": "string"}},
+                    "required": ["$ref"],
+                    "enum": [{"$ref": "#/$defs/X"}]
+                }
+            },
+            "required": ["p"],
+            "$defs": {"X": {"type": "string"}}
+        }));
+        assert_eq!(
+            out["properties"]["p"]["enum"][0]["$ref"],
+            json!("#/$defs/X"),
+            "the enum instance is data: the alias spelling must ship verbatim: {out}"
+        );
+        assert!(
+            out.get("$defs").is_none() && out.get("$def").is_some_and(Value::is_object),
+            "the alias table itself must still merge into the documented spelling: {out}"
+        );
+
+        // Same boundary for the other literal-key positions, on the
+        // `$dynamicRef` spelling too.
+        let out = shipped(json!({
+            "type": "object",
+            "properties": {"p": {"type": "object"}},
+            "required": ["p"],
+            "default": {"$dynamicRef": "#/$defs/Y"},
+            "const": {"$ref": "#/$defs/Y"},
+            "examples": [{"$ref": "#/$defs/Y"}],
+            "$defs": {"Y": {"type": "string"}}
+        }));
+        assert_eq!(out["default"]["$dynamicRef"], json!("#/$defs/Y"), "{out}");
+        assert_eq!(out["const"]["$ref"], json!("#/$defs/Y"), "{out}");
+        assert_eq!(out["examples"][0]["$ref"], json!("#/$defs/Y"), "{out}");
+
+        // Contrast: a REAL schema reference one level above the literal
+        // data still renames, and a reference under an unknown extension
+        // key keeps the pointer-path invariant (round-47 design).
+        let out = shipped(json!({
+            "type": "object",
+            "properties": {
+                "p": {"$ref": "#/$defs/X"},
+                "q": {"type": "object"}
+            },
+            "required": ["p"],
+            "x-internal-refs": {"$ref": "#/$defs/X"},
+            "$defs": {"X": {"type": "string"}}
+        }));
+        assert_eq!(
+            out["properties"]["p"]["$ref"],
+            json!("#/$def/X"),
+            "a real schema reference must rename: {out}"
+        );
+        assert_eq!(
+            out["x-internal-refs"]["$ref"],
+            json!("#/$def/X"),
+            "a reference under an extension key follows the pointer path: {out}"
+        );
     }
 
     #[test]
