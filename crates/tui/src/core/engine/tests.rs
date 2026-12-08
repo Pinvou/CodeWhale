@@ -36906,3 +36906,249 @@ async fn engine_surface_gates_the_strict_flag_on_the_official_route() {
         );
     }
 }
+
+/// Round 48 route lane: the parent turn surface must compose the strict-gate
+/// arguments from ONE route.
+mod strict_fixwave_r48_route {
+    use super::*;
+
+    /// The parent passes `route.provider` to the route predicate, so the URL
+    /// it passes must be resolved FOR that provider. `Config::deepseek_base_url()`
+    /// is `base_url_for_route(self.api_provider())` — the route config's OWN
+    /// provider — so pairing it with `route.provider` can describe two
+    /// different routes.
+    ///
+    /// Discriminating shape: the route config's own provider is OpenAI (whose
+    /// endpoint is out of strict scope) while the route provider is DeepSeek
+    /// and the legacy root `base_url` names the canonical `/beta` endpoint.
+    /// Composed correctly the pair is (Deepseek, `/beta`) and the surface
+    /// carries strict; composed the old way the pair is (Deepseek, OpenAI's
+    /// endpoint) and the gate vetoes it.
+    #[tokio::test]
+    async fn engine_surface_gates_the_strict_arguments_pair_the_route_provider_with_its_own_url() {
+        let _env_lock = lock_test_env();
+        let tmp = tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("create isolated home");
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", &home);
+        let _codewhale_home = EnvVarGuard::set("CODEWHALE_HOME", home.join(".codewhale"));
+        // Ambient endpoint variables must not decide the discriminating legs:
+        // an exported OPENAI_BASE_URL / CODEWHALE_BASE_URL / DEEPSEEK_BASE_URL
+        // would otherwise be the thing that resolves the OpenAI leg, and the
+        // precondition would stop describing the production composition.
+        let _openai_base_url = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _codewhale_base_url = EnvVarGuard::remove("CODEWHALE_BASE_URL");
+        let _deepseek_base_url = EnvVarGuard::remove("DEEPSEEK_BASE_URL");
+
+        // The engine itself stays on its own DeepSeek config; only the route
+        // context under pin carries the diverging provider.
+        let engine_api_config = crate::config::Config {
+            api_key: Some("local-runtime-contract-fixture".to_string()),
+            default_text_model: Some(crate::config::DEFAULT_TEXT_MODEL.to_string()),
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            strict_tool_mode: Some(true),
+            ..crate::config::Config::default()
+        };
+        let route_api_config = crate::config::Config {
+            api_key: Some("local-runtime-contract-fixture".to_string()),
+            provider: Some("openai".to_string()),
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            strict_tool_mode: Some(true),
+            ..crate::config::Config::default()
+        };
+        // Preconditions: the two resolutions really do disagree, so a revert to
+        // `deepseek_base_url()` cannot pass this pin by accident.
+        assert_eq!(route_api_config.api_provider(), ApiProvider::Openai);
+        assert!(
+            !crate::config::strict_tool_mode_for_route(
+                true,
+                route_api_config.api_provider(),
+                &route_api_config.base_url_for_route(route_api_config.api_provider()),
+            ),
+            "the config's own-provider URL must be out of strict scope"
+        );
+        assert!(
+            crate::config::strict_tool_mode_for_route(
+                true,
+                ApiProvider::Deepseek,
+                &route_api_config.base_url_for_route(ApiProvider::Deepseek),
+            ),
+            "the route provider's URL must be the canonical beta endpoint"
+        );
+
+        let workspace = tmp.path().join("route-arg-pair");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let engine_config = EngineConfig {
+            workspace,
+            allow_shell: true,
+            strict_tool_mode: true,
+            ..EngineConfig::default()
+        };
+        let (mut engine, _handle) = Engine::new(engine_config, &engine_api_config);
+        engine.config.features.disable(Feature::Mcp);
+        let route = TurnRouteContext {
+            provider: ApiProvider::Deepseek,
+            model: crate::config::DEFAULT_TEXT_MODEL.to_string(),
+            capabilities: codewhale_config::route::RouteCapabilities::default(),
+            limits: None,
+            client: engine.deepseek_client.clone(),
+            api_config: Box::new(route_api_config),
+            locale_tag: engine.config.locale_tag.clone(),
+            role_models: engine.subagent_role_models(),
+            auto_model: false,
+            reasoning_effort: None,
+            reasoning_effort_auto: false,
+        };
+        let policy = crate::core::authority::TurnAuthority::from_effective_fields(
+            AppMode::Agent,
+            true,
+            false,
+            false,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        let build = engine
+            .build_turn_tool_registry_and_catalog(
+                &policy,
+                &[],
+                None,
+                SubAgentWiring::Inert,
+                McpAccess::PassiveSnapshot,
+                route,
+                "",
+            )
+            .await;
+        assert!(
+            build.surface.strict_tool_mode,
+            "the DeepSeek-resolved URL must pair with the DeepSeek route provider"
+        );
+    }
+
+    /// The REAL default catalog cannot ship strict mode while a name-gated
+    /// tool is eagerly active.
+    ///
+    /// This is the documented cost of the all-or-nothing contract, not a bug:
+    /// `DEFAULT_ACTIVE_NATIVE_TOOLS` puts `agent` in every default request's
+    /// active set and `STRICT_UNUSABLE_TOOLS` name-gates it unconditionally,
+    /// so `active_tools_for_request` restores the pristine set and clears
+    /// every flag even on the canonical `/beta` host. The keep-side pin
+    /// `a_fully_shapeable_catalog_still_ships_strict` cannot see this because
+    /// its catalog is hand-built; this pin drives the real default catalog
+    /// through the same `ToolSurfacePolicy` the turn uses, so the trade-off
+    /// cannot silently change in either direction.
+    ///
+    /// The route gate ADMITS here (`surface.strict_tool_mode` is true), so
+    /// everything below is the funnel's own fail-closed, not the gate's.
+    #[tokio::test]
+    async fn the_default_catalog_cannot_ship_strict_while_a_name_gated_tool_is_eagerly_active() {
+        let _env_lock = lock_test_env();
+        let tmp = tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("create isolated home");
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _userprofile = EnvVarGuard::set("USERPROFILE", &home);
+        let _codewhale_home = EnvVarGuard::set("CODEWHALE_HOME", home.join(".codewhale"));
+        let _openai_base_url = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _codewhale_base_url = EnvVarGuard::remove("CODEWHALE_BASE_URL");
+        let _deepseek_base_url = EnvVarGuard::remove("DEEPSEEK_BASE_URL");
+
+        let api_config = crate::config::Config {
+            api_key: Some("local-runtime-contract-fixture".to_string()),
+            default_text_model: Some(crate::config::DEFAULT_TEXT_MODEL.to_string()),
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            strict_tool_mode: Some(true),
+            ..crate::config::Config::default()
+        };
+        let workspace = tmp.path().join("default-catalog");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let engine_config = EngineConfig {
+            workspace,
+            allow_shell: true,
+            strict_tool_mode: true,
+            ..EngineConfig::default()
+        };
+        let (mut engine, _handle) = Engine::new(engine_config, &api_config);
+        engine.config.features.disable(Feature::Mcp);
+        let route = TurnRouteContext {
+            provider: ApiProvider::Deepseek,
+            model: crate::config::DEFAULT_TEXT_MODEL.to_string(),
+            capabilities: codewhale_config::route::RouteCapabilities::default(),
+            limits: None,
+            client: engine.deepseek_client.clone(),
+            api_config: Box::new(api_config.clone()),
+            locale_tag: engine.config.locale_tag.clone(),
+            role_models: engine.subagent_role_models(),
+            auto_model: false,
+            reasoning_effort: None,
+            reasoning_effort_auto: false,
+        };
+        let policy = crate::core::authority::TurnAuthority::from_effective_fields(
+            AppMode::Agent,
+            true,
+            false,
+            false,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        let build = engine
+            .build_turn_tool_registry_and_catalog(
+                &policy,
+                &[],
+                None,
+                SubAgentWiring::Inert,
+                McpAccess::PassiveSnapshot,
+                route,
+                "",
+            )
+            .await;
+
+        assert!(
+            build.surface.strict_tool_mode,
+            "the canonical beta route must admit strict; otherwise this pin is \
+             only measuring the route gate"
+        );
+        assert!(
+            build.surface.active_names.contains("agent"),
+            "the real default eager set must still carry the name-gated `agent` \
+             tool: {:?}",
+            build.surface.active_names
+        );
+
+        let active = build
+            .surface
+            .active
+            .as_ref()
+            .expect("the default surface ships a tools field");
+        assert!(
+            active.len() >= 3,
+            "the pin needs a populated default catalog to discriminate: {}",
+            active.len()
+        );
+        assert!(
+            active.iter().any(|tool| tool.name == "agent"),
+            "the eager `agent` tool must still ship: {active:?}"
+        );
+        for tool in active {
+            assert!(
+                tool.strict.is_none(),
+                "no tool may ship strict from the real default catalog: {}",
+                tool.name
+            );
+            let authored = build
+                .surface
+                .catalog
+                .iter()
+                .find(|entry| entry.name == tool.name)
+                .unwrap_or_else(|| panic!("{} must come from the turn catalog", tool.name));
+            assert_eq!(
+                tool.input_schema, authored.input_schema,
+                "{} must ship its pristine authored schema, not the funnel's reshape",
+                tool.name
+            );
+            assert_eq!(
+                tool.description, authored.description,
+                "{} must ship its authored description, with no removal notes",
+                tool.name
+            );
+        }
+    }
+}

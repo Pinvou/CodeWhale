@@ -14181,3 +14181,39 @@ fn opencode_zen_wire_key_stays_out_of_the_model_aware_answer() {
         "the key must not flip a ModelAware kind's family answer"
     );
 }
+
+/// Round 48 route lane: the honest wire argument (the client's own endpoint)
+/// and the config-resolved URL the surfaces pass must not diverge.
+mod strict_fixwave_r48_route {
+    use super::*;
+
+    /// The surfaces resolve the URL from the route config rather than reading
+    /// the client's endpoint (a wider refactor with no proven hole). This pin
+    /// records that the two answers agree on the canonical `/beta` route, so a
+    /// future divergence between the client's endpoint and the config-resolved
+    /// URL fails here instead of silently moving the strict gate.
+    #[test]
+    fn the_client_endpoint_and_config_url_agree_on_the_strict_tool_mode_verdict() {
+        let config = Config {
+            api_key: Some("test-key".to_string()),
+            provider: Some("deepseek".to_string()),
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            strict_tool_mode: Some(true),
+            ..Config::default()
+        };
+        let provider = config.api_provider();
+        assert_eq!(provider, ApiProvider::Deepseek);
+        let client = crate::client::DeepSeekClient::new(&config).expect("beta route client");
+        let on_the_wire = strict_tool_mode_for_route(true, provider, client.base_url());
+        let on_the_resolved_url =
+            strict_tool_mode_for_route(true, provider, &config.base_url_for_route(provider));
+        assert!(
+            on_the_wire,
+            "the canonical beta endpoint must admit strict on the wire"
+        );
+        assert_eq!(
+            on_the_wire, on_the_resolved_url,
+            "the client's endpoint and the config-resolved URL must reach one verdict"
+        );
+    }
+}

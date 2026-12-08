@@ -28126,3 +28126,213 @@ fn coordination_lane_precedence_matches_the_isolation_seam() {
         "the manifest leg covers a claim-less worktree child"
     );
 }
+
+/// Round 48 route lane: the child's strict-gate ARGUMENTS and the real default
+/// catalog under the all-or-nothing contract.
+mod strict_fixwave_r48_route {
+    use super::*;
+
+    /// The child must pair the client's effective provider with THAT
+    /// provider's resolved URL, not with `Config::deepseek_base_url()`
+    /// (which is `base_url_for_route(self.api_provider())`, so it describes a
+    /// different route whenever the config's own provider is not the client's).
+    ///
+    /// Discriminating shape: the config's own provider is OpenAI while the
+    /// client's effective route is DeepSeek. Composed correctly the pair is
+    /// (Deepseek, the DeepSeek-resolved root `base_url`, canonical `/beta`)
+    /// and strict ships over a shapeable scope; composed the old way the pair
+    /// is (Deepseek, OpenAI's default endpoint) and the route gate vetoes it.
+    #[tokio::test]
+    async fn the_child_pairs_the_effective_provider_with_that_providers_url() {
+        // Ambient endpoint variables must not decide the discriminating legs:
+        // an exported OPENAI_BASE_URL / CODEWHALE_BASE_URL / DEEPSEEK_BASE_URL
+        // would otherwise be the thing that resolves the config's own-provider
+        // leg, and the precondition would stop describing production.
+        let _env_lock = crate::test_support::lock_test_env();
+        let _openai_base_url = crate::test_support::EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _codewhale_base_url = crate::test_support::EnvVarGuard::remove("CODEWHALE_BASE_URL");
+        let _deepseek_base_url = crate::test_support::EnvVarGuard::remove("DEEPSEEK_BASE_URL");
+        let tmp = tempdir().expect("tempdir");
+        let (client, _calls, bodies) = delayed_chat_client(Duration::ZERO, "done").await;
+        let manager = Arc::new(RwLock::new(SubAgentManager::new(
+            tmp.path().to_path_buf(),
+            2,
+        )));
+        let mut runtime = stub_runtime();
+        runtime.client = client;
+        runtime.manager = manager;
+        runtime.context = ToolContext::new(tmp.path());
+        let config = crate::config::Config {
+            api_key: Some("test-key".to_string()),
+            provider: Some("openai".to_string()),
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            strict_tool_mode: Some(true),
+            ..crate::config::Config::default()
+        };
+        // Preconditions: the two resolutions really do disagree, so a revert to
+        // `deepseek_base_url()` cannot pass this pin by accident.
+        assert_ne!(
+            config.api_provider(),
+            ApiProvider::Deepseek,
+            "the config's own provider must not be the client's route provider"
+        );
+        assert!(
+            !crate::config::strict_tool_mode_for_route(
+                true,
+                config.api_provider(),
+                &config.base_url_for_route(config.api_provider()),
+            ),
+            "the config's own-provider URL must be out of strict scope"
+        );
+        assert!(
+            crate::config::strict_tool_mode_for_route(
+                true,
+                ApiProvider::Deepseek,
+                &config.base_url_for_route(ApiProvider::Deepseek),
+            ),
+            "the client's-provider URL must be the canonical beta endpoint"
+        );
+        runtime.api_config = Some(std::sync::Arc::new(config));
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+        let result = run_subagent(
+            &runtime,
+            "agent_strict_arg_pair_probe".to_string(),
+            FleetRole::Worker,
+            "Plan briefly and finish.".to_string(),
+            make_assignment(),
+            Some(
+                ["read", "write", "edit", "bash", "todo_write"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            false,
+            Instant::now(),
+            1,
+            None,
+            None,
+            input_rx,
+        )
+        .await
+        .expect("tool-carrying sub-agent should complete");
+
+        assert_eq!(result.status, SubAgentStatus::Completed);
+        let bodies = bodies.lock().expect("request body recorder mutex poisoned");
+        let body = bodies.first().expect("one chat request body");
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("the scoped child ships a tool catalog");
+        let read = tools
+            .iter()
+            .map(|tool| {
+                tool.get("function")
+                    .expect("chat wire shape carries function tools")
+            })
+            .find(|function| function.get("name") == Some(&json!("read")))
+            .expect("the scoped child keeps the read primitive");
+        assert_eq!(
+            read.get("strict"),
+            Some(&json!(true)),
+            "the DeepSeek-resolved URL must pair with the DeepSeek route provider: {read}"
+        );
+    }
+
+    /// The REAL default child catalog cannot ship strict mode while a
+    /// name-gated tool is eagerly active, even on the canonical `/beta` host.
+    ///
+    /// This is the documented cost of the all-or-nothing contract, not a bug:
+    /// `DEFAULT_ACTIVE_NATIVE_TOOLS` activates `agent`, and `agent` is
+    /// unconditionally name-gated in `STRICT_UNUSABLE_TOOLS`, so the funnel
+    /// restores the pristine set and clears every flag. The pin asserts the
+    /// honest reality so the trade-off cannot silently change: the eager
+    /// `agent` tool still ships, no tool carries `strict`, and the strict-on
+    /// request is identical to the strict-off control (no reshape, no removal
+    /// notes).
+    #[tokio::test]
+    async fn the_default_child_catalog_cannot_ship_strict_while_a_name_gated_tool_is_eagerly_active()
+     {
+        async fn one_run(agent_id: &str, strict_tool_mode: bool) -> Vec<Value> {
+            let _env_lock = crate::test_support::lock_test_env();
+            let _openai_base_url = crate::test_support::EnvVarGuard::remove("OPENAI_BASE_URL");
+            let _codewhale_base_url =
+                crate::test_support::EnvVarGuard::remove("CODEWHALE_BASE_URL");
+            let _deepseek_base_url = crate::test_support::EnvVarGuard::remove("DEEPSEEK_BASE_URL");
+            let tmp = tempdir().expect("tempdir");
+            let (client, _calls, bodies) = delayed_chat_client(Duration::ZERO, "done").await;
+            let manager = Arc::new(RwLock::new(SubAgentManager::new(
+                tmp.path().to_path_buf(),
+                2,
+            )));
+            let mut runtime = stub_runtime();
+            runtime.client = client;
+            runtime.manager = manager;
+            runtime.context = ToolContext::new(tmp.path());
+            let config = crate::config::Config {
+                api_key: Some("test-key".to_string()),
+                provider: Some("deepseek".to_string()),
+                base_url: Some("https://api.deepseek.com/beta".to_string()),
+                strict_tool_mode: Some(strict_tool_mode),
+                ..crate::config::Config::default()
+            };
+            runtime.api_config = Some(std::sync::Arc::new(config));
+            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+            let result = run_subagent(
+                &runtime,
+                agent_id.to_string(),
+                FleetRole::Worker,
+                "Plan briefly and finish.".to_string(),
+                make_assignment(),
+                None,
+                false,
+                Instant::now(),
+                1,
+                None,
+                None,
+                input_rx,
+            )
+            .await
+            .expect("tool-carrying sub-agent should complete");
+            assert_eq!(result.status, SubAgentStatus::Completed);
+
+            let bodies = bodies.lock().expect("request body recorder mutex poisoned");
+            let body = bodies.first().expect("one chat request body");
+            body.get("tools")
+                .and_then(Value::as_array)
+                .expect("the default-scope child ships a tool catalog")
+                .clone()
+        }
+
+        let strict_on = one_run("agent_default_catalog_strict_on", true).await;
+        let strict_off = one_run("agent_default_catalog_strict_off", false).await;
+
+        assert!(
+            strict_on.len() >= 3,
+            "the pin needs a populated default catalog to discriminate: {}",
+            strict_on.len()
+        );
+        assert!(
+            strict_on.iter().any(|tool| tool
+                .get("function")
+                .and_then(|function| function.get("name"))
+                == Some(&json!("agent"))),
+            "the default eager set must still carry the name-gated `agent` tool: {strict_on:?}"
+        );
+        for tool in &strict_on {
+            let function = tool
+                .get("function")
+                .expect("chat wire shape carries function tools");
+            assert_ne!(
+                function.get("strict"),
+                Some(&json!(true)),
+                "no tool may ship strict from the real default catalog: {function}"
+            );
+        }
+        assert_eq!(
+            strict_on, strict_off,
+            "the all-or-nothing restore must ship the pristine authored schemas"
+        );
+    }
+}
