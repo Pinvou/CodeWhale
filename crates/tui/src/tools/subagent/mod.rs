@@ -13342,9 +13342,11 @@ async fn run_subagent(
         // the parent turn applies. Elsewhere it would strip keywords the
         // other provider documents (`minItems`/`maxItems` on OpenAI) and
         // remove optional properties no other contract asks to remove. The
-        // child feeds its own config's URL beside the client's effective
-        // provider; no config means no official route, and the gate fails
-        // closed like every divergence.
+        // child feeds its own config's URL — resolved FOR the client's
+        // effective provider, because `Config::deepseek_base_url()` resolves
+        // for the config's OWN provider and would pair the client's route
+        // provider with another route's URL; no config means no official
+        // route, and the gate fails closed like every divergence.
         let strict_tool_mode = {
             let flag = runtime
                 .api_config
@@ -13354,7 +13356,9 @@ async fn run_subagent(
             let base_url = runtime
                 .api_config
                 .as_deref()
-                .map_or(String::new(), crate::config::Config::deepseek_base_url);
+                .map_or(String::new(), |config| {
+                    config.base_url_for_route(request_route.provider)
+                });
             crate::config::strict_tool_mode_for_route(flag, request_route.provider, &base_url)
         };
         let tools = tool_surface.request_tools(

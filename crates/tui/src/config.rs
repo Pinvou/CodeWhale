@@ -1122,14 +1122,20 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// sites landed with the split's engine and subagent layers), and the
 /// doctor's custom-endpoint report answers through it too — so there is no
 /// second composition to drift. The surfaces still choose their own
-/// ARGUMENTS: the engine feeds the session provider with the resolved
-/// route's URL, the child feeds its own config's provider and URL (the
-/// per-turn children receive the route-scoped config, off-turn follow-ups
-/// the engine session config), the doctor the launch identity. Every
-/// divergence so far fails closed (an out-of-scope judgment only ever
-/// strips reshaping or downgrades `tool_choice`), and the doctor's route
-/// report names which surface it answered from — but "the surfaces can
-/// never disagree" holds for the predicate, not for the arguments.
+/// ARGUMENTS, but each composes them from ONE route: the engine feeds
+/// `route.provider` with `route.api_config.base_url_for_route(route.provider)`
+/// and the child feeds its client's effective provider with
+/// `api_config.base_url_for_route(that provider)` (the per-turn children
+/// receive the route-scoped config, off-turn follow-ups the engine session
+/// config), the doctor its launch identity's provider and resolved URL.
+/// Neither surface uses `Config::deepseek_base_url()`: that is
+/// `base_url_for_route(self.api_provider())`, so pairing it with another
+/// provider's identity would let the two arguments describe two different
+/// routes. Every divergence so far fails closed (an out-of-scope judgment
+/// only ever strips reshaping or downgrades `tool_choice`), and the
+/// doctor's route report names which surface it answered from — but "the
+/// surfaces can never disagree" holds for the predicate, not for the
+/// arguments.
 ///
 /// The canonical-beta arm is what makes the pipeline's contract and the
 /// wire's contract the same contract. The chat wire

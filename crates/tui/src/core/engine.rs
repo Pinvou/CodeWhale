@@ -5796,10 +5796,16 @@ impl Engine {
         // OpenAI) and remove optional properties no other contract asks to
         // remove. This gate also drives the turn loop's `tool_choice` and the
         // preview surface, which read the flag off this policy.
+        //
+        // The URL is resolved FOR `route.provider`, not for the route
+        // config's own provider: `Config::deepseek_base_url()` is
+        // `base_url_for_route(self.api_provider())`, so pairing it with
+        // `route.provider` could describe two different routes. The pair is
+        // self-consistent by construction here.
         let strict_tool_mode = crate::config::strict_tool_mode_for_route(
             self.config.strict_tool_mode,
             route.provider,
-            &route.api_config.deepseek_base_url(),
+            &route.api_config.base_url_for_route(route.provider),
         );
         let surface = ToolSurfacePolicy::new(
             tool_registry,
