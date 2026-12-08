@@ -5389,6 +5389,13 @@ thread_local! {
     static COMPILED_PATTERNS: std::cell::RefCell<
         std::collections::HashMap<&'static str, Option<regex::Regex>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Round 45: insertion order plus the running byte cost, so the table
+    /// can evict FIFO against a real budget. The old 512-entry bound counted
+    /// ENTRIES only and never accounted for the automata themselves.
+    static COMPILED_PATTERN_ORDER: std::cell::RefCell<
+        std::collections::VecDeque<(&'static str, usize)>,
+    > = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static COMPILED_PATTERN_COST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATTERN_COMPILES_THIS_TOOL: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     static PAIR_JUDGE_CALLS_LEFT: std::cell::Cell<usize> =
@@ -5579,18 +5586,70 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
         // but per thread, not "8 MB once per process" (round 25 wording;
         // round 24 raised the cap with the screen carrying the cost
         // bound).
-        if cache.len() < 512 {
-            // Over-cap sources never reach this line (the cap check above
-            // the budget tick returns first), so every cached miss is a
-            // leak worth its key.
+        // Round 45 (fresh review, MEASURED): the 512-entry bound counted
+        // ENTRIES and never accounted for the cached automata. A 17-byte
+        // `(a{1,100}){1,100}` passes every screen (product exactly at the
+        // 10,000 limit) and yields a ~1 MB compiled `Regex`, so 512
+        // distinct variants measured 523 MB RSS pinned per thread for the
+        // thread's lifetime — from a hostile third-party MCP catalog.
+        //
+        // The entry cap stays (it bounds the leaked KEYS) and a byte budget
+        // joins it, evicting FIFO so a hot table stays useful instead of
+        // silently refusing every insert past the bound. The expansion
+        // product drives NFA size, so it is the cost basis.
+        let cost = pattern_cache_cost_bytes(
+            pattern.len(),
+            LAST_PATTERN_EXPANSION.with(|cell| cell.get()),
+        );
+        if cost <= PATTERN_CACHE_BYTES_BUDGET {
             let key: &'static str = String::leak(pattern.to_string());
             #[cfg(test)]
             PATTERN_LEAKED_KEYS.with(|counter| counter.set(counter.get() + 1));
             cache.insert(key, compiled.clone());
+            COMPILED_PATTERN_ORDER.with(|order| order.borrow_mut().push_back((key, cost)));
+            COMPILED_PATTERN_COST.with(|total| total.set(total.get().saturating_add(cost)));
+            // Evict oldest-first until both bounds hold.
+            while cache.len() > 512
+                || COMPILED_PATTERN_COST.with(|total| total.get()) > PATTERN_CACHE_BYTES_BUDGET
+            {
+                let Some((oldest, oldest_cost)) =
+                    COMPILED_PATTERN_ORDER.with(|order| order.borrow_mut().pop_front())
+                else {
+                    break;
+                };
+                cache.remove(oldest);
+                COMPILED_PATTERN_COST
+                    .with(|total| total.set(total.get().saturating_sub(oldest_cost)));
+            }
         }
         compiled
     })
 }
+
+// The bounded-repeat expansion product the screen last computed, read by
+// the memo as its cost basis. Round 45 (fresh review, measured): the
+// 512-entry bound counted ENTRIES, and the cached automata themselves were
+// never accounted for — `(a{1,100}){1,100}` passes every screen (product
+// exactly 10,000) and yields a ~1 MB compiled `Regex`, so 512 distinct
+// variants measured 523 MB RSS pinned per thread for the thread's
+// lifetime. The product is what actually drives NFA size, so it is the
+// honest cost basis.
+thread_local! {
+    static LAST_PATTERN_EXPANSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Rough per-entry byte cost: the leaked key plus the automaton the
+/// expansion product builds. Measured ~1.02 MB for product 10,000, so
+/// ~100 bytes per product unit plus the source. Over-estimating only
+/// evicts earlier, which is the safe direction for a memory bound.
+fn pattern_cache_cost_bytes(pattern_len: usize, expansion: u64) -> usize {
+    pattern_len.saturating_add((expansion as usize).saturating_mul(100))
+}
+
+/// Total cached-automaton budget per thread. Bounds the measured 523 MB
+/// leak to a fixed ceiling regardless of how many distinct heavy patterns
+/// a hostile tool catalog rotates through.
+const PATTERN_CACHE_BYTES_BUDGET: usize = 32 * 1024 * 1024;
 
 /// The uncached compile body of [`compiled_documented_pattern`].
 enum PatternCompileOutcome {
@@ -5795,8 +5854,10 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
             }
         }
         if expansion > STRICT_PATTERN_EXPANSION_LIMIT {
+            LAST_PATTERN_EXPANSION.with(|cell| cell.set(expansion));
             return PatternCompileOutcome::Final(None);
         }
+        LAST_PATTERN_EXPANSION.with(|cell| cell.set(expansion));
         index += 1;
     }
     // No explicit `RegexBuilder::size_limit` here — the crate's own
