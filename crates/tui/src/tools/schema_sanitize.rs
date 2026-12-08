@@ -72,7 +72,7 @@ use crate::models::Tool;
 /// - Collapse single-element `oneOf` / `allOf` / `anyOf`
 /// - Walk recursively through all subschemas
 pub fn sanitize(schema: &mut Value) {
-    sanitize_in_instance(schema, &[], true);
+    sanitize_in_instance(schema, &[], true, false);
 }
 
 /// Sanitize a schema for one JSON instance scope.
@@ -108,6 +108,7 @@ fn sanitize_in_instance(
     schema: &mut Value,
     enclosing_properties: &[String],
     allow_required_prune: bool,
+    under_negation: bool,
 ) {
     // Whether THIS schema declared a properties map before the injection
     // pass: capture AFTER the nullable-union collapse (a merged arm's map —
@@ -117,7 +118,23 @@ fn sanitize_in_instance(
     // declaration (review threads on 5896057559 and 5897491074: treating
     // it as one discarded the inherited context for composition
     // intermediates).
-    collapse_nullable_unions(schema);
+    // Round 46 (fresh review): the nullable collapse is argued entirely in
+    // the POSITIVE position, where dropping the null branch is an
+    // availability cost and never a widening. Under a negation it inverts.
+    // `nullable` is rehydrated into a real null branch only on the Kimi/MFJS
+    // lane, and even there `normalize_kimi_child_schemas` does not recurse
+    // into `not`/`if`/`then`/`else` — so on every other consumer the marker
+    // ships as an unknown annotation keyword and the null branch is lost.
+    // Inside `not` that loss WIDENS: authored `not:{anyOf:[null,string]}`
+    // refuses null, while shipped `not:{type:string,nullable:true}` reads as
+    // `not:{type:string}` and admits it. Inside `if` it widens through the
+    // else arm: a narrowed condition hands its instances to `else`, which
+    // defaults to accepting. `then`/`else` bodies are positive constraints,
+    // so the collapse stays sound there and the guard is scoped to the two
+    // inverting positions.
+    if !under_negation {
+        collapse_nullable_unions(schema);
+    }
     let declared_properties = schema
         .as_object()
         .is_some_and(|obj| obj.contains_key("properties"));
@@ -155,7 +172,7 @@ fn sanitize_in_instance(
         };
         for (key, v) in obj.iter_mut() {
             if matches!(key.as_str(), "oneOf" | "anyOf" | "allOf") {
-                sanitize_in_instance(v, &local_properties, allow_required_prune);
+                sanitize_in_instance(v, &local_properties, allow_required_prune, under_negation);
             } else if matches!(key.as_str(), "not" | "if" | "then" | "else") {
                 // Round 33 (fresh r6 review): the prune never fires beneath
                 // a negation or a condition. Inside `not`, emptiness
@@ -180,7 +197,16 @@ fn sanitize_in_instance(
                 // rationale: the same undeclared name the `if` body
                 // keeps, the `then`/`else` bodies keep too. The plain
                 // composition branches keep the founding bet unchanged.
-                sanitize_in_instance(v, &local_properties, false);
+                //
+                // Round 46: `not` and `if` also set the negation polarity for
+                // the nullable collapse — see its guard. `then`/`else` are
+                // positive constraints and inherit the enclosing polarity.
+                sanitize_in_instance(
+                    v,
+                    &local_properties,
+                    false,
+                    under_negation || matches!(key.as_str(), "not" | "if"),
+                );
             } else if key == "dependentSchemas" {
                 // Draft 2020-12: each dependentSchemas value applies to the
                 // SAME instance as the object schema holding it, so a
@@ -207,7 +233,7 @@ fn sanitize_in_instance(
                 // prunes.
                 if let Some(dep_map) = v.as_object_mut() {
                     for (_name, dep) in dep_map.iter_mut() {
-                        sanitize_in_instance(dep, &local_properties, false);
+                        sanitize_in_instance(dep, &local_properties, false, under_negation);
                     }
                 }
             } else if key == "dependencies" {
@@ -230,7 +256,7 @@ fn sanitize_in_instance(
                         if dep.is_array() {
                             continue;
                         }
-                        sanitize_in_instance(dep, &local_properties, false);
+                        sanitize_in_instance(dep, &local_properties, false, under_negation);
                     }
                 }
             } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
@@ -292,6 +318,7 @@ fn sanitize_in_instance(
                             &[],
                             allow_required_prune
                                 && matches!(key.as_str(), "properties" | "patternProperties"),
+                            under_negation,
                         );
                     }
                 } else {
@@ -300,6 +327,7 @@ fn sanitize_in_instance(
                         &[],
                         allow_required_prune
                             && matches!(key.as_str(), "properties" | "patternProperties"),
+                        under_negation,
                     );
                 }
             } else {
@@ -320,7 +348,7 @@ fn sanitize_in_instance(
                 // be the element's only constraint — the founding bet's
                 // Pydantic-provenance evidence covers object scopes, not
                 // element schemas).
-                sanitize_in_instance(v, &[], false);
+                sanitize_in_instance(v, &[], false, under_negation);
             }
         }
     } else if let Some(arr) = schema.as_array_mut() {
@@ -330,7 +358,12 @@ fn sanitize_in_instance(
         // properties. Non-composition arrays enter with an empty context
         // and keep it.
         for v in arr.iter_mut() {
-            sanitize_in_instance(v, enclosing_properties, allow_required_prune);
+            sanitize_in_instance(
+                v,
+                enclosing_properties,
+                allow_required_prune,
+                under_negation,
+            );
         }
     }
 }
@@ -30868,6 +30901,125 @@ mod strict_fixwave_r46_memo_bound {
         assert_eq!(
             cached_second, cached_first,
             "the warm preparation re-inserted: the entry bound is thrashing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r46_negation {
+    //! Round 46: the nullable-union collapse is argued entirely in the
+    //! POSITIVE position, where dropping the null branch is an availability
+    //! cost and never a widening. Under a negation the asymmetry inverts.
+    //! `nullable` is rehydrated into a real null branch only on the Kimi/MFJS
+    //! lane, and even there `normalize_kimi_child_schemas` does not recurse
+    //! into `not`/`if`/`then`/`else` — so on every other consumer the
+    //! marker ships as an unknown annotation keyword and the null branch is
+    //! lost. Inside `not` that loss WIDENS: authored
+    //! `not:{anyOf:[null,string]}` refuses null, while the collapsed
+    //! `not:{type:string,nullable:true}` reads as `not:{type:string}` and
+    //! admits it. Inside `if` it widens through the else arm.
+    use super::*;
+    use serde_json::json;
+
+    fn sanitized(schema: Value) -> Value {
+        let mut schema = schema;
+        sanitize(&mut schema);
+        schema
+    }
+
+    #[test]
+    fn a_negated_nullable_union_keeps_its_authored_branches() {
+        // The widening case: under `not`, losing the null branch admits an
+        // instance the authored schema refused.
+        let shipped = sanitized(json!({
+            "not": {"anyOf": [{"type": "null"}, {"type": "string"}]}
+        }));
+        assert_eq!(
+            shipped["not"]["anyOf"],
+            json!([{"type": "null"}, {"type": "string"}]),
+            "the collapse must not fire under a negation: {shipped}"
+        );
+        assert!(
+            shipped["not"].get("nullable").is_none(),
+            "no manufactured nullable marker under a negation: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_conditional_test_keeps_its_authored_branches() {
+        // A narrowed `if` hands its instances to `else`, which defaults to
+        // accepting — so the collapse widens here too.
+        let shipped = sanitized(json!({
+            "if": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+            "then": {"type": "object"}
+        }));
+        assert_eq!(
+            shipped["if"]["anyOf"],
+            json!([{"type": "null"}, {"type": "string"}]),
+            "the collapse must not fire inside a conditional test: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_name_map_beneath_a_negation_stays_negated() {
+        // Polarity inherits: a property schema inside `not` is still under
+        // the negation, so its own union must survive too.
+        let shipped = sanitized(json!({
+            "not": {
+                "properties": {
+                    "x": {"anyOf": [{"type": "null"}, {"type": "string"}]}
+                }
+            }
+        }));
+        assert_eq!(
+            shipped["not"]["properties"]["x"]["anyOf"],
+            json!([{"type": "null"}, {"type": "string"}]),
+            "the polarity must reach a name map beneath the negation: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_positive_nullable_union_still_collapses() {
+        // Keep side: the documented collapse is untouched where it is sound.
+        let shipped = sanitized(json!({
+            "anyOf": [{"type": "null"}, {"type": "string"}]
+        }));
+        assert_eq!(
+            shipped,
+            json!({"type": "string", "nullable": true}),
+            "the positive-position collapse must still fire: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_then_body_still_collapses() {
+        // `then`/`else` are positive constraints — narrowing them narrows
+        // the accepted set, so the collapse stays sound and must still fire.
+        let shipped = sanitized(json!({
+            "if": {"type": "object"},
+            "then": {"anyOf": [{"type": "null"}, {"type": "string"}]}
+        }));
+        assert_eq!(
+            shipped["then"],
+            json!({"type": "string", "nullable": true}),
+            "a then-body is a positive constraint and still collapses: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_negation_nested_inside_a_positive_scope_still_guards() {
+        // A positive scope that CONTAINS a negation: the outer union collapses,
+        // the inner negated one does not.
+        let shipped = sanitized(json!({
+            "anyOf": [{"type": "null"}, {"type": "string"}],
+            "properties": {
+                "guard": {"not": {"anyOf": [{"type": "null"}, {"type": "integer"}]}}
+            }
+        }));
+        assert_eq!(
+            shipped["properties"]["guard"]["not"]["anyOf"],
+            json!([{"type": "null"}, {"type": "integer"}]),
+            "the inner negation must keep its branches: {shipped}"
         );
     }
 }
