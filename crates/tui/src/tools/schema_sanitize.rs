@@ -130,7 +130,7 @@ fn negated_definition_names(root: &Value) -> HashSet<String> {
 fn definition_name_from_ref(reference: &str) -> Option<String> {
     let pointer = reference.strip_prefix('#')?;
     let mut segments = pointer.split('/');
-    if segments.next()? != "" {
+    if !segments.next()?.is_empty() {
         return None;
     }
     if !matches!(segments.next()?, "$defs" | "definitions" | "$def") {
@@ -153,10 +153,8 @@ fn collect_refs_under_negation(node: &Value, negated: bool, out: &mut Vec<String
         Value::Object(obj) => {
             for (key, value) in obj {
                 if matches!(key.as_str(), "$ref" | "$dynamicRef") {
-                    if negated {
-                        if let Some(reference) = value.as_str() {
-                            out.push(reference.to_string());
-                        }
+                    if negated && let Some(reference) = value.as_str() {
+                        out.push(reference.to_string());
                     }
                 } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
                     // Instance data, not schema.
@@ -2632,7 +2630,7 @@ thread_local! {
     /// The per-node pair-proof work left (round 48). `0` reads as
     /// exhausted.
     static XAI_PAIR_PROOF_WORK_LEFT: std::cell::Cell<usize> =
-        std::cell::Cell::new(XAI_DEFECT_PAIR_WORK_CAP);
+        const { std::cell::Cell::new(XAI_DEFECT_PAIR_WORK_CAP) };
 }
 
 /// The per-node pair-proof work left; `0` reads as exhausted (round 48).
