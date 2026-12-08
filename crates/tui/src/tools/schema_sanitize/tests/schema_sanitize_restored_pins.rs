@@ -25,15 +25,25 @@
 // `kimi_sanitize_leaves_a_nested_union_branch_untyped` /
 // `kimi_sanitize_pushes_type_into_anyof_items` /
 // `kimi_sanitize_injects_missing_anyof_item_types`. So the full
-// arithmetic is: base `mod tests` dropped 83 = 80 re-grafted here + 2
-// superseded (above) + 1 kimi_tests survivor; base `kimi_tests` dropped
-// 1 more, superseded by N-10 (this note). (2) Eight pins that STAYED in
-// head's modules carry bodies re-contracted to the PR's deliberate
-// contracts (six in `mod tests` — the nullable-marking → optional-
-// removal family — and two in `kimi_tests`: the N-10 parent-restore
-// re-cut and the `$def` screening addition in the observed-keywords
-// probe); the adaptations are forced by the documented behavior changes
-// and visible in the diff.
+// arithmetic is: base `mod tests` (108 fns) no longer holds 83 of them
+// in head's own `mod tests` = 80 re-grafted here + 2 superseded (above)
+// + 1 that survives byte-identical in head's `kimi_tests` instead
+// (`xai_union_defect_walk_computes_each_subtree_once`, the entry the
+// top-of-file parenthetical already names — a base `mod tests` fn, so it
+// is the third term HERE and not a `kimi_tests` term); base `kimi_tests`
+// (52 fns) dropped 1 more, superseded by N-10 (this note). (2) Nine pins
+// that STAYED in head's modules carry
+// bodies re-contracted to the PR's deliberate contracts (seven in
+// `mod tests` — the six-pin nullable-marking → optional-removal family
+// plus `collapses_nullable_oneof`, whose round-42 oneOf-null-collapse
+// refusal is a different contract — and two in `kimi_tests`: the N-10
+// parent-restore re-cut and the `$def` screening addition in the
+// observed-keywords probe), plus three comment-only truth-ups
+// (`preserves_non_null_anyof`,
+// `xai_sanitize_flattens_apply_patch_root_one_of`,
+// `kimi_parameters_min_items_without_absent_items_terminates_upstream`);
+// the adaptations are forced by the documented behavior changes and
+// visible in the diff.
 //
 // WIRING (applied by the integrating lane, not by this file): inside
 // `mod tests` in `schema_sanitize.rs`, declare
@@ -1736,8 +1746,15 @@ fn xai_sanitize_flattens_oneof_whose_bare_branches_arrive_already_identical() {
     // exactly-one relaxation — the flatten still merged alternatives the
     // authored schema made exclusive, even with no required group to
     // label.
-    assert!(
-        note.as_deref().is_some_and(|n| n.contains("Exactly one")),
+    // Round 48 (fresh review): the substring check admitted the
+    // parameter-GROUPS note, which also starts with "Exactly one" and
+    // carries a different contract. The full generic sentence is frozen
+    // here verbatim, exactly as the three verbatim pins above freeze it.
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed)."
+        ),
         "the bare-branch flatten is disclosed: {note:?}"
     );
 
@@ -1899,8 +1916,15 @@ fn xai_sanitize_flattens_oneof_gutted_branches_that_differ_only_in_annotations()
     // flatten still merged alternatives the authored schema made
     // exclusive (this pin's own comment says validation saw two
     // identical exactly-one alternatives).
-    assert!(
-        note.as_deref().is_some_and(|n| n.contains("Exactly one")),
+    // Round 48 (fresh review): the substring check admitted the
+    // parameter-GROUPS note, which also starts with "Exactly one" and
+    // carries a different contract. The full generic sentence is frozen
+    // here verbatim, exactly as the three verbatim pins above freeze it.
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed)."
+        ),
         "the exactly-one flatten is disclosed: {note:?}"
     );
     let validator = jsonschema::options()
@@ -2040,8 +2064,15 @@ fn xai_sanitize_flattens_registry_pruned_cross_branch_required_union() {
     // Round 29: the required-less composition discloses the exactly-one
     // relaxation even though the groups were pruned upstream — the
     // flatten still merged the two alternatives.
-    assert!(
-        note.as_deref().is_some_and(|n| n.contains("Exactly one")),
+    // Round 48 (fresh review): the substring check admitted the
+    // parameter-GROUPS note, which also starts with "Exactly one" and
+    // carries a different contract. The full generic sentence is frozen
+    // here verbatim, exactly as the three verbatim pins above freeze it.
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed)."
+        ),
         "the pruned-branch flatten is disclosed: {note:?}"
     );
     let validator = jsonschema::options()
@@ -2559,8 +2590,15 @@ fn xai_sanitize_registry_path_flattens_minproperties_floored_cross_required_unio
         );
         // Round 29: the required-less composition discloses the
         // exactly-one relaxation (the flatten merged the alternatives).
-        assert!(
-            note.as_deref().is_some_and(|n| n.contains("Exactly one")),
+        // Round 48 (fresh review): the substring check admitted the
+        // parameter-GROUPS note, which also starts with "Exactly one" and
+        // carries a different contract. The full generic sentence is frozen
+        // here verbatim, exactly as the three verbatim pins above freeze it.
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed)."
+            ),
             "the floored-union flatten is disclosed: {note:?}"
         );
         let validator = jsonschema::options()
