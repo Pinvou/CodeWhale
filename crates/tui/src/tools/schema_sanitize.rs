@@ -572,6 +572,18 @@ const STRICT_UNREPRESENTABLE_KEYWORDS: &[&str] = &[
     // silent-400 on every call. Outside the documented subset, so it fails
     // closed beside its `$dynamicRef` sibling.
     "$recursiveRef",
+    // Round 47 (fresh review): the dialect and identity keywords shipped
+    // VERBATIM under `strict: true`. `$schema` can re-base which dialect the
+    // endpoint validates against, and `$anchor` / `$dynamicAnchor` /
+    // `$recursiveAnchor` / `$vocabulary` are identity keywords outside the
+    // documented subset whose resolution the module never models — shipping
+    // them bets on undocumented wire behavior. They fail closed beside their
+    // `$id` / `$dynamicRef` / `$recursiveRef` siblings.
+    "$schema",
+    "$anchor",
+    "$dynamicAnchor",
+    "$recursiveAnchor",
+    "$vocabulary",
 ];
 
 /// The name-map keys whose map values are schemas keyed by NAME. Every
@@ -3711,6 +3723,25 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     if !rename_definition_spellings_to_def(&mut normalized) {
         return None;
     }
+    // Round 47: the rename is the LAST mutation in the gate, so the reference
+    // checks above judged the PRE-rename document. A pointer the rename moved
+    // (or that named an alias table the merge removed without a rewrite)
+    // would otherwise ship `strict: true` with a dangling `$ref` -- the exact
+    // shape the check exists to refuse. Re-judge the shape that ships.
+    let mut post_rename_cache = std::collections::HashMap::new();
+    let mut post_rename_edges = Vec::new();
+    if has_unresolvable_ref(
+        &normalized,
+        &normalized,
+        &mut post_rename_cache,
+        "",
+        &mut post_rename_edges,
+    ) {
+        return None;
+    }
+    if has_structural_ref_cycle(&post_rename_edges) {
+        return None;
+    }
     removed_optionals.sort();
     removed_optionals.dedup();
     Some((normalized, removed_optionals, widened_consts, narrowed_maps))
@@ -5741,6 +5772,14 @@ enum PatternCompileOutcome {
 }
 
 fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
+    // Round 47: the memo prices a cache entry from `LAST_PATTERN_EXPANSION`,
+    // and every early return below (the 16 KB source cap, the drift screens)
+    // left it holding the PREVIOUS source's product. A screened source that
+    // caches no automaton was therefore charged `len + 100 * 10_000` (~1 MB),
+    // so ~32 screened entries exhaust the 32 MiB budget and FIFO-evict every
+    // real compiled pattern — the table re-compiles on every preparation,
+    // steerable by a hostile catalog. Clear the cell up front.
+    LAST_PATTERN_EXPANSION.with(|cell| cell.set(0));
     // Compile work scales with the pattern source, and a judge site pays
     // it per node (or per pair call) on the per-request path. Past this
     // bound the judge abstains compatible-by-default; the pattern still
@@ -7323,6 +7362,109 @@ fn fractional_multiple_verdict(integral: i128, member: f64, multiple: f64) -> Op
 /// closed before the gate runs, so resolution succeeds in practice; the
 /// hop cap keeps a detector regression from turning into a
 /// non-terminating gate.
+/// Round 47: whether a bounded REAL window admits a multiple of `step`.
+///
+/// `Some(true)` = a multiple lies inside the window, `Some(false)` = provably
+/// none, `None` = undecidable (a non-finite edge/step, or a candidate sitting
+/// within the float tolerance of an EXCLUSIVE edge). Callers choose the
+/// direction: the pair judge abstains compatible, the single-node window gate
+/// fails closed.
+///
+/// The pre-round-47 shape checked only the UPPER edge, so the `-1e-9` slack in
+/// `ceil(lower / step - 1e-9)` could land the candidate BELOW the window (a
+/// step far larger than the lower edge: `1 / 1e300 - 1e-9` rounds up to
+/// `-0.0`, and `-0.0 <= upper + tolerance` certified an empty lattice
+/// satisfiable). The candidate is advanced to the next multiple when it lands
+/// below the window, and both edges are read.
+/// The real-valued LOWER edge of a node window and whether it is exclusive.
+/// `None` = the node carries no lower bound (unbounded below).
+fn real_lower_edge(obj: &Map<String, Value>) -> Option<(f64, bool)> {
+    let inclusive = obj.get("minimum").and_then(Value::as_f64);
+    let exclusive = obj.get("exclusiveMinimum").and_then(Value::as_f64);
+    match (inclusive, exclusive) {
+        (Some(min), Some(ex)) => {
+            if ex > min {
+                Some((ex, true))
+            } else {
+                Some((min, false))
+            }
+        }
+        (Some(min), None) => Some((min, false)),
+        (None, Some(ex)) => Some((ex, true)),
+        (None, None) => None,
+    }
+}
+
+/// The real-valued UPPER edge of a node window and whether it is exclusive.
+fn real_upper_edge(obj: &Map<String, Value>) -> Option<(f64, bool)> {
+    let inclusive = obj.get("maximum").and_then(Value::as_f64);
+    let exclusive = obj.get("exclusiveMaximum").and_then(Value::as_f64);
+    match (inclusive, exclusive) {
+        (Some(max), Some(ex)) => {
+            if ex < max {
+                Some((ex, true))
+            } else {
+                Some((max, false))
+            }
+        }
+        (Some(max), None) => Some((max, false)),
+        (None, Some(ex)) => Some((ex, true)),
+        (None, None) => None,
+    }
+}
+
+fn bounded_window_admits_multiple(
+    lower: f64,
+    lower_exclusive: bool,
+    upper: f64,
+    upper_exclusive: bool,
+    step: f64,
+) -> Option<bool> {
+    if !step.is_finite() || step <= 0.0 || !lower.is_finite() || !upper.is_finite() {
+        return None;
+    }
+    if lower > upper {
+        return Some(false);
+    }
+    let span = upper - lower;
+    let tolerance = (span.abs() + 1.0) * 1e-9;
+    let mut first = (lower / step - 1e-9).ceil();
+    if !first.is_finite() {
+        return None;
+    }
+    // Walk to the first multiple that can lie INSIDE the window. The `-1e-9`
+    // slack can land the candidate below an inclusive edge (a step far larger
+    // than the lower edge: `1 / 1e300 - 1e-9` rounds up to `-0.0`), and an
+    // EXCLUSIVE edge rejects a candidate sitting on it — the next multiple is
+    // then the first possible witness. A bounded hop count keeps a
+    // pathological step from spinning.
+    let mut candidate = first * step;
+    let mut hops = 0u32;
+    while candidate.is_finite()
+        && (candidate < lower - tolerance || (lower_exclusive && candidate <= lower + tolerance))
+    {
+        first += 1.0;
+        candidate = first * step;
+        hops += 1;
+        if hops > 4 {
+            return None;
+        }
+    }
+    if !candidate.is_finite() {
+        return None;
+    }
+    if candidate > upper + tolerance {
+        return Some(false);
+    }
+    if upper_exclusive && candidate >= upper - tolerance {
+        // Every later multiple is further out, so no witness exists. A
+        // candidate within the tolerance of an exclusive edge is refused
+        // rather than admitted — the safe direction for a bounded window.
+        return Some(false);
+    }
+    Some(true)
+}
+
 fn branch_property_closure<'a>(
     branch: &'a Value,
     root: &'a Value,
@@ -8060,7 +8202,17 @@ fn wrapper_witness(
             return true;
         }
         let mut nested: Vec<&Value> = Vec::new();
-        for key in ["properties", "patternProperties", "$defs", "definitions"] {
+        // Round 47: `$def` is the spelling round 44 made the DOCUMENTED and
+        // shipped one, and this screen omitted it — a definition under `$def`
+        // carrying an unprovable domain escaped the round-43 nested-domain
+        // screen and fell through to the pairwise verdict.
+        for key in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "$def",
+            "definitions",
+        ] {
             if let Some(map) = obj.get(key).and_then(Value::as_object) {
                 nested.extend(map.values());
             }
@@ -9026,6 +9178,136 @@ fn numeric_bounds_contradiction(obj: &Map<String, Value>) -> bool {
 /// different dialects, so an author who wrote both means two different
 /// definitions under one name, which no rename can resolve. The caller
 /// fails that tool closed.
+/// Rewrite the alias-table segments (`$defs` / `definitions`) of one
+/// JSON-pointer reference to the documented `$def` spelling.
+///
+/// The pre-round-47 rewrite matched the WHOLE reference with `strip_prefix`,
+/// so only a root-level `#/$defs/...` / `#/definitions/...` was rewritten while
+/// [`rename_definition_spellings_to_def`] merged and removed the alias tables
+/// at EVERY node it visits. A reference through a nested table
+/// (`#/properties/b/$defs/X`, `#/$defs/A/$defs/B`) kept naming a key that no
+/// longer exists, and the reference gate had already run before the rename, so
+/// the tool shipped `strict: true` with a dangling `$ref` -- every call a 400.
+///
+/// The rewrite is lexical on the pointer own path and mirrors the merge walk
+/// descent set exactly: a name-map container next segment is a NAME
+/// (`#/properties/$defs` addresses a property called `$defs` and is never
+/// rewritten), an array keyword next segment is an index, and a segment the
+/// merge never descends through -- literal instance data
+/// (`enum`/`const`/`default`/`examples`/`example`) or an unknown extension key
+/// -- stops the rewrite so the remainder keeps its authored spelling. Whether
+/// a rewritten pointer still resolves is decided by the post-rename reference
+/// re-check in [`strict_schema_supported`], which fails closed.
+fn rewrite_alias_reference(reference: &str) -> Option<String> {
+    const SCHEMA_KEYS: &[&str] = &[
+        "items",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "contentSchema",
+    ];
+    const SCHEMA_ARRAY_KEYS: &[&str] = &["prefixItems", "allOf", "anyOf", "oneOf"];
+    const SCHEMA_MAP_KEYS: &[&str] = &[
+        "properties",
+        "patternProperties",
+        "$defs",
+        "$def",
+        "definitions",
+        "dependentSchemas",
+    ];
+
+    #[derive(Clone, Copy)]
+    enum Position {
+        Keyword,
+        Name,
+        Index,
+    }
+
+    let pointer = reference.strip_prefix('#')?;
+    if !pointer.starts_with('/') {
+        // `#` (the whole document) and plain-name fragments (`#foo`) name no
+        // alias table.
+        return None;
+    }
+    let mut rewritten = String::with_capacity(reference.len());
+    rewritten.push('#');
+    let mut position = Position::Keyword;
+    let mut segments = pointer.split('/').skip(1);
+    while let Some(segment) = segments.next() {
+        rewritten.push('/');
+        match position {
+            Position::Name | Position::Index => {
+                rewritten.push_str(segment);
+                position = Position::Keyword;
+            }
+            Position::Keyword => {
+                if SCHEMA_MAP_KEYS.contains(&segment) {
+                    position = Position::Name;
+                    rewritten.push_str(if matches!(segment, "$defs" | "definitions") {
+                        "$def"
+                    } else {
+                        segment
+                    });
+                } else if SCHEMA_ARRAY_KEYS.contains(&segment) {
+                    position = Position::Index;
+                    rewritten.push_str(segment);
+                } else if SCHEMA_KEYS.contains(&segment) {
+                    rewritten.push_str(segment);
+                } else if !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()) {
+                    // An index into a schema array (`items`, `allOf`, ...):
+                    // the merge walk descends through its array arm, so this
+                    // segment is not a stop.
+                    rewritten.push_str(segment);
+                } else {
+                    // Literal instance data or an unknown extension key: the
+                    // merge never descends here, so nothing below was renamed.
+                    rewritten.push_str(segment);
+                    for rest in segments {
+                        rewritten.push('/');
+                        rewritten.push_str(rest);
+                    }
+                    return Some(rewritten);
+                }
+            }
+        }
+    }
+    Some(rewritten)
+}
+
+/// Apply [`rewrite_alias_reference`] to every `$ref` / `$dynamicRef` string in
+/// the document, wherever it sits -- a reference under an extension key the
+/// merge walk does not descend still points at a table the merge renamed, so
+/// correctness follows the POINTER path, not the reference own location.
+fn rewrite_alias_references_everywhere(schema: &mut Value) {
+    match schema {
+        Value::Object(obj) => {
+            for key in ["$ref", "$dynamicRef"] {
+                if let Some(Value::String(text)) = obj.get_mut(key)
+                    && let Some(rewritten) = rewrite_alias_reference(text)
+                {
+                    *text = rewritten;
+                }
+            }
+            for (_, child) in obj.iter_mut() {
+                rewrite_alias_references_everywhere(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items.iter_mut() {
+                rewrite_alias_references_everywhere(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn rename_definition_spellings_to_def(schema: &mut Value) -> bool {
     const SCHEMA_KEYS: &[&str] = &[
         "items",
@@ -9051,17 +9333,10 @@ fn rename_definition_spellings_to_def(schema: &mut Value) -> bool {
         "dependentSchemas",
     ];
 
-    fn rewrite_ref(value: &mut Value) {
-        let Some(text) = value.as_str() else {
-            return;
-        };
-        for (from, to) in [("#/$defs/", "#/$def/"), ("#/definitions/", "#/$def/")] {
-            if let Some(rest) = text.strip_prefix(from) {
-                *value = Value::String(format!("{to}{rest}"));
-                return;
-            }
-        }
-    }
+    // Round 47: rewrite the references FIRST, on the authored spelling. The
+    // merge below removes the alias tables, so a reference rewritten after it
+    // would resolve against a document that no longer has them.
+    rewrite_alias_references_everywhere(schema);
 
     fn walk(schema: &mut Value) -> bool {
         let Some(obj) = schema.as_object_mut() else {
@@ -9098,13 +9373,6 @@ fn rename_definition_spellings_to_def(schema: &mut Value) -> bool {
         }
         if let Some(merged) = merged {
             obj.insert("$def".to_string(), Value::Object(merged));
-        }
-
-        if let Some(reference) = obj.get_mut("$ref") {
-            rewrite_ref(reference);
-        }
-        if let Some(reference) = obj.get_mut("$dynamicRef") {
-            rewrite_ref(reference);
         }
 
         for key in SCHEMA_KEYS {
@@ -9356,6 +9624,34 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
             return false;
         }
         let multiple_of = obj.get("multipleOf").and_then(Value::as_f64);
+        // Round 47: a `number`-typed node carrying a FRACTIONAL `multipleOf`
+        // was judged nowhere — the integer-line scan cannot prove a real-valued
+        // lattice empty — so `{"type":"number","minimum":1,"maximum":1.2,
+        // "multipleOf":0.7}` (no multiple in the window at all) shipped
+        // `strict: true`. Decide the real window directly; an undecidable read
+        // on a BOUNDED window fails closed, the module's unjudgeable direction.
+        if declares_number_only
+            && let Some(step) =
+                multiple_of.filter(|m| m.is_finite() && *m > 0.0 && m.fract() != 0.0)
+        {
+            let Some((lower_f, lower_exclusive)) = real_lower_edge(obj) else {
+                return false;
+            };
+            let Some((upper_f, upper_exclusive)) = real_upper_edge(obj) else {
+                return false;
+            };
+            return match bounded_window_admits_multiple(
+                lower_f,
+                lower_exclusive,
+                upper_f,
+                upper_exclusive,
+                step,
+            ) {
+                Some(true) => false,
+                Some(false) => true,
+                None => true,
+            };
+        }
         if declares_number_only
             && !multiple_of.is_some_and(|m| m.is_finite() && m > 0.0 && m.fract() == 0.0)
         {
@@ -9392,6 +9688,15 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
         if !multiple.is_finite() || multiple <= 0.0 {
             // Zero/negative is the zero-multiple pass's finding.
             return false;
+        }
+        // Round 47: a SUBNORMAL `multipleOf` has no exact decidable form in
+        // `fractional_multiple_verdict`, which abstains — and on a bounded
+        // window that abstention shipped `strict: true` on a language the
+        // endpoint admits nothing for (`{"type":"integer","minimum":1,
+        // "maximum":2,"multipleOf":1e-320}`: neither 1 nor 2 is a multiple).
+        // Fail closed; such a multiple is far outside any judgeable magnitude.
+        if multiple.is_subnormal() {
+            return true;
         }
         // Round 34 (fresh r7 review, live-proven): the span guard
         // subtracts with `checked_sub` — the round-33 arithmetic wrapped
@@ -9796,16 +10101,16 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                     let upper_f = upper as f64;
                     let span = upper_f - lower_f;
                     let tolerance = (span.abs() + 1.0) * 1e-9;
+                    // Round 47: BOTH edges are read. The pre-round-47 shape
+                    // tested only the upper edge, so the `-1e-9` slack in
+                    // `ceil(lower_f / step - 1e-9)` could land the candidate
+                    // below the window (`1 / 1e300 - 1e-9` rounds up to `-0.0`)
+                    // and certify an empty lattice satisfiable. An undecidable
+                    // read still abstains compatible here; the end-of-function
+                    // bounded-window guard owns the refusal.
                     let admits = |step: f64| -> bool {
-                        if !step.is_finite() || step <= 0.0 {
-                            return true; // undecidable step: abstain
-                        }
-                        let first = (lower_f / step - 1e-9).ceil();
-                        if !first.is_finite() {
-                            return true;
-                        }
-                        let candidate = first * step;
-                        candidate <= upper_f + tolerance
+                        bounded_window_admits_multiple(lower_f, false, upper_f, false, step)
+                            .unwrap_or(true)
                     };
                     if multiples.iter().any(|step| !admits(*step)) {
                         return true;
@@ -14734,6 +15039,16 @@ mod tests {
             // resolved a `$recursiveRef` and a dangling one shipped
             // `strict: true`.
             "$recursiveRef",
+            // Round 47 (fresh review): the dialect and identity keywords
+            // shipped VERBATIM under `strict: true` — `$schema` can re-base
+            // which dialect the endpoint validates against, and the anchors
+            // and `$vocabulary` are identity keywords whose resolution this
+            // module never models.
+            "$schema",
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+            "$vocabulary",
         ];
         assert_eq!(STRICT_UNREPRESENTABLE_KEYWORDS.to_vec(), EXPECTED.to_vec());
     }
@@ -31020,6 +31335,324 @@ mod strict_fixwave_r46_negation {
             shipped["properties"]["guard"]["not"]["anyOf"],
             json!([{"type": "null"}, {"type": "integer"}]),
             "the inner negation must keep its branches: {shipped}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r47_review {
+    //! Round-47 pins from the from-scratch review of this branch: the
+    //! position-independent `$def` alias rewrite and the post-rename reference
+    //! re-check, plus the bounded-window lattice decisions that read BOTH
+    //! edges. Each pin reddens on the pre-round-47 shape it covers.
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped `strict` flag and the shipped schema for one tool.
+    fn gate(schema: Value) -> (Option<bool>, Value) {
+        let mut tools = vec![probe_tool("r47_probe", schema)];
+        let _ = prepare_tools_for_strict_mode(&mut tools);
+        let tool = &tools[0];
+        (tool.strict, tool.input_schema.clone())
+    }
+
+    fn required_property(schema: Value) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"p": schema},
+            "required": ["p"]
+        })
+    }
+
+    /// Every `#...` reference in `root` resolves inside `root`.
+    fn every_ref_resolves(root: &Value) -> bool {
+        fn walk(node: &Value, root: &Value) -> bool {
+            match node {
+                Value::Object(obj) => {
+                    for key in ["$ref", "$dynamicRef"] {
+                        if let Some(Value::String(text)) = obj.get(key)
+                            && text.starts_with('#')
+                            && resolve_local_ref(root, text).is_none()
+                        {
+                            return false;
+                        }
+                    }
+                    obj.values().all(|child| walk(child, root))
+                }
+                Value::Array(items) => items.iter().all(|child| walk(child, root)),
+                _ => true,
+            }
+        }
+        walk(root, root)
+    }
+
+    fn no_alias_table_survives(root: &Value) -> bool {
+        fn walk(node: &Value) -> bool {
+            match node {
+                Value::Object(obj) => {
+                    !obj.keys()
+                        .any(|key| matches!(key.as_str(), "$defs" | "definitions"))
+                        && obj.values().all(walk)
+                }
+                Value::Array(items) => items.iter().all(walk),
+                _ => true,
+            }
+        }
+        walk(root)
+    }
+
+    #[test]
+    fn a_nested_alias_table_reference_ships_resolved() {
+        // Pre-round-47 only a ROOT-level `#/$defs/...` prefix was rewritten, so
+        // this pointer kept naming a table the merge had removed and the tool
+        // shipped `strict: true` with a dangling `$ref`.
+        let (strict, shipped) = gate(json!({
+            "type": "object",
+            "properties": {
+                "data": {"$ref": "#/properties/b/$defs/X"},
+                "b": {
+                    "type": "object",
+                    "properties": {"y": {"type": "string"}},
+                    "required": ["y"],
+                    "$defs": {"X": {"type": "string"}}
+                }
+            },
+            "required": ["data", "b"]
+        }));
+        assert_eq!(strict, Some(true), "the nested table must still ship");
+        assert!(
+            every_ref_resolves(&shipped),
+            "no reference may dangle in a shipped strict schema: {shipped}"
+        );
+        assert_eq!(
+            shipped["properties"]["data"]["$ref"],
+            json!("#/properties/b/$def/X")
+        );
+        assert!(no_alias_table_survives(&shipped), "{shipped}");
+    }
+
+    #[test]
+    fn an_alias_table_inside_a_definition_ships_resolved() {
+        // The leading segment was rewritten and the inner one was not, so the
+        // pointer looked correct and still dangled.
+        let (strict, shipped) = gate(json!({
+            "type": "object",
+            "properties": {
+                "data": {"$ref": "#/$defs/A/$defs/B"}
+            },
+            "required": ["data"],
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "properties": {"y": {"type": "string"}},
+                    "required": ["y"],
+                    "$defs": {"B": {"type": "string"}}
+                }
+            }
+        }));
+        assert_eq!(strict, Some(true));
+        assert!(every_ref_resolves(&shipped), "{shipped}");
+        assert_eq!(
+            shipped["properties"]["data"]["$ref"],
+            json!("#/$def/A/$def/B")
+        );
+        assert!(no_alias_table_survives(&shipped), "{shipped}");
+    }
+
+    #[test]
+    fn the_alias_rewrite_reads_every_pointer_position() {
+        // The rewrite is pinned directly: the end-to-end shapes that reach it
+        // are covered above, and a pointer through a schema array is refused
+        // by the gate for an unrelated reason, so an end-to-end pin there
+        // would be dead. This one reddens if a position stops being rewritten.
+        assert_eq!(
+            rewrite_alias_reference("#/items/0/$defs/X").as_deref(),
+            Some("#/items/0/$def/X"),
+            "a schema array index is not a stop"
+        );
+        assert_eq!(
+            rewrite_alias_reference("#/$defs/A").as_deref(),
+            Some("#/$def/A")
+        );
+        assert_eq!(
+            rewrite_alias_reference("#/definitions/A").as_deref(),
+            Some("#/$def/A")
+        );
+        // A name-map NAME is never a keyword: a property called `$defs` keeps
+        // its spelling.
+        assert_eq!(
+            rewrite_alias_reference("#/properties/$defs").as_deref(),
+            Some("#/properties/$defs")
+        );
+        // Literal instance data stops the rewrite: the merge never descends
+        // there, so the table below it survives.
+        assert_eq!(
+            rewrite_alias_reference("#/properties/p/enum/0/$defs/X").as_deref(),
+            Some("#/properties/p/enum/0/$defs/X")
+        );
+        // An unknown extension key stops it too.
+        assert_eq!(
+            rewrite_alias_reference("#/x-defs/$defs/X").as_deref(),
+            Some("#/x-defs/$defs/X")
+        );
+        // Plain-name fragments and the whole-document fragment name no table.
+        assert_eq!(rewrite_alias_reference("#foo"), None);
+        assert_eq!(rewrite_alias_reference("#"), None);
+    }
+
+    #[test]
+    fn a_pointer_through_literal_data_is_not_rewritten() {
+        // The merge never descends into instance data, so the table below it
+        // survives and the pointer must keep its authored spelling.
+        let (strict, shipped) = gate(json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "object",
+                    "properties": {"y": {"type": "string"}},
+                    "required": ["y"],
+                    "enum": [{"$defs": {"X": {"type": "string"}}}]
+                },
+                "data": {"$ref": "#/properties/p/enum/0/$defs/X"}
+            },
+            "required": ["p", "data"]
+        }));
+        if strict == Some(true) {
+            assert_eq!(
+                shipped["properties"]["data"]["$ref"],
+                json!("#/properties/p/enum/0/$defs/X"),
+                "a pointer through literal data must keep its authored spelling"
+            );
+            assert!(every_ref_resolves(&shipped), "{shipped}");
+        }
+    }
+
+    #[test]
+    fn the_bounded_window_helper_reads_both_edges() {
+        // The pre-round-47 closure checked only the upper edge, so a step far
+        // larger than the lower edge certified an empty lattice satisfiable.
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 2.0, false, 1e300),
+            Some(false),
+            "no multiple of 1e300 lies in [1, 2]"
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 1.2, false, 0.7),
+            Some(false),
+            "no multiple of 0.7 lies in [1, 1.2]"
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 2.0, false, 0.5),
+            Some(true)
+        );
+        // The round-41 availability shape must keep passing.
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 2.0, false, 0.01),
+            Some(true)
+        );
+        // An exclusive LOWER edge rejects the candidate sitting on it, so the
+        // witness is the next multiple (2 lies inside `(1, 2]`).
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, true, 2.0, false, 1.0),
+            Some(true)
+        );
+        // An exclusive UPPER edge rejects a candidate sitting on it.
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 2.0, true, 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 1.0, true, 1.0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_number_window_with_no_multiple_fails_closed() {
+        let (strict, _) = gate(required_property(json!({
+            "type": "number",
+            "minimum": 1,
+            "maximum": 1.2,
+            "multipleOf": 0.7
+        })));
+        assert_eq!(
+            strict, None,
+            "a real window admitting no multiple must not ship strict"
+        );
+    }
+
+    #[test]
+    fn a_subnormal_multiple_fails_closed() {
+        let (strict, _) = gate(required_property(json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2,
+            "multipleOf": 1e-320
+        })));
+        assert_eq!(
+            strict, None,
+            "an undecidable subnormal multiple on a bounded window must fail closed"
+        );
+    }
+
+    #[test]
+    fn a_huge_multiple_on_a_bounded_window_fails_closed() {
+        let (strict, _) = gate(required_property(json!({
+            "type": "number",
+            "minimum": 1,
+            "maximum": 2,
+            "multipleOf": 1e300
+        })));
+        assert_eq!(strict, None);
+    }
+
+    #[test]
+    fn a_dialect_or_identity_keyword_fails_closed() {
+        // Round 47: these shipped verbatim under `strict: true`; the endpoint
+        // can re-base dialect or anchor resolution the module never models.
+        for keyword in [
+            "$schema",
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+            "$vocabulary",
+        ] {
+            let mut property = json!({"type": "string"});
+            property
+                .as_object_mut()
+                .expect("object")
+                .insert(keyword.to_string(), json!("https://example.test/dialect"));
+            let (strict, _) = gate(required_property(property));
+            assert_eq!(strict, None, "{keyword} must not ship under a strict flag");
+        }
+    }
+
+    #[test]
+    fn a_satisfiable_fractional_lattice_still_ships() {
+        let (strict, _) = gate(required_property(json!({
+            "type": "number",
+            "minimum": 1,
+            "maximum": 2,
+            "multipleOf": 0.5
+        })));
+        assert_eq!(
+            strict,
+            Some(true),
+            "a window that admits a multiple must keep shipping strict"
         );
     }
 }
