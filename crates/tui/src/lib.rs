@@ -7608,14 +7608,10 @@ enum DeepSeekBaseUrlKind {
 
 fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
     let normalized = base_url.trim_end_matches('/');
-    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/beta")
-    {
+    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta") {
         Some(DeepSeekBaseUrlKind::Beta)
     } else if normalized.eq_ignore_ascii_case("https://api.deepseek.com")
         || normalized.eq_ignore_ascii_case("https://api.deepseek.com/v1")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/v1")
     {
         Some(DeepSeekBaseUrlKind::NonBeta)
     } else {
@@ -7635,10 +7631,7 @@ fn doctor_timeout_recovery_lines(config: &Config) -> Vec<String> {
     )];
 
     match config.api_provider() {
-        crate::config::ApiProvider::Deepseek
-            if target.base_url.contains("api.deepseek.com")
-                && !target.base_url.contains("api.deepseeki.com") =>
-        {
+        crate::config::ApiProvider::Deepseek if target.base_url.contains("api.deepseek.com") => {
             lines.push(
                 "If this is a custom DeepSeek-compatible endpoint, set its HTTPS base URL in ~/.codewhale/config.toml and rerun `codewhale doctor`."
                     .to_string(),
@@ -14463,7 +14456,6 @@ mod doctor_endpoint_tests {
 
         assert!(text.contains("/v1/models"));
         assert!(text.contains("/v1/chat/completions"));
-        assert!(!text.contains("api.deepseeki.com"));
     }
 }
 

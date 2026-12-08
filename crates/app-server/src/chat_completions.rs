@@ -251,10 +251,9 @@ fn upstream_url(endpoint: &ResolvedModelEndpoint, body: &Value) -> String {
         ),
         _ => {
             let mut versioned = versioned_base_url(base);
-            // The `/beta` strict-keep set is the canonical BETA list, not the
-            // official family: the legacy compat host keeps `function.strict`
-            // on its `/beta` route while staying non-official on every other
-            // axis (see `provider_base_url_is_official`).
+            // Only the canonical `/beta` endpoint keeps `function.strict`;
+            // every other base URL — including a `/beta` path on a custom
+            // DeepSeek-compatible host — is rewritten to `/v1`.
             let deepseek_strict_beta = endpoint.provider == ProviderKind::Deepseek
                 && deepseek_base_url_is_canonical_beta(base)
                 && versioned
@@ -1140,169 +1139,10 @@ api_key = {provider_api_key:?}
         }
     }
 
-    #[test]
-    fn legacy_compat_host_keeps_chat_wire_and_raw_model_ids() {
-        // The legacy compat host (docs/REBRAND.md) is NOT an official
-        // endpoint: an existing deepseek-v4-flash configuration served
-        // through it must keep the Chat wire and its raw model id. Folding
-        // the host into the official matcher (CodeWhale#182) made the
-        // resolver mint the built-in Responses candidate for the same
-        // configuration and this handler's Chat-only guard reject it with
-        // HTTP 400 before any upstream request.
-        let registry = ModelRegistry::default();
-        for base_url in [
-            "https://api.deepseeki.com",
-            "https://api.deepseeki.com/v1",
-            "https://api.deepseeki.com/v1/",
-            "https://api.deepseeki.com/beta",
-            "https://api.deepseeki.com/beta/",
-        ] {
-            let mut config = ConfigToml::default();
-            config.providers.deepseek.base_url = Some(base_url.to_string());
-            let endpoint = resolve_endpoint(&config, &registry, Some("deepseek-v4-flash"))
-                .expect("the legacy Chat route keeps resolving");
-            assert_eq!(endpoint.provider, ProviderKind::Deepseek, "{base_url}");
-            assert_eq!(
-                endpoint.wire_format,
-                WireFormat::ChatCompletions,
-                "{base_url}: the existing route must keep the Chat wire"
-            );
-            assert_eq!(
-                endpoint.model, "deepseek-v4-flash",
-                "{base_url}: a custom-for-provider host keeps raw model ids"
-            );
-        }
-    }
-
-    /// A custom endpoint owns its model-id namespace, so the compat host must
-    /// forward retired aliases and ids owned by other providers verbatim
-    /// instead of canonicalizing or rejecting them. The official host keeps
-    /// both behaviours
-    /// (`every_official_deepseek_endpoint_canonicalizes_retired_aliases`,
-    /// `foreign_model_is_rejected_before_credentials_or_headers_can_cross`);
-    /// this pins the deliberate asymmetry.
-    #[test]
-    fn legacy_compat_host_passes_aliases_and_foreign_ids_through_verbatim() {
-        let registry = ModelRegistry::default();
-        for base_url in [
-            "https://api.deepseeki.com",
-            "https://api.deepseeki.com/beta",
-        ] {
-            for model in ["deepseek-chat", "deepseek-reasoner", "qwen3.7-plus"] {
-                let mut config = ConfigToml::default();
-                config.providers.deepseek.base_url = Some(base_url.to_string());
-                let endpoint = resolve_endpoint(&config, &registry, Some(model))
-                    .expect("a custom endpoint never rejects an id it cannot prove foreign");
-                assert_eq!(
-                    endpoint.provider,
-                    ProviderKind::Deepseek,
-                    "{base_url} {model}"
-                );
-                assert_eq!(
-                    endpoint.wire_format,
-                    WireFormat::ChatCompletions,
-                    "{base_url} {model}"
-                );
-                assert_eq!(
-                    endpoint.model, model,
-                    "{base_url} {model}: the compat host keeps the raw id"
-                );
-            }
-        }
-    }
-
-    /// The `/beta` strict-keep shape CodeWhale#182 fixed, pinned for the
-    /// compat host: `function.strict` must never be forwarded to `/v1`, and
-    /// an ordinary body must still be rewritten off `/beta`.
-    #[test]
-    fn legacy_compat_beta_base_keeps_strict_tools_on_beta() {
-        let strict_body = serde_json::json!({
-            "tools": [{
-                "type": "function",
-                "function": {"name": "lookup", "strict": true}
-            }]
-        });
-        let non_strict_body = serde_json::json!({
-            "tools": [{
-                "type": "function",
-                "function": {"name": "lookup", "strict": false}
-            }]
-        });
-        for (base_url, beta_url, v1_url) in [
-            (
-                "https://api.deepseeki.com/beta",
-                "https://api.deepseeki.com/beta/chat/completions",
-                "https://api.deepseeki.com/v1/chat/completions",
-            ),
-            (
-                "https://api.deepseeki.com/beta/",
-                "https://api.deepseeki.com/beta/chat/completions",
-                "https://api.deepseeki.com/v1/chat/completions",
-            ),
-            (
-                "HTTPS://API.DEEPSEEKI.COM/BETA",
-                "HTTPS://API.DEEPSEEKI.COM/BETA/chat/completions",
-                "HTTPS://API.DEEPSEEKI.COM/v1/chat/completions",
-            ),
-        ] {
-            let endpoint = ResolvedModelEndpoint {
-                provider: ProviderKind::Deepseek,
-                base_url: base_url.to_string(),
-                model: "deepseek-v4-flash".to_string(),
-                api_key: None,
-                auth_disabled: false,
-                http_headers: BTreeMap::new(),
-                path_suffix: None,
-                insecure_skip_tls_verify: false,
-                wire_format: WireFormat::ChatCompletions,
-            };
-            assert_eq!(
-                upstream_url(&endpoint, &strict_body),
-                beta_url,
-                "{base_url}: strict tools must stay on /beta"
-            );
-            assert_eq!(
-                upstream_url(&endpoint, &non_strict_body),
-                v1_url,
-                "{base_url}: an ordinary body must leave /beta"
-            );
-            assert_eq!(
-                upstream_url(&endpoint, &serde_json::json!({})),
-                v1_url,
-                "{base_url}: a body without tools must leave /beta"
-            );
-        }
-    }
-
-    /// `resolve_endpoint` feeds `provider_base_url_is_official` straight into
-    /// `resolve_upstream_api_key`'s ambient gate, so the compat host must
-    /// answer false there: an official DeepSeek export must never be sent to a
-    /// host docs/REBRAND.md calls non-official.
-    #[test]
-    fn legacy_compat_host_denies_ambient_provider_credentials() {
-        for (base_url, expected) in [
-            ("https://api.deepseeki.com", None),
-            ("https://api.deepseeki.com/beta", None),
-            ("https://api.deepseek.com", Some("ambient-provider-secret")),
-            (
-                "https://api.deepseek.com/beta",
-                Some("ambient-provider-secret"),
-            ),
-        ] {
-            let key = resolve_upstream_api_key(
-                None,
-                false,
-                provider_base_url_is_official(ProviderKind::Deepseek, base_url),
-                || Some("ambient-provider-secret".to_string()),
-            );
-            assert_eq!(key.as_deref(), expected, "{base_url}");
-        }
-    }
-
-    /// The compat host's class — a DeepSeek route on a non-official base URL
-    /// — must reach the upstream as Chat instead of tripping the Chat-only
-    /// guard with `provider_wire_format_unsupported`. Posted through the real
-    /// router so route resolution and the guard are pinned together.
+    /// A DeepSeek route on a non-official base URL must reach the upstream
+    /// as Chat instead of tripping the Chat-only guard with
+    /// `provider_wire_format_unsupported`. Posted through the real router so
+    /// route resolution and the guard are pinned together.
     #[tokio::test]
     async fn non_official_deepseek_route_is_served_as_chat_through_the_guard() {
         install_crypto_provider();
@@ -1331,6 +1171,66 @@ api_key = {provider_api_key:?}
             resp_body["model"], "deepseek-v4-flash",
             "a custom-for-provider DeepSeek endpoint keeps the raw model id"
         );
+    }
+
+    /// A custom DeepSeek-compatible endpoint owns its model-id namespace, so it
+    /// must forward retired aliases and ids owned by other providers verbatim
+    /// instead of canonicalizing or rejecting them. The official host keeps
+    /// both behaviours
+    /// (`every_official_deepseek_endpoint_canonicalizes_retired_aliases`,
+    /// `foreign_model_is_rejected_before_credentials_or_headers_can_cross`);
+    /// this pins the deliberate asymmetry.
+    #[test]
+    fn custom_deepseek_host_passes_aliases_and_foreign_ids_through_verbatim() {
+        let registry = ModelRegistry::default();
+        for base_url in ["https://gateway.example/v1", "https://gateway.example/beta"] {
+            for model in ["deepseek-chat", "deepseek-reasoner", "qwen3.7-plus"] {
+                let mut config = ConfigToml::default();
+                config.providers.deepseek.base_url = Some(base_url.to_string());
+                let endpoint = resolve_endpoint(&config, &registry, Some(model))
+                    .expect("a custom endpoint never rejects an id it cannot prove foreign");
+                assert_eq!(
+                    endpoint.provider,
+                    ProviderKind::Deepseek,
+                    "{base_url} {model}"
+                );
+                assert_eq!(
+                    endpoint.wire_format,
+                    WireFormat::ChatCompletions,
+                    "{base_url} {model}"
+                );
+                assert_eq!(
+                    endpoint.model, model,
+                    "{base_url} {model}: a custom host keeps the raw id"
+                );
+            }
+        }
+    }
+
+    /// `resolve_endpoint` feeds `provider_base_url_is_official` straight into
+    /// `resolve_upstream_api_key`'s ambient gate, so a non-official host must
+    /// answer false there: an official DeepSeek export must never be sent to a
+    /// host that is not an official DeepSeek endpoint.
+    #[test]
+    fn non_official_deepseek_host_denies_ambient_provider_credentials() {
+        for (base_url, expected) in [
+            ("https://gateway.example/v1", None),
+            ("https://gateway.example/beta", None),
+            ("https://api.deepseek.com.evil.example/v1", None),
+            ("https://api.deepseek.com", Some("ambient-provider-secret")),
+            (
+                "https://api.deepseek.com/beta",
+                Some("ambient-provider-secret"),
+            ),
+        ] {
+            let key = resolve_upstream_api_key(
+                None,
+                false,
+                provider_base_url_is_official(ProviderKind::Deepseek, base_url),
+                || Some("ambient-provider-secret".to_string()),
+            );
+            assert_eq!(key.as_deref(), expected, "{base_url}");
+        }
     }
 
     #[test]
@@ -1971,5 +1871,70 @@ model = "custom-claude"
             upstream_url(&endpoint, &serde_json::json!({})),
             "https://api.deepseek.com/v1/chat/completions"
         );
+    }
+
+    /// The canonical `/beta` strict-keep gate normalizes a trailing slash and
+    /// ASCII case, so both spellings must keep `function.strict` on `/beta`
+    /// while an ordinary body still leaves it. This pins the composition of
+    /// `upstream_url` with the canonical beta predicate, not just the
+    /// predicate in isolation.
+    #[test]
+    fn upstream_url_beta_base_keeps_strict_tools_across_spellings() {
+        let strict_body = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "strict": true}
+            }]
+        });
+        let non_strict_body = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "strict": false}
+            }]
+        });
+        for (base_url, beta_url, v1_url) in [
+            (
+                "https://api.deepseek.com/beta",
+                "https://api.deepseek.com/beta/chat/completions",
+                "https://api.deepseek.com/v1/chat/completions",
+            ),
+            (
+                "https://api.deepseek.com/beta/",
+                "https://api.deepseek.com/beta/chat/completions",
+                "https://api.deepseek.com/v1/chat/completions",
+            ),
+            (
+                "HTTPS://API.DEEPSEEK.COM/BETA",
+                "HTTPS://API.DEEPSEEK.COM/BETA/chat/completions",
+                "HTTPS://API.DEEPSEEK.COM/v1/chat/completions",
+            ),
+        ] {
+            let endpoint = ResolvedModelEndpoint {
+                provider: ProviderKind::Deepseek,
+                base_url: base_url.to_string(),
+                model: "deepseek-v4-flash".to_string(),
+                api_key: None,
+                auth_disabled: false,
+                http_headers: BTreeMap::new(),
+                path_suffix: None,
+                insecure_skip_tls_verify: false,
+                wire_format: WireFormat::ChatCompletions,
+            };
+            assert_eq!(
+                upstream_url(&endpoint, &strict_body),
+                beta_url,
+                "{base_url}: strict tools must stay on /beta"
+            );
+            assert_eq!(
+                upstream_url(&endpoint, &non_strict_body),
+                v1_url,
+                "{base_url}: an ordinary body must leave /beta"
+            );
+            assert_eq!(
+                upstream_url(&endpoint, &serde_json::json!({})),
+                v1_url,
+                "{base_url}: a body without tools must leave /beta"
+            );
+        }
     }
 }
