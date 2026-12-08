@@ -72,7 +72,119 @@ use crate::models::Tool;
 /// - Collapse single-element `oneOf` / `allOf` / `anyOf`
 /// - Walk recursively through all subschemas
 pub fn sanitize(schema: &mut Value) {
-    sanitize_in_instance(schema, &[], true, false);
+    let negated_definitions = negated_definition_names(schema);
+    sanitize_in_instance(schema, &[], true, false, &negated_definitions);
+}
+
+/// Round 48 (fresh review, live-proven): the definition names whose bodies
+/// are reached through an INVERTING position (`not` / `if`) by way of a
+/// `$ref` / `$dynamicRef` hop.
+///
+/// The round-46 guard held the nullable collapse out of `not`/`if`, but a
+/// `$ref` is a string: the walk never resolves it, and every definition body
+/// is visited at the ROOT polarity. So a nullable union inside a definition
+/// referenced from a negation still collapsed, and on every consumer that
+/// does not rehydrate `nullable` the shipped `not:{type:"string"}` admitted
+/// `null` where the authored schema refused it.
+///
+/// The set is computed once per `sanitize` call and threaded into the walk;
+/// a protected body inherits the negation, so the collapse simply does not
+/// fire there. Refusing to collapse is availability-only — the authored union
+/// ships verbatim — which is the safe direction.
+///
+/// The closure is transitive: a definition reached from a negated position is
+/// itself under the negation, so the references inside its body are collected
+/// for the next hop until the set stops growing.
+///
+/// Scope: only the three definition maps (`$defs`, `definitions`, `$def`)
+/// are named. A reference that resolves to some other local pointer (a
+/// `#/properties/...` chain, or `#` for the document root) is not covered.
+fn negated_definition_names(root: &Value) -> HashSet<String> {
+    let mut protected: HashSet<String> = HashSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    collect_refs_under_negation(root, false, &mut pending);
+    while let Some(reference) = pending.pop() {
+        let Some(name) = definition_name_from_ref(&reference) else {
+            continue;
+        };
+        if !protected.insert(name.clone()) {
+            continue;
+        }
+        for map_key in ["$defs", "definitions", "$def"] {
+            if let Some(body) = root.get(map_key).and_then(|map| map.get(&name)) {
+                collect_refs_under_negation(body, true, &mut pending);
+            }
+        }
+    }
+    protected
+}
+
+/// The definition name a local reference points at, for the three definition
+/// maps only. Non-local references, anchors and deeper pointers abstain.
+fn definition_name_from_ref(reference: &str) -> Option<String> {
+    let pointer = reference.strip_prefix('#')?;
+    let mut segments = pointer.split('/');
+    if segments.next()? != "" {
+        return None;
+    }
+    if !matches!(segments.next()?, "$defs" | "definitions" | "$def") {
+        return None;
+    }
+    let raw = segments.next()?;
+    if segments.next().is_some() || raw.is_empty() {
+        return None;
+    }
+    Some(raw.replace("~1", "/").replace("~0", "~"))
+}
+
+/// Collect every `$ref` / `$dynamicRef` string that occurs at a NEGATED
+/// position of `node` (`not` and `if` set the polarity, `then`/`else` and
+/// every other schema position inherit it). Literal-keyed values (`enum`,
+/// `const`, `default`, `examples`, ...) are instance data and are skipped,
+/// and name-map keys are names rather than keywords.
+fn collect_refs_under_negation(node: &Value, negated: bool, out: &mut Vec<String>) {
+    match node {
+        Value::Object(obj) => {
+            for (key, value) in obj {
+                if matches!(key.as_str(), "$ref" | "$dynamicRef") {
+                    if negated {
+                        if let Some(reference) = value.as_str() {
+                            out.push(reference.to_string());
+                        }
+                    }
+                } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
+                    // Instance data, not schema.
+                } else if matches!(key.as_str(), "not" | "if") {
+                    collect_refs_under_negation(value, true, out);
+                } else if matches!(
+                    key.as_str(),
+                    "properties"
+                        | "patternProperties"
+                        | "$defs"
+                        | "definitions"
+                        | "$def"
+                        | "dependentSchemas"
+                        | "dependencies"
+                ) {
+                    if let Some(name_map) = value.as_object() {
+                        for body in name_map.values() {
+                            collect_refs_under_negation(body, negated, out);
+                        }
+                    } else {
+                        collect_refs_under_negation(value, negated, out);
+                    }
+                } else {
+                    collect_refs_under_negation(value, negated, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_refs_under_negation(item, negated, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Sanitize a schema for one JSON instance scope.
@@ -109,6 +221,7 @@ fn sanitize_in_instance(
     enclosing_properties: &[String],
     allow_required_prune: bool,
     under_negation: bool,
+    negated_definitions: &HashSet<String>,
 ) {
     // Whether THIS schema declared a properties map before the injection
     // pass: capture AFTER the nullable-union collapse (a merged arm's map —
@@ -172,7 +285,13 @@ fn sanitize_in_instance(
         };
         for (key, v) in obj.iter_mut() {
             if matches!(key.as_str(), "oneOf" | "anyOf" | "allOf") {
-                sanitize_in_instance(v, &local_properties, allow_required_prune, under_negation);
+                sanitize_in_instance(
+                    v,
+                    &local_properties,
+                    allow_required_prune,
+                    under_negation,
+                    negated_definitions,
+                );
             } else if matches!(key.as_str(), "not" | "if" | "then" | "else") {
                 // Round 33 (fresh r6 review): the prune never fires beneath
                 // a negation or a condition. Inside `not`, emptiness
@@ -206,6 +325,7 @@ fn sanitize_in_instance(
                     &local_properties,
                     false,
                     under_negation || matches!(key.as_str(), "not" | "if"),
+                    negated_definitions,
                 );
             } else if key == "dependentSchemas" {
                 // Draft 2020-12: each dependentSchemas value applies to the
@@ -233,7 +353,13 @@ fn sanitize_in_instance(
                 // prunes.
                 if let Some(dep_map) = v.as_object_mut() {
                     for (_name, dep) in dep_map.iter_mut() {
-                        sanitize_in_instance(dep, &local_properties, false, under_negation);
+                        sanitize_in_instance(
+                            dep,
+                            &local_properties,
+                            false,
+                            under_negation,
+                            negated_definitions,
+                        );
                     }
                 }
             } else if key == "dependencies" {
@@ -256,7 +382,13 @@ fn sanitize_in_instance(
                         if dep.is_array() {
                             continue;
                         }
-                        sanitize_in_instance(dep, &local_properties, false, under_negation);
+                        sanitize_in_instance(
+                            dep,
+                            &local_properties,
+                            false,
+                            under_negation,
+                            negated_definitions,
+                        );
                     }
                 }
             } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
@@ -312,13 +444,27 @@ fn sanitize_in_instance(
                 // the prune is allowed at all (root-level and same-instance
                 // scopes); beneath `not`/`if` nothing prunes.
                 if let Some(name_map) = v.as_object_mut() {
-                    for (_name, prop_schema) in name_map.iter_mut() {
+                    for (name, prop_schema) in name_map.iter_mut() {
+                        // Round 48 (fresh review, live-proven): the round-46
+                        // polarity must survive a `$ref` hop — a definition
+                        // body is walked at the ROOT polarity, so a nullable
+                        // union inside a definition referenced from `not`/`if`
+                        // still collapsed and widened the shipped schema.
+                        // `negated_definitions` names every definition the
+                        // pre-pass reached through an inverting position; such
+                        // a body inherits the negation and the collapse simply
+                        // does not fire there (availability-only — the authored
+                        // union ships verbatim).
+                        let body_negated = under_negation
+                            || (matches!(key.as_str(), "$defs" | "definitions" | "$def")
+                                && negated_definitions.contains(name.as_str()));
                         sanitize_in_instance(
                             prop_schema,
                             &[],
                             allow_required_prune
                                 && matches!(key.as_str(), "properties" | "patternProperties"),
-                            under_negation,
+                            body_negated,
+                            negated_definitions,
                         );
                     }
                 } else {
@@ -328,6 +474,7 @@ fn sanitize_in_instance(
                         allow_required_prune
                             && matches!(key.as_str(), "properties" | "patternProperties"),
                         under_negation,
+                        negated_definitions,
                     );
                 }
             } else {
@@ -348,7 +495,7 @@ fn sanitize_in_instance(
                 // be the element's only constraint — the founding bet's
                 // Pydantic-provenance evidence covers object scopes, not
                 // element schemas).
-                sanitize_in_instance(v, &[], false, under_negation);
+                sanitize_in_instance(v, &[], false, under_negation, negated_definitions);
             }
         }
     } else if let Some(arr) = schema.as_array_mut() {
@@ -363,6 +510,7 @@ fn sanitize_in_instance(
                 enclosing_properties,
                 allow_required_prune,
                 under_negation,
+                negated_definitions,
             );
         }
     }
@@ -5178,7 +5326,21 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
             {
                 return true;
             }
-            return matches!(key, "enum" | "anyOf" | "oneOf");
+            // Round 48 (fresh review, live-proven): `type: []` joins that
+            // family. 2020-12 6.1.1 requires the value to be a string or an
+            // array of strings and validates an instance only when its type
+            // matches one of them, so an empty array admits NOTHING — the
+            // identical argument the comment above makes for `enum: []` /
+            // `anyOf: []` / `oneOf: []`. Merging a branch `type` over it
+            // turned `{"type":[],"allOf":[{"type":"object"}]}` into
+            // `{"type":"object"}` — a schema whose authored language was
+            // empty became satisfiable, on every lane that runs `sanitize`.
+            // Base's first-wins merge refused it by construction (the parent
+            // already carried `type`), so this was a regression. The nullable
+            // collapse already refused the same shape via
+            // `parent_type_admits_null`; the single-element collapse had no
+            // equivalent guard.
+            return matches!(key, "enum" | "anyOf" | "oneOf" | "type");
         }
         true
     })
@@ -31653,6 +31815,192 @@ mod strict_fixwave_r47_review {
             strict,
             Some(true),
             "a window that admits a multiple must keep shipping strict"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r48_collapse {
+    //! Round-48 pins for the collapse/merge machinery, from the fresh
+    //! review of this branch:
+    //!
+    //! * `type: []` is the FALSE schema (2020-12 6.1.1: the value must be a
+    //!   string or an array of strings, and an instance validates only when
+    //!   its type matches one of them), so it constrains exactly like the
+    //!   `enum: []` / `anyOf: []` / `oneOf: []` spellings the empty-parent
+    //!   arm already refuses to merge open. A branch `type` merging over it
+    //!   turns an authored empty language into a satisfiable one.
+    //! * Round 46 held the nullable collapse out of `not`/`if`, but the
+    //!   polarity did not survive a `$ref` hop: a definition body is walked
+    //!   at the ROOT polarity, so a nullable union referenced from a negated
+    //!   position still collapsed and widened the shipped schema.
+    use super::*;
+    use serde_json::json;
+
+    fn sanitized(schema: Value) -> Value {
+        let mut schema = schema;
+        sanitize(&mut schema);
+        schema
+    }
+
+    // ---- Finding A: `type: []` is a constraining empty container ----
+
+    #[test]
+    fn an_empty_type_array_is_not_merged_open() {
+        // Authored: nothing validates (`type: []` admits no instance, and the
+        // allOf branch cannot re-open it — allOf is conjunctive).
+        let shipped = sanitized(json!({
+            "type": [],
+            "properties": {"a": {}},
+            "required": ["a"],
+            "allOf": [{"type": "object"}]
+        }));
+        assert!(
+            shipped.get("allOf").is_some(),
+            "the single-element collapse must keep the keyword beside an empty type array: {shipped}"
+        );
+        assert_eq!(
+            shipped["type"],
+            json!([]),
+            "an authored empty type array must not be overwritten by a branch type: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_branch_without_a_type_still_merges_beside_an_empty_type_array() {
+        // Keep side / scope boundary: the refusal is scoped to the `type`
+        // KEY. A branch that carries no `type` of its own merges losslessly —
+        // the parent's false `type: []` is untouched, so the authored empty
+        // language is still empty after the merge.
+        let shipped = sanitized(json!({
+            "type": [],
+            "allOf": [{"title": "x"}]
+        }));
+        assert_eq!(
+            shipped,
+            json!({"type": [], "title": "x"}),
+            "a branch with no type must still merge, and the empty type array must survive: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_bare_branch_type_does_not_merge_over_an_empty_type_array() {
+        // The review's first witness, in its minimal form: the branch's own
+        // `type` must not re-open the authored false schema.
+        let shipped = sanitized(json!({"type": [], "allOf": [{"type": "string"}]}));
+        assert_eq!(
+            shipped,
+            json!({"type": [], "allOf": [{"type": "string"}]}),
+            "an empty type array must survive a branch type merge untouched: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_parent_without_a_type_still_merges() {
+        // Keep side: the documented lossless collapse is untouched where the
+        // parent carries no `type` of its own.
+        let shipped = sanitized(json!({"allOf": [{"type": "string"}]}));
+        assert_eq!(
+            shipped,
+            json!({"type": "string"}),
+            "a branch type over a parent with no type must still merge: {shipped}"
+        );
+    }
+
+    #[test]
+    fn an_equal_type_still_merges() {
+        // Keep side: the identical-value short-circuit still applies.
+        let shipped = sanitized(json!({"type": "string", "allOf": [{"type": "string"}]}));
+        assert_eq!(shipped, json!({"type": "string"}), "{shipped}");
+    }
+
+    // ---- Finding B: negation polarity through `$ref` ----
+
+    #[test]
+    fn a_definition_referenced_from_a_negation_keeps_its_branches() {
+        let shipped = sanitized(json!({
+            "type": "object",
+            "properties": {"x": {"not": {"$ref": "#/$defs/Nullable"}}},
+            "$defs": {"Nullable": {"anyOf": [{"type": "null"}, {"type": "string"}]}}
+        }));
+        assert_eq!(
+            shipped["$defs"]["Nullable"]["anyOf"],
+            json!([{"type": "null"}, {"type": "string"}]),
+            "a definition reached through a negation must keep its branches: {shipped}"
+        );
+        assert!(
+            shipped["$defs"]["Nullable"].get("nullable").is_none(),
+            "no manufactured nullable marker under a negated reference: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_definition_referenced_from_a_conditional_test_keeps_its_branches() {
+        let shipped = sanitized(json!({
+            "if": {"$ref": "#/$def/Nullable"},
+            "then": {"type": "object"},
+            "$def": {"Nullable": {"anyOf": [{"type": "null"}, {"type": "string"}]}}
+        }));
+        assert_eq!(
+            shipped["$def"]["Nullable"]["anyOf"],
+            json!([{"type": "null"}, {"type": "string"}]),
+            "a definition reached through a conditional test must keep its branches: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_definition_reached_transitively_through_a_negated_reference_keeps_its_branches() {
+        // The polarity survives a second hop: A is referenced from a `not`,
+        // and A references B in a positive position INSIDE A — B is therefore
+        // still under the negation.
+        let shipped = sanitized(json!({
+            "not": {"$ref": "#/$defs/A"},
+            "$defs": {
+                "A": {"$ref": "#/$defs/B"},
+                "B": {"anyOf": [{"type": "null"}, {"type": "string"}]}
+            }
+        }));
+        assert_eq!(
+            shipped["$defs"]["B"]["anyOf"],
+            json!([{"type": "null"}, {"type": "string"}]),
+            "the polarity must survive a second reference hop: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_definition_referenced_from_both_polarities_keeps_its_branches() {
+        // The subtlety the review calls out: the same body is reachable from
+        // an inverting AND a positive position. Collapsing would widen the
+        // negated reader, so the body must not collapse at all — the
+        // positive reader pays an availability cost only.
+        let shipped = sanitized(json!({
+            "type": "object",
+            "properties": {
+                "negated": {"not": {"$ref": "#/$defs/Nullable"}},
+                "positive": {"$ref": "#/$defs/Nullable"}
+            },
+            "$defs": {"Nullable": {"anyOf": [{"type": "null"}, {"type": "string"}]}}
+        }));
+        assert_eq!(
+            shipped["$defs"]["Nullable"],
+            json!({"anyOf": [{"type": "null"}, {"type": "string"}]}),
+            "a body reachable from a negation must not collapse for any reader: {shipped}"
+        );
+    }
+
+    #[test]
+    fn a_definition_referenced_from_a_positive_position_still_collapses() {
+        // Keep side: the documented collapse still fires for a reference that
+        // is never reached from an inverting position.
+        let shipped = sanitized(json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/Nullable"}},
+            "$defs": {"Nullable": {"anyOf": [{"type": "null"}, {"type": "string"}]}}
+        }));
+        assert_eq!(
+            shipped["$defs"]["Nullable"],
+            json!({"type": "string", "nullable": true}),
+            "a positively referenced definition must still collapse: {shipped}"
         );
     }
 }
