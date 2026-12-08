@@ -943,10 +943,20 @@ pub(crate) fn active_tools_for_request(
         // and no tool carries `strict`. The cost is that one unshapeable
         // tool costs the whole catalog strict mode; that is the documented
         // requirement, and a non-strict request is always usable.
-        let pristine = tools.clone();
+        //
+        // The pristine set is NOT snapshotted before the funnel runs: `tools`
+        // is already a fresh deep copy, so an up-front `tools.clone()` would
+        // be a second deep clone of every active tool's schema on EVERY step
+        // and would be thrown away unused on the success path. It is
+        // recomputed on the failure path instead, from the same immutable
+        // inputs — `active_tools_for_step` is a pure function of
+        // `(catalog, active)`, which the funnel cannot mutate (it borrows
+        // only `tools`) — so the restored set is byte-identical to the
+        // pre-funnel snapshot. Success path: one clone. Failure path: the
+        // same two clones as before.
         let all_strict = crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools);
         if !all_strict {
-            tools = pristine;
+            tools = active_tools_for_step(catalog, active);
             for tool in &mut tools {
                 tool.strict = None;
             }
