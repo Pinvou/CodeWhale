@@ -9924,15 +9924,39 @@ fn rewrite_alias_reference(reference: &str) -> Option<String> {
 /// merge walk does not descend still points at a table the merge renamed, so
 /// correctness follows the POINTER path, not the reference own location.
 ///
-/// One position family is exempt: under `enum` / `const` / `default` /
-/// `examples` the document is INSTANCE data, not schema (the same literal-key
-/// set the dependent-keyword strip walk has honored since round 13). A
-/// `$ref`-shaped key inside an accepted enum value is a literal string the
-/// provider must receive byte-for-byte — rewriting it to the documented
-/// table spelling silently rejected values the declared schema admits (the
-/// round-48 review P2), and the post-rename re-check cannot catch it because
-/// it skips literal keys the same way.
+/// Two position families are position-aware (the round-48 review P2 and its
+/// follow-up):
+///
+/// - under `enum` / `const` / `default` / `examples` the document is
+///   INSTANCE data, not schema (the same literal-key set the
+///   dependent-keyword strip walk has honored since round 13). A
+///   `$ref`-shaped key inside an accepted enum value is a literal string the
+///   provider must receive byte-for-byte — rewriting it to the documented
+///   table spelling silently rejected values the declared schema admits, and
+///   the post-rename re-check cannot catch it because it skips literal keys
+///   the same way.
+/// - under a NAME→schema/name-list map (`properties`,
+///   `patternProperties`, `$defs`, `$def`, `definitions`,
+///   `dependentSchemas`, `dependentRequired`, `dependencies`) the KEYS are
+///   property or definition names, never the literal keywords above. A
+///   property literally named `default` whose schema carries a real
+///   `$ref` must still have that reference renamed — skipping the subtree
+///   by its entry name left the reference pointing at the alias table the
+///   merge removed (a dangling `#/$defs/...` on the wire, tool loses
+///   strict). Each map VALUE is therefore walked as a schema position in
+///   its own right.
 fn rewrite_alias_references_everywhere(schema: &mut Value) {
+    const NAME_MAP_KEYS: &[&str] = &[
+        "properties",
+        "patternProperties",
+        "$defs",
+        "$def",
+        "definitions",
+        "dependentSchemas",
+        "dependentRequired",
+        "dependencies",
+    ];
+    const LITERAL_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples"];
     match schema {
         Value::Object(obj) => {
             for key in ["$ref", "$dynamicRef"] {
@@ -9943,10 +9967,27 @@ fn rewrite_alias_references_everywhere(schema: &mut Value) {
                 }
             }
             for (key, child) in obj.iter_mut() {
-                if matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
+                if NAME_MAP_KEYS.contains(&key.as_str()) {
+                    // Walk each map VALUE as a schema position; the entry
+                    // names above it are names, not keywords.
+                    match child {
+                        Value::Object(entries) => {
+                            for value in entries.values_mut() {
+                                rewrite_alias_references_everywhere(value);
+                            }
+                        }
+                        Value::Array(values) => {
+                            for value in values.iter_mut() {
+                                rewrite_alias_references_everywhere(value);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if LITERAL_DATA_KEYS.contains(&key.as_str()) {
                     continue;
+                } else {
+                    rewrite_alias_references_everywhere(child);
                 }
-                rewrite_alias_references_everywhere(child);
             }
         }
         Value::Array(items) => {
@@ -10729,16 +10770,17 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
             // below the window (`1 / 1e300 - 1e-9` rounds up to `-0.0`)
             // and certify an empty lattice satisfiable. An undecidable
             // read still abstains compatible here; the end-of-function
-            // bounded-window guard owns the refusal. The openness flags
-            // are the raw edges' own — a hard-coded exclusive read used
-            // to deny an inclusive bound's witness that sits exactly on
-            // it.
+            // bounded-window guard owns the refusal. The helper reads
+            // EXCLUSIVE spellings (round-48 follow-up review P2: passing the
+            // inclusive flags verbatim inverted the read and denied a
+            // witness sitting exactly on an inclusive bound), so the raw
+            // edges' inclusivity passes through negated.
             let admits = |step: f64| -> bool {
                 bounded_window_admits_multiple(
                     lower_f,
-                    lower_inclusive,
+                    !lower_inclusive,
                     upper_f,
-                    upper_inclusive,
+                    !upper_inclusive,
                     step,
                 )
                 .unwrap_or(true)
@@ -11016,8 +11058,16 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
         let span = upper_f - lower_f;
         let tolerance = (span.abs() + 1.0) * 1e-9;
         let admits = |step: f64| -> bool {
-            bounded_window_admits_multiple(lower_f, lower_inclusive, upper_f, upper_inclusive, step)
-                .unwrap_or(true)
+            // The helper reads EXCLUSIVE spellings — the raw edges'
+            // inclusivity passes through negated (round-48 follow-up P2).
+            bounded_window_admits_multiple(
+                lower_f,
+                !lower_inclusive,
+                upper_f,
+                !upper_inclusive,
+                step,
+            )
+            .unwrap_or(true)
         };
         if multiples.iter().any(|step| !admits(*step)) {
             return true;
@@ -30183,6 +30233,33 @@ mod strict_fixwave_r41 {
         );
     }
 
+    #[test]
+    fn a_witness_sitting_on_an_inclusive_bound_stays_admissible() {
+        // Round-48 follow-up review P2: the raw-bounds lattice read passes
+        // the helper EXCLUSIVE spellings — the round-48 fixwave first
+        // handed it the INCLUSIVE flags verbatim, inverting the read, so
+        // the witness sitting exactly on the inclusive bound was denied
+        // and the sole multiple of the window vanished. `1.0` is the only
+        // multiple of 1 inside (0,1] and it sits on the inclusive upper
+        // edge.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "multipleOf": 1
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "1.0 lies in (0,1] and is a multiple of 1: the inclusive upper bound must admit it — all={all} strict={strict:?}"
+        );
+    }
+
     // Contrast (round 48 review P2): the same shape under an INTEGER
     // guarantee. (0,1) holds no integer, the ±1 tightening is exact, and
     // the emptied-tightened crossing fires — the fail-closed read is the
@@ -31761,6 +31838,35 @@ mod strict_fixwave_r44_defs {
         }));
         assert_eq!(out["properties"]["p"]["$ref"], "#/$def/author");
         assert_eq!(out["$def"]["author"]["type"], "string");
+    }
+
+    #[test]
+    fn a_property_named_default_still_renames_its_real_reference() {
+        // Round-48 follow-up review P2 (name-map boundary): the literal-data
+        // skip keyed on `enum`/`const`/`default`/`examples` fired at EVERY
+        // object level, including INSIDE a name→schema map — so a property
+        // literally NAMED `default` whose schema carries a real `$ref` had
+        // that reference left at the alias spelling while the merge removed
+        // the alias table: a dangling `#/$defs/...` on the wire, tool loses
+        // strict. A name-map's entry names are names; each map VALUE is a
+        // schema position the rewrite must walk.
+        let out = shipped(json!({
+            "type": "object",
+            "properties": {
+                "default": {"$ref": "#/$defs/X"}
+            },
+            "required": ["default"],
+            "$defs": {"X": {"type": "string"}}
+        }));
+        assert_eq!(
+            out["properties"]["default"]["$ref"],
+            json!("#/$def/X"),
+            "the property NAME default is not the literal keyword: the real reference must rename: {out}"
+        );
+        assert!(
+            out.get("$defs").is_none() && out.get("$def").is_some_and(Value::is_object),
+            "the alias table must still merge: {out}"
+        );
     }
 
     #[test]
