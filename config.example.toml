@@ -708,9 +708,13 @@ max_subagents = 10 # optional (default 64, clamped to 1-128)
 # model = "k3"                              # or k3.1-pro[-highspeed]
 # K3/K3.1 membership uses nested thinking.effort; off -> enabled/low.
 # Legacy kimi-for-coding and kimi-for-coding-highspeed off -> thinking
-# disabled (the Kimi Code model table serves both without thinking on K2.8
-# Preview, so highspeed off trades the high-speed model for a non-thinking
-# one); no adjustable effort field on either.
+# disabled (the Kimi Code model-configuration page's "Check thinking behavior"
+# note routes both to K2.8 Preview without thinking when thinking is disabled,
+# so highspeed off trades the high-speed model for a non-thinking one —
+# https://www.kimi.com/code/docs/en/kimi-code/models.html, fetched 2026-12-07;
+# the model table's own Reasoning row lists kimi-for-coding-highspeed as
+# Thinking: ON, so the routing note, not the table, is the source);
+# no adjustable effort field on either.
 # Dispatched auto selects a concrete tier; only an omitted reasoning setting
 # leaves the provider default in control.
 # Moderato plans are capped at 262144; Allegretto and above unlock up to 1048576.

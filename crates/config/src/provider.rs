@@ -2398,6 +2398,25 @@ mod tests {
                 route
             ));
         }
+        // Round-19 coverage pin: the bare-authority arm
+        // (`is_bare_https_authority`) reclassifies version-less official hosts
+        // from gateway to first-party, which is what backs the direct-K3 wire
+        // dialect, `tool_choice` validation and native-search capability. It
+        // previously had no case in either arm of this test.
+        for bare_route in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            // Repeated trailing slashes: the transport trims them all before
+            // appending `/v1`, so this dials the same endpoint.
+            "https://api.moonshot.ai///",
+            "https://api.moonshot.cn",
+            "HTTPS://API.MOONSHOT.AI",
+        ] {
+            assert!(
+                is_exact_moonshot_platform_route(ProviderKind::Moonshot, bare_route),
+                "{bare_route} must count as the first-party Moonshot endpoint"
+            );
+        }
         for neighboring_route in [
             "https://api.moonshot.ai/V1",
             "http://api.moonshot.ai/v1",
@@ -2407,6 +2426,20 @@ mod tests {
             "https://api.moonshot.ai/v1/chat/completions",
             "https://api.moonshot.cn/v1/chat/completions",
             "https://api.kimi.com/coding/v1",
+            // Bare-authority neighbors must stay fail-closed: the arm matches
+            // the WHOLE authority, so a lookalike host, an explicit port, an
+            // HTTP downgrade, any path, a query string, or userinfo must not
+            // inherit direct Moonshot semantics.
+            "https://api.moonshot.ai.evil.com",
+            "https://api.moonshot.ai:443",
+            "http://api.moonshot.ai",
+            "https://api.moonshot.ai/v2",
+            "https://api.moonshot.ai?preview=1",
+            "https://user@api.moonshot.ai",
+            "https://api.moonshot.cn.evil.com",
+            "https://api.moonshot.cn:443",
+            "http://api.moonshot.cn",
+            "https://api.moonshot.cn/v2",
         ] {
             assert!(
                 !is_exact_moonshot_platform_route(ProviderKind::Moonshot, neighboring_route),

@@ -106,8 +106,11 @@ pub struct MessageResponse {
 /// with the engine turn loop's wider local alias set in
 /// `stop_reason_is_output_limit`, which additionally accepts `output_limit`
 /// and `max_completion_tokens`; that residual difference is deliberate —
-/// those two spellings have no in-tree provider or fixture, and widening the
-/// shared incomplete-handling for them is unproven).
+/// no in-tree provider has been shown to emit those two spellings, so
+/// widening the shared incomplete-handling for them is unproven. Both are
+/// nevertheless pinned in-tree as members of the engine-local predicate by
+/// `r10_superset_spellings_are_predicate_members` (turn_loop.rs), including
+/// their case/padding-normalized and `incomplete:`-prefixed forms).
 #[must_use]
 pub(crate) fn is_output_limit_stop_reason(reason: Option<&str>) -> bool {
     reason.is_some_and(|reason| {
@@ -1508,5 +1511,80 @@ mod tests {
             context_window_for_model("deepseek-v3.2-2k-preview"),
             Some(LEGACY_DEEPSEEK_CONTEXT_WINDOW_TOKENS)
         );
+    }
+
+    /// The bundled Models.dev route facts must report the vendor-documented
+    /// 1,048,576 K3 route output maximum for `kimi-k3` (K3 quickstart), so the
+    /// `route_cap == Some(1_048_576)` promotion in `route_budget` is
+    /// reachable on a bundled route instead of being dead code. The static
+    /// model rows stay conservative (`max_output_tokens_for_model("kimi-k3")`
+    /// is still 131,072); only the concrete route fact promotes the ceiling.
+    /// The membership spellings stay fail-closed: the promotion is
+    /// spelling-gated, so no route fact can lift `k3` / `k3-256k` above the
+    /// conservative ceiling.
+    #[test]
+    fn bundled_kimi_k3_route_fact_reaches_the_documented_output_maximum() {
+        use codewhale_config::route::{LogicalModelRef, RouteRequest, RouteResolver};
+
+        let resolve = |model: &str, base_url: Option<&str>| {
+            RouteResolver::new()
+                .resolve(&RouteRequest {
+                    explicit_provider: crate::config::ApiProvider::Moonshot.kind(),
+                    model_selector: Some(LogicalModelRef::from(model)),
+                    saved_provider_model: None,
+                    base_url_override: base_url.map(str::to_string),
+                    limit_overrides: Vec::new(),
+                    wire_override: None,
+                })
+                .unwrap_or_else(|err| panic!("Moonshot {model} route must resolve: {err}"))
+        };
+
+        let direct = resolve("kimi-k3", Some(crate::config::DEFAULT_MOONSHOT_BASE_URL));
+        assert_eq!(
+            direct.limits().output_tokens,
+            Some(1_048_576),
+            "the bundled kimi-k3 row must report the documented K3 route maximum"
+        );
+
+        let _env_lock = crate::test_support::lock_test_env();
+        // The override resolver falls back to the legacy DeepSeek variable.
+        let _removed_legacy =
+            crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
+        let _override =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "262144");
+
+        // Reachability: with the bundled route fact in hand, an explicit
+        // override above the conservative 131,072 static ceiling survives.
+        // Without the promotion (bundled cap back at 131,072) this clamps to
+        // 131,072 and the assertion fails.
+        assert_eq!(
+            crate::route_budget::effective_max_output_tokens_for_route(
+                crate::config::ApiProvider::Moonshot,
+                "kimi-k3",
+                Some(direct.limits())
+            ),
+            262_144,
+            "a bundled kimi-k3 route reporting the documented maximum must promote the ceiling"
+        );
+
+        // The membership spellings never inherit the direct maximum, whatever
+        // the bundled asset says about the direct row.
+        for spelling in ["k3", "k3-256k"] {
+            let membership = resolve(spelling, Some(crate::config::DEFAULT_KIMI_CODE_BASE_URL));
+            assert_ne!(
+                membership.limits().output_tokens,
+                Some(1_048_576),
+                "{spelling} must not inherit the direct K3 route maximum"
+            );
+            assert_eq!(
+                crate::route_budget::effective_max_output_tokens_for_route(
+                    crate::config::ApiProvider::Moonshot,
+                    spelling,
+                    Some(membership.limits())
+                ),
+                KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS,
+                "{spelling} keeps the conservative ceiling under an explicit override"
+            );
+        }
     }
 }

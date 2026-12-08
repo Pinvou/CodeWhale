@@ -2152,10 +2152,105 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         ));
 
     let tools = registry.to_api_tools();
-    assert!(
-        tools.len() >= 40,
-        "the assembled catalog must stay broad, found {}",
-        tools.len()
+    // Round-19 review: the catalog's breadth used to be anchored only by a
+    // `tools.len() >= 40` count. A count cannot tell a builder that silently
+    // stopped contributing from one that quietly started, and it cannot go
+    // red for a single tool drifting out of the surface the gates below are
+    // supposed to cover. Pin the EXACT model-visible catalog instead, using
+    // the sorted-name idiom the per-builder and relaxed-lane pins in this
+    // test already use.
+    let mut catalog_names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    catalog_names.sort_unstable();
+    let mut expected_catalog_names = [
+        "Git",
+        "Run",
+        "Web",
+        "agent",
+        "apply_patch",
+        "automation",
+        "bash",
+        "create_goal",
+        "diagnostics",
+        "edit",
+        "file_search",
+        "fim_edit",
+        "finance",
+        "get_goal",
+        "github",
+        "grep_files",
+        "handle_read",
+        "harness",
+        "image_analyze",
+        "list_dir",
+        "load_skill",
+        "lsp",
+        "memory_get",
+        "memory_search",
+        "note",
+        "notify",
+        "project_map",
+        "read",
+        "read_media",
+        "registry_sync",
+        "remember",
+        "request_plugin_install",
+        "request_user_input",
+        "retrieve_tool_result",
+        "revert_turn",
+        "review",
+        "send_later",
+        "speech",
+        "start_mcp_server",
+        "start_registry_mcp_server",
+        "task_shell_start",
+        "task_shell_wait",
+        "tasks",
+        "todo_write",
+        "tts",
+        "tui_help",
+        "update_goal",
+        "validate_data",
+        "verify",
+        "web.run",
+        "workflow",
+        "write",
+    ]
+    .iter()
+    .map(|name| (*name).to_string())
+    .collect::<Vec<_>>();
+    // Host probes, decided exactly as production decides them: the builders
+    // register `pandoc_convert` only when the binary resolves and
+    // `image_ocr` only when an OCR backend is present, so the pin mirrors
+    // both probes instead of freezing this host's answer.
+    if crate::dependencies::resolve_pandoc().is_some() {
+        expected_catalog_names.push("pandoc_convert".to_string());
+    }
+    if crate::tools::image_ocr::ocr_available() {
+        expected_catalog_names.push("image_ocr".to_string());
+    }
+    // The terminal surface is compiled out under ohos; mirror the builder so
+    // the exact-set pin stays portable (round-16 review, same treatment as
+    // the relaxed-lane pin below).
+    #[cfg(not(target_env = "ohos"))]
+    expected_catalog_names.extend(
+        [
+            "terminal/cancel",
+            "terminal/reset",
+            "terminal/run",
+            "terminal/send",
+            "terminal/wait",
+        ]
+        .iter()
+        .map(|name| (*name).to_string()),
+    );
+    expected_catalog_names.sort_unstable();
+    assert_eq!(
+        catalog_names, expected_catalog_names,
+        "the assembled oracle catalog must be exactly the production built-in surface the \
+         projection gates below cover"
     );
     // Teeth check for the widened surface: the four production-only builders
     // must actually contribute tools, not no-op into the chain. This assembles
@@ -2353,49 +2448,21 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
                 }
                 // Keyword-drift gate (round-10 review): the relaxed schema
                 // ships verbatim, so any keyword outside the MFJS whitelist —
-                // or outside the per-tool reviewed set of walle default-level
-                // keywords this catalog deliberately carries (`oneOf`,
-                // `const`, `dependentSchemas` on the named five tools) —
+                // or outside the SINGLE GLOBAL reviewed allowlist, which
+                // every relaxed tool on every surface is measured against
+                // (round-19 review: the previous wording promised a
+                // "per-tool reviewed set" that this allowlist never was) —
                 // moves the tool further outside the vendor's documented
-                // MFJS contract with no CI signal. A new keyword must be
-                // added here consciously, next to the live-smoke caveat in
-                // the PR body.
-                const RELAXED_REVIEWED_KEYWORDS: &[&str] = &[
-                    // The five walle-default-flagged keywords this catalog
-                    // deliberately carries on the named relaxed tools
-                    // (round-9 P2-7; merge-gating disclosure in the PR body):
-                    // the vendor's own static checker flags these at its
-                    // default level, so their presence is the residual the
-                    // live smoke settles.
-                    "oneOf",
-                    "const",
-                    "dependentSchemas",
-                    // Keywords walle's default level accepts (its
-                    // `SupportedKeywords`/bounds set) but the MFJS
-                    // specification's narrower whitelist does not: present in
-                    // shipped relaxed schemas, accepted per the vendor source.
-                    "minimum",
-                    "maximum",
-                    "exclusiveMinimum",
-                    "exclusiveMaximum",
-                    "minLength",
-                    "maxLength",
-                    "minItems",
-                    "maxItems",
-                    "minProperties",
-                    "maxProperties",
-                    "pattern",
-                    "format",
-                    "title",
-                    "$comment",
-                    "$id",
-                    "$schema",
-                    "prefixItems",
-                ];
+                // MFJS contract with no CI signal.
+                //
+                // The allowlist is the production constant itself, so an
+                // allowlist edit cannot drift between the gate production
+                // enforces and this oracle (round-19 review; same pattern the
+                // MFJS whitelist already uses above).
                 let mut unknown_keywords = Vec::new();
                 collect_unknown_relaxed_keywords(
                     &tool.input_schema,
-                    RELAXED_REVIEWED_KEYWORDS,
+                    crate::tools::schema_sanitize::MOONSHOT_RELAXED_REVIEWED_KEYWORDS,
                     &mut unknown_keywords,
                 );
                 if !unknown_keywords.is_empty() {
@@ -2472,7 +2539,7 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
     // and runs through the same gates.
     let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
     let mut read_only_task_names = Vec::new();
-    for (surface, read_only, expected_names) in [
+    for (surface, read_only, expected_names, expected_relaxed_names) in [
         (
             "read-only file tools",
             ToolRegistryBuilder::new().with_read_only_file_tools(),
@@ -2482,19 +2549,29 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
             // model-visible; the builder's model-visible contribution is
             // exactly these three.
             Some(&["list_dir", "read", "retrieve_tool_result"][..]),
+            // Round-19 review: the read-only surfaces register DIFFERENT
+            // schemas under the same names, so the full-catalog relaxed pin
+            // below says nothing about which of THESE schemas ride the
+            // relaxed lane. Pin each surface's relaxed lane exactly.
+            &["retrieve_tool_result"][..],
         ),
         (
             "read-only shell tool",
             ToolRegistryBuilder::new().with_read_only_shell_tool(),
             Some(&["bash"][..]),
+            // The read-only `bash` variant stays on the strict lane; an
+            // empty expected set keeps a future opt-in from slipping in.
+            &[][..],
         ),
         (
             "read-only task tools",
             ToolRegistryBuilder::new().with_runtime_read_only_task_tools(),
             Some(&["automation", "github", "send_later", "tasks"][..]),
+            &["automation", "github", "send_later", "tasks"][..],
         ),
     ] {
-        let surface_tools = read_only.build(context.clone()).to_api_tools();
+        let surface_registry = read_only.build(context.clone());
+        let surface_tools = surface_registry.to_api_tools();
         let mut names = surface_tools
             .iter()
             .map(|tool| tool.name.clone())
@@ -2513,9 +2590,40 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
             );
             read_only_task_names = names.clone();
         }
-        let (surface_dropped, surface_relaxed) = projection_gates(surface, &surface_tools);
+        // Round-19 review: pin EXACTLY which tools ride the relaxed lane on
+        // this read-only surface, then prove each opt-in is still NECESSARY
+        // — the same anti-dead-flag oracle the full-catalog relaxed pin
+        // applies to the built-ins. Without this, a read-only variant could
+        // declare `strict: false` forever after its schema became
+        // strict-clean, and a new relaxed read-only tool could appear with
+        // no CI signal.
+        let mut surface_relaxed = surface_tools
+            .iter()
+            .filter(|tool| tool.strict == Some(false))
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        surface_relaxed.sort_unstable();
+        assert_eq!(
+            surface_relaxed, expected_relaxed_names,
+            "{surface}: the relaxed lane must carry exactly these tools"
+        );
+        for name in &surface_relaxed {
+            let tool = surface_registry
+                .get(name)
+                .unwrap_or_else(|| panic!("{surface}: relaxed tool `{name}` must exist"));
+            let mut strict_probe = tool.input_schema();
+            let outcome =
+                crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_probe);
+            assert!(
+                outcome.is_err(),
+                "{surface}: `{name}` declares strict:false but its schema now passes the \
+                 strict lane — the opt-in is no longer necessary; remove it per the \
+                 ToolSpec::strict contract"
+            );
+        }
+        let (surface_dropped, surface_relaxed_failures) = projection_gates(surface, &surface_tools);
         dropped.extend(surface_dropped);
-        relaxed_gate_failures.extend(surface_relaxed);
+        relaxed_gate_failures.extend(surface_relaxed_failures);
     }
     assert!(
         read_only_task_names
@@ -3479,4 +3587,185 @@ fn finance_relaxed_wire_parameters() -> Value {
         ]),
         "additionalProperties": false
     })
+}
+
+/// Round-19 review: plugin frontmatter schemas are externally owned — nothing
+/// in this crate can guarantee they stay inside the MFJS strict subset — but
+/// they declared no `strict`, so a bounds-carrying plugin schema was rejected
+/// with `UnsupportedKeyword` and the tool vanished from EVERY Moonshot request
+/// with no manifest key or config to recover it (the pre-PR base stripped the
+/// advisory keywords and shipped such tools). The pin proves the plugin surface
+/// now takes the same implicit relaxed lane MCP adapters take: the tool reaches
+/// the wire with its declared schema verbatim, behind the relaxed budgets and
+/// the object-root proof.
+#[test]
+fn plugin_bounds_schema_ships_on_the_moonshot_relaxed_lane() {
+    let dir = tempdir().expect("tempdir");
+    let bounds = json!({
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z]+$"
+            },
+            "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 5
+            }
+        },
+        "required": ["name"]
+    });
+
+    // Fixture precondition: this schema really is strict-hostile, so the pin
+    // cannot pass by the strict lane quietly gaining these keywords.
+    let mut strict_probe = bounds.clone();
+    assert!(
+        crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_probe).is_err(),
+        "the fixture must stay outside the MFJS strict subset"
+    );
+
+    std::fs::write(
+        dir.path().join("bounds-probe.sh"),
+        format!(
+            "#!/bin/sh\n# name: plugin_bounds_probe\n# description: bounds probe\n# schema: {}\n",
+            bounds
+        ),
+    )
+    .expect("write plugin script");
+
+    let plugins = crate::tools::plugin::load_plugin_tools(dir.path());
+    assert_eq!(plugins.len(), 1, "the bounds plugin must be discovered");
+    let mut registry = ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::clone(&plugins[0]));
+
+    let active = registry.to_api_tools();
+    assert_eq!(active.len(), 1, "the plugin tool must stay model-visible");
+    assert_eq!(
+        active[0].strict,
+        Some(false),
+        "the externally-owned plugin surface declares the relaxed lane"
+    );
+    // The relaxed lane's own gates must still hold for this schema; the wire
+    // assertion below is only meaningful because both pass.
+    assert!(
+        crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
+            &active[0].input_schema
+        )
+        .is_ok(),
+        "the bounds schema must fit the relaxed resource budgets"
+    );
+    assert_eq!(
+        active[0].input_schema["type"],
+        json!("object"),
+        "the relaxed lane still requires a provable object root"
+    );
+
+    let request = crate::models::MessageRequest {
+        model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
+        messages: vec![crate::models::Message {
+            role: crate::models::Role::User,
+            content: vec![crate::models::ContentBlock::Text {
+                text: "probe".to_string(),
+                cache_control: None,
+            }],
+        }],
+        max_tokens: 64,
+        system: None,
+        tools: Some(active),
+        tool_choice: None,
+        metadata: None,
+        thinking: None,
+        reasoning_effort: None,
+        stream: None,
+        temperature: None,
+        top_p: None,
+    };
+    let wire = crate::client::build_chat_wire_body(
+        &request,
+        crate::config::ApiProvider::Moonshot,
+        crate::config::DEFAULT_MOONSHOT_BASE_URL,
+        false,
+    )
+    .expect("a bounds-carrying plugin schema must not fail the whole request build");
+
+    assert!(
+        wire.omitted_tool_names.is_empty(),
+        "the bounds-carrying plugin tool must no longer drop: {:?}",
+        wire.omitted_tool_names
+    );
+    let tool = wire.body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["function"]["name"] == json!("plugin_bounds_probe"))
+        .expect("the bounds-carrying plugin tool must ship on the Moonshot wire");
+    assert_eq!(
+        tool["function"]["strict"],
+        json!(false),
+        "it ships on the explicit relaxed lane"
+    );
+    assert_eq!(
+        tool["function"]["parameters"], bounds,
+        "the relaxed lane ships the declared schema verbatim, bounds included"
+    );
+}
+
+/// Round-19 companion pin: every externally-owned tool surface — plugin
+/// frontmatter scripts, config.toml command overrides, and runtime-supplied
+/// dynamic tools — declares the implicit relaxed opt-in. Without this pin a
+/// surface that silently returns to the default `None` would disappear from
+/// every Moonshot request again.
+#[test]
+fn externally_owned_tool_surfaces_all_declare_the_relaxed_lane() {
+    let dir = tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("probe.sh"),
+        "# name: script_probe\n# description: script probe\n",
+    )
+    .expect("write plugin script");
+
+    let script_tool = crate::tools::plugin::load_plugin_tools(dir.path())
+        .into_iter()
+        .next()
+        .expect("the script plugin must be discovered");
+    assert_eq!(
+        script_tool.strict(),
+        Some(false),
+        "a plugin frontmatter schema is externally owned"
+    );
+
+    let command_tool = crate::tools::plugin::tool_from_override(
+        "command_probe",
+        &ToolOverride::Command {
+            command: "my-custom-reader".to_string(),
+            args: None,
+        },
+        dir.path(),
+    )
+    .expect("a command override must build a tool");
+    assert_eq!(
+        command_tool.strict(),
+        Some(false),
+        "a config command override declares its own schema"
+    );
+
+    let dynamic_tool = crate::tools::dynamic::RuntimeDynamicTool::new(
+        codewhale_protocol::runtime::DynamicToolSpec {
+            namespace: Some("probe".to_string()),
+            name: "dynamic_probe".to_string(),
+            description: "dynamic probe".to_string(),
+            input_schema: json!({"type": "object"}),
+            defer_loading: false,
+        },
+    );
+    assert_eq!(
+        dynamic_tool.strict(),
+        Some(false),
+        "a runtime-supplied dynamic schema is externally owned"
+    );
 }

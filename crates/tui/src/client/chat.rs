@@ -200,6 +200,16 @@ fn apply_inkling_reasoning_effort(
 /// instead of the generic disabled payload the API rejects (the K3.1 docs
 /// confirm `off`/`none`/`disabled` are refused with HTTP 400 for this
 /// family, making the defensive mapping load-bearing rather than cosmetic).
+///
+/// The membership K3 series (`k3`, `k3-256k`) does NOT share that
+/// restriction: the Kimi Code model table states that the K3 series is
+/// "routed to K2.8 Preview without thinking when thinking is disabled"
+/// (kimi.com/code/docs/en/kimi-code/models.html, "Before you switch -> Check
+/// thinking behavior", fetched 2026-12-07). An explicit `off` there must
+/// therefore reach the wire as the generic disabled payload this endpoint
+/// already uses for the disableable membership ids (see
+/// [`apply_moonshot_legacy_reasoning_controls`]), not be silently upgraded
+/// to `enabled`/`low`.
 fn apply_kimi_code_k3_reasoning_effort(
     body: &mut Value,
     provider: ApiProvider,
@@ -207,9 +217,9 @@ fn apply_kimi_code_k3_reasoning_effort(
     model: &str,
     effort: Option<&str>,
 ) {
-    if !is_exact_kimi_code_k3_route(provider, base_url, model)
-        && !is_kimi_code_k31_route(provider, base_url, model)
-    {
+    let membership_k3 = is_exact_kimi_code_k3_route(provider, base_url, model);
+    let membership_k31 = is_kimi_code_k31_route(provider, base_url, model);
+    if !membership_k3 && !membership_k31 {
         return;
     }
     let Some(effort) = effort else {
@@ -217,6 +227,13 @@ fn apply_kimi_code_k3_reasoning_effort(
     };
 
     let thinking = match effort.trim().to_ascii_lowercase().as_str() {
+        // Membership K3 honours an explicit off: the vendor routes the
+        // request to K2.8 Preview without thinking. Only the K3.1 family
+        // refuses a disabled payload, so the defensive mapping below stays
+        // scoped to it.
+        "off" | "none" | "disabled" | "false" if membership_k3 => {
+            json!({ "type": "disabled" })
+        }
         "off" | "none" | "disabled" | "false" | "low" | "minimum" | "minimal" | "light" => {
             json!({ "type": "enabled", "effort": "low" })
         }
@@ -1336,6 +1353,21 @@ pub(crate) fn moonshot_parameters_prove_object(schema: &Value) -> bool {
                     result = Some(true);
                     continue;
                 }
+                // A node that DECLARES a `type` which cannot admit only
+                // objects never proves an object root, whatever its `$ref` or
+                // composition siblings say: `type` constrains the instance
+                // set of the node it sits on, so a scalar spelling, the
+                // scalar `"null"`, a boolean `type`, or a type array that
+                // is not the sole `"object"` member leaves a non-object
+                // instance admissible. Falling through to composition let
+                // every such node prove an object through an `anyOf`/`allOf`
+                // sibling that an intersecting `type` contradicts (round-19
+                // review). An ABSENT `type` keeps the existing `$ref` and
+                // composition recursion unchanged.
+                if object.contains_key("type") {
+                    result = Some(false);
+                    continue;
+                }
                 if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
                     if !reference.starts_with("#/")
                         || references.iter().any(|item| item == reference)
@@ -1518,6 +1550,69 @@ pub(crate) fn moonshot_parameters_prove_object(schema: &Value) -> bool {
     result.unwrap_or(false)
 }
 
+/// Keys whose values are name→schema maps: their KEYS are property or
+/// definition names, never keywords, so a property literally named `not`
+/// inside `properties` is a name and must not be read as an unsupported
+/// keyword. Mirrors the position-aware dispatch the shared schema walks use.
+fn moonshot_schema_name_map_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "properties"
+            | "$defs"
+            | "definitions"
+            | "patternProperties"
+            | "dependencies"
+            | "dependentSchemas"
+    )
+}
+
+/// Keys whose values are literal instance JSON the tool can receive, never
+/// schema: a `default`/`enum`/`const`/`examples` payload is data, so its
+/// own keys are not schema keywords and are never walked as such.
+fn moonshot_schema_instance_data_keyword(key: &str) -> bool {
+    matches!(key, "default" | "enum" | "const" | "examples")
+}
+
+/// Whether every keyword in `schema`'s schema positions is inside the set the
+/// relaxed lane may carry (MFJS supported ∪ reviewed relaxed extras).
+///
+/// Position-aware in both directions: name-map keys are names, instance-data
+/// payloads are data, and every other key at a schema position is a keyword
+/// that must be allowed. Never mutates and never strips — a violation drops
+/// the whole tool instead, so a schema is never silently narrowed.
+fn moonshot_relaxed_schema_keywords_are_supported(schema: &Value) -> bool {
+    let mut pending = vec![(schema, false)];
+    while let Some((value, in_name_map)) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                if in_name_map {
+                    pending.extend(map.values().map(|child| (child, false)));
+                    continue;
+                }
+                for (key, child) in map {
+                    if !crate::tools::schema_sanitize::MFJS_SUPPORTED_KEYWORDS
+                        .contains(&key.as_str())
+                        && !crate::tools::schema_sanitize::MOONSHOT_RELAXED_REVIEWED_KEYWORDS
+                            .contains(&key.as_str())
+                    {
+                        return false;
+                    }
+                    if moonshot_schema_name_map_keyword(key) {
+                        pending.push((child, true));
+                    } else if !moonshot_schema_instance_data_keyword(key) {
+                        pending.push((child, false));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                pending.extend(items.iter().map(|child| (child, false)));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Sanitize every Moonshot chat tool in place, dropping only the tools whose
 /// parameters cannot pass MFJS compatibility validation.
 ///
@@ -1557,6 +1652,7 @@ fn sanitize_moonshot_chat_tools(
                 crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(parameters)
                     .is_ok()
                     && moonshot_parameters_prove_object(parameters)
+                    && moonshot_relaxed_schema_keywords_are_supported(parameters)
             }) {
                 // Explicit API opt-in to the non-MFJS lane. Preserve the
                 // original schema and description verbatim, including root
@@ -1574,7 +1670,7 @@ fn sanitize_moonshot_chat_tools(
                     .unwrap_or_else(|| "<unnamed>".to_string());
             tracing::warn!(
                 tool = %shown,
-                "dropping Moonshot strict:false tool: parameters exceed local budgets or do not prove a JSON object root"
+                "dropping Moonshot strict:false tool: parameters exceed local budgets, do not prove a JSON object root, or carry a keyword outside the supported relaxed set"
             );
             // The builder's function name is the codec-encoded wire
             // spelling; every drop report speaks registry spellings, so
@@ -4709,12 +4805,26 @@ fn validate_moonshot_tool_choice(
 /// Code Highspeed) an explicit `off` effort disables thinking while an
 /// omitted effort leaves the provider's default-on in control (review
 /// 4689524097).
+///
+/// The membership K3 ids (`k3`, `k3-256k`) are a documented exception to the
+/// "fixed thinking" reading below: the Kimi Code model table routes them to
+/// K2.8 Preview without thinking when thinking is disabled
+/// (kimi.com/code/docs/en/kimi-code/models.html, fetched 2026-12-07), and
+/// `apply_kimi_code_k3_reasoning_effort` emits that disabled payload for an
+/// explicit off. Thinking is then genuinely inactive, so a named choice is
+/// expressible — while an omitted or thinking-enabling effort keeps the
+/// refusal.
 fn moonshot_route_effective_thinking(
     provider: ApiProvider,
     base_url: &str,
     model: &str,
     effort: Option<&str>,
 ) -> bool {
+    if is_exact_kimi_code_k3_route(provider, base_url, model)
+        && effort.is_some_and(|effort| !reasoning_effort_enables_thinking(Some(effort)))
+    {
+        return false;
+    }
     let direct_k27 = provider == ApiProvider::Moonshot
         && moonshot_base_url_is_exact_direct_platform(base_url)
         && [
@@ -5074,9 +5184,28 @@ fn should_replay_reasoning_content_for_provider_on_route(
     // a stale caller effort: the API contract requires the assistant
     // reasoning field on later tool turns for multi-turn continuity.
     if is_exact_direct_moonshot_k3_route(provider, base_url, model)
-        || is_exact_kimi_code_k3_route(provider, base_url, model)
         || (is_exact_mistral_chat_route(provider, base_url)
             && mistral_model_has_native_reasoning(model))
+    {
+        return true;
+    }
+
+    // The membership K3 series (`k3`, `k3-256k`) is always-thinking EXCEPT
+    // when the caller explicitly disabled thinking: `apply_kimi_code_k3_
+    // reasoning_effort` then emits the generic disabled payload and the
+    // vendor routes the request to K2.8 Preview without thinking
+    // (kimi.com/code/docs/en/kimi-code/models.html, "Before you switch ->
+    // Check thinking behavior", fetched 2026-12-07). Replay must follow
+    // that EFFECTIVE state, exactly as it already does for the membership
+    // K2.8 ids in `is_moonshot_legacy_disableable_thinking_route`, whose
+    // raw-off requests fall through to the effort gate below: the documented
+    // 400 ("thinking is enabled but reasoning_content is missing in
+    // assistant tool call message") is a thinking-ENABLED contract, and
+    // replaying a stale trace onto a no-thinking route feeds the model its
+    // own past reasoning. An omitted effort still leaves the vendor default
+    // (thinking on) in control, so it keeps replaying.
+    if is_exact_kimi_code_k3_route(provider, base_url, model)
+        && !effort.is_some_and(|effort| !reasoning_effort_enables_thinking(Some(effort)))
     {
         return true;
     }
@@ -5641,6 +5770,31 @@ fn parse_chat_message_for_route(
     parse_chat_message_for_route_with_owners(payload, provider, base_url, None)
 }
 
+/// Give a duplicated blocking-response tool-call id a unique wire spelling.
+///
+/// The first occurrence keeps the model's id verbatim; every later occurrence
+/// gets `{id}#{n}` for the smallest free `n`. The renamed id is carried on
+/// the `ToolUse` block itself, so the engine's tool result and the
+/// malformed-arguments provenance map follow the same spelling and the
+/// follow-up request stays well-formed (tool results paired with tool calls)
+/// instead of losing the whole round to the orphan-stripping safety net.
+fn moonshot_unique_tool_call_id(
+    raw_id: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    if seen.insert(raw_id.to_string()) {
+        return raw_id.to_string();
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{raw_id}#{suffix}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn parse_chat_message_for_route_with_owners(
     payload: &Value,
     provider: ApiProvider,
@@ -5743,17 +5897,36 @@ fn parse_chat_message_for_route_with_owners(
     // recorded fact rather than argument shape (round-16 review).
     let mut malformed_tool_arguments: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
+    // Wire ids already claimed by an earlier call in THIS response. Two calls
+    // sharing an id cannot both pair with a tool result on the follow-up
+    // request: the second result is dropped as an unknown `tool_call_id`,
+    // the orphaned `tool_calls` entry is then stripped with its whole
+    // assistant message, and the model receives zero feedback for a round
+    // that did execute or was refused (round-19 review).
+    let mut seen_tool_call_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (call_index, call) in tool_calls.iter().enumerate() {
             // The streaming twin already gives an id-less call a
             // per-block fallback id; a constant `"tool_call"` here made
             // two id-less calls in one blocking response collide, routing
             // both tool results to the first block (round-11 review).
-            let id = call
+            let fallback_id = format!("tool_call_{call_index}");
+            let raw_id = call
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or(&format!("tool_call_{call_index}"))
-                .to_string();
+                .unwrap_or(&fallback_id);
+            // Moonshot-only: the inbound resilience this lane already applies
+            // per tool. A duplicate id keeps its FIRST occurrence verbatim and
+            // gives every later occurrence a unique derived id, so each call
+            // stays pairable with its own result and the malformed-arguments
+            // provenance map below keys the right call. Other providers keep
+            // their existing contract unchanged.
+            let id = if provider == ApiProvider::Moonshot {
+                moonshot_unique_tool_call_id(raw_id, &mut seen_tool_call_ids)
+            } else {
+                raw_id.to_string()
+            };
             let function = call.get("function");
             let name = tool_name_or_fallback(
                 function.and_then(|f| f.get("name")).and_then(Value::as_str),
@@ -8325,15 +8498,110 @@ mod alias_thinking_detection_tests {
             ),
             ReasoningStreamStyle::None
         );
+        // An explicit off is HONOURED on the membership K3 series, so thinking
+        // is genuinely disabled there and replay must follow that effective
+        // state — the same rule the membership K2.8 ids already follow through
+        // `is_moonshot_legacy_disableable_thinking_route`. An omitted effort
+        // still leaves the vendor default (thinking on) in control.
         assert!(
-            should_replay_reasoning_content_for_provider_on_route(
+            !should_replay_reasoning_content_for_provider_on_route(
                 ApiProvider::Moonshot,
                 kimi_code,
                 crate::config::KIMI_CODE_K3_MODEL,
                 Some("off"),
             ),
-            "exact membership K3 stays always-thinking even for a stale raw Off caller"
+            "an honoured off disables thinking on membership K3, so the trace must not replay"
         );
+        assert!(
+            should_replay_reasoning_content_for_provider_on_route(
+                ApiProvider::Moonshot,
+                kimi_code,
+                crate::config::KIMI_CODE_K3_MODEL,
+                None,
+            ),
+            "an omitted effort leaves the vendor default (thinking on) in control"
+        );
+    }
+
+    /// An explicit off on the membership K3 series now reaches the wire as a
+    /// genuinely disabled payload, and the vendor serves such a request from
+    /// K2.8 Preview WITHOUT thinking (models.html, "Before you switch -> Check
+    /// thinking behavior", fetched 2026-12-07). Replay must follow that
+    /// effective state instead of firing unconditionally — the same rule the
+    /// membership K2.8 ids already follow through
+    /// `is_moonshot_legacy_disableable_thinking_route`, whose raw-off
+    /// requests fall through to the effort gate. Every route that is NOT the
+    /// exact membership K3 route keeps its current behaviour.
+    #[test]
+    fn membership_k3_replay_follows_the_effective_thinking_state() {
+        for model in [
+            crate::config::KIMI_CODE_K3_MODEL,
+            crate::config::KIMI_CODE_K3_256K_MODEL,
+        ] {
+            for base_url in [
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                "https://api.kimi.ai/coding/v1",
+            ] {
+                // Explicit off: thinking is disabled, so replay is suppressed.
+                for requested in ["off", "none", "disabled", "false", " OFF ", "None"] {
+                    assert!(
+                        !should_replay_reasoning_content_for_provider_on_route(
+                            ApiProvider::Moonshot,
+                            base_url,
+                            model,
+                            Some(requested),
+                        ),
+                        "{base_url} {model} requested {requested}: an honoured off must not replay"
+                    );
+                }
+
+                // Omitted or thinking-enabling effort: still always-thinking.
+                for requested in [None, Some("low"), Some("high"), Some("max")] {
+                    assert!(
+                        should_replay_reasoning_content_for_provider_on_route(
+                            ApiProvider::Moonshot,
+                            base_url,
+                            model,
+                            requested,
+                        ),
+                        "{base_url} {model} {requested:?}: thinking is on, so replay stays"
+                    );
+                }
+            }
+        }
+
+        // The direct-platform K3 route is genuinely always-thinking and keeps
+        // replaying even for a raw off.
+        assert!(should_replay_reasoning_content_for_provider_on_route(
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+            Some("off"),
+        ));
+
+        // K3.1 membership refuses a disabled payload, so its defensive
+        // enabled/low mapping keeps thinking on and replay must stay.
+        assert!(should_replay_reasoning_content_for_provider_on_route(
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+            Some("off"),
+        ));
+
+        // A custom gateway and a non-Moonshot provider pointed at the
+        // membership host never inherit the vendor replay contract.
+        assert!(!should_replay_reasoning_content_for_provider_on_route(
+            ApiProvider::Moonshot,
+            "https://gateway.example/v1",
+            crate::config::KIMI_CODE_K3_MODEL,
+            Some("high"),
+        ));
+        assert!(!should_replay_reasoning_content_for_provider_on_route(
+            ApiProvider::Openai,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K3_MODEL,
+            Some("high"),
+        ));
     }
 
     #[test]
@@ -8676,8 +8944,15 @@ mod alias_thinking_detection_tests {
             ("xhigh", json!({ "type": "enabled", "effort": "max" })),
             ("ultra", json!({ "type": "enabled", "effort": "max" })),
             ("max", json!({ "type": "enabled", "effort": "max" })),
-            ("none", json!({ "type": "enabled", "effort": "low" })),
-            ("off", json!({ "type": "enabled", "effort": "low" })),
+            // An explicit off is HONOURED on the membership K3 series: the
+            // Kimi Code model table routes it to K2.8 Preview without
+            // thinking. Only the K3.1 family keeps the defensive
+            // enabled/low mapping (see
+            // `kimi_k31_membership_keeps_the_defensive_enabled_low_mapping`).
+            ("none", json!({ "type": "disabled" })),
+            ("off", json!({ "type": "disabled" })),
+            ("disabled", json!({ "type": "disabled" })),
+            ("false", json!({ "type": "disabled" })),
         ] {
             let mut body = json!({ "reasoning_effort": "stale" });
             apply_kimi_code_k3_reasoning_effort(
@@ -8740,6 +9015,162 @@ mod alias_thinking_detection_tests {
             Some("off"),
         );
         assert_eq!(gateway["thinking"], json!({ "type": "disabled" }));
+    }
+
+    /// The membership K3 series is documented as honouring a disabled
+    /// thinking request (the Kimi Code model table routes it to K2.8 Preview
+    /// without thinking), so an explicit off must reach the wire as the
+    /// generic disabled payload rather than be upgraded to `enabled`/`low`.
+    #[test]
+    fn membership_k3_explicit_off_disables_thinking() {
+        for base_url in [
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            "https://api.kimi.ai/coding/v1",
+        ] {
+            for model in [
+                crate::config::KIMI_CODE_K3_MODEL,
+                crate::config::KIMI_CODE_K3_256K_MODEL,
+            ] {
+                for requested in ["off", "none", "disabled", "false", " OFF ", "None"] {
+                    let mut body = json!({ "reasoning_effort": "stale" });
+                    apply_kimi_code_k3_reasoning_effort(
+                        &mut body,
+                        ApiProvider::Moonshot,
+                        base_url,
+                        model,
+                        Some(requested),
+                    );
+
+                    assert_eq!(
+                        body["thinking"],
+                        json!({ "type": "disabled" }),
+                        "{base_url} {model} requested {requested}"
+                    );
+                    assert!(
+                        body.get("reasoning_effort").is_none(),
+                        "the nested dialect owns this route; no OpenAI-style effort leaks"
+                    );
+                }
+
+                // Every other tier keeps its pre-existing mapping.
+                for (requested, expected) in [
+                    ("low", json!({ "type": "enabled", "effort": "low" })),
+                    ("minimal", json!({ "type": "enabled", "effort": "low" })),
+                    ("medium", json!({ "type": "enabled", "effort": "high" })),
+                    ("max", json!({ "type": "enabled", "effort": "max" })),
+                ] {
+                    let mut body = json!({ "reasoning_effort": "stale" });
+                    apply_kimi_code_k3_reasoning_effort(
+                        &mut body,
+                        ApiProvider::Moonshot,
+                        base_url,
+                        model,
+                        Some(requested),
+                    );
+                    assert_eq!(
+                        body["thinking"], expected,
+                        "{base_url} {model} requested {requested}"
+                    );
+                }
+
+                // An omitted effort leaves the route alone: the vendor default
+                // (thinking on) stays in control.
+                let mut untouched = json!({ "reasoning_effort": "stale" });
+                apply_kimi_code_k3_reasoning_effort(
+                    &mut untouched,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    None,
+                );
+                assert!(untouched.get("thinking").is_none(), "{base_url} {model}");
+            }
+        }
+    }
+
+    /// K3.1 Pro is thinking-only and refuses a disabled payload with HTTP 400,
+    /// so the defensive `enabled`/`low` mapping stays load-bearing there.
+    #[test]
+    fn kimi_k31_membership_keeps_the_defensive_enabled_low_mapping() {
+        for model in [
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+            crate::config::KIMI_CODE_K31_PRO_HIGHSPEED_MODEL,
+        ] {
+            for requested in ["off", "none", "disabled", "false"] {
+                let mut body = json!({ "reasoning_effort": "stale" });
+                apply_kimi_code_k3_reasoning_effort(
+                    &mut body,
+                    ApiProvider::Moonshot,
+                    crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                    model,
+                    Some(requested),
+                );
+
+                assert_eq!(
+                    body["thinking"],
+                    json!({ "type": "enabled", "effort": "low" }),
+                    "{model} requested {requested} must not disable thinking"
+                );
+                assert!(body.get("reasoning_effort").is_none());
+            }
+        }
+    }
+
+    /// The honoured-off arm is scoped to the exact membership K3 route: the
+    /// direct-platform K3 id, a custom gateway, and a non-Moonshot provider
+    /// pointed at the membership host all keep their current behaviour.
+    #[test]
+    fn membership_k3_off_does_not_leak_to_neighbor_routes() {
+        // Direct-platform K3 keeps its own top-level `reasoning_effort`
+        // dialect (the shaper here must stay inert).
+        let mut direct = json!({ "reasoning_effort": "stale" });
+        apply_kimi_code_k3_reasoning_effort(
+            &mut direct,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+            Some("off"),
+        );
+        assert!(direct.get("thinking").is_none());
+        assert_eq!(direct["reasoning_effort"], json!("stale"));
+
+        // Custom gateway: no nested payload is invented for an unknown dialect.
+        let mut gateway = json!({ "thinking": { "type": "enabled", "effort": "low" } });
+        apply_kimi_code_k3_reasoning_effort(
+            &mut gateway,
+            ApiProvider::Moonshot,
+            "https://gateway.example/v1",
+            crate::config::KIMI_CODE_K3_MODEL,
+            Some("off"),
+        );
+        assert_eq!(
+            gateway["thinking"],
+            json!({ "type": "enabled", "effort": "low" })
+        );
+
+        // Non-Moonshot provider on the membership host: untouched.
+        let mut other = json!({ "reasoning_effort": "stale" });
+        apply_kimi_code_k3_reasoning_effort(
+            &mut other,
+            ApiProvider::Openrouter,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K3_MODEL,
+            Some("off"),
+        );
+        assert!(other.get("thinking").is_none());
+        assert_eq!(other["reasoning_effort"], json!("stale"));
+
+        // Near-miss spelling: not a membership K3 id.
+        let mut near_miss = json!({ "reasoning_effort": "stale" });
+        apply_kimi_code_k3_reasoning_effort(
+            &mut near_miss,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            "k3-256k-preview",
+            Some("off"),
+        );
+        assert!(near_miss.get("thinking").is_none());
+        assert_eq!(near_miss["reasoning_effort"], json!("stale"));
     }
 
     #[test]
@@ -10812,6 +11243,285 @@ mod alias_thinking_detection_tests {
         );
     }
 
+    /// Round-19 review: a node that declares a `type` which cannot admit only
+    /// objects must NEVER prove an object root through a `$ref` or
+    /// composition sibling. Each shape below shipped on the relaxed lane
+    /// before the fix (`prove_object == true`, tool not dropped).
+    #[test]
+    fn moonshot_object_proof_fails_closed_on_a_non_object_declared_type() {
+        for (label, schema) in [
+            (
+                "scalar type with an object anyOf sibling",
+                json!({"type": "string", "anyOf": [{"type": "object"}]}),
+            ),
+            (
+                "scalar null type with an object anyOf sibling",
+                json!({"type": "null", "anyOf": [{"type": "object"}]}),
+            ),
+            (
+                "scalar type with an object allOf sibling",
+                json!({"type": "number", "allOf": [{"type": "object"}]}),
+            ),
+            (
+                "mixed type array with an object anyOf sibling",
+                json!({"type": ["object", "string"], "anyOf": [{"type": "object"}]}),
+            ),
+            (
+                "boolean type with an object anyOf sibling",
+                json!({"type": true, "anyOf": [{"type": "object"}]}),
+            ),
+            (
+                "scalar type beside an object $ref",
+                json!({"type": "string", "$ref": "#/$defs/a", "$defs": {"a": {"type": "object"}}}),
+            ),
+            (
+                "scalar type with an object oneOf sibling",
+                json!({"type": "string", "oneOf": [{"type": "object"}]}),
+            ),
+            (
+                "type array with no object member",
+                json!({"type": ["string", "null"], "anyOf": [{"type": "object"}]}),
+            ),
+            (
+                "numeric type value",
+                json!({"type": 5, "anyOf": [{"type": "object"}]}),
+            ),
+        ] {
+            assert!(
+                !super::moonshot_parameters_prove_object(&schema),
+                "{label} must not prove an object root: {schema}"
+            );
+        }
+
+        // Controls: the shapes that genuinely prove an object root, and the
+        // shapes that already failed closed, must be unchanged.
+        for (label, schema) in [
+            ("plain object root", json!({"type": "object"})),
+            (
+                "nullable object root",
+                json!({"type": "object", "nullable": true}),
+            ),
+            ("singleton object type array", json!({"type": ["object"]})),
+            (
+                "object $ref with no sibling type",
+                json!({"$ref": "#/$defs/a", "$defs": {"a": {"type": "object"}}}),
+            ),
+            ("object anyOf union", json!({"anyOf": [{"type": "object"}]})),
+            (
+                "object allOf composition",
+                json!({"allOf": [{"type": "object"}]}),
+            ),
+        ] {
+            assert!(
+                super::moonshot_parameters_prove_object(&schema),
+                "{label} must still prove an object root: {schema}"
+            );
+        }
+        assert!(!super::moonshot_parameters_prove_object(
+            &json!({"type": "string"})
+        ));
+        assert!(!super::moonshot_parameters_prove_object(&json!({})));
+    }
+
+    /// End-to-end: a relaxed tool whose root declares a non-object `type`
+    /// drops per-tool with the standard omitted-tool receipt.
+    #[test]
+    fn moonshot_relaxed_lane_drops_a_non_object_declared_type() {
+        let mut request = sampling_probe_request(crate::config::KIMI_CODE_K3_MODEL);
+        let mut hostile = digit_led_name_probe_tool("hostile_type");
+        hostile.strict = Some(false);
+        hostile.input_schema = json!({
+            "type": "string",
+            "anyOf": [{"type": "object", "properties": {"path": {"type": "string"}}}]
+        });
+        let mut clean = digit_led_name_probe_tool("probe");
+        clean.strict = Some(false);
+        clean.input_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        request.tools = Some(vec![hostile, clean]);
+
+        let body = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+        )
+        .expect("the hostile tool drops per-tool; the clean sibling survives");
+        assert_eq!(
+            body.omitted_tool_names,
+            vec!["hostile_type".to_string()],
+            "the non-object-typed relaxed tool surfaces in the drop receipt"
+        );
+        let tools = body.body["tools"].as_array().expect("the clean tool ships");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], json!("probe"));
+    }
+
+    /// Round-19 review: the relaxed lane had no keyword containment at all, so
+    /// a server-owned schema could ship `not`, `if`/`then`/`else`,
+    /// `unevaluatedProperties`, `contains`, `propertyNames`,
+    /// `patternProperties`, `uniqueItems`, `multipleOf` — and any other
+    /// keyword outside the supported set — verbatim to a provider that may
+    /// reject the whole request.
+    #[test]
+    fn moonshot_relaxed_keyword_gate_drops_unsupported_keywords() {
+        for (label, schema) in [
+            ("not", json!({"type": "object", "not": {"type": "string"}})),
+            (
+                "if/then/else",
+                json!({"type": "object", "if": {"type": "object"}, "then": {"type": "object"}, "else": {"type": "object"}}),
+            ),
+            (
+                "dependentRequired",
+                json!({"type": "object", "dependentRequired": {"a": ["b"]}}),
+            ),
+            (
+                "unevaluatedProperties",
+                json!({"type": "object", "unevaluatedProperties": false}),
+            ),
+            (
+                "unevaluatedItems",
+                json!({"type": "object", "unevaluatedItems": false}),
+            ),
+            (
+                "propertyNames",
+                json!({"type": "object", "propertyNames": {"type": "string"}}),
+            ),
+            (
+                "contains",
+                json!({"type": "object", "contains": {"type": "string"}}),
+            ),
+            (
+                "patternProperties",
+                json!({"type": "object", "patternProperties": {"^a": {"type": "string"}}}),
+            ),
+            (
+                "uniqueItems",
+                json!({"type": "object", "properties": {"a": {"type": "array", "uniqueItems": true}}}),
+            ),
+            (
+                "multipleOf",
+                json!({"type": "object", "properties": {"a": {"type": "number", "multipleOf": 2}}}),
+            ),
+            (
+                "definitions",
+                json!({"type": "object", "definitions": {"a": {"type": "string"}}}),
+            ),
+            (
+                "dependencies",
+                json!({"type": "object", "dependencies": {"a": ["b"]}}),
+            ),
+            (
+                "unsupported keyword nested under a supported branch",
+                json!({"type": "object", "properties": {"a": {"anyOf": [{"not": {"type": "string"}}]}}}),
+            ),
+            (
+                // `examples` carries instance data, but the KEY itself is
+                // outside the supported set, so it drops exactly like it does
+                // in the strict lane — only its payload is exempt from the
+                // walk, never its spelling.
+                "instance-data keyword outside the supported set",
+                json!({"type": "object", "examples": [{"not": 1}]}),
+            ),
+        ] {
+            assert!(
+                !super::moonshot_relaxed_schema_keywords_are_supported(&schema),
+                "{label} must not reach the relaxed wire: {schema}"
+            );
+        }
+
+        // The MFJS set plus the reviewed relaxed extras still pass, and the
+        // walk is position-aware in both directions.
+        for (label, schema) in [
+            ("plain object", json!({"type": "object"})),
+            (
+                "reviewed relaxed extras",
+                json!({
+                    "type": "object",
+                    "title": "T",
+                    "$id": "#x",
+                    "$schema": "https://example.invalid/s",
+                    "$comment": "c",
+                    "properties": {
+                        "a": {"type": "string", "minLength": 1, "maxLength": 2, "pattern": "^a$", "format": "email"},
+                        "b": {"type": "number", "minimum": 1, "maximum": 2, "exclusiveMinimum": 0, "exclusiveMaximum": 3},
+                        "c": {"type": "array", "minItems": 1, "maxItems": 2, "prefixItems": [{"type": "string"}]},
+                        "d": {"const": "x"}
+                    },
+                    "minProperties": 1,
+                    "maxProperties": 4,
+                    "oneOf": [{"required": ["a"]}],
+                    "dependentSchemas": {"a": {"required": ["b"]}}
+                }),
+            ),
+            (
+                "a property literally NAMED not is a name, not a keyword",
+                json!({"type": "object", "properties": {"not": {"type": "string"}, "if": {"type": "string"}}}),
+            ),
+            (
+                "instance-data payloads are not walked as schemas",
+                json!({
+                    "type": "object",
+                    "default": {"not": 1, "if": 2},
+                    "enum": [{"not": 1}],
+                    "const": {"not": 1}
+                }),
+            ),
+        ] {
+            assert!(
+                super::moonshot_relaxed_schema_keywords_are_supported(&schema),
+                "{label} must still reach the relaxed wire: {schema}"
+            );
+        }
+    }
+
+    /// End-to-end: a relaxed tool carrying an unsupported keyword drops
+    /// per-tool with the bounded omitted-tool receipt; the clean sibling and
+    /// the reviewed relaxed extras keep shipping.
+    #[test]
+    fn moonshot_relaxed_lane_drops_a_tool_carrying_an_unsupported_keyword() {
+        let mut request = sampling_probe_request(crate::config::KIMI_CODE_K3_MODEL);
+        let mut hostile = digit_led_name_probe_tool("hostile_not");
+        hostile.strict = Some(false);
+        hostile.input_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "not": {"required": ["path"]}
+        });
+        let mut reviewed = digit_led_name_probe_tool("probe");
+        reviewed.strict = Some(false);
+        reviewed.input_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string", "minLength": 1}},
+            "required": ["path"]
+        });
+        request.tools = Some(vec![hostile, reviewed]);
+
+        let body = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+        )
+        .expect("the hostile tool drops per-tool; the reviewed sibling survives");
+        assert_eq!(
+            body.omitted_tool_names,
+            vec!["hostile_not".to_string()],
+            "the unsupported-keyword relaxed tool surfaces in the drop receipt"
+        );
+        let tools = body.body["tools"].as_array().expect("the clean tool ships");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], json!("probe"));
+        assert_eq!(
+            tools[0]["function"]["parameters"]["properties"]["path"]["minLength"],
+            json!(1),
+            "a reviewed relaxed keyword still ships verbatim"
+        );
+    }
+
     // Round-10 review disposition, landed in round 13: the kill switch
     // restores per-tool strict elimination. With
     // `moonshot_strict_tool_elimination` on, an explicit `strict: false`
@@ -11011,6 +11721,110 @@ mod alias_thinking_detection_tests {
         }
     }
 
+    /// Once an explicit off actually disables thinking on the membership K3
+    /// series, the named-choice guard must stop keying on "always-thinking"
+    /// there: a named choice is expressible with thinking off and stays
+    /// refused while thinking is really enabled.
+    #[test]
+    fn membership_k3_named_choice_follows_the_effective_thinking_state() {
+        for model in [
+            crate::config::KIMI_CODE_K3_MODEL,
+            crate::config::KIMI_CODE_K3_256K_MODEL,
+        ] {
+            // Explicit off: thinking is disabled, so the named choice rides
+            // the wire.
+            let mut request = sampling_probe_request(model);
+            request.reasoning_effort = Some("off".to_string());
+            request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+            request.tool_choice = Some(json!({"type": "tool", "name": "probe"}));
+            let body = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{model} off must admit a named choice: {error}"));
+            assert_eq!(
+                body.body["thinking"],
+                json!({ "type": "disabled" }),
+                "{model}"
+            );
+            assert!(body.body.get("reasoning_effort").is_none(), "{model}");
+            assert_eq!(
+                body.body["tool_choice"]["function"]["name"],
+                json!("probe"),
+                "{model}"
+            );
+
+            // Thinking really enabled: the refusal stands.
+            for effort in [None, Some("low".to_string()), Some("high".to_string())] {
+                let mut request = sampling_probe_request(model);
+                request.reasoning_effort = effort.clone();
+                request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+                request.tool_choice = Some(json!({"type": "tool", "name": "probe"}));
+                let error = crate::client::chat::build_chat_wire_body(
+                    &request,
+                    ApiProvider::Moonshot,
+                    crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                    false,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{model} {effort:?} must refuse a named choice"));
+                let error = error.to_string();
+                assert!(
+                    error.contains("thinking is enabled"),
+                    "{model} {effort:?} must be refused by the effective-thinking predicate: {error}"
+                );
+            }
+        }
+
+        // K3.1 membership keeps the defensive enabled/low mapping, so it
+        // stays always-thinking and must keep refusing a named choice even
+        // with an explicit off.
+        for model in [
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+            crate::config::KIMI_CODE_K31_PRO_HIGHSPEED_MODEL,
+        ] {
+            let mut request = sampling_probe_request(model);
+            request.reasoning_effort = Some("off".to_string());
+            request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+            request.tool_choice = Some(json!({"type": "tool", "name": "probe"}));
+            let error = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                false,
+            )
+            .err()
+            .unwrap_or_else(|| {
+                panic!("{model} off stays thinking-enabled; named choice is refused")
+            });
+            assert!(
+                error.to_string().contains("thinking is enabled"),
+                "{model}: {error}"
+            );
+        }
+
+        // The direct-platform K3 route is unchanged: it is genuinely
+        // always-thinking, so an explicit off still refuses a named choice.
+        let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K3_MODEL);
+        request.reasoning_effort = Some("off".to_string());
+        request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+        request.tool_choice = Some(json!({"type": "tool", "name": "probe"}));
+        let error = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .err()
+        .expect("direct K3 remains always-thinking");
+        assert!(
+            error.to_string().contains("thinking is enabled"),
+            "direct K3: {error}"
+        );
+    }
+
     #[test]
     fn moonshot_rejects_every_invalid_final_wire_name() {
         let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
@@ -11046,6 +11860,97 @@ mod alias_thinking_detection_tests {
                 "a".repeat(129),
             ],
             "every drop path reports the registry spelling"
+        );
+    }
+
+    /// The response owner map must stay correct across a MIXED strict /
+    /// relaxed tool set: the strict lane sanitizes schemas and the relaxed
+    /// (`strict:false`) lane ships them verbatim, but both must land their
+    /// DECODED wire identity on the exact registry owner — including the
+    /// digit-led registry names that only reach the wire through minting.
+    /// Pins `moonshot_response_tool_owners` against any refactor that
+    /// computes it once and reuses it, or that changes its key domain.
+    #[test]
+    fn moonshot_response_owners_stay_correct_for_a_mixed_strict_relaxed_tool_set() {
+        let mut strict_tool = digit_led_name_probe_tool("3d_render");
+        strict_tool.strict = Some(true);
+        strict_tool.input_schema = json!({
+            "type": "object",
+            "title": "Strict",
+            "properties": {"path": {"type": "string", "title": "Path"}},
+            "required": ["path"]
+        });
+        let mut relaxed_tool = digit_led_name_probe_tool("2d-trace");
+        relaxed_tool.strict = Some(false);
+        relaxed_tool.input_schema = json!({
+            "type": "object",
+            "title": "Relaxed",
+            "properties": {"patch": {"type": "string", "title": "Patch"}},
+            "required": ["patch"]
+        });
+        let plain_tool = digit_led_name_probe_tool("read_file");
+
+        let mut request = sampling_probe_request(crate::config::MOONSHOT_KIMI_K2_6_MODEL);
+        request.tools = Some(vec![strict_tool, relaxed_tool, plain_tool]);
+
+        let wire = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("mixed strict/relaxed wire body");
+
+        assert!(
+            wire.omitted_tool_names.is_empty(),
+            "no tool may drop from a mixed lane set: {:?}",
+            wire.omitted_tool_names
+        );
+        let tools = wire.body["tools"].as_array().expect("tools on the wire");
+        assert_eq!(tools.len(), 3, "all three lanes survive: {tools:?}");
+
+        // The mixed lanes really did diverge, so the map below is exercised
+        // across both of them rather than one lane three times.
+        let strict_parameters = &tools[0]["function"]["parameters"];
+        let relaxed_parameters = &tools[1]["function"]["parameters"];
+        assert!(
+            relaxed_parameters.get("title").is_some(),
+            "the relaxed lane ships its declared schema verbatim: {relaxed_parameters}"
+        );
+        assert!(
+            strict_parameters.get("title").is_none(),
+            "the strict lane ships the sanitized schema: {strict_parameters}"
+        );
+
+        let owners = super::moonshot_response_tool_owners(&wire.body, &wire.moonshot_mint_owners)
+            .expect("response owners for a mixed lane set");
+        assert_eq!(
+            owners.len(),
+            3,
+            "one entry per advertised tool, keyed by decoded wire identity: {owners:?}"
+        );
+
+        // Every advertised wire spelling resolves back to ITS OWN registry
+        // owner, whichever lane produced it.
+        let mut resolved: Vec<String> = tools
+            .iter()
+            .map(|tool| {
+                let wire_name = tool["function"]["name"]
+                    .as_str()
+                    .expect("each tool carries a wire name");
+                super::moonshot_response_tool_name(wire_name, &owners)
+                    .unwrap_or_else(|error| panic!("{wire_name} must resolve: {error}"))
+            })
+            .collect();
+        resolved.sort();
+        assert_eq!(
+            resolved,
+            vec![
+                "2d-trace".to_string(),
+                "3d_render".to_string(),
+                "read_file".to_string(),
+            ],
+            "each mixed-lane tool must resolve to its own registry owner"
         );
     }
 
@@ -13444,6 +14349,134 @@ mod image_block_wire_tests {
         );
     }
 
+    /// Round-19 review: two blocking-response tool calls that SHARE an id
+    /// used to erase the whole tool round — the second result was dropped as
+    /// an unknown `tool_call_id`, the orphaned `tool_calls` entry was then
+    /// stripped together with its assistant message, and the model received
+    /// ZERO feedback for a round that executed or was refused.
+    #[test]
+    fn duplicate_blocking_tool_call_ids_stay_paired_on_the_follow_up_request() {
+        let payload = json!({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-dup", "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}},
+                {"id": "call-dup", "function": {"name": "read", "arguments": "["}}
+            ]}}]
+        });
+        let parsed = super::parse_chat_message_for_route(
+            &payload,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+        )
+        .expect("the blocking response parses per tool");
+
+        let ids: Vec<String> = parsed
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 2, "both calls must survive: {parsed:?}");
+        assert_ne!(
+            ids[0], ids[1],
+            "the duplicated id must be disambiguated so both calls pair: {ids:?}"
+        );
+        assert_eq!(
+            ids[0], "call-dup",
+            "the first occurrence keeps the model's own id verbatim"
+        );
+        let malformed = parsed
+            .malformed_tool_arguments
+            .as_ref()
+            .expect("the malformed call is recorded per tool");
+        assert!(
+            malformed.contains_key(&ids[1]),
+            "the provenance map keys the malformed call: {malformed:?}"
+        );
+        assert!(
+            !malformed.contains_key(&ids[0]),
+            "the valid sibling must not inherit the malformed verdict: {malformed:?}"
+        );
+
+        // The engine appends one result per call id; the follow-up request
+        // must carry the whole round instead of erasing it.
+        let mut messages = vec![Message {
+            role: Role::Assistant,
+            content: parsed.content.clone(),
+        }];
+        for id in &ids {
+            messages.push(fixture_tool_result(id));
+        }
+        let wire = build_chat_messages(None, &messages, "gpt-4o");
+        let roles: Vec<&str> = wire
+            .iter()
+            .map(|message| message["role"].as_str().expect("role"))
+            .collect();
+        assert_eq!(
+            roles,
+            ["assistant", "tool", "tool"],
+            "the tool round must survive the duplicate id: {wire:?}"
+        );
+        let calls = wire[0]["tool_calls"]
+            .as_array()
+            .expect("the assistant tool_calls survive");
+        assert_eq!(calls.len(), 2, "both calls stay on the wire: {wire:?}");
+        assert_eq!(calls[0]["id"], json!(ids[0]));
+        assert_eq!(calls[1]["id"], json!(ids[1]));
+        assert_eq!(wire[1]["tool_call_id"], json!(ids[0]));
+        assert_eq!(wire[2]["tool_call_id"], json!(ids[1]));
+    }
+
+    /// Control arm: DISTINCT ids keep their existing behavior unchanged.
+    #[test]
+    fn distinct_blocking_tool_call_ids_are_unchanged() {
+        let payload = json!({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-a", "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}},
+                {"id": "call-b", "function": {"name": "read", "arguments": "["}}
+            ]}}]
+        });
+        let parsed = super::parse_chat_message_for_route(
+            &payload,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+        )
+        .expect("the blocking response parses per tool");
+
+        let ids: Vec<String> = parsed
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["call-a".to_string(), "call-b".to_string()],
+            "distinct ids are never rewritten"
+        );
+
+        let mut messages = vec![Message {
+            role: Role::Assistant,
+            content: parsed.content.clone(),
+        }];
+        for id in &ids {
+            messages.push(fixture_tool_result(id));
+        }
+        let wire = build_chat_messages(None, &messages, "gpt-4o");
+        let roles: Vec<&str> = wire
+            .iter()
+            .map(|message| message["role"].as_str().expect("role"))
+            .collect();
+        assert_eq!(roles, ["assistant", "tool", "tool"], "{wire:?}");
+        assert_eq!(wire[0]["tool_calls"][0]["id"], json!("call-a"));
+        assert_eq!(wire[0]["tool_calls"][1]["id"], json!("call-b"));
+        assert_eq!(wire[1]["tool_call_id"], json!("call-a"));
+        assert_eq!(wire[2]["tool_call_id"], json!("call-b"));
+    }
+
     fn text_block(text: &str) -> ContentBlock {
         ContentBlock::Text {
             text: text.to_string(),
@@ -14061,20 +15094,33 @@ mod image_block_wire_tests {
         assert_eq!(body.omitted_tool_names, ["not_always_an_object"]);
         assert!(body.body.get("tools").is_none());
 
+        // `allOf` with an object branch still PROVES an object root, but
+        // `allOf` sits outside the MFJS supported set and outside the
+        // reviewed relaxed extras, so the round-19 keyword gate drops the tool
+        // per-tool instead of shipping a keyword the vendor documents nowhere
+        // (a rejection there is a whole-request 400 against a session-pinned
+        // tools array). The proof itself is unchanged.
         request.tools.as_mut().unwrap()[0].input_schema = json!({
             "allOf": [
                 {"type": "object", "properties": {"value": {"type": "string"}}},
                 {"required": ["value"]}
             ]
         });
+        assert!(
+            super::moonshot_parameters_prove_object(
+                &request.tools.as_ref().unwrap()[0].input_schema
+            ),
+            "allOf with an object branch still proves the root object"
+        );
         let body = build_chat_wire_body(
             &request,
             ApiProvider::Moonshot,
             crate::config::DEFAULT_MOONSHOT_BASE_URL,
             false,
         )
-        .expect("allOf with an object branch proves the root object");
-        assert_eq!(body.body["tools"][0]["function"]["strict"], json!(false));
+        .expect("an allOf-carrying relaxed tool drops per-tool");
+        assert_eq!(body.omitted_tool_names, ["not_always_an_object"]);
+        assert!(body.body.get("tools").is_none());
 
         request.tools.as_mut().unwrap()[0].input_schema = json!({
             "type": "object",
@@ -15930,5 +16976,239 @@ mod moonshot_mint_report_tests {
              second decode of the same spelling"
         );
         assert_eq!(chat_tools.len(), 1, "the duplicate sibling is dropped");
+    }
+}
+/// Wire-level pins for the Chat Completions TERMINAL streaming path.
+///
+/// `handle_chat_completion_stream` needs a live `reqwest::Response`, so the
+/// terminal-handling tail — the post-loop tool drain, the
+/// `saw_done || saw_finish_reason` terminal-proof guard, and the terminal
+/// `content_index` advance — had no coverage at all: the chunk-level decoder
+/// tests in `chat/tests/stream_decoder.rs` stop before the post-loop block
+/// (their module doc says the full path "needs a live reqwest::Response so it
+/// isn't unit-testable without a mock HTTP harness"). The Responses twin pins
+/// the same class of terminal behaviour against wiremock; these drive the real
+/// Chat stream through the same harness so the shared tail is no longer
+/// unpinned.
+#[cfg(test)]
+mod chat_terminal_stream_tests {
+    use super::*;
+
+    use futures_util::StreamExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn minimal_chat_request() -> crate::models::MessageRequest {
+        crate::models::MessageRequest {
+            model: "vendor-model".to_string(),
+            messages: vec![crate::models::Message {
+                role: crate::models::Role::User,
+                content: vec![crate::models::ContentBlock::Text {
+                    text: "hello".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 128,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        }
+    }
+
+    /// Drive one canned SSE body through the production
+    /// `handle_chat_completion_stream` and collect every event plus every
+    /// error string. Mirrors the Responses twin's mock-server harness: a
+    /// one-table Custom config with no `wire` (the legacy Chat default)
+    /// pointed at the mock's `/v1`.
+    async fn drive_chat_stream(sse_body: &str) -> (Vec<StreamEvent>, Vec<String>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(sse_body.to_string()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = {
+            let _env_lock = crate::test_support::lock_test_env();
+            let config = crate::test_support::custom_named_table_config(
+                "pinvou_chat_terminal_table",
+                None,
+                &format!("{}/v1", server.uri()),
+                "custom-chat-key",
+                "vendor-model",
+            );
+            DeepSeekClient::new(&config).expect("Custom chat client should resolve")
+        };
+
+        let mut stream = client
+            .handle_chat_completion_stream(
+                client
+                    .prepare_outbound_request(minimal_chat_request(), true)
+                    .expect("chat request prepares"),
+            )
+            .await
+            .expect("chat stream opens");
+
+        let mut events = Vec::new();
+        let mut errors = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(event) => events.push(event),
+                    Err(error) => {
+                        errors.push(format!("{error:#}"));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("chat stream terminates");
+
+        (events, errors)
+    }
+
+    fn tool_block_start_index(events: &[StreamEvent]) -> Option<u32> {
+        events.iter().find_map(|event| match event {
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block: ContentBlockStart::ToolUse { name, .. },
+            } => {
+                assert_eq!(name, "read", "tool block keeps its decoded name");
+                Some(*index)
+            }
+            _ => None,
+        })
+    }
+
+    fn closed_indices(events: &[StreamEvent]) -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ContentBlockStop { index } => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A tool call whose stream terminates on the bare `[DONE]` sentinel has
+    /// no `finish_reason` for the parser to drain `tool_indices` with, so the
+    /// post-loop drain is the only thing that closes the block. Inverting the
+    /// `saw_done || saw_finish_reason` guard leaves the block open and turns
+    /// the terminal `MessageStop` into a premature-EOF error, so this pins
+    /// both head-only behaviours at once.
+    #[tokio::test]
+    async fn chat_stream_post_loop_drain_closes_open_tool_blocks_on_done() {
+        let (events, errors) = drive_chat_stream(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"read\",",
+            "\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+
+        assert!(
+            errors.is_empty(),
+            "a [DONE]-terminated stream must not surface an error: {errors:?}"
+        );
+        let tool_index = tool_block_start_index(&events).expect("the tool block starts");
+        assert!(
+            closed_indices(&events).contains(&tool_index),
+            "the post-loop drain must close the still-open tool block: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::MessageStop)),
+            "the [DONE] sentinel is terminal proof and must complete the turn: {events:?}"
+        );
+    }
+
+    /// The mirrored terminal arm: a stream that ends on a `finish_reason`
+    /// with no `[DONE]` is equally terminal proof. Inverting the guard makes
+    /// this stream report a premature close instead of `MessageStop`.
+    #[tokio::test]
+    async fn chat_stream_finish_reason_without_done_still_completes() {
+        let (events, errors) = drive_chat_stream(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"read\",",
+            "\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        ))
+        .await;
+
+        assert!(
+            errors.is_empty(),
+            "a finish_reason-terminated stream must not surface an error: {errors:?}"
+        );
+        let tool_index = tool_block_start_index(&events).expect("the tool block starts");
+        assert!(
+            closed_indices(&events).contains(&tool_index),
+            "the terminal finish_reason handler must close the tool block: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StreamEvent::MessageDelta { delta, .. }
+                    if delta.stop_reason.as_deref() == Some("tool_calls")
+            )),
+            "the terminal stop reason must reach the engine: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::MessageStop)),
+            "a finish_reason is terminal proof on its own: {events:?}"
+        );
+    }
+
+    /// The terminal `finish_reason` close advances `content_index`, so a
+    /// contract-violating delta that arrives AFTER the terminal frame opens a
+    /// fresh block instead of reopening the just-closed cell's index. Without
+    /// the advance the late text reuses index 0 and collides with the block
+    /// the terminal handler already closed.
+    #[tokio::test]
+    async fn chat_stream_terminal_close_advances_content_index_for_a_late_delta() {
+        let (events, errors) = drive_chat_stream(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n",
+        ))
+        .await;
+
+        assert!(
+            errors.is_empty(),
+            "the stream carries terminal proof and must not surface an error: {errors:?}"
+        );
+        let text_starts: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ContentBlockStart {
+                    index,
+                    content_block: ContentBlockStart::Text { .. },
+                } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text_starts,
+            vec![0, 1],
+            "the post-terminal text block must open at a NEW index, not reopen the \
+             closed cell: {events:?}"
+        );
+        assert!(
+            closed_indices(&events).contains(&0),
+            "the terminal handler must still close the first text block: {events:?}"
+        );
     }
 }

@@ -2388,17 +2388,34 @@ fn collapse_nullable_unions(schema: &mut Value) {
             }) {
                 continue;
             }
-            let parent_has_type = outer.contains_key("type");
             let outer_declines_null = outer.get("nullable") == Some(&Value::Bool(false));
+            // Whether the PARENT itself provably excludes null. A declared
+            // `type` is NOT that test: the module reads `nullable: true` (and
+            // a `null` member of a type array) as an ADDITIVE null marker —
+            // `sanitize_for_kimi_parameters` reifies
+            // `{"type": T, "nullable": true}` back into
+            // `anyOf: [{...}, {"type": "null"}]` — so a parent declaring
+            // either admits null and the union null arm is live there.
+            // Dropping the arm on such a parent shipped a schema that rejects
+            // instances the input accepted (round-19 review).
+            let parent_excludes_null = schema_provably_excludes_null(&outer);
             let Some(non_null) = nons[0].as_object() else {
                 continue;
             };
             let Some(mut merged) = merge_schema_intersection(outer, non_null) else {
                 continue;
             };
-            // A concrete parent type already excludes the null branch. The
-            // exact intersection is therefore just the non-null schema.
-            if !parent_has_type {
+            if parent_excludes_null {
+                // A parent that provably excludes null makes the null arm
+                // redundant: the exact intersection is just the non-null
+                // schema. The surviving branch may still admit null on its
+                // own (`{type: "string", nullable: true}`); that admission is
+                // not provably dead under the parent reading, so decline
+                // rather than narrow (round-19 review).
+                if !schema_provably_excludes_null(non_null) {
+                    continue;
+                }
+            } else {
                 if outer_declines_null {
                     // The parent explicitly forbids null while a null branch
                     // survives the merge: the intersection is unsatisfiable,
@@ -2406,6 +2423,10 @@ fn collapse_nullable_unions(schema: &mut Value) {
                     // nullable (review 6061318874).
                     continue;
                 }
+                // The parent admits null (`nullable: true`, a `null` member
+                // of its type array, or no `type` at all), so the union null
+                // arm must survive the collapse: the module's own carrier for
+                // it is the additive marker.
                 merged.insert("nullable".into(), Value::Bool(true));
             }
             *obj = merged;
@@ -10379,6 +10400,19 @@ fn branch_admission(branch: &Value, value: &Value) -> BranchAdmission {
     {
         return BranchAdmission::Unproven;
     }
+    // A branch-level `enum` that is NOT an array is the same malformed node:
+    // `validate_mfjs_parameters` rejects the document wholesale
+    // (`InvalidKeywordValue`). Reading it as "this branch declares no pin"
+    // fell through to the declared-type arm below, and the distribution then
+    // REPLACED the invalid keyword with the distributed subset — converting a
+    // fail-closed rejection into a valid, rewritten schema (round-19 review).
+    // Cannot decide → the whole distribution declines, exactly like the
+    // malformed-`type` arms above.
+    if let Some(declared_enum) = branch_obj.get("enum")
+        && !declared_enum.is_array()
+    {
+        return BranchAdmission::Unproven;
+    }
     // `nullable: true` is the module's additive null marker — the merge
     // algebra (`schema_provably_excludes_null`'s early return), the
     // collapses (`mark_nullable`), and the reification all treat the branch
@@ -10753,6 +10787,56 @@ pub(crate) const MFJS_SUPPORTED_KEYWORDS: &[&str] = &[
     "required",
     "default",
     "description",
+];
+
+/// The reviewed keyword extras the relaxed (`strict:false`) Moonshot lane
+/// admits beyond [`MFJS_SUPPORTED_KEYWORDS`]. ONE constant, shared by the
+/// production gate (`client::chat::moonshot_relaxed_schema_keywords_are_supported`)
+/// and the registry catalog oracle's drift gate
+/// (`tools::registry::tests`), so a keyword can never drift between what
+/// production admits and what CI measures (round-19 review; the previous
+/// duplicated copies were kept in step only by a doc comment).
+///
+/// This is NOT a widening of the MFJS contract. It is the exact reviewed set
+/// the first-party relaxed built-ins deliberately carry: the walle
+/// default-level keywords the vendor's own static checker flags, plus the
+/// keywords walle's source accepts at its default level that the published
+/// MFJS specification's narrower whitelist omits. Dropping them would
+/// silently shrink the shipped catalog; the residual they represent is what
+/// the merge-gating live smoke settles, and it is disclosed in the PR body.
+///
+/// Everything outside `MFJS_SUPPORTED_KEYWORDS` ∪ this set — `not`,
+/// `if`/`then`/`else`, `unevaluatedProperties`, `contains`,
+/// `propertyNames`, `patternProperties`, `uniqueItems`, `multipleOf`,
+/// `dependentRequired`, `definitions`, `dependencies`, `examples` and
+/// the rest — drops the tool per-tool rather than reaching the wire, because
+/// the relaxed lane ships a declared schema VERBATIM and a rejection there is
+/// a whole-request 400 against a session-pinned tools array. A new keyword
+/// here must be a conscious, test-visible decision.
+pub(crate) const MOONSHOT_RELAXED_REVIEWED_KEYWORDS: &[&str] = &[
+    // The walle default-level keywords the reviewed relaxed built-ins carry.
+    "oneOf",
+    "const",
+    "dependentSchemas",
+    // Keywords walle's source accepts at its default level but the MFJS
+    // specification's narrower whitelist does not.
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+    "pattern",
+    "format",
+    "title",
+    "$comment",
+    "$id",
+    "$schema",
+    "prefixItems",
 ];
 
 /// Whether one keyword is inside the MFJS validator's supported set.
@@ -15366,6 +15450,145 @@ mod review_wave_tests {
             worked, original,
             "an explicit nullable:false must decline the collapse, not widen"
         );
+    }
+
+    /// Whether a sanitized node still admits null under the module's own
+    /// reading: the additive `nullable: true` marker, a `null` member of a
+    /// type array, or a surviving null arm in a union.
+    fn node_admits_null(node: &Value) -> bool {
+        let Some(obj) = node.as_object() else {
+            return false;
+        };
+        let by_marker = obj.get("nullable") == Some(&Value::Bool(true));
+        let by_type = match obj.get("type") {
+            Some(Value::String(name)) => name == "null",
+            Some(Value::Array(names)) => names.iter().any(|n| n.as_str() == Some("null")),
+            _ => false,
+        };
+        let by_union = ["anyOf", "oneOf"].iter().any(|key| {
+            obj.get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|branches| branches.iter().any(node_admits_null))
+        });
+        by_marker || by_type || by_union
+    }
+
+    #[test]
+    fn nullable_parent_keeps_null_admission_through_the_union_collapse() {
+        // Round-19 review: a parent that declares `nullable: true` admits
+        // null — the marker is the module's own ADDITIVE spelling (the kimi
+        // lane reifies `{"type": T, "nullable": true}` back into
+        // `anyOf: [{...}, {"type": "null"}]`), so the union's null arm is not
+        // redundant there. Head shipped `{"minLength": 1, "type": "string"}`
+        // where base shipped
+        // `{"type": "string", "nullable": true, "minLength": 1}`.
+        let shapes = [
+            json!({
+                "type": "string",
+                "nullable": true,
+                "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]
+            }),
+            json!({
+                "type": "string",
+                "nullable": true,
+                "anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "null"}]
+            }),
+            json!({
+                "type": "object",
+                "nullable": true,
+                "properties": {"p": {"type": "string"}},
+                "anyOf": [{"type": "object", "required": ["p"]}, {"type": "null"}]
+            }),
+        ];
+        for shape in shapes {
+            let mut worked = shape.clone();
+            sanitize(&mut worked);
+            assert!(
+                node_admits_null(&worked),
+                "a parent that admits null must keep admitting it: {worked}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_array_parent_carrying_null_keeps_null_admission() {
+        // The same rule for the OpenAPI 3.1 spelling: a `null` member of the
+        // parent type array co-admits null, so the collapse must not narrow.
+        let mut schema = json!({
+            "type": ["string", "null"],
+            "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]
+        });
+        sanitize(&mut schema);
+        assert!(
+            node_admits_null(&schema),
+            "a null-carrying type array must keep admitting null: {schema}"
+        );
+    }
+
+    #[test]
+    fn null_excluding_parent_still_drops_the_null_arm() {
+        // Unchanged behavior: a parent that provably excludes null keeps the
+        // exact intersection, which is the non-null schema alone.
+        let mut schema = json!({
+            "type": "string",
+            "minLength": 2,
+            "anyOf": [{"type": "string", "maxLength": 4}, {"type": "null"}]
+        });
+        sanitize(&mut schema);
+        assert_eq!(schema["type"], "string");
+        assert_eq!(schema["minLength"], 2);
+        assert_eq!(schema["maxLength"], 4);
+        assert!(schema.get("nullable").is_none(), "{schema}");
+        assert!(schema.get("anyOf").is_none(), "{schema}");
+    }
+
+    #[test]
+    fn null_excluding_parent_declines_when_the_surviving_branch_admits_null() {
+        // The surviving branch's own `nullable: true` is an admission the
+        // parent cannot prove dead: decline (keeping the union and its null
+        // arm) instead of shipping a narrowed contract.
+        let schema = json!({
+            "type": "string",
+            "anyOf": [{"type": "string", "nullable": true}, {"type": "null"}]
+        });
+        let mut worked = schema.clone();
+        sanitize(&mut worked);
+        assert_eq!(
+            worked, schema,
+            "the collapse must decline, preserving the original union"
+        );
+        assert!(node_admits_null(&worked));
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_malformed_branch_enum() {
+        // Round-19 review: a branch `enum` that is not an array is a
+        // malformed node `validate_mfjs_parameters` rejects wholesale.
+        // Reading it as "this branch declares no pin" let the distribution
+        // OVERWRITE it with the distributed subset — a fail-open rewrite that
+        // turned a rejected document into a shipped, fabricated enum.
+        for malformed in [json!("a"), json!(42)] {
+            let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "p": {
+                        "anyOf": [
+                            {"type": "string", "enum": malformed.clone()},
+                            {"type": "integer"}
+                        ],
+                        "enum": ["a", "b"]
+                    }
+                },
+                "required": ["p"]
+            });
+            let err = sanitize_for_kimi_parameters(&mut schema).expect_err(
+                "a malformed branch enum must refuse the tool, not ship a rewritten enum",
+            );
+            assert!(
+                matches!(err, KimiParameterSchemaError::InvalidKeywordValue),
+                "unexpected verdict for {malformed}: {err:?}"
+            );
+        }
     }
 
     #[test]

@@ -1374,12 +1374,15 @@ mod tests {
     #[test]
     fn over_depth_relaxed_tool_ships_verbatim_on_every_lane() {
         // The shared per-request normalizer declines past the structural
-        // depth limit because `canonicalize_schema` has no internal guard —
-        // deleting that guard must fail CI, not silently recurse. The
-        // fixture is over-deep ONLY on a visited path (the depth guard
-        // counts reserved property names as schemas since the round-16
-        // position-aware fix), and the tool declares strict:false so the
-        // normalizer is reached at all.
+        // depth limit because `sanitize` already no-ops past that limit, so
+        // canonicalizing past it would reorder a schema the sanitizer left
+        // alone. `canonicalize_schema` needs no guard of its own here: it
+        // walks an explicit work stack plus a result stack, so an over-deep
+        // schema consumes heap, never call-stack frames. The fixture is
+        // over-deep ONLY on a visited path (the depth guard counts reserved
+        // property names as schemas since the round-16 position-aware fix),
+        // and the tool declares strict:false so the normalizer is reached
+        // at all.
         let mut deep = json!({"type": "string"});
         for _ in 0..80 {
             deep = json!({"type": "object", "properties": {"n": deep}});

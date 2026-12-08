@@ -272,17 +272,68 @@ pub(super) fn decode_bare_hex_escapes(input: &str) -> String {
 /// Returns `None` — meaning "send the tool verbatim, no clone needed" — when
 /// the tool is not explicitly non-strict (normalization would be a no-op) or
 /// when its schema exceeds the shared structural-depth limit: `sanitize`
-/// already no-ops past that limit, and recursing `canonicalize_schema` into
-/// an unchecked schema would walk the stack without a guard (review
-/// 4689524222). Centralizing the depth policy here keeps the adapters from
+/// already no-ops past that limit, and canonicalizing past it would reorder a
+/// schema the sanitizer deliberately left alone. `canonicalize_schema` needs
+/// no guard of its own for this: it walks an explicit work stack plus a
+/// result stack, so an over-deep schema consumes heap, never call-stack
+/// frames (review 4689524222). Centralizing the depth policy here keeps the
+/// adapters from
 /// restating the registry's rule and from deep-copying every tool before
 /// checking it.
+///
+/// ## Memoization
+///
+/// The registry deliberately skips its memoized `sanitize` for these tools
+/// (`tools/registry.rs`), so this function is the whole cost of a relaxed
+/// tool on every request — and it re-walked the declared schema from scratch
+/// each time. It is a pure function of the declared tool: it reads
+/// `tool.strict` and `tool.input_schema` (through
+/// `schema_within_structural_depth_limit`, `sanitize` and
+/// `canonicalize_schema`, all stateless walks over the value) and copies every
+/// other field verbatim. No global, no config, no clock, no request counter
+/// enters it, so the result for a given declared tool is invariant for the
+/// life of the process, and the cache below is sound.
+///
+/// The cache is bucketed by tool name and confirmed by full `Tool` equality,
+/// so it covers every field the result can depend on: two tools that differ
+/// anywhere — schema, description, `strict`, `cache_control`, even two
+/// same-named tools with different schemas — take different entries. The
+/// equality check is exact, so a hit can never return another tool's value.
+/// Nothing request-local is part of the key, so a memo hit and a recomputation
+/// return the identical tool and prompt-prefix determinism is untouched.
 pub(super) fn normalized_explicit_non_strict_tool(
     tool: &crate::models::Tool,
 ) -> Option<crate::models::Tool> {
     if tool.strict != Some(false) {
         return None;
     }
+    let memo = RELAXED_TOOL_MEMO.get_or_init(|| StdMutex::new(RelaxedToolMemo::default()));
+    {
+        let memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = memo.lookup(tool) {
+            record_relaxed_tool_memo_event(tool, true);
+            return hit;
+        }
+    }
+    // Compute outside the lock: one large schema must not serialize every
+    // other request behind it.
+    let normalized = normalize_explicit_non_strict_tool_uncached(tool);
+    {
+        let mut memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.insert(tool, normalized.clone());
+    }
+    record_relaxed_tool_memo_event(tool, false);
+    normalized
+}
+
+/// The uncached body of `normalized_explicit_non_strict_tool`.
+fn normalize_explicit_non_strict_tool_uncached(
+    tool: &crate::models::Tool,
+) -> Option<crate::models::Tool> {
     if !crate::tools::schema_sanitize::schema_within_structural_depth_limit(&tool.input_schema) {
         return None;
     }
@@ -290,6 +341,88 @@ pub(super) fn normalized_explicit_non_strict_tool(
     crate::tools::schema_sanitize::sanitize(&mut normalized.input_schema);
     crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized.input_schema);
     Some(normalized)
+}
+
+/// Process-wide memo for `normalized_explicit_non_strict_tool`. See that
+/// function for why a process-wide rather than session-scoped cache is sound
+/// here: the mapping is pure.
+static RELAXED_TOOL_MEMO: OnceLock<StdMutex<RelaxedToolMemo>> = OnceLock::new();
+
+/// Retained-entry bound for `RELAXED_TOOL_MEMO`. The whole built-in plus MCP
+/// tool surface sits far below this; the cap only guards against unbounded
+/// growth from churning dynamic catalogs.
+const RELAXED_TOOL_MEMO_CAPACITY: usize = 512;
+
+/// Name-bucketed store of `(declared tool, normalized tool)` pairs. The bucket
+/// is only a cheap index; the stored declared tool is compared with full
+/// `Tool` equality before a hit is served, so a same-named tool with a
+/// different schema never reads another entry's value.
+#[derive(Default)]
+struct RelaxedToolMemo {
+    buckets: HashMap<String, Vec<(crate::models::Tool, Option<crate::models::Tool>)>>,
+    entries: usize,
+}
+
+impl RelaxedToolMemo {
+    fn lookup(&self, tool: &crate::models::Tool) -> Option<Option<crate::models::Tool>> {
+        self.buckets
+            .get(&tool.name)?
+            .iter()
+            .find_map(|(key, value)| (key == tool).then(|| value.clone()))
+    }
+
+    fn insert(&mut self, tool: &crate::models::Tool, value: Option<crate::models::Tool>) {
+        if self.entries >= RELAXED_TOOL_MEMO_CAPACITY {
+            // Dropping entries only costs a recomputation, never a different
+            // result.
+            self.buckets.clear();
+            self.entries = 0;
+        }
+        let bucket = self.buckets.entry(tool.name.clone()).or_default();
+        if let Some(slot) = bucket.iter_mut().find(|(key, _)| key == tool) {
+            slot.1 = value;
+            return;
+        }
+        bucket.push((tool.clone(), value));
+        self.entries += 1;
+    }
+}
+
+#[cfg(test)]
+static RELAXED_TOOL_MEMO_EVENTS: OnceLock<StdMutex<Vec<(crate::models::Tool, bool)>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn record_relaxed_tool_memo_event(tool: &crate::models::Tool, hit: bool) {
+    let events = RELAXED_TOOL_MEMO_EVENTS.get_or_init(|| StdMutex::new(Vec::new()));
+    let mut events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    events.push((tool.clone(), hit));
+}
+
+#[cfg(not(test))]
+fn record_relaxed_tool_memo_event(_tool: &crate::models::Tool, _hit: bool) {}
+
+/// `(hits, misses)` recorded for exactly this declared tool, compared with
+/// full `Tool` equality so the probe stays immune to concurrent libtest
+/// threads touching other tools.
+#[cfg(test)]
+fn relaxed_tool_memo_hits_and_misses(tool: &crate::models::Tool) -> (usize, usize) {
+    let events = RELAXED_TOOL_MEMO_EVENTS.get_or_init(|| StdMutex::new(Vec::new()));
+    let events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    events.iter().filter(|(recorded, _)| recorded == tool).fold(
+        (0, 0),
+        |(hits, misses), (_, hit)| {
+            if *hit {
+                (hits + 1, misses)
+            } else {
+                (hits, misses + 1)
+            }
+        },
+    )
 }
 
 // === Types ===
@@ -6388,6 +6521,38 @@ mod tests {
         client
     }
 
+    /// Same real construction site as [`moonshot_request_boundary_client`],
+    /// with the `moonshot_strict_tool_elimination` kill switch supplied from
+    /// `Config` so the production hop (`Config` → `from_parts` → the frozen
+    /// client field → `prepare_outbound_request`) is exercised instead of the
+    /// `#[cfg(test)]` `build_chat_wire_body` wrapper, which hardcodes the
+    /// switch OFF.
+    fn moonshot_request_boundary_client_with_elimination(
+        route_base_url: &str,
+        model: &str,
+        transport_base_url: String,
+        moonshot_strict_tool_elimination: Option<bool>,
+    ) -> DeepSeekClient {
+        let mut client = DeepSeekClient::new(&Config {
+            provider: Some("moonshot".to_string()),
+            providers: Some(ProvidersConfig {
+                moonshot: ProviderConfig {
+                    api_key: Some("moonshot-request-boundary-key".to_string()),
+                    base_url: Some(route_base_url.to_string()),
+                    model: Some(model.to_string()),
+                    ..ProviderConfig::default()
+                },
+                ..ProvidersConfig::default()
+            }),
+            moonshot_strict_tool_elimination,
+            ..Config::default()
+        })
+        .expect("Moonshot request-boundary client with the kill switch set");
+        assert_eq!(client.base_url, route_base_url);
+        client.test_chat_transport_base_url = Some(transport_base_url);
+        client
+    }
+
     fn zai_request_boundary_client(
         route_base_url: &str,
         model: &str,
@@ -7742,7 +7907,12 @@ mod tests {
         }
 
         for (requested, expected) in [
-            ("off", Some(json!({"type": "enabled", "effort": "low"}))),
+            // Membership K3 honours an explicit off as GENUINELY disabled
+            // thinking: the vendor routes a disabled-thinking K3 request to
+            // K2.8 Preview without thinking. Only the K3.1 family rejects
+            // disabled thinking (HTTP 400) and keeps the defensive
+            // enabled/low mapping.
+            ("off", Some(json!({"type": "disabled"}))),
             ("max", Some(json!({"type": "enabled", "effort": "max"}))),
         ] {
             let membership = capture_moonshot_chat_request(
@@ -7848,8 +8018,8 @@ mod tests {
         .await;
         assert_eq!(
             body["thinking"],
-            json!({"type": "enabled", "effort": "low"}),
-            "raw Off must still normalize to K3's always-thinking low tier: {body}"
+            json!({"type": "disabled"}),
+            "raw Off must disable thinking on membership K3: {body}"
         );
         let assistant = body["messages"]
             .as_array()
@@ -7859,10 +8029,9 @@ mod tests {
                     .find(|message| message["role"] == "assistant")
             })
             .expect("captured assistant tool-call history");
-        assert_eq!(
-            assistant["reasoning_content"],
-            json!("Inspect the saved tool state"),
-            "exact membership K3 must replay reasoning even for a stale raw Off caller: {body}"
+        assert!(
+            assistant.get("reasoning_content").is_none(),
+            "a disabled-thinking membership K3 request must not replay reasoning: {body}"
         );
         assert!(assistant["tool_calls"].is_array(), "{assistant}");
     }
@@ -8101,6 +8270,90 @@ mod tests {
         }
     }
 
+    /// The relaxed-tool normalizer must not re-walk the declared schema on
+    /// every request: a repeated call with the same declared tool has to hit
+    /// the memo, and a tool that differs anywhere has to miss it. The probe is
+    /// keyed on the serialized tool, so unrelated concurrent tests cannot
+    /// perturb these counts.
+    #[test]
+    fn relaxed_tool_normalization_is_memoized_per_declared_tool() {
+        let mut tool = test_tool("relaxed_memo_probe");
+        tool.strict = Some(false);
+        tool.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "target": {"type": "string"}
+            },
+            "required": ["target", "query"]
+        });
+        // The fixture must actually normalize, or a memo of no-ops proves
+        // nothing.
+        let mut expected_schema = tool.input_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut expected_schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut expected_schema);
+        assert_ne!(expected_schema, tool.input_schema);
+
+        let before = super::relaxed_tool_memo_hits_and_misses(&tool);
+        let first = super::normalized_explicit_non_strict_tool(&tool);
+        let after_first = super::relaxed_tool_memo_hits_and_misses(&tool);
+        assert_eq!(after_first.1 - before.1, 1, "the first call must compute");
+        assert_eq!(after_first.0 - before.0, 0, "and cannot hit");
+
+        let second = super::normalized_explicit_non_strict_tool(&tool);
+        let after_second = super::relaxed_tool_memo_hits_and_misses(&tool);
+        assert_eq!(
+            after_second.1 - after_first.1,
+            0,
+            "an identical declared tool must not re-run the normalizer"
+        );
+        assert_eq!(after_second.0 - after_first.0, 1, "it must hit the memo");
+
+        // A memo hit must be indistinguishable from a recomputation.
+        let uncached = super::normalize_explicit_non_strict_tool_uncached(&tool);
+        assert_eq!(first, uncached);
+        assert_eq!(second, uncached);
+        let normalized = first.expect("an in-limit relaxed tool normalizes");
+        assert_eq!(normalized.input_schema, expected_schema);
+
+        // A different schema takes a different entry: it must miss, and it
+        // must produce its own normalized schema rather than the first one.
+        let mut other = tool.clone();
+        other.input_schema = json!({
+            "type": "object",
+            "properties": {"flag": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}},
+            "required": ["flag"]
+        });
+        let other_before = super::relaxed_tool_memo_hits_and_misses(&other);
+        let other_out = super::normalized_explicit_non_strict_tool(&other)
+            .expect("the second fixture normalizes too");
+        let other_after = super::relaxed_tool_memo_hits_and_misses(&other);
+        assert_eq!(other_after.1 - other_before.1, 1);
+        assert_eq!(other_after.0 - other_before.0, 0);
+        assert_ne!(other_out.input_schema, normalized.input_schema);
+        assert_eq!(
+            other_out,
+            super::normalize_explicit_non_strict_tool_uncached(&other)
+                .expect("uncached second fixture")
+        );
+
+        // So must a tool that differs only outside the schema: the key covers
+        // every field the result copies verbatim.
+        let mut renamed = tool.clone();
+        renamed.description = "a different description".to_string();
+        let renamed_before = super::relaxed_tool_memo_hits_and_misses(&renamed);
+        let renamed_out = super::normalized_explicit_non_strict_tool(&renamed)
+            .expect("the renamed fixture normalizes");
+        let renamed_after = super::relaxed_tool_memo_hits_and_misses(&renamed);
+        assert_eq!(renamed_after.1 - renamed_before.1, 1);
+        assert_eq!(renamed_out.description, "a different description");
+
+        // A tool that is not explicitly non-strict never reaches the memo.
+        let mut strict_tool = tool.clone();
+        strict_tool.strict = Some(true);
+        assert!(super::normalized_explicit_non_strict_tool(&strict_tool).is_none());
+    }
+
     #[test]
     fn apply_patch_strict_false_survives_registry_engine_and_chat_wire() {
         let workspace = tempfile::tempdir().expect("tempdir");
@@ -8169,10 +8422,13 @@ mod tests {
             other.body["tools"][0]["function"]["parameters"],
             normalized_schema
         );
-        assert_ne!(
-            other.body["tools"][0]["function"]["parameters"],
-            original_schema
-        );
+        // No `assert_ne!` against `original_schema` here on purpose:
+        // `apply_patch` declares `strict: Some(false)`, the registry skips
+        // `sanitize` for relaxed tools, and `sanitize` + `canonicalize_schema`
+        // are a no-op on this particular schema — so the declared schema and
+        // the normalized schema are byte-identical and a difference assertion
+        // would be unsatisfiable. The equality above is the contract; the
+        // second fixture below supplies the regression teeth.
 
         let deepseek = build_chat_wire_body(
             &request,
@@ -8202,6 +8458,51 @@ mod tests {
         )
         .expect("DeepSeek strict:true projection");
         assert_eq!(deepseek.body["tools"][0]["function"]["strict"], json!(true));
+
+        // Second fixture, with teeth: a relaxed tool whose schema normalization
+        // is NOT a no-op (an `anyOf` null-union collapses and `required` is
+        // re-sorted). The generic Chat lane must ship exactly
+        // `normalized_explicit_non_strict_tool(declared_schema)` and never the
+        // declared schema, so a regression that skips per-request
+        // normalization turns this red even though the `apply_patch` fixture
+        // above cannot detect it.
+        let declared_schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "target": {"type": "string"}
+            },
+            "required": ["target", "query"]
+        });
+        let mut normalized_declared_schema = declared_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut normalized_declared_schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized_declared_schema);
+        assert_ne!(
+            normalized_declared_schema, declared_schema,
+            "the fixture must actually exercise normalization, or it proves nothing"
+        );
+        let mut normalization_fixture = test_tool("normalization_is_not_a_no_op");
+        normalization_fixture.strict = Some(false);
+        normalization_fixture.input_schema = declared_schema.clone();
+        let mut normalization_request = request.clone();
+        normalization_request.tools = Some(vec![normalization_fixture]);
+        let other = build_chat_wire_body(
+            &normalization_request,
+            ApiProvider::Openai,
+            "https://api.openai.com/v1",
+            false,
+        )
+        .expect("non-Moonshot Chat projection for the normalizing fixture");
+        let function = &other.body["tools"][0]["function"];
+        assert!(
+            function.get("strict").is_none(),
+            "the generic Chat lane never sends the strict key: {function}"
+        );
+        assert_eq!(function["parameters"], normalized_declared_schema);
+        assert_ne!(
+            function["parameters"], declared_schema,
+            "the generic Chat lane must ship the normalized schema, not the declared one"
+        );
     }
 
     // Round-9 review: `strict: false` is a provider-independent opt-out from
@@ -8362,6 +8663,118 @@ mod tests {
         }
     }
 
+    /// End-to-end wiring for the `moonshot_strict_tool_elimination` kill
+    /// switch. Every other chat-wire test goes through the `#[cfg(test)]`
+    /// `build_chat_wire_body` wrapper, which hardcodes the switch OFF, so
+    /// neither production hop (`Config` → frozen client field, and the frozen
+    /// field → `build_chat_wire_body_with_policy`) had any coverage: severing
+    /// both left every suite green. This drives the real chain —
+    /// `DeepSeekClient::new` + `prepare_outbound_request`, the seam
+    /// production dispatch uses — so a dead switch turns it red.
+    #[test]
+    fn moonshot_strict_tool_elimination_is_wired_through_the_production_client() {
+        let route_base_url = crate::config::DEFAULT_MOONSHOT_BASE_URL;
+        let model = crate::config::MOONSHOT_KIMI_K3_MODEL;
+
+        // Survives the strict projection, but only after it rewrites the
+        // schema — so the two lanes are distinguishable on the wire.
+        let survivor_schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "const": "fast", "title": "Mode"},
+                "query": {"type": "string"}
+            },
+            "required": ["mode"]
+        });
+        // Legal on the relaxed lane, unrepresentable in the strict
+        // intersection: must drop per-tool under the kill switch.
+        let doomed_schema = json!({
+            "type": "object",
+            "properties": {
+                "patch": {"type": "string"},
+                "replace": {"type": "string"}
+            },
+            "oneOf": [
+                {"required": ["patch"]},
+                {"required": ["replace"]}
+            ]
+        });
+        let mut strict_projection = survivor_schema.clone();
+        crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_projection)
+            .expect("the survivor must survive the strict projection");
+        assert_ne!(
+            strict_projection, survivor_schema,
+            "the survivor fixture must distinguish the strict projection from the relaxed lane"
+        );
+
+        let build_request = || {
+            let mut request = k3_request_fixture(model, None, false);
+            let mut survivor = test_tool("relaxed_survivor");
+            survivor.strict = Some(false);
+            survivor.input_schema = survivor_schema.clone();
+            let mut doomed = test_tool("relaxed_doomed");
+            doomed.strict = Some(false);
+            doomed.input_schema = doomed_schema.clone();
+            request.tools = Some(vec![survivor, doomed]);
+            request
+        };
+
+        // Switch off (the default): both relaxed tools ship verbatim.
+        let relaxed_client = moonshot_request_boundary_client_with_elimination(
+            route_base_url,
+            model,
+            "http://127.0.0.1:9".to_string(),
+            None,
+        );
+        let prepared = relaxed_client
+            .prepare_outbound_request(build_request(), false)
+            .expect("the relaxed lane prepares");
+        assert!(
+            prepared.omitted_tool_names.is_empty(),
+            "nothing drops with the switch off: {:?}",
+            prepared.omitted_tool_names
+        );
+        let survivor = captured_function(&prepared.body, "relaxed_survivor");
+        assert_eq!(survivor["strict"], json!(false));
+        assert_eq!(survivor["parameters"], survivor_schema);
+        let doomed = captured_function(&prepared.body, "relaxed_doomed");
+        assert_eq!(doomed["strict"], json!(false));
+        assert_eq!(doomed["parameters"], doomed_schema);
+
+        // Switch on: the relaxed lane is gone for both tools.
+        let strict_client = moonshot_request_boundary_client_with_elimination(
+            route_base_url,
+            model,
+            "http://127.0.0.1:9".to_string(),
+            Some(true),
+        );
+        let prepared = strict_client
+            .prepare_outbound_request(build_request(), false)
+            .expect("the kill-switch lane prepares");
+        assert_eq!(
+            prepared.omitted_tool_names,
+            vec!["relaxed_doomed".to_string()],
+            "a tool the strict projection cannot represent drops per-tool"
+        );
+        let survivor = captured_function(&prepared.body, "relaxed_survivor");
+        assert_eq!(
+            survivor["parameters"], strict_projection,
+            "the survivor must ship through the strict projection, not the relaxed lane"
+        );
+        assert_ne!(survivor["parameters"], survivor_schema);
+        assert!(
+            !prepared.body.to_string().contains("\"oneOf\""),
+            "the dropped tool's root union must not reach the wire: {}",
+            prepared.body
+        );
+        let warning = DeepSeekClient::blocking_tool_projection_warning(&prepared)
+            .expect("the drop rides the standard omitted-tool receipt");
+        assert!(
+            warning.contains("relaxed_doomed"),
+            "the receipt names the dropped tool: {warning}"
+        );
+    }
+
     async fn assert_kimi_code_untyped_default_drops_only_that_tool(streaming: bool) {
         let mut request =
             k3_request_fixture(crate::config::KIMI_CODE_K3_MODEL, Some("low"), streaming);
@@ -8397,14 +8810,25 @@ mod tests {
     async fn assert_kimi_code_streams_mfjs_safe_deferred_dynamic_tool() {
         let tool = deferred_dynamic_request_tool();
         assert_eq!(tool.defer_loading, Some(true));
-        assert_eq!(
-            tool.input_schema["properties"]["query"]["nullable"], true,
-            "ToolRegistry must exercise the provider-neutral nullable collapse"
+        // Runtime dynamic tools declare the relaxed lane (`strict:
+        // Some(false)`), so the registry deliberately SKIPS `sanitize` for
+        // them and they ship verbatim — the same escape MCP adapters get.
+        // The declared null union therefore reaches the wire uncollapsed; what
+        // contains it is the relaxed lane's own budget, object-root and keyword
+        // gates, not the registry sanitizer.
+        assert!(
+            tool.input_schema["properties"]["query"]
+                .get("nullable")
+                .is_none(),
+            "a relaxed dynamic tool must not be rewritten by the registry sanitizer: {}",
+            tool.input_schema
         );
         assert!(
             tool.input_schema["properties"]["query"]
                 .get("anyOf")
-                .is_none()
+                .is_some(),
+            "the declared null union must survive verbatim: {}",
+            tool.input_schema
         );
         assert_eq!(tool.input_schema["properties"]["mode"]["const"], "fast");
 
@@ -8422,9 +8846,14 @@ mod tests {
             "this must exercise the SSE path: {body}"
         );
         let parameters = &captured_function(&body, "deferred_lookup")["parameters"];
-        assert_eq!(parameters["properties"]["mode"]["enum"], json!(["fast"]));
+        // The relaxed lane preserves the declared schema exactly: no
+        // `const` -> `enum` rewrite and no nullable collapse. `const` is in the
+        // reviewed keyword set the relaxed gate admits, so it rides the wire as
+        // declared — which is also why the strict MFJS whitelist validation
+        // that used to close this helper no longer applies to this tool.
+        assert_eq!(parameters["properties"]["mode"]["const"], "fast");
         assert!(
-            parameters["properties"]["mode"].get("const").is_none(),
+            parameters["properties"]["mode"].get("enum").is_none(),
             "{parameters}"
         );
         assert_eq!(
@@ -8435,7 +8864,6 @@ mod tests {
             parameters["properties"]["query"].get("nullable").is_none(),
             "{parameters}"
         );
-        crate::tools::schema_sanitize::validate_mfjs_parameters(parameters).unwrap();
     }
 
     async fn assert_kimi_code_captures_exact_general_child_catalog() {

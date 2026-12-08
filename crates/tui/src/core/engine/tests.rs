@@ -13,10 +13,11 @@ use super::context::COMPACTION_SUMMARY_MARKER;
 use super::dispatch::ToolExecOutcome;
 use super::streaming::{TOOL_CALL_END_MARKERS, TOOL_CALL_MARKER_PAIRS};
 use super::turn_loop::{
-    auto_review_block_tool_error, initial_stream_error_user_message,
-    preview_request_error_user_message, registered_tool_approval_required,
-    registered_tool_forces_prompt, replace_runtime_mcp_tools, repo_law_must_block_without_prompt,
-    requested_sandbox_escalation, sandbox_escalation_denial, workspace_write_carve_out_applies,
+    auto_review_block_tool_error, forced_tool_choice_downgrade_diagnostic,
+    initial_stream_error_user_message, preview_request_error_user_message,
+    registered_tool_approval_required, registered_tool_forces_prompt, replace_runtime_mcp_tools,
+    repo_law_must_block_without_prompt, requested_sandbox_escalation, sandbox_escalation_denial,
+    turn_tool_choice, workspace_write_carve_out_applies,
 };
 use crate::config::ApiProvider;
 use crate::models::{SystemBlock, Usage};
@@ -38398,4 +38399,673 @@ async fn moonshot_ghost_tool_name_gets_standard_receipt_and_same_turn_recovery()
     );
     handle.send(Op::Shutdown).await.expect("shutdown engine");
     task.await.expect("engine task");
+}
+
+// --- PR #176 review: `strict_tool_mode` must never emit a forced tool_choice
+// the resolved route refuses. The Moonshot validator refuses `required`/`any`
+// for the WHOLE request on the K2 rows, so emitting it unconditionally failed
+// every strict tool-bearing turn locally — including on the shipped default
+// `kimi-k2.7-code`. The engine now sends the unforced default there; K3/K3.1
+// and every non-Moonshot provider keep `required`.
+
+fn strict_tool_choice_probe_request(model: &str) -> crate::models::MessageRequest {
+    crate::models::MessageRequest {
+        model: model.to_string(),
+        messages: vec![crate::models::Message {
+            role: crate::models::Role::User,
+            content: vec![crate::models::ContentBlock::Text {
+                text: "probe tool choice".to_string(),
+                cache_control: None,
+            }],
+        }],
+        max_tokens: 64,
+        system: None,
+        tools: None,
+        tool_choice: None,
+        metadata: None,
+        thinking: None,
+        reasoning_effort: None,
+        stream: None,
+        temperature: None,
+        top_p: None,
+    }
+}
+
+fn strict_tool_choice_probe_tool() -> crate::models::Tool {
+    crate::models::Tool {
+        tool_type: None,
+        name: "probe".to_string(),
+        description: "probe".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    }
+}
+
+/// A strict turn whose forced `tool_choice` had to be dropped must say so.
+/// Before the route gate, this case failed the whole request locally, so the
+/// downgrade is a real behaviour change and must be observable.
+#[test]
+fn strict_tool_mode_downgrade_is_diagnosed_only_when_the_forced_choice_is_dropped() {
+    // Fires on every strict, tool-bearing turn whose route refuses `required`.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+        ),
+    ] {
+        let diagnostic = forced_tool_choice_downgrade_diagnostic(
+            true,
+            true,
+            ApiProvider::Moonshot,
+            base_url,
+            model,
+            None,
+        )
+        .unwrap_or_else(|| panic!("{model}: a dropped forced choice must be observable"));
+        // It must name the resolved provider / route / model so the user can
+        // tell WHY strict mode did not force a tool.
+        assert!(
+            diagnostic.contains("strict_tool_mode"),
+            "{model}: {diagnostic}"
+        );
+        assert!(diagnostic.contains("Moonshot"), "{model}: {diagnostic}");
+        assert!(diagnostic.contains(base_url), "{model}: {diagnostic}");
+        assert!(diagnostic.contains(model), "{model}: {diagnostic}");
+        // No credentials: only the route facts.
+        for secret in ["Bearer ", "sk-", "api_key", "Authorization"] {
+            assert!(
+                !diagnostic.contains(secret),
+                "{model}: diagnostic leaked `{secret}`: {diagnostic}"
+            );
+        }
+    }
+
+    // Never on a route that correctly KEEPS `required`.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+    ] {
+        assert_eq!(
+            forced_tool_choice_downgrade_diagnostic(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                None
+            ),
+            None,
+            "{model}: a route that keeps `required` must stay silent"
+        );
+    }
+
+    // Never for a non-Moonshot provider (all keep `required`).
+    for (provider, base_url, model) in [
+        (
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com",
+            "deepseek-chat",
+        ),
+        (ApiProvider::Openai, "https://api.openai.com/v1", "gpt-5.5"),
+        (ApiProvider::Zai, "https://api.z.ai/api/paas/v4", "glm-5.3"),
+    ] {
+        assert_eq!(
+            forced_tool_choice_downgrade_diagnostic(true, true, provider, base_url, model, None),
+            None,
+            "{provider:?}/{model}"
+        );
+    }
+
+    // Never on a non-strict turn, and never on a tool-less turn — even on the
+    // refusing route.
+    let refusing_url = crate::config::DEFAULT_MOONSHOT_BASE_URL;
+    let refusing_model = crate::config::MOONSHOT_KIMI_K2_6_MODEL;
+    assert_eq!(
+        forced_tool_choice_downgrade_diagnostic(
+            true,
+            false,
+            ApiProvider::Moonshot,
+            refusing_url,
+            refusing_model,
+            None
+        ),
+        None,
+        "a non-strict turn must stay silent"
+    );
+    assert_eq!(
+        forced_tool_choice_downgrade_diagnostic(
+            false,
+            true,
+            ApiProvider::Moonshot,
+            refusing_url,
+            refusing_model,
+            None
+        ),
+        None,
+        "a tool-less turn must stay silent"
+    );
+}
+
+#[test]
+fn strict_tool_mode_does_not_force_a_choice_a_moonshot_k2_route_refuses() {
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+        ),
+    ] {
+        let choice = turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, None);
+        assert_eq!(
+            choice,
+            Some(json!({ "type": "auto" })),
+            "{model}: a route that refuses required must get the unforced default"
+        );
+
+        // The turn must actually proceed: the emitted choice builds a request
+        // on this route instead of failing the whole request locally.
+        let mut request = strict_tool_choice_probe_request(model);
+        request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+        request.tool_choice = choice;
+        let body =
+            crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+                .unwrap_or_else(|error| panic!("{model}: strict turn must build: {error}"));
+        assert!(body.body.get("tools").is_some(), "{model}");
+
+        // The validator itself is NOT weakened: an explicitly forced choice on
+        // this route is still refused rather than degraded to auto.
+        request.tool_choice = Some(json!("required"));
+        let error =
+            crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+                .err()
+                .unwrap_or_else(|| panic!("{model}: explicit required must still be refused"));
+        assert!(
+            error.to_string().contains("will not be weakened"),
+            "{model}: {error}"
+        );
+    }
+}
+
+#[test]
+fn strict_tool_mode_still_forces_required_on_moonshot_k3_routes() {
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+        ),
+    ] {
+        let choice = turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, None);
+        assert_eq!(choice, Some(json!("required")), "{model}");
+
+        let mut request = strict_tool_choice_probe_request(model);
+        request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+        request.tool_choice = choice;
+        let body =
+            crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+                .unwrap_or_else(|error| panic!("{model}: K3 route must accept required: {error}"));
+        assert_eq!(body.body["tool_choice"], json!("required"), "{model}");
+    }
+}
+
+#[test]
+fn strict_tool_mode_still_forces_required_for_non_moonshot_providers() {
+    for (provider, base_url, model) in [
+        (
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com",
+            "deepseek-chat",
+        ),
+        (ApiProvider::Openai, "https://api.openai.com/v1", "gpt-5.5"),
+        (ApiProvider::Zai, "https://api.z.ai/api/paas/v4", "glm-5.3"),
+    ] {
+        assert_eq!(
+            turn_tool_choice(true, true, provider, base_url, model, None),
+            Some(json!("required")),
+            "{provider:?}/{model}"
+        );
+    }
+
+    // Tool-less turns and non-strict turns are unchanged.
+    assert_eq!(
+        turn_tool_choice(
+            false,
+            true,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        turn_tool_choice(
+            true,
+            false,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+            None
+        ),
+        Some(json!({ "type": "auto" }))
+    );
+}
+
+// --- PR #176 review (round 19): a membership K3 turn that explicitly disables
+// thinking is served by K2.8 Preview, not K3. The Kimi Code model table says
+// "The K3 series, K2.8 Preview, and K2.7 Code Highspeed are routed to K2.8
+// Preview without thinking when thinking is disabled"
+// (kimi.com/code/docs/en/kimi-code/models.html, "Before you switch -> Check
+// thinking behavior", fetched 2026-12-07), and
+// `apply_kimi_code_k3_reasoning_effort` emits the disabled payload for an
+// explicit off. K2.8 Preview is a K2 row, whose `tool_choice` contract has no
+// `required`/`any`, so `strict_tool_mode` emitting `required` there fails the
+// whole request. The route-only gate saw a K3 route and let it through.
+
+/// The effort spellings that EXPLICITLY disable thinking, mirroring the
+/// disabled arm of `apply_kimi_code_k3_reasoning_effort`: trimmed and
+/// ASCII-lowercased before comparison, so padding and case variants count.
+const K3_DISABLING_EFFORTS: [&str; 6] = ["off", "none", "disabled", "false", " OFF ", "None"];
+
+/// Efforts that leave thinking on (or that the shaper does not recognize and
+/// therefore leaves the wire body alone for). None of these may downgrade.
+const K3_NON_DISABLING_EFFORTS: [&str; 9] = [
+    "low", "medium", "high", "max", "xhigh", "minimum", "auto", "banana", "",
+];
+
+#[test]
+fn membership_k3_with_thinking_explicitly_disabled_sends_the_unforced_default() {
+    for model in [
+        crate::config::KIMI_CODE_K3_MODEL,
+        crate::config::KIMI_CODE_K3_256K_MODEL,
+    ] {
+        for effort in K3_DISABLING_EFFORTS {
+            let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+
+            let choice = turn_tool_choice(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                Some(effort),
+            );
+            assert_eq!(
+                choice,
+                Some(json!({ "type": "auto" })),
+                "{model}/{effort:?}: a K2.8-Preview-served turn must not emit required"
+            );
+
+            // The downgrade must be observable, not silent.
+            let diagnostic = forced_tool_choice_downgrade_diagnostic(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                Some(effort),
+            )
+            .unwrap_or_else(|| {
+                panic!("{model}/{effort:?}: a dropped forced choice must be observable")
+            });
+            assert!(diagnostic.contains("strict_tool_mode"), "{diagnostic}");
+            assert!(diagnostic.contains(model), "{diagnostic}");
+            assert!(diagnostic.contains(base_url), "{diagnostic}");
+
+            // The turn must actually proceed, and the wire body must really
+            // carry the disabled-thinking payload — the gate's premise is that
+            // THIS request is served without thinking.
+            let mut request = strict_tool_choice_probe_request(model);
+            request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+            request.tool_choice = choice;
+            request.reasoning_effort = Some(effort.to_string());
+            let body = crate::client::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                base_url,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{model}/{effort:?}: strict turn must build: {error}"));
+            assert_eq!(
+                body.body["thinking"],
+                json!({ "type": "disabled" }),
+                "{model}/{effort:?}: the route must actually disable thinking"
+            );
+            // The wire mapper normalizes the unforced object default to the
+            // string form; what matters is that it is not `required`.
+            assert_eq!(
+                body.body["tool_choice"],
+                json!("auto"),
+                "{model}/{effort:?}"
+            );
+        }
+    }
+}
+
+/// The gate is load-bearing precisely because the LOCAL validator cannot catch
+/// this case: on a membership K3 route `validate_moonshot_tool_choice` still
+/// accepts `required` (the route looks like a K3 route), so the refusal only
+/// happens provider-side. Pinning that keeps a future "the validator already
+/// handles it" claim honest.
+#[test]
+fn membership_k3_still_builds_a_required_choice_locally_so_the_engine_gate_is_required() {
+    let model = crate::config::KIMI_CODE_K3_MODEL;
+    let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+    let mut request = strict_tool_choice_probe_request(model);
+    request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+    request.tool_choice = Some(json!("required"));
+    request.reasoning_effort = Some("off".to_string());
+    let body =
+        crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+            .expect("the local validator does not refuse required on a membership K3 route");
+    assert_eq!(body.body["tool_choice"], json!("required"));
+    assert_eq!(body.body["thinking"], json!({ "type": "disabled" }));
+}
+
+#[test]
+fn membership_k3_keeps_required_unless_thinking_is_explicitly_disabled() {
+    for model in [
+        crate::config::KIMI_CODE_K3_MODEL,
+        crate::config::KIMI_CODE_K3_256K_MODEL,
+    ] {
+        let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+
+        // An omitted effort leaves the vendor default (thinking on) in
+        // control: still a K3 route, still `required`, still silent.
+        assert_eq!(
+            turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, None),
+            Some(json!("required")),
+            "{model}: an omitted effort must keep required"
+        );
+        assert_eq!(
+            forced_tool_choice_downgrade_diagnostic(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                None
+            ),
+            None,
+            "{model}: an omitted effort must stay silent"
+        );
+
+        for effort in K3_NON_DISABLING_EFFORTS {
+            assert_eq!(
+                turn_tool_choice(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                Some(json!("required")),
+                "{model}/{effort:?}: a thinking-enabling or unrecognized effort must keep required"
+            );
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None,
+                "{model}/{effort:?}: must stay silent"
+            );
+        }
+    }
+}
+
+#[test]
+fn disabled_thinking_does_not_widen_the_downgrade_beyond_membership_k3() {
+    // K3.1 rejects a disabled payload outright, so it is never served without
+    // thinking; and the direct platform's behavior for disabled thinking is
+    // not documented by the Kimi Code membership page, so it is not extended.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+        ),
+    ] {
+        for effort in K3_DISABLING_EFFORTS {
+            assert_eq!(
+                turn_tool_choice(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                Some(json!("required")),
+                "{model}/{effort:?}: must keep required"
+            );
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None,
+                "{model}/{effort:?}: must stay silent"
+            );
+        }
+    }
+
+    // Non-Moonshot providers are untouched by the effort.
+    for (provider, base_url, model) in [
+        (
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com",
+            "deepseek-chat",
+        ),
+        (ApiProvider::Openai, "https://api.openai.com/v1", "gpt-5.5"),
+        (ApiProvider::Zai, "https://api.z.ai/api/paas/v4", "glm-5.3"),
+    ] {
+        for effort in [None, Some("off"), Some("high")] {
+            assert_eq!(
+                turn_tool_choice(true, true, provider, base_url, model, effort),
+                Some(json!("required")),
+                "{provider:?}/{model}/{effort:?}"
+            );
+        }
+    }
+
+    // The K2 rows already refuse `required` for every effort; the new branch
+    // must not change them.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+        ),
+    ] {
+        for effort in [None, Some("off"), Some("high")] {
+            assert_eq!(
+                turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, effort),
+                Some(json!({ "type": "auto" })),
+                "{model}/{effort:?}"
+            );
+        }
+    }
+
+    // A membership K3 id on a non-membership host is not this route.
+    assert_eq!(
+        turn_tool_choice(
+            true,
+            true,
+            ApiProvider::Moonshot,
+            "https://gateway.example/v1",
+            crate::config::KIMI_CODE_K3_MODEL,
+            Some("off")
+        ),
+        Some(json!("required")),
+        "an unknown gateway keeps its own contract"
+    );
+}
+
+#[test]
+fn the_downgrade_diagnostic_fires_only_for_disabled_membership_k3() {
+    // Exactly the conjunction: strict + tool-bearing + membership K3 +
+    // explicitly disabled thinking. Everything else is silent.
+    for model in [
+        crate::config::KIMI_CODE_K3_MODEL,
+        crate::config::KIMI_CODE_K3_256K_MODEL,
+    ] {
+        let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+        for effort in K3_DISABLING_EFFORTS {
+            assert!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                )
+                .is_some(),
+                "{model}/{effort:?} must be diagnosed"
+            );
+            // Not strict, or no tools: silent even here.
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    false,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None
+            );
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    false,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None
+            );
+        }
+        for effort in [None].into_iter().chain(
+            K3_NON_DISABLING_EFFORTS
+                .iter()
+                .copied()
+                .map(Some)
+                .collect::<Vec<_>>(),
+        ) {
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    effort
+                ),
+                None,
+                "{model}/{effort:?} must stay silent"
+            );
+        }
+    }
 }

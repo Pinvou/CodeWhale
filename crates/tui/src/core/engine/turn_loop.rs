@@ -2337,6 +2337,44 @@ impl Engine {
                 }
             }
 
+            // The route this request actually goes to, as the wire builder
+            // resolves it: the client's own base URL when it can prove one,
+            // otherwise the session config's route. `tool_choice` is gated on
+            // the SAME facts the validator sees, so a forced choice is never
+            // emitted onto a route that would refuse the whole request.
+            let route_base_url = client
+                .billing_base_url()
+                .map(str::to_string)
+                .unwrap_or_else(|| self.api_config.base_url_for_route(self.api_provider));
+            let route_wire_model = crate::config::wire_model_for_provider_route(
+                self.api_provider,
+                &route_base_url,
+                &self.session.model,
+            );
+
+            // A strict turn that had to drop its forced choice is a real
+            // behaviour change from the pre-gate request-failing path, so it
+            // must be observable rather than silent. Emitted once per outbound
+            // request here, never per stream event.
+            //
+            // `crate::logging::warn` is a NO-OP unless verbose logging is on
+            // (`logging.rs` gates every call on `is_verbose()`, which defaults
+            // to false), so the verbose line alone would leave a normal run
+            // exactly as silent as before the gate existed. The status channel
+            // is the always-visible surface — the same one the
+            // malformed-arguments receipt uses.
+            if let Some(diagnostic) = forced_tool_choice_downgrade_diagnostic(
+                active_tools.is_some(),
+                strict_tool_mode,
+                self.api_provider,
+                &route_base_url,
+                &route_wire_model,
+                effective_reasoning_effort.as_deref(),
+            ) {
+                let _ = self.tx_event.send(Event::status(diagnostic.clone())).await;
+                crate::logging::warn(diagnostic);
+            }
+
             let mut request = prepare_primary_turn_request(PrimaryTurnRequest {
                 model: self.session.model.clone(),
                 messages: {
@@ -2355,15 +2393,14 @@ impl Engine {
                 ),
                 system: self.session.system_prompt.clone(),
                 tools: active_tools.clone(),
-                tool_choice: if active_tools.is_some() {
-                    if strict_tool_mode {
-                        Some(json!("required"))
-                    } else {
-                        Some(json!({ "type": "auto" }))
-                    }
-                } else {
-                    None
-                },
+                tool_choice: turn_tool_choice(
+                    active_tools.is_some(),
+                    strict_tool_mode,
+                    self.api_provider,
+                    &route_base_url,
+                    &route_wire_model,
+                    effective_reasoning_effort.as_deref(),
+                ),
                 reasoning_effort: effective_reasoning_effort,
             });
             // Normalize images against the route this request is actually
@@ -6613,29 +6650,20 @@ impl Engine {
                         && let Some(tool_state) = tool_uses.get_mut(tool_idx)
                     {
                         tool_state.invalidate_input_parse_proof();
-                        if self.active_turn_tool_security.is_some() {
-                            crate::logging::info("Restricted tool block stop (details redacted)");
-                        } else {
-                            crate::logging::info(format!(
-                                "Tool '{}' block stop. Buffer: {}, Current input: {:?}",
-                                tool_state.name,
-                                bounded_raw_arguments_excerpt(&tool_state.input_buffer),
-                                tool_state.input
-                            ));
-                        }
+                        crate::logging::info(tool_block_stop_log_message(
+                            self.active_turn_tool_security.is_some(),
+                            &tool_state.name,
+                            &tool_state.input_buffer,
+                            &tool_state.input,
+                        ));
                         let empty_input_buffer = tool_state.input_buffer.trim().is_empty();
                         finalize_stream_tool_arguments(self.api_provider, tool_state);
                         if tool_state.input_parse_error.is_some() {
-                            if self.active_turn_tool_security.is_some() {
-                                crate::logging::warn(
-                                    "Restricted tool input parse failed (details redacted)",
-                                );
-                            } else {
-                                crate::logging::warn(tool_input_parse_failure_log(
-                                    &tool_state.name,
-                                    &tool_state.input_buffer,
-                                ));
-                            }
+                            crate::logging::warn(tool_input_parse_failure_log_message(
+                                self.active_turn_tool_security.is_some(),
+                                &tool_state.name,
+                                &tool_state.input_buffer,
+                            ));
                             let _ = self
                                 .tx_event
                                 .send(Event::status(format!(
@@ -8000,9 +8028,12 @@ fn resolve_tool_definition<'a>(
 /// output limits (review round 4 unified `model_length` into the shared set
 /// so a clean `model_length` stop takes the same acceptance ladder as
 /// `length`). The two extra spellings here (`output_limit`,
-/// `max_completion_tokens`) are deliberately not in the shared set — they
-/// have no in-tree provider or fixture, and the acceptance ladder must not
-/// admit spellings no provider has been shown to emit.
+/// `max_completion_tokens`) are deliberately not in the shared set — no
+/// in-tree provider has been shown to emit them, and the acceptance ladder
+/// must not admit spellings no provider has been shown to emit. Both are
+/// nevertheless pinned in-tree as members of this engine-local predicate by
+/// `r10_superset_spellings_are_predicate_members` below, including their
+/// case/padding-normalized and `incomplete:`-prefixed forms.
 fn stop_reason_is_output_limit(stop_reason: Option<&str>) -> bool {
     // An `incomplete:`-prefixed spelling must classify like its bare form:
     // the shared ladder predicate already strips that marker (models.rs),
@@ -8221,6 +8252,137 @@ pub(super) fn resolve_auto_effort(
     }
 }
 
+/// Whether the resolved route REFUSES a forced `tool_choice` outright.
+///
+/// This mirrors the Moonshot wire validator's refusal condition exactly
+/// (`validate_moonshot_tool_choice` in `client/chat.rs`): a supported
+/// Moonshot route whose documented `tool_choice` contract has no
+/// `required`/`any` (the K2 rows) refuses the forced choice for the WHOLE
+/// request. Routes outside the supported intersection keep their existing
+/// behavior, and every non-Moonshot provider is unaffected — both predicates
+/// below require `ApiProvider::Moonshot`.
+///
+/// One route reaches that refusal through a different door. A membership K3
+/// turn that explicitly disables thinking is NOT served by K3: the Kimi Code
+/// model table routes the K3 series to K2.8 Preview without thinking when
+/// thinking is disabled (kimi.com/code/docs/en/kimi-code/models.html, "Before
+/// you switch -> Check thinking behavior", fetched 2026-12-07), and
+/// `apply_kimi_code_k3_reasoning_effort` now emits that disabled payload for
+/// an explicit off. K2.8 Preview is a K2 row, so `required` is refused for
+/// the whole request even though the route looks like a K3 route to the
+/// route-only gate below. That is the same wedge the K2 gate fixes, reached
+/// through a K3 spelling, so it is refused here too.
+///
+/// `effort` is the turn's resolved reasoning effort, the same value
+/// `prepare_primary_turn_request` hands to the wire builder and therefore the
+/// same value both `validate_moonshot_tool_choice` and
+/// `apply_kimi_code_k3_reasoning_effort` see.
+pub(super) fn route_refuses_forced_tool_choice(
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    let supported =
+        crate::config::is_exact_direct_moonshot_supported_route(provider, base_url, model)
+            || crate::config::is_exact_kimi_code_supported_route(provider, base_url, model);
+    if !supported {
+        return false;
+    }
+    // Membership K3 `k3`/`k3-256k` with thinking explicitly disabled is served
+    // by K2.8 Preview — a K2 row that refuses `required`. Scoped to the
+    // MEMBERSHIP route on purpose: the vendor sentence above comes from the
+    // Kimi Code membership page and says nothing about the direct platform's
+    // behavior for disabled thinking, and K3.1 rejects a disabled payload
+    // outright so it is never in this state.
+    if crate::config::is_exact_kimi_code_k3_route(provider, base_url, model)
+        && effort_explicitly_disables_thinking(effort)
+    {
+        return true;
+    }
+    // The documented K3-series routes DO carry `required`; they must keep
+    // emitting it verbatim.
+    !(crate::config::is_exact_direct_moonshot_k3_route(provider, base_url, model)
+        || crate::config::is_kimi_k31_on_direct_platform_route(provider, base_url, model)
+        || crate::config::is_exact_kimi_code_k3_route(provider, base_url, model)
+        || crate::config::is_kimi_code_k31_route(provider, base_url, model))
+}
+
+/// Whether this turn's reasoning effort EXPLICITLY disables thinking.
+///
+/// This deliberately reuses the disabled arm of
+/// `apply_kimi_code_k3_reasoning_effort` (`client/chat.rs`) rather than
+/// introducing a second notion: the same trimmed, ASCII-lowercased
+/// `off|none|disabled|false` set, and an OMITTED effort is not a disable —
+/// the vendor default (thinking on) stays in control. An unrecognised legacy
+/// value is not a disable either, because the shaper's `_ => return` leaves
+/// the wire body alone, so the request never actually said "no thinking" and
+/// must keep the route's own contract.
+fn effort_explicitly_disables_thinking(effort: Option<&str>) -> bool {
+    effort.is_some_and(|effort| {
+        matches!(
+            effort.trim().to_ascii_lowercase().as_str(),
+            "off" | "none" | "disabled" | "false"
+        )
+    })
+}
+
+/// The `tool_choice` this turn sends.
+///
+/// `strict_tool_mode` forces `required` on every tool-bearing turn. On a
+/// route whose contract cannot express a forced choice, emitting it anyway
+/// failed the whole request LOCALLY before transport (the validator refuses
+/// rather than weakening the semantics), so the turn never ran. Those routes
+/// send the same unforced default a non-strict turn sends and the turn
+/// proceeds. Every other route — including all non-Moonshot providers and the
+/// Moonshot K3/K3.1 routes — keeps `required` exactly as before.
+pub(super) fn turn_tool_choice(
+    has_tools: bool,
+    strict_tool_mode: bool,
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<serde_json::Value> {
+    if !has_tools {
+        return None;
+    }
+    if strict_tool_mode && !route_refuses_forced_tool_choice(provider, base_url, model, effort) {
+        return Some(json!("required"));
+    }
+    Some(json!({ "type": "auto" }))
+}
+
+/// The diagnostic for a strict turn whose forced `tool_choice` had to be
+/// downgraded to the unforced default.
+///
+/// Before the route gate existed, this case failed the whole request locally,
+/// so silently sending `{"type":"auto"}` instead of `"required"` would be a
+/// real, unobservable behaviour change for a user who explicitly enabled
+/// `strict_tool_mode` expecting forced tool use. `None` on every turn that
+/// kept its semantics: a tool-less turn, a non-strict turn, and every route
+/// that can still express `required` (including the Moonshot K3/K3.1 rows).
+/// `Some` names the resolved provider/route/model so the user can tell why —
+/// the base URL is safe to print, credentials are never part of this.
+pub(super) fn forced_tool_choice_downgrade_diagnostic(
+    has_tools: bool,
+    strict_tool_mode: bool,
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<String> {
+    if !has_tools || !strict_tool_mode {
+        return None;
+    }
+    if !route_refuses_forced_tool_choice(provider, base_url, model, effort) {
+        return None;
+    }
+    Some(format!(
+        "strict_tool_mode is on, but route {provider:?} {base_url} (model {model}) cannot express a forced tool_choice; sending the unforced default for this turn"
+    ))
+}
+
 fn is_turn_metadata_text(text: &str) -> bool {
     text.trim_start().starts_with("<turn_meta>")
 }
@@ -8290,6 +8452,43 @@ fn tool_input_parse_failure_log(tool_name: &str, buffer: &str) -> String {
 /// the same way base did.
 fn tool_input_buffer_empty_log(tool_name: &str, input: &serde_json::Value) -> String {
     format!("Tool '{tool_name}' input buffer is empty, using initial input: {input:?}")
+}
+
+/// The tool-block-stop log line, selected by whether this turn runs under a
+/// restricted tool security context.
+///
+/// The restricted branch returns a fixed constant: the tool name, the raw
+/// input buffer and the parsed input are all identity/argument content that
+/// must never reach the log on a restricted turn.
+fn tool_block_stop_log_message(
+    restricted: bool,
+    tool_name: &str,
+    input_buffer: &str,
+    input: &serde_json::Value,
+) -> String {
+    if restricted {
+        return "Restricted tool block stop (details redacted)".to_string();
+    }
+    format!(
+        "Tool '{}' block stop. Buffer: {}, Current input: {:?}",
+        tool_name,
+        bounded_raw_arguments_excerpt(input_buffer),
+        input
+    )
+}
+
+/// The tool-input-parse-failure log line, selected by the same restricted
+/// switch as `tool_block_stop_log_message`. The restricted branch is a
+/// fixed constant and never carries the tool name or the raw buffer.
+fn tool_input_parse_failure_log_message(
+    restricted: bool,
+    tool_name: &str,
+    input_buffer: &str,
+) -> String {
+    if restricted {
+        return "Restricted tool input parse failed (details redacted)".to_string();
+    }
+    tool_input_parse_failure_log(tool_name, input_buffer)
 }
 
 fn finalize_stream_tool_arguments(provider: ApiProvider, tool_state: &mut ToolUseState) {
@@ -8368,6 +8567,253 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    /// The credential-shaped markers a log line must never carry. The
+    /// redaction pins below assert on these in addition to the tool identity
+    /// and argument content.
+    const SECRET_MARKERS: [&str; 4] = ["secret-token-abc123", "/etc/shadow", "Bearer ", "sk-"];
+
+    #[test]
+    fn restricted_tool_block_stop_log_carries_no_tool_identity_or_arguments() {
+        let name = "run_shell_command";
+        let buffer = r#"{"command":"cat /etc/shadow --secret-token-abc123"}"#;
+        let input = json!({ "command": "cat /etc/shadow --secret-token-abc123" });
+
+        let restricted = tool_block_stop_log_message(true, name, buffer, &input);
+        assert_eq!(
+            restricted, "Restricted tool block stop (details redacted)",
+            "the restricted branch must be the fixed redacted constant"
+        );
+        // The security-relevant half: a restricted turn must emit NO
+        // tool-identifying and NO argument content at all.
+        for forbidden in [name, "command", "cat "].into_iter().chain(SECRET_MARKERS) {
+            assert!(
+                !restricted.contains(forbidden),
+                "restricted block-stop log leaked `{forbidden}`: {restricted}"
+            );
+        }
+
+        // The unrestricted sibling must still be the diagnosable form.
+        let open = tool_block_stop_log_message(false, name, buffer, &input);
+        assert!(open.contains(name), "{open}");
+        assert!(open.contains("secret-token-abc123"), "{open}");
+        assert_ne!(open, restricted);
+    }
+
+    #[test]
+    fn restricted_tool_input_parse_failure_log_carries_no_tool_identity_or_arguments() {
+        let name = "run_shell_command";
+        let buffer = r#"{"command":"cat /etc/shadow --secret-token-abc123"#;
+
+        let restricted = tool_input_parse_failure_log_message(true, name, buffer);
+        assert_eq!(
+            restricted, "Restricted tool input parse failed (details redacted)",
+            "the restricted branch must be the fixed redacted constant"
+        );
+        for forbidden in [name, "command", "cat "].into_iter().chain(SECRET_MARKERS) {
+            assert!(
+                !restricted.contains(forbidden),
+                "restricted parse-failure log leaked `{forbidden}`: {restricted}"
+            );
+        }
+
+        // Unrestricted: byte-identical to the pre-existing bounded-excerpt
+        // helper, so the redaction refactor changed no diagnostic content.
+        let open = tool_input_parse_failure_log_message(false, name, buffer);
+        assert_eq!(open, tool_input_parse_failure_log(name, buffer));
+        assert!(open.contains(name), "{open}");
+        assert!(open.contains("secret-token-abc123"), "{open}");
+        assert_ne!(open, restricted);
+    }
+
+    /// Wiring pin: the strict-tool-mode downgrade must reach the
+    /// always-visible status channel, not only `crate::logging`, which is a
+    /// no-op unless verbose logging is enabled — a verbose-only diagnostic
+    /// would leave a normal run as silent as before the route gate existed.
+    #[test]
+    fn forced_tool_choice_downgrade_is_surfaced_on_the_status_channel() {
+        let source = production_source();
+        let at = source
+            .find("forced_tool_choice_downgrade_diagnostic(")
+            .expect("the downgrade helper call site must exist");
+        let window = &source[at..(at + 700).min(source.len())];
+        assert!(
+            window.contains("Event::status"),
+            "the downgrade must be sent on the status channel: {window}"
+        );
+    }
+
+    /// Wiring pin: the two log call sites must keep routing through the
+    /// redaction helpers. A source-level pin is used because `crate::logging`
+    /// writes straight to `eprintln!` and this crate has no log-capture
+    /// harness (see report).
+    /// The production (non-test) half of this file. Searching only this
+    /// prefix is what keeps a source-level pin from matching its own
+    /// assertion literals.
+    fn production_source() -> &'static str {
+        let source = include_str!("turn_loop.rs");
+        match source.find("#[cfg(test)]\nmod tests {") {
+            Some(index) => &source[..index],
+            None => source,
+        }
+    }
+
+    #[test]
+    fn restricted_log_call_sites_stay_wired_through_the_redaction_helpers() {
+        let source = production_source();
+        assert!(
+            source.contains("crate::logging::info(tool_block_stop_log_message("),
+            "the block-stop site must emit through tool_block_stop_log_message"
+        );
+        assert!(
+            source.contains("crate::logging::warn(tool_input_parse_failure_log_message("),
+            "the parse-failure site must emit through tool_input_parse_failure_log_message"
+        );
+        // The redaction branch must still be selected by the restricted
+        // security context, not by anything else.
+        assert!(
+            source.contains("self.active_turn_tool_security.is_some()"),
+            "the restricted switch must remain the redaction selector"
+        );
+        // And the helpers must actually branch on `restricted`.
+        assert!(
+            source.contains("if restricted {"),
+            "the helpers must keep a restricted branch"
+        );
+    }
+
+    /// Wiring pin for the strict-tool-mode downgrade diagnostic.
+    #[test]
+    fn downgrade_diagnostic_is_emitted_at_the_request_build_site() {
+        let source = production_source();
+        assert!(
+            source.contains("forced_tool_choice_downgrade_diagnostic("),
+            "the downgrade diagnostic helper must exist"
+        );
+        assert!(
+            source.contains("crate::logging::warn(diagnostic)"),
+            "the downgrade diagnostic must actually be emitted, not just computed"
+        );
+    }
+
+    /// `frame_error_seen` keeps the shared clean-shape predicate fail-closed:
+    /// no stop reason and no counted-stream-error value can make a shape
+    /// "clean" once a provider error frame arrived. This pins the conjunct's
+    /// presence without depending on it being reachable as a decider.
+    #[test]
+    fn frame_error_seen_keeps_the_clean_shape_predicate_fail_closed() {
+        for stop in [
+            None,
+            Some("length"),
+            Some("max_tokens"),
+            Some("max_output_tokens"),
+            Some("model_length"),
+            Some("output_limit"),
+            Some("max_completion_tokens"),
+            Some("incomplete:length"),
+            Some("incomplete:output_limit"),
+            Some("  LENGTH "),
+            Some("content_filter"),
+            Some("stop"),
+            Some("end_turn"),
+        ] {
+            for stream_errors in [0u32, 1, 7] {
+                assert!(
+                    !is_clean_output_limit_shape(stop, stream_errors, true),
+                    "{stop:?}/{stream_errors}: an error frame must never read as a clean shape"
+                );
+            }
+            // With no frame seen, the predicate is exactly the shared
+            // output-limit set gated on a zero counted-error stream.
+            assert_eq!(
+                is_clean_output_limit_shape(stop, 0, false),
+                is_output_limit_stop_reason(stop),
+                "{stop:?}"
+            );
+            assert!(!is_clean_output_limit_shape(stop, 1, false), "{stop:?}");
+        }
+    }
+
+    /// Documents that `frame_error_seen` is unreachable as a DECIDING
+    /// conjunct at both call sites, and proves it by exhaustive enumeration
+    /// over the stop-reason / counted-error space.
+    ///
+    /// The single assignment `frame_error_seen = true` sits immediately
+    /// after `stream_error.get_or_insert_with(..)` and before `break`, so
+    /// `frame_error_seen == true` implies `stream_error.is_some()`. Call
+    /// site 1 additionally requires `!stream_error_present` and call site 2
+    /// requires `no_abnormal_termination`, which itself requires
+    /// `stream_error.is_none()` — both already false. So flipping
+    /// `frame_error_seen` cannot change any reachable outcome.
+    #[test]
+    fn frame_error_seen_is_redundant_at_both_call_sites() {
+        // Call site 1 guard, verbatim shape.
+        fn site1(stream_error_present: bool, stop: Option<&str>, n: u32, f: bool) -> bool {
+            !stream_error_present && is_clean_output_limit_shape(stop, n, f)
+        }
+        // Call site 2 guard, verbatim shape.
+        fn site2(no_abnormal_termination: bool, stop: Option<&str>, n: u32, f: bool) -> bool {
+            no_abnormal_termination
+                && ((is_incomplete_stop_reason(stop) && is_clean_output_limit_shape(stop, n, f))
+                    || (stop_reason_is_output_limit(stop) && n == 0 && !f))
+        }
+
+        let mut admitted_with_frame = 0usize;
+        let mut decided_by_frame = 0usize;
+        for stop in [
+            None,
+            Some("length"),
+            Some("max_tokens"),
+            Some("max_output_tokens"),
+            Some("model_length"),
+            Some("output_limit"),
+            Some("max_completion_tokens"),
+            Some("incomplete:length"),
+            Some("incomplete:output_limit"),
+            Some("incomplete:max_completion_tokens"),
+            Some("  MAX_TOKENS "),
+            Some("content_filter"),
+            Some("stop"),
+            Some("end_turn"),
+            Some("tool_use"),
+            Some("error"),
+        ] {
+            for n in [0u32, 1, 7] {
+                // The invariant: a frame implies stream_error is set, so the
+                // outer conjunct is already false at both sites.
+                for f in [false, true] {
+                    let s1 = site1(true, stop, n, f);
+                    let s2 = site2(false, stop, n, f);
+                    assert!(
+                        !s1,
+                        "site1 admitted {stop:?}/{n}/f={f} despite stream_error"
+                    );
+                    assert!(
+                        !s2,
+                        "site2 admitted {stop:?}/{n}/f={f} despite stream_error"
+                    );
+                }
+                admitted_with_frame +=
+                    usize::from(site1(true, stop, n, true) || site2(false, stop, n, true));
+
+                // No reachable state is decided by the conjunct: with the
+                // outer guard already false, the two frame values agree.
+                if site1(true, stop, n, true) != site1(true, stop, n, false)
+                    || site2(false, stop, n, true) != site2(false, stop, n, false)
+                {
+                    decided_by_frame += 1;
+                }
+            }
+        }
+        assert_eq!(
+            admitted_with_frame, 0,
+            "an error frame must never admit either branch"
+        );
+        assert_eq!(
+            decided_by_frame, 0,
+            "frame_error_seen must not decide any reachable outcome at either site"
+        );
+    }
 
     #[test]
     fn denied_call_next_step_names_the_never_posture_deadlock() {

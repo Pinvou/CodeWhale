@@ -1057,7 +1057,7 @@ fn default_resolver_yields_real_facts_from_bundled_catalog() {
         .resolve(&req(Some(ProviderKind::Moonshot), Some("kimi-k3")))
         .expect("Moonshot kimi-k3 should resolve from the bundled catalog");
     assert_eq!(kimi_k3.limits().context_tokens, Some(1_048_576));
-    assert_eq!(kimi_k3.limits().output_tokens, Some(131_072));
+    assert_eq!(kimi_k3.limits().output_tokens, Some(1_048_576));
 
     // With the #3085 pricing keystone present on the release branch, the asset's
     // provider-scoped `cost` now projects onto the candidate via

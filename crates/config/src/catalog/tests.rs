@@ -788,7 +788,10 @@ fn bundled_asset_yields_real_chat_offerings_for_key_models() {
         kimi_k3.limit.as_ref().and_then(|l| l.context),
         Some(1_048_576)
     );
-    assert_eq!(kimi_k3.limit.as_ref().and_then(|l| l.output), Some(131_072));
+    assert_eq!(
+        kimi_k3.limit.as_ref().and_then(|l| l.output),
+        Some(1_048_576)
+    );
     let kimi_k3_input_modalities = kimi_k3
         .modalities
         .as_ref()
@@ -802,10 +805,12 @@ fn bundled_asset_yields_real_chat_offerings_for_key_models() {
     for model in ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
         let k31 = find(&rows, "moonshot", model);
         assert_eq!(k31.limit.as_ref().and_then(|l| l.context), Some(1_048_576));
-        // The two direct K3.1 rows carry the documented 1,048,576 K3-series
-        // route output maximum (models-overview K3-series column), not the
-        // 131,072 vendor default generation size. `kimi-k3` above keeps
-        // 131,072, and the membership spellings are not seeded at all.
+        // The two direct K3.1 rows and `kimi-k3` above carry the documented
+        // 1,048,576 K3-series route output maximum (models-overview K3-series
+        // column / K3 quickstart), not the 131,072 vendor default generation
+        // size. The static model row still defaults to 131,072; only the
+        // concrete route fact promotes the ceiling. The membership spellings
+        // are not seeded at all.
         assert_eq!(k31.limit.as_ref().and_then(|l| l.output), Some(1_048_576));
         let modalities = k31
             .modalities
