@@ -1613,14 +1613,12 @@ pub(crate) fn api_url(base_url: &str, path: &str) -> String {
 }
 
 fn responses_api_url(base_url: &str, provider: ApiProvider) -> String {
-    let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
-    // The same canonical URL sets the strict strip, the beta routing, and —
-    // once the stack's doctor layer wires it — the doctor's classifier
-    // (`config::DEEPSEEK_CANONICAL_*`), so the official-deepseek checks
-    // cannot drift from one another as the sets change.
+    // The union predicate covers both canonical sets, so this consumer — the
+    // one that needs "canonical DeepSeek" rather than one half of it — cannot
+    // drift from the strict strip, the beta routing, the doctor's classifier
+    // or `provider_base_url_is_official`, all of which read the same lists.
     let official_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
-        && (crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&normalized.as_str())
-            || crate::config::DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&normalized.as_str()));
+        && crate::config::deepseek_base_url_is_canonical(base_url);
     if official_deepseek {
         format!("{}/responses", unversioned_base_url(base_url))
     } else {
@@ -1669,7 +1667,7 @@ fn chat_completions_url(
     body: &Value,
 ) -> String {
     let uses_deepseek_beta = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
-        && is_official_deepseek_beta_base_url(route_base_url)
+        && crate::config::deepseek_base_url_is_canonical_beta(route_base_url)
         && body_uses_strict_tools(body)
         && path_suffix.is_none();
     let path = if uses_deepseek_beta {
@@ -1678,11 +1676,6 @@ fn chat_completions_url(
         "chat/completions"
     };
     api_url_with_suffix(transport_base_url, path, path_suffix)
-}
-
-fn is_official_deepseek_beta_base_url(base_url: &str) -> bool {
-    let trimmed = base_url.trim_end_matches('/').to_ascii_lowercase();
-    crate::config::DEEPSEEK_CANONICAL_BETA_URLS.contains(&trimmed.as_str())
 }
 
 fn body_uses_strict_tools(body: &Value) -> bool {

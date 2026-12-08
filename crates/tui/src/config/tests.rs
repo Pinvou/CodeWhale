@@ -14135,8 +14135,8 @@ fn official_host_gate_rejects_invisible_characters_and_dot_segments() {
 
 #[test]
 fn deepseek_canonical_url_sets_stay_inside_the_official_host_gate() {
-    // The chat strip and the beta routing read `DEEPSEEK_CANONICAL_*` (the
-    // doctor's classifier joins them once its PR wires it); every canonical
+    // The chat strip, the beta routing and the doctor's classifier all read
+    // `DEEPSEEK_CANONICAL_*`; every canonical
     // URL must keep passing the broader official-host gate
     // (`url_is_official_deepseek_host`)
     // so no surface can recognize an endpoint the gate would reject, and
