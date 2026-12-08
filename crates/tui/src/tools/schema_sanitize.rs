@@ -533,6 +533,12 @@ const STRICT_UNREPRESENTABLE_KEYWORDS: &[&str] = &[
     // undocumented wire behavior. Dangling, sibling-pinned, bare, and
     // plain-name forms now all fail closed.
     "$dynamicRef",
+    // Round 43 (fresh review, live-proven): `schema_ref_keyword` reads only
+    // `$ref`, so the unresolvable-reference walk never resolved a
+    // `$recursiveRef` and a dangling one shipped `strict: true` -- a
+    // silent-400 on every call. Outside the documented subset, so it fails
+    // closed beside its `$dynamicRef` sibling.
+    "$recursiveRef",
 ];
 
 /// The name-map keys whose map values are schemas keyed by NAME. Every
@@ -978,6 +984,27 @@ fn apply_strict_gate_verdict(tool: &mut Tool, entry: &StrictGateMemoEntry, all_s
 /// schema-controlled and must read as data, not prose), individually
 /// truncated, and capped in count — a hostile schema may carry arbitrarily
 /// many long names, and this text ships on every request.
+/// Neutralize a schema-authored name for inclusion in a model-facing note.
+/// Control characters, line/paragraph separators and bidi format characters
+/// become spaces (a name carrying a newline would otherwise split the code
+/// span and forge follow-on sentences), a backtick becomes an apostrophe so it
+/// cannot break out of the span, and the fragment is capped. Every note
+/// builder that interpolates schema-authored names goes through this one
+/// function -- the xAI dead-oneOf note used to carry only the backtick swap.
+fn note_name_fragment(name: &str) -> String {
+    name.chars()
+        .take(STRICT_NOTE_MAX_NAME_CHARS)
+        .map(|c| {
+            if c.is_control() || is_line_or_bidi_separator(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .replace('`', "'")
+}
+
 fn strict_removal_note(removed: &[String], narrowed_maps: usize, widened_consts: usize) -> String {
     // The removal sentence only renders when something was actually
     // removed: a narrowing-only tool (hybrid `additionalProperties` beside
@@ -991,24 +1018,7 @@ fn strict_removal_note(removed: &[String], narrowed_maps: usize, widened_consts:
         let parts: Vec<String> = removed
             .iter()
             .take(shown)
-            .map(|name| {
-                // Control characters are neutralized to spaces alongside the
-                // backtick-to-apostrophe swap: a name carrying a newline
-                // would otherwise split the code span across lines and forge
-                // follow-on sentences inside this note.
-                let truncated: String = name
-                    .chars()
-                    .take(STRICT_NOTE_MAX_NAME_CHARS)
-                    .map(|c| {
-                        if c.is_control() || is_line_or_bidi_separator(c) {
-                            ' '
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                format!("`{}`", truncated.replace('`', "'"))
-            })
+            .map(|name| format!("`{}`", note_name_fragment(name)))
             .collect();
         note.push_str(
             "Strict mode: these optional parameters were removed from the schema and \
@@ -1315,14 +1325,30 @@ fn xai_dead_oneof_note(parameters: &mut Value, demanded: &[String]) -> Option<St
     if dropped.is_empty() {
         return None;
     }
+    // The names are schema-authored and this note is appended to the tool
+    // description the model reads, so they go through the same neutralising
+    // and capping contract the strict lane uses (round 43, fresh review): the
+    // backtick swap alone let a hostile property name carry newlines, bidi
+    // controls or an unbounded run of text straight into the prompt.
+    let shown = dropped.len().min(STRICT_NOTE_MAX_NAMES);
     let names = dropped
         .iter()
-        .map(|name| format!("`{}`", name.replace('`', "'")))
+        .take(shown)
+        .map(|name| format!("`{}`", note_name_fragment(name)))
         .collect::<Vec<_>>()
         .join(", ");
+    let remainder = dropped.len() - shown;
+    let tail = if remainder == 0 {
+        String::new()
+    } else {
+        format!(
+            " (and {remainder} more removed parameter{})",
+            if remainder == 1 { "" } else { "s" }
+        )
+    };
     Some(format!(
         "xAI strict shaping: these optional parameters were removed because their \
-         oneOf alternatives provably overlap (exactly-one admits nothing): {names}."
+         oneOf alternatives provably overlap (exactly-one admits nothing): {names}.{tail}"
     ))
 }
 
@@ -2135,7 +2161,17 @@ fn json_value_is_type(candidate: &Value, expected: &str) -> bool {
         "array" => candidate.is_array(),
         "null" => candidate.is_null(),
         "number" => candidate.is_number(),
-        "integer" => candidate.is_i64() || candidate.is_u64(),
+        // Round 43: a float-SPELLED integral number is an integer under
+        // JSON Schema (zero fractional part), and `1.0` arrives as f64.
+        // Rejecting it narrowed a pinned set that then read as an
+        // exclusion set one arm away.
+        "integer" => {
+            candidate.is_i64()
+                || candidate.is_u64()
+                || candidate
+                    .as_f64()
+                    .is_some_and(|n| n.is_finite() && n.fract() == 0.0)
+        }
         _ => false,
     }
 }
@@ -4841,7 +4877,21 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     ) && matches!(branch_value, Value::Bool(false) | Value::Object(_))
         && !is_empty_container(branch_value)
         && match key {
-            "additionalProperties" | "unevaluatedProperties" => {
+            "additionalProperties" => {
+                obj.contains_key("properties")
+                    || obj.contains_key("patternProperties")
+                    || matches!(obj.get("additionalProperties"), Some(Value::Object(_)))
+            }
+            // Round 43 (fresh review, validator-proven): `unevaluatedProperties`
+            // reads the annotations of EVERY adjacent applicator at this
+            // instance location, not just the same-object feeders. A composition
+            // applicator on the parent contributes its branch properties to the
+            // closure's evaluated set, so the null-collapse promoting a branch's
+            // `unevaluatedProperties: false` to the root re-scoped it around the
+            // root `allOf`'s names and flipped `{"a":1}` from authored-FAIL to
+            // merged-PASS on every provider lane. `additionalProperties` reads
+            // no such annotations and keeps its narrower arm above.
+            "unevaluatedProperties" => {
                 obj.contains_key("properties")
                     || obj.contains_key("patternProperties")
                     // Round 42 (fresh r11 review, validator-proven): a
@@ -4853,17 +4903,30 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
                     // merged-PASS. The bool-false form admits nothing
                     // anyway and stays mergeable.
                     || matches!(obj.get("additionalProperties"), Some(Value::Object(_)))
+                    || obj.contains_key("allOf")
+                    || obj.contains_key("anyOf")
+                    || obj.contains_key("oneOf")
+                    || obj.contains_key("$ref")
+                    || obj.contains_key("if")
+                    || obj.contains_key("dependentSchemas")
             }
             // Round 42 (fresh r11 review, validator-proven): `contains`
             // is the array evaluator whose annotations reach
             // `unevaluatedItems` only at the SAME object — the authored
             // composition (a `contains` beside an allOf-branch closure)
             // is callable by NOTHING, and the co-location shipped
-            // callable.
+            // callable. Round 43 adds the composition applicators, whose
+            // annotations reach `unevaluatedItems` the same way they
+            // reach `unevaluatedProperties`.
             _ => {
                 obj.contains_key("items")
                     || obj.contains_key("prefixItems")
                     || obj.contains_key("contains")
+                    || obj.contains_key("allOf")
+                    || obj.contains_key("anyOf")
+                    || obj.contains_key("oneOf")
+                    || obj.contains_key("$ref")
+                    || obj.contains_key("if")
             }
         };
     if incoming_closure {
@@ -6218,6 +6281,27 @@ fn value_satisfies_string_constraints(
     if value.len() > ENUM_PAIR_MEMBER_BYTES_CAP {
         return false;
     }
+    // Round 43 (fresh review, live-proven): an UNJUDGEABLE pattern is not an
+    // absent one. `compiled_documented_pattern` returns `None` both for a node
+    // carrying no `pattern` and for a node whose pattern it could not turn into
+    // an oracle (a drift screen, an over-cap source, or a drained compile
+    // budget), and this funnel read both as "no string constraint" -- skipping
+    // the check and certifying a value the wire rejects. The live shape:
+    // `{"anyOf":[{"enum":["x"]},{"enum":["y"]}],"pattern":"(?<=a)x"}` shipped
+    // `strict: true` on an empty language, because the pinned side beside the
+    // pattern is not caught by the differing-domain refusal (only one side
+    // carries a domain) so the member scan abstained and reported every member
+    // as clearing. A present-but-unjudged constraint now refuses: the
+    // fail-closed direction every other judge residual in this module takes,
+    // and the only one that can never ship a callable-by-nothing tool.
+    // Cost, accepted deliberately: an `enum`/`const` beside a drift-screened or
+    // lookaround pattern loses strict mode (the tool still ships usable and
+    // non-strict). No narrower rule exists -- the judge cannot tell a
+    // satisfiable member from an unsatisfiable one without the oracle.
+    if obj.contains_key("pattern") && pattern.is_none() {
+        return false;
+    }
+
     // Round 31 (fresh review): the wire matches per UTF-16 code unit and
     // this oracle per Unicode scalar value. A value containing a
     // surrogate pair (an astral character) cannot be judged exactly
@@ -6269,14 +6353,20 @@ fn value_satisfies_documented_format(value: &str, format: &str) -> bool {
                         && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
                 })
         }
+        // Round 43 (fresh review, live-proven): the old check accepted
+        // `01.1.1.1` and a 21-digit octet (`u16::from_str` parses leading
+        // zeros, so `000000000000000000001` read as 1). Both are
+        // non-conforming, so an enum carrying one shipped `strict: true`
+        // on a value set the wire rejects.
         "ipv4" => {
-            let mut octets = value.split('.');
-            octets.by_ref().take(4).count() == 4
-                && octets.next().is_none()
-                && value.split('.').all(|octet| {
+            let octets: Vec<&str> = value.split('.').collect();
+            octets.len() == 4
+                && octets.iter().all(|octet| {
                     !octet.is_empty()
-                        && octet.chars().all(|c| c.is_ascii_digit())
-                        && octet.parse::<u16>().map(|n| n <= 255).unwrap_or(false)
+                        && octet.len() <= 3
+                        && octet.bytes().all(|b| b.is_ascii_digit())
+                        && !(octet.len() > 1 && octet.starts_with('0'))
+                        && octet.parse::<u16>().is_ok_and(|n| n <= 255)
                 })
         }
         // RFC 4291 §2.5.5.2 IPv4-mapped literals (`::ffff:192.168.0.1`)
@@ -6284,11 +6374,50 @@ fn value_satisfies_documented_format(value: &str, format: &str) -> bool {
         // `.` beside the hex/colon alphabet: a conforming member must not
         // read as a false "violates" and fail a satisfiable schema closed
         // for free.
+        // Round 43 (fresh review, live-proven): the bare character-class
+        // test accepted `:::::::`, `:::`, `1:2:3:4:5:6:7:8:9`, `12345::`
+        // and `::ffff:999.999.999.999` -- none of which is an RFC 4291
+        // address. This parses the grammar instead: at most one `::` gap,
+        // 1-4 hex digits per group, an optional trailing dotted quad that
+        // counts as two groups, and eight groups unless the gap is present.
         "ipv6" => {
-            value.contains(':')
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            fn is_hex_group(part: &str) -> bool {
+                !part.is_empty() && part.len() <= 4 && part.chars().all(|c| c.is_ascii_hexdigit())
+            }
+            if value.is_empty() || value.matches("::").count() > 1 {
+                return false;
+            }
+            let (head, tail) = match value.split_once("::") {
+                Some((head, tail)) => (head, Some(tail)),
+                None => (value, None),
+            };
+            let mut groups = 0usize;
+            for side in [Some(head), tail].into_iter().flatten() {
+                for part in side.split(':') {
+                    if part.is_empty() {
+                        // An empty group is only legal as the `::` gap.
+                        if tail.is_none() {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if part.contains('.') {
+                        groups += 2;
+                        if !value_satisfies_documented_format(part, "ipv4") {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if !is_hex_group(part) {
+                        return false;
+                    }
+                    groups += 1;
+                }
+            }
+            match tail {
+                Some(_) => groups < 8,
+                None => groups == 8,
+            }
         }
         "uuid" => {
             let groups: Vec<&str> = value.split('-').collect();
@@ -6827,6 +6956,18 @@ fn value_clears_bounds_with(
     }
     if let Some(multiple) = obj.get("multipleOf").and_then(Value::as_f64) {
         if multiple == 0.0 {
+            return false;
+        }
+        // Round 43 (fresh review, live-proven): a nonzero multiple larger in
+        // magnitude than the member admits only 0 (0 is a multiple of
+        // everything). This is exact, so it decides where the
+        // magnitude-declining arms below abstain -- `{"enum":[6],
+        // "multipleOf":1e300}` used to clear and ship strict on an empty
+        // value set.
+        if let Some(member) = value.as_f64()
+            && member != 0.0
+            && multiple.abs() > member.abs()
+        {
             return false;
         }
         // Divisibility is judged on the normalized integral pair (either
@@ -7471,6 +7612,14 @@ fn pinned_object_value_compatible_with(
         {
             return false;
         }
+        // Round 43 (fresh review, live-proven): the closure binds here too.
+        // A properties-less side carrying `additionalProperties: false`
+        // admits no key at all, so a member carrying one cleared nothing --
+        // the sibling key-set arm at the pair level already draws this line.
+        if other.get("additionalProperties") == Some(&Value::Bool(false)) && !member_obj.is_empty()
+        {
+            return false;
+        }
         return true;
     }
     let Some(other_properties) = other.get("properties").and_then(Value::as_object) else {
@@ -7634,10 +7783,53 @@ fn wrapper_witness(
             Some(None)
         }
     };
-    let side_carries_string_domain = |side: Option<&Value>| -> bool {
-        side.and_then(Value::as_object)
-            .is_some_and(|obj| obj.contains_key("pattern") || obj.contains_key("format"))
-    };
+    // Round 43 (fresh review, live-proven): a domain whose Helly number exceeds
+    // 2 cannot be composed from pairwise verdicts. Finite sets (`enum`/`const`),
+    // a lattice (`multipleOf`) and arbitrary languages (`pattern`/`format`) are
+    // all such: `{integer, 1..=20, 2|x}` beside `3|x` and `5|x` has every pair
+    // overlapping ([10,20], [6,12,18], [15]) and a jointly EMPTY trio
+    // (lcm(2,3,5) = 30 > 20). Numeric bounds are intervals (Helly 2) and stay
+    // safe. The screens below used to read TOP-LEVEL keys only, so a domain one
+    // level down escaped into the pairwise fall-through and certified a
+    // jointly-empty trio under `strict: true`. This walk sees the nested
+    // domains; past its bound the subtree is unseen and the side counts as
+    // carrying one (fail-closed).
+    const DOMAIN_SCAN_DEPTH: usize = 16;
+    fn side_carries_unprovable_domain(side: &Value, depth: usize) -> bool {
+        let Some(obj) = side.as_object() else {
+            return false;
+        };
+        if ["enum", "const", "pattern", "format", "multipleOf"]
+            .iter()
+            .any(|key| obj.contains_key(*key))
+        {
+            return true;
+        }
+        if depth == 0 {
+            return true;
+        }
+        let mut nested: Vec<&Value> = Vec::new();
+        for key in ["properties", "patternProperties", "$defs", "definitions"] {
+            if let Some(map) = obj.get(key).and_then(Value::as_object) {
+                nested.extend(map.values());
+            }
+        }
+        for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            if let Some(branches) = obj.get(key).and_then(Value::as_array) {
+                nested.extend(branches.iter());
+            }
+        }
+        for key in ["items", "additionalProperties", "additionalItems"] {
+            match obj.get(key) {
+                Some(Value::Array(entries)) => nested.extend(entries.iter()),
+                Some(schema) => nested.push(schema),
+                None => {}
+            }
+        }
+        nested
+            .iter()
+            .any(|child| side_carries_unprovable_domain(child, depth - 1))
+    }
     // Round 33 (fresh r6 review): a side's own compiled pattern and its
     // property-pattern map are built ONCE per side — they depend only on
     // the side, not on the member — instead of an O(properties) BTreeMap
@@ -7727,17 +7919,18 @@ fn wrapper_witness(
         if over_cap {
             return false;
         }
-        // No side pins a domain: with two or more pattern/format
-        // constraints riding different sides the string-domain
-        // intersection is unprovable here — fail closed. Otherwise the
-        // pairwise verdicts stand (types and numeric windows already
-        // refuse through them).
-        let string_domains = [Some(alternative), sibling, Some(other)]
+        // No side pins a TOP-LEVEL domain, so the enumeration above cannot
+        // run. With two or more sides carrying a domain this judge cannot
+        // compose pairwise (finite sets, `multipleOf`, `pattern`/`format` --
+        // at ANY depth, see `side_carries_unprovable_domain`), the trio
+        // intersection is exactly what cannot be proven here, and an
+        // unprovable witness is not a satisfiability witness -- fail closed.
+        let unprovable_domains = [Some(alternative), sibling, Some(other)]
             .into_iter()
             .flatten()
-            .filter(|side| side_carries_string_domain(Some(side)))
+            .filter(|side| side_carries_unprovable_domain(side, DOMAIN_SCAN_DEPTH))
             .count();
-        if string_domains >= 2 {
+        if unprovable_domains >= 2 {
             return false;
         }
         schema_pair_satisfiable(alternative, other, root, depth + 1, budget)
@@ -13898,6 +14091,11 @@ mod tests {
             // undocumented by the DeepSeek contract. Both fail closed.
             "$id",
             "$dynamicRef",
+            // Round 43 (fresh review, live-proven): `schema_ref_keyword`
+            // reads only `$ref`, so the unresolvable-reference walk never
+            // resolved a `$recursiveRef` and a dangling one shipped
+            // `strict: true`.
+            "$recursiveRef",
         ];
         assert_eq!(STRICT_UNREPRESENTABLE_KEYWORDS.to_vec(), EXPECTED.to_vec());
     }
@@ -17124,7 +17322,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_keeps_an_enum_beside_an_unjudgeable_pattern() {
+    fn strict_mode_fails_closed_on_an_enum_beside_an_unjudgeable_pattern() {
         // Abstention: the strict documents specify ECMA-262 patterns, and
         // the `regex` crate rejects the lookaround spellings it cannot
         // guarantee. An unjudgeable pattern still ships and binds on the
@@ -17141,10 +17339,10 @@ mod tests {
             }),
         );
         assert!(
-            prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
-            "an unjudgeable pattern must not fail a satisfiable enum closed"
+            !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
+            "round 43: an unjudgeable pattern beside a pinned enum fails closed"
         );
-        assert_eq!(tool.strict, Some(true));
+        assert_eq!(tool.strict, None);
     }
 
     #[test]
@@ -17755,7 +17953,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_judges_a_large_flat_pattern_and_abstains_past_the_source_cap() {
+    fn strict_mode_judges_a_large_flat_pattern_and_fails_closed_past_the_source_cap() {
         // Round-24 REVERSAL of the oversize abstention pin: the source cap
         // was the round-21 compile-cost bound, but compile cost is
         // expansion-driven and the expansion screen (round 23) now carries
@@ -17792,11 +17990,11 @@ mod tests {
             }),
         );
         assert!(
-            prepare_tools_for_strict_mode(std::slice::from_mut(&mut abstained)),
-            "past the source cap the judge abstains and the pattern binds \
-             on the wire"
+            !prepare_tools_for_strict_mode(std::slice::from_mut(&mut abstained)),
+            "round 43: past the source cap the unjudgeable pattern beside a \
+             pinned member fails closed"
         );
-        assert_eq!(abstained.strict, Some(true));
+        assert_eq!(abstained.strict, None);
     }
 
     #[test]
@@ -18311,7 +18509,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_mode_keeps_an_enum_member_the_wire_boundary_would_match() {
+    fn strict_mode_fails_closed_on_an_enum_member_the_wire_boundary_would_match() {
         // Rust's `\b` uses Unicode word characters where ECMA-262 is
         // ASCII-only: judging `\bfoo` against `éfoo` Rust-side reads a
         // violation the wire's own boundary would not, dropping strict
@@ -18326,10 +18524,10 @@ mod tests {
             }),
         );
         assert!(
-            prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
-            "the boundary drift abstains and the member keeps strict mode"
+            !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
+            "round 43: the boundary drift beside a pinned member fails closed"
         );
-        assert_eq!(tool.strict, Some(true));
+        assert_eq!(tool.strict, None);
     }
 
     #[test]
@@ -21937,7 +22135,10 @@ mod kimi_tests {
             );
             assert!(leaked <= 512, "the leak is bounded by the table: {leaked}");
             assert_eq!((all1, strict1), (all2, strict2));
-            assert_eq!(strict1, Some(true));
+            // Round 43: the patterns past the compile budget are unjudgeable,
+            // and beside their pinned members they now fail closed instead of
+            // abstaining into a shipped strict flag.
+            assert_eq!(strict1, None);
         }
     }
 }
@@ -22142,10 +22343,13 @@ mod strict_fixwave_r26 {
                 "required": ["u"],
                 "additionalProperties": false
             });
+            // Round 43: an unjudgeable pattern beside a PINNED member now
+            // fails closed. It used to abstain and ship strict, which let a
+            // jointly-empty language ship callable-by-nothing.
             assert_eq!(
                 strict_verdict(schema),
-                Some(true),
-                "{name}: abstention ships the pattern unjudged"
+                None,
+                "{name}: an unjudgeable pattern beside a pinned member fails closed"
             );
         }
     }
@@ -22361,7 +22565,10 @@ mod strict_fixwave_r27 {
             },
             "required": ["u"]
         }));
-        assert_eq!(abstained, Some(true), "abstention ships the tool strict");
+        assert_eq!(
+            abstained, None,
+            "round 43: an unjudgeable pattern beside a pinned member fails closed"
+        );
         let judged = strict_verdict(json!({
             "type": "object",
             "properties": {
@@ -22804,7 +23011,10 @@ mod strict_fixwave_r28 {
             "properties": {"u": {"type": "string", "enum": ["a\rb"], "pattern": "(?R)^a.b$"}},
             "required": ["u"]
         }));
-        assert_eq!(strict, Some(true), "a screened pattern abstains and ships");
+        assert_eq!(
+            strict, None,
+            "round 43: a screened pattern beside a pinned member fails closed"
+        );
         assert!(has_rust_only_flag_group("(?R)"));
         assert!(has_rust_only_flag_group("(?Ri)"));
         assert!(has_rust_only_flag_group("(?R:x)"));
@@ -22826,9 +23036,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict,
-            Some(true),
-            "a screened stacked quantifier abstains and ships"
+            strict, None,
+            "round 43: a screened stacked quantifier beside a pinned member fails closed"
         );
         assert!(has_stacked_quantifier("a**"));
         assert!(has_stacked_quantifier("a*+"));
@@ -22852,19 +23061,23 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict,
-            Some(true),
-            "a screened set operation abstains and ships"
+            strict, None,
+            "round 43: a screened set operation beside a pinned member fails closed"
         );
         let (_, strict) = verdict(json!({
             "type": "object",
             "properties": {"u": {"type": "string", "enum": ["a"], "pattern": "^[a&&b]$"}},
             "required": ["u"]
         }));
+        // Round 43: this leg used to pin the abstain-and-ship contract (the
+        // Rust intersection is empty where the wire reads literal class bytes,
+        // so the pre-fix judge wrongly failed a satisfiable tool). With the
+        // fail-closed rule the unjudgeable pattern beside its pinned member
+        // refuses instead -- the wire reading is still never judged wrongly,
+        // the tool simply ships non-strict.
         assert_eq!(
-            strict,
-            Some(true),
-            "an empty Rust intersection must not fail the tool"
+            strict, None,
+            "round 43: an unjudgeable set operation beside a pinned member fails closed"
         );
         assert!(has_class_set_operation("[a-z--c]"));
         assert!(has_class_set_operation("[a&&b]"));
@@ -22886,9 +23099,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict,
-            Some(true),
-            "a screened bell escape abstains and ships"
+            strict, None,
+            "round 43: a screened bell escape beside a pinned member fails closed"
         );
         let node = json!({ "pattern": "^\\a$" });
         assert!(compiled_documented_pattern(node.as_object().expect("map")).is_none());
@@ -24208,8 +24420,13 @@ mod strict_fixwave_r31 {
                 "enum": ["zzz"], "pattern": "[ab]\n-z"}},
             "required": ["q"]
         }));
-        assert!(all, "the member is not judged by a wire-SyntaxError source");
-        assert_eq!(strict, Some(true));
+        // Round 43: the unjudgeable pattern beside a pinned member fails
+        // closed instead of abstaining into a shipped strict flag.
+        assert!(
+            !all,
+            "the unjudgeable pattern beside a pinned member fails closed"
+        );
+        assert_eq!(strict, None);
     }
 
     #[test]
@@ -24451,7 +24668,7 @@ mod strict_fixwave_r32 {
     }
 
     #[test]
-    fn screened_drift_patterns_abstain_and_ship_like_the_family() {
+    fn screened_drift_patterns_fail_closed_like_the_family() {
         // The drift-family contract (rounds 26-28 pins): a screened
         // pattern abstains the judge and the tool ships strict with the
         // pattern binding on the wire alone. Pre-fix the judge actively
@@ -24466,8 +24683,12 @@ mod strict_fixwave_r32 {
             },
             "required": ["tag"]
         }));
-        assert!(all, "the screened pattern abstains and ships");
-        assert_eq!(strict, Some(true));
+        // Round 43: the screened pattern beside a pinned member fails closed.
+        assert!(
+            !all,
+            "the screened pattern beside a pinned member fails closed"
+        );
+        assert_eq!(strict, None);
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {
@@ -24475,8 +24696,12 @@ mod strict_fixwave_r32 {
             },
             "required": ["v"]
         }));
-        assert!(all, "the screened pattern abstains and ships");
-        assert_eq!(strict, Some(true));
+        // Round 43: the screened pattern beside a pinned member fails closed.
+        assert!(
+            !all,
+            "the screened pattern beside a pinned member fails closed"
+        );
+        assert_eq!(strict, None);
     }
 
     #[test]
@@ -24764,8 +24989,8 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            all && strict == Some(true),
-            "the screened pattern ships unjudged like the drift family"
+            !all && strict == None,
+            "round 43: the screened pattern beside a pinned member fails closed"
         );
     }
 
@@ -24808,8 +25033,8 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            all && strict == Some(true),
-            "the wire-literal member is satisfiable and must ship strict unjudged"
+            !all && strict == None,
+            "round 43: the unjudgeable pattern beside a pinned member fails closed"
         );
     }
 
@@ -24857,8 +25082,8 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            all && strict == Some(true),
-            "the screened pattern ships unjudged like the drift family"
+            !all && strict == None,
+            "round 43: the screened pattern beside a pinned member fails closed"
         );
     }
 }
@@ -28847,5 +29072,293 @@ mod strict_fixwave_r42 {
             !note.contains("may be provided"),
             "the old verb licensed a call the wire rejects: {note}"
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r43 {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![probe_tool("probe", schema)];
+        prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn wrapper_witness_refuses_a_jointly_empty_multipleof_trio() {
+        // Round 43 (fresh review, live-proven): wrapper_witness composed three
+        // PAIRWISE verdicts into a joint satisfiability claim, and every guard
+        // narrowing that composition read TOP-LEVEL keys only. A multipleOf
+        // domain is a lattice (Helly number 3, unlike the interval bounds the
+        // pairwise reading is sound for), so a trio whose every pair overlaps
+        // can still admit nothing: {1..=20, 2|x} beside 3|x and 5|x shares
+        // 10/20, 6/12/18 and 15 pairwise and needs lcm(2,3,5)=30 > 20 jointly.
+        // The tool shipped strict: true on a schema no instance satisfies.
+        // The nested-domain screen now refuses it; reverting the screen
+        // reddens this pin.
+        let strict = verdict(json!({
+            "type": "object",
+            "properties": {
+                "cfg": {
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "anyOf": [
+                                {"type": "integer", "minimum": 1, "maximum": 20, "multipleOf": 2}
+                            ],
+                            "type": "integer",
+                            "multipleOf": 3
+                        }
+                    },
+                    "required": ["x"],
+                    "additionalProperties": false,
+                    "anyOf": [
+                        {"type": "object",
+                         "properties": {"x": {"type": "integer", "multipleOf": 5}},
+                         "required": ["x"], "additionalProperties": false},
+                        {"type": "object",
+                         "properties": {"x": {"type": "integer", "multipleOf": 7}},
+                         "required": ["x"], "additionalProperties": false}
+                    ]
+                }
+            },
+            "required": ["cfg"],
+            "additionalProperties": false
+        }));
+        assert_ne!(
+            strict,
+            Some(true),
+            "a jointly-empty multipleOf trio must never ship strict"
+        );
+    }
+
+    #[test]
+    fn wrapper_witness_keeps_a_satisfiable_single_multipleof_domain() {
+        // Keep-side for the round-43 screen: one multipleOf domain beside a
+        // bound window is a PAIR, not a trio, so the pairwise reading stays
+        // sound and the tool keeps strict mode. Without this the screen would
+        // be an untested over-refusal.
+        let strict = verdict(json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 1, "maximum": 20, "multipleOf": 2}
+            },
+            "required": ["x"],
+            "additionalProperties": false
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "a satisfiable single-domain window keeps strict"
+        );
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r43_defects {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn strict_of(schema: Value) -> Option<bool> {
+        let mut tools = vec![probe_tool("probe", schema)];
+        prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn a_dangling_recursive_ref_fails_closed() {
+        // Round 43 (fresh review, live-proven): `schema_ref_keyword` reads
+        // only `$ref`, so the unresolvable-reference walk never resolved a
+        // `$recursiveRef` and a dangling one shipped `strict: true` -- a
+        // silent 400 on every call.
+        let strict = strict_of(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "$recursiveRef": "#/$defs/missing"}},
+            "required": ["a"],
+            "additionalProperties": false
+        }));
+        assert_ne!(
+            strict,
+            Some(true),
+            "a dangling $recursiveRef must never ship strict"
+        );
+    }
+
+    #[test]
+    fn a_properties_less_closure_refuses_a_member_carrying_a_key() {
+        // Round 43 (fresh review, live-proven): the properties-less branch
+        // checked `required` but ignored `additionalProperties: false`, so a
+        // member carrying a key the closure forbids cleared.
+        let other = json!({"additionalProperties": false});
+        let patterns = std::collections::BTreeMap::new();
+        assert!(
+            !pinned_object_value_compatible_with(
+                &json!({"a": 1}),
+                other.as_object().unwrap(),
+                &patterns,
+                PINNED_OBJECT_JUDGE_DEPTH,
+            ),
+            "a closure with no properties admits no key"
+        );
+        // Keep-side: the empty member still clears.
+        assert!(
+            pinned_object_value_compatible_with(
+                &json!({}),
+                other.as_object().unwrap(),
+                &patterns,
+                PINNED_OBJECT_JUDGE_DEPTH,
+            ),
+            "the empty object still satisfies a keyless closure"
+        );
+    }
+
+    #[test]
+    fn non_conforming_network_formats_fail_closed() {
+        // Round 43 (fresh review, live-proven): the old judges were bare
+        // character-class tests that accepted `:::::::`, a 21-digit octet
+        // and leading zeros -- so an enum carrying one shipped strict on a
+        // value set the wire rejects.
+        for bad in [
+            ":::::::",
+            "1:2:3:4:5:6:7:8:9",
+            "12345::",
+            "::ffff:999.999.999.999",
+        ] {
+            assert!(
+                !value_satisfies_documented_format(bad, "ipv6"),
+                "not an RFC 4291 address: {bad}"
+            );
+        }
+        for bad in [
+            "01.1.1.1",
+            "000000000000000000001.1.1.1",
+            "1.2.3",
+            "1.2.3.4.5",
+        ] {
+            assert!(
+                !value_satisfies_documented_format(bad, "ipv4"),
+                "not a dotted quad: {bad}"
+            );
+        }
+        // Keep-sides: the conforming spellings still judge.
+        assert!(value_satisfies_documented_format(
+            "::ffff:192.168.0.1",
+            "ipv6"
+        ));
+        assert!(value_satisfies_documented_format("2001:db8::1", "ipv6"));
+        assert!(value_satisfies_documented_format("1:2:3:4:5:6:7:8", "ipv6"));
+        assert!(value_satisfies_documented_format("::", "ipv6"));
+        assert!(value_satisfies_documented_format("192.168.0.1", "ipv4"));
+        assert!(value_satisfies_documented_format("0.0.0.0", "ipv4"));
+    }
+
+    #[test]
+    fn a_member_never_clears_a_multipleof_larger_than_itself() {
+        // Round 43 (fresh review, live-proven): the magnitude-declining arms
+        // abstained, so `{"enum":[6],"multipleOf":1e300}` cleared and shipped
+        // strict on an empty value set. |m| > |v| admits only 0.
+        let obj = json!({"enum": [6], "multipleOf": 1e300});
+        assert!(
+            !value_clears_bounds_with(&json!(6), obj.as_object().unwrap(), None),
+            "6 is not a multiple of 1e300"
+        );
+        // Keep-side: 0 is a multiple of everything.
+        let zero = json!({"enum": [0], "multipleOf": 1e300});
+        assert!(
+            value_clears_bounds_with(&json!(0), zero.as_object().unwrap(), None),
+            "0 remains a multiple"
+        );
+    }
+
+    #[test]
+    fn a_float_spelled_integral_number_is_an_integer() {
+        // Round 43: `1.0` arrives as f64 and is an integer under JSON
+        // Schema; rejecting it narrowed a pinned set one arm away.
+        assert!(json_value_is_type(&json!(1.0), "integer"));
+        assert!(json_value_is_type(&json!(2), "integer"));
+        assert!(!json_value_is_type(&json!(1.5), "integer"));
+        assert!(!json_value_is_type(&json!("1"), "integer"));
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r43_widening {
+    use super::*;
+    use serde_json::json;
+
+    /// The validator-proven round-43 widening shape: the null-collapse
+    /// promotes a branch `unevaluatedProperties: false` to the root, where
+    /// it reads the root `allOf` annotations and admits keys the authored
+    /// branch refused.
+    fn authored() -> Value {
+        json!({
+            "allOf": [{"properties": {"a": {}}}],
+            "anyOf": [{"type": "null"},
+                      {"type": "object", "unevaluatedProperties": false}]
+        })
+    }
+
+    #[test]
+    fn the_collapse_never_widens_an_unevaluated_closure() {
+        let schema = authored();
+        let mut sanitized = schema.clone();
+        sanitize(&mut sanitized);
+        let doc = json!({"a": 1});
+        let before = jsonschema::validator_for(&schema).expect("authored compiles");
+        let after = jsonschema::validator_for(&sanitized).expect("sanitized compiles");
+        assert_eq!(
+            before.is_valid(&doc),
+            after.is_valid(&doc),
+            "sanitize() must not flip the authored verdict: before={} after={}",
+            before.is_valid(&doc),
+            after.is_valid(&doc)
+        );
+    }
+
+    #[test]
+    fn a_closure_beside_no_applicator_still_merges() {
+        // Keep-side: with no adjacent applicator contributing annotations,
+        // the reverse-closure arm has nothing to re-scope and the merge
+        // stays available.
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "anyOf": [{"type": "null"}, {"type": "object"}]
+        });
+        let mut sanitized = schema.clone();
+        sanitize(&mut sanitized);
+        let doc = json!({"a": "x"});
+        let before = jsonschema::validator_for(&schema).expect("authored compiles");
+        let after = jsonschema::validator_for(&sanitized).expect("sanitized compiles");
+        assert_eq!(before.is_valid(&doc), after.is_valid(&doc));
     }
 }
