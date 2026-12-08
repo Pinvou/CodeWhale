@@ -598,6 +598,8 @@ pub struct ToolExecutionState {
     /// with the originating transcript position.
     pub(crate) origin_tool_call_id: Option<String>,
     pub(crate) origin_turn_id: Option<String>,
+    /// Correlation supplied by the embedding host for this exact submission.
+    host_submission_id: Option<Arc<str>>,
     /// Outer process authority cap installed by Fleet/headless dispatch.
     /// `None` for ordinary interactive/root sessions.
     pub(crate) tool_authority: Option<Arc<ToolAuthorityEnvelope>>,
@@ -795,6 +797,7 @@ impl ToolContext {
                 owner_agent_name: None,
                 origin_tool_call_id: None,
                 origin_turn_id: None,
+                host_submission_id: None,
                 tool_authority,
                 trust_mode,
                 workspace_roots: Vec::new(),
@@ -911,6 +914,17 @@ impl ToolContext {
     pub(crate) fn with_origin_turn_id(mut self, turn_id: impl Into<String>) -> Self {
         self.origin_turn_id = Some(turn_id.into());
         self
+    }
+
+    pub(crate) fn with_host_submission_id(mut self, submission_id: Option<&str>) -> Self {
+        self.host_submission_id = submission_id.map(Arc::from);
+        self
+    }
+
+    /// Correlate this tool context to the embedding host's original submission.
+    /// Engine-owned continuations have no host submission identity.
+    pub fn host_submission_id(&self) -> Option<&str> {
+        self.host_submission_id.as_deref()
     }
 
     /// Bind long-running work to the tool call that created it.
@@ -1500,6 +1514,19 @@ pub trait ToolSpec: Send + Sync {
     /// the deprecated spelling.
     fn model_visible(&self) -> bool {
         true
+    }
+
+    /// Return a per-turn decision for discovery, preparation and dispatch.
+    /// The default leaves availability to ordinary registry and host policies.
+    /// A scoped decision is stable for the lifetime of this turn's registry.
+    fn turn_availability(&self, _context: &ToolContext) -> Option<bool> {
+        None
+    }
+
+    /// Reserve this registered host tool's name against plugin replacements.
+    /// Explicit disable policies still apply.
+    fn reserves_host_name(&self) -> bool {
+        false
     }
 
     /// Execute the tool with the given input and context.

@@ -311,6 +311,7 @@ impl Engine {
                 McpAccess::PassiveSnapshot,
                 route_context.clone(),
                 "",
+                None,
             )
             .await;
 

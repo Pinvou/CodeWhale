@@ -6,7 +6,7 @@
 //! - Conversion to API Tool format
 //! - Filtering by capability
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use std::path::{Path, PathBuf};
@@ -37,6 +37,7 @@ const CLASSIC_TRUNCATION_FOOTER: &str =
 /// Registry that holds all available tools.
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn ToolSpec>>,
+    reserved_host_names: HashSet<String>,
     context: ToolContext,
     /// Memoised serialised tool catalog. Rebuilt lazily on first
     /// `to_api_tools` call after a mutation; pinned across reads so the
@@ -51,6 +52,7 @@ impl ToolRegistry {
     pub fn new(context: ToolContext) -> Self {
         Self {
             tools: HashMap::new(),
+            reserved_host_names: HashSet::new(),
             context,
             api_cache: OnceLock::new(),
         }
@@ -59,10 +61,26 @@ impl ToolRegistry {
     /// Register a tool in the registry.
     pub fn register(&mut self, tool: Arc<dyn ToolSpec>) {
         let name = tool.name().to_string();
+        if tool.reserves_host_name() {
+            self.reserved_host_names.insert(name.to_ascii_lowercase());
+            self.tools.retain(|registered, _| {
+                registered == &name || !registered.eq_ignore_ascii_case(&name)
+            });
+        } else if self.has_reserved_host_name(&name) {
+            tracing::warn!("Ignoring replacement for reserved host tool: {name}");
+            return;
+        }
         if self.tools.insert(name.clone(), tool).is_some() {
             tracing::warn!("Overwriting existing tool: {}", name);
         }
         self.invalidate_api_cache();
+    }
+
+    fn has_reserved_host_name(&self, name: &str) -> bool {
+        !self.reserved_host_names.is_empty()
+            && self
+                .reserved_host_names
+                .contains(&name.to_ascii_lowercase())
     }
 
     /// Register multiple tools at once.
@@ -224,6 +242,20 @@ impl ToolRegistry {
         &self.context
     }
 
+    /// Among the tools actually sent to the provider, track only those
+    /// whose availability the host varies by turn.
+    pub(crate) fn active_turn_scoped_names(&self, tools: &[Tool]) -> BTreeSet<String> {
+        tools
+            .iter()
+            .filter_map(|tool| {
+                let registered = self.tools.get(&tool.name)?;
+                registered
+                    .turn_availability(&self.context)
+                    .map(|_| tool.name.clone())
+            })
+            .collect()
+    }
+
     /// Convert all tools to API Tool format for sending to the model.
     ///
     /// Output is sorted by tool name for **prefix-cache stability** (#263).
@@ -261,6 +293,7 @@ impl ToolRegistry {
         tools
             .into_iter()
             .filter(|tool| tool.model_visible())
+            .filter(|tool| tool.turn_availability(&self.context) != Some(false))
             .filter(|tool| {
                 read_only_authority.is_none_or(|authority| {
                     readonly_evidence_tool(tool.as_ref())
@@ -327,7 +360,8 @@ impl ToolRegistry {
             .map(|tool| crate::tool_inspection::RegistryFacts {
                 name: tool.name().to_string(),
                 description: tool.description().to_string(),
-                model_visible: tool.model_visible(),
+                model_visible: tool.model_visible()
+                    && tool.turn_availability(&self.context) != Some(false),
                 capabilities: tool
                     .capabilities()
                     .iter()
@@ -416,13 +450,25 @@ impl ToolRegistry {
         for (tool_name, override_cfg) in overrides {
             match override_cfg {
                 crate::config::ToolOverride::Disabled => {
-                    if self.remove_tool(tool_name) {
+                    let canonical = if self.has_reserved_host_name(tool_name) {
+                        self.tools
+                            .keys()
+                            .find(|registered| registered.eq_ignore_ascii_case(tool_name))
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if self.remove_tool(canonical.as_deref().unwrap_or(tool_name)) {
                         tracing::info!("Tool '{}' disabled via config override", tool_name);
                     } else {
                         tracing::warn!("Cannot disable tool '{}': not registered", tool_name);
                     }
                 }
                 _ => {
+                    if self.has_reserved_host_name(tool_name) {
+                        tracing::warn!("Ignoring override for reserved host tool: {tool_name}");
+                        continue;
+                    }
                     // Script and Command overrides create replacement tools.
                     use crate::tools::plugin::tool_from_override;
                     match tool_from_override(tool_name, override_cfg, plugin_dir) {
@@ -472,6 +518,104 @@ impl ToolRegistry {
                 "Loaded {count} plugin tool(s) from {}",
                 plugin_dir.display()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_scope_tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct FixtureTool {
+        name: &'static str,
+        reserved: bool,
+    }
+
+    #[async_trait]
+    impl ToolSpec for FixtureTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "Fixture for host tool ownership"
+        }
+
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn capabilities(&self) -> Vec<crate::tools::spec::ToolCapability> {
+            vec![crate::tools::spec::ToolCapability::ReadOnly]
+        }
+
+        fn reserves_host_name(&self) -> bool {
+            self.reserved
+        }
+
+        fn turn_availability(&self, context: &ToolContext) -> Option<bool> {
+            self.reserved
+                .then(|| context.host_submission_id() == Some("embedding-turn"))
+        }
+
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(if self.reserved {
+                "host"
+            } else {
+                "replacement"
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn forkguard_host_tool_has_submission_scope_and_reserves_its_name() {
+        for submission in [None, Some("another-turn"), Some("embedding-turn")] {
+            let context = ToolContext::for_empty_registry().with_host_submission_id(submission);
+            let mut registry = ToolRegistry::new(context);
+            registry.register(Arc::new(FixtureTool {
+                name: "HOST_LOOKUP",
+                reserved: false,
+            }));
+            registry.register(Arc::new(FixtureTool {
+                name: "host_lookup",
+                reserved: true,
+            }));
+            registry.register(Arc::new(FixtureTool {
+                name: "host_lookup",
+                reserved: false,
+            }));
+            registry.register(Arc::new(FixtureTool {
+                name: "HOST_LOOKUP",
+                reserved: false,
+            }));
+            assert!(!registry.contains("HOST_LOOKUP"));
+            assert_eq!(
+                registry.to_api_tools().len(),
+                usize::from(submission == Some("embedding-turn"))
+            );
+            let scope_names = registry.active_turn_scoped_names(&registry.to_api_tools());
+            assert_eq!(
+                scope_names.contains("host_lookup"),
+                submission == Some("embedding-turn")
+            );
+            let result = registry
+                .execute_full("host_lookup", serde_json::json!({}))
+                .await;
+            if submission == Some("embedding-turn") {
+                assert_eq!(result.unwrap().content, "host");
+            } else {
+                assert!(result.is_err());
+            }
+            registry.apply_overrides(
+                &[(
+                    "HOST_LOOKUP".to_owned(),
+                    crate::config::ToolOverride::Disabled,
+                )]
+                .into(),
+                Path::new(""),
+            );
+            assert!(registry.to_api_tools().is_empty());
         }
     }
 }
@@ -541,6 +685,11 @@ fn enforce_tool_authority(
     tool: &dyn ToolSpec,
     context: &ToolContext,
 ) -> Result<(), ToolError> {
+    if tool.turn_availability(context) == Some(false) {
+        return Err(ToolError::not_available(format!(
+            "tool '{name}' is not available in this turn"
+        )));
+    }
     let Some(authority) = context.tool_authority.as_ref() else {
         return Ok(());
     };

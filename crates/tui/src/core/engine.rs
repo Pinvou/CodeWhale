@@ -5512,6 +5512,7 @@ impl Engine {
         mcp_access: McpAccess,
         route: TurnRouteContext,
         turn_id: &str,
+        submission_id: Option<&str>,
     ) -> TurnToolBuild {
         // Account-owned Chat is a text-only inference boundary. Do not build
         // native/plugin/dynamic registries, connect or snapshot MCP, capture a
@@ -5542,7 +5543,9 @@ impl Engine {
         let todo_list = self.config.todos.clone();
         let plan_state = self.config.plan_state.clone();
 
-        let tool_context = self.build_tool_context_for_turn(input_policy, &route);
+        let tool_context = self
+            .build_tool_context_for_turn(input_policy, &route)
+            .with_host_submission_id(submission_id);
         // Ensure MCP pool is initialized before building the tool registry,
         // so start_mcp_server can be registered when Feature::Mcp is enabled.
         // A passive snapshot must not create the pool: allocating it is engine
@@ -6440,6 +6443,7 @@ impl Engine {
                     reasoning_effort_auto: self.session.reasoning_effort_auto,
                 },
                 &turn_id_for_mailbox,
+                submission_id.as_deref(),
             )
             .await;
         let tool_catalog_for_event = Some(surface.catalog.clone());

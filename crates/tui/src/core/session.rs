@@ -392,6 +392,8 @@ pub struct Session {
     /// reason while an undeclared mid-loop change is reported as drift and the
     /// pin holds. `None` means "no declared change since the last request".
     pub pending_prefix_change_reason: Option<String>,
+    /// Scoped tool names sent in the previous provider request.
+    pub(super) prefix_turn_scoped_tools: Option<std::collections::BTreeSet<String>>,
     /// Evictions parked by non-search activations (a batch's hydration of
     /// directly-called deferred tools, the turn-entry revalidation) that
     /// have no result payload of their own. The next recorded tool result
@@ -564,6 +566,7 @@ impl Session {
             },
             last_system_prompt_hash: None,
             pending_prefix_change_reason: None,
+            prefix_turn_scoped_tools: None,
             pending_toolbox_eviction_notes: Vec::new(),
             pinned_prompt_context: None,
             context_update_baseline: None,

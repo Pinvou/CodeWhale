@@ -13874,6 +13874,7 @@ async fn measure_production_mode_tool_catalogs() -> serde_json::Value {
                 McpAccess::PassiveSnapshot,
                 route,
                 "",
+                None,
             )
             .await;
         let active = build.surface.active.clone().unwrap_or_default();
@@ -19358,6 +19359,122 @@ async fn sync_session_restores_current_mode() {
     assert_eq!(snapshot.mode, "plan");
 
     run.abort();
+}
+
+#[tokio::test]
+async fn forkguard_host_tool_repins_when_availability_changes_between_requests() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolResult, ToolSpec};
+
+    struct HostLookup;
+
+    #[async_trait::async_trait]
+    impl ToolSpec for HostLookup {
+        fn name(&self) -> &str {
+            "host_lookup"
+        }
+
+        fn description(&self) -> &str {
+            "A read-only embedding fixture"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+
+        fn reserves_host_name(&self) -> bool {
+            true
+        }
+
+        fn turn_availability(&self, context: &ToolContext) -> Option<bool> {
+            Some(context.host_submission_id().is_some())
+        }
+
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("fixture"))
+        }
+    }
+
+    let _env_lock = lock_test_env();
+    let home = tempdir().expect("isolated CodeWhale home");
+    let _home = EnvVarGuard::set("CODEWHALE_HOME", home.path());
+    let workspace = tempdir().expect("workspace");
+    let mut engine_config = deterministic_engine_config(workspace.path());
+    engine_config.features.disable(Feature::Mcp);
+    engine_config
+        .tools_always_load
+        .insert("host_lookup".to_owned());
+    engine_config.extra_tools.0.push(Arc::new(HostLookup));
+    let config = Config::default();
+    let mock = Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn("First response."),
+        canned::simple_text_turn("Second response."),
+        canned::simple_text_turn("Third response."),
+    ]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let (engine, handle) = Engine::new_with_model_client(engine_config, &config, client);
+    let engine_task = tokio::spawn(engine.run());
+    let mut events = handle.rx_event.write().await;
+
+    let mut repins = 0;
+    for submission in [Some("first"), None, Some("third")] {
+        handle
+            .send(external_user_message_op_with_submission(
+                "Use the current session.",
+                AppMode::Agent,
+                &config,
+                submission.map(str::to_owned),
+            ))
+            .await
+            .expect("send hosted turn");
+        tokio::time::timeout(model_turn_event_timeout(), async {
+            loop {
+                match events.recv().await.expect("receive engine event") {
+                    Event::PrefixCacheChange {
+                        changed: true,
+                        tools_changed: true,
+                        last_miss_reason,
+                        ..
+                    } if last_miss_reason == "change:tool_surface" => {
+                        repins += 1;
+                    }
+                    Event::TurnComplete { status, error, .. } => {
+                        assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("hosted turn completed");
+    }
+    let advertised = mock
+        .captured_requests()
+        .iter()
+        .map(|request| {
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.name == "host_lookup"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(advertised, [true, false, true]);
+    assert_eq!(repins, 2);
+
+    drop(events);
+    handle
+        .send(Op::Shutdown)
+        .await
+        .expect("shut down hosted engine");
+    tokio::time::timeout(model_turn_event_timeout(), engine_task)
+        .await
+        .expect("engine shutdown completed")
+        .expect("join engine task");
 }
 
 #[tokio::test]

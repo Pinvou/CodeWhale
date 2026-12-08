@@ -64,7 +64,13 @@ pub(super) fn prepare_tool_call(
     if let Some(registry) = registry
         && let Some(spec) = registry.get(name)
     {
-        let mut call = spec.prepare(input, registry.context())?;
+        let context = registry.context();
+        if spec.turn_availability(context) == Some(false) {
+            return Err(ToolError::not_available(format!(
+                "tool '{name}' is not available in this turn"
+            )));
+        }
+        let mut call = spec.prepare(input, context)?;
         call.resources = registered_resource_claims(name, &call.input, registry.context())?;
         return Ok(PreparedToolPolicy {
             call,
@@ -277,7 +283,14 @@ mod tests {
             vec![ToolCapability::WritesFiles]
         }
 
+        fn turn_availability(&self, context: &ToolContext) -> Option<bool> {
+            context
+                .host_submission_id()
+                .map(|id| id != "unavailable-test-turn")
+        }
+
         fn approval_requirement_for(&self, input: &Value) -> ApprovalRequirement {
+            assert!(input.get("must_not_prepare").is_none());
             if input.get("safe").and_then(Value::as_bool) == Some(true) {
                 ApprovalRequirement::Auto
             } else {
@@ -313,6 +326,26 @@ mod tests {
         let mut registry = ToolRegistry::new(context);
         registry.register(Arc::new(InputDependentTool));
         (root, registry)
+    }
+
+    #[test]
+    fn forkguard_host_tool_blocks_unavailable_calls_before_preparation() {
+        let context = ToolContext::for_empty_registry()
+            .with_host_submission_id(Some("unavailable-test-turn"));
+        let mut registry = ToolRegistry::new(context);
+        registry.register(Arc::new(InputDependentTool));
+        let result = prepare_tool_call(
+            "input_dependent",
+            json!({"must_not_prepare": true}),
+            Some(&registry),
+            false,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not available in this turn")
+        );
     }
 
     #[test]

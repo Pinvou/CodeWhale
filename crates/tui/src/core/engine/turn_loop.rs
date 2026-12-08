@@ -2165,6 +2165,19 @@ impl Engine {
                 strict_tool_mode,
             );
 
+            let scoped_tools = tool_policy
+                .registry
+                .active_turn_scoped_names(active_tools.as_deref().unwrap_or_default());
+            if self
+                .session
+                .prefix_turn_scoped_tools
+                .as_ref()
+                .is_some_and(|previous| previous != &scoped_tools)
+            {
+                self.declare_prefix_change_if_unset("tool_surface");
+            }
+            self.session.prefix_turn_scoped_tools = Some(scoped_tools);
+
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
             let effective_reasoning_effort = resolve_auto_effort(
                 self.session.reasoning_effort.as_deref(),
