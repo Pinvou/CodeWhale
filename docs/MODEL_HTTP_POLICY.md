@@ -50,15 +50,17 @@ one callback per logical request. Callback and host-modified builder failures
 expose only a safe setup stage; a host needing private diagnostics should
 record them inside its callback. They require host configuration correction,
 not credential recovery or automatic provider fallback.
-For the Responses API, an installed host policy can opt into opaque reasoning
-replay through `ModelHttpPolicy::responses_replay_scope`. Return a stable proof
-for the exact route's effective credentials and tenant, including host
-overrides. Both HTTPS transports must authenticate the intended endpoint and
-use this context. It must remain fixed for the lifetime of the client. Change
-the proof when the context changes; a changed proof takes effect in clients
-constructed afterwards, and an existing client keeps the context it was built
-with.
-Unknown or mutable context disables encrypted reasoning capture and replay.
+Replay on eligible HTTPS Responses routes requires the local replay key. If no
+host policy is installed, the client derives the replay scope from its effective
+route and credentials. An installed policy must also return a nonempty, stable
+proof through `ModelHttpPolicy::responses_replay_scope` to enable encrypted
+reasoning capture and replay. The proof must cover the route's effective
+credentials and tenant, including host overrides. Return `None` when the
+context is unknown or can change during the client's lifetime.
+
+Both HTTPS transports must authenticate the intended endpoint and use this
+context. A changed proof takes effect when constructing a new client. An
+existing client keeps the context it was built with.
 CodeWhale stores a keyed proof for each captured item. Requests that replay
 opaque reasoning use the bound endpoint directly. Requests without replayed
 items may follow the normal redirect policy, but a redirected response cannot
