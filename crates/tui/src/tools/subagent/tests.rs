@@ -2500,6 +2500,154 @@ async fn child_strict_lane_gates_on_the_official_route_not_the_raw_flag() {
     }
 }
 
+#[tokio::test]
+async fn child_strict_lane_ships_strict_on_the_official_beta_route() {
+    // Keep side for the pin above. The off-route leg alone cannot go red on a
+    // gate revert: with the round-44 all-or-nothing funnel, a default child
+    // catalog carries the eagerly-active `agent` tool, which
+    // `STRICT_UNUSABLE_TOOLS` name-gates closed, so the funnel restores the
+    // pristine set and clears every flag EVEN IF the route gate let the raw
+    // flag through. This leg therefore scopes the child to an active set with
+    // no name-gated tool and points the config at the canonical DeepSeek beta
+    // endpoint: the only thing that can keep `strict` off the wire now is the
+    // route gate, so a revert to the raw flag reddens this leg.
+    let tmp = tempdir().expect("tempdir");
+    let (client, _calls, bodies) = delayed_chat_client(Duration::ZERO, "done").await;
+    let manager = Arc::new(RwLock::new(SubAgentManager::new(
+        tmp.path().to_path_buf(),
+        2,
+    )));
+    let mut runtime = stub_runtime();
+    runtime.client = client;
+    runtime.manager = manager;
+    runtime.context = ToolContext::new(tmp.path());
+    let config = crate::config::Config {
+        api_key: Some("test-key".to_string()),
+        provider: Some("deepseek".to_string()),
+        base_url: Some("https://api.deepseek.com/beta".to_string()),
+        strict_tool_mode: Some(true),
+        ..crate::config::Config::default()
+    };
+    runtime.api_config = Some(std::sync::Arc::new(config));
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let result = run_subagent(
+        &runtime,
+        "agent_strict_route_keep_probe".to_string(),
+        FleetRole::Worker,
+        "Plan briefly and finish.".to_string(),
+        make_assignment(),
+        Some(
+            ["read", "write", "edit", "bash", "todo_write"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+        false,
+        Instant::now(),
+        1,
+        None,
+        None,
+        input_rx,
+    )
+    .await
+    .expect("tool-carrying sub-agent should complete");
+
+    assert_eq!(result.status, SubAgentStatus::Completed);
+    let bodies = bodies.lock().expect("request body recorder mutex poisoned");
+    let body = bodies.first().expect("one chat request body");
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .expect("the scoped child ships a tool catalog");
+    let read = tools
+        .iter()
+        .map(|tool| {
+            tool.get("function")
+                .expect("chat wire shape carries function tools")
+        })
+        .find(|function| function.get("name") == Some(&json!("read")))
+        .expect("the scoped child keeps the read primitive");
+    assert_eq!(
+        read.get("strict"),
+        Some(&json!(true)),
+        "an official DeepSeek beta route over a shapeable active set must ship strict: {read}"
+    );
+}
+
+#[tokio::test]
+async fn child_strict_lane_stays_off_the_wire_on_a_non_official_route_with_a_shapeable_scope() {
+    // The discriminating twin of the two legs above. The original off-route
+    // leg uses the DEFAULT child scope, whose eager active set carries the
+    // name-gated `agent` tool: under the round-44 all-or-nothing funnel the
+    // pristine set is restored and every flag cleared even when the route gate
+    // lets the raw flag through, so that leg cannot go red on a gate revert.
+    // Scoping the child to a shapeable active set removes the funnel's own
+    // fail-closed from the picture, so `strict` can only stay off the wire
+    // because the route gate vetoed the flag. Reverting
+    // `run_subagent`'s gate back to `runtime.api_config.strict_tool_mode`
+    // ships `strict: true` on this non-official route and reddens this leg.
+    let tmp = tempdir().expect("tempdir");
+    let (client, _calls, bodies) = delayed_chat_client(Duration::ZERO, "done").await;
+    let manager = Arc::new(RwLock::new(SubAgentManager::new(
+        tmp.path().to_path_buf(),
+        2,
+    )));
+    let mut runtime = stub_runtime();
+    runtime.client = client;
+    runtime.manager = manager;
+    runtime.context = ToolContext::new(tmp.path());
+    let config = crate::config::Config {
+        api_key: Some("test-key".to_string()),
+        provider: Some("deepseek".to_string()),
+        base_url: Some("http://127.0.0.1:9/v1".to_string()),
+        strict_tool_mode: Some(true),
+        ..crate::config::Config::default()
+    };
+    runtime.api_config = Some(std::sync::Arc::new(config));
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let result = run_subagent(
+        &runtime,
+        "agent_strict_route_veto_probe".to_string(),
+        FleetRole::Worker,
+        "Plan briefly and finish.".to_string(),
+        make_assignment(),
+        Some(
+            ["read", "write", "edit", "bash", "todo_write"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+        false,
+        Instant::now(),
+        1,
+        None,
+        None,
+        input_rx,
+    )
+    .await
+    .expect("tool-carrying sub-agent should complete");
+
+    assert_eq!(result.status, SubAgentStatus::Completed);
+    let bodies = bodies.lock().expect("request body recorder mutex poisoned");
+    let body = bodies.first().expect("one chat request body");
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .expect("the scoped child ships a tool catalog");
+    for tool in tools {
+        let function = tool
+            .get("function")
+            .expect("chat wire shape carries function tools");
+        assert_eq!(
+            function.get("strict"),
+            None,
+            "the route gate must veto the flag even over a shapeable active set: {function}"
+        );
+    }
+}
+
 async fn transient_header_timeout_then_success_chat_client(
     response_text: &str,
 ) -> (DeepSeekClient, Arc<AtomicUsize>) {
@@ -7887,13 +8035,112 @@ fn small_surface_starts_with_only_pi_head_and_search() {
         .map(str::to_string)
         .collect()
     );
+    // Re-cut to the round-44 ALL-OR-NOTHING contract
+    // (`active_tools_for_request`): this child catalog's eager active set
+    // contains `agent`, which `STRICT_UNUSABLE_TOOLS` name-gates closed, so
+    // the funnel's verdict is always false here and the PRISTINE pre-funnel
+    // set is restored wholesale with every `strict` flag cleared. The pin
+    // asserts exactly that — no flag anywhere, and no schema or description
+    // narrowed by the funnel's reshape — rather than the pre-round-44
+    // per-tool outcome. The keep side (strict still engages when no active
+    // tool is name-gated) is
+    // `small_surface_without_name_gated_tools_still_ships_strict`.
+    let pristine = surface.request_tools(surface.catalog.clone(), false);
+    assert!(
+        surface.active_names.contains("agent"),
+        "the pin's premise: the eager active set carries the name-gated agent tool"
+    );
     let strict = surface.request_tools(surface.catalog.clone(), true);
-    assert_eq!(
-        strict
+    assert_eq!(strict.len(), pristine.len(), "no tool may be dropped");
+    for tool in &strict {
+        assert_eq!(
+            tool.strict, None,
+            "one unshapeable active tool costs the whole catalog strict mode: {}",
+            tool.name
+        );
+        let authored = pristine
             .iter()
-            .find(|tool| tool.name == "read")
-            .and_then(|tool| tool.strict),
-        Some(true)
+            .find(|candidate| candidate.name == tool.name)
+            .expect("the strict request restores the same tool set");
+        assert_eq!(
+            tool.input_schema, authored.input_schema,
+            "the pristine schema must be restored, not the funnel's reshape: {}",
+            tool.name
+        );
+        assert_eq!(
+            tool.description, authored.description,
+            "the funnel's removal note must not survive the wholesale restore: {}",
+            tool.name
+        );
+    }
+}
+
+#[test]
+fn small_surface_without_name_gated_tools_still_ships_strict() {
+    // Keep side for the re-cut above: all-or-nothing must not cost a clean
+    // catalog its strict mode. The explicit scope drops every name-gated tool
+    // (`agent`, `Web`, `update_goal`, `send_later`, `agents/message`,
+    // `agents/followup`), so the funnel can answer true and the child surface
+    // must ship the reshaped schemas under `strict: true` with the removal
+    // note that tells the model what the narrowing took away.
+    let scope: Vec<String> = ["read", "write", "edit", "bash", "todo_write"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mut runtime =
+        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
+    runtime.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Builder);
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        FleetRole::Builder,
+        Some(scope),
+        crate::tools::todo::new_shared_todo_list(),
+        crate::tools::plan::new_shared_plan_state(),
+    );
+    let catalog = registry.deferred_catalog_for_model(&FleetRole::Builder);
+    let mut surface = SubAgentToolSurface::new(catalog, &[]);
+    let strict = surface.request_tools(surface.catalog.clone(), true);
+
+    for gated in [
+        "agent",
+        "Web",
+        "update_goal",
+        "send_later",
+        "agents/message",
+        "agents/followup",
+    ] {
+        assert!(
+            !surface.active_names.contains(gated),
+            "the keep side must not carry a name-gated tool into the funnel: {gated}"
+        );
+    }
+
+    let read = strict
+        .iter()
+        .find(|tool| tool.name == "read")
+        .expect("the scoped catalog keeps the read primitive");
+    assert_eq!(
+        read.strict,
+        Some(true),
+        "an active set with no name-gated tool keeps strict mode"
+    );
+    assert!(
+        read.input_schema["properties"].get("limit").is_none(),
+        "the optional-removal pass must narrow the strict schema: {}",
+        read.input_schema
+    );
+    assert_eq!(
+        read.input_schema["additionalProperties"],
+        json!(false),
+        "strict shaping forces additionalProperties: false: {}",
+        read.input_schema
+    );
+    assert!(
+        read.description.contains("must not be sent")
+            && read.description.contains("`limit`")
+            && read.description.contains("`offset`"),
+        "the removal note must name the parameters strict mode took away: {}",
+        read.description
     );
 }
 
