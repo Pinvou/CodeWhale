@@ -4825,6 +4825,41 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     if closure_escape && obj.get(key) != Some(branch_value) {
         return true;
     }
+    // Round 45 (fresh review, live-proven): a collapse that merges a
+    // `properties`/`patternProperties` map into a node carrying `required`
+    // but declaring NO properties map of its own re-scopes the prune's
+    // resolution universe mid-pass.
+    //
+    // `declared_properties` is captured AFTER the collapse — deliberately, per
+    // the comment at the call site: a merged arm's map counts as the schema's
+    // own declaration. But `required` resolves against THIS node's map when
+    // it declares one and against the ENCLOSING scope when it does not, so
+    // introducing a map flips which universe the parent's own `required`
+    // resolves against — and the very next statement prunes names that were
+    // in scope. `required` needs no declaration to be meaningful, so
+    // dropping the name is a silent widening.
+    //
+    // Live witnesses (authored FAILs `{}`, shipped PASSes it, no note):
+    //   nullable collapse: `{"properties":{"a":...},"allOf":[{"required":["a"],
+    //     "anyOf":[{"type":"null"},{"type":"object","properties":{"b":{}}}]}, ...]}`
+    //     -> `required:["a"]` gone entirely
+    //   single-element collapse, NON-IDEMPOTENT across the two passes the
+    //     module documents: `allOf:[{"required":["a"],"allOf":[{"properties":{}}]}]`
+    //     pass 1 keeps `required`, pass 2 prunes it because the merged map is
+    //     EMPTY and the `local_properties` arm (which requires a non-empty
+    //     map) falls through to the authored-declaration arm.
+    //
+    // Both collapses now refuse this shape: the authored union ships, the
+    // prune's universe is unchanged, and the widening is gone. Availability
+    // cost only — an over-collision keeps the authored union, never widens.
+    if matches!(key, "properties" | "patternProperties")
+        && !obj.contains_key("properties")
+        && !obj.contains_key("patternProperties")
+        && obj.contains_key("required")
+        && obj.get(key) != Some(branch_value)
+    {
+        return true;
+    }
     // Round 40 (fresh r9 review, live-proven): the same-object PAIRING
     // keywords. A keyword that only means something beside its partner
     // re-scopes both halves when one merges into a node already carrying
@@ -9556,30 +9591,86 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                         None => {}
                     }
                 }
-                // Round 45 (fresh review, live-proven): an UNSOUND scan on a
-                // BOUNDED joint window must not certify the pair. `multipleOf`
-                // is a lattice, not an interval, so the bounds-only crossing
-                // arms below cannot see the emptiness the lattice causes —
-                // and they are exactly what control reaches when the scan is
-                // skipped. Live witnesses (each shipped `strict: true` on a
-                // language admitting nothing):
-                //   [1,1.4] with multipleOf 0.5 vs 0.3  -> no common multiple
-                //   [1,1.2] with multipleOf 0.7          -> no multiple at all
-                //   [1,2]   with multipleOf 0.7 vs 3     -> no multiple of 3
-                //   the exclusive-bound spelling of the first
-                // The old comment called this an abstention, but the
-                // abstention direction was CERTIFY SATISFIABLE — the one
-                // direction that ships a callable-by-nothing tool. A bounded
-                // window with a multipleOf in play and no sound scan is
-                // undecidable here, so it takes the module's unjudgeable
-                // direction and refuses.
+                // Round 45 (fresh review, live-proven): an unsound integer
+                // scan must not silently fall through to the bounds-only
+                // crossing arms below. `multipleOf` is a lattice, not an
+                // interval, so bounds alone cannot see the emptiness the
+                // lattice causes — and the arms are exactly what control
+                // reaches when the scan is skipped. Live witnesses that
+                // shipped `strict: true` on a language admitting nothing:
+                //   [1,1.2] with multipleOf 0.7        -> no multiple at all
+                //   [1,2]   with multipleOf 3          -> no multiple of 3
+                //   [1,1.4] with multipleOf 0.5 vs 0.3 -> no COMMON multiple
+                //   the exclusive-bound spelling of the last
                 //
-                // Unbounded windows are untouched: a positive finite
-                // `multipleOf` has infinitely many multiples inside any
-                // half-open window, so a witness always exists there and no
-                // refusal is warranted.
+                // A blanket refusal is WRONG here: round 41 deliberately
+                // restored availability for a real-valued window the
+                // integer-point scan emptied (`[1, 2] x 0.01` admits 1.28
+                // exactly), and that pin must keep passing. So this decides
+                // the fractional lattice directly instead of refusing:
+                //
+                //  * per multiple — a witness must be a multiple of EVERY
+                //    side's `multipleOf`, so if any single m admits no
+                //    multiple inside the tightened window the pair is empty;
+                //  * jointly — the common multiples of m1 and m2 form the
+                //    lattice `lcm(m1, m2) * Z`, so when that step exceeds
+                //    the window width at most one candidate exists, and it
+                //    is checked directly.
+                //
+                // Both read with a conservative margin: a candidate is only
+                // declared absent when it clears the window by more than the
+                // float tolerance, so a genuinely satisfiable pair is never
+                // emptied by rounding. Borderline lattices keep abstaining —
+                // the disclosed residual.
                 if !integer_scan_sound {
-                    return true;
+                    let lower_f = lower as f64;
+                    let upper_f = upper as f64;
+                    let span = upper_f - lower_f;
+                    let tolerance = (span.abs() + 1.0) * 1e-9;
+                    let admits = |step: f64| -> bool {
+                        if !step.is_finite() || step <= 0.0 {
+                            return true; // undecidable step: abstain
+                        }
+                        let first = (lower_f / step - 1e-9).ceil();
+                        if !first.is_finite() {
+                            return true;
+                        }
+                        let candidate = first * step;
+                        candidate <= upper_f + tolerance
+                    };
+                    if multiples.iter().any(|step| !admits(*step)) {
+                        return true;
+                    }
+                    if multiples.len() >= 2 {
+                        let mut step = multiples[0];
+                        for other in &multiples[1..] {
+                            let product = step * other;
+                            if !product.is_finite() {
+                                step = f64::NAN;
+                                break;
+                            }
+                            // gcd by the Euclidean iteration; abstain on a
+                            // non-converging or degenerate read.
+                            let (mut x, mut y) = (step.abs(), other.abs());
+                            let mut guard = 0u32;
+                            while y > 1e-12 && guard < 64 {
+                                let next = x - (x / y).floor() * y;
+                                x = y;
+                                y = next;
+                                guard += 1;
+                            }
+                            step = if x > 1e-12 { product / x } else { f64::NAN };
+                        }
+                        if step.is_finite() && step > span + tolerance && !admits(step) {
+                            return true;
+                        }
+                    }
+                    // The lattice scan decided the window admits a common
+                    // multiple, so the end-of-function guard must not treat
+                    // this pair as undecidable. This is what keeps the round
+                    // 41 availability pin (`[1, 2] x 0.01` admits 1.28)
+                    // passing while the empty lattices above refuse.
+                    sound_scan_admitted = true;
                 }
             }
             // The tightened joint window is empty (or the span was
@@ -30246,18 +30337,18 @@ mod strict_fixwave_r45_multiples {
     }
 
     #[test]
-    fn a_satisfiable_fractional_multiple_of_pair_still_refuses_rather_than_guessing() {
-        // The same arm refuses a genuinely satisfiable fractional pair —
-        // the disclosed availability cost. The judge cannot decide a
-        // real-valued lattice exactly here, and certifying is the one
-        // direction that ships a callable-by-nothing tool.
+    fn a_satisfiable_fractional_multiple_of_pair_keeps_strict() {
+        // The lattice scan DECIDES this one: 1.0 is a common multiple of
+        // 0.5 and 0.1 inside [1, 2], so the pair is satisfiable and keeps
+        // strict. A blanket refusal here would have regressed the round 41
+        // availability pin.
         let (all, strict) = verdict(joint_pair(
             json!({"type":"number","minimum":1,"maximum":2,"multipleOf":0.5}),
             json!({"type":"number","minimum":1,"maximum":2,"multipleOf":0.1}),
         ));
         assert!(
-            !all && strict.is_none(),
-            "an undecidable fractional lattice refuses"
+            all && strict == Some(true),
+            "a decidably satisfiable fractional pair keeps strict"
         );
     }
 
@@ -30287,6 +30378,111 @@ mod strict_fixwave_r45_multiples {
         assert!(
             all && strict == Some(true),
             "an unbounded window with a multipleOf keeps strict"
+        );
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r45_prune_scope {
+    use super::*;
+    use serde_json::json;
+
+    /// The generic `sanitize` walk, which runs on every provider lane.
+    fn sanitize_once(mut schema: Value) -> Value {
+        sanitize(&mut schema);
+        schema
+    }
+
+    #[test]
+    fn a_merged_properties_map_does_not_rescope_the_parents_required() {
+        // Round 45 (fresh review, live-proven): the nullable collapse merged
+        // a branch `properties` map into a node carrying `required` and no
+        // map of its own; `declared_properties` is captured AFTER the
+        // collapse, so the parent's own `required` then resolved against the
+        // merged map and the prune deleted a name that was in scope.
+        let authored = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "allOf": [
+                {
+                    "required": ["a"],
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "object", "properties": {"b": {}}}
+                    ]
+                },
+                {"type": "object"}
+            ]
+        });
+        let shipped = sanitize_once(authored.clone());
+        let kept = shipped["allOf"]
+            .as_array()
+            .and_then(|branches| branches.first())
+            .and_then(|branch| branch.get("required"));
+        assert!(
+            kept.is_some_and(|required| required == &json!(["a"])),
+            "the parent's own required must survive the merge: {shipped}"
+        );
+    }
+
+    #[test]
+    fn the_single_element_collapse_stays_idempotent_across_two_passes() {
+        // Round 45 (fresh review, live-proven): the module documents that
+        // schemas are sanitized more than once (registry + lane). An EMPTY
+        // merged map fell through the `local_properties` arm (which requires
+        // a non-empty map) into the authored-declaration arm, so pass 2
+        // pruned `required` that pass 1 kept.
+        let authored = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "allOf": [
+                {"required": ["a"], "allOf": [{"properties": {}}]}
+            ]
+        });
+        let pass1 = sanitize_once(authored.clone());
+        let pass2 = sanitize_once(pass1.clone());
+        for (label, shipped) in [("pass1", &pass1), ("pass2", &pass2)] {
+            let kept = shipped["allOf"]
+                .as_array()
+                .and_then(|branches| branches.first())
+                .and_then(|branch| branch.get("required"));
+            assert!(
+                kept.is_some_and(|required| required == &json!(["a"])),
+                "{label} must keep the required: {shipped}"
+            );
+        }
+        assert_eq!(
+            pass1, pass2,
+            "sanitize must be idempotent across the two documented passes"
+        );
+    }
+
+    #[test]
+    fn a_parent_that_declares_its_own_properties_still_merges() {
+        // Keep side: the guard only fires when the parent declares NO
+        // properties map of its own. A parent that already declares one
+        // keeps the existing collision rules.
+        let authored = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "allOf": [
+                {
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"],
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "object", "properties": {"b": {}}}
+                    ]
+                }
+            ]
+        });
+        let shipped = sanitize_once(authored);
+        // The declaring branch flattens into the parent; the name it
+        // requires is declared by that same parent, so it survives.
+        assert!(
+            shipped
+                .get("required")
+                .is_some_and(|required| required == &json!(["a"])),
+            "a declaring parent keeps its required: {shipped}"
         );
     }
 }
