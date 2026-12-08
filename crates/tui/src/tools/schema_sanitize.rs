@@ -602,6 +602,21 @@ const STRICT_PAIR_JUDGE_CALL_BUDGET: usize = 1024;
 /// compile-pool notes on `prepare_tools_for_strict_mode`.)
 const STRICT_ANYOF_VALUE_CHASE_BUDGET: usize = 4096;
 
+/// Round 46 (fresh review, MEASURED): the coverage arm's per-branch pin
+/// chase (`node_pins_cover_branch`) enumerates the union node's `enum`
+/// members through the value funnel once per branch and charges NONE of
+/// it to the pair budget. Measured at head: a union node with one property,
+/// 512 branches (the branch cap) and a 409-member `enum` (the 4096-byte
+/// enum judge cap) pays 209,408 regex `is_match` judgments, 418,816
+/// `value_clears_bounds_with` calls and 211,456 `compiled_documented_pattern`
+/// calls while consuming only 512 of the 1024 pair-judge calls — ~750 ms
+/// per tool, linear in the catalog's distinct tool count (8 distinct tools
+/// measured 6.09 s). This budget bounds the uncharged half; it is refilled
+/// per tool beside the pair and chase pools, and exhaustion fails closed
+/// (the arm certifies no coverage, so the union ships non-strict — the
+/// availability-only direction every other judge cap here draws).
+const STRICT_COVERAGE_PIN_CHASE_BUDGET: usize = 4096;
+
 /// The literal-keyword keys whose values are DATA (enum members, defaults,
 /// examples), not schemas. Shared by every walker alongside
 /// [`STRICT_NAME_MAP_KEYS`] for the same drift reasons, and pinned the
@@ -678,6 +693,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         PATTERN_COMPILES_THIS_TOOL.with(|counter| counter.set(0));
         PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.set(STRICT_PAIR_JUDGE_CALL_BUDGET));
         ANYOF_VALUE_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_ANYOF_VALUE_CHASE_BUDGET));
+        COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_COVERAGE_PIN_CHASE_BUDGET));
         // Round 33 (fresh r6 review): the turn loop re-runs this funnel
         // EVERY STEP over an immutable catalog (the prefix-stability
         // contract beside the call site pins tool immutability within a
@@ -853,6 +869,7 @@ fn strict_gate_budgets_drained() -> bool {
     PATTERN_COMPILES_THIS_TOOL.with(|counter| counter.get()) >= STRICT_PATTERN_COMPILE_BUDGET
         || PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.get()) == 0
         || ANYOF_VALUE_CHASE_CALLS_LEFT.with(|cell| cell.get()) == 0
+        || COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.get()) == 0
 }
 
 /// Round 33 (fresh r6 review): one memoized gate verdict — a pure
@@ -5375,11 +5392,13 @@ fn value_satisfies_declared_type(value: &Value, schema_type: &str) -> bool {
 // wholesale-clear shape. (1) The hit path looks the pattern up by
 // borrowed `&str` and leaks nothing — the old key-before-lookup shape
 // leaked its source on every call, hits included (+59 MB measured over
-// 20,000 pure-hit calls). (2) The table never clears: past 512 entries it
-// stops CACHING instead of evicting, so the cached half keeps hitting and
-// the leak is bounded by the table it serves (512 keys), while a rotation
-// of >512 distinct patterns cannot thrash the hot half the way the
-// clear-on-lookup shape did (measured 1.63 s per request, recurring).
+// 20,000 pure-hit calls). (2) The table never clears: it evicts oldest-first
+// against an entry bound and a byte budget (round 45), so a rotation of
+// distinct patterns cannot thrash the hot half the way the clear-on-lookup
+// shape did (measured 1.63 s per request, recurring). Round 46 raised the
+// entry bound and made the table OWN its keys: FIFO over a working set
+// larger than the bound is a 100 % miss rate, so the bound must sit above
+// any working set the byte budget holds, and eviction must free the key.
 // (3) A per-tool compile budget (round 29) bounds even that tail: past
 // `STRICT_PATTERN_COMPILE_BUDGET` compiles within one tool the judge
 // abstains compatible-by-default — the pattern still ships and binds on
@@ -5387,13 +5406,13 @@ fn value_satisfies_declared_type(value: &Value, schema_type: &str) -> bool {
 // request preparation pay seconds per call forever.
 thread_local! {
     static COMPILED_PATTERNS: std::cell::RefCell<
-        std::collections::HashMap<&'static str, Option<regex::Regex>>,
+        std::collections::HashMap<std::sync::Arc<str>, Option<regex::Regex>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
     /// Round 45: insertion order plus the running byte cost, so the table
     /// can evict FIFO against a real budget. The old 512-entry bound counted
     /// ENTRIES only and never accounted for the automata themselves.
     static COMPILED_PATTERN_ORDER: std::cell::RefCell<
-        std::collections::VecDeque<(&'static str, usize)>,
+        std::collections::VecDeque<(std::sync::Arc<str>, usize)>,
     > = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     static COMPILED_PATTERN_COST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATTERN_COMPILES_THIS_TOOL: std::cell::Cell<usize> =
@@ -5402,8 +5421,14 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     static ANYOF_VALUE_CHASE_CALLS_LEFT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    static COVERAGE_PIN_CHASE_CALLS_LEFT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(STRICT_COVERAGE_PIN_CHASE_BUDGET) };
+    /// Round 46: LIVE cached keys, not leaked ones. The table owns its
+    /// keys now (`Arc<str>`), so an eviction frees the allocation and this
+    /// counter tracks the entries the table actually holds — the bound the
+    /// round-22 pins assert.
     #[cfg(test)]
-    static PATTERN_LEAKED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PATTERN_CACHED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Compiles one tool's preparation may pay before the pattern judge
@@ -5506,12 +5531,12 @@ fn pair_budget_give_back(unconsumed: usize) {
 }
 
 /// Test-only observability for the memo's discipline: (compiles paid in
-/// the current request, keys leaked for the table so far on this thread).
+/// the current request, keys the table holds on this thread).
 #[cfg(test)]
 fn pattern_compile_counters_for_test() -> (usize, usize) {
-    let leaked = PATTERN_LEAKED_KEYS.with(|counter| counter.get());
+    let cached = PATTERN_CACHED_KEYS.with(|counter| counter.get());
     let compiles = PATTERN_COMPILES_THIS_TOOL.with(|counter| counter.get());
-    (compiles, leaked)
+    (compiles, cached)
 }
 
 /// Test-only observability for the shared pair-judge budget: calls left in
@@ -5575,17 +5600,16 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
             PatternCompileOutcome::Final(compiled) => compiled,
             PatternCompileOutcome::BudgetExhausted => return None,
         };
-        // Only a cacheable miss leaks its key: a source over the compile
-        // cap can never compile, so caching it would grow the table — and
-        // the leak — with no judging benefit, and a table at its bound
-        // inserts nothing rather than evicting a hot entry. The leak
-        // bound tracks the source cap on the KEYS alone (512 x 16 KB ≈
-        // 8 MB): the cached automata themselves are the unaccounted part,
-        // the table is per-THREAD (each worker thread accrues its own),
-        // and the leaked keys live for the thread's lifetime — bounded,
-        // but per thread, not "8 MB once per process" (round 25 wording;
-        // round 24 raised the cap with the screen carrying the cost
-        // bound).
+        // Only a cacheable miss takes a key: a source over the compile
+        // cap can never compile, so caching it would grow the table with
+        // no judging benefit. The table is per-THREAD (each worker thread
+        // accrues its own). Round 46: the pre-r46 shape leaked the key
+        // (`String::leak`) and evicted only the map entry, so the "512 x
+        // 16 KB ~= 8 MB" key bound this comment used to claim was gone —
+        // every eviction cycle stranded the allocation for the thread's
+        // lifetime (measured +601 keys per warm preparation on a 300-tool
+        // catalog). The table owns its key now, so eviction frees it and
+        // the live key total is bounded by the entry cap.
         // Round 45 (fresh review, MEASURED): the 512-entry bound counted
         // ENTRIES and never accounted for the cached automata. A 17-byte
         // `(a{1,100}){1,100}` passes every screen (product exactly at the
@@ -5593,23 +5617,28 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
         // distinct variants measured 523 MB RSS pinned per thread for the
         // thread's lifetime — from a hostile third-party MCP catalog.
         //
-        // The entry cap stays (it bounds the leaked KEYS) and a byte budget
-        // joins it, evicting FIFO so a hot table stays useful instead of
-        // silently refusing every insert past the bound. The expansion
-        // product drives NFA size, so it is the cost basis.
+        // A byte budget joins the entry cap, evicting FIFO so a hot table
+        // stays useful instead of silently refusing every insert past the
+        // bound. The expansion product drives NFA size, so it is the cost
+        // basis.
         let cost = pattern_cache_cost_bytes(
             pattern.len(),
             LAST_PATTERN_EXPANSION.with(|cell| cell.get()),
         );
         if cost <= PATTERN_CACHE_BYTES_BUDGET {
-            let key: &'static str = String::leak(pattern.to_string());
+            // Round 46: the table OWNS its key. The pre-r46 shape leaked
+            // (`String::leak`) and evicted only the map entry, so every
+            // eviction cycle stranded the allocation for the thread's
+            // lifetime — measured +601 keys per warm preparation on a
+            // 300-tool catalog, unbounded across a hostile rotation.
+            let key: std::sync::Arc<str> = std::sync::Arc::from(pattern);
             #[cfg(test)]
-            PATTERN_LEAKED_KEYS.with(|counter| counter.set(counter.get() + 1));
-            cache.insert(key, compiled.clone());
+            PATTERN_CACHED_KEYS.with(|counter| counter.set(counter.get() + 1));
+            cache.insert(key.clone(), compiled.clone());
             COMPILED_PATTERN_ORDER.with(|order| order.borrow_mut().push_back((key, cost)));
             COMPILED_PATTERN_COST.with(|total| total.set(total.get().saturating_add(cost)));
             // Evict oldest-first until both bounds hold.
-            while cache.len() > 512
+            while cache.len() > PATTERN_CACHE_MAX_ENTRIES
                 || COMPILED_PATTERN_COST.with(|total| total.get()) > PATTERN_CACHE_BYTES_BUDGET
             {
                 let Some((oldest, oldest_cost)) =
@@ -5617,7 +5646,9 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
                 else {
                     break;
                 };
-                cache.remove(oldest);
+                cache.remove(&oldest);
+                #[cfg(test)]
+                PATTERN_CACHED_KEYS.with(|counter| counter.set(counter.get().saturating_sub(1)));
                 COMPILED_PATTERN_COST
                     .with(|total| total.set(total.get().saturating_sub(oldest_cost)));
             }
@@ -5628,7 +5659,7 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
 
 // The bounded-repeat expansion product the screen last computed, read by
 // the memo as its cost basis. Round 45 (fresh review, measured): the
-// 512-entry bound counted ENTRIES, and the cached automata themselves were
+// entry bound counted ENTRIES, and the cached automata themselves were
 // never accounted for — `(a{1,100}){1,100}` passes every screen (product
 // exactly 10,000) and yields a ~1 MB compiled `Regex`, so 512 distinct
 // variants measured 523 MB RSS pinned per thread for the thread's
@@ -5650,6 +5681,20 @@ fn pattern_cache_cost_bytes(pattern_len: usize, expansion: u64) -> usize {
 /// leak to a fixed ceiling regardless of how many distinct heavy patterns
 /// a hostile tool catalog rotates through.
 const PATTERN_CACHE_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Round 46 (fresh review, measured): the entry bound, named and raised.
+/// The 512 it replaces was the leaked-KEY bound from before the automata
+/// were priced; `PATTERN_CACHE_BYTES_BUDGET` now bounds both (the cost
+/// basis already includes `pattern.len()`), so the entry cap only ever
+/// forced a FIFO rotation through a working set that fits comfortably.
+/// Measured: a 300-tool catalog carrying 601 distinct cheap patterns
+/// (~100 bytes of cost each, ~60 KB total) re-compiled all 601 on EVERY
+/// preparation at 512 entries — 190 ms per call, recurring — and 59 ms
+/// with the table allowed to hold them, with no new inserts. Cheap
+/// patterns are the common case and the byte budget still caps the
+/// automata: the 400-distinct-heavy-pattern rotation measured identically
+/// at 33 entries / 33 MB under both bounds.
+const PATTERN_CACHE_MAX_ENTRIES: usize = 4096;
 
 /// The uncached compile body of [`compiled_documented_pattern`].
 enum PatternCompileOutcome {
@@ -7320,6 +7365,30 @@ fn branch_properties_value_compatible(
     })
 }
 
+/// Test-only observability for the coverage arm's pin-chase pool: member
+/// judgments left in the current preparation after the last
+/// [`prepare_tools_for_strict_mode`] entry (the round-46 pins read it; a
+/// regression that stops charging leaves the cell untouched and the pins
+/// red).
+#[cfg(test)]
+fn coverage_pin_chase_remaining_for_test() -> usize {
+    COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.get())
+}
+
+/// Round 46: charge ONE member judgment of the coverage arm's pin chase
+/// to the per-tool pool. `false` means the pool is spent; the caller reads
+/// that as "this member does not clear", so the scan fails closed.
+fn coverage_pin_chase_charge() -> bool {
+    COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| {
+        let left = cell.get();
+        if left == 0 {
+            return false;
+        }
+        cell.set(left - 1);
+        true
+    })
+}
+
 /// Whether the union node's own value pins (an `enum`, else a `const`)
 /// keep this branch reachable. An instance satisfies a union node through
 /// a branch only if it carries one of the node's pinned values AND that
@@ -7446,15 +7515,21 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
     // judge, not a proven live 400; it is closed here because the arm's
     // own contract is what makes shipping `strict: true` safe.
     if !pin_values.is_empty() && !branch_pin_values.is_empty() {
-        return pin_values
-            .iter()
-            .any(|value| clears_branch(value) && clears_node(value));
+        return pin_values.iter().any(|value| {
+            coverage_pin_chase_charge() && clears_branch(value) && clears_node(value)
+        });
     }
-    let node_half = pin_values.is_empty() || pin_values.iter().any(|value| clears_branch(value));
+    let node_half = pin_values.is_empty()
+        || pin_values
+            .iter()
+            .any(|value| coverage_pin_chase_charge() && clears_branch(value));
     if !node_half {
         return false;
     }
-    branch_pin_values.is_empty() || branch_pin_values.iter().any(|value| clears_node(value))
+    branch_pin_values.is_empty()
+        || branch_pin_values
+            .iter()
+            .any(|value| coverage_pin_chase_charge() && clears_node(value))
 }
 
 /// Serialized byte length of `value`, an UPPER bound that stops counting
@@ -22605,10 +22680,12 @@ mod kimi_tests {
 
         #[test]
         fn memo_never_leaks_on_the_hit_path_and_caps_its_leak_at_the_table_bound() {
-            // Pass 1 compiles (and leaks) a bounded number of keys; pass 2 on
-            // the same schema must leak NOTHING (hits look the source up by
-            // borrowed &str), and the table's leak total can never exceed the
-            // entries it holds.
+            // Pass 1 compiles a bounded number of keys; pass 2 on the same
+            // schema must insert NOTHING (hits look the source up by
+            // borrowed &str), and the keys the table holds can never exceed
+            // its entry bound. Round 46: the table OWNS its keys, so the
+            // counter this reads tracks live entries rather than leaked
+            // allocations — the bound it asserts is the real one.
             let branch = json!({
                 "type": "string",
                 "pattern": "v[0-9]+_fixed",
@@ -22619,16 +22696,16 @@ mod kimi_tests {
             let required: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
             let schema = json!({"type": "object", "properties": properties, "required": required});
             let (all1, strict1) = verdict(schema.clone());
-            let (_, leaked_after_first) = pattern_compile_counters_for_test();
+            let (_, cached_after_first) = pattern_compile_counters_for_test();
             let (all2, strict2) = verdict(schema.clone());
-            let (_, leaked_after_second) = pattern_compile_counters_for_test();
+            let (_, cached_after_second) = pattern_compile_counters_for_test();
             assert_eq!(
-                leaked_after_second, leaked_after_first,
-                "the hit path leaks nothing"
+                cached_after_second, cached_after_first,
+                "the hit path inserts nothing"
             );
             assert!(
-                leaked_after_second <= 512,
-                "the leak is bounded by the table"
+                cached_after_second <= PATTERN_CACHE_MAX_ENTRIES,
+                "the keys the table holds are bounded by its entry cap"
             );
             assert_eq!((all1, strict1), (all2, strict2));
             assert_eq!(strict1, Some(true));
@@ -22654,7 +22731,7 @@ mod kimi_tests {
             let (all1, strict1) = verdict(schema.clone());
             let (compiles1, _) = pattern_compile_counters_for_test();
             let (all2, strict2) = verdict(schema.clone());
-            let (compiles2, leaked) = pattern_compile_counters_for_test();
+            let (compiles2, cached) = pattern_compile_counters_for_test();
             assert!(
                 compiles1 <= STRICT_PATTERN_COMPILE_BUDGET,
                 "first pass pays at most the budget: {compiles1}"
@@ -22663,7 +22740,10 @@ mod kimi_tests {
                 compiles2 <= STRICT_PATTERN_COMPILE_BUDGET,
                 "every pass pays at most the budget: {compiles2}"
             );
-            assert!(leaked <= 512, "the leak is bounded by the table: {leaked}");
+            assert!(
+                cached <= PATTERN_CACHE_MAX_ENTRIES,
+                "the keys the table holds are bounded by its entry cap: {cached}"
+            );
             assert_eq!((all1, strict1), (all2, strict2));
             // Round 43: the patterns past the compile budget are unjudgeable,
             // and beside their pinned members they now fail closed instead of
@@ -30544,6 +30624,250 @@ mod strict_fixwave_r45_prune_scope {
                 .get("required")
                 .is_some_and(|required| required == &json!(["a"])),
             "a declaring parent keeps its required: {shipped}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r46_coverage_budget {
+    //! Round 46 (fresh review, MEASURED): the coverage arm's per-branch pin
+    //! chase — `node_pins_cover_branch`'s enumeration of the union node's
+    //! `enum` members through the value funnel — was uncharged work. A union
+    //! node with one property, 512 branches (the branch cap) and a 409-member
+    //! `enum` (the 4096-byte enum judge cap) measured 209,408 regex
+    //! `is_match` judgments, 418,816 `value_clears_bounds_with` calls and
+    //! 211,456 `compiled_documented_pattern` calls while consuming 512 of the
+    //! 1024 pair-judge calls — ~750 ms per tool, 6.09 s for eight distinct
+    //! tools. The pool below bounds that half; exhaustion fails closed.
+    use super::*;
+    use serde_json::json;
+
+    fn tool_with(input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: "coverage_pin_chase".to_string(),
+            description: "coverage_pin_chase".to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// One union node whose every branch closure EQUALS the node key set (so
+    /// the arm gets past the key-set check into `node_pins_cover_branch`) and
+    /// whose node `enum` members all FAIL the branch pattern (so every branch
+    /// enumerates every member before failing closed).
+    fn hostile_union(branches: usize, members: usize) -> Value {
+        let branch = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "pattern": "^b$"}},
+            "required": ["a"]
+        });
+        let branch_list: Vec<Value> = (0..branches).map(|_| branch.clone()).collect();
+        let member_list: Vec<Value> = (0..members).map(|_| json!({"a": ""})).collect();
+        json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "enum": Value::Array(member_list),
+            "anyOf": Value::Array(branch_list)
+        })
+    }
+
+    #[test]
+    fn a_hostile_wide_union_drains_the_pin_chase_pool() {
+        // 512 branches is the coverage arm's branch cap and 409 members is
+        // the most the 4096-byte enum judge cap admits for this member
+        // spelling, so this is the shape that measured 209,408 uncharged
+        // pattern judgments at the pre-fix head.
+        let mut tools = vec![tool_with(json!({
+            "type": "object",
+            "properties": {"spec": hostile_union(512, 409)},
+            "required": ["spec"]
+        }))];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "no branch covers, so the union still fails closed"
+        );
+        assert_eq!(
+            coverage_pin_chase_remaining_for_test(),
+            0,
+            "the coverage arm's member judgments are charged to the pin-chase              pool; an uncharged regression leaves the pool full and this pin red"
+        );
+    }
+
+    #[test]
+    fn a_small_pin_chase_still_certifies_and_leaves_budget() {
+        // Keep side: a union node whose pinned member clears the branch keeps
+        // its coverage certification, and a small chase spends almost nothing.
+        COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_COVERAGE_PIN_CHASE_BUDGET));
+        let node = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "enum": [{"a": "b"}]
+        });
+        let branch = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "pattern": "^b$"}},
+            "required": ["a"]
+        });
+        assert!(
+            node_pins_cover_branch(node.as_object().unwrap(), &branch, &json!({})),
+            "the pinned member clears the branch, so the branch stays covering"
+        );
+        let spent = STRICT_COVERAGE_PIN_CHASE_BUDGET - coverage_pin_chase_remaining_for_test();
+        assert_eq!(spent, 1, "one member judged, one charge paid");
+    }
+
+    #[test]
+    fn an_exhausted_pool_fails_the_pin_chase_closed() {
+        // Exhaustion direction: a spent pool reads as "no member clears", so
+        // the branch stops covering and the union ships non-strict — the
+        // availability-only direction, never callable-by-nothing.
+        COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.set(0));
+        let node = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "enum": [{"a": "b"}]
+        });
+        let branch = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "pattern": "^b$"}},
+            "required": ["a"]
+        });
+        assert!(
+            !node_pins_cover_branch(node.as_object().unwrap(), &branch, &json!({})),
+            "a spent pool cannot certify coverage"
+        );
+        COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_COVERAGE_PIN_CHASE_BUDGET));
+    }
+
+    #[test]
+    fn the_pin_chase_pool_refills_per_tool() {
+        // Two tools in one preparation: the first drains the pool, the second
+        // starts from a full one (the round-28 per-tool pooling contract the
+        // pair and chase pools already follow).
+        let mut tools = vec![
+            tool_with(json!({
+                "type": "object",
+                "properties": {"spec": hostile_union(512, 409)},
+                "required": ["spec"]
+            })),
+            tool_with(json!({
+                "type": "object",
+                "properties": {"ok": {"type": "string"}},
+                "required": ["ok"]
+            })),
+        ];
+        let _ = prepare_tools_for_strict_mode(&mut tools);
+        assert_eq!(
+            coverage_pin_chase_remaining_for_test(),
+            STRICT_COVERAGE_PIN_CHASE_BUDGET,
+            "the second tool refilled the pool instead of inheriting the drain"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r46_memo_bound {
+    //! Round-46 pins: the pattern memo's entry bound, and the key ownership
+    //! that lets an eviction release its allocation. The pre-r46 table leaked
+    //! every key (`String::leak`) and evicted only the map entry, so a
+    //! rotation past the cap stranded each allocation for the thread's
+    //! lifetime — measured +601 keys per warm preparation on a 300-tool
+    //! catalog — and FIFO over a working set larger than the 512-entry cap
+    //! re-compiled every pattern on every preparation (190 ms, recurring).
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// One tool carrying `count` distinct cheap patterns, each with a
+    /// pinned member that SATISFIES it (compilation only happens where a
+    /// pattern meets a value, so a pattern with no pinned member never
+    /// reaches the memo).
+    fn distinct_pattern_tool(name: &str, offset: usize, count: usize) -> Tool {
+        let properties: serde_json::Map<String, Value> = (0..count)
+            .map(|i| {
+                let index = offset + i;
+                (
+                    format!("p{index}"),
+                    json!({
+                        "type": "string",
+                        "pattern": format!("^r46memo{index}x$"),
+                        "enum": [format!("r46memo{index}x")]
+                    }),
+                )
+            })
+            .collect();
+        let required: Vec<String> = (0..count).map(|i| format!("p{}", offset + i)).collect();
+        probe_tool(
+            name,
+            json!({"type": "object", "properties": properties, "required": required}),
+        )
+    }
+
+    #[test]
+    fn the_live_key_count_tracks_the_entries_the_table_holds() {
+        // Round 46: the table owns its keys, so the observability counter
+        // must equal the entries it actually holds. The pre-r46 shape
+        // counted allocations that eviction never freed; this pin reddens
+        // if eviction stops releasing, or if the counter drifts from the
+        // table.
+        let mut tools = vec![distinct_pattern_tool("keys", 0, 64)];
+        let _ = prepare_tools_for_strict_mode(&mut tools);
+        let (_, cached) = pattern_compile_counters_for_test();
+        let held = COMPILED_PATTERNS.with(|cache| cache.borrow().len());
+        assert_eq!(
+            cached, held,
+            "the live-key counter must equal the entries the table holds"
+        );
+    }
+
+    #[test]
+    fn a_working_set_past_the_old_cap_is_retained_not_re_compiled() {
+        // 640 distinct cheap patterns across five tools: past the pre-r46
+        // 512-entry cap, under the 4096 one. The warm preparation must
+        // insert NOTHING — FIFO over a working set larger than the cap
+        // re-compiled every pattern on every call.
+        let build = || {
+            (0..5)
+                .map(|tool| distinct_pattern_tool(&format!("memo{tool}"), tool * 128, 128))
+                .collect::<Vec<_>>()
+        };
+        let mut first = build();
+        let _ = prepare_tools_for_strict_mode(&mut first);
+        let (_, cached_first) = pattern_compile_counters_for_test();
+        assert!(
+            cached_first > 512,
+            "the working set must exceed the pre-r46 cap to exercise the bound: {cached_first}"
+        );
+        assert!(
+            cached_first <= PATTERN_CACHE_MAX_ENTRIES,
+            "the raised entry bound still holds: {cached_first}"
+        );
+        let mut second = build();
+        let _ = prepare_tools_for_strict_mode(&mut second);
+        let (_, cached_second) = pattern_compile_counters_for_test();
+        assert_eq!(
+            cached_second, cached_first,
+            "the warm preparation re-inserted: the entry bound is thrashing"
         );
     }
 }
