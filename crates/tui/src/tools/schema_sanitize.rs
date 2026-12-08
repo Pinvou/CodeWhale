@@ -7264,22 +7264,33 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
         Vec::new()
     };
     let branch_patterns = compiled_property_patterns(target_obj);
-    let node_half = pin_values.is_empty()
-        || pin_values.iter().any(|value| {
-            value_clears_bounds_with(
+    let node_patterns = compiled_property_patterns(obj);
+    // Round 43 (fresh review, probe-proven at head): one side-clearing
+    // funnel per direction, shared by both halves and by the joint
+    // witness below. `value_clears_bounds_with` reads the side's own
+    // `const`/`enum`, so clearing a side also requires membership in that
+    // side's pins.
+    let clears_branch = |value: &Value| {
+        value_clears_bounds_with(
+            value,
+            target_obj,
+            compiled_documented_pattern(target_obj).as_ref(),
+        ) && pinned_object_value_compatible_with(
+            value,
+            target_obj,
+            &branch_patterns,
+            PINNED_OBJECT_JUDGE_DEPTH,
+        )
+    };
+    let clears_node = |value: &Value| {
+        value_clears_bounds_with(value, obj, compiled_documented_pattern(obj).as_ref())
+            && pinned_object_value_compatible_with(
                 value,
-                target_obj,
-                compiled_documented_pattern(target_obj).as_ref(),
-            ) && pinned_object_value_compatible_with(
-                value,
-                target_obj,
-                &branch_patterns,
+                obj,
+                &node_patterns,
                 PINNED_OBJECT_JUDGE_DEPTH,
             )
-        });
-    if !node_half {
-        return false;
-    }
+    };
     // Round 35 (fresh r8 review, live-proven): the converse half. The
     // node→branch scan alone certified coverage from "some node member
     // clears the branch" while the BRANCH's own pinned language was
@@ -7291,7 +7302,6 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
     // branch pinned member also clears the node through the same
     // member-scan funnel (bounds + pattern + object shape); a branch
     // that pins nothing leaves this half vacuous.
-    let node_patterns = compiled_property_patterns(obj);
     let branch_pin_values: Vec<&Value> = if let Some(const_value) = target_obj.get("const") {
         vec![const_value]
     } else if let Some(members) = target_obj.get("enum").and_then(Value::as_array) {
@@ -7302,16 +7312,38 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
     } else {
         Vec::new()
     };
-    branch_pin_values.is_empty()
-        || branch_pin_values.iter().any(|value| {
-            value_clears_bounds_with(value, obj, compiled_documented_pattern(obj).as_ref())
-                && pinned_object_value_compatible_with(
-                    value,
-                    obj,
-                    &node_patterns,
-                    PINNED_OBJECT_JUDGE_DEPTH,
-                )
-        })
+    // Round 43 (fresh review, probe-proven at head): ONE common witness,
+    // not two independent existentials. The halves were separate `.any()`
+    // walks over each side's OWN pins, ANDed — so a node and a branch
+    // that both pin could witness each other with DIFFERENT values (node
+    // `enum:[{n:15},{n:5}]` beside `n:{minimum:10}` and a branch with the
+    // same enum beside `n:{maximum:10}`: the node half witnessed by
+    // `{n:5}`, the branch half by `{n:15}`, while no value clears both
+    // sides) and the arm certified coverage on a jointly empty language.
+    // An instance through this branch must be a node pin AND a branch pin
+    // clearing BOTH sides, so when both sides pin the honest verdict is
+    // the joint witness — the shape `wrapper_witness` already uses.
+    // Enumerating the node's pins is complete: every instance of the
+    // union node is one of them. The two documented vacuous cases are
+    // untouched: a node that pins nothing leaves the node half vacuous,
+    // a branch that pins nothing leaves the branch half vacuous.
+    //
+    // Reachability, measured rather than assumed: at the pre-fix head
+    // this arm returned `true` for the crossed shape above, while both
+    // end-to-end unions probed still shipped `strict: None` because
+    // another arm refuses them first. The defect is a latent unsound
+    // judge, not a proven live 400; it is closed here because the arm's
+    // own contract is what makes shipping `strict: true` safe.
+    if !pin_values.is_empty() && !branch_pin_values.is_empty() {
+        return pin_values
+            .iter()
+            .any(|value| clears_branch(value) && clears_node(value));
+    }
+    let node_half = pin_values.is_empty() || pin_values.iter().any(|value| clears_branch(value));
+    if !node_half {
+        return false;
+    }
+    branch_pin_values.is_empty() || branch_pin_values.iter().any(|value| clears_node(value))
 }
 
 /// Serialized byte length of `value`, an UPPER bound that stops counting
@@ -29360,5 +29392,195 @@ mod strict_fixwave_r43_widening {
         let before = jsonschema::validator_for(&schema).expect("authored compiles");
         let after = jsonschema::validator_for(&sanitized).expect("sanitized compiles");
         assert_eq!(before.is_valid(&doc), after.is_valid(&doc));
+    }
+}
+#[cfg(test)]
+mod strict_fixwave_r43_coverage {
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![probe_tool("probe", schema)];
+        prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    /// The union node on its own: both members pinned, `n >= node_minimum`.
+    fn crossing_node(node_minimum: i64) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": node_minimum}},
+            "required": ["n"],
+            "enum": [{"n": 15}, {"n": 5}]
+        })
+    }
+
+    /// The branch: the SAME pinned members beside the opposite window.
+    fn crossing_branch() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "maximum": 10}},
+            "required": ["n"],
+            "enum": [{"n": 15}, {"n": 5}]
+        })
+    }
+
+    fn crossed_witness_union(node_minimum: i64) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"u": {
+                "type": "object",
+                "properties": {"n": {"type": "integer", "minimum": node_minimum}},
+                "required": ["n"],
+                "enum": [{"n": 15}, {"n": 5}],
+                "anyOf": [
+                    {"type": "object",
+                     "properties": {"n": {"type": "integer", "maximum": 10}},
+                     "required": ["n"],
+                     "enum": [{"n": 15}, {"n": 5}]},
+                    {"type": "object",
+                     "properties": {"n": {"type": "boolean"}},
+                     "required": ["n"],
+                     "additionalProperties": false}
+                ]
+            }},
+            "required": ["u"]
+        })
+    }
+
+    /// Both branches cross the node window, so no sloppy sibling can be
+    /// the arm that refuses the union.
+    fn twin_crossing_union(node_minimum: i64) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"u": {
+                "type": "object",
+                "properties": {"n": {"type": "integer", "minimum": node_minimum}},
+                "required": ["n"],
+                "enum": [{"n": 15}, {"n": 5}],
+                "anyOf": [
+                    {"type": "object",
+                     "properties": {"n": {"type": "integer", "maximum": 10}},
+                     "required": ["n"],
+                     "enum": [{"n": 15}, {"n": 5}]},
+                    {"type": "object",
+                     "properties": {"n": {"type": "integer", "maximum": 9}},
+                     "required": ["n"],
+                     "enum": [{"n": 15}, {"n": 5}]}
+                ]
+            }},
+            "required": ["u"]
+        })
+    }
+
+    #[test]
+    fn forkguard_node_pins_cover_branch_needs_one_common_witness() {
+        // RED on the pre-fix head (probe-proven): the arm certified
+        // coverage from two INDEPENDENT existentials — the node half
+        // witnessed by `{n:5}` (clears the branch `maximum: 10`) and the
+        // branch half by `{n:15}` (clears the node `minimum: 10`) — on a
+        // language no value satisfies. An instance through this branch
+        // must be a node pin AND a branch pin clearing BOTH sides.
+        let root = json!({});
+        assert!(
+            !node_pins_cover_branch(
+                crossing_node(10).as_object().expect("map"),
+                &crossing_branch(),
+                &root
+            ),
+            "two different witnesses are not coverage"
+        );
+    }
+
+    #[test]
+    fn forkguard_node_pins_cover_branch_accepts_a_genuine_common_witness() {
+        // Keep-side: with `minimum: 5` the member `{n:5}` clears BOTH
+        // sides (in both pin sets, 5 >= 5 and 5 <= 10).
+        let root = json!({});
+        assert!(
+            node_pins_cover_branch(
+                crossing_node(5).as_object().expect("map"),
+                &crossing_branch(),
+                &root
+            ),
+            "a value clearing both sides still certifies coverage"
+        );
+    }
+
+    #[test]
+    fn forkguard_node_pins_cover_branch_keeps_both_vacuous_halves() {
+        // Keep-sides for the two documented vacuous cases: a node that
+        // pins nothing leaves the node half vacuous, a branch that pins
+        // nothing leaves the branch half vacuous — neither becomes a
+        // refusal under the joint-witness rule.
+        let root = json!({});
+        let node_free = json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "minimum": 1}},
+            "required": ["n"]
+        });
+        assert!(
+            node_pins_cover_branch(
+                node_free.as_object().expect("map"),
+                &crossing_branch(),
+                &root
+            ),
+            "a node that pins nothing keeps its half vacuous"
+        );
+        let branch_free = json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "maximum": 10}},
+            "required": ["n"]
+        });
+        assert!(
+            node_pins_cover_branch(
+                crossing_node(10).as_object().expect("map"),
+                &branch_free,
+                &root
+            ),
+            "a branch that pins nothing keeps its half vacuous"
+        );
+    }
+
+    #[test]
+    fn forkguard_the_crossed_witness_union_stays_fail_closed_end_to_end() {
+        // End-to-end no-regression: the shipped verdict for both probed
+        // unions is already fail-closed at the pre-fix head (another arm
+        // refuses them), and the joint-witness arm must not weaken that;
+        // the satisfiable twins keep strict.
+        assert_eq!(
+            verdict(crossed_witness_union(10)),
+            None,
+            "a union with no common witness stays fail-closed"
+        );
+        assert_eq!(
+            verdict(crossed_witness_union(5)),
+            Some(true),
+            "a union with a genuine common witness keeps strict"
+        );
+        assert_eq!(
+            verdict(twin_crossing_union(10)),
+            None,
+            "two crossing branches stay fail-closed"
+        );
+        assert_eq!(
+            verdict(twin_crossing_union(5)),
+            Some(true),
+            "two crossing branches with a common witness keep strict"
+        );
     }
 }
