@@ -8105,6 +8105,13 @@ fn coverage_pin_chase_charge() -> bool {
 /// closure check draws. Pins past the judge caps are a judged constraint
 /// this scan would have owned, so they cover nothing (fail-closed), the
 /// same direction the enum arms draw past their caps.
+///
+/// Round 48: the production coverage arm now calls
+/// [`node_pins_cover_branch_with`] with the node side's pattern judgment
+/// hoisted out of the per-branch walk, so this convenience wrapper — which
+/// rebuilds that judgment per call — is TEST-ONLY from here on. It stays
+/// because the existing pins judge the arm directly.
+#[cfg(test)]
 fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value) -> bool {
     node_pins_cover_branch_with(obj, branch, root, &SidePatternJudgment::new(obj))
 }
