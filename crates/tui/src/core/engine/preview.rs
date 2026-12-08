@@ -319,14 +319,6 @@ impl Engine {
         let active_tools = surface.active.clone().unwrap_or_default();
         let active_catalog_sha256 = active_tool_catalog_sha256(&active_tools);
 
-        let tool_choice = surface.active.as_ref().map(|_| {
-            if surface.strict_tool_mode {
-                json!("required")
-            } else {
-                json!({ "type": "auto" })
-            }
-        });
-
         // The tool surface is only publishable when the MCP contribution is
         // exactly known. Anything else would be "the tools of some other
         // turn", which is the failure mode this command exists to avoid.
@@ -470,6 +462,22 @@ impl Engine {
             provider,
             &base_url,
             &model,
+        );
+
+        // The same route-aware selector the live turn uses (round-19 review
+        // P2): the preview must derive `tool_choice` from the resolved route
+        // and effort, not re-derive the old forced choice independently. On a
+        // route that refuses a forced choice — a strict tool-bearing Moonshot
+        // K2.6 route, say — the previewed request now prepares with the same
+        // unforced default the live request prepares with, instead of
+        // reporting a preparation failure the live turn never hits.
+        let tool_choice = super::turn_loop::turn_tool_choice(
+            surface.active.is_some(),
+            surface.strict_tool_mode,
+            provider,
+            &base_url,
+            &model,
+            effective_reasoning_effort.as_deref(),
         );
 
         // Production sends stored history and nothing else — no synthetic

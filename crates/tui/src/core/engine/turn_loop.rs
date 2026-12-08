@@ -8252,81 +8252,6 @@ pub(super) fn resolve_auto_effort(
     }
 }
 
-/// Whether the resolved route REFUSES a forced `tool_choice` outright.
-///
-/// This mirrors the Moonshot wire validator's refusal condition exactly
-/// (`validate_moonshot_tool_choice` in `client/chat.rs`): a supported
-/// Moonshot route whose documented `tool_choice` contract has no
-/// `required`/`any` (the K2 rows) refuses the forced choice for the WHOLE
-/// request. Routes outside the supported intersection keep their existing
-/// behavior, and every non-Moonshot provider is unaffected — both predicates
-/// below require `ApiProvider::Moonshot`.
-///
-/// One route reaches that refusal through a different door. A membership K3
-/// turn that explicitly disables thinking is NOT served by K3: the Kimi Code
-/// model table routes the K3 series to K2.8 Preview without thinking when
-/// thinking is disabled (kimi.com/code/docs/en/kimi-code/models.html, "Before
-/// you switch -> Check thinking behavior", fetched 2026-12-07), and
-/// `apply_kimi_code_k3_reasoning_effort` now emits that disabled payload for
-/// an explicit off. K2.8 Preview is a K2 row, so `required` is refused for
-/// the whole request even though the route looks like a K3 route to the
-/// route-only gate below. That is the same wedge the K2 gate fixes, reached
-/// through a K3 spelling, so it is refused here too.
-///
-/// `effort` is the turn's resolved reasoning effort, the same value
-/// `prepare_primary_turn_request` hands to the wire builder and therefore the
-/// same value both `validate_moonshot_tool_choice` and
-/// `apply_kimi_code_k3_reasoning_effort` see.
-pub(super) fn route_refuses_forced_tool_choice(
-    provider: crate::config::ApiProvider,
-    base_url: &str,
-    model: &str,
-    effort: Option<&str>,
-) -> bool {
-    let supported =
-        crate::config::is_exact_direct_moonshot_supported_route(provider, base_url, model)
-            || crate::config::is_exact_kimi_code_supported_route(provider, base_url, model);
-    if !supported {
-        return false;
-    }
-    // Membership K3 `k3`/`k3-256k` with thinking explicitly disabled is served
-    // by K2.8 Preview — a K2 row that refuses `required`. Scoped to the
-    // MEMBERSHIP route on purpose: the vendor sentence above comes from the
-    // Kimi Code membership page and says nothing about the direct platform's
-    // behavior for disabled thinking, and K3.1 rejects a disabled payload
-    // outright so it is never in this state.
-    if crate::config::is_exact_kimi_code_k3_route(provider, base_url, model)
-        && effort_explicitly_disables_thinking(effort)
-    {
-        return true;
-    }
-    // The documented K3-series routes DO carry `required`; they must keep
-    // emitting it verbatim.
-    !(crate::config::is_exact_direct_moonshot_k3_route(provider, base_url, model)
-        || crate::config::is_kimi_k31_on_direct_platform_route(provider, base_url, model)
-        || crate::config::is_exact_kimi_code_k3_route(provider, base_url, model)
-        || crate::config::is_kimi_code_k31_route(provider, base_url, model))
-}
-
-/// Whether this turn's reasoning effort EXPLICITLY disables thinking.
-///
-/// This deliberately reuses the disabled arm of
-/// `apply_kimi_code_k3_reasoning_effort` (`client/chat.rs`) rather than
-/// introducing a second notion: the same trimmed, ASCII-lowercased
-/// `off|none|disabled|false` set, and an OMITTED effort is not a disable —
-/// the vendor default (thinking on) stays in control. An unrecognised legacy
-/// value is not a disable either, because the shaper's `_ => return` leaves
-/// the wire body alone, so the request never actually said "no thinking" and
-/// must keep the route's own contract.
-fn effort_explicitly_disables_thinking(effort: Option<&str>) -> bool {
-    effort.is_some_and(|effort| {
-        matches!(
-            effort.trim().to_ascii_lowercase().as_str(),
-            "off" | "none" | "disabled" | "false"
-        )
-    })
-}
-
 /// The `tool_choice` this turn sends.
 ///
 /// `strict_tool_mode` forces `required` on every tool-bearing turn. On a
@@ -8347,7 +8272,11 @@ pub(super) fn turn_tool_choice(
     if !has_tools {
         return None;
     }
-    if strict_tool_mode && !route_refuses_forced_tool_choice(provider, base_url, model, effort) {
+    if strict_tool_mode
+        && !crate::config::moonshot_route_refuses_forced_tool_choice(
+            provider, base_url, model, effort,
+        )
+    {
         return Some(json!("required"));
     }
     Some(json!({ "type": "auto" }))
@@ -8375,7 +8304,8 @@ pub(super) fn forced_tool_choice_downgrade_diagnostic(
     if !has_tools || !strict_tool_mode {
         return None;
     }
-    if !route_refuses_forced_tool_choice(provider, base_url, model, effort) {
+    if !crate::config::moonshot_route_refuses_forced_tool_choice(provider, base_url, model, effort)
+    {
         return None;
     }
     Some(format!(

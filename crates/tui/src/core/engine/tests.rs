@@ -38814,24 +38814,36 @@ fn membership_k3_with_thinking_explicitly_disabled_sends_the_unforced_default() 
     }
 }
 
-/// The gate is load-bearing precisely because the LOCAL validator cannot catch
-/// this case: on a membership K3 route `validate_moonshot_tool_choice` still
-/// accepts `required` (the route looks like a K3 route), so the refusal only
-/// happens provider-side. Pinning that keeps a future "the validator already
-/// handles it" claim honest.
+/// Round-19 review P2 (request boundary) closed: the LOCAL validator now
+/// refuses the forced choice on a membership K3 route whose thinking is
+/// explicitly disabled — the engine's turn gate and the wire validator share
+/// one predicate (`config::moonshot_route_refuses_forced_tool_choice`), so a
+/// direct `MessageRequest` call can no longer bypass the K2.8-fallback
+/// protection that only the provider used to catch. This pin keeps that
+/// unification honest: a future split of the two consumers fails here
+/// before it can ship a route-only gate again.
 #[test]
-fn membership_k3_still_builds_a_required_choice_locally_so_the_engine_gate_is_required() {
+fn membership_k3_thinking_disabled_is_refused_locally_by_the_shared_route_gate() {
     let model = crate::config::KIMI_CODE_K3_MODEL;
     let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
     let mut request = strict_tool_choice_probe_request(model);
     request.tools = Some(vec![strict_tool_choice_probe_tool()]);
     request.tool_choice = Some(json!("required"));
     request.reasoning_effort = Some("off".to_string());
-    let body =
-        crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
-            .expect("the local validator does not refuse required on a membership K3 route");
-    assert_eq!(body.body["tool_choice"], json!("required"));
-    assert_eq!(body.body["thinking"], json!({ "type": "disabled" }));
+    let error = crate::client::build_chat_wire_body(
+        &request,
+        ApiProvider::Moonshot,
+        base_url,
+        false,
+    )
+    .err()
+    .expect(
+        "the local validator refuses the forced choice on a thinking-disabled membership K3 route",
+    );
+    assert!(
+        error.to_string().contains("will not be weakened"),
+        "{error}"
+    );
 }
 
 #[test]

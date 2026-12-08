@@ -10808,7 +10808,7 @@ pub(crate) const MFJS_SUPPORTED_KEYWORDS: &[&str] = &[
 /// Everything outside `MFJS_SUPPORTED_KEYWORDS` ∪ this set — `not`,
 /// `if`/`then`/`else`, `unevaluatedProperties`, `contains`,
 /// `propertyNames`, `patternProperties`, `uniqueItems`, `multipleOf`,
-/// `dependentRequired`, `definitions`, `dependencies`, `examples` and
+/// `definitions`, `dependencies`, `examples` and
 /// the rest — drops the tool per-tool rather than reaching the wire, because
 /// the relaxed lane ships a declared schema VERBATIM and a rejection there is
 /// a whole-request 400 against a session-pinned tools array. A new keyword
@@ -10818,6 +10818,12 @@ pub(crate) const MOONSHOT_RELAXED_REVIEWED_KEYWORDS: &[&str] = &[
     "oneOf",
     "const",
     "dependentSchemas",
+    // The conditional-requirement family ships as a pair: the provider guide
+    // documents both spellings as reaching the wire, and an existing MCP tool
+    // declaring only `dependentRequired` would vanish from the catalog on
+    // this route alone while its `dependentSchemas` sibling passed
+    // (round-19 review P2).
+    "dependentRequired",
     // Keywords walle's source accepts at its default level but the MFJS
     // specification's narrower whitelist does not.
     "minimum",

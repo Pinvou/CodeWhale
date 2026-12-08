@@ -10352,6 +10352,93 @@ pub(crate) fn is_exact_kimi_code_k3_route(
             .any(|id| model.trim().eq_ignore_ascii_case(id))
 }
 
+/// Whether the resolved Moonshot route REFUSES a forced `tool_choice`
+/// outright.
+///
+/// This is the ONE effective-route judgment shared by both consumers of the
+/// forced-choice contract, so they cannot drift (round-19 review P2: the
+/// engine's turn gate carried the membership K3 thinking-disabled arm while
+/// the wire validator judged by the nominal spelling, so a direct
+/// `MessageRequest` call could bypass the K2.8 fallback protection):
+///
+/// - the engine's turn selector (`turn_tool_choice` in `core/engine/turn_loop.rs`)
+///   downgrades the forced choice to the unforced default on a refusing
+///   route;
+/// - the wire validator (`validate_moonshot_tool_choice` in
+///   `client/chat.rs`) refuses `required`/`any` outright on a refusing
+///   route, exactly as it already does for the K2 rows.
+///
+/// A supported Moonshot route whose documented `tool_choice` contract has no
+/// `required`/`any` (the K2 rows) refuses the forced choice for the WHOLE
+/// request. Routes outside the supported intersection keep their existing
+/// behavior, and every non-Moonshot provider is unaffected — the gates below
+/// require `ApiProvider::Moonshot`.
+///
+/// One route reaches that refusal through a different door. A membership K3
+/// route that explicitly disables thinking is NOT served by K3: the Kimi Code
+/// model table routes the K3 series to K2.8 Preview without thinking when
+/// thinking is disabled (kimi.com/code/docs/en/kimi-code/models.html, "Before
+/// you switch -> Check thinking behavior", fetched 2026-12-07), and
+/// `apply_kimi_code_k3_reasoning_effort` emits that disabled payload for an
+/// explicit off. K2.8 Preview is a K2 row, so `required` is refused for the
+/// whole request even though the route looks like a K3 route to the
+/// route-only gate below. That is the same wedge the K2 gate fixes, reached
+/// through a K3 spelling, so it is refused here too.
+///
+/// `effort` is the turn's resolved reasoning effort, the same value
+/// `prepare_primary_turn_request` hands to the wire builder and therefore the
+/// same value both `validate_moonshot_tool_choice` and
+/// `apply_kimi_code_k3_reasoning_effort` see.
+#[must_use]
+pub(crate) fn moonshot_route_refuses_forced_tool_choice(
+    provider: ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    let supported = is_exact_direct_moonshot_supported_route(provider, base_url, model)
+        || is_exact_kimi_code_supported_route(provider, base_url, model);
+    if !supported {
+        return false;
+    }
+    // Membership K3 `k3`/`k3-256k` with thinking explicitly disabled is served
+    // by K2.8 Preview — a K2 row that refuses `required`. Scoped to the
+    // MEMBERSHIP route on purpose: the vendor sentence above comes from the
+    // Kimi Code membership page and says nothing about the direct platform's
+    // behavior for disabled thinking, and K3.1 rejects a disabled payload
+    // outright so it is never in this state.
+    if is_exact_kimi_code_k3_route(provider, base_url, model)
+        && effort_explicitly_disables_thinking(effort)
+    {
+        return true;
+    }
+    // The documented K3-series routes DO carry `required`; they must keep
+    // emitting it verbatim.
+    !(is_exact_direct_moonshot_k3_route(provider, base_url, model)
+        || is_kimi_k31_on_direct_platform_route(provider, base_url, model)
+        || is_exact_kimi_code_k3_route(provider, base_url, model)
+        || is_kimi_code_k31_route(provider, base_url, model))
+}
+
+/// Whether a reasoning effort EXPLICITLY disables thinking.
+///
+/// This deliberately reuses the disabled arm of
+/// `apply_kimi_code_k3_reasoning_effort` (`client/chat.rs`) rather than
+/// introducing a second notion: the same trimmed, ASCII-lowercased
+/// `off|none|disabled|false` set, and an OMITTED effort is not a disable —
+/// the vendor default (thinking on) stays in control. An unrecognised legacy
+/// value is not a disable either, because the shaper's `_ => return` leaves
+/// the wire body alone, so the request never actually said "no thinking" and
+/// must keep the route's own contract.
+fn effort_explicitly_disables_thinking(effort: Option<&str>) -> bool {
+    effort.is_some_and(|effort| {
+        matches!(
+            effort.trim().to_ascii_lowercase().as_str(),
+            "off" | "none" | "disabled" | "false"
+        )
+    })
+}
+
 /// Whether a route uses plan-tier-dependent bare `k3`.
 ///
 /// Keep entitlement handling separate from `k3-256k`, whose window is fixed.

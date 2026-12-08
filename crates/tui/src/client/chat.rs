@@ -1554,6 +1554,10 @@ pub(crate) fn moonshot_parameters_prove_object(schema: &Value) -> bool {
 /// definition names, never keywords, so a property literally named `not`
 /// inside `properties` is a name and must not be read as an unsupported
 /// keyword. Mirrors the position-aware dispatch the shared schema walks use.
+/// `dependentRequired` joins its `dependentSchemas` sibling (round-19
+/// review P2): its keys are property names and its values are name lists,
+/// so walking the value as a schema read the property name `mode` as an
+/// unsupported keyword and dropped the tool the allowlist had just kept.
 fn moonshot_schema_name_map_keyword(key: &str) -> bool {
     matches!(
         key,
@@ -1563,6 +1567,7 @@ fn moonshot_schema_name_map_keyword(key: &str) -> bool {
             | "patternProperties"
             | "dependencies"
             | "dependentSchemas"
+            | "dependentRequired"
     )
 }
 
@@ -4765,6 +4770,20 @@ fn validate_moonshot_tool_choice(
     let choice_type = choice
         .as_str()
         .or_else(|| choice.get("type").and_then(Value::as_str));
+    // The shared effective-route gate (round-19 review P2): a membership K3
+    // route with thinking explicitly disabled is served by K2.8 Preview, so
+    // it refuses `required`/`any` exactly like the K2 rows do. The engine's
+    // turn selector consults the same predicate, so a direct request cannot
+    // bypass the protection by naming the K3 spelling.
+    if matches!(choice_type, Some("any" | "required"))
+        && crate::config::moonshot_route_refuses_forced_tool_choice(
+            provider, base_url, model, effort,
+        )
+    {
+        bail!(
+            "Moonshot cannot preserve forced tool_choice semantics on this model; 'any'/'required' is unsupported and will not be weakened to 'auto'"
+        );
+    }
     if matches!(choice_type, Some("any" | "required"))
         && !moonshot_route_supports_required_tool_choice(provider, base_url, model)
     {
@@ -11147,6 +11166,52 @@ mod alias_thinking_detection_tests {
     }
 
     #[test]
+    fn membership_k3_thinking_disabled_refuses_forced_choice_at_the_request_boundary() {
+        // Round-19 review P2 (request boundary): the engine's turn selector
+        // downgrades the forced choice for a membership K3 route whose
+        // thinking is explicitly disabled (the Kimi Code table serves K2.8
+        // Preview there), but the wire validator judged by the nominal K3
+        // spelling, so a direct `MessageRequest` call could still ship
+        // `required`/`any` to a route that cannot express it. The validator
+        // now consults the same shared route predicate the engine uses.
+        for model in [
+            crate::config::KIMI_CODE_K3_MODEL,
+            crate::config::KIMI_CODE_K3_256K_MODEL,
+        ] {
+            let mut request = sampling_probe_request(model);
+            request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+            request.tool_choice = Some(json!("required"));
+            request.reasoning_effort = Some("off".to_string());
+            let error = crate::client::chat::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                false,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{model} must refuse the forced choice"));
+            let error = error.to_string();
+            assert!(error.contains("will not be weakened"), "{model}: {error}");
+        }
+
+        // Control: an OMITTED effort is not a disable — the vendor default
+        // (thinking on) keeps the route on the K3 row, so `required` still
+        // rides the wire verbatim. This is the boundary the refusal must not
+        // over-close.
+        let mut request = sampling_probe_request(crate::config::KIMI_CODE_K3_MODEL);
+        request.tools = Some(vec![digit_led_name_probe_tool("probe")]);
+        request.tool_choice = Some(json!("required"));
+        let body = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+        )
+        .expect("an omitted effort keeps the membership K3 forced-choice contract");
+        assert_eq!(body.body["tool_choice"], json!("required"));
+    }
+
+    #[test]
     fn forced_choice_refuses_a_tool_dropped_by_final_wire_validation() {
         // Review 4689524191: the offered-name predicate must exclude tools
         // dropped by the FINAL wire-name filtering, not only schema drops —
@@ -11375,10 +11440,6 @@ mod alias_thinking_detection_tests {
                 json!({"type": "object", "if": {"type": "object"}, "then": {"type": "object"}, "else": {"type": "object"}}),
             ),
             (
-                "dependentRequired",
-                json!({"type": "object", "dependentRequired": {"a": ["b"]}}),
-            ),
-            (
                 "unevaluatedProperties",
                 json!({"type": "object", "unevaluatedProperties": false}),
             ),
@@ -11454,7 +11515,8 @@ mod alias_thinking_detection_tests {
                     "minProperties": 1,
                     "maxProperties": 4,
                     "oneOf": [{"required": ["a"]}],
-                    "dependentSchemas": {"a": {"required": ["b"]}}
+                    "dependentSchemas": {"a": {"required": ["b"]}},
+                    "dependentRequired": {"a": ["b"]}
                 }),
             ),
             (
@@ -11519,6 +11581,80 @@ mod alias_thinking_detection_tests {
             tools[0]["function"]["parameters"]["properties"]["path"]["minLength"],
             json!(1),
             "a reviewed relaxed keyword still ships verbatim"
+        );
+    }
+
+    /// Round-19 review P2: an existing MCP tool declaring `dependentRequired`
+    /// must keep reaching the Moonshot catalog on this route. The provider
+    /// guide documents the conditional-requirement pair as reaching the wire,
+    /// but the reviewed-keyword gate admitted only the `dependentSchemas`
+    /// spelling, so a tool carrying `dependentRequired` vanished per-tool
+    /// while an identically configured tool kept shipping on the base branch.
+    /// Registry-shaped tool → request boundary: the constraint ships verbatim
+    /// (never silently widened), and the strict kill switch keeps failing the
+    /// declaration closed.
+    #[test]
+    fn moonshot_relaxed_lane_keeps_a_dependent_required_tool_and_its_constraint() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "required": ["mode"],
+            "dependentRequired": {"mode": ["confirm"]}
+        });
+        assert!(
+            super::moonshot_relaxed_schema_keywords_are_supported(&schema),
+            "the guide-documented conditional requirement stays inside the reviewed set"
+        );
+
+        let mut request = sampling_probe_request(crate::config::KIMI_CODE_K3_MODEL);
+        let mut tool = digit_led_name_probe_tool("probe");
+        tool.strict = Some(false);
+        tool.input_schema = schema;
+        request.tools = Some(vec![tool]);
+        let body = crate::client::chat::build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+        )
+        .expect("the declared tool must not vanish from this route's catalog");
+        assert!(
+            body.omitted_tool_names.is_empty(),
+            "{:?}",
+            body.omitted_tool_names
+        );
+        let tools = body.body["tools"].as_array().expect("the tool ships");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0]["function"]["parameters"]["dependentRequired"],
+            json!({"mode": ["confirm"]}),
+            "the constraint reaches the wire verbatim instead of being dropped"
+        );
+
+        // The strict kill switch keeps the other direction: the same
+        // declaration behind `moonshot_strict_tool_elimination` still fails
+        // closed on the strict path, exactly as the guide describes: the
+        // declaration fails `sanitize_for_kimi_parameters`, and the strict
+        // path drops the tool PER-TOOL with the standard receipt instead of
+        // failing the whole request.
+        let body = crate::client::chat::build_chat_wire_body_with_policy(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            false,
+            true,
+        )
+        .expect("the strict path drops the tool instead of failing the request");
+        assert_eq!(
+            body.omitted_tool_names,
+            ["probe"],
+            "the conditional requirement fails the tool closed on the strict path: {:?}",
+            body.omitted_tool_names
+        );
+        assert!(
+            body.body.get("tools").is_none(),
+            "the only tool failed closed, so the body carries no tools: {:?}",
+            body.body.get("tools")
         );
     }
 
