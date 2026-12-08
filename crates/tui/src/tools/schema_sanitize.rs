@@ -1122,10 +1122,69 @@ const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
 /// mid-size judge-heavy catalogs unmemoized while their keys were the
 /// only thing the cap had to bound). The stored KEY is now a fixed-
 /// width digest (see `strict_gate_memo_key`), so the entry's
-/// normalized clone is the only per-entry footprint: ≤ 120 KB × the
-/// 256-entry table; a full table evicts its OLDEST entry (round 42 —
-/// the clear-on-full policy re-judged every tool mid-churn).
+/// normalized clone is the only per-entry footprint; a full table
+/// evicts its OLDEST entry (round 42 — the clear-on-full policy
+/// re-judged every tool mid-churn).
 const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
+
+/// Round 48 (fresh review): the entry cap bounds ENTRIES, and the
+/// eligibility cap above bounds the SERIALIZED schema, but each entry
+/// stores a whole `serde_json::Value` tree whose RESIDENT footprint is
+/// an order of magnitude larger than its serialized form (the crate
+/// builds serde_json with `preserve_order`, so a map is an
+/// `IndexMap<String, Value>`: a `{"type":"string"}` node serializes to
+/// 17 bytes and costs ~250 B resident). 256 entries of ~120 KB
+/// schemas therefore pin ~500-600 MB per worker thread, not the
+/// "~30 MB" the serialized arithmetic suggests — the same class of hole
+/// round 45 closed in the sibling pattern cache with
+/// `PATTERN_CACHE_BYTES_BUDGET`. A byte budget over the RESIDENT
+/// estimate joins the entry cap; both evict FIFO (the entry cap's
+/// order), and the estimate deliberately over-charges, which only
+/// evicts earlier — the safe direction for a memory bound. Realistic
+/// catalogs (a few KB of schema per tool) stay well inside it.
+const STRICT_GATE_MEMO_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cheap over-estimate of the resident bytes one `Value` tree costs.
+/// Not a measurement: it charges a fixed per-node overhead plus each
+/// string's own bytes and a per-map-entry bucket, so node-dense schemas
+/// (the amplification the byte budget exists for) are priced, while
+/// byte-dense ones are under-charged relative to their true cost only
+/// where the tree is shallow. Over-estimating evicts earlier, which is
+/// the safe direction; under-estimating would loosen the bound.
+fn value_resident_bytes_estimate(value: &Value) -> usize {
+    const NODE: usize = std::mem::size_of::<Value>();
+    const STRING_HEADER: usize = 24;
+    const MAP_BUCKET: usize = 128;
+    const CONTAINER_HEADER: usize = 24;
+    match value {
+        Value::Null | Value::Bool(_) => NODE,
+        Value::Number(_) => NODE + 16,
+        Value::String(text) => NODE + STRING_HEADER + text.len(),
+        Value::Array(items) => items.iter().fold(NODE + CONTAINER_HEADER, |total, item| {
+            total.saturating_add(value_resident_bytes_estimate(item))
+        }),
+        Value::Object(map) => map
+            .iter()
+            .fold(NODE + CONTAINER_HEADER, |total, (key, item)| {
+                total
+                    .saturating_add(MAP_BUCKET)
+                    .saturating_add(STRING_HEADER)
+                    .saturating_add(key.len())
+                    .saturating_add(value_resident_bytes_estimate(item))
+            }),
+    }
+}
+
+/// The resident footprint one memo entry pins: its `normalized` tree
+/// plus its note.
+fn strict_gate_memo_entry_cost(entry: &StrictGateMemoEntry) -> usize {
+    entry
+        .normalized
+        .as_ref()
+        .map_or(0, value_resident_bytes_estimate)
+        .saturating_add(entry.note.as_ref().map_or(0, |note| note.len() + 24))
+        .saturating_add(std::mem::size_of::<StrictGateMemoEntry>())
+}
 
 thread_local! {
     static STRICT_GATE_MEMO: std::cell::RefCell<std::collections::HashMap<String, StrictGateMemoEntry>> =
@@ -1135,9 +1194,13 @@ thread_local! {
     // than 256 distinct tools (every step re-judged essentially every
     // tool mid-churn); the OLDEST entry goes instead, so warm verdicts
     // survive churn and the 256-entry bound stays.
+    // Round 48: each order slot carries the entry's resident-byte
+    // cost so an eviction can hand it back to the byte total without
+    // re-walking the evicted tree.
     static STRICT_GATE_MEMO_ORDER:
-        std::cell::RefCell<std::collections::VecDeque<String>> =
+        std::cell::RefCell<std::collections::VecDeque<(String, usize)>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static STRICT_GATE_MEMO_COST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Round 41 (fresh r10 review): the digest's SipHash key, drawn once
     // per thread. `DefaultHasher::new()` seeds the FIXED constants
     // (0, 0) — only `RandomState` randomizes — so the old
@@ -1176,23 +1239,49 @@ fn strict_gate_memo_key(serialized: &str) -> String {
 }
 
 fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
+    let cost = strict_gate_memo_entry_cost(entry);
     STRICT_GATE_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         if memo.contains_key(key) {
+            // Replacing an existing entry re-prices it: hand the old
+            // cost back before charging the new one, so the byte total
+            // tracks the table rather than its insert history.
+            let previous = STRICT_GATE_MEMO_ORDER.with(|order| {
+                let mut order = order.borrow_mut();
+                order
+                    .iter()
+                    .position(|(held, _)| held == key)
+                    .and_then(|index| order.remove(index))
+            });
+            if let Some((_, previous_cost)) = previous {
+                STRICT_GATE_MEMO_COST
+                    .with(|total| total.set(total.get().saturating_sub(previous_cost)));
+            }
             memo.insert(key.to_string(), entry.clone());
+            STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_add(cost)));
+            STRICT_GATE_MEMO_ORDER
+                .with(|order| order.borrow_mut().push_back((key.to_string(), cost)));
             return;
         }
-        if memo.len() >= STRICT_GATE_MEMO_MAX_ENTRIES {
-            // Round 42 (fresh r11 review): evict the OLDEST entry — the
-            // full-table clear re-judged every tool mid-churn.
-            if let Some(oldest) =
-                STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().pop_front())
-            {
-                memo.remove(&oldest);
-            }
-        }
         memo.insert(key.to_string(), entry.clone());
-        STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().push_back(key.to_string()));
+        STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().push_back((key.to_string(), cost)));
+        STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_add(cost)));
+        // Round 42 (fresh r11 review): evict the OLDEST entry — the
+        // full-table clear re-judged every tool mid-churn. Round 48: the
+        // byte budget evicts FIFO the same way, so a hostile catalog
+        // supplying many distinct large schemas cannot pin the
+        // per-thread resident footprint the entry cap alone left open.
+        while memo.len() > STRICT_GATE_MEMO_MAX_ENTRIES
+            || STRICT_GATE_MEMO_COST.with(|total| total.get()) > STRICT_GATE_MEMO_MAX_BYTES
+        {
+            let Some((oldest, oldest_cost)) =
+                STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().pop_front())
+            else {
+                break;
+            };
+            memo.remove(&oldest);
+            STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_sub(oldest_cost)));
+        }
     });
 }
 
@@ -4461,6 +4550,12 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                         // branch covers the node's key set — the
                         // fail-closed arm. The old name said the
                         // opposite of what it holds.
+                        //
+                        // Round 48: the node side's compiled pattern
+                        // judgment is invariant across the branch walk,
+                        // so build it once here instead of once per
+                        // branch inside `node_pins_cover_branch`.
+                        let node_side = SidePatternJudgment::new(obj);
                         let no_branch_covers = !branches.iter().any(|branch| {
                             branch_property_closure(branch, root).is_some_and(|closure| {
                                 closure == node_set
@@ -4481,7 +4576,9 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                                     // shape, and the enum/const judge arms read the
                                     // pins only against the node's own properties —
                                     // the branch-side half lives here.
-                                    && node_pins_cover_branch(obj, branch, root)
+                                    && node_pins_cover_branch_with(
+                                        obj, branch, root, &node_side,
+                                    )
                             })
                         });
                         pair_budget_give_back(budget);
@@ -4707,6 +4804,7 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                             obj,
                             &property_patterns,
                             PINNED_OBJECT_JUDGE_DEPTH,
+                            false,
                         )
                 })
             })
@@ -5802,6 +5900,7 @@ fn parent_pinned_members_survive(parent: &Map<String, Value>, survivor: &Value) 
                 survivor_obj,
                 &survivor_property_patterns,
                 PINNED_OBJECT_JUDGE_DEPTH,
+                false,
             )
     })
 }
@@ -6127,12 +6226,32 @@ thread_local! {
     static LAST_PATTERN_EXPANSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Rough per-entry byte cost: the leaked key plus the automaton the
-/// expansion product builds. Measured ~1.02 MB for product 10,000, so
-/// ~100 bytes per product unit plus the source. Over-estimating only
-/// evicts earlier, which is the safe direction for a memory bound.
+/// Per-source-byte charge for the automaton a pattern's own LENGTH
+/// builds, independent of any bounded-repeat product. Round 48: the
+/// round-45 basis priced only the `{n,m}` expansion product, so every
+/// source-length-driven automaton — a 16 KB flat alternation, a long
+/// literal run, a large character class — scored `expansion == 1` and
+/// was charged ~16.5 KB for an NFA whose size is O(source length), plus
+/// a retained lazy-DFA cache the model never charged at all. The table
+/// then admitted ~2,000 such entries while accounting them as ~33 MB.
+/// `32` bytes per source byte is an ESTIMATE chosen on the safe side
+/// (the module's own 4,000-literal flat-alternation probe compiles in
+/// fractions of a millisecond and stays far inside the crate's 10 MB
+/// `size_limit`); over-charging only evicts earlier, which is the safe
+/// direction for a memory bound, and the module already documents that
+/// no explicit `RegexBuilder::size_limit` is set here.
+const PATTERN_CACHE_SOURCE_BYTE_COST: usize = 32;
+
+/// Rough per-entry byte cost: the owned key, the automaton the
+/// expansion product builds, and the automaton the source length
+/// builds. Measured ~1.02 MB for product 10,000, so ~100 bytes per
+/// product unit plus the source and the per-source-byte term.
+/// Over-estimating only evicts earlier, which is the safe direction for
+/// a memory bound.
 fn pattern_cache_cost_bytes(pattern_len: usize, expansion: u64) -> usize {
-    pattern_len.saturating_add((expansion as usize).saturating_mul(100))
+    pattern_len
+        .saturating_add((expansion as usize).saturating_mul(100))
+        .saturating_add(pattern_len.saturating_mul(PATTERN_CACHE_SOURCE_BYTE_COST))
 }
 
 /// Total cached-automaton budget per thread. Bounds the measured 523 MB
@@ -7483,6 +7602,7 @@ fn value_clears_bounds_with(
                     alternative_obj,
                     &alternative_patterns,
                     PINNED_OBJECT_JUDGE_DEPTH,
+                    false,
                 )
             })
         });
@@ -7530,6 +7650,7 @@ fn value_clears_bounds_with(
                     items,
                     &items_property_patterns,
                     PINNED_OBJECT_JUDGE_DEPTH,
+                    false,
                 )
         }) {
             return false;
@@ -7976,6 +8097,20 @@ fn coverage_pin_chase_charge() -> bool {
 /// this scan would have owned, so they cover nothing (fail-closed), the
 /// same direction the enum arms draw past their caps.
 fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value) -> bool {
+    node_pins_cover_branch_with(obj, branch, root, &SidePatternJudgment::new(obj))
+}
+
+/// Round 48: the same judge, taking the NODE side's compiled pattern
+/// judgment from the caller. The coverage arm walks every branch of one
+/// union node, so the node side is invariant across the walk — the
+/// pre-r48 shape rebuilt the node's whole property-pattern map once per
+/// BRANCH (up to `STRICT_COVERAGE_BRANCH_CAP` = 512 rebuilds per node).
+fn node_pins_cover_branch_with(
+    obj: &Map<String, Value>,
+    branch: &Value,
+    root: &Value,
+    node_side: &SidePatternJudgment,
+) -> bool {
     let Some(target) = resolved_branch_definition(branch, root) else {
         return false;
     };
@@ -8012,32 +8147,34 @@ fn node_pins_cover_branch(obj: &Map<String, Value>, branch: &Value, root: &Value
     } else {
         Vec::new()
     };
-    let branch_patterns = compiled_property_patterns(target_obj);
-    let node_patterns = compiled_property_patterns(obj);
+    // Round 48: both sides' pattern judgments are built ONCE per call,
+    // not once per member. The pre-r48 shape compiled the branch's and
+    // the node's own `pattern` INSIDE the per-value closures below, so
+    // every enum member re-hashed the full pattern source.
+    let branch_side = SidePatternJudgment::new(target_obj);
     // Round 43 (fresh review, probe-proven at head): one side-clearing
     // funnel per direction, shared by both halves and by the joint
     // witness below. `value_clears_bounds_with` reads the side's own
     // `const`/`enum`, so clearing a side also requires membership in that
     // side's pins.
     let clears_branch = |value: &Value| {
-        value_clears_bounds_with(
-            value,
-            target_obj,
-            compiled_documented_pattern(target_obj).as_ref(),
-        ) && pinned_object_value_compatible_with(
-            value,
-            target_obj,
-            &branch_patterns,
-            PINNED_OBJECT_JUDGE_DEPTH,
-        )
+        value_clears_bounds_with(value, target_obj, branch_side.own.as_ref())
+            && pinned_object_value_compatible_with(
+                value,
+                target_obj,
+                &branch_side.properties,
+                PINNED_OBJECT_JUDGE_DEPTH,
+                true,
+            )
     };
     let clears_node = |value: &Value| {
-        value_clears_bounds_with(value, obj, compiled_documented_pattern(obj).as_ref())
+        value_clears_bounds_with(value, obj, node_side.own.as_ref())
             && pinned_object_value_compatible_with(
                 value,
                 obj,
-                &node_patterns,
+                &node_side.properties,
                 PINNED_OBJECT_JUDGE_DEPTH,
+                true,
             )
     };
     // Round 35 (fresh r8 review, live-proven): the converse half. The
@@ -8339,6 +8476,7 @@ fn pinned_object_value_compatible(member: &Value, other: &Map<String, Value>) ->
         other,
         &property_patterns,
         PINNED_OBJECT_JUDGE_DEPTH,
+        false,
     )
 }
 
@@ -8353,20 +8491,52 @@ fn pinned_object_value_compatible(member: &Value, other: &Map<String, Value>) ->
 fn compiled_property_patterns(
     other: &Map<String, Value>,
 ) -> std::collections::BTreeMap<String, Option<regex::Regex>> {
-    other
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|properties| {
-            properties
-                .iter()
-                .filter_map(|(name, schema)| {
-                    schema
-                        .as_object()
-                        .map(|schema| (name.clone(), compiled_documented_pattern(schema)))
-                })
-                .collect()
+    let Some(properties) = other.get("properties").and_then(Value::as_object) else {
+        return Default::default();
+    };
+    // Round 48: this map exists so a leaf can look up its property's
+    // compiled pattern. Where NO property schema carries a `pattern`
+    // every lookup answers `None` anyway, so building the O(properties)
+    // map — a `String` clone plus a BTreeMap insert per name — buys
+    // nothing. The coverage chase, the value funnel's `anyOf` chase and
+    // the pinned-object recursion rebuild this per branch / per value /
+    // per recursion level, so the wasted work was multiplicative.
+    if !properties.values().any(|schema| {
+        schema
+            .as_object()
+            .is_some_and(|schema| schema.contains_key("pattern"))
+    }) {
+        return Default::default();
+    }
+    properties
+        .iter()
+        .filter_map(|(name, schema)| {
+            schema
+                .as_object()
+                .map(|schema| (name.clone(), compiled_documented_pattern(schema)))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// One side's compiled pattern judgment, built ONCE per side: the side's
+/// own `pattern` plus every property schema's. Round 48: the two sites
+/// round 33 already hoisted (`wrapper_witness`'s `side_judgment` and the
+/// pair judge's member scan) build exactly this per side; the coverage
+/// arm's pin chase, the value funnel's `anyOf` chase and the
+/// pinned-object recursion instead rebuilt it per branch, per value and
+/// per recursion level. Same judgments, hoisted cost — no verdict moves.
+struct SidePatternJudgment {
+    own: Option<regex::Regex>,
+    properties: std::collections::BTreeMap<String, Option<regex::Regex>>,
+}
+
+impl SidePatternJudgment {
+    fn new(side: &Map<String, Value>) -> Self {
+        Self {
+            own: compiled_documented_pattern(side),
+            properties: compiled_property_patterns(side),
+        }
+    }
 }
 
 /// Recursion bound for the pinned-object judgment, mirroring the
@@ -8380,6 +8550,7 @@ fn pinned_object_value_compatible_with(
     other: &Map<String, Value>,
     property_patterns: &std::collections::BTreeMap<String, Option<regex::Regex>>,
     depth: usize,
+    chase: bool,
 ) -> bool {
     let Some(member_obj) = member.as_object() else {
         return true;
@@ -8425,6 +8596,21 @@ fn pinned_object_value_compatible_with(
         return false;
     }
     member_obj.iter().all(|(key, member_value)| {
+        // Round 48: the coverage arm's pin-chase pool charged ONE unit
+        // per enum member, but each member's judgment walks every
+        // carried key and, per key, the property schema's whole `enum`
+        // (a ≤4 KB `serialized_len_capped` walk) plus a linear
+        // membership scan, recursing to `PINNED_OBJECT_JUDGE_DEPTH`.
+        // The pool bounded member COUNT, not member WORK, so a member
+        // carrying 100 keys beside 4 KB property enums bought ~400 KB of
+        // byte-walking for a single unit. Charge per (member, property)
+        // leaf as well, so the pool bounds work; exhaustion reads as
+        // "this member does not clear" — the same fail-closed direction
+        // the per-member charge already draws. Sites outside the
+        // coverage chase pass `false` and keep their own budgets.
+        if chase && !coverage_pin_chase_charge() {
+            return false;
+        }
         other_properties
             .get(key)
             .and_then(Value::as_object)
@@ -8499,6 +8685,7 @@ fn pinned_object_value_compatible_with(
                         property_schema,
                         &nested_patterns,
                         depth - 1,
+                        chase,
                     ) && value_clears_bounds_with(
                         member_value,
                         property_schema,
@@ -8664,6 +8851,7 @@ fn wrapper_witness(
                     side_obj,
                     side_patterns,
                     PINNED_OBJECT_JUDGE_DEPTH,
+                    false,
                 )
         };
     // Round 48 (fresh review): `side_carries_unprovable_domain` reads only
@@ -9301,6 +9489,7 @@ fn schema_pair_satisfiable(
                             pinned,
                             &pinned_property_patterns,
                             PINNED_OBJECT_JUDGE_DEPTH,
+                            false,
                         )
                         && value_clears_bounds_with(member, other, other_pattern)
                         && pinned_object_value_compatible_with(
@@ -9308,6 +9497,7 @@ fn schema_pair_satisfiable(
                             other,
                             &property_patterns,
                             PINNED_OBJECT_JUDGE_DEPTH,
+                            false,
                         )
                 }) {
                     return false;
@@ -30892,6 +31082,7 @@ mod strict_fixwave_r43_defects {
                 other.as_object().unwrap(),
                 &patterns,
                 PINNED_OBJECT_JUDGE_DEPTH,
+                false,
             ),
             "a closure with no properties admits no key"
         );
@@ -30902,6 +31093,7 @@ mod strict_fixwave_r43_defects {
                 other.as_object().unwrap(),
                 &patterns,
                 PINNED_OBJECT_JUDGE_DEPTH,
+                false,
             ),
             "the empty object still satisfies a keyless closure"
         );
@@ -31776,7 +31968,14 @@ mod strict_fixwave_r46_coverage_budget {
             "the pinned member clears the branch, so the branch stays covering"
         );
         let spent = STRICT_COVERAGE_PIN_CHASE_BUDGET - coverage_pin_chase_remaining_for_test();
-        assert_eq!(spent, 1, "one member judged, one charge paid");
+        // Round 48: one member charge plus one property-leaf charge for
+        // the branch side (the node side is vacuous — the node pins, the
+        // branch does not, so only `clears_branch` runs). An uncharged
+        // regression leaves the pool full and this pin red.
+        assert_eq!(
+            spent, 2,
+            "one member charge plus one (member, property) leaf charge: {spent}"
+        );
     }
 
     #[test]
@@ -31883,16 +32082,33 @@ mod strict_fixwave_r46_memo_bound {
     fn the_live_key_count_tracks_the_entries_the_table_holds() {
         // Round 46: the table owns its keys, so the observability counter
         // must equal the entries it actually holds. The pre-r46 shape
-        // counted allocations that eviction never freed; this pin reddens
-        // if eviction stops releasing, or if the counter drifts from the
-        // table.
-        let mut tools = vec![distinct_pattern_tool("keys", 0, 64)];
+        // counted allocations that eviction never freed.
+        //
+        // Round 48 (fresh review): the original fixture was 64 cheap
+        // patterns — far under both the 4096-entry cap and the 32 MiB
+        // byte budget, so NO eviction ever ran and the two counters this
+        // pin compares move together unconditionally. It could not fail.
+        // The rotation below drives 5,000 distinct cheap patterns across
+        // 40 tools, past the entry cap, so eviction genuinely fires and
+        // the pin reddens if eviction stops releasing its key (the exact
+        // round-46(b) regression) or if the counter drifts from the table.
+        let mut tools: Vec<Tool> = (0..40)
+            .map(|tool| distinct_pattern_tool(&format!("keys{tool}"), tool * 125, 125))
+            .collect();
         let _ = prepare_tools_for_strict_mode(&mut tools);
         let (_, cached) = pattern_compile_counters_for_test();
         let held = COMPILED_PATTERNS.with(|cache| cache.borrow().len());
+        assert!(
+            held <= PATTERN_CACHE_MAX_ENTRIES,
+            "the entry cap must bound the table: {held}"
+        );
+        assert!(
+            held < 5_000,
+            "the rotation must actually evict, or this pin proves nothing: {held}"
+        );
         assert_eq!(
             cached, held,
-            "the live-key counter must equal the entries the table holds"
+            "the live-key counter must equal the entries the table holds AFTER eviction"
         );
     }
 
@@ -33117,6 +33333,166 @@ mod strict_fixwave_r48_docs {
             required_group_label(&["bad`name".to_string()]),
             "`bad'name`",
             "the backtick swap is unchanged"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r48_perf {
+    //! Round-48 pins: the budgets and caches the perf review found
+    //! unbounded or unpinned. Each pin reddens on the shape it covers.
+    use super::*;
+    use serde_json::json;
+
+    fn probe_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// One tool carrying `count` distinct HEAVY patterns — a nested
+    /// bounded repeat whose expansion product is exactly
+    /// `STRICT_PATTERN_EXPANSION_LIMIT` (10,000), so every screen admits
+    /// it and each compiles to a ~1 MB automaton. Each carries a pinned
+    /// member that SATISFIES it, because compilation only happens where
+    /// a pattern meets a value.
+    fn heavy_pattern_tool(name: &str, offset: usize, count: usize) -> Tool {
+        let properties: serde_json::Map<String, Value> = (0..count)
+            .map(|i| {
+                let index = offset + i;
+                let atom = format!("h{index}");
+                (
+                    format!("p{index}"),
+                    json!({
+                        "type": "string",
+                        "pattern": format!("({atom}{{1,100}}){{1,100}}"),
+                        "enum": [atom.clone()]
+                    }),
+                )
+            })
+            .collect();
+        let required: Vec<String> = (0..count).map(|i| format!("p{}", offset + i)).collect();
+        probe_tool(
+            name,
+            json!({"type": "object", "properties": properties, "required": required}),
+        )
+    }
+
+    #[test]
+    fn the_pattern_cache_byte_budget_bounds_heavy_automata() {
+        // The round-45 byte budget had NO pin anywhere in the tree: it
+        // could be deleted, `pattern_cache_cost_bytes` could return 0, or
+        // `PATTERN_CACHE_BYTES_BUDGET` could be raised to `usize::MAX`,
+        // and the whole sanitizer battery stayed green — while a hostile
+        // third-party MCP catalog regained the unbounded per-thread
+        // automaton leak round 45 exists to close (512 variants measured
+        // 523 MB RSS per worker thread).
+        //
+        // 40 distinct heavy patterns at ~1 MB of accounted cost each is
+        // ~38 MiB, past the 32 MiB budget and far under the 4096-entry
+        // cap, so ONLY the byte arm can evict here. Eight patterns per
+        // tool keeps every tool's schema far inside
+        // `STRICT_GATE_MEMO_MAX_SCHEMA_BYTES` (120,000) — an over-cap tool
+        // skips the gate entirely and would compile nothing.
+        let mut tools: Vec<Tool> = (0..5)
+            .map(|tool| heavy_pattern_tool(&format!("heavy{tool}"), tool * 8, 8))
+            .collect();
+        let _ = prepare_tools_for_strict_mode(&mut tools);
+        let cost = COMPILED_PATTERN_COST.with(|total| total.get());
+        let held = COMPILED_PATTERNS.with(|cache| cache.borrow().len());
+        let (_, cached) = pattern_compile_counters_for_test();
+        assert!(
+            cost <= PATTERN_CACHE_BYTES_BUDGET,
+            "the accounted automaton cost must stay inside the byte budget: {cost}"
+        );
+        // Both bounds matter: `< 40` reddens if the byte budget stops
+        // evicting, and `>= 20` reddens if the fixture silently stopped
+        // compiling (which would make `< 40` vacuously true).
+        assert!(
+            (20..40).contains(&held),
+            "the byte budget must have evicted SOME but not ALL entries: {held} held"
+        );
+        assert_eq!(
+            cached, held,
+            "an eviction must release its key: the live-key counter drifted"
+        );
+    }
+
+    #[test]
+    fn the_gate_memo_byte_budget_bounds_resident_entries() {
+        // The gate memo bounded ENTRIES (256) and the SERIALIZED schema
+        // (120 KB) but never the RESIDENT footprint of the `normalized`
+        // clone each entry stores — roughly an order of magnitude larger
+        // than its serialized form, so the documented "≤ 120 KB × 256"
+        // bound understated real memory. This pin inserts enough distinct
+        // node-dense schemas to blow the byte budget while staying under
+        // the entry cap, and asserts both bounds hold and that eviction
+        // actually released entries.
+        // 100 tools x 300 node-dense properties. Each property is a small
+        // object, which is where the resident/serialized amplification is
+        // largest (~10x on this shape), so each tool's ~52 KB serialized
+        // schema pins ~470 KB resident. 100 x ~470 KB is ~47 MB, past the
+        // 32 MiB byte budget and far under the 256-entry cap, so only the
+        // byte arm can evict here. Every tool stays far inside the
+        // 120,000-byte eligibility cap.
+        let filler = "a".repeat(48);
+        let mut tools: Vec<Tool> = Vec::new();
+        for tool in 0..100usize {
+            let mut properties = serde_json::Map::new();
+            for i in 0..300usize {
+                // A node-dense shape: many small objects, which is where
+                // the resident/serialized amplification is largest.
+                properties.insert(
+                    format!("p{i}"),
+                    json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                        "required": ["a"],
+                        "description": filler
+                    }),
+                );
+            }
+            // A per-tool marker keeps every tool's serialized bytes
+            // distinct, so each records its OWN memo entry.
+            properties.insert(
+                "marker".to_string(),
+                json!({"type": "string", "enum": [format!("m{tool}")]}),
+            );
+            let required: Vec<String> = properties.keys().cloned().collect();
+            tools.push(probe_tool(
+                &format!("memo{tool}"),
+                json!({"type": "object", "properties": properties, "required": required}),
+            ));
+        }
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            all_strict,
+            "the fixture must actually reach the memo: a refused tool records a normalized: None entry and evicts nothing"
+        );
+        let held = STRICT_GATE_MEMO.with(|memo| memo.borrow().len());
+        let cost = STRICT_GATE_MEMO_COST.with(|total| total.get());
+        assert!(
+            held <= STRICT_GATE_MEMO_MAX_ENTRIES,
+            "the entry cap must still hold: {held}"
+        );
+        assert!(
+            cost <= STRICT_GATE_MEMO_MAX_BYTES,
+            "the resident-byte budget must bound the table: {cost}"
+        );
+        // Both bounds matter: `< 100` reddens if the byte budget stops
+        // evicting, and `>= 20` reddens if the fixture stopped recording
+        // (which would make `< 100` vacuously true).
+        assert!(
+            (20..100).contains(&held),
+            "the byte budget must have evicted SOME but not ALL entries: {held} held"
         );
     }
 }
