@@ -58,7 +58,13 @@ use crate::models::Tool;
 /// Sanitize a JSON Schema in-place for DeepSeek strict-tool compatibility.
 ///
 /// Applies a sequence of normalisations chosen to be semantics-preserving:
-/// - Collapse `{"anyOf":[X, {"type":"null"}]}` → `X ∪ {"nullable": true}`
+/// - Collapse `{"anyOf":[X, {"type":"null"}]}` → `X ∪ {"nullable": true}`,
+///   where the collapse is refused and the authored union kept: a parent
+///   `type` that excludes null (round 42), a sibling `oneOf` the merge would
+///   make double-match (round 42), a closure pair the merge would co-locate
+///   (round 42), a branch carrying a `properties` map that collides with the
+///   parent's (round 45, `parent_keyword_collides`), and any node under
+///   `not`/`if` polarity (round 46, `under_negation`)
 /// - Inject `"properties": {}` on bare-object schemas
 /// - Prune dangling `required` entries — only where the dangling-name bet
 ///   is sound (round 33, fresh r6 review): same-instance object scopes at
@@ -675,6 +681,12 @@ pub(crate) const STRICT_REMOVAL_CONTEXT_NOTES: &[(&str, &str)] = &[
 /// and each name's length are bounded before assembly.
 const STRICT_NOTE_MAX_NAMES: usize = 20;
 const STRICT_NOTE_MAX_NAME_CHARS: usize = 120;
+/// Appended to a rendered note name that was cut at
+/// [`STRICT_NOTE_MAX_NAME_CHARS`]: without it the note tells the model a
+/// PREFIX was removed, which is not the parameter path the schema authored.
+/// The marker rides on top of the cap (the fragment stays bounded at
+/// `STRICT_NOTE_MAX_NAME_CHARS` + marker length).
+const STRICT_NOTE_TRUNCATION_MARKER: &str = "…";
 /// Cap on how many branch groups the composition note lists: each group's
 /// label is already name- and width-capped, but the group count itself was
 /// unbounded, so a hostile root composition with thousands of branches
@@ -789,10 +801,11 @@ const STRICT_PAIR_JUDGE_CALL_BUDGET: usize = 1024;
 /// the chase recurses through the union tree per pinned value, and a
 /// pathological nesting would otherwise multiply frame counts. Shared
 /// per tool like the pair budget; exhaustion fails closed for a judged
-/// constraint. (The pattern-compile budget is the one disclosed
-/// exception: its exhaustion abstains compatible — the pattern still
-/// ships and binds on the wire, the judge just stops guessing — see the
-/// compile-pool notes on `prepare_tools_for_strict_mode`.)
+/// constraint. (The pattern-compile budget is NOT an exception: since
+/// rounds 43/44 a present-but-unjudgeable `pattern` — drift-screened, over-cap, or
+/// budget-exhausted — fails the tool closed, the exhaustion case transiently
+/// and un-memoized — see the compile-pool notes on
+/// `prepare_tools_for_strict_mode`.)
 const STRICT_ANYOF_VALUE_CHASE_BUDGET: usize = 4096;
 
 /// Round 46 (fresh review, MEASURED): the coverage arm's per-branch pin
@@ -829,6 +842,19 @@ pub(crate) const STRICT_LITERAL_KEYS: &[&str] =
 /// the tool description so the model knows not to send them. Returns `true`
 /// only when every tool in the set can use strict mode.
 ///
+/// This function MUTATES the slice in place: a judged tool's `input_schema`
+/// is replaced by the enforced shape, its description gains the removal
+/// note, and its `strict` flag is set — including on a `false` return,
+/// where the tools that DID pass keep `strict: Some(true)` beside the ones
+/// that did not. The only production caller therefore treats `false` as
+/// all-or-nothing: `core/engine/tool_catalog.rs::active_tools_for_request`
+/// discards the reshaped slice wholesale, recomputes the pristine pre-funnel
+/// set from its immutable inputs (it deliberately does NOT snapshot before
+/// the funnel — see the note there) and clears every `strict` flag. A
+/// second caller that ignored this would reintroduce the round-44 mixed-set
+/// defect (some tools strict, some not, in one request) — the caller, not
+/// this function, is what makes the contract all-or-nothing.
+///
 /// Incompatible includes schemas the documented strict subset cannot
 /// represent faithfully: root alternatives, required nullables (`nullable`
 /// or a null-type union branch — `sanitize` collapses the common `X | null`
@@ -847,10 +873,15 @@ pub(crate) const STRICT_LITERAL_KEYS: &[&str] =
 /// the enforced shape, so a null-carrying shape under an *optional* property
 /// is exempt: the removal already represents it faithfully.
 ///
-/// Callers gate this pipeline on official DeepSeek-family routes
-/// (`crate::config::route_is_official_deepseek_family`): the reshaping
-/// follows DeepSeek's strict-mode documents and would strip keywords other
-/// providers document (e.g. `minItems`/`maxItems` on OpenAI).
+/// Callers gate this pipeline through the single predicate
+/// `crate::config::strict_tool_mode_for_route` (`core/engine.rs`,
+/// `tools/subagent/mod.rs`, `lib.rs`) — NOT through
+/// `crate::config::route_is_official_deepseek_family`, which round 44 made
+/// non-equivalent (the predicate additionally excludes
+/// `ApiProvider::DeepseekAnthropic` and requires a canonical `/beta` URL).
+/// The reshaping follows DeepSeek's strict-mode documents and would strip
+/// keywords other providers document (e.g. `minItems`/`maxItems` on
+/// OpenAI).
 pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
     let mut all_strict = true;
     for tool in tools {
@@ -862,27 +893,31 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // because an earlier tool spent the pool (probed round 28 with a
         // 40-union burner). Per-tool pooling keeps the original
         // per-node-quadratic bound the budget exists for (a schema's
-        // judgment work is bounded; registration order decides nothing)
-        // while the compile budget stays request-shared (the memo makes
-        // compiles one-time across the preparation).
+        // judgment work is bounded; registration order decides nothing).
         // Round 29: the compile budget pools per tool beside the pair
         // budget. The request-shared pool let one tool's 128 distinct
-        // patterns exhaust compilation for every LATER tool — and
-        // pattern-skip abstains compatible, so a later tool shipped
-        // `strict: true` with its only advertised value violating the
-        // skipped pattern on the wire (strictly worse than the pair-budget
-        // drain r28 fixed). The memo still makes compiles one-time across
-        // the preparation, so legitimate catalogs pay each distinct
-        // pattern once and later tools mostly memo-hit. Within one tool
-        // the pool stays finite: a union-heavy schema can exhaust it after
-        // the budget's distinct patterns, and past it the judge abstains
-        // compatible like every other compile skip — the one disclosed
-        // exception (see `compiled_documented_pattern`'s budget comment),
-        // so within the exhausted tool a member violating a
-        // not-yet-compiled pattern can still ship strict. That residual
-        // is order-dependent availability and the disclosed abstain
-        // direction, never a silent guess: the judge never answers a
-        // pattern it could not compile.
+        // patterns exhaust compilation for every LATER tool — and at
+        // round 29 a pattern-skip abstained compatible, so a later tool
+        // shipped `strict: true` with its only advertised value violating
+        // the skipped pattern on the wire (strictly worse than the
+        // pair-budget drain r28 fixed). The memo still makes compiles
+        // one-time across the preparation, so legitimate catalogs pay each
+        // distinct pattern once and later tools mostly memo-hit.
+        // Rounds 43/44 REVERSED that abstention: a present-but-unjudgeable
+        // `pattern` — a drift-screened source, an over-cap source, or a
+        // drained compile budget — now FAILS THE TOOL CLOSED, in both
+        // consumers of `compiled_documented_pattern`'s `None` (the
+        // pinned-member arm and the pin-free node arm in
+        // `has_unsatisfiable_bare_string_domain`). Within one tool the pool
+        // stays finite: a union-heavy schema can exhaust it after the
+        // budget's distinct patterns, and every not-yet-compiled pattern
+        // past it refuses instead of shipping an unjudged `strict: true`.
+        // The budget case is TRANSIENT: the exhaustion verdict is
+        // deliberately NOT memoized, so a warm thread retries the source
+        // and verdicts converge toward the budget-independent answer (see
+        // `strict_gate_budgets_drained`). The availability cost is accepted
+        // deliberately — the judge never answers a pattern it could not
+        // compile, and certifying an empty language 400s every call.
         PATTERN_COMPILES_THIS_TOOL.with(|counter| counter.set(0));
         PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.set(STRICT_PAIR_JUDGE_CALL_BUDGET));
         ANYOF_VALUE_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_ANYOF_VALUE_CHASE_BUDGET));
@@ -908,8 +943,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // gates draw — round 40 raised it from the original 64 KB raw
         // KEY cap, which left mid-size judge-heavy catalogs unmemoized)
         // skip the memo and re-pay the full gate every step, and a full
-        // table clears (hostile catalog churn cannot grow it without
-        // bound). Round 40: the KEY itself is a fixed-width digest
+        // table evicts its oldest entry (round 42 — hostile catalog churn
+        // cannot grow it without bound). Round 40: the KEY itself is a
+        // fixed-width digest
         // (SipHash of the serialized bytes plus its length), so the
         // stored key no longer scales with the schema and the entry
         // footprint alone carries the bound.
@@ -1047,8 +1083,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
 /// ("the gate verdict is a pure function of the schema bytes") is false
 /// while the thread-lifetime `COMPILED_PATTERNS` cache exists — cache hits
 /// bypass the compile budget's tick, so the same bytes judge DIFFERENTLY
-/// on a warm thread (cold: patterns past the budget abstain compatible;
-/// warm: they judge and can fail closed), and the pair/chase pools spend
+/// on a warm thread (cold: a pattern past the budget is unjudgeable and
+/// refuses the tool closed; warm: it compiles and judges exactly), and
+/// the pair/chase pools spend
 /// differently behind it. A verdict reached under a drained budget is
 /// therefore not recorded in the gate memo at all: the next call re-judges
 /// against the warm pool, where strictly more patterns judge, so verdicts
@@ -1190,31 +1227,53 @@ fn apply_strict_gate_verdict(tool: &mut Tool, entry: &StrictGateMemoEntry, all_s
     tool.strict = Some(true);
 }
 
+/// Neutralize one schema-authored character for a model-facing note:
+/// control characters, line/paragraph separators and bidi format characters
+/// become spaces (a name carrying a newline would otherwise split the code
+/// span and forge follow-on sentences). Shared by every note builder that
+/// interpolates schema-authored names, so the neutralization invariant has
+/// exactly one definition.
+fn neutralize_note_char(c: char) -> char {
+    if c.is_control() || is_line_or_bidi_separator(c) {
+        ' '
+    } else {
+        c
+    }
+}
+
+/// Neutralize a schema-authored name for inclusion in a model-facing note:
+/// [`neutralize_note_char`] per character, a backtick becomes an apostrophe so
+/// it cannot break out of the code span, and the fragment is capped at
+/// [`STRICT_NOTE_MAX_NAME_CHARS`]. A name longer than the cap carries
+/// [`STRICT_NOTE_TRUNCATION_MARKER`] so the model reads it as a truncated
+/// prefix and not as the real parameter path (`enforce_strict_subset` builds
+/// chain-qualified names such as `site.name`, which can exceed the cap).
+///
+/// Every note builder that RENDERS a schema-authored name goes through this
+/// function — the xAI dead-oneOf note used to carry only the backtick swap,
+/// and the root-composition group labels hand-rolled the truncate plus
+/// backtick swap. The one deliberate exception is [`required_group_names`]:
+/// its dedup key must NOT be width-capped, so it shares the neutralization
+/// through [`neutralize_note_char`] and leaves the capping to
+/// [`required_group_label`].
+fn note_name_fragment(name: &str) -> String {
+    let mut chars = name.chars();
+    let mut fragment: String = (&mut chars)
+        .take(STRICT_NOTE_MAX_NAME_CHARS)
+        .map(neutralize_note_char)
+        .collect();
+    let truncated = chars.next().is_some();
+    fragment = fragment.replace('`', "'");
+    if truncated {
+        fragment.push_str(STRICT_NOTE_TRUNCATION_MARKER);
+    }
+    fragment
+}
+
 /// Assemble the model-facing removal note. Names are backticked (they are
 /// schema-controlled and must read as data, not prose), individually
 /// truncated, and capped in count — a hostile schema may carry arbitrarily
 /// many long names, and this text ships on every request.
-/// Neutralize a schema-authored name for inclusion in a model-facing note.
-/// Control characters, line/paragraph separators and bidi format characters
-/// become spaces (a name carrying a newline would otherwise split the code
-/// span and forge follow-on sentences), a backtick becomes an apostrophe so it
-/// cannot break out of the span, and the fragment is capped. Every note
-/// builder that interpolates schema-authored names goes through this one
-/// function -- the xAI dead-oneOf note used to carry only the backtick swap.
-fn note_name_fragment(name: &str) -> String {
-    name.chars()
-        .take(STRICT_NOTE_MAX_NAME_CHARS)
-        .map(|c| {
-            if c.is_control() || is_line_or_bidi_separator(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .replace('`', "'")
-}
-
 fn strict_removal_note(removed: &[String], narrowed_maps: usize, widened_consts: usize) -> String {
     // The removal sentence only renders when something was actually
     // removed: a narrowing-only tool (hybrid `additionalProperties` beside
@@ -3982,6 +4041,33 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     {
         return None;
     }
+    // Round 48 (fresh review): the ORDER of the two pattern-consuming gates
+    // is deliberate. `compiled_documented_pattern` spends the per-tool
+    // compile pool (refilled in `prepare_tools_for_strict_mode`), and
+    // `has_strict_incompatible_composition` spends it too — it compiles
+    // node patterns through the pinned-member funnel, the const arm, the
+    // pair judge and the coverage chase. With the composition gate first,
+    // that spend can leave the pool empty, and every later
+    // `compiled_documented_pattern` in the string-domain walk then returns
+    // `BudgetExhausted` → `None` → `node_refuses`: the gate whose whole
+    // job is judging `pattern` sources was refused by ANOTHER gate's
+    // spend. Because the caller is all-or-nothing
+    // (`active_tools_for_request`), one tool's cold-thread starvation
+    // drops the entire catalog out of strict mode for the request.
+    //
+    // So the string-domain walk runs FIRST and always sees a full pool; the
+    // composition gate runs after and may drain what is left. This is a
+    // guarantee about WHO starves, not a wider budget: a tool whose own
+    // distinct-pattern count exceeds `STRICT_PATTERN_COMPILE_BUDGET`
+    // still fails closed, now through the composition gate's round-43
+    // unjudgeable-pattern arm instead of `node_refuses`. Both gates return
+    // `None` here, so a tool both would refuse still fails closed and the
+    // reorder changes only which gate reports first. `BudgetExhausted` is
+    // deliberately NOT treated as "retry next request" — that would
+    // re-open the fail-open rounds 43/44 closed.
+    if has_unsatisfiable_bare_string_domain(&normalized) {
+        return None;
+    }
     if has_strict_incompatible_composition(&normalized, &normalized, true) {
         return None;
     }
@@ -3993,13 +4079,6 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     // The window is judgeable directly; an unsatisfiable one fails the
     // tool closed like every other judged-unsatisfiable shape.
     if has_unsatisfiable_bare_numeric_window(&normalized) {
-        return None;
-    }
-    // Round 44: the string twin of the numeric window above — a pin-free
-    // `pattern` was judged nowhere, so a wire-SyntaxError spelling (or one
-    // beside a documented `format`) shipped `strict: true` on a language
-    // the endpoint rejects.
-    if has_unsatisfiable_bare_string_domain(&normalized) {
         return None;
     }
     // Round 44: ship the ONE definition spelling DeepSeek's strict-mode
@@ -5769,10 +5848,13 @@ fn value_satisfies_declared_type(value: &Value, schema_type: &str) -> bool {
 // larger than the bound is a 100 % miss rate, so the bound must sit above
 // any working set the byte budget holds, and eviction must free the key.
 // (3) A per-tool compile budget (round 29) bounds even that tail: past
-// `STRICT_PATTERN_COMPILE_BUDGET` compiles within one tool the judge
-// abstains compatible-by-default — the pattern still ships and binds on
-// the wire, the judge does not guess — so no wire-legal schema can make
-// request preparation pay seconds per call forever.
+// `STRICT_PATTERN_COMPILE_BUDGET` compiles within one tool a
+// not-yet-compiled source is unjudgeable, and since rounds 43/44 a
+// present-but-unjudgeable `pattern` fails the tool closed — the pattern
+// does not ship unjudged, and the judge does not guess. The exhaustion
+// verdict is deliberately NOT cached, so a warm thread retries the source.
+// No wire-legal schema can make request preparation pay seconds per call
+// forever.
 thread_local! {
     static COMPILED_PATTERNS: std::cell::RefCell<
         std::collections::HashMap<std::sync::Arc<str>, Option<regex::Regex>>,
@@ -5800,9 +5882,11 @@ thread_local! {
     static PATTERN_CACHED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Compiles one tool's preparation may pay before the pattern judge
-/// abstains compatible: 128 screened compiles (see the expansion screen in
-/// `compile_documented_pattern` — the screen is what bounds both the
+/// Compiles one tool's preparation may pay before a pattern source is
+/// unjudgeable and its node fails the tool closed (rounds 43/44; the
+/// exhaustion verdict is transient, not memoized): 128 screened compiles
+/// (see the expansion screen in `compile_documented_pattern` — the screen
+/// is what bounds both the
 /// compile cost and the match cost; the pre-screen worst legal compile
 /// measured 11-15 ms, not the ~1.5 ms this comment used to claim, and a
 /// budget-full request paid ~1 s recurring) stay well under the seconds
@@ -5810,6 +5894,11 @@ thread_local! {
 /// the memo makes each distinct pattern a one-time compile, so
 /// legitimate catalogs spend the budget on first sight only.
 const STRICT_PATTERN_COMPILE_BUDGET: usize = 128;
+
+/// Byte bound on a `pattern` SOURCE the judge will even try to compile: past
+/// it the source is unjudgeable and its node fails the tool closed. Checked
+/// both caller-side (the cheap pre-filter) and inside the compile body.
+const STRICT_PATTERN_SOURCE_MAX_BYTES: usize = 16_384;
 
 /// Judged keywords whose wire semantics conjunct with a sibling `$ref`
 /// (draft 2020-12: applicator and vocabulary keywords compose) while every
@@ -5955,7 +6044,7 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
         // wire-SyntaxError or over-expansion sources can never produce a
         // verdict, so charging their rejection let 128 of them starve the
         // tool's later fully-judgeable patterns.
-        if pattern.len() > 16_384 {
+        if pattern.len() > STRICT_PATTERN_SOURCE_MAX_BYTES {
             return None;
         }
         // Round 31: the tick lives INSIDE the compile body, behind the
@@ -6087,9 +6176,9 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     LAST_PATTERN_EXPANSION.with(|cell| cell.set(0));
     // Compile work scales with the pattern source, and a judge site pays
     // it per node (or per pair call) on the per-request path. Past this
-    // bound the judge abstains compatible-by-default; the pattern still
-    // ships and binds on the wire, the judge does not guess — the same
-    // line the ECMA-only spellings draw.
+    // bound the source is unjudgeable and its node fails the tool closed
+    // (rounds 43/44 — the same direction the ECMA-only spellings take):
+    // the pattern does not ship unjudged and the judge does not guess.
     // Round 24: the source cap was the round-21 compile-cost bound, but
     // compile cost is expansion-driven (the screen above now bounds it —
     // a flat 16 KB literal alternation compiles in fractions of a
@@ -6099,7 +6188,7 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     // unjudged (the round-23 review's oversize-pattern witness). 16 KB
     // lets real validated patterns be judged; the expansion screen and
     // the per-request compile budget remain the actual cost bounds.
-    if pattern.len() > 16_384 {
+    if pattern.len() > STRICT_PATTERN_SOURCE_MAX_BYTES {
         return PatternCompileOutcome::Final(None);
     }
     // Regex-dialect drift the judge cannot paper over: a case-insensitive
@@ -11848,19 +11937,13 @@ fn required_group_names(item: &Value) -> Option<(String, Vec<String>)> {
     if total.is_empty() {
         return None;
     }
+    // Shares [`neutralize_note_char`] with [`note_name_fragment`]: the
+    // neutralization invariant must have one definition, while the WIDTH cap
+    // deliberately does not apply here — the dedup key below must stay a
+    // faithful name set.
     let neutralized: Vec<String> = total
         .iter()
-        .map(|name| {
-            name.chars()
-                .map(|c| {
-                    if c.is_control() || is_line_or_bidi_separator(c) {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect()
-        })
+        .map(|name| name.chars().map(neutralize_note_char).collect())
         .collect();
     let mut key_names = neutralized.clone();
     key_names.sort();
@@ -11963,11 +12046,11 @@ fn strip_dependent_keywords(schema: &mut Value) -> bool {
 /// Render one root-composition branch's `required` names — already
 /// neutralized by [`required_group_names`] — as a code-span label list
 /// for the composition note. Names are schema-controlled — hostile MCP
-/// schemas reach the pipeline verbatim — so each gets the same treatment
-/// the removal note applies: per-name truncation and backticks swapped
-/// for apostrophes so they cannot break out of the code span, and a cap
-/// on how many names one group contributes (the remainder is counted,
-/// not rendered).
+/// schemas reach the pipeline verbatim — so each goes through
+/// [`note_name_fragment`], the same per-name truncation (with its
+/// truncation marker) and backtick-for-apostrophe swap the removal note
+/// applies, and a cap on how many names one group contributes (the
+/// remainder is counted, not rendered).
 fn required_group_label(names: &[String]) -> String {
     // Round 28: dedupe before capping and counting — the remainder count
     // was computed pre-dedup, so a branch with duplicate `required`
@@ -11982,10 +12065,7 @@ fn required_group_label(names: &[String]) -> String {
     let mut label_names: Vec<String> = unique
         .iter()
         .take(STRICT_NOTE_MAX_NAMES)
-        .map(|name| {
-            let truncated: String = name.chars().take(STRICT_NOTE_MAX_NAME_CHARS).collect();
-            format!("`{}`", truncated.replace('`', "'"))
-        })
+        .map(|name| format!("`{}`", note_name_fragment(name)))
         .collect();
     label_names.sort();
     label_names.dedup();
@@ -32983,6 +33063,60 @@ mod strict_fixwave_r48_tail {
         assert_eq!(
             schema["$defs"]["Node"]["properties"]["next"]["$ref"], "#/$defs/Node",
             "the optional recursive reference survives the pipeline"
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_r48_docs {
+    use super::*;
+
+    #[test]
+    fn a_truncated_note_name_carries_the_marker() {
+        // `enforce_strict_subset` builds chain-qualified names (`site.name`)
+        // that can exceed the per-name cap; without a marker the note tells
+        // the model a PREFIX was removed, which is not the parameter path.
+        let long = format!("site.{}", "x".repeat(STRICT_NOTE_MAX_NAME_CHARS + 10));
+        let fragment = note_name_fragment(&long);
+        assert!(
+            fragment.ends_with(STRICT_NOTE_TRUNCATION_MARKER),
+            "a name past the cap must render visibly truncated: {fragment}"
+        );
+        assert_eq!(
+            fragment.chars().count(),
+            STRICT_NOTE_MAX_NAME_CHARS + STRICT_NOTE_TRUNCATION_MARKER.chars().count(),
+            "the marker rides on top of the cap; the fragment stays bounded"
+        );
+        assert!(
+            !fragment.contains(&"x".repeat(STRICT_NOTE_MAX_NAME_CHARS + 1)),
+            "the tail past the cap is dropped: {fragment}"
+        );
+
+        // A name at the cap renders unchanged — the marker is not applied to
+        // names the cap did not cut.
+        let at_cap = "y".repeat(STRICT_NOTE_MAX_NAME_CHARS);
+        assert_eq!(note_name_fragment(&at_cap), at_cap);
+
+        // A short name renders unchanged.
+        assert_eq!(note_name_fragment("site.name"), "site.name");
+    }
+
+    #[test]
+    fn the_group_label_shares_the_note_fragment_contract() {
+        // Round 48: `required_group_label` routes through
+        // `note_name_fragment` instead of hand-rolling the truncate plus
+        // backtick swap, so a composition label truncated at the cap is
+        // marked the same way the removal note marks it.
+        let long = "z".repeat(STRICT_NOTE_MAX_NAME_CHARS + 5);
+        let label = required_group_label(std::slice::from_ref(&long));
+        assert!(
+            label.contains(STRICT_NOTE_TRUNCATION_MARKER),
+            "a truncated group label must carry the marker: {label}"
+        );
+        assert_eq!(
+            required_group_label(&["bad`name".to_string()]),
+            "`bad'name`",
+            "the backtick swap is unchanged"
         );
     }
 }
