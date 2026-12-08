@@ -426,7 +426,7 @@ pub(crate) fn secure_codewhale_owned_windows_path(
     Ok(())
 }
 
-/// Create a private temporary file before any credential bytes are written.
+/// Create a new Windows file with a protected, current-user-only DACL.
 #[cfg(windows)]
 pub(crate) fn create_private_windows_file(path: &Path) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -926,6 +926,57 @@ mod tests {
         std::fs::write(&path, contents).expect("fixture");
         secure_codewhale_owned_windows_path(&path, false).expect("owner-only file");
         (dir, path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_windows_create_protects_empty_file_and_refuses_to_replace_it() {
+        use std::io::Write as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR,
+            SE_DACL_PROTECTED,
+        };
+
+        let _env = crate::test_support::lock_test_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("private-fixture");
+        let mut file = create_private_windows_file(&path).expect("create protected file");
+        verify_windows_owner_only_handle(file.as_raw_handle()).expect("owner-only at creation");
+
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: The file stays open and Windows initializes the output pointer.
+        let result = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(result, ERROR_SUCCESS);
+        assert!(!descriptor.is_null());
+        let _descriptor = WindowsLocalAllocation(descriptor.cast());
+        let mut control = 0;
+        let mut revision = 0;
+        // SAFETY: The descriptor is live and both output pointers are writable.
+        let found =
+            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+        assert_ne!(found, 0, "read DACL control flags");
+        assert_ne!(control & SE_DACL_PROTECTED, 0, "disable DACL inheritance");
+
+        file.write_all(b"fixture").expect("write fixture");
+        let error = create_private_windows_file(&path).expect_err("existing path must be kept");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
     }
 
     #[cfg(windows)]
