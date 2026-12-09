@@ -2030,7 +2030,7 @@ mod tests {
     fn moonshot_default_and_aliases_use_kimi_k3() {
         let registry = ModelRegistry::default();
 
-        for requested in [None, Some("kimi"), Some("kimi-k2")] {
+        for requested in [None, Some("kimi"), Some("kimi-k2"), Some("kimi-code")] {
             let resolved = registry.resolve_ok(requested, Some(ProviderKind::Moonshot));
 
             assert_eq!(resolved.resolved.provider, ProviderKind::Moonshot);
@@ -2042,6 +2042,8 @@ mod tests {
         let explicit_legacy =
             registry.resolve_ok(Some("kimi-k2.7-code"), Some(ProviderKind::Moonshot));
         assert_eq!(explicit_legacy.resolved.id, "kimi-k2.7-code");
+        assert!(explicit_legacy.resolved.supports_tools);
+        assert!(explicit_legacy.resolved.supports_reasoning);
     }
 
     #[test]
