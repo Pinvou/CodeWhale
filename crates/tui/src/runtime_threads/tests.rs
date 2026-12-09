@@ -4753,6 +4753,162 @@ fn remove_turn_clears_staged_and_parked_usage_state() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The directory-scan listing must hold `turn_mutation` across each turn's
+/// disk read + stage lookup (review 6254573167): the flush writes the fresher
+/// disk form and then drops the stage under that boundary, so a boundary-free
+/// listing could read the pre-flush disk form and then miss the removed
+/// stage — a receipt accepted before the read began temporarily vanishing
+/// from `/v1/usage` and from fork copies. Pin the hold itself: while the
+/// boundary is externally owned, the listing cannot complete; releasing it
+/// unblocks the listing, which returns the staged form. Deleting the
+/// listing's boundary hold turns the blocked phase green (the listing
+/// completes without it); the source pin keeps the hold anchored to the
+/// read+lookup pair.
+#[test]
+fn turn_listing_reads_run_inside_the_mutation_boundary() {
+    let dir = test_runtime_dir();
+    let store = std::sync::Arc::new(RuntimeThreadStore::open(dir.clone()).expect("open store"));
+    let turn = sample_turn("thr_bound", "turn_bound", RuntimeTurnStatus::InProgress);
+    store.save_turn(&turn).expect("persist base turn");
+
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+    assert!(
+        store
+            .append_routed_usage_staged(
+                &turn.id,
+                "sink:response:0",
+                crate::cost_status::EffectiveRouteUsage {
+                    route,
+                    usage: Usage {
+                        input_tokens: 13,
+                        ..Usage::default()
+                    },
+                },
+            )
+            .expect("staged append"),
+        "the staged append must be accepted"
+    );
+
+    // Own the boundary, then list from another thread: the listing must
+    // block until the boundary is released.
+    let boundary = store.turn_mutation.lock();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let listed_store = std::sync::Arc::clone(&store);
+    let lister = std::thread::spawn(move || {
+        let listed = listed_store
+            .list_turns_for_thread("thr_bound")
+            .expect("listing after the boundary is released");
+        let staged_len = listed
+            .iter()
+            .map(|listed| listed.routed_usage.len())
+            .max()
+            .unwrap_or(0);
+        done_tx.send(staged_len).expect("report the listing");
+    });
+    let mut completed_early = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if done_rx.try_recv().is_ok() {
+            completed_early = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !completed_early,
+        "the listing completed while turn_mutation was externally held — \
+         the disk read + stage lookup pair is not running inside the boundary"
+    );
+    drop(boundary);
+    let staged_len = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the listing completes once the boundary is released");
+    lister.join().expect("listing thread joins cleanly");
+    assert_eq!(
+        staged_len, 1,
+        "the listing must still see the staged form — boundary, not exclusion"
+    );
+
+    // Source pin: the boundary hold sits before the turn file's disk read
+    // (the stage lookup and the read are one section), not merely somewhere
+    // in the scan loop.
+    let src = include_str!("../runtime_threads.rs");
+    assert!(
+        src.contains(
+            "let _turn_mutation = self.turn_mutation.lock();\n            let raw = read_store_file(&path)"
+        ),
+        "list_all_turns must hold turn_mutation across the disk read and the \
+         stage lookup, not around unrelated scan work"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The flush-then-list order must return the persisted form (review
+/// 6254573167): after `flush_routed_usage_staged` lands — disk fresh, stage
+/// gone — the listing reads the fresh disk form rather than losing the
+/// record. Together with the boundary pin above and the staging-coherence
+/// test, this covers both schedules the boundary permits.
+#[test]
+fn turn_listing_after_a_flush_returns_the_persisted_form() {
+    let dir = test_runtime_dir();
+    let store = RuntimeThreadStore::open(dir.clone()).expect("open store");
+    let turn = sample_turn("thr_bound2", "turn_bound2", RuntimeTurnStatus::InProgress);
+    store.save_turn(&turn).expect("persist base turn");
+
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+    assert!(
+        store
+            .append_routed_usage_staged(
+                &turn.id,
+                "sink:response:0",
+                crate::cost_status::EffectiveRouteUsage {
+                    route,
+                    usage: Usage {
+                        input_tokens: 14,
+                        ..Usage::default()
+                    },
+                },
+            )
+            .expect("staged append")
+    );
+    store
+        .flush_routed_usage_staged(&turn.id)
+        .expect("flush lands: disk fresh, stage gone");
+    assert!(
+        store.routed_usage_staged.lock().get(&turn.id).is_none(),
+        "a successful flush clears the stage"
+    );
+    let listed = store
+        .list_turns_for_thread("thr_bound2")
+        .expect("coherent listing after flush");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|listed| listed.routed_usage.len())
+            .max()
+            .unwrap_or(0),
+        1,
+        "the receipt the flush persisted must survive in the listing"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A failed batch flush must not silently drop the staged batch: the
 /// already-acknowledged records whose sinks returned true are journaled only
 /// when the append itself fails, so losing them here would be an

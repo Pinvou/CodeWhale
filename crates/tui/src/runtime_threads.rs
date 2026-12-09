@@ -1926,6 +1926,8 @@ impl RuntimeThreadStore {
         Ok(out)
     }
 
+    /// Every turn of one thread (delegates to [`Self::list_all_turns`] and
+    /// inherits its `turn_mutation` contract).
     pub fn list_turns_for_thread(&self, thread_id: &str) -> Result<Vec<TurnRecord>> {
         validated_record_id(thread_id, "thread id")?;
         let mut out = self.list_all_turns()?;
@@ -1935,7 +1937,9 @@ impl RuntimeThreadStore {
 
     /// Every turn in the store, sorted by creation time. One directory scan;
     /// callers that need multiple threads' turns (boot recovery) use this
-    /// instead of paying a full scan per thread (#3757).
+    /// instead of paying a full scan per thread (#3757). Callers must not
+    /// already hold `turn_mutation` (parking_lot guards are not reentrant):
+    /// each turn's disk read + stage lookup runs under that boundary below.
     pub fn list_all_turns(&self) -> Result<Vec<TurnRecord>> {
         let mut out = Vec::new();
         let turns_dir = checked_existing_runtime_store_dir(&self.turns_dir)?;
@@ -1947,6 +1951,27 @@ impl RuntimeThreadStore {
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
+            // Stage-coherent listing, mirroring `load_turn`: a turn with
+            // staged routed-usage appends has a stale on-disk form (disk
+            // trails by up to one batch), and the listing consumers — usage
+            // aggregation, the `/v1/usage` and per-thread cost surfaces, fork
+            // copying — must not under-report the newest spend between batch
+            // flushes. The staged form is the disk record plus appends, so
+            // substituting it is always a strictly fresher view.
+            //
+            // The disk read and the stage lookup are one mutation-boundary
+            // read. `flush_routed_usage_staged` (and the settlement save)
+            // writes the fresher disk form and then drops the stage while
+            // holding `turn_mutation`, so a boundary-free pair could observe
+            // the pre-flush disk form together with the post-flush removed
+            // stage — a receipt accepted before the read began temporarily
+            // vanishing from `/v1/usage` and from fork copies. Holding the
+            // boundary per turn makes the pair atomic: either the flush
+            // landed first (fresh disk, no stage) or it has not run (stale
+            // disk, stage present). (`load_turn` orders stage-first and
+            // needs no boundary; lock order here matches the flush path:
+            // `turn_mutation` → `routed_usage_staged`.)
+            let _turn_mutation = self.turn_mutation.lock();
             let raw = read_store_file(&path)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
             #[cfg(test)]
@@ -1961,13 +1986,6 @@ impl RuntimeThreadStore {
                     CURRENT_RUNTIME_SCHEMA_VERSION
                 );
             }
-            // Stage-coherent listing, mirroring `load_turn`: a turn with
-            // staged routed-usage appends has a stale on-disk form (disk
-            // trails by up to one batch), and the listing consumers — usage
-            // aggregation, the `/v1/usage` and per-thread cost surfaces, fork
-            // copying — must not under-report the newest spend between batch
-            // flushes. The staged form is the disk record plus appends, so
-            // substituting it is always a strictly fresher view.
             if let Some(staged) = self.routed_usage_staged.lock().get(&turn.id) {
                 turn = staged.turn.clone();
             }
