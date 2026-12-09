@@ -182,12 +182,16 @@ impl NativeMemoryStore {
     ///
     /// Content is screened like any other store entry: a legacy file written
     /// under the advisory-only regime may hold captured secrets, and import
-    /// must not bulk-inject them into every future prompt. The file is
-    /// screened as a whole — not line by line — so a secret split across
-    /// lines (`the password is\nhunter2`) cannot slip between per-line
-    /// checks. One tripping note refuses the whole import: nothing
-    /// partially migrates, and the legacy file is left untouched so it can
-    /// be cleaned and imported again.
+    /// must not bulk-inject them into every future prompt. The screen keeps
+    /// the import atomic — one tripping note refuses the whole import, the
+    /// legacy file is left untouched so it can be cleaned and imported again
+    /// — but it runs per note, at Markdown bullet boundaries, not on the
+    /// whole-file collapsed projection: bridging independent notes let two
+    /// date bullets (`2024-02-01`, `2024-03-01`) join into an 11+-digit
+    /// phantom and refuse an otherwise-importable file (review 6255133604).
+    /// Continuation lines stay inside their note, so the cross-line shapes
+    /// the whole-file screen existed for (`the password is\nhunter2`, a card
+    /// number wrapped mid-note) still bridge within their segment.
     pub fn import_legacy(&self, legacy_path: &Path) -> Result<bool> {
         self.with_write_lock(|| {
             if !legacy_path.is_file() || self.global_path().exists() {
@@ -198,7 +202,9 @@ impl NativeMemoryStore {
             if content.trim().is_empty() {
                 return Ok(false);
             }
-            refuse_sensitive_note(&content)?;
+            for segment in split_note_segments(&content) {
+                refuse_sensitive_note(segment)?;
+            }
             let target = self.global_path();
             ensure_memory_file(&target)?;
             fs::write(&target, content)?;
@@ -945,6 +951,30 @@ fn refuse_sensitive_note(note: &str) -> Result<()> {
         return Err(SensitiveNoteRefusal.into());
     }
     Ok(())
+}
+
+/// Split a legacy memory file into note segments at Markdown bullet
+/// boundaries (`- `, `* `, `+ ` starting a line). Bullets are the notes the
+/// store indexes (one bullet line per note), so each segment screens the
+/// way the `remember` write path screens a single note; the leading segment
+/// before the first bullet is its own segment. Continuation lines — where
+/// a split secret hides — never start a bullet and stay inside their note.
+fn split_note_segments(content: &str) -> Vec<&str> {
+    let mut bounds = Vec::new();
+    let mut current = 0usize;
+    for (idx, _) in content.match_indices('\n') {
+        let rest = &content[idx + 1..];
+        if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+            bounds.push((current, idx));
+            current = idx + 1;
+        }
+    }
+    bounds.push((current, content.len()));
+    bounds
+        .into_iter()
+        .map(|(start, end)| &content[start..end])
+        .filter(|segment| !segment.trim().is_empty())
+        .collect()
 }
 
 /// Sensitive-content heuristics for the memory write path, ported from the

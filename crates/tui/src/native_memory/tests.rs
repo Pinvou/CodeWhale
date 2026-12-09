@@ -466,6 +466,71 @@ fn import_legacy_refuses_secrets_split_across_lines() {
     );
 }
 
+/// Independent notes must not bridge each other's digits: the whole-file
+/// collapsed projection joined two date bullets across the bullet boundary
+/// into an 11+-digit phantom and refused an importable file (review
+/// 6255133604). Each note screens the way a single `remember` call does;
+/// both dates migrate.
+#[test]
+fn import_migrates_independent_notes_whose_dates_would_bridge() {
+    let tmp = TempDir::new().unwrap();
+    let legacy = tmp.path().join("memory.md");
+    fs::write(&legacy, "- 2024-02-01\n- 2024-03-01\n").unwrap();
+    let store = NativeMemoryStore::new(tmp.path().join("native"));
+    assert!(
+        store.import_legacy(&legacy).unwrap(),
+        "two valid date bullets must not bridge into a digit-run refusal"
+    );
+    assert_eq!(store.search("2024", 10).unwrap().len(), 2);
+}
+
+/// The bullet boundary is the only place notes split: digits that bridge
+/// across CONTINUATION lines inside one note still trip the run — the
+/// cross-line card shape the whole-file screen existed for keeps working.
+#[test]
+fn import_still_bridges_digits_within_one_wrapped_note() {
+    let tmp = TempDir::new().unwrap();
+    let legacy = tmp.path().join("memory.md");
+    fs::write(
+        &legacy,
+        "keep this legacy note\n- card on file 4111 1111\n1111 1111\n",
+    )
+    .unwrap();
+    let store = NativeMemoryStore::new(tmp.path().join("native"));
+    let error = store.import_legacy(&legacy).unwrap_err();
+    assert!(error.to_string().contains("memory note refused"), "{error}");
+    assert!(
+        !store.global_path().exists(),
+        "a refused import must write nothing"
+    );
+}
+
+/// The import stays atomic at the note boundary: one tripping bullet
+/// refuses the whole file even when every other note is individually
+/// valid, and nothing partial migrates.
+#[test]
+fn import_refuses_wholesale_when_any_single_note_trips() {
+    let tmp = TempDir::new().unwrap();
+    let legacy = tmp.path().join("memory.md");
+    fs::write(
+        &legacy,
+        "- benign planning note\n- call the office 138 0013 8000\n- another benign note\n",
+    )
+    .unwrap();
+    let store = NativeMemoryStore::new(tmp.path().join("native"));
+    let error = store.import_legacy(&legacy).unwrap_err();
+    assert!(error.to_string().contains("memory note refused"), "{error}");
+    assert!(
+        !store.global_path().exists(),
+        "a refused import must write nothing"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy).unwrap(),
+        "- benign planning note\n- call the office 138 0013 8000\n- another benign note\n",
+        "the legacy file is never mutated"
+    );
+}
+
 /// The empty and oversize bounds predate the sensitivity gate and are
 /// unchanged by it.
 #[test]
