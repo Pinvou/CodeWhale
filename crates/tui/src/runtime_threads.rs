@@ -2003,6 +2003,25 @@ impl RuntimeThreadStore {
             if let Some(staged) = self.routed_usage_staged.lock().get(&turn.id) {
                 turn = staged.turn.clone();
             }
+            // Overlay still-parked settled receipts onto the listed form,
+            // inside the same boundary (review 6256890976): the pre-scan
+            // drain above is best-effort — its `try_lock` skips while any
+            // mutation holder is active, and a recovery whose persistence
+            // fails restores the queue — so the scan itself must not trust
+            // the drain having landed. Overlaying here keeps the listed (and
+            // fork-copied) form the accepted truth in every schedule:
+            // drained-and-persisted turns have an empty queue slice
+            // (no-op), contended or unpersistable turns get the accepted
+            // receipts folded in, and `append_routed_usage_record`'s source
+            // fingerprint dedupe keeps the fold idempotent against a disk
+            // form that already carries them. Reading `settled_pending`
+            // under this boundary is stable: every queue mutation
+            // (park/drain/remove) happens under `turn_mutation` too.
+            if let Some(parked) = self.settled_pending.lock().get(&turn.id) {
+                for record in parked {
+                    append_routed_usage_record(&mut turn, &record.source_id, record.usage.clone());
+                }
+            }
             out.push(turn);
         }
         out.sort_by_key(|a| a.created_at);

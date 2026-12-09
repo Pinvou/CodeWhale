@@ -178,7 +178,7 @@ pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String
 
 #[cfg(test)]
 mod tests {
-    use super::{gh_override_looks_like_path, gh_override_resolves};
+    use super::{gh_launch_base, gh_override_looks_like_path, gh_override_resolves};
 
     #[test]
     fn slash_paths_classify_as_paths() {
@@ -230,9 +230,11 @@ mod tests {
     // workspace, so a relative override resolves against the workspace —
     // not the process cwd, which is unrelated to the tool call (review
     // 6254983126). The fixture follows the launch convention (review
-    // 6255942630): the bare file is what Unix launches. The executable
-    // exists only under `workspace`; probing there resolves it, and the
-    // same relative spelling against an unrelated base stays unresolved.
+    // 6255942630): the bare file is what Unix launches. The test composes
+    // the probe exactly as the production caller does — through
+    // `gh_launch_base` (review 6256890976). The executable exists only
+    // under `workspace`; probing there resolves it, and the same relative
+    // spelling against an unrelated base stays unresolved.
     #[cfg(unix)]
     #[test]
     fn relative_override_resolves_against_the_workspace_not_the_process_cwd() {
@@ -241,8 +243,10 @@ mod tests {
         let tool = workspace.join("tools").join("codewhale-ws-gh");
         let _ = std::fs::remove_file(&tool);
         std::fs::write(&tool, b"").expect("write workspace tool");
+        let base = gh_launch_base(&workspace);
+        assert_eq!(base, workspace, "on Unix the launch base IS the workspace");
         assert!(
-            gh_override_resolves("tools/codewhale-ws-gh", &workspace),
+            gh_override_resolves("tools/codewhale-ws-gh", &base),
             "the launch runs with current_dir(workspace); the preflight must \
              resolve the relative override there"
         );
@@ -260,54 +264,65 @@ mod tests {
     // The launch base on Windows is the calling process's current
     // directory, not the child's: CreateProcess resolves the application
     // name before the child's working directory exists (review
-    // 6256761679). A workspace-only binary must NOT resolve through the
-    // workspace base, and a launcher-relative spelling must resolve
-    // through the process cwd.
+    // 6256761679). Both legs compose the probe exactly as the production
+    // caller does — through `gh_launch_base` (review 6256890976) — so the
+    // pins exercise the base selection, not just the join: a
+    // launcher-relative spelling resolves through the process cwd, and a
+    // binary that exists only under the workspace stays unresolved
+    // because the launch never consults it.
     #[cfg(windows)]
     #[test]
     fn the_windows_launch_base_is_the_process_cwd() {
-        let cwd = std::env::current_dir().expect("process cwd");
-        let probe = cwd.join("codewhale-gh-cwd-probe").join("gh.exe");
+        let workspace = std::env::temp_dir().join("codewhale-gh-not-launch-base");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let base = gh_launch_base(&workspace);
+        assert_ne!(
+            base, workspace,
+            "on Windows the launch base must NOT be the workspace"
+        );
+        let probe = base.join("codewhale-gh-cwd-probe").join("gh.exe");
         std::fs::create_dir_all(probe.parent().expect("parent")).expect("create probe dir");
         std::fs::write(&probe, b"").expect("write probe binary");
         assert!(
-            gh_override_resolves(
-                "codewhale-gh-cwd-probe/gh.exe",
-                &std::env::temp_dir().join("codewhale-not-the-launch-base"),
-            ),
+            gh_override_resolves("codewhale-gh-cwd-probe/gh.exe", &base),
             "a launcher-relative override resolves against the process cwd, \
              which is where the launch resolves it"
         );
         let _ = std::fs::remove_file(&probe);
 
-        // The twin: a binary that exists only under the passed base stays
-        // unresolved when the launch base is the process cwd.
-        let elsewhere = std::env::temp_dir().join("codewhale-gh-only-workspace");
-        std::fs::create_dir_all(&elsewhere).expect("create elsewhere");
-        let only_there = elsewhere.join("gh.exe");
-        std::fs::write(&only_there, b"").expect("write elsewhere binary");
+        // The twin: a binary that exists only under the workspace stays
+        // unresolved — the launch resolves relative names against the
+        // process cwd, so a workspace-only binary cannot start and the
+        // preflight must agree.
+        let only_there = workspace.join("gh.exe");
+        std::fs::write(&only_there, b"").expect("write workspace binary");
         assert!(
-            !gh_override_resolves("gh.exe", &elsewhere),
+            !gh_override_resolves("gh.exe", &base),
             "the launch resolves relative names against the process cwd, so \
-             a base-only binary cannot start: the preflight must agree"
+             a workspace-only binary cannot start: the preflight must agree"
         );
         let _ = std::fs::remove_file(&only_there);
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     // The Windows resolver appends `.exe` to path-shaped names that do not
     // already end in it — including a versioned stem whose `.2` is not the
     // extension the append keys on (review 6256761679: `gh-2.74.2` launches
-    // `gh-2.74.2.exe`).
+    // `gh-2.74.2.exe`). The relative name is spelled against the launch
+    // base exactly once — the earlier draft passed a base that was already
+    // embedded in the name and doubled the directory (review 6256890976).
     #[cfg(windows)]
     #[test]
     fn a_versioned_stem_resolves_through_its_exe_spelling() {
-        let dir = std::env::temp_dir().join("codewhale-gh-versioned-stem");
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let staged = dir.join("gh-2.74.2.exe");
+        let base = gh_launch_base(&std::env::temp_dir().join("codewhale-gh-not-launch-base"));
+        let staged = base
+            .join("codewhale-gh-versioned-stem")
+            .join("gh-2.74.2.exe");
+        std::fs::create_dir_all(staged.parent().expect("parent")).expect("create staged dir");
         let _ = std::fs::remove_file(&staged);
         std::fs::write(&staged, b"").expect("write staged binary");
         assert!(
-            gh_override_resolves("codewhale-gh-versioned-stem/gh-2.74.2", &dir),
+            gh_override_resolves("codewhale-gh-versioned-stem/gh-2.74.2", &base),
             "the launch appends .exe to the versioned stem; the preflight \
              must too"
         );

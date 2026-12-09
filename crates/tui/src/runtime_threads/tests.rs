@@ -4682,6 +4682,207 @@ async fn fork_taken_after_recovery_carries_the_listed_receipt() -> Result<()> {
     Ok(())
 }
 
+/// The pre-scan drain is best-effort — its `try_lock` skips while ANY
+/// mutation holder is active (review 6256890976) — so an unrelated turn's
+/// activity must not cost this listing its receipt: the per-turn overlay
+/// inside the snapshot boundary folds the parked records into the listed
+/// form even when the drain was skipped. The queue itself stays parked (the
+/// overlay serves the view; a later uncontended read persists it).
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_overlays_parked_receipts_even_when_the_drain_is_contended() -> Result<()> {
+    let dir = test_runtime_dir();
+    let manager = std::sync::Arc::new(test_manager(dir.clone()).expect("open manager"));
+    let thread = manager
+        .create_thread(CreateThreadRequest {
+            ..CreateThreadRequest::default()
+        })
+        .await?;
+    let turn = sample_turn(&thread.id, "turn_overlay", RuntimeTurnStatus::Completed);
+    manager.store.save_turn(&turn).expect("persist base turn");
+    manager.register_runtime_usage_sink(&turn.id);
+    let lease = crate::cost_status::acquire_runtime_usage_lease(&turn.id)
+        .expect("runtime usage lease for the detached child");
+
+    manager
+        .settle_claimed_turn_failure(&thread.id, &turn.id, "monitor died")
+        .await;
+    let turn_path = manager.store.turns_dir.join(format!("{}.json", turn.id));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable the turn file");
+    }
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+    crate::cost_status::report_effective_route_for_runtime(
+        crate::cost_status::scope_token(),
+        Some(&turn.id),
+        "sink:overlay-contended",
+        &route,
+        &Usage {
+            input_tokens: 71,
+            ..Usage::default()
+        },
+    );
+    drop(lease);
+    assert!(
+        !manager.store.settled_pending.lock().is_empty(),
+        "fixture precondition: the receipt is parked while reads fail"
+    );
+
+    // Contend the boundary exactly across the listing's pre-scan drain:
+    // hold turn_mutation, run the listing on another thread, and release
+    // only after the drain phase has been skipped. The scan then waits for
+    // the boundary per turn — and the overlay, not the drain, must serve
+    // the receipt.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore the turn file permissions");
+    }
+    let boundary = manager.store.turn_mutation.lock();
+    let listed_store = std::sync::Arc::clone(&manager);
+    let lister = std::thread::spawn(move || {
+        listed_store
+            .store
+            .list_turns_for_thread(&thread.id)
+            .expect("listing under contention")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(boundary);
+    let listed = lister.join().expect("listing thread joins");
+    let listed_turn = listed
+        .iter()
+        .find(|listed| listed.id == turn.id)
+        .expect("the listed turn");
+    assert_eq!(
+        listed_turn.routed_usage.len(),
+        1,
+        "the overlay must fold the parked receipt into the listed form even \
+         though the drain was skipped behind the contended boundary"
+    );
+    assert_eq!(listed_turn.routed_usage[0].usage.input_tokens, 71);
+    Ok(())
+}
+
+/// The recovery drain restores the queue when its persistence fails
+/// (readable turn file, unwritable turns directory) — the listing must
+/// still serve the accepted receipt through the overlay instead of
+/// publishing the stale form a fork would copy (review 6256890976's
+/// readable-but-unpersistable schedule).
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_overlays_parked_receipts_when_recovery_cannot_persist() -> Result<()> {
+    let dir = test_runtime_dir();
+    let manager = std::sync::Arc::new(test_manager(dir.clone()).expect("open manager"));
+    let thread = manager
+        .create_thread(CreateThreadRequest {
+            ..CreateThreadRequest::default()
+        })
+        .await?;
+    let turn = sample_turn(
+        &thread.id,
+        "turn_overlay_unpersistable",
+        RuntimeTurnStatus::Completed,
+    );
+    manager.store.save_turn(&turn).expect("persist base turn");
+    manager.register_runtime_usage_sink(&turn.id);
+    let lease = crate::cost_status::acquire_runtime_usage_lease(&turn.id)
+        .expect("runtime usage lease for the detached child");
+
+    manager
+        .settle_claimed_turn_failure(&thread.id, &turn.id, "monitor died")
+        .await;
+    let turn_path = manager.store.turns_dir.join(format!("{}.json", turn.id));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable the turn file");
+    }
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+    crate::cost_status::report_effective_route_for_runtime(
+        crate::cost_status::scope_token(),
+        Some(&turn.id),
+        "sink:overlay-unpersistable",
+        &route,
+        &Usage {
+            input_tokens: 83,
+            ..Usage::default()
+        },
+    );
+    drop(lease);
+    assert!(
+        !manager.store.settled_pending.lock().is_empty(),
+        "fixture precondition: the receipt is parked while reads fail"
+    );
+
+    // Storage becomes READABLE but the turns directory stays unwritable, so
+    // the drain's persistence fails and it restores the queue. The listing
+    // itself still succeeds (reads work) — and the overlay must serve the
+    // receipt.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore the turn file permissions");
+        std::fs::set_permissions(
+            &manager.store.turns_dir,
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .expect("make the turns directory unwritable");
+    }
+    let listed = manager
+        .store
+        .list_turns_for_thread(&thread.id)
+        .expect("the listing succeeds while only writes fail");
+    let listed_turn = listed
+        .iter()
+        .find(|listed| listed.id == turn.id)
+        .expect("the listed turn");
+    assert_eq!(
+        listed_turn.routed_usage.len(),
+        1,
+        "the overlay must fold the unpersistable receipt into the listed \
+         form: a fork copying the stale form would omit it permanently"
+    );
+    assert_eq!(listed_turn.routed_usage[0].usage.input_tokens, 83);
+    assert!(
+        !manager.store.settled_pending.lock().is_empty(),
+        "the failed drain restores the queue; the overlay served the view"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &manager.store.turns_dir,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore the turns directory permissions");
+    }
+    // A later uncontended read persists the restored queue (the ordinary
+    // recovery owner), leaving the store consistent for the next fork.
+    let recovered = manager.store.load_turn(&turn.id).expect("recovery read");
+    assert_eq!(recovered.routed_usage.len(), 1);
+    assert!(
+        manager.store.settled_pending.lock().is_empty(),
+        "the post-listing ordinary read drains the queue for good"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
 #[test]
 fn routed_usage_staging_batches_disk_writes_and_stays_read_coherent() {
     // Raising the routed-usage cap to 2048 with per-record turn-file rewrites
