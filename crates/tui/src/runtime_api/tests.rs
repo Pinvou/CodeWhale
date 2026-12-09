@@ -9900,6 +9900,238 @@ async fn switch_provider_rejects_unknown_provider_id() -> Result<()> {
 }
 
 #[tokio::test]
+async fn switch_provider_forwards_foreign_model_on_custom_endpoint() -> Result<()> {
+    // A custom DeepSeek-compatible endpoint owns its model-id namespace: the
+    // switch route must accept a foreign id and persist it verbatim into the
+    // root `default_text_model` (the field the dispatcher forwards). Pin for
+    // the custom branch of the switch gate — without it, hardcoding the
+    // verdict to the official gate regresses silently.
+    let root = std::env::temp_dir().join(format!("codewhale-switch-custom-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "volcengine"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+
+[providers.volcengine]
+api_key = "ark-test"
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+model = "glm-2"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    // Switch TO deepseek on the custom root endpoint with a foreign model.
+    let (status, body) = post_switch_provider(
+        &client,
+        &addr,
+        "deepseek",
+        &serde_json::json!({ "model": "kimi-k2.5" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "custom endpoint owns the namespace, body: {body}"
+    );
+
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "foreign id must be persisted verbatim into root default_text_model. \
+         Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_provider_keeps_official_deepseek_strict_for_foreign_model() -> Result<()> {
+    // Control for the custom-endpoint forwarding above: the official
+    // DeepSeek endpoint keeps the provider-owned gate.
+    let root = std::env::temp_dir().join(format!("codewhale-switch-official-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "volcengine"
+api_key = "test-key"
+
+[providers.volcengine]
+api_key = "ark-test"
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+model = "glm-2"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_switch_provider(
+        &client,
+        &addr,
+        "deepseek",
+        &serde_json::json!({ "model": "kimi-k2.5" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_model_forwards_foreign_id_on_custom_endpoint() -> Result<()> {
+    // Same namespace rule for `set_config "model"` on the active route: the
+    // foreign id is accepted verbatim and lands in root `default_text_model`
+    // (the Deepseek/CN persistence target for that key).
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-custom-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "deepseek"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "custom endpoint owns the namespace, body: {body}"
+    );
+
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "foreign id must be persisted verbatim. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_model_keeps_official_deepseek_strict() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-official-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        "provider = \"deepseek\"\napi_key = \"test-key\"\n",
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_follows_the_deepseek_dispatch_endpoint() -> Result<()> {
+    // `default_model` and `model` write the SAME root `default_text_model`
+    // field for Deepseek/DeepseekCN, so their verdicts must not diverge: on
+    // a custom DeepSeek endpoint both accept the foreign id verbatim, on the
+    // official endpoint both keep the provider-owned gate.
+    let custom_root =
+        std::env::temp_dir().join(format!("codewhale-setdefault-custom-{}", Uuid::new_v4()));
+    fs::create_dir_all(&custom_root)?;
+    let custom_config = custom_root.join("custom-config.toml");
+    fs::write(
+        &custom_config,
+        r#"provider = "deepseek"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(custom_config.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "default_model follows the custom endpoint like the model key, body: {body}"
+    );
+    let persisted = fs::read_to_string(&custom_config)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "foreign id must be persisted verbatim. Actual config:\n{persisted}"
+    );
+    handle.abort();
+
+    // Control: official DeepSeek keeps the provider-owned gate.
+    let official_root =
+        std::env::temp_dir().join(format!("codewhale-setdefault-official-{}", Uuid::new_v4()));
+    fs::create_dir_all(&official_root)?;
+    let official_config = official_root.join("custom-config.toml");
+    fs::write(
+        &official_config,
+        "provider = \"deepseek\"\napi_key = \"test-key\"\n",
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(official_config).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn switch_provider_rejects_legacy_deepseek_cn_alias() -> Result<()> {
     // The legacy `deepseek-cn` alias has no ProviderKind metadata; the
     // GUI must use `deepseek` instead. Same guard as list_provider_models.

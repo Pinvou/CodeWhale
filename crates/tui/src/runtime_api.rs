@@ -6866,24 +6866,45 @@ async fn set_config(
     let active_route = {
         let config = state.config.read();
         let provider = config.api_provider();
-        (
-            provider,
-            config.provider_identity_for(provider),
-            crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, provider),
-        )
+        (provider, config.provider_identity_for(provider))
     };
     match key.as_str() {
         "model" => {
-            value = normalize_runtime_config_model(active_route.0, active_route.2, &value)?;
+            // Computed lazily inside the model arm: the dispatch resolution
+            // clones the config and resolves identity under the read lock,
+            // and unrelated keys must not pay for it.
+            let endpoint_owns_model_ids = {
+                let config = state.config.read();
+                crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, active_route.0)
+            };
+            value =
+                normalize_runtime_config_model(active_route.0, endpoint_owns_model_ids, &value)?;
         }
-        // `default_model` writes root `default_text_model`, which
-        // `Config::default_model()` honours for every provider and guards per
-        // provider. Validating it against the DeepSeek route is a pre-existing
-        // mis-scope that this change deliberately does not widen: it keeps the
-        // provider-owned gate so the key cannot accept an id the active
-        // provider's guards would reject.
+        // `default_model` writes root `default_text_model` — the same field
+        // the "model" key writes for Deepseek/DeepseekCN
+        // (`persist_provider_model_key`), and `Config::default_model()`
+        // honours custom root defaults on custom routes
+        // (`active_provider_preserves_custom_base_url_model`). The write
+        // gate therefore follows the same verdict as the "model" key for
+        // the provider it validates against: the dispatched DeepSeek
+        // endpoint owns the namespace on a custom endpoint, and the
+        // official provider-owned gate applies on official ones. Other
+        // active providers keep the historical DeepSeek mirror because
+        // their "model" writes land in `[providers.<key>].model`, not in
+        // this shared root field.
         "default_model" => {
-            value = normalize_runtime_config_model(ApiProvider::Deepseek, false, &value)?;
+            let endpoint_owns_model_ids = {
+                let config = state.config.read();
+                crate::route_runtime::dispatch_endpoint_owns_model_ids(
+                    &config,
+                    ApiProvider::Deepseek,
+                )
+            };
+            value = normalize_runtime_config_model(
+                ApiProvider::Deepseek,
+                endpoint_owns_model_ids,
+                &value,
+            )?;
         }
         "tool_schema_policy" => {
             value = crate::config::ToolSchemaPolicy::parse(&value)
@@ -7120,8 +7141,12 @@ fn normalize_runtime_config_model(
     // `Config::base_url_for_route`.
     if endpoint_owns_model_ids {
         return crate::config::normalize_custom_model_id(value).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters; naming the official catalog here would point the
+            // operator at a list this endpoint does not serve (the subagent
+            // gate uses the same wording).
             ApiError::bad_request(format!(
-                "Invalid model '{value}' for provider '{}'.",
+                "Invalid model '{value}' for provider '{}': the id must not be blank or contain control characters.",
                 provider.as_str()
             ))
         });
