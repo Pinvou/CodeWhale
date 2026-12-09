@@ -7,10 +7,22 @@ fn consultant_runtime(
     workspace: &std::path::Path,
     manager: SharedSubAgentManager,
 ) -> SubAgentRuntime {
+    consultant_runtime_with_deepseek_endpoint(workspace, manager, Some("http://127.0.0.1:9/v1"))
+}
+
+/// `deepseek_base_url` of `None` keeps the official DeepSeek endpoint, so the
+/// provider-owned model gates still apply; a URL makes it a custom
+/// DeepSeek-compatible endpoint whose model-id namespace the spawn gates
+/// forward verbatim.
+fn consultant_runtime_with_deepseek_endpoint(
+    workspace: &std::path::Path,
+    manager: SharedSubAgentManager,
+    deepseek_base_url: Option<&str>,
+) -> SubAgentRuntime {
     let providers = crate::config::ProvidersConfig {
         deepseek: crate::config::ProviderConfig {
             api_key: Some("deepseek-test-key".to_string()),
-            base_url: Some("http://127.0.0.1:9/v1".to_string()),
+            base_url: deepseek_base_url.map(str::to_string),
             ..Default::default()
         },
         openai_codex: crate::config::ProviderConfig {
@@ -193,14 +205,18 @@ async fn issue_5305_explicit_profile_matches_type_resolution_and_conflicts_refus
 
 #[tokio::test]
 async fn issue_5305_unbuildable_route_refuses_before_worktree_admission() {
-    // An explicit model the session provider cannot serve fails model
-    // resolution before any worktree is admitted.
+    // On the official DeepSeek endpoint, an explicit model the provider
+    // cannot serve fails model resolution before any worktree is admitted.
+    // (On a custom DeepSeek-compatible endpoint the namespace belongs to the
+    // endpoint and the id is forwarded verbatim — pinned by
+    // `ensure_subagent_model_for_provider_forwards_foreign_ids_on_custom_
+    // endpoints` — so the ordering pin needs the official gate.)
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let manager = new_shared_subagent_manager(workspace.path().to_path_buf(), 1);
     let context = ToolContext::new(workspace.path().to_path_buf());
     let tool = AgentTool::new(
         manager.clone(),
-        consultant_runtime(workspace.path(), manager.clone()),
+        consultant_runtime_with_deepseek_endpoint(workspace.path(), manager.clone(), None),
     );
     let worktree = workspace.path().join("must-not-exist");
     let err = tool
