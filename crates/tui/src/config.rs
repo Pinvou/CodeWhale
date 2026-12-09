@@ -5316,6 +5316,20 @@ impl Config {
                 }
             }
         }
+        // Reject a deny root the read-guard comparison cannot represent
+        // before the policy installs (review 6254878069): an unrepresentable
+        // configured root would turn every ordinary read's fail-closed
+        // comparison into a matching denial. Validate what `read_denylist()`
+        // will install — same `~` expansion and normalization, both rule
+        // spellings.
+        if !self.sandbox_denied_read_paths.is_empty() {
+            crate::sandbox::read_guard::validate_configured_deny_roots(
+                &self.sandbox_denied_read_paths,
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!("Invalid sandbox_denied_read_paths entry: {reason}")
+            })?;
+        }
         // Validate the model against the *active provider's* name space, not
         // against DeepSeek's. `canonical_model_id_for_provider` is the
         // equal-treatment resolver: it applies each family's own canonical map

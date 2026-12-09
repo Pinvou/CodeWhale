@@ -156,6 +156,59 @@ fn api_provider_kind_lookups_round_trip_every_registry_kind() {
     }
 }
 
+// An unrepresentable deny root must fail configuration validation with the
+// field and value named (review 6254878069): installed unchecked, the
+// read-guard's fail-closed comparison would turn one bad entry into a
+// matching denial for every ordinary read. The rejection is Windows-native
+// (the spelling stays verbatim only where the platform sees it as absolute),
+// so the negative arm is Windows-gated; the wiring itself is pinned
+// platform-neutral by the source assertion, and the positive control pins
+// that a representable list — drive, POSIX, `~`, relative spellings —
+// validates everywhere.
+#[test]
+fn sandbox_denied_read_paths_validate_wiring_and_representable_lists() {
+    #[cfg(windows)]
+    {
+        let bad = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret";
+        let config = Config {
+            sandbox_denied_read_paths: vec![std::path::PathBuf::from(bad)],
+            ..Config::default()
+        };
+        let error = config
+            .validate()
+            .expect_err("an unrepresentable deny root must fail validate")
+            .to_string();
+        assert!(
+            error.contains("sandbox_denied_read_paths"),
+            "the error must name the field: {error}"
+        );
+        assert!(
+            error.contains("Volume{12345678"),
+            "the value must be named: {error}"
+        );
+    }
+    let src = include_str!("../config.rs");
+    assert!(
+        src.contains(
+            "crate::sandbox::read_guard::validate_configured_deny_roots(\n                &self.sandbox_denied_read_paths,\n            )"
+        ),
+        "Config::validate must install-time check sandbox_denied_read_paths via \
+         validate_configured_deny_roots"
+    );
+
+    let good = Config {
+        sandbox_denied_read_paths: vec![
+            std::path::PathBuf::from("/etc/ssh"),
+            std::path::PathBuf::from("~/sensitive-notes"),
+            std::path::PathBuf::from("some/relative/path"),
+            std::path::PathBuf::from(r"C:\credential-store"),
+        ],
+        ..Config::default()
+    };
+    good.validate()
+        .expect("representable deny roots must validate");
+}
+
 #[test]
 fn retired_antigravity_is_not_selectable_but_has_an_actionable_tombstone() {
     for identity in ["antigravity", "agy"] {

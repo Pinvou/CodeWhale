@@ -696,6 +696,51 @@ fn path_is_within(candidate: &Path, root: &Path) -> bool {
     contains(root, candidate).unwrap_or(true)
 }
 
+/// Validate user-configured deny roots before the policy installs
+/// (review 6254878069). A configured root the path comparison cannot
+/// represent — a Windows device-namespace path such as
+/// `\\?\Volume{…}\secret` or `\\.\PhysicalDrive0` — parses no further than
+/// the comparison layer, and `check`'s fail-closed comparison via
+/// `path_is_within` turns every such error into a matching denial: one
+/// unsupported entry would refuse otherwise-permitted reads and omit
+/// unrelated search results for the whole process. Reject the entry at
+/// configuration time instead, and spell the offending value in the error.
+/// The same comparison stays fail-closed for a *requested* path the runtime
+/// encounters — candidates are the model's input and ambiguity there must
+/// not widen access; the configured list is the operator's input and gets a
+/// loud refusal instead.
+///
+/// The transform mirrors [`ReadDenylist::build`]'s extra-list loop exactly
+/// (`~` expansion, lexical normalization, empty entries skipped), so what
+/// this validates is exactly what would be installed.
+pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<(), String> {
+    for raw in extra {
+        let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        // Probe both spellings the rule will carry: the literal install form
+        // and the best-effort resolved form (`DenyRule::subtree` keeps the
+        // resolved form when it differs), since `check` compares against
+        // either. Self-containment succeeds exactly when the path is
+        // representable, and needs no candidate to exist on disk.
+        let mut spellings = vec![path.clone()];
+        let resolved = canonicalize_best_effort(&path);
+        if resolved != path {
+            spellings.push(resolved);
+        }
+        for spelling in spellings {
+            if contains(&spelling, &spelling).is_err() {
+                return Err(format!(
+                    "path cannot be used as a deny root (unsupported or ambiguous form): {}",
+                    spelling.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +772,71 @@ mod tests {
             label: "test credential store",
         };
         assert!(!rule.is_within_any(&[unsupported.to_path_buf()]));
+    }
+
+    // The install-time counterpart of the fail-closed comparison above: on
+    // Windows, a configured root the comparison cannot represent must be
+    // refused at configuration time with the offending value named, because
+    // once installed every ordinary read's comparison would err into a
+    // matching denial (review 6254878069). The hazard is Windows-native: the
+    // spelling stays verbatim only where the platform sees it as absolute.
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_configured_deny_roots_are_rejected_with_the_value_named() {
+        for unsupported in [
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+            r"\\.\PhysicalDrive0",
+        ] {
+            let error = validate_configured_deny_roots(&[PathBuf::from(unsupported)])
+                .expect_err("an unrepresentable deny root must be rejected");
+            assert!(
+                error.contains("deny root"),
+                "the error must name the field: {error}"
+            );
+            assert!(
+                error.contains("Volume{12345678") || error.contains("PhysicalDrive0"),
+                "the error must name the offending value: {error}"
+            );
+        }
+        // A mixed list fails as a whole, naming the bad entry rather than a
+        // sibling.
+        let error = validate_configured_deny_roots(&[
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from(r"\\?\Volume{abcdefgh-1234-1234-1234-123456789abc}\secret"),
+        ])
+        .expect_err("the bad entry must reject the list");
+        assert!(
+            error.contains(r"\\?\Volume{abcdefgh"),
+            "the error must name the bad entry: {error}"
+        );
+        assert!(!error.contains("/etc/ssh"), "the good sibling is not named");
+    }
+
+    // The same Windows-namespace spellings on a Unix host normalize into a
+    // literal-named relative path (Unix sees none of those separators as
+    // absolute markers), which installs as a harmless single-component rule.
+    // Validation validates what installs, so it passes here — pinned so the
+    // probe can never grow a host-blind rejection that would brick Unix
+    // configs carrying such a value.
+    #[cfg(unix)]
+    #[test]
+    fn windows_namespace_spellings_install_as_representable_forms_on_unix() {
+        validate_configured_deny_roots(&[PathBuf::from(
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+        )])
+        .expect("on Unix the normalized install form is representable");
+    }
+
+    #[test]
+    fn representable_configured_deny_roots_pass_validation() {
+        let roots = vec![
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("~/sensitive-notes"),
+            PathBuf::from("some/relative/path"),
+            PathBuf::from(r"C:\credential-store"),
+            PathBuf::from(""), // empty entries are skipped at install time
+        ];
+        validate_configured_deny_roots(&roots).expect("every representable root must pass");
     }
 
     #[test]
