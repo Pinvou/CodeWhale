@@ -1942,6 +1942,20 @@ impl RuntimeThreadStore {
     /// each turn's disk read + stage lookup runs under that boundary below.
     pub fn list_all_turns(&self) -> Result<Vec<TurnRecord>> {
         let mut out = Vec::new();
+        // Ordinary reads are the recovery owner for parked settled receipts
+        // once the retirement hook's retries are exhausted (review
+        // 6256761679): the directory scan is an ordinary read, so it drains
+        // the queue here exactly like `load_turn` does — otherwise the
+        // listing (and the fork copies that consume it) would observe the
+        // stale on-disk form while `load_turn` serves the recovered one.
+        // Skipped while a mutation holder is active; the drain takes the
+        // boundary itself via `try_lock`.
+        if !self.settled_pending.lock().is_empty() {
+            let parked: Vec<String> = self.settled_pending.lock().keys().cloned().collect();
+            for turn_id in parked {
+                self.drain_settled_pending_for_read(&turn_id);
+            }
+        }
         let turns_dir = checked_existing_runtime_store_dir(&self.turns_dir)?;
         for entry in fs::read_dir(&turns_dir)
             .with_context(|| format!("Failed to read {}", turns_dir.display()))?
@@ -6619,6 +6633,13 @@ impl RuntimeThreadManager {
         })?;
 
         let source_turns = self.store.list_turns_for_thread(&source.id)?;
+        // A parked settled receipt whose turn file is STILL unreadable
+        // leaves this snapshot incomplete (review 6256761679): the fork
+        // would copy the stale form into fresh turn ids and keep it even
+        // after the source recovers. The listing above already attempted
+        // the ordinary-read recovery; anything still parked is
+        // unrecoverable now, so the fork fails closed instead of
+        // persisting the omission.
         let mut cloned_records = Vec::with_capacity(source_turns.len());
         for source_turn in source_turns {
             let mut cloned_turn = source_turn.clone();
@@ -6690,6 +6711,9 @@ impl RuntimeThreadManager {
     ) -> Result<(ThreadRecord, Option<String>)> {
         let source = self.get_thread(id).await?;
         let source_turns = self.store.list_turns_for_thread(&source.id)?;
+        // Same fail-closed guard as [`Self::fork_thread`] (review
+        // 6256761679): a receipt still parked while its turn file is
+        // unreadable would be omitted from the copied snapshot permanently.
 
         // Walk turns from newest to oldest. For each turn, ask: does it
         // contain a UserMessage item? If yes, it counts toward the depth.

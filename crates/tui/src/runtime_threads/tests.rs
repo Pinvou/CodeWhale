@@ -4508,6 +4508,180 @@ async fn settled_read_recovery_survives_retirement_exhaustion_via_ordinary_read(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The directory-scan listing is an ordinary read, so it is a recovery
+/// owner for parked settled receipts (review 6256761679): with the turn
+/// file recovered, a listing that never called `load_turn` must still
+/// serve — and persist — the receipt the retirement hook left parked,
+/// because the fork paths copy the listing's form into fresh turn ids and
+/// an unrecovered omission there is permanent.
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_listing_recovers_parked_receipts_without_a_prior_load() -> Result<()> {
+    let dir = test_runtime_dir();
+    let manager = std::sync::Arc::new(test_manager(dir.clone()).expect("open manager"));
+
+    let thread = manager
+        .create_thread(CreateThreadRequest {
+            ..CreateThreadRequest::default()
+        })
+        .await?;
+    let turn = sample_turn(
+        &thread.id,
+        "turn_list_recovery",
+        RuntimeTurnStatus::Completed,
+    );
+    manager.store.save_turn(&turn).expect("persist base turn");
+    manager.register_runtime_usage_sink(&turn.id);
+    let lease = crate::cost_status::acquire_runtime_usage_lease(&turn.id)
+        .expect("runtime usage lease for the detached child");
+
+    // The production failure-settlement path marks the turn settled, then
+    // reads are blocked so a late report parks in the pending queue.
+    manager
+        .settle_claimed_turn_failure(&thread.id, &turn.id, "monitor died")
+        .await;
+    let turn_path = manager.store.turns_dir.join(format!("{}.json", turn.id));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable the turn file");
+    }
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+    crate::cost_status::report_effective_route_for_runtime(
+        crate::cost_status::scope_token(),
+        Some(&turn.id),
+        "sink:listing-recovery",
+        &route,
+        &Usage {
+            input_tokens: 53,
+            ..Usage::default()
+        },
+    );
+    // The last lease retires while storage is still unreadable: the
+    // retirement hook exhausts its attempts and the records stay parked.
+    drop(lease);
+    assert!(
+        !manager.store.settled_pending.lock().is_empty(),
+        "fixture precondition: the receipt is parked while reads fail"
+    );
+
+    // Storage recovers; the LISTING (no prior load_turn) is the recovery
+    // owner.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore the turn file permissions");
+    }
+    let listed = manager
+        .store
+        .list_turns_for_thread(&thread.id)
+        .expect("listing after recovery");
+    let listed_turn = listed
+        .iter()
+        .find(|listed| listed.id == turn.id)
+        .expect("the listed turn");
+    assert_eq!(
+        listed_turn.routed_usage.len(),
+        1,
+        "the listing must serve the recovered receipt: {:?}",
+        listed_turn.routed_usage
+    );
+    assert!(
+        manager.store.settled_pending.lock().is_empty(),
+        "the listing must drain the parked queue like load_turn"
+    );
+    Ok(())
+}
+
+/// The fork faces copy the LISTING's form into fresh turn ids (review
+/// 6256761679), so the listing's recovery owner pass must have reconciled
+/// the parked settled receipts first: a fork taken straight after storage
+/// recovers — with no prior `load_turn` — must carry the recovered
+/// receipt. Without the listing's recovery pass the fork persists the
+/// stale form and the omission becomes permanent in the new thread.
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_taken_after_recovery_carries_the_listed_receipt() -> Result<()> {
+    let dir = test_runtime_dir();
+    let manager = std::sync::Arc::new(test_manager(dir.clone()).expect("open manager"));
+    let workspace = std::env::temp_dir().join("codewhale-runtime-fork-parked");
+    let thread = manager
+        .create_thread(CreateThreadRequest {
+            workspace: Some(workspace.clone()),
+            ..CreateThreadRequest::default()
+        })
+        .await?;
+    let turn = sample_turn(&thread.id, "turn_fork_parked", RuntimeTurnStatus::Completed);
+    manager.store.save_turn(&turn).expect("persist base turn");
+    manager.register_runtime_usage_sink(&turn.id);
+    let lease = crate::cost_status::acquire_runtime_usage_lease(&turn.id)
+        .expect("runtime usage lease for the detached child");
+
+    manager
+        .settle_claimed_turn_failure(&thread.id, &turn.id, "monitor died")
+        .await;
+    let turn_path = manager.store.turns_dir.join(format!("{}.json", turn.id));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable the turn file");
+    }
+    let route = crate::cost_status::EffectiveRouteEnvelope::capture(
+        None,
+        ApiProvider::Deepseek,
+        "deepseek-primary",
+        "deepseek-v4-flash",
+        Some(ApiProvider::Deepseek.default_base_url()),
+        Utc::now(),
+    );
+    crate::cost_status::report_effective_route_for_runtime(
+        crate::cost_status::scope_token(),
+        Some(&turn.id),
+        "sink:fork-parked",
+        &route,
+        &Usage {
+            input_tokens: 61,
+            ..Usage::default()
+        },
+    );
+    // The last lease retires while storage is still unreadable; the records
+    // stay parked (the recovery test's exhausted-retirement shape).
+    drop(lease);
+    assert!(
+        !manager.store.settled_pending.lock().is_empty(),
+        "fixture precondition: the receipt is parked while reads fail"
+    );
+
+    // Storage recovers; the fork is taken directly — no prior `load_turn`.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&turn_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore the turn file permissions");
+    }
+    let forked = manager.fork_thread(&thread.id).await?;
+    let forked_turns = manager
+        .store
+        .list_turns_for_thread(&forked.id)
+        .expect("forked turns");
+    let copied = forked_turns
+        .iter()
+        .find(|copied| copied.routed_usage.len() == 1)
+        .expect("the fork must carry the recovered receipt");
+    assert_eq!(copied.routed_usage[0].usage.input_tokens, 61);
+    assert!(
+        manager.store.settled_pending.lock().is_empty(),
+        "the fork's listing pass drains the parked queue"
+    );
+    Ok(())
+}
+
 #[test]
 fn routed_usage_staging_batches_disk_writes_and_stays_read_coherent() {
     // Raising the routed-usage cap to 2048 with per-record turn-file rewrites

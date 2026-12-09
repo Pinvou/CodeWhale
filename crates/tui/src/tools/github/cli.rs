@@ -51,18 +51,38 @@ fn gh_override_looks_like_path(bin: &str) -> bool {
     bin.contains('/') || (cfg!(windows) && bin.contains('\\'))
 }
 
+/// The directory a relative `CODEWHALE_GH_BIN` override probes against —
+/// whichever base the launch's own executable resolver uses. The platforms
+/// disagree: on Unix the child is exec'd AFTER `current_dir` has chdir'd
+/// into the workspace, so a relative name resolves against the workspace;
+/// on Windows `CreateProcess` resolves the application name against the
+/// CALLING process's current directory before the child's working
+/// directory exists at all (review 6256761679 — a Tokio `1.54.1` fixture
+/// launched a launcher-relative override the workspace-based preflight
+/// rejected, and failed to start a workspace-only binary the preflight
+/// passed).
+#[must_use]
+fn gh_launch_base(workspace: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = workspace;
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    }
+    #[cfg(not(windows))]
+    {
+        workspace.to_path_buf()
+    }
+}
+
 /// Whether the launch below can resolve `bin`, mirroring the child launch's
-/// executable resolution: relative overrides resolve against `base` (the
-/// workspace, the same directory the launch's `current_dir` hands the child
-/// — review 6254983126 pinned the process-cwd mismatch that rejected a
-/// workspace-relative override that would have launched), and on Windows a
-/// configured name with no extension launches the sibling `.exe`
-/// (`C:\Program Files\GitHub CLI\gh` runs an installed `gh.exe`), so a
-/// literal-existence pre-check would reject exactly those working overrides
-/// (review 6254573167). A trailing-dot name suppresses the OS's `.exe`
-/// append, so it passes through to surface the real spawn failure; a name
-/// with any other extension resolves as configured, and an unresolvable
-/// path keeps the install hint.
+/// executable resolution: relative overrides probe against
+/// [`gh_launch_base`] (platform-split — workspace on Unix, process cwd on
+/// Windows), and on Windows the resolver appends `.exe` to path-shaped
+/// names that do not already end in it — including a versioned stem like
+/// `gh-2.74.2`, whose `.2` is not the extension the append keys on
+/// (review 6256761679; the no-extension case is review 6254573167). A
+/// path that resolves as configured needs no fallback; anything
+/// unresolvable keeps the install hint.
 #[must_use]
 fn gh_override_resolves(bin: &str, base: &std::path::Path) -> bool {
     let configured = std::path::Path::new(bin);
@@ -72,15 +92,18 @@ fn gh_override_resolves(bin: &str, base: &std::path::Path) -> bool {
         base.join(configured)
     };
     #[cfg(windows)]
-    match path.extension() {
-        Some(ext) if ext.is_empty() => return true,
-        None => {
-            let mut with_exe = path.clone();
-            with_exe.set_extension("exe");
-            return with_exe.exists();
+    {
+        if path.exists() {
+            return true;
         }
-        Some(_) => {}
+        if !bin.to_ascii_lowercase().ends_with(".exe") {
+            let mut with_exe = path.into_os_string();
+            with_exe.push(".exe");
+            return std::path::Path::new(&with_exe).exists();
+        }
+        return false;
     }
+    #[cfg(not(windows))]
     path.exists()
 }
 
@@ -94,9 +117,11 @@ pub(super) async fn run_gh_text(context: &ToolContext, args: &[&str]) -> Result<
     // the spawn itself would fail with ENOENT anyway); a path that resolves
     // but cannot be spawned (a directory, a non-executable file) surfaces
     // the real spawn error instead of install advice that would not fix it.
-    // Relative overrides probe against the workspace — the same base the
-    // launch below hands the child.
-    if gh_override_looks_like_path(&bin) && !gh_override_resolves(&bin, &context.workspace) {
+    // Relative overrides probe against the launch's own resolver base —
+    // the workspace on Unix, the process cwd on Windows.
+    if gh_override_looks_like_path(&bin)
+        && !gh_override_resolves(&bin, &gh_launch_base(&context.workspace))
+    {
         return Err(ToolError::not_available(
             "gh CLI not found; install it or set CODEWHALE_GH_BIN (legacy: DEEPSEEK_GH_BIN)",
         ));
@@ -201,26 +226,21 @@ mod tests {
         let _ = std::fs::remove_file(&sibling);
     }
 
-    // A relative override probes against the workspace — the directory the
-    // launch's `current_dir` hands the child — not the process cwd, which is
-    // unrelated to the tool call (review 6254983126). The fixture follows the
-    // launch convention per platform (review 6255942630): on Windows an
-    // extension-less configured name launches its `.exe` sibling, so only the
-    // sibling is written; Unix also gets the bare file. The executable
-    // exists only under `workspace`; probing there resolves it, and the same
-    // relative spelling against an unrelated base stays unresolved.
+    // On Unix the child is exec'd after `current_dir` chdir'd into the
+    // workspace, so a relative override resolves against the workspace —
+    // not the process cwd, which is unrelated to the tool call (review
+    // 6254983126). The fixture follows the launch convention (review
+    // 6255942630): the bare file is what Unix launches. The executable
+    // exists only under `workspace`; probing there resolves it, and the
+    // same relative spelling against an unrelated base stays unresolved.
+    #[cfg(unix)]
     #[test]
     fn relative_override_resolves_against_the_workspace_not_the_process_cwd() {
         let workspace = std::env::temp_dir().join("codewhale-gh-preflight-ws");
         std::fs::create_dir_all(workspace.join("tools")).expect("create workspace tools");
-        let bare = workspace.join("tools").join("codewhale-ws-gh");
-        let sibling = workspace.join("tools").join("codewhale-ws-gh.exe");
-        let _ = std::fs::remove_file(&bare);
-        let _ = std::fs::remove_file(&sibling);
-        std::fs::write(&sibling, b"").expect("write .exe sibling");
-        if !cfg!(windows) {
-            std::fs::write(&bare, b"").expect("write bare tool");
-        }
+        let tool = workspace.join("tools").join("codewhale-ws-gh");
+        let _ = std::fs::remove_file(&tool);
+        std::fs::write(&tool, b"").expect("write workspace tool");
         assert!(
             gh_override_resolves("tools/codewhale-ws-gh", &workspace),
             "the launch runs with current_dir(workspace); the preflight must \
@@ -233,8 +253,64 @@ mod tests {
             !gh_override_resolves("tools/codewhale-ws-gh", &unrelated),
             "an unrelated base must stay unresolved"
         );
-        let _ = std::fs::remove_file(&bare);
-        let _ = std::fs::remove_file(&sibling);
+        let _ = std::fs::remove_file(&tool);
         let _ = std::fs::remove_dir_all(&unrelated);
+    }
+
+    // The launch base on Windows is the calling process's current
+    // directory, not the child's: CreateProcess resolves the application
+    // name before the child's working directory exists (review
+    // 6256761679). A workspace-only binary must NOT resolve through the
+    // workspace base, and a launcher-relative spelling must resolve
+    // through the process cwd.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_launch_base_is_the_process_cwd() {
+        let cwd = std::env::current_dir().expect("process cwd");
+        let probe = cwd.join("codewhale-gh-cwd-probe").join("gh.exe");
+        std::fs::create_dir_all(probe.parent().expect("parent")).expect("create probe dir");
+        std::fs::write(&probe, b"").expect("write probe binary");
+        assert!(
+            gh_override_resolves(
+                "codewhale-gh-cwd-probe/gh.exe",
+                &std::env::temp_dir().join("codewhale-not-the-launch-base"),
+            ),
+            "a launcher-relative override resolves against the process cwd, \
+             which is where the launch resolves it"
+        );
+        let _ = std::fs::remove_file(&probe);
+
+        // The twin: a binary that exists only under the passed base stays
+        // unresolved when the launch base is the process cwd.
+        let elsewhere = std::env::temp_dir().join("codewhale-gh-only-workspace");
+        std::fs::create_dir_all(&elsewhere).expect("create elsewhere");
+        let only_there = elsewhere.join("gh.exe");
+        std::fs::write(&only_there, b"").expect("write elsewhere binary");
+        assert!(
+            !gh_override_resolves("gh.exe", &elsewhere),
+            "the launch resolves relative names against the process cwd, so \
+             a base-only binary cannot start: the preflight must agree"
+        );
+        let _ = std::fs::remove_file(&only_there);
+    }
+
+    // The Windows resolver appends `.exe` to path-shaped names that do not
+    // already end in it — including a versioned stem whose `.2` is not the
+    // extension the append keys on (review 6256761679: `gh-2.74.2` launches
+    // `gh-2.74.2.exe`).
+    #[cfg(windows)]
+    #[test]
+    fn a_versioned_stem_resolves_through_its_exe_spelling() {
+        let dir = std::env::temp_dir().join("codewhale-gh-versioned-stem");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let staged = dir.join("gh-2.74.2.exe");
+        let _ = std::fs::remove_file(&staged);
+        std::fs::write(&staged, b"").expect("write staged binary");
+        assert!(
+            gh_override_resolves("codewhale-gh-versioned-stem/gh-2.74.2", &dir),
+            "the launch appends .exe to the versioned stem; the preflight \
+             must too"
+        );
+        let _ = std::fs::remove_file(&staged);
     }
 }
