@@ -15596,12 +15596,32 @@ fn operator_model_for_subagent(runtime: &SubAgentRuntime) -> String {
 /// Reject or remap a resolved sub-agent model so it matches the runtime
 /// provider before spawn. Explicit fixed pins fail fast; inherit/faster/auto
 /// fall back to the operator route instead of cross-wiring namespaces.
+///
+/// A custom/non-official endpoint owns its model-id namespace, exactly as the
+/// admission gates upstream (`normalize_requested_subagent_model`,
+/// `runtime_api`, fleet preflight) now treat it: this final pre-spawn check
+/// must not reject — or silently remap — an id the route it dispatches to
+/// cannot prove foreign. `runtime.client.base_url()` is the URL the child
+/// actually dispatches to. Official endpoints keep the provider-owned gate
+/// below, and the closed Chat-Completions rosters stay closed — see
+/// `config::endpoint_owns_model_ids`.
 pub(crate) fn ensure_subagent_model_for_provider(
     runtime: &SubAgentRuntime,
     model_route: &ModelRoute,
     model: String,
 ) -> Result<String, ToolError> {
     let provider = runtime.client.api_provider();
+    if crate::config::endpoint_owns_model_ids(provider, runtime.client.base_url()) {
+        return crate::config::normalize_custom_model_id(&model).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters, so naming the official catalog here would point the
+            // operator at a list this endpoint does not serve.
+            ToolError::invalid_input(format!(
+                "Model '{model}' is not a valid id for provider {}: the id must not be blank or contain control characters",
+                provider_name_for_error(provider)
+            ))
+        });
+    }
     if crate::config::validate_route(provider, &model).is_ok() {
         return Ok(model);
     }

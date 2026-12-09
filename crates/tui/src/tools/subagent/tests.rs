@@ -17087,6 +17087,11 @@ fn stub_runtime_for_provider(provider: &str) -> SubAgentRuntime {
 fn stub_client_for_provider(provider: &str) -> DeepSeekClient {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut providers = crate::config::ProvidersConfig::default();
+    // DeepSeek's custom endpoint rides the legacy ROOT `base_url`
+    // (`provider_base_url_table_key` bails for DeepSeek: "DeepSeek uses the
+    // root base_url setting"), so the custom fixture is expressed at the
+    // config level below.
+    let mut root_base_url: Option<String> = None;
     match provider {
         "moonshot" => {
             providers.moonshot = crate::config::ProviderConfig {
@@ -17122,12 +17127,30 @@ fn stub_client_for_provider(provider: &str) -> DeepSeekClient {
                 ..Default::default()
             };
         }
+        "deepseek" => {
+            providers.deepseek = crate::config::ProviderConfig {
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            };
+        }
+        // A Deepseek provider on a custom DeepSeek-compatible endpoint.
+        // `llm.example.com` names no foreign vendor, so
+        // `prepared_route_config` keeps the root `base_url` and the client
+        // dispatches there.
+        "deepseek-custom" => {
+            providers.deepseek = crate::config::ProviderConfig {
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            };
+            root_base_url = Some("https://llm.example.com/v1".to_string());
+        }
         other => panic!("extend stub_client_for_provider for provider {other}"),
     }
     let config = crate::config::Config {
         api_key: Some("test-key".to_string()),
-        provider: Some(provider.to_string()),
+        provider: Some(provider.trim_end_matches("-custom").to_string()),
         providers: Some(providers),
+        base_url: root_base_url,
         ..crate::config::Config::default()
     };
     DeepSeekClient::new(&config).expect("stub client should construct")
@@ -19278,7 +19301,10 @@ fn custom_endpoint_owns_model_ids_but_closed_rosters_stay_closed() {
     );
 
     // A blank id is still rejected, with a message that does not point at the
-    // official catalog a custom endpoint does not serve.
+    // official catalog a custom endpoint does not serve. (Blank alone is a
+    // weak probe: it is rejected before either message builder runs. The
+    // control-character id below is the input that actually distinguishes
+    // the custom-endpoint message from the official-catalog one.)
     let err = normalize_requested_subagent_model(
         "   ",
         "model",
@@ -19289,6 +19315,134 @@ fn custom_endpoint_owns_model_ids_but_closed_rosters_stay_closed() {
     assert!(
         !err.to_string().contains("accepted:"),
         "a custom endpoint has no official catalog to list: {err}"
+    );
+
+    // A control character is the input with teeth: it passes the blank
+    // check, reaches the custom-endpoint branch, and must be rejected by
+    // `normalize_custom_model_id` with the criterion named — the removal of
+    // that rejection is exactly what this assertion pins.
+    let err = normalize_requested_subagent_model(
+        "kimi-k2.5\u{7}",
+        "model",
+        crate::config::ApiProvider::Deepseek,
+        "https://llm.example.com/v1",
+    )
+    .expect_err("control characters are rejected on custom endpoints too");
+    assert!(
+        err.to_string().contains("control characters"),
+        "the custom-endpoint rejection must name the real criterion: {err}"
+    );
+    assert!(
+        !err.to_string().contains("accepted:"),
+        "must not point at the official catalog: {err}"
+    );
+
+    // Compact DeepSeek aliases stay verbatim on a custom endpoint: the wire
+    // id matches the configured id byte-for-byte, which is what the
+    // app-server already does. (The official gate canonicalizes `pro`.)
+    assert_eq!(
+        normalize_requested_subagent_model(
+            "pro",
+            "model",
+            crate::config::ApiProvider::Deepseek,
+            "https://llm.example.com/v1",
+        )
+        .expect("a compact alias is forwarded verbatim on a custom endpoint"),
+        "pro"
+    );
+}
+
+/// The final pre-spawn re-gate must treat a custom endpoint's namespace the
+/// same way the admission gates now do: a foreign id the route cannot prove
+/// foreign is forwarded verbatim, and Inherit children keep the session model
+/// instead of being remapped to the official catalog head. This pins the
+/// `runtime.client.base_url()` sourcing inside
+/// `ensure_subagent_model_for_provider` — passing the configured URL (or an
+/// empty string) instead flips the verdict and fails spawn exactly as
+/// pre-PR #203.
+#[test]
+fn ensure_subagent_model_for_provider_forwards_foreign_ids_on_custom_endpoints() {
+    let runtime = stub_runtime_for_provider("deepseek-custom");
+    assert_eq!(
+        runtime.client.api_provider(),
+        crate::config::ApiProvider::Deepseek,
+        "fixture must be a Deepseek provider"
+    );
+    assert_eq!(
+        runtime.client.base_url(),
+        "https://llm.example.com/v1",
+        "fixture client must dispatch to the custom endpoint"
+    );
+
+    let validated = ensure_subagent_model_for_provider(
+        &runtime,
+        &ModelRoute::Fixed("kimi-k2.5".to_string()),
+        "kimi-k2.5".to_string(),
+    )
+    .expect("a custom DeepSeek-compatible endpoint owns its model-id namespace");
+    assert_eq!(validated, "kimi-k2.5", "forwarded verbatim");
+
+    // Inherit keeps the session model: no silent catalog-head remap on a
+    // custom endpoint, so the child runs the route the receipt describes.
+    let inherited =
+        ensure_subagent_model_for_provider(&runtime, &ModelRoute::Inherit, "kimi-k2.5".to_string())
+            .expect("inherit keeps the session model on a custom endpoint");
+    assert_eq!(inherited, "kimi-k2.5");
+
+    // Blank ids stay invalid on custom endpoints too, with the criterion
+    // named rather than a catalog pointer.
+    let err = ensure_subagent_model_for_provider(
+        &runtime,
+        &ModelRoute::Fixed("kimi-k2.5".to_string()),
+        "   ".to_string(),
+    )
+    .expect_err("blank ids stay invalid on custom endpoints");
+    assert!(
+        err.to_string().contains("control characters"),
+        "rejection must name the real criterion: {err}"
+    );
+}
+
+/// The official DeepSeek endpoint keeps the provider-owned gate: a foreign
+/// id fails the final pre-spawn check exactly as before.
+#[test]
+fn ensure_subagent_model_for_provider_keeps_official_deepseek_strict() {
+    let runtime = stub_runtime_for_provider("deepseek");
+    let err = ensure_subagent_model_for_provider(
+        &runtime,
+        &ModelRoute::Fixed("kimi-k2.5".to_string()),
+        "kimi-k2.5".to_string(),
+    )
+    .expect_err("official DeepSeek keeps the provider-owned gate");
+    assert!(
+        err.to_string().contains("kimi-k2.5"),
+        "error should name the model: {err}"
+    );
+}
+
+/// Wiring pin for `resolve_spawn_model_selection`: the task-model gate must
+/// be derived from the URL the child actually dispatches to
+/// (`runtime.client.base_url()`), not from a configured URL the request may
+/// never reach.
+#[test]
+fn spawn_model_selection_judges_the_client_endpoint_for_task_models() {
+    let request =
+        parse_spawn_request(&json!({"prompt": "x", "model": "kimi-k2.5"})).expect("parse");
+
+    let selected =
+        resolve_spawn_model_selection(&stub_runtime_for_provider("deepseek-custom"), &request)
+            .expect("a custom DeepSeek-compatible endpoint owns the task-model namespace");
+    assert_eq!(
+        selected.model_route,
+        ModelRoute::Fixed("kimi-k2.5".to_string()),
+        "foreign id forwarded verbatim on a custom endpoint"
+    );
+
+    let err = resolve_spawn_model_selection(&stub_runtime_for_provider("deepseek"), &request)
+        .expect_err("official DeepSeek keeps the provider-owned gate");
+    assert!(
+        err.to_string().contains("kimi-k2.5"),
+        "error should name the model: {err}"
     );
 }
 
