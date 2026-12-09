@@ -4025,6 +4025,28 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
     combine_constraint_notes(note, root_enum_not_note)
 }
 
+/// Optional parameter names whose removal would strand the model
+/// mid-continuation: the runtime truncates its output and instructs the
+/// model to resume with the very parameter the shaped declaration can no
+/// longer express, so every call returns the same first page (review
+/// 6256631068 — the scoped `read` strict catalog removed `offset`/`limit`
+/// while the file reader's default truncation still told the model to
+/// continue with `offset`). A tool losing any of these fails the strict
+/// gate and ships non-strict, which under the catalog's all-or-nothing
+/// fallback keeps the whole request on its original schemas and preserves
+/// a callable continuation. Name-based and disclosed as such: the schema
+/// cannot say which parameters a tool's runtime needs for ordinary use,
+/// so a future tool that truncates without a representable continuation
+/// adds its parameter name here.
+const STRICT_CONTINUATION_PARAMETERS: [&str; 6] = [
+    "offset",
+    "limit",
+    "cursor",
+    "page",
+    "page_token",
+    "next_token",
+];
+
 /// Judge whether a tool's schema can serve the strict flag, and hand back
 /// the normalized shape that would ship together with the optional
 /// property names the enforce pass removed (sorted, deduplicated). `None`
@@ -4197,6 +4219,20 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     }
     removed_optionals.sort();
     removed_optionals.dedup();
+    // A shaped declaration that lost a continuation parameter (see
+    // [`STRICT_CONTINUATION_PARAMETERS`]) cannot express the ordinary
+    // follow-up the runtime then demands, so the tool fails the gate and
+    // ships non-strict — the catalog's all-or-nothing fallback keeps the
+    // request on its original schemas with the continuation callable
+    // (review 6256631068). Leaf-name match: a continuation parameter under
+    // a required subtree is removed with the same functional effect.
+    if removed_optionals.iter().any(|name| {
+        name.rsplit('.')
+            .next()
+            .is_some_and(|leaf| STRICT_CONTINUATION_PARAMETERS.contains(&leaf))
+    }) {
+        return None;
+    }
     Some((normalized, removed_optionals, widened_consts, narrowed_maps))
 }
 
@@ -32225,6 +32261,67 @@ mod strict_fixwave_r46_coverage_budget {
             strict: None,
             cache_control: None,
         }
+    }
+
+    /// A tool whose shaping removes a continuation parameter (`offset`,
+    /// `limit`, …) fails the strict gate — the runtime truncates and tells
+    /// the model to continue with the parameter the shaped declaration can
+    /// no longer carry, so strict mode would strand every call on the first
+    /// page (review 6256631068). A non-continuation optional (`format`)
+    /// keeps the disclosed narrowing: strict ships with the removal note.
+    #[test]
+    fn a_removed_continuation_parameter_fails_the_strict_gate() {
+        let mut paginated = vec![tool_with(json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1}
+            },
+            "required": ["path"]
+        }))];
+        let all_strict = prepare_tools_for_strict_mode(&mut paginated);
+        assert!(
+            !all_strict,
+            "losing offset/limit must fail the gate and fall the catalog back"
+        );
+        assert_eq!(paginated[0].strict, None, "the tool ships non-strict");
+        assert!(
+            paginated[0].input_schema["properties"]
+                .get("offset")
+                .is_some(),
+            "the fallback keeps the original schema: {}",
+            paginated[0].input_schema
+        );
+
+        let mut decorated = vec![tool_with(json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "format": {"type": "string"}
+            },
+            "required": ["query"]
+        }))];
+        let all_strict = prepare_tools_for_strict_mode(&mut decorated);
+        assert!(
+            all_strict,
+            "a non-continuation optional keeps the disclosed narrowing"
+        );
+        assert_eq!(decorated[0].strict, Some(true));
+        assert!(
+            decorated[0].input_schema["properties"]
+                .get("format")
+                .is_none(),
+            "the non-continuation optional is still removed under strict: {}",
+            decorated[0].input_schema
+        );
+        assert!(
+            decorated[0]
+                .description
+                .contains("must not be sent: `format`"),
+            "the removal note still discloses the narrowing: {}",
+            decorated[0].description
+        );
     }
 
     /// One union node whose every branch closure EQUALS the node key set (so

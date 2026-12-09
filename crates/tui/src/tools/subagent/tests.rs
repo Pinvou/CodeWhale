@@ -2502,15 +2502,16 @@ async fn child_strict_lane_gates_on_the_official_route_not_the_raw_flag() {
 
 #[tokio::test]
 async fn child_strict_lane_ships_strict_on_the_official_beta_route() {
-    // Keep side for the pin above. The off-route leg alone cannot go red on a
-    // gate revert: with the round-44 all-or-nothing funnel, a default child
-    // catalog carries the eagerly-active `agent` tool, which
-    // `STRICT_UNUSABLE_TOOLS` name-gates closed, so the funnel restores the
-    // pristine set and clears every flag EVEN IF the route gate let the raw
-    // flag through. This leg therefore scopes the child to an active set with
-    // no name-gated tool and points the config at the canonical DeepSeek beta
-    // endpoint: the only thing that can keep `strict` off the wire now is the
-    // route gate, so a revert to the raw flag reddens this leg.
+    // History: this leg used to be the route gate's keep side (strict shipped
+    // here because the scope had no name-gated tool). Since the
+    // continuation-parameter gate (review 6256631068), a scope carrying
+    // `read` cannot ship strict on ANY route: shaping would strip the
+    // `offset`/`limit` the file reader then demands for continuation, so the
+    // funnel falls the whole catalog back to its original schemas. The leg
+    // now pins that fallback end-to-end on the official beta route with
+    // strict mode enabled — no strict flag reaches the wire and the
+    // continuation parameters stay callable. The route gate itself remains
+    // pinned by the engine-level funnel witnesses.
     let tmp = tempdir().expect("tempdir");
     let (client, _calls, bodies) = delayed_chat_client(Duration::ZERO, "done").await;
     let manager = Arc::new(RwLock::new(SubAgentManager::new(
@@ -2568,10 +2569,26 @@ async fn child_strict_lane_ships_strict_on_the_official_beta_route() {
         })
         .find(|function| function.get("name") == Some(&json!("read")))
         .expect("the scoped child keeps the read primitive");
-    assert_eq!(
+    // The scoped active set contains `read`, whose optional `offset`/`limit`
+    // are continuation parameters: shaping would remove them while the file
+    // reader still tells the model to continue with `offset`, stranding
+    // every call on the first page (review 6256631068). `read` therefore
+    // fails the strict gate, the catalog's all-or-nothing fallback keeps the
+    // request on the original schemas, and no tool ships a strict flag —
+    // even on the official beta route with strict mode enabled.
+    assert_ne!(
         read.get("strict"),
         Some(&json!(true)),
-        "an official DeepSeek beta route over a shapeable active set must ship strict: {read}"
+        "a read-bearing scope falls back instead of shipping a continuation-\
+         stranding strict declaration: {read}"
+    );
+    let parameters = read
+        .get("parameters")
+        .and_then(|parameters| parameters.get("properties"))
+        .expect("the fallback keeps the read parameters");
+    assert!(
+        parameters.get("offset").is_some() && parameters.get("limit").is_some(),
+        "the model can still express the continuation the reader demands: {read}"
     );
 }
 
@@ -8042,9 +8059,9 @@ fn small_surface_starts_with_only_pi_head_and_search() {
     // set is restored wholesale with every `strict` flag cleared. The pin
     // asserts exactly that — no flag anywhere, and no schema or description
     // narrowed by the funnel's reshape — rather than the pre-round-44
-    // per-tool outcome. The keep side (strict still engages when no active
-    // tool is name-gated) is
-    // `small_surface_without_name_gated_tools_still_ships_strict`.
+    // per-tool outcome. The keep side (the continuation-parameter loss in a
+    // clean scoped catalog falls back with the original schemas restored) is
+    // `small_surface_without_name_gated_tools_falls_back_when_read_loses_continuation`.
     let pristine = surface.request_tools(surface.catalog.clone(), false);
     assert!(
         surface.active_names.contains("agent"),
@@ -8076,13 +8093,19 @@ fn small_surface_starts_with_only_pi_head_and_search() {
 }
 
 #[test]
-fn small_surface_without_name_gated_tools_still_ships_strict() {
-    // Keep side for the re-cut above: all-or-nothing must not cost a clean
-    // catalog its strict mode. The explicit scope drops every name-gated tool
-    // (`agent`, `Web`, `update_goal`, `send_later`, `agents/message`,
-    // `agents/followup`), so the funnel can answer true and the child surface
-    // must ship the reshaped schemas under `strict: true` with the removal
-    // note that tells the model what the narrowing took away.
+fn small_surface_without_name_gated_tools_falls_back_when_read_loses_continuation() {
+    // The scoped all-primitives catalog used to ship strict with `read`'s
+    // optional `offset`/`limit` removed — but the file reader truncates by
+    // default and instructs the model to continue with `offset`, so the
+    // shaped declaration could not express the very follow-up the runtime
+    // then demands: every call returned the same first page (review
+    // 6256631068). A tool whose shaping removes a continuation parameter
+    // now fails the strict gate, and the catalog's all-or-nothing fallback
+    // keeps the whole request on the original schemas with the continuation
+    // callable. The scope still drops every name-gated tool (`agent`,
+    // `Web`, `update_goal`, `send_later`, `agents/message`,
+    // `agents/followup`), so what falls back here is the loss of the
+    // continuation surface, not a name-gated refusal.
     let scope: Vec<String> = ["read", "write", "edit", "bash", "todo_write"]
         .into_iter()
         .map(str::to_string)
@@ -8111,7 +8134,7 @@ fn small_surface_without_name_gated_tools_still_ships_strict() {
     ] {
         assert!(
             !surface.active_names.contains(gated),
-            "the keep side must not carry a name-gated tool into the funnel: {gated}"
+            "this pin must not observe a name-gated tool: {gated}"
         );
     }
 
@@ -8120,27 +8143,56 @@ fn small_surface_without_name_gated_tools_still_ships_strict() {
         .find(|tool| tool.name == "read")
         .expect("the scoped catalog keeps the read primitive");
     assert_eq!(
-        read.strict,
-        Some(true),
-        "an active set with no name-gated tool keeps strict mode"
+        read.strict, None,
+        "a tool that loses its continuation parameters ships non-strict"
     );
     assert!(
-        read.input_schema["properties"].get("limit").is_none(),
-        "the optional-removal pass must narrow the strict schema: {}",
-        read.input_schema
-    );
-    assert_eq!(
-        read.input_schema["additionalProperties"],
-        json!(false),
-        "strict shaping forces additionalProperties: false: {}",
+        read.input_schema["properties"].get("offset").is_some()
+            && read.input_schema["properties"].get("limit").is_some(),
+        "the fallback keeps the original schema: the model can still express \
+         the continuation the reader demands: {}",
         read.input_schema
     );
     assert!(
-        read.description.contains("must not be sent")
-            && read.description.contains("`limit`")
-            && read.description.contains("`offset`"),
-        "the removal note must name the parameters strict mode took away: {}",
+        !read.description.contains("must not be sent"),
+        "no removal note ships on the fallback path: {}",
         read.description
+    );
+}
+
+/// The read-only extreme of the continuation loss (review 6256631068):
+/// with `read` as the ONLY active primitive, strict shaping would strip its
+/// `offset`/`limit` and the reader's default truncation would leave the
+/// model with no callable follow-up at all — the entire surface is that
+/// one tool. The gate fails `read`, the all-or-nothing fallback restores
+/// the original schema, and the continuation stays callable end to end.
+#[test]
+fn read_only_scope_keeps_the_full_continuation_surface() {
+    let scope: Vec<String> = ["read"].into_iter().map(str::to_string).collect();
+    let mut runtime =
+        stub_runtime().with_agent_tool_surface_options(enabled_agent_surface_options());
+    runtime.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Builder);
+    let registry = SubAgentToolRegistry::new(
+        runtime,
+        FleetRole::Builder,
+        Some(scope),
+        crate::tools::todo::new_shared_todo_list(),
+        crate::tools::plan::new_shared_plan_state(),
+    );
+    let catalog = registry.deferred_catalog_for_model(&FleetRole::Builder);
+    let mut surface = SubAgentToolSurface::new(catalog, &[]);
+    let strict = surface.request_tools(surface.catalog.clone(), true);
+
+    let read = strict
+        .iter()
+        .find(|tool| tool.name == "read")
+        .expect("the read-only scope keeps the read primitive");
+    assert_eq!(read.strict, None, "read-only strict would strand the model");
+    assert!(
+        read.input_schema["properties"].get("offset").is_some()
+            && read.input_schema["properties"].get("limit").is_some(),
+        "the full continuation surface stays callable: {}",
+        read.input_schema
     );
 }
 
