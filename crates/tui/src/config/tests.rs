@@ -7141,9 +7141,26 @@ fn model_completion_scenario_2() {
         let models = model_completion_names_for_provider(ApiProvider::Moonshot);
 
         assert_eq!(models.first().copied(), Some(DEFAULT_MOONSHOT_MODEL));
-        // `kimi-k3` is served by this provider's default (direct platform) route
-        // and must be offerable — a dogfood user on v0.9.1 could not find it.
-        assert!(models.contains(&MOONSHOT_KIMI_K3_MODEL), "{models:?}");
+        // The default id's own offerability is pinned by the first-entry assert
+        // above (the default resolves to `kimi-k3`, pinned literally in the
+        // routing test); every non-default sibling must stay offerable on its
+        // own — this roster is hand-maintained and the migration flip is
+        // exactly the edit that could silently drop a legacy id from it
+        // (round-16 review; mirrors the Zai block's per-sibling pins).
+        assert!(models.contains(&MOONSHOT_KIMI_K31_PRO_MODEL), "{models:?}");
+        assert!(
+            models.contains(&MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL),
+            "{models:?}"
+        );
+        assert!(models.contains(&MOONSHOT_KIMI_K2_6_MODEL), "{models:?}");
+        assert!(
+            models.contains(&MOONSHOT_KIMI_K2_7_CODE_MODEL),
+            "{models:?}"
+        );
+        assert!(
+            models.contains(&MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL),
+            "{models:?}"
+        );
         // The Kimi Code coding-plan ids belong to api.kimi.com/coding/v1, which
         // this base-URL-less list cannot express. Offering them here would
         // advertise a pairing `validate_kimi_code_api_model_id` rejects.

@@ -38573,9 +38573,9 @@ async fn moonshot_ghost_tool_name_gets_standard_receipt_and_same_turn_recovery()
 // --- PR #176 review: `strict_tool_mode` must never emit a forced tool_choice
 // the resolved route refuses. The Moonshot validator refuses `required`/`any`
 // for the WHOLE request on the K2 rows, so emitting it unconditionally failed
-// every strict tool-bearing turn locally — including on the shipped default
-// `kimi-k2.7-code`. The engine now sends the unforced default there; K3/K3.1
-// and every non-Moonshot provider keep `required`.
+// every strict tool-bearing turn locally — including on what was then the
+// shipped default, `kimi-k2.7-code`. The engine now sends the unforced default
+// there; K3/K3.1 and every non-Moonshot provider keep `required`.
 
 fn strict_tool_choice_probe_request(model: &str) -> crate::models::MessageRequest {
     crate::models::MessageRequest {
