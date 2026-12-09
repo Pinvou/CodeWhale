@@ -539,10 +539,17 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
     out
 }
 
+// One function per target instead of cfg-gated `extend`/`push` arms: with the
+// arms compiled out, a shared `let mut` binding ends up mutated nowhere and
+// `unused_mut` (denied workspace-wide) breaks the build — on Windows for the
+// whole list, and on Linux for a macOS-only push. The lists themselves are
+// per-host on purpose: on Windows the POSIX spellings below are
+// current-drive-rooted, which the shared containment comparison rejects — and
+// a rejected comparison fails closed, so one such rule would deny every read
+// process-wide.
+#[cfg(target_os = "macos")]
 fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
-    let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
-    #[cfg(not(windows))]
-    out.extend([
+    vec![
         (
             PathBuf::from("/etc/shadow"),
             "system password hashes (/etc/shadow)",
@@ -552,13 +559,31 @@ fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
             "sudoers policy (/etc/sudoers)",
         ),
         (PathBuf::from("/etc/ssh"), "system SSH host keys (/etc/ssh)"),
-    ]);
-    #[cfg(target_os = "macos")]
-    out.push((
-        PathBuf::from("/Library/Keychains"),
-        "system keychain (/Library/Keychains)",
-    ));
-    out
+        (
+            PathBuf::from("/Library/Keychains"),
+            "system keychain (/Library/Keychains)",
+        ),
+    ]
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    vec![
+        (
+            PathBuf::from("/etc/shadow"),
+            "system password hashes (/etc/shadow)",
+        ),
+        (
+            PathBuf::from("/etc/sudoers"),
+            "sudoers policy (/etc/sudoers)",
+        ),
+        (PathBuf::from("/etc/ssh"), "system SSH host keys (/etc/ssh)"),
+    ]
+}
+
+#[cfg(windows)]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
