@@ -2454,6 +2454,7 @@ permissions = "read_only"
     /// pays for a Router decision for a worker that could never have spawned.
     #[test]
     fn preflight_route_keeps_closed_rosters_closed_on_custom_endpoints() {
+        let _env_lock = crate::test_support::lock_test_env();
         let custom = Config {
             provider: Some("opencode_go".to_string()),
             providers: Some(crate::config::ProvidersConfig {
@@ -2506,6 +2507,42 @@ permissions = "read_only"
             ),
             "the route dispatches to the official DeepSeek endpoint, so the \
              provider-owned namespace gate must still apply"
+        );
+    }
+
+    /// The positive side of the namespace change: on a custom endpoint the
+    /// preflight must actually forward a foreign id verbatim instead of
+    /// rejecting one the route cannot prove foreign, while the official
+    /// endpoint keeps the provider-owned gate. Without the custom arm this
+    /// regresses to `requested_model_for_provider` and no other fleet test
+    /// notices — the custom-endpoint forwarding behavior is what this pins.
+    #[test]
+    fn preflight_route_forwards_foreign_ids_on_custom_endpoints() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let custom = Config {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("https://llm.example.com/v1".to_string()),
+            ..Default::default()
+        };
+
+        let route = preflight_route("worker", "deepseek", "kimi-k2.5", &custom)
+            .expect("a custom DeepSeek-compatible endpoint owns its model-id namespace");
+        assert_eq!(
+            route.wire_model, "kimi-k2.5",
+            "foreign id forwarded verbatim on a custom endpoint"
+        );
+
+        // Control: the official DeepSeek endpoint keeps the provider-owned
+        // gate for the same id.
+        let official = Config {
+            provider: Some("deepseek".to_string()),
+            ..Default::default()
+        };
+        let err = preflight_route("worker", "deepseek", "kimi-k2.5", &official)
+            .expect_err("official DeepSeek must reject foreign ids");
+        assert!(
+            matches!(err, PreflightError::ModelUnresolved { .. }),
+            "expected ModelUnresolved, got {err:?}"
         );
     }
 
