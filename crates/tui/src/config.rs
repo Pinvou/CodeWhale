@@ -10283,8 +10283,13 @@ fn provider_preserves_custom_base_url_model(provider: ApiProvider, base_url: &st
 /// route resolver's `opencode_go_chat_model_id` seam: OpenCode Go publishes one
 /// roster across two wire protocols and is deliberately bound to Chat
 /// Completions, so a custom base URL must never reopen generic pass-through for
-/// its Messages-only ids. Every other provider passes raw ids through once its
-/// endpoint is outside the official family.
+/// its Messages-only ids. Every other provider handled here passes raw ids
+/// through once its endpoint is outside the official family. One resolver-side
+/// exception is deliberately not replicated: the route resolver keeps
+/// requiring a catalog match for OpencodeZen even on custom endpoints
+/// (`require_catalog_match` for model-aware providers), so an id this gate
+/// admits for OpencodeZen can still fail late at route resolution — never the
+/// reverse.
 ///
 /// Callers must pass the URL the request is actually dispatched to — see
 /// `route_runtime::dispatch_endpoint_owns_model_ids`, which resolves it. A
