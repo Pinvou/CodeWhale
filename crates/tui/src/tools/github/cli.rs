@@ -52,21 +52,30 @@ fn gh_override_looks_like_path(bin: &str) -> bool {
 }
 
 /// Whether the launch below can resolve `bin`, mirroring the child launch's
-/// executable resolution: on Windows a configured name with no extension
-/// launches the sibling `.exe` (`C:\Program Files\GitHub CLI\gh` runs an
-/// installed `gh.exe`), so a literal-existence pre-check would reject
-/// exactly those working overrides (review 6254573167). A trailing-dot name
-/// suppresses the OS's `.exe` append, so it passes through to surface the
-/// real spawn failure; a name with any other extension resolves as
-/// configured, and an unresolvable path keeps the install hint.
+/// executable resolution: relative overrides resolve against `base` (the
+/// workspace, the same directory the launch's `current_dir` hands the child
+/// — review 6254983126 pinned the process-cwd mismatch that rejected a
+/// workspace-relative override that would have launched), and on Windows a
+/// configured name with no extension launches the sibling `.exe`
+/// (`C:\Program Files\GitHub CLI\gh` runs an installed `gh.exe`), so a
+/// literal-existence pre-check would reject exactly those working overrides
+/// (review 6254573167). A trailing-dot name suppresses the OS's `.exe`
+/// append, so it passes through to surface the real spawn failure; a name
+/// with any other extension resolves as configured, and an unresolvable
+/// path keeps the install hint.
 #[must_use]
-fn gh_override_resolves(bin: &str) -> bool {
-    let path = std::path::Path::new(bin);
+fn gh_override_resolves(bin: &str, base: &std::path::Path) -> bool {
+    let configured = std::path::Path::new(bin);
+    let path = if configured.is_absolute() {
+        configured.to_path_buf()
+    } else {
+        base.join(configured)
+    };
     #[cfg(windows)]
     match path.extension() {
         Some(ext) if ext.is_empty() => return true,
         None => {
-            let mut with_exe = std::path::PathBuf::from(bin);
+            let mut with_exe = path.clone();
             with_exe.set_extension("exe");
             return with_exe.exists();
         }
@@ -85,7 +94,9 @@ pub(super) async fn run_gh_text(context: &ToolContext, args: &[&str]) -> Result<
     // the spawn itself would fail with ENOENT anyway); a path that resolves
     // but cannot be spawned (a directory, a non-executable file) surfaces
     // the real spawn error instead of install advice that would not fix it.
-    if gh_override_looks_like_path(&bin) && !gh_override_resolves(&bin) {
+    // Relative overrides probe against the workspace — the same base the
+    // launch below hands the child.
+    if gh_override_looks_like_path(&bin) && !gh_override_resolves(&bin, &context.workspace) {
         return Err(ToolError::not_available(
             "gh CLI not found; install it or set CODEWHALE_GH_BIN (legacy: DEEPSEEK_GH_BIN)",
         ));
@@ -162,8 +173,9 @@ mod tests {
 
     #[test]
     fn unresolvable_overrides_stay_unresolved() {
-        assert!(!gh_override_resolves("/nonexistent-codewhale/gh"));
-        assert!(!gh_override_resolves("/nonexistent-codewhale/gh.exe"));
+        let cwd = std::env::current_dir().expect("cwd");
+        assert!(!gh_override_resolves("/nonexistent-codewhale/gh", &cwd));
+        assert!(!gh_override_resolves("/nonexistent-codewhale/gh.exe", &cwd));
     }
 
     // The mirror of the launch resolution: an extension-less configured name
@@ -182,10 +194,37 @@ mod tests {
             std::fs::write(&bare, b"").expect("write bare file");
         }
         assert!(
-            gh_override_resolves(bare.to_string_lossy().as_ref()),
+            gh_override_resolves(bare.to_string_lossy().as_ref(), &dir),
             "the launch resolves the .exe sibling; the preflight must too"
         );
         let _ = std::fs::remove_file(&bare);
         let _ = std::fs::remove_file(&sibling);
+    }
+
+    // A relative override probes against the workspace — the directory the
+    // launch's `current_dir` hands the child — not the process cwd, which is
+    // unrelated to the tool call (review 6254983126). The executable exists
+    // only under `workspace`; probing there resolves it, and the same
+    // relative spelling against an unrelated base stays unresolved.
+    #[test]
+    fn relative_override_resolves_against_the_workspace_not_the_process_cwd() {
+        let workspace = std::env::temp_dir().join("codewhale-gh-preflight-ws");
+        std::fs::create_dir_all(workspace.join("tools")).expect("create workspace tools");
+        let tool = workspace.join("tools").join("codewhale-ws-gh");
+        std::fs::write(&tool, b"").expect("write workspace tool");
+        assert!(
+            gh_override_resolves("tools/codewhale-ws-gh", &workspace),
+            "the launch runs with current_dir(workspace); the preflight must \
+             resolve the relative override there"
+        );
+        let unrelated = std::env::temp_dir().join("codewhale-gh-preflight-elsewhere");
+        let _ = std::fs::remove_dir_all(&unrelated);
+        std::fs::create_dir_all(&unrelated).expect("create unrelated base");
+        assert!(
+            !gh_override_resolves("tools/codewhale-ws-gh", &unrelated),
+            "an unrelated base must stay unresolved"
+        );
+        let _ = std::fs::remove_file(&tool);
+        let _ = std::fs::remove_dir_all(&unrelated);
     }
 }
