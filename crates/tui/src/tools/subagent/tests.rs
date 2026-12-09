@@ -28181,6 +28181,8 @@ mod strict_fixwave_r48_route {
                 true,
                 config.api_provider(),
                 &config.base_url_for_route(config.api_provider()),
+                codewhale_config::provider::WireFormat::ChatCompletions,
+                None,
             ),
             "the config's own-provider URL must be out of strict scope"
         );
@@ -28189,6 +28191,8 @@ mod strict_fixwave_r48_route {
                 true,
                 ApiProvider::Deepseek,
                 &config.base_url_for_route(ApiProvider::Deepseek),
+                codewhale_config::provider::WireFormat::ChatCompletions,
+                None,
             ),
             "the client's-provider URL must be the canonical beta endpoint"
         );

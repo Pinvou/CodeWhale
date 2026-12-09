@@ -13359,7 +13359,19 @@ async fn run_subagent(
                 .map_or(String::new(), |config| {
                     config.base_url_for_route(request_route.provider)
                 });
-            crate::config::strict_tool_mode_for_route(flag, request_route.provider, &base_url)
+            // The route's resolved wire and provider path suffix decide
+            // eligibility alongside the flag/provider/URL (round-48 review
+            // P2): the strict contract lives on the canonical beta Chat
+            // Completions path, so a Responses-wire model — or a path
+            // suffix rerouting the request — keeps its ordinary parameters.
+            let (wire_format, path_suffix) = runtime.client.resolved_wire_format_and_path_suffix();
+            crate::config::strict_tool_mode_for_route(
+                flag,
+                request_route.provider,
+                &base_url,
+                wire_format,
+                path_suffix,
+            )
         };
         let tools = tool_surface.request_tools(
             tool_registry.deferred_catalog_for_model(&agent_type),

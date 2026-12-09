@@ -7542,10 +7542,21 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
         // assuming the URL alone decides, so doctor's report cannot claim
         // strict ships on a route the gate refuses.
         Some(DeepSeekBaseUrlKind::Beta) => {
+            // The gate also reads the resolved wire and the provider path
+            // suffix (round-48 review P2): the launch config resolves both
+            // the same way the route client does.
+            let api_provider = config.api_provider();
+            let wire_format =
+                crate::client::provider_wire_format_for_config(api_provider, Some(config));
+            let path_suffix = config
+                .provider_config_for(api_provider)
+                .and_then(|p| p.path_suffix.clone());
             let function_strict_sent = crate::config::strict_tool_mode_for_route(
                 config.strict_tool_mode.unwrap_or(false),
-                config.api_provider(),
+                api_provider,
                 &target.base_url,
+                wire_format,
+                path_suffix.as_deref(),
             );
             if function_strict_sent {
                 DoctorStrictToolModeStatus {
@@ -7588,10 +7599,18 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
         // only ever answer false: nothing strips a flag on a custom endpoint,
         // the pipeline simply does not act on the route.
         None => {
+            let api_provider = config.api_provider();
+            let wire_format =
+                crate::client::provider_wire_format_for_config(api_provider, Some(config));
+            let path_suffix = config
+                .provider_config_for(api_provider)
+                .and_then(|p| p.path_suffix.clone());
             let function_strict_sent = crate::config::strict_tool_mode_for_route(
                 config.strict_tool_mode.unwrap_or(false),
-                config.api_provider(),
+                api_provider,
                 &target.base_url,
+                wire_format,
+                path_suffix.as_deref(),
             );
             DoctorStrictToolModeStatus {
                 enabled: true,
@@ -14158,17 +14177,23 @@ mod doctor_endpoint_tests {
         assert!(!crate::config::strict_tool_mode_for_route(
             true,
             config.api_provider(),
-            "https://llm.example.com/v1"
+            "https://llm.example.com/v1",
+            codewhale_config::provider::WireFormat::ChatCompletions,
+            None
         ));
         assert!(!crate::config::strict_tool_mode_for_route(
             true,
             crate::config::ApiProvider::Openai,
-            "https://api.deepseek.com/beta"
+            "https://api.deepseek.com/beta",
+            codewhale_config::provider::WireFormat::ChatCompletions,
+            None
         ));
         assert!(crate::config::strict_tool_mode_for_route(
             true,
             crate::config::ApiProvider::Deepseek,
-            "https://api.deepseek.com/beta"
+            "https://api.deepseek.com/beta",
+            codewhale_config::provider::WireFormat::ChatCompletions,
+            None
         ));
         // Nothing strips a flag on a custom endpoint: the pipeline simply
         // does not act on the route. The message must not claim a removal.

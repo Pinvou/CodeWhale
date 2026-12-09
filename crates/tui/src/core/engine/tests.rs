@@ -36907,6 +36907,121 @@ async fn engine_surface_gates_the_strict_flag_on_the_official_route() {
     }
 }
 
+/// Round-48 review P2 (wire/path eligibility): the strict contract lives on
+/// the canonical beta CHAT Completions path and nowhere else. The route the
+/// review witnesses — DeepSeek on the exact beta URL with a model that
+/// resolves to the Responses wire — must keep the surface gate OFF, so a
+/// scoped `read` tool keeps its authored `offset`/`limit` instead of
+/// shipping a narrowed declaration with `strict: false` on a wire that
+/// never enforces the flag. The route context carries the planner's
+/// client, whose resolved wire is the same fact the production funnel
+/// reads.
+#[tokio::test]
+async fn engine_surface_refuses_strict_on_a_responses_wire_beta_route() {
+    let _env_lock = lock_test_env();
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("create isolated home");
+    let _home = EnvVarGuard::set("HOME", &home);
+    let _userprofile = EnvVarGuard::set("USERPROFILE", &home);
+    let _codewhale_home = EnvVarGuard::set("CODEWHALE_HOME", home.join(".codewhale"));
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+
+    let api_config = crate::config::Config {
+        api_key: Some("responses-wire-fixture".to_string()),
+        default_text_model: Some("deepseek-v4-flash".to_string()),
+        base_url: Some("https://api.deepseek.com/beta".to_string()),
+        strict_tool_mode: Some(true),
+        ..crate::config::Config::default()
+    };
+    let engine_config = EngineConfig {
+        workspace,
+        allow_shell: true,
+        strict_tool_mode: true,
+        ..EngineConfig::default()
+    };
+    let (mut engine, _handle) = Engine::new(engine_config, &api_config);
+    engine.config.features.disable(Feature::Mcp);
+
+    // Resolve the route through the production planner, exactly as a turn
+    // does: the candidate's client carries the wire the route actually
+    // ships on (deepseek-v4-flash resolves to the Responses wire).
+    let planned =
+        crate::turn_route_plan::plan_turn_route(crate::turn_route_plan::TurnRoutePlanRequest {
+            route_config: &api_config,
+            app_route_identity: &crate::config::ProviderIdentity {
+                provider: ApiProvider::Deepseek,
+                key: "deepseek".to_string(),
+                exact_id: None,
+                migrated_legacy_ollama_cloud_route: false,
+            },
+            api_provider: ApiProvider::Deepseek,
+            app_model: "deepseek-v4-flash",
+            auto_model: false,
+            reasoning_effort: crate::tui::app::ReasoningEffort::High,
+            mode: AppMode::Agent,
+            content: "probe the strict gate",
+            display_text: "probe the strict gate",
+            auto_router_context: "",
+            should_auto_resolve: false,
+            allow_auto_router_response_cache: false,
+            preflight_required: false,
+            auto_compact_user_configured: false,
+            auto_compact: true,
+            auto_compact_threshold_percent: 80.0,
+        })
+        .await
+        .expect("the shared planner resolves the beta route");
+    let route = TurnRouteContext {
+        provider: planned.route.identity.provider,
+        model: planned.route.model.clone(),
+        capabilities: planned.route.candidate.capabilities(),
+        limits: None,
+        client: Some(
+            crate::client::DeepSeekClient::from_candidate(&api_config, &planned.route.candidate)
+                .expect("the resolved responses-wire route client"),
+        ),
+        api_config: Box::new(api_config.clone()),
+        locale_tag: engine.config.locale_tag.clone(),
+        role_models: engine.subagent_role_models(),
+        auto_model: false,
+        reasoning_effort: None,
+        reasoning_effort_auto: false,
+    };
+    let policy = crate::core::authority::TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        false,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let build = engine
+        .build_turn_tool_registry_and_catalog(
+            &policy,
+            &[],
+            None,
+            SubAgentWiring::Inert,
+            McpAccess::PassiveSnapshot,
+            route,
+            "",
+        )
+        .await;
+    assert!(
+        !build.surface.strict_tool_mode,
+        "a Responses wire never enforces the strict flag: the route gate must keep shaping off"
+    );
+    let active = build.surface.active.as_ref().expect("active tools");
+    if let Some(read) = active.iter().find(|tool| tool.name == "read") {
+        assert!(
+            read.input_schema.pointer("/properties/offset").is_some(),
+            "the read tool keeps its authored paging parameters: {:?}",
+            read.input_schema.pointer("/properties")
+        );
+        assert!(read.strict != Some(true), "{:?}", read.strict);
+    }
+}
+
 /// Round 48 route lane: the parent turn surface must compose the strict-gate
 /// arguments from ONE route.
 mod strict_fixwave_r48_route {
@@ -36965,6 +37080,8 @@ mod strict_fixwave_r48_route {
                 true,
                 route_api_config.api_provider(),
                 &route_api_config.base_url_for_route(route_api_config.api_provider()),
+                codewhale_config::provider::WireFormat::ChatCompletions,
+                None,
             ),
             "the config's own-provider URL must be out of strict scope"
         );
@@ -36973,6 +37090,8 @@ mod strict_fixwave_r48_route {
                 true,
                 ApiProvider::Deepseek,
                 &route_api_config.base_url_for_route(ApiProvider::Deepseek),
+                codewhale_config::provider::WireFormat::ChatCompletions,
+                None,
             ),
             "the route provider's URL must be the canonical beta endpoint"
         );

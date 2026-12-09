@@ -5802,11 +5802,29 @@ impl Engine {
         // `base_url_for_route(self.api_provider())`, so pairing it with
         // `route.provider` could describe two different routes. The pair is
         // self-consistent by construction here.
-        let strict_tool_mode = crate::config::strict_tool_mode_for_route(
-            self.config.strict_tool_mode,
-            route.provider,
-            &route.api_config.base_url_for_route(route.provider),
-        );
+        //
+        // The route's resolved wire format and provider path suffix decide
+        // eligibility too (round-48 review P2): the strict contract is the
+        // canonical beta CHAT Completions path, so a model that resolves to
+        // the Responses wire — or a path suffix that reroutes the request —
+        // takes the route out of scope before any schema shaping runs, and
+        // the read tool keeps its `offset`/`limit`. The route client owns
+        // both resolved facts; no client means they cannot be verified, and
+        // the gate fails closed.
+        let strict_tool_mode = route
+            .client
+            .as_ref()
+            .map(|client| {
+                let (wire_format, path_suffix) = client.resolved_wire_format_and_path_suffix();
+                crate::config::strict_tool_mode_for_route(
+                    self.config.strict_tool_mode,
+                    route.provider,
+                    &route.api_config.base_url_for_route(route.provider),
+                    wire_format,
+                    path_suffix,
+                )
+            })
+            .unwrap_or(false);
         let surface = ToolSurfacePolicy::new(
             tool_registry,
             Some(catalog),

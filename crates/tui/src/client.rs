@@ -2062,6 +2062,23 @@ impl DeepSeekClient {
     /// [`Self::base_url`], so an exact-route matrix can capture the real
     /// first-turn body for `api.z.ai`, `api.moonshot.ai`, `api.kimi.com`, or
     /// `api.minimax.io` without ever making a live provider call.
+    /// The wire format and provider path suffix this route resolves to —
+    /// the two facts `config::strict_tool_mode_for_route` needs beyond the
+    /// provider and base URL (round-48 review P2): a model on the Responses
+    /// wire, or a provider path suffix that reroutes the request off the
+    /// canonical beta path, takes the route out of the strict contract
+    /// before any schema shaping runs.
+    pub(crate) fn resolved_wire_format_and_path_suffix(&self) -> (WireFormat, Option<&str>) {
+        (self.wire_format, self.path_suffix.as_deref())
+    }
+
+    /// Redirect Chat Completions *transport* to a local capture server while
+    /// the semantic route (`base_url`, model, endpoint identity) stays exact.
+    ///
+    /// Test-only, and compiled out of release builds. Route shaping reads
+    /// [`Self::base_url`], so an exact-route matrix can capture the real
+    /// first-turn body for `api.z.ai`, `api.moonshot.ai`, `api.kimi.com`, or
+    /// `api.minimax.io` without ever making a live provider call.
     #[cfg(test)]
     pub(crate) fn set_test_chat_transport_base_url(&mut self, base_url: String) {
         self.test_chat_transport_base_url = Some(base_url);

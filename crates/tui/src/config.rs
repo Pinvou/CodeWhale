@@ -46,7 +46,9 @@ pub(crate) use codewhale_config::{ConfigApiKeyValueKind, classify_config_api_key
 // The per-config `wire` dialect parse is owned by the config crate next to the
 // `ProviderConfigToml::wire` field it reads; local copies would let an alias
 // added there silently miss the ambient wire/capability readers.
-use codewhale_config::provider::{wire_dialect_prefers_anthropic, wire_dialect_prefers_responses};
+use codewhale_config::provider::{
+    WireFormat, wire_dialect_prefers_anthropic, wire_dialect_prefers_responses,
+};
 
 pub const DEFAULT_ZAI_PROVIDER_MAX_CONCURRENCY: usize = 3;
 pub const MAX_PROVIDER_REQUEST_CONCURRENCY: usize = 64;
@@ -1161,10 +1163,25 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// route shipped `strict: true` on the Anthropic Messages wire unobserved.
 /// The route therefore falls through to the same non-strict result every other
 /// non-official route gets.
-pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
+pub fn strict_tool_mode_for_route(
+    flag: bool,
+    provider: ApiProvider,
+    base_url: &str,
+    wire_format: WireFormat,
+    path_suffix: Option<&str>,
+) -> bool {
     flag && !matches!(provider, ApiProvider::DeepseekAnthropic)
         && route_is_official_deepseek_family(provider, base_url)
         && base_url_is_canonical_deepseek_beta(base_url)
+        // The documented strict contract lives on the canonical beta CHAT
+        // Completions path and nowhere else (round-48 review P2): a model
+        // that resolves to the Responses wire never enforces
+        // `function.strict`, so shaping its schemas would ship a narrowed
+        // contract with `strict: false` on the wire; and a provider path
+        // suffix reroutes the request off the beta path the same way
+        // `chat_completions_url` decides its path.
+        && wire_format == WireFormat::ChatCompletions
+        && path_suffix.is_none()
 }
 
 /// Whether `base_url` is one of the canonical DeepSeek `/beta` endpoints —
@@ -1204,7 +1221,13 @@ mod strict_tool_mode_canonical_beta_pins {
             "HTTPS://API.DEEPSEEK.COM/BETA/",
         ] {
             assert!(
-                strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                strict_tool_mode_for_route(
+                    true,
+                    ApiProvider::Deepseek,
+                    url,
+                    WireFormat::ChatCompletions,
+                    None
+                ),
                 "{url} is a canonical beta route"
             );
         }
@@ -1212,13 +1235,25 @@ mod strict_tool_mode_canonical_beta_pins {
         // lists cannot drift from it.
         for url in DEEPSEEK_CANONICAL_BETA_URLS {
             assert!(
-                strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                strict_tool_mode_for_route(
+                    true,
+                    ApiProvider::Deepseek,
+                    url,
+                    WireFormat::ChatCompletions,
+                    None
+                ),
                 "{url} is a canonical beta route"
             );
         }
         for url in DEEPSEEK_CANONICAL_NON_BETA_URLS {
             assert!(
-                !strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                !strict_tool_mode_for_route(
+                    true,
+                    ApiProvider::Deepseek,
+                    url,
+                    WireFormat::ChatCompletions,
+                    None
+                ),
                 "{url} is not a canonical beta route"
             );
         }
@@ -1241,7 +1276,13 @@ mod strict_tool_mode_canonical_beta_pins {
             "https://api.deepseek.com/beta#f",
         ] {
             assert!(
-                !strict_tool_mode_for_route(true, ApiProvider::Deepseek, url),
+                !strict_tool_mode_for_route(
+                    true,
+                    ApiProvider::Deepseek,
+                    url,
+                    WireFormat::ChatCompletions,
+                    None
+                ),
                 "{url} is not a canonical beta route"
             );
         }
@@ -1250,23 +1291,52 @@ mod strict_tool_mode_canonical_beta_pins {
         assert!(strict_tool_mode_for_route(
             true,
             ApiProvider::DeepseekCN,
-            "https://api.deepseek.com/beta"
+            "https://api.deepseek.com/beta",
+            WireFormat::ChatCompletions,
+            None
         ));
         assert!(!strict_tool_mode_for_route(
             true,
             ApiProvider::DeepseekAnthropic,
-            "https://api.deepseek.com/beta"
+            "https://api.deepseek.com/beta",
+            WireFormat::ChatCompletions,
+            None
         ));
         assert!(!strict_tool_mode_for_route(
             true,
             ApiProvider::Openai,
-            "https://api.deepseek.com/beta"
+            "https://api.deepseek.com/beta",
+            WireFormat::ChatCompletions,
+            None
+        ));
+        // Round-48 review P2: the documented strict contract lives on the
+        // canonical beta CHAT Completions path and nowhere else. A model
+        // that resolves to the Responses wire (deepseek-v4-flash on this
+        // exact provider/URL) must keep its ordinary parameters — shaping
+        // would strip `read`'s optional `offset`/`limit` and ship the
+        // narrowed declaration with `strict: false` — and a provider path
+        // suffix reroutes the request off the beta path the same way.
+        assert!(!strict_tool_mode_for_route(
+            true,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            WireFormat::Responses,
+            None
+        ));
+        assert!(!strict_tool_mode_for_route(
+            true,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            WireFormat::ChatCompletions,
+            Some("v1/custom")
         ));
         // The user flag alone never enables the pipeline.
         assert!(!strict_tool_mode_for_route(
             false,
             ApiProvider::Deepseek,
-            "https://api.deepseek.com/beta"
+            "https://api.deepseek.com/beta",
+            WireFormat::ChatCompletions,
+            None
         ));
     }
 }

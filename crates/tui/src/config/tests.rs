@@ -1,4 +1,5 @@
 use super::*;
+use codewhale_config::provider::WireFormat;
 
 #[path = "host_http_policy_tests.rs"]
 mod host_http_policy_tests;
@@ -13865,7 +13866,9 @@ fn official_host_gate_rejects_query_and_fragment_urls() {
     assert!(!strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
-        "https://api.deepseek.com/beta?x=1"
+        "https://api.deepseek.com/beta?x=1",
+        WireFormat::ChatCompletions,
+        None
     ));
     // The canonical URLs stay admitted.
     assert!(url_is_official_deepseek_host(
@@ -14000,22 +14003,30 @@ fn strict_tool_mode_for_route_combines_the_flag_with_the_official_route_gate() {
     assert!(super::strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
-        "https://api.deepseek.com/beta"
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None
     ));
     assert!(!super::strict_tool_mode_for_route(
         false,
         ApiProvider::Deepseek,
-        "https://api.deepseek.com/beta"
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None
     ));
     assert!(!super::strict_tool_mode_for_route(
         true,
         ApiProvider::Openai,
-        "https://api.deepseek.com/beta"
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None
     ));
     assert!(!super::strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
-        "https://llm.example.com/v1"
+        "https://llm.example.com/v1",
+        WireFormat::ChatCompletions,
+        None
     ));
 }
 
@@ -14204,9 +14215,32 @@ mod strict_fixwave_r48_route {
         let provider = config.api_provider();
         assert_eq!(provider, ApiProvider::Deepseek);
         let client = crate::client::DeepSeekClient::new(&config).expect("beta route client");
-        let on_the_wire = strict_tool_mode_for_route(true, provider, client.base_url());
-        let on_the_resolved_url =
-            strict_tool_mode_for_route(true, provider, &config.base_url_for_route(provider));
+        // The gate now reads the route's resolved wire and provider path
+        // suffix too (round-48 review P2); the client is the fact source,
+        // and the config-derived read must agree with it.
+        let (wire_format, client_suffix) = client.resolved_wire_format_and_path_suffix();
+        let path_suffix = config
+            .provider_config_for(provider)
+            .and_then(|p| p.path_suffix.clone());
+        assert_eq!(
+            wire_format,
+            crate::client::provider_wire_format_for_config(provider, Some(&config))
+        );
+        assert_eq!(client_suffix, path_suffix.as_deref());
+        let on_the_wire = strict_tool_mode_for_route(
+            true,
+            provider,
+            client.base_url(),
+            wire_format,
+            client_suffix,
+        );
+        let on_the_resolved_url = strict_tool_mode_for_route(
+            true,
+            provider,
+            &config.base_url_for_route(provider),
+            wire_format,
+            client_suffix,
+        );
         assert!(
             on_the_wire,
             "the canonical beta endpoint must admit strict on the wire"
