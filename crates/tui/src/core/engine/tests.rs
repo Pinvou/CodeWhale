@@ -6453,7 +6453,7 @@ async fn steer_during_final_coordination_response_gets_its_own_provider_reply() 
     };
     let (mut engine, handle) =
         Engine::new_with_model_client(engine_config, &Config::default(), client);
-    let steer_target = engine.begin_steer_turn();
+    let steer_target = engine.begin_steer_turn("final-coordination-test");
     let tx_steer = handle.tx_steer.clone();
     let steer_control = Arc::clone(&handle.steer_control);
     mock.push_factory(move |_request| {
@@ -6463,7 +6463,7 @@ async fn steer_during_final_coordination_response_gets_its_own_provider_reply() 
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let target = control.active_target().expect("turn accepts test steer");
             control
-                .register("test-final-steer".to_string(), target)
+                .register("test-final-steer".to_string(), target, false)
                 .expect("register test steer");
             target
         };
@@ -6508,7 +6508,7 @@ async fn steer_during_final_coordination_response_gets_its_own_provider_reply() 
             None,
         )
         .await;
-    engine.finish_steer_turn(steer_target);
+    engine.finish_steer_turn(steer_target).await;
 
     assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
     assert_eq!(mock.call_count(), 5);
@@ -8107,9 +8107,9 @@ fn deterministic_engine_config(workspace: &Path) -> EngineConfig {
 #[test]
 fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
     let mut state = SteerControlState::default();
-    let target = state.begin_turn();
+    let target = state.begin_turn(None);
     state
-        .register("steer-1".to_string(), target)
+        .register("steer-1".to_string(), target, false)
         .expect("register steer");
     assert_eq!(state.withdraw("never-existed"), SteerWithdrawal::NotPending);
     assert!(
@@ -8133,9 +8133,9 @@ fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
 #[test]
 fn forkguard_steer_lifecycle_late_withdraw_reconciles_committed_state() {
     let mut state = SteerControlState::default();
-    let target = state.begin_turn();
+    let target = state.begin_turn(None);
     state
-        .register("steer-committed".to_string(), target)
+        .register("steer-committed".to_string(), target, false)
         .expect("register steer");
     let steer = SteerMessage {
         id: "steer-committed".to_string(),
@@ -8148,6 +8148,206 @@ fn forkguard_steer_lifecycle_late_withdraw_reconciles_committed_state() {
         SteerWithdrawal::NotPending
     );
     assert_eq!(state.settle(&steer, false), SteerSettlement::Ignore);
+}
+
+#[tokio::test]
+async fn forkguard_steer_current_turn_rejects_late_hosts_and_retires_unused_input() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("workspace");
+    let mock = Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
+        "finished",
+    )]));
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        mock.clone(),
+    );
+    let before = engine.begin_steer_turn("earlier");
+    let retired = handle
+        .steer_current_turn("earlier", "strict earlier input")
+        .await
+        .unwrap();
+    let strict_request = engine.rx_steer.try_recv().unwrap();
+    engine.queue_steer(strict_request).await;
+    let parked = handle.steer("legacy parked input").await.unwrap();
+    engine.finish_steer_turn(before).await;
+    {
+        let mut events = handle.rx_event.write().await;
+        let mut retirements = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::SteerDropped { steer_id } => retirements.push(steer_id),
+                Event::Status { message } => {
+                    assert!(!message.contains("strict earlier input"));
+                    assert!(!message.contains("legacy parked input"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(retirements, vec![retired.clone()]);
+    }
+    assert_eq!(handle.withdraw_steer(&retired), SteerWithdrawal::NotPending);
+
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let next = engine.begin_steer_turn(&turn.id);
+    assert!(
+        handle
+            .steer_current_turn("earlier", "late old turn input")
+            .await
+            .is_err()
+    );
+    let current = handle
+        .steer_current_turn(&turn.id, "current turn input")
+        .await
+        .unwrap();
+
+    let context = crate::tools::ToolContext::new(workspace.path().to_path_buf());
+    let surface = test_tool_surface(
+        &engine,
+        crate::tools::ToolRegistry::new(context),
+        None,
+        AppMode::Agent,
+    );
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    engine.finish_steer_turn(next).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+
+    let requests = serde_json::to_string(&mock.captured_requests()[0].messages).unwrap();
+    assert!(requests.contains("legacy parked input"));
+    assert!(requests.contains("current turn input"));
+    assert!(!requests.contains("strict earlier input"));
+    assert!(!requests.contains("late old turn input"));
+
+    let mut events = handle.rx_event.write().await;
+    let mut dropped = Vec::new();
+    let mut committed = Vec::new();
+    let mut legacy_status = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::SteerDropped { steer_id } => dropped.push(steer_id),
+            Event::SteerCommitted { steer_id } => committed.push(steer_id),
+            Event::Status { message } => {
+                assert!(!message.contains("current turn input"));
+                if message.contains("legacy parked input") {
+                    legacy_status.push(message);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(dropped.is_empty());
+    assert_eq!(committed, vec![parked, current]);
+    assert_eq!(
+        legacy_status,
+        [
+            "Steer input queued: legacy parked input",
+            "Steer input accepted: legacy parked input"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn forkguard_steer_current_turn_rechecks_before_the_actual_send() {
+    struct DelayedText {
+        converting: tokio::sync::oneshot::Sender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    }
+    impl From<DelayedText> for String {
+        fn from(text: DelayedText) -> Self {
+            text.converting.send(()).unwrap();
+            text.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+            "expired input".into()
+        }
+    }
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let earlier = engine.begin_steer_turn("earlier");
+    let (converting, started) = tokio::sync::oneshot::channel();
+    let (proceed, wait) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Handle::current();
+    let worker = handle.clone();
+    let submission = tokio::task::spawn_blocking(move || {
+        runtime.block_on(worker.steer_current_turn(
+            "earlier",
+            DelayedText {
+                converting,
+                proceed: wait,
+            },
+        ))
+    });
+    started.await.unwrap();
+    engine.finish_steer_turn(earlier).await;
+    proceed.send(()).unwrap();
+    assert!(submission.await.unwrap().is_err());
+    assert!(engine.rx_steer.try_recv().is_err());
+    while let Ok(event) = handle.rx_event.write().await.try_recv() {
+        assert!(!matches!(event, Event::SteerDropped { .. }));
+    }
+}
+
+#[tokio::test]
+async fn forkguard_steer_current_turn_keeps_the_mixed_inbox_bounded() {
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let first = engine.begin_steer_turn("first");
+    let capacity = handle.tx_steer.max_capacity();
+    for _ in 1..capacity {
+        handle.steer("legacy input").await.unwrap();
+    }
+    handle
+        .steer_current_turn("first", "unused strict input")
+        .await
+        .unwrap();
+    engine.finish_steer_turn(first).await;
+    let second = engine.begin_steer_turn("second");
+    let mut submission = std::pin::pin!(handle.steer("new ordinary input"));
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(submission.as_mut(), cx).is_pending())
+        })
+        .await
+    );
+    assert_eq!(engine.rx_steer.len(), capacity);
+    let first_legacy = engine.rx_steer.try_recv().unwrap();
+    assert_eq!(first_legacy.content, "legacy input");
+    assert!(submission.await.is_ok());
+    engine.finish_steer_turn(second).await;
+}
+
+#[tokio::test]
+async fn forkguard_steer_current_turn_rechecks_after_waiting_for_capacity() {
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        Arc::new(crate::llm_client::mock::MockLlmClient::new(vec![])),
+    );
+    let earlier = engine.begin_steer_turn("earlier");
+    let mut permits = Vec::new();
+    while let Ok(permit) = handle.tx_steer.clone().try_reserve_owned() {
+        permits.push(permit);
+    }
+    assert!(!permits.is_empty());
+    let mut request = std::pin::pin!(handle.steer_current_turn("earlier", "expired input"));
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(request.as_mut(), cx).is_pending())
+        })
+        .await
+    );
+    engine.finish_steer_turn(earlier).await;
+    let later = engine.begin_steer_turn("later");
+    drop(permits.pop());
+    assert!(request.await.is_err());
+    assert!(engine.rx_steer.try_recv().is_err());
+    engine.finish_steer_turn(later).await;
 }
 
 #[tokio::test]
@@ -8164,7 +8364,7 @@ async fn forkguard_steer_channel_commits_live_and_drops_withdrawn_input_in_turn_
         &Config::default(),
         client,
     );
-    let steer_target = engine.begin_steer_turn();
+    let steer_target = engine.begin_steer_turn("existing-steer-test");
     let committed_id = handle
         .steer("FORKGUARD_COMMITTED_STEER")
         .await
@@ -8184,7 +8384,7 @@ async fn forkguard_steer_channel_commits_live_and_drops_withdrawn_input_in_turn_
     );
     let mut turn = crate::core::turn::TurnContext::new(4);
     let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
-    engine.finish_steer_turn(steer_target);
+    engine.finish_steer_turn(steer_target).await;
 
     assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
     let request_text = mock.captured_requests()[0]
@@ -8221,9 +8421,9 @@ async fn forkguard_steer_channel_commits_live_and_drops_withdrawn_input_in_turn_
 #[test]
 fn steer_lifecycle_stop_retires_reserved_input_once() {
     let mut state = SteerControlState::default();
-    let target = state.begin_turn();
+    let target = state.begin_turn(None);
     state
-        .register("steer-stop".to_string(), target)
+        .register("steer-stop".to_string(), target, false)
         .expect("register steer");
     state.cancel(CancelMode::StopDropInbox);
     assert_eq!(state.take_stopped(), vec!["steer-stop".to_string()]);
@@ -21704,7 +21904,7 @@ async fn run_edit_last_turn_baseline_past_entryless_selectable_message(
                     .active_target()
                     .expect("armed turn accepts test steer");
                 control
-                    .register("steer-edit-target".to_string(), target)
+                    .register("steer-edit-target".to_string(), target, false)
                     .expect("register steer-edit-target");
                 target
             };
@@ -22003,7 +22203,7 @@ async fn edit_last_turn_value_equal_steer_leaves_the_first_turn_baseline_in_plac
                 .active_target()
                 .expect("first turn accepts test steer");
             control
-                .register("same-text-steer".to_string(), target)
+                .register("same-text-steer".to_string(), target, false)
                 .expect("register same-text-steer");
             target
         };

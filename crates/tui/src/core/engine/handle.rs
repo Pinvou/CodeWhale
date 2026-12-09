@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::approval::{ApprovalDecision, UserInputDecision};
 use super::{
     CancelMode, CancelReason, EngineHandle, EngineRunCompletion, LiveRuntimeAuthority, Op,
-    ReservedSteer, RuntimePermissionAuthority, SteerWithdrawal, UserInputResponse,
+    ReservedSteer, RuntimePermissionAuthority, SteerMessage, SteerWithdrawal, UserInputResponse,
 };
 
 /// Bound on waiting for the engine to acknowledge an approval decision.
@@ -314,17 +314,18 @@ impl EngineHandle {
     /// without a cancellation point between those two operations.
     pub(crate) async fn reserve_steer(&self) -> Result<ReservedSteer> {
         let id = self.next_steer_id();
-        let target = self
-            .steer_control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_target()
-            .map_err(anyhow::Error::msg)?;
+        let target = {
+            let control = self
+                .steer_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            control.active_target().map_err(anyhow::Error::msg)?
+        };
         let permit = self.tx_steer.clone().reserve_owned().await?;
         self.steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(id.clone(), target)
+            .register(id.clone(), target, false)
             .map_err(anyhow::Error::msg)?;
         Ok(ReservedSteer {
             permit: Some(permit),
@@ -602,6 +603,43 @@ impl EngineHandle {
     /// Steer an in-flight turn and return its opaque correlation id.
     pub async fn steer(&self, content: impl Into<String>) -> Result<String> {
         Ok(self.reserve_steer().await?.send(content.into()))
+    }
+
+    /// Enqueue input for the named turn only. The engine retires unused input
+    /// when that turn ends, including when another turn starts before the host
+    /// observes completion.
+    pub async fn steer_current_turn(
+        &self,
+        turn_id: &str,
+        content: impl Into<String>,
+    ) -> Result<String> {
+        let target = {
+            let control = self
+                .steer_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if control.active_turn_id.as_deref() != Some(turn_id) {
+                anyhow::bail!("steer target is no longer the active turn");
+            }
+            control.active_target().map_err(anyhow::Error::msg)?
+        };
+        let permit = self.tx_steer.reserve().await?;
+        let content = content.into();
+        let id = self.next_steer_id();
+        let mut control = self
+            .steer_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        control
+            .register(id.clone(), target, true)
+            .map_err(anyhow::Error::msg)?;
+        control.strict_inbox.insert(id.clone());
+        permit.send(SteerMessage {
+            id: id.clone(),
+            target,
+            content,
+        });
+        Ok(id)
     }
 
     /// Request a snapshot of the current session state.

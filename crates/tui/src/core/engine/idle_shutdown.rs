@@ -177,6 +177,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forkguard_idle_shutdown_after_unused_current_turn_steer() {
+        for already_queued in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut engine, handle) = fixture(home.path());
+            let target = engine.begin_steer_turn("target");
+            let reference = handle
+                .steer_current_turn("target", "unused strict input")
+                .await
+                .unwrap();
+            if already_queued {
+                let message = engine.rx_steer.try_recv().unwrap();
+                engine.queue_steer(message).await;
+            }
+            engine.finish_steer_turn(target).await;
+            let mut dropped = Vec::new();
+            {
+                let mut events = handle.rx_event.write().await;
+                while let Ok(event) = events.try_recv() {
+                    if let Event::SteerDropped { steer_id } = event {
+                        dropped.push(steer_id);
+                    }
+                }
+            }
+            assert_eq!(dropped, vec![reference]);
+            assert_eq!(engine.retirement_residuals(), (0, 0, false));
+            let (host, actor) = tokio::join!(handle.shutdown_when_idle(|| true), async {
+                let Some(EngineRunInput::IdleRetirement(request)) =
+                    engine.next_operation_or_retirement().await
+                else {
+                    panic!("expected idle retirement request");
+                };
+                engine.accept_idle_shutdown(request).await
+            });
+            assert!(host.unwrap());
+            assert!(actor);
+        }
+    }
+
+    #[tokio::test]
     async fn forkguard_idle_shutdown_sealed_wait_reports_autonomous_work() {
         let home = tempfile::tempdir().unwrap();
         let (mut engine, _handle) = fixture(home.path());
