@@ -51,17 +51,41 @@ fn gh_override_looks_like_path(bin: &str) -> bool {
     bin.contains('/') || (cfg!(windows) && bin.contains('\\'))
 }
 
+/// Whether the launch below can resolve `bin`, mirroring the child launch's
+/// executable resolution: on Windows a configured name with no extension
+/// launches the sibling `.exe` (`C:\Program Files\GitHub CLI\gh` runs an
+/// installed `gh.exe`), so a literal-existence pre-check would reject
+/// exactly those working overrides (review 6254573167). A trailing-dot name
+/// suppresses the OS's `.exe` append, so it passes through to surface the
+/// real spawn failure; a name with any other extension resolves as
+/// configured, and an unresolvable path keeps the install hint.
+#[must_use]
+fn gh_override_resolves(bin: &str) -> bool {
+    let path = std::path::Path::new(bin);
+    #[cfg(windows)]
+    match path.extension() {
+        Some(ext) if ext.is_empty() => return true,
+        None => {
+            let mut with_exe = std::path::PathBuf::from(bin);
+            with_exe.set_extension("exe");
+            return with_exe.exists();
+        }
+        Some(_) => {}
+    }
+    path.exists()
+}
+
 pub(super) async fn run_gh_text(context: &ToolContext, args: &[&str]) -> Result<String, ToolError> {
     let bin = gh_bin();
     // `run_bounded_child` reports spawn failures generically; resolve the
     // install hint up front for the common "gh is not installed" case (the
     // fallback paths are absolute). A bare-name env override resolves via
     // PATH at spawn and keeps the generic error. The pre-check fires only
-    // for paths that do not exist (a broken symlink included, where the
-    // spawn itself would fail with ENOENT anyway); a path that exists but
-    // cannot be spawned (a directory, a non-executable file) surfaces the
-    // real spawn error instead of install advice that would not fix it.
-    if gh_override_looks_like_path(&bin) && !std::path::Path::new(&bin).exists() {
+    // for paths the launch cannot resolve (a missing file included, where
+    // the spawn itself would fail with ENOENT anyway); a path that resolves
+    // but cannot be spawned (a directory, a non-executable file) surfaces
+    // the real spawn error instead of install advice that would not fix it.
+    if gh_override_looks_like_path(&bin) && !gh_override_resolves(&bin) {
         return Err(ToolError::not_available(
             "gh CLI not found; install it or set CODEWHALE_GH_BIN (legacy: DEEPSEEK_GH_BIN)",
         ));
@@ -118,7 +142,7 @@ pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String
 
 #[cfg(test)]
 mod tests {
-    use super::gh_override_looks_like_path;
+    use super::{gh_override_looks_like_path, gh_override_resolves};
 
     #[test]
     fn slash_paths_classify_as_paths() {
@@ -134,5 +158,34 @@ mod tests {
             "C:\\Program Files\\GitHub CLI\\gh.exe"
         ));
         assert!(gh_override_looks_like_path("relative\\dir\\gh.exe"));
+    }
+
+    #[test]
+    fn unresolvable_overrides_stay_unresolved() {
+        assert!(!gh_override_resolves("/nonexistent-codewhale/gh"));
+        assert!(!gh_override_resolves("/nonexistent-codewhale/gh.exe"));
+    }
+
+    // The mirror of the launch resolution: an extension-less configured name
+    // resolves when its `.exe` sibling exists (Windows appends `.exe` at
+    // spawn; on Unix the bare file existing is itself what resolves).
+    #[test]
+    fn extension_less_override_resolves_through_its_exe_sibling() {
+        let dir = std::env::temp_dir().join("codewhale-gh-preflight-resolution");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let bare = dir.join("codewhale-preflight-gh");
+        let sibling = dir.join("codewhale-preflight-gh.exe");
+        let _ = std::fs::remove_file(&bare);
+        let _ = std::fs::remove_file(&sibling);
+        std::fs::write(&sibling, b"").expect("write .exe sibling");
+        if !cfg!(windows) {
+            std::fs::write(&bare, b"").expect("write bare file");
+        }
+        assert!(
+            gh_override_resolves(bare.to_string_lossy().as_ref()),
+            "the launch resolves the .exe sibling; the preflight must too"
+        );
+        let _ = std::fs::remove_file(&bare);
+        let _ = std::fs::remove_file(&sibling);
     }
 }
