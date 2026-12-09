@@ -28194,6 +28194,9 @@ mod strict_fixwave_r48_route {
     /// (Deepseek, the DeepSeek-resolved root `base_url`, canonical `/beta`)
     /// and strict ships over a shapeable scope; composed the old way the pair
     /// is (Deepseek, OpenAI's default endpoint) and the route gate vetoes it.
+    /// The scope is write-only (no `read`) since the continuation gate: a
+    /// read-bearing scope falls back on every route, which would blind this
+    /// discriminator.
     #[tokio::test]
     async fn the_child_pairs_the_effective_provider_with_that_providers_url() {
         // Ambient endpoint variables must not decide the discriminating legs:
@@ -28257,12 +28260,7 @@ mod strict_fixwave_r48_route {
             FleetRole::Worker,
             "Plan briefly and finish.".to_string(),
             make_assignment(),
-            Some(
-                ["read", "write", "edit", "bash", "todo_write"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-            ),
+            Some(["write"].into_iter().map(str::to_string).collect()),
             false,
             Instant::now(),
             1,
@@ -28280,18 +28278,28 @@ mod strict_fixwave_r48_route {
             .get("tools")
             .and_then(Value::as_array)
             .expect("the scoped child ships a tool catalog");
-        let read = tools
+        // The scope is write-only since the continuation gate (review
+        // 6256631068): `read` carries `offset`/`limit`, so a read-bearing
+        // scope falls back to the original schemas and ships no strict flag
+        // on ANY route — asserting strict:true there reds the correct route,
+        // and flipping the assertion would let both routes pass through the
+        // read fallback. `write` is strict-eligible without continuation
+        // parameters, so strict:true on it can ONLY come from the funnel
+        // having run — i.e. the route resolved to the DeepSeek provider and
+        // its canonical beta URL. A revert that pairs the wrong provider or
+        // URL drops the funnel and this goes red again.
+        let write = tools
             .iter()
             .map(|tool| {
                 tool.get("function")
                     .expect("chat wire shape carries function tools")
             })
-            .find(|function| function.get("name") == Some(&json!("read")))
-            .expect("the scoped child keeps the read primitive");
+            .find(|function| function.get("name") == Some(&json!("write")))
+            .expect("the scoped child keeps the write primitive");
         assert_eq!(
-            read.get("strict"),
+            write.get("strict"),
             Some(&json!(true)),
-            "the DeepSeek-resolved URL must pair with the DeepSeek route provider: {read}"
+            "the DeepSeek-resolved URL must pair with the DeepSeek route provider: {write}"
         );
     }
 
