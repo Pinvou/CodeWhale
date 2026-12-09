@@ -203,15 +203,24 @@ mod tests {
 
     // A relative override probes against the workspace — the directory the
     // launch's `current_dir` hands the child — not the process cwd, which is
-    // unrelated to the tool call (review 6254983126). The executable exists
-    // only under `workspace`; probing there resolves it, and the same
+    // unrelated to the tool call (review 6254983126). The fixture follows the
+    // launch convention per platform (review 6255942630): on Windows an
+    // extension-less configured name launches its `.exe` sibling, so only the
+    // sibling is written; Unix also gets the bare file. The executable
+    // exists only under `workspace`; probing there resolves it, and the same
     // relative spelling against an unrelated base stays unresolved.
     #[test]
     fn relative_override_resolves_against_the_workspace_not_the_process_cwd() {
         let workspace = std::env::temp_dir().join("codewhale-gh-preflight-ws");
         std::fs::create_dir_all(workspace.join("tools")).expect("create workspace tools");
-        let tool = workspace.join("tools").join("codewhale-ws-gh");
-        std::fs::write(&tool, b"").expect("write workspace tool");
+        let bare = workspace.join("tools").join("codewhale-ws-gh");
+        let sibling = workspace.join("tools").join("codewhale-ws-gh.exe");
+        let _ = std::fs::remove_file(&bare);
+        let _ = std::fs::remove_file(&sibling);
+        std::fs::write(&sibling, b"").expect("write .exe sibling");
+        if !cfg!(windows) {
+            std::fs::write(&bare, b"").expect("write bare tool");
+        }
         assert!(
             gh_override_resolves("tools/codewhale-ws-gh", &workspace),
             "the launch runs with current_dir(workspace); the preflight must \
@@ -224,7 +233,8 @@ mod tests {
             !gh_override_resolves("tools/codewhale-ws-gh", &unrelated),
             "an unrelated base must stay unresolved"
         );
-        let _ = std::fs::remove_file(&tool);
+        let _ = std::fs::remove_file(&bare);
+        let _ = std::fs::remove_file(&sibling);
         let _ = std::fs::remove_dir_all(&unrelated);
     }
 }
