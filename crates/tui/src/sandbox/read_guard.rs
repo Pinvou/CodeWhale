@@ -157,11 +157,14 @@ pub enum DenyRule {
         /// parsed forms instead of re-parsing both sides of every
         /// (candidate × rule × spelling) pair — with the default rule set that
         /// loop re-parsed paths ~90 times per read. The parse is pure, so a
-        /// spelling that parses here parses identically later. `None` is a
-        /// belt for callers that skipped config-time validation and keeps the
-        /// fail-closed direction: an unrepresentable rule denies whatever it
-        /// is consulted against.
-        parsed: Option<ParsedPath>,
+        /// spelling that parses here parses identically later. Boxed to keep
+        /// `ReadDenial` (which embeds a rule) under clippy's
+        /// `result_large_err` threshold; the Box is allocated once at build
+        /// and comparisons stay allocation-free. `None` is a belt for callers
+        /// that skipped config-time validation and keeps the fail-closed
+        /// direction: an unrepresentable rule denies whatever it is consulted
+        /// against.
+        parsed: Option<Box<ParsedPath>>,
         /// The parsed `resolved` spelling, when kept. Dropped — instead of
         /// installed unrepresentable — when the filesystem changed between
         /// config-time validation and this build such that canonicalization
@@ -169,7 +172,7 @@ pub enum DenyRule {
         /// volume remounted without a drive letter): a dropped spelling only
         /// narrows this one rule, while an installed one would fail closed
         /// into a process-wide deny.
-        parsed_resolved: Option<ParsedPath>,
+        parsed_resolved: Option<Box<ParsedPath>>,
         /// Human label, e.g. "SSH keys (~/.ssh)".
         label: &'static str,
     },
@@ -190,13 +193,13 @@ pub enum DenyRule {
 impl DenyRule {
     /// A subtree rule that also remembers where its path really leads.
     fn subtree(path: PathBuf, label: &'static str) -> Self {
-        let parsed = parse_containment_path(&path).ok();
+        let parsed = parse_containment_path(&path).ok().map(Box::new);
         let resolved = canonicalize_best_effort(&path);
         let resolved =
             (resolved != path && parse_containment_path(&resolved).is_ok()).then_some(resolved);
         let parsed_resolved = resolved
             .as_ref()
-            .and_then(|r| parse_containment_path(r).ok());
+            .and_then(|r| parse_containment_path(r).ok().map(Box::new));
         DenyRule::Subtree {
             resolved,
             parsed,
@@ -224,10 +227,10 @@ impl DenyRule {
                 return false;
             };
             parsed
-                .as_ref()
+                .as_deref()
                 .is_some_and(|rule| root_parsed.contains(rule))
                 || parsed_resolved
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|real| root_parsed.contains(real))
         })
     }
@@ -385,11 +388,11 @@ impl ReadDenylist {
                 else {
                     continue;
                 };
-                let hit = match (candidate_parsed.as_ref(), rule_parsed.as_ref()) {
+                let hit = match (candidate_parsed.as_ref(), rule_parsed.as_deref()) {
                     (Some(candidate), Some(rule)) => Some(
                         rule.contains(candidate)
                             || parsed_resolved
-                                .as_ref()
+                                .as_deref()
                                 .is_some_and(|real| real.contains(candidate)),
                     ),
                     // Fail closed, as before: a candidate or rule spelling the

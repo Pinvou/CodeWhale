@@ -324,7 +324,7 @@ impl ParsedPath {
 }
 
 /// Parse `path` into the form [`contains`] compares, under this platform's
-/// case-folding flag ([`platform_paths_are_case_insensitive`]).
+/// case-folding flag (`true` on Windows and macOS, `false` elsewhere).
 ///
 /// Errors exactly when [`contains`] would error for this spelling — empty,
 /// traversing (`..`), drive-relative, current-drive-rooted, or an unsupported
