@@ -368,41 +368,19 @@ pub(crate) fn secure_codewhale_owned_windows_path(
 ) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
-    };
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
-    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     let user = CurrentWindowsUser::open()?;
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_ALL_ACCESS,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: if inherit_to_children {
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT
-        } else {
-            NO_INHERITANCE
-        },
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: 0,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: user.sid().cast::<u16>(),
-        },
+    let inheritance = if inherit_to_children {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        NO_INHERITANCE
     };
-    let mut acl = std::ptr::null_mut();
-    // SAFETY: `entry` and the returned ACL stay live through the security-info
-    // update; the ACL is released with LocalFree below.
-    let result = unsafe { SetEntriesInAclW(1, &entry, std::ptr::null(), &mut acl) };
-    if result != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(result as i32));
-    }
-    let _acl = WindowsLocalAllocation(acl.cast());
+    let acl = user.owner_only_dacl(inheritance)?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `wide` is NUL terminated and `acl` remains allocated for the
     // duration of this call. Owner and DACL are applied together to match the
@@ -416,7 +394,7 @@ pub(crate) fn secure_codewhale_owned_windows_path(
                 | PROTECTED_DACL_SECURITY_INFORMATION,
             user.sid(),
             std::ptr::null_mut(),
-            acl,
+            acl.0.cast(),
             std::ptr::null(),
         )
     };
@@ -431,44 +409,20 @@ pub(crate) fn secure_codewhale_owned_windows_path(
 pub(crate) fn create_private_windows_file(path: &Path) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::io::FromRawHandle;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
-    };
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::{
         InitializeSecurityDescriptor, NO_INHERITANCE, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
         SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
         SetSecurityDescriptorOwner,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
 
     let user = CurrentWindowsUser::open()?;
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_ALL_ACCESS,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: 0,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: user.sid().cast::<u16>(),
-        },
-    };
-    let mut acl = null_mut();
-    // SAFETY: the trustee's SID and entry outlive the call. The allocation
-    // returned by Windows is kept alive until file creation finishes.
-    let result = unsafe { SetEntriesInAclW(1, &entry, null(), &mut acl) };
-    if result != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(result as i32));
-    }
-    let _acl = WindowsLocalAllocation(acl.cast());
+    let acl = user.owner_only_dacl(NO_INHERITANCE)?;
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let raw_descriptor = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -477,7 +431,7 @@ pub(crate) fn create_private_windows_file(path: &Path) -> io::Result<File> {
     if unsafe {
         InitializeSecurityDescriptor(raw_descriptor, SECURITY_DESCRIPTOR_REVISION) == 0
             || SetSecurityDescriptorOwner(raw_descriptor, user.sid(), 0) == 0
-            || SetSecurityDescriptorDacl(raw_descriptor, 1, acl, 0) == 0
+            || SetSecurityDescriptorDacl(raw_descriptor, 1, acl.0.cast(), 0) == 0
             || SetSecurityDescriptorControl(raw_descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
                 == 0
     } {
@@ -646,6 +600,39 @@ impl CurrentWindowsUser {
             ));
         }
         Ok(Self { token, token_info })
+    }
+
+    fn owner_only_dacl(
+        &self,
+        inheritance: windows_sys::Win32::Security::ACE_FLAGS,
+    ) -> io::Result<WindowsLocalAllocation> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Security::Authorization::{
+            EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+            TRUSTEE_W,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: self.sid().cast::<u16>(),
+            },
+        };
+        let mut acl = std::ptr::null_mut();
+        // SAFETY: the trustee SID and entry remain live for the call. Windows
+        // returns a LocalFree-owned allocation on success.
+        let result = unsafe { SetEntriesInAclW(1, &entry, std::ptr::null(), &mut acl) };
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        Ok(WindowsLocalAllocation(acl.cast()))
     }
 
     fn sid(&self) -> windows_sys::Win32::Security::PSID {
