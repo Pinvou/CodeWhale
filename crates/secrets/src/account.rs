@@ -191,9 +191,23 @@ pub enum AccountSessionError {
     /// Underlying credential-store failure.
     #[error(transparent)]
     Secrets(#[from] SecretsError),
-    /// Stored session JSON could not be decoded.
-    #[error("the local Codewhale account session is unreadable")]
-    UnreadableRecord(#[source] serde_json::Error),
+    /// Stored session JSON could not be decoded. The parser's own message
+    /// embeds the offending input text — for a schema-drifted record that
+    /// text is the stored credential material — so the variant carries the
+    /// parser's category and position instead of the parser error, and the
+    /// error chain stays payload-free by construction (the same reshape
+    /// [`SecretsError::Json`] applies to the store blob).
+    #[error(
+        "the local Codewhale account session is unreadable (json {category} error at line {line} column {column})"
+    )]
+    UnreadableRecord {
+        /// serde_json error category name.
+        category: &'static str,
+        /// 1-based line of the parse failure.
+        line: usize,
+        /// 1-based column of the parse failure.
+        column: usize,
+    },
     /// Stored or newly returned authentication credentials are malformed.
     #[error("the Codewhale account session contains invalid credentials")]
     InvalidCredentials,
@@ -202,6 +216,16 @@ pub enum AccountSessionError {
         "Codewhale account sessions could not open a secret store; check that HOME is writable or set CODEWHALE_HOME to an absolute path"
     )]
     SecureStoreUnavailable,
+}
+
+impl From<serde_json::Error> for AccountSessionError {
+    fn from(err: serde_json::Error) -> Self {
+        AccountSessionError::UnreadableRecord {
+            category: crate::json_error_category(&err),
+            line: err.line(),
+            column: err.column(),
+        }
+    }
 }
 
 /// Profile- and origin-scoped view of the shared account credential record.
@@ -231,7 +255,7 @@ impl AccountSessionStore {
             return Ok(None);
         };
         let stored: StoredAccountAuth =
-            serde_json::from_str(&raw).map_err(AccountSessionError::UnreadableRecord)?;
+            serde_json::from_str(&raw).map_err(AccountSessionError::from)?;
         if stored.schema_version != ACCOUNT_SESSION_SCHEMA_VERSION
             || stored.api_base != self.api_base
         {
@@ -249,7 +273,7 @@ impl AccountSessionStore {
             api_base: self.api_base.clone(),
             bundle,
         };
-        let raw = serde_json::to_string(&stored).map_err(AccountSessionError::UnreadableRecord)?;
+        let raw = serde_json::to_string(&stored).map_err(AccountSessionError::from)?;
         self.secrets.set(&self.auth_slot, &raw)?;
         Ok(())
     }
@@ -411,6 +435,7 @@ fn normalized_scopes(scopes: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as _;
     use std::sync::Arc;
 
     use crate::InMemoryKeyringStore;
@@ -494,6 +519,43 @@ mod tests {
         ] {
             assert!(!json.contains(secret));
         }
+    }
+
+    /// The record parse failure must stay payload-free: a schema-drifted
+    /// record (a legacy bare token string in the slot) stores credential
+    /// material and serde_json's own message embeds the offending input
+    /// text, so the variant carries only the parser's category and position
+    /// — the same reshape [`SecretsError::Json`] applies to the store blob.
+    #[test]
+    fn unreadable_record_error_chain_is_payload_free() {
+        let (secrets, _) = test_store();
+        let store = AccountSessionStore::new(secrets.clone(), None, "https://api.codewhale.net");
+        let leaked = "legacy-bare-access-token";
+        secrets
+            .set(&store.auth_slot, &format!("\"{leaked}\""))
+            .expect("seed a drifted record");
+        let err = match store.load() {
+            Err(err) => err,
+            Ok(_) => panic!("a drifted record must fail to parse"),
+        };
+        let displayed = err.to_string();
+        let debugged = format!("{err:?}");
+        assert!(
+            !displayed.contains(leaked),
+            "payload leaked into Display: {displayed}"
+        );
+        assert!(
+            !debugged.contains(leaked),
+            "payload leaked into Debug: {debugged}"
+        );
+        assert!(
+            err.source().is_none(),
+            "the raw parser error must not ride the source chain"
+        );
+        assert!(
+            displayed.contains("at line 1 column"),
+            "diagnostic position missing from Display: {displayed}"
+        );
     }
 
     #[test]
