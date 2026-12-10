@@ -19446,6 +19446,54 @@ fn spawn_model_selection_judges_the_client_endpoint_for_task_models() {
     );
 }
 
+/// Wiring pin for the ambient role-model admission path: a `role_models`
+/// Fixed pin is judged by `configured_model_for_role_or_type`, which must
+/// source `normalize_requested_subagent_model`'s endpoint from
+/// `runtime.client.base_url()` — the URL the child actually dispatches to —
+/// so a foreign pin on a custom DeepSeek-compatible endpoint is forwarded
+/// verbatim instead of being rejected against the official roster.
+#[test]
+fn ambient_role_model_pin_forwards_foreign_ids_on_custom_endpoints() {
+    let mut runtime = stub_runtime_for_provider("deepseek-custom");
+    assert_eq!(
+        runtime.client.api_provider(),
+        crate::config::ApiProvider::Deepseek,
+        "fixture must be a Deepseek provider"
+    );
+    assert_eq!(
+        runtime.client.base_url(),
+        "https://llm.example.com/v1",
+        "fixture client must dispatch to the custom endpoint"
+    );
+    runtime
+        .role_models
+        .insert("worker".to_string(), "kimi-k2.5".to_string());
+
+    let model = configured_model_for_role_or_type(&runtime, Some("worker"), &FleetRole::Worker)
+        .expect("a custom DeepSeek-compatible endpoint owns the ambient role-model namespace");
+    assert_eq!(
+        model.as_deref(),
+        Some("kimi-k2.5"),
+        "foreign ambient pin forwarded verbatim on a custom endpoint"
+    );
+
+    // Control: the same foreign pin on the official DeepSeek endpoint stays
+    // rejected at admission, so the forwarding above comes from judging the
+    // dispatch endpoint rather than from dropping the provider-owned gate.
+    let mut official = stub_runtime_for_provider("deepseek");
+    official
+        .role_models
+        .insert("worker".to_string(), "kimi-k2.5".to_string());
+    let err = configured_model_for_role_or_type(&official, Some("worker"), &FleetRole::Worker)
+        .expect_err("official DeepSeek keeps the provider-owned gate for ambient pins");
+    let msg = err.to_string();
+    assert!(msg.contains("kimi-k2.5"), "names the bad id: {msg}");
+    assert!(
+        msg.contains("deepseek-v4-pro"),
+        "lists accepted ids from the official catalog: {msg}"
+    );
+}
+
 // ── #3030: step-counter formatting ──────────────────────────────────────────
 
 #[test]
