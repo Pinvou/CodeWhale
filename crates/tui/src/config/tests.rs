@@ -187,13 +187,26 @@ fn sandbox_denied_read_paths_validate_wiring_and_representable_lists() {
             "the value must be named: {error}"
         );
     }
-    let src = include_str!("../config.rs");
+    // The two hooks are pinned by a whitespace-collapsed needle instead of an
+    // exact block, so a rustfmt reflow cannot break the pin while the call
+    // and its argument must still stay adjacent.
+    let src = include_str!("../config.rs")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         src.contains(
-            "crate::sandbox::read_guard::validate_configured_deny_roots(\n                &self.sandbox_denied_read_paths,\n            )"
+            "crate::sandbox::read_guard::validate_configured_deny_roots( &self.sandbox_denied_read_paths, )"
         ),
         "Config::validate must install-time check sandbox_denied_read_paths via \
          validate_configured_deny_roots"
+    );
+    assert!(
+        src.contains(
+            "crate::sandbox::read_guard::validate_configured_denylist_exempt( &self.sandbox_read_denylist_exempt, )"
+        ),
+        "Config::validate must install-time check sandbox_read_denylist_exempt via \
+         validate_configured_denylist_exempt"
     );
 
     let good = Config {
@@ -203,10 +216,15 @@ fn sandbox_denied_read_paths_validate_wiring_and_representable_lists() {
             std::path::PathBuf::from("some/relative/path"),
             std::path::PathBuf::from(r"C:\credential-store"),
         ],
+        sandbox_read_denylist_exempt: vec![
+            std::path::PathBuf::from("/etc/ssh"),
+            std::path::PathBuf::from("~/notes"),
+            std::path::PathBuf::from("some/relative/path"),
+        ],
         ..Config::default()
     };
     good.validate()
-        .expect("representable deny roots must validate");
+        .expect("representable deny roots and exempt entries must validate");
 }
 
 #[test]

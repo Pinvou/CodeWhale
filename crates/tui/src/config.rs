@@ -5330,6 +5330,19 @@ impl Config {
                 anyhow::anyhow!("Invalid sandbox_denied_read_paths entry: {reason}")
             })?;
         }
+        // Same posture for the exempt list: an entry the comparison cannot
+        // represent silently fails to subtract its rule, so a user exemption
+        // could quietly do nothing while every read it meant to allow stays
+        // denied. The exempt list is the operator's input and gets the same
+        // loud configuration error, validating exactly what `build` installs.
+        if !self.sandbox_read_denylist_exempt.is_empty() {
+            crate::sandbox::read_guard::validate_configured_denylist_exempt(
+                &self.sandbox_read_denylist_exempt,
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!("Invalid sandbox_read_denylist_exempt entry: {reason}")
+            })?;
+        }
         // Validate the model against the *active provider's* name space, not
         // against DeepSeek's. `canonical_model_id_for_provider` is the
         // equal-treatment resolver: it applies each family's own canonical map

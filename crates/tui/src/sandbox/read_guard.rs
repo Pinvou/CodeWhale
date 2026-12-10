@@ -308,14 +308,12 @@ impl ReadDenylist {
         // User-listed denies are appended last and are NOT filtered by the
         // exempt list: deny wins over allow, without exception.
         for raw in extra {
-            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
-            if path.as_os_str().is_empty() {
-                continue;
+            if let Some(path) = configured_deny_root(raw) {
+                subtrees.push(DenyRule::subtree(
+                    path,
+                    "a path in `sandbox_denied_read_paths`",
+                ));
             }
-            subtrees.push(DenyRule::subtree(
-                path,
-                "a path in `sandbox_denied_read_paths`",
-            ));
         }
 
         Self {
@@ -819,29 +817,66 @@ fn fold_case_str(text: &str) -> String {
 /// The transform mirrors [`ReadDenylist::build`]'s extra-list loop exactly
 /// (`~` expansion, lexical normalization, empty entries skipped), so what
 /// this validates is exactly what would be installed.
+/// The literal spelling a configured deny-root entry installs as: `~`
+/// expanded, lexically normalized, empty entries skipped. `build`'s extra
+/// loop and [`validate_configured_deny_roots`] both consume this, so what
+/// gets validated is by construction what gets installed — the two loops
+/// used to hold that in sync by doc-comment contract alone.
+fn configured_deny_root(raw: &Path) -> Option<PathBuf> {
+    let path = normalize_lexically(&expand_home_prefix(raw.to_path_buf()));
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+/// Both spellings an installed rule (or exemption) will be compared as: the
+/// literal install form and the best-effort resolved form, kept only when it
+/// differs — the same condition [`DenyRule::subtree`] uses.
+fn install_spellings(installed: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![installed.to_path_buf()];
+    let resolved = canonicalize_best_effort(installed);
+    if resolved != installed {
+        spellings.push(resolved);
+    }
+    spellings
+}
+
+fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(), String> {
+    if parse_containment_path(spelling).is_err() {
+        return Err(format!(
+            "path cannot be used as a {kind} (unsupported or ambiguous form): {}",
+            spelling.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<(), String> {
     for raw in extra {
-        let path = normalize_lexically(&expand_home_prefix(raw.clone()));
-        if path.as_os_str().is_empty() {
+        let Some(path) = configured_deny_root(raw) else {
             continue;
+        };
+        // A spelling is representable exactly when the containment parse
+        // succeeds, and the parse needs no candidate to exist on disk.
+        for spelling in install_spellings(&path) {
+            require_representable(&spelling, "deny root")?;
         }
-        // Probe both spellings the rule will carry: the literal install form
-        // and the best-effort resolved form (`DenyRule::subtree` keeps the
-        // resolved form when it differs), since `check` compares against
-        // either. A spelling is representable exactly when the containment
-        // parse succeeds, and the parse needs no candidate to exist on disk.
-        let mut spellings = vec![path.clone()];
-        let resolved = canonicalize_best_effort(&path);
-        if resolved != path {
-            spellings.push(resolved);
-        }
-        for spelling in spellings {
-            if parse_containment_path(&spelling).is_err() {
-                return Err(format!(
-                    "path cannot be used as a deny root (unsupported or ambiguous form): {}",
-                    spelling.display()
-                ));
-            }
+    }
+    Ok(())
+}
+
+/// Validate user-configured exempt entries before the policy installs. The
+/// deny list gets the loud error because an unrepresentable root denies
+/// everything; an unrepresentable *exemption* is quieter — it silently fails
+/// to subtract its rule, so a user exemption can quietly do nothing while
+/// every read it meant to allow stays denied. Same posture, same transform
+/// as [`ReadDenylist::build`]'s exempt loop (`~` expansion, lexical
+/// normalization — that loop has no empty-skip, and an empty entry
+/// normalizes to the current directory, which is representable), so the
+/// operator hears about it at configuration time instead.
+pub fn validate_configured_denylist_exempt(exempt: &[PathBuf]) -> std::result::Result<(), String> {
+    for raw in exempt {
+        let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+        for spelling in install_spellings(&path) {
+            require_representable(&spelling, "exempt entry")?;
         }
     }
     Ok(())
@@ -979,6 +1014,43 @@ mod tests {
             PathBuf::from(""), // empty entries are skipped at install time
         ];
         validate_configured_deny_roots(&roots).expect("every representable root must pass");
+    }
+
+    // The exempt list validates the same transform, so an entry the
+    // comparison cannot represent fails configuration instead of silently
+    // doing nothing. Portable positive arm here; the Windows-native negative
+    // mirrors the deny-root rejection test above.
+    #[test]
+    fn representable_configured_exempt_entries_pass_validation() {
+        let exempt = vec![
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("~/notes"),
+            PathBuf::from("some/relative/path"),
+            PathBuf::from(r"C:\credential-store"),
+            // Unlike the deny list, the exempt loop has no empty-skip: an
+            // empty entry normalizes to the current directory, which is
+            // representable — mirrored from build, not invented here.
+            PathBuf::from(""),
+        ];
+        validate_configured_denylist_exempt(&exempt)
+            .expect("every representable exempt entry must pass");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_configured_exempt_entries_are_rejected_with_the_value_named() {
+        let error = validate_configured_denylist_exempt(&[PathBuf::from(
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+        )])
+        .expect_err("an unrepresentable exempt entry must be rejected");
+        assert!(
+            error.contains("exempt entry"),
+            "the error must name the kind: {error}"
+        );
+        assert!(
+            error.contains("Volume{12345678"),
+            "the error must name the offending value: {error}"
+        );
     }
 
     #[test]
