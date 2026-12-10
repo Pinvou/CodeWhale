@@ -602,8 +602,14 @@ fn enforce_tool_authority(
                     authority.owner
                 )));
             }
-            // Per stage, like the execution seam's network guard: a compound
-            // or glob-bearing gh read reaches the network like a bare one.
+            // Per stage, like the execution seam's network guard. The
+            // compound/glob shapes that walk names never reach this site
+            // live today — `is_read_only_for` above still answers through
+            // the strict parallel classifier, which refuses compounds
+            // outright — so on every input that gets here this per-stage
+            // predicate agrees with the old whole-command one; it stays
+            // stage-shaped so the envelope cannot drift from the seam's
+            // wall if the admission path widens.
             let networked_read = input
                 .get("command")
                 .and_then(Value::as_str)
