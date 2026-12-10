@@ -84,6 +84,22 @@ impl std::fmt::Debug for ScriptPluginTool {
 
 #[async_trait]
 impl ToolSpec for ScriptPluginTool {
+    // The schema comes from the plugin's own frontmatter (`# schema:`), i.e.
+    // it is externally owned exactly like an MCP server manifest: nothing in
+    // this crate can guarantee it stays inside the MFJS strict subset, and
+    // bounds/advisory keywords (`minimum`, `maxLength`, `pattern`,
+    // `minItems`, …) are routine in hand-written plugin schemas. The strict
+    // projection rejects those with `UnsupportedKeyword` and drops the WHOLE
+    // tool from every Moonshot request — the pre-PR base stripped the advisory
+    // keywords and shipped the tool. Opt into the provider-independent relaxed
+    // lane instead, the same escape `McpToolAdapter` uses: on Moonshot the
+    // declared schema ships verbatim behind the local resource budgets and the
+    // object-root proof, and a schema that cannot prove an object root still
+    // degrades per-tool with the standard omitted-tool receipt.
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &str {
         &self.metadata.name
     }
@@ -137,6 +153,14 @@ impl std::fmt::Debug for CommandPluginTool {
 
 #[async_trait]
 impl ToolSpec for CommandPluginTool {
+    // Same externally-owned surface as `ScriptPluginTool`: a config.toml
+    // `ToolOverride::Command` replacement declares its own schema, so it takes
+    // the relaxed lane rather than vanishing from every Moonshot request when
+    // that schema uses a keyword outside the MFJS strict subset.
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

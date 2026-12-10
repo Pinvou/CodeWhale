@@ -7,7 +7,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::dispatch::normalize_schema_json_containers;
+use super::dispatch::{
+    bounded_raw_arguments_excerpt, normalize_schema_json_containers,
+    parse_completed_tool_input_for_provider,
+};
 use super::*;
 use crate::core::authority::{ToolPermission, resolve_tool_permission};
 use crate::core::events::TOOL_CALL_CANCELLED_METADATA_KEY;
@@ -822,9 +825,23 @@ struct StreamOutcome {
     usage: Usage,
     usage_reported: bool,
     stop_reason: Option<String>,
+    /// The same clean-shape predicate that keeps already-closed native tool
+    /// blocks valid (see `is_clean_output_limit_shape`): true for a fully
+    /// completed stream AND for a clean output-limit stop on an otherwise
+    /// clean stream. The fallback text-marker parser must key on this rather
+    /// than on `stream_completed`, or a provably complete marker call is
+    /// invalidated on exactly the clean output-limit stops the ladder
+    /// accepts (round-7 review).
+    closed_tools_stay_valid: bool,
     pending_message_complete: bool,
     last_text_index: Option<usize>,
     stream_errors: u32,
+    /// A chunk-level `StreamEvent::Error` frame arrived. Kept separate from
+    /// `stream_errors` so the truncated-response ladder can treat a frame
+    /// death honestly WITHOUT the count also feeding the transparent-retry
+    /// predicate, whose "died with nothing" semantics deliberately exclude
+    /// error frames (review 4689524046).
+    frame_error_seen: bool,
     /// Typed, engine-internal drop-recovery state. `Option` + consume-once
     /// means one drop schedules exactly one resume; see [`StreamResume`].
     pending_resume: Option<StreamResume>,
@@ -2320,6 +2337,44 @@ impl Engine {
                 }
             }
 
+            // The route this request actually goes to, as the wire builder
+            // resolves it: the client's own base URL when it can prove one,
+            // otherwise the session config's route. `tool_choice` is gated on
+            // the SAME facts the validator sees, so a forced choice is never
+            // emitted onto a route that would refuse the whole request.
+            let route_base_url = client
+                .billing_base_url()
+                .map(str::to_string)
+                .unwrap_or_else(|| self.api_config.base_url_for_route(self.api_provider));
+            let route_wire_model = crate::config::wire_model_for_provider_route(
+                self.api_provider,
+                &route_base_url,
+                &self.session.model,
+            );
+
+            // A strict turn that had to drop its forced choice is a real
+            // behaviour change from the pre-gate request-failing path, so it
+            // must be observable rather than silent. Emitted once per outbound
+            // request here, never per stream event.
+            //
+            // `crate::logging::warn` is a NO-OP unless verbose logging is on
+            // (`logging.rs` gates every call on `is_verbose()`, which defaults
+            // to false), so the verbose line alone would leave a normal run
+            // exactly as silent as before the gate existed. The status channel
+            // is the always-visible surface — the same one the
+            // malformed-arguments receipt uses.
+            if let Some(diagnostic) = forced_tool_choice_downgrade_diagnostic(
+                active_tools.is_some(),
+                strict_tool_mode,
+                self.api_provider,
+                &route_base_url,
+                &route_wire_model,
+                effective_reasoning_effort.as_deref(),
+            ) {
+                let _ = self.tx_event.send(Event::status(diagnostic.clone())).await;
+                crate::logging::warn(diagnostic);
+            }
+
             let mut request = prepare_primary_turn_request(PrimaryTurnRequest {
                 model: self.session.model.clone(),
                 messages: {
@@ -2338,15 +2393,14 @@ impl Engine {
                 ),
                 system: self.session.system_prompt.clone(),
                 tools: active_tools.clone(),
-                tool_choice: if active_tools.is_some() {
-                    if strict_tool_mode {
-                        Some(json!("required"))
-                    } else {
-                        Some(json!({ "type": "auto" }))
-                    }
-                } else {
-                    None
-                },
+                tool_choice: turn_tool_choice(
+                    active_tools.is_some(),
+                    strict_tool_mode,
+                    self.api_provider,
+                    &route_base_url,
+                    &route_wire_model,
+                    effective_reasoning_effort.as_deref(),
+                ),
                 reasoning_effort: effective_reasoning_effort,
             });
             // Normalize images against the route this request is actually
@@ -2545,9 +2599,11 @@ impl Engine {
                 usage,
                 usage_reported,
                 stop_reason,
+                closed_tools_stay_valid,
                 pending_message_complete,
                 last_text_index,
                 stream_errors,
+                frame_error_seen,
                 pending_resume,
                 stream_start,
                 first_token_at,
@@ -2570,6 +2626,7 @@ impl Engine {
                 ),
             )
             .await;
+            let stream_error_present = stream_error.is_some();
             turn_error = turn_error.or(stream_error);
             // Dispatch claims minted response spellings only through the
             // ownership the request that is being answered actually
@@ -2627,7 +2684,13 @@ impl Engine {
 
             if is_incomplete_stop_reason(stop_reason.as_deref()) {
                 let reason = stop_reason_detail(stop_reason.as_deref());
-                if is_output_limit_stop_reason(stop_reason.as_deref()) && stream_errors == 0 {
+                if !stream_error_present
+                    && is_clean_output_limit_shape(
+                        stop_reason.as_deref(),
+                        stream_errors,
+                        frame_error_seen,
+                    )
+                {
                     // Degrade, don't kill the turn — but only when the stream
                     // finished cleanly. A `max_tokens` stop followed by a
                     // transport error is a billed incomplete response: charge
@@ -2910,27 +2973,36 @@ impl Engine {
                     // is rewritten into a fresh incarnation here; everything
                     // downstream treats the id as opaque.
                     let id = fresh_fallback_tool_id(&call.id);
-                    let _ = self
-                        .tx_event
-                        .send(Event::ToolCallStarted {
-                            id: id.clone(),
-                            name: call.name.clone(),
-                            input: call.args.clone(),
-                        })
-                        .await;
+                    let input = if closed_tools_stay_valid {
+                        call.args
+                    } else {
+                        malformed_tool_arguments_input(&call.args.to_string())
+                    };
+                    if closed_tools_stay_valid {
+                        let _ = self
+                            .tx_event
+                            .send(Event::ToolCallStarted {
+                                id: id.clone(),
+                                name: call.name.clone(),
+                                input: input.clone(),
+                            })
+                            .await;
+                    }
                     tool_uses.push(ToolUseState {
                         id,
                         name: call.name,
-                        input: call.args,
+                        input,
                         caller: None,
                         thought_signature: None,
                         input_buffer: String::new(),
-                        input_parse_error: None,
+                        input_parse_error: (!closed_tools_stay_valid)
+                            .then(|| INCOMPLETE_STREAM_TOOL_INPUT_ERROR.to_string()),
                         input_parse_proof: Default::default(),
                     });
                 }
             }
 
+            reject_non_object_moonshot_tool_inputs(self.api_provider, &mut tool_uses);
             repair_tool_arguments_with_request_owned_schemas(
                 &mut tool_uses,
                 &tool_catalog,
@@ -3996,11 +4068,44 @@ impl Engine {
                 )));
             }
 
+            let incomplete_stream_input =
+                tool.input_parse_error.as_deref() == Some(INCOMPLETE_STREAM_TOOL_INPUT_ERROR);
+            let mut parse_receipt_only = false;
             if blocked_error.is_none()
                 && let Some(error) = tool.input_parse_error.clone()
             {
                 blocked_error = Some(ToolError::invalid_input(error));
+                parse_receipt_only = true;
             }
+            // Partial-feedback recovery: a call whose argument stream died
+            // keeps the partial input it received, and the schema failure of
+            // that input is what the model is told, so the ordinary
+            // tool-feedback loop lets it redo the call; the stream error is
+            // surfaced once that loop ends. The schema-directed refinement
+            // below therefore runs only when the generic parse receipt is
+            // the current block: a higher-precedence receipt (tool-call
+            // budget exhausted, Plan mode) is set before this gate and a
+            // policy gate (deny-list, allow-list, host policy, caller) sits
+            // behind it, so the refinement fires only when the parse gate
+            // was the FIRST block (`parse_receipt_only`) — the policy gates
+            // are skipped entirely that round rather than keeping a receipt
+            // beside it, and the model meets them on its next, well-formed
+            // attempt instead of being overwritten by a "retry with field
+            // X" that would spend a model round on a call that cannot run
+            // (round-16 review; precision corrected round-17). Known limits, recorded in the round-14/15
+            // reviews: (1) `incomplete_stream_missing_field`
+            // resolves the schema through the pre-alias spelling, so a call
+            // whose registered name only exists after `canonical_action_alias`
+            // (the bash→exec_shell family) gets the generic incomplete-stream
+            // receipt instead of the schema-directed one — diagnosis quality
+            // only, the recovery itself is fail-safe (the write family
+            // resolves pre-alias and keeps the schema-directed receipt);
+            // (2) the end-to-end recovery pin exists
+            // (`partial_input_engine_network_error_preserves_partial_tool_feedback`,
+            // crates/tui/tests/integration/partial_input_engine.rs) but pins
+            // the base receipt text only — a trajectory pin distinguishing
+            // the new missing-field arm from the generic arm is still a
+            // follow-up.
 
             // #3027: deny wins over allow — check the deny-list first so a
             // tool present in both lists is still blocked.
@@ -4025,6 +4130,17 @@ impl Engine {
                     "Tool '{tool_name}' does not allow caller '{}'",
                     caller_type_for_tool_use(tool_caller.as_ref())
                 )));
+            }
+
+            // The schema-directed refinement runs only against the generic
+            // parse receipt (see the note above): a policy block skips the
+            // refinement for the round.
+            if incomplete_stream_input
+                && parse_receipt_only
+                && let Some(error) =
+                    incomplete_stream_missing_field(tool_registry, &tool_name, &tool_input)
+            {
+                blocked_error = Some(error);
             }
 
             // Fail closed: a tool with no execution path — not MCP, not
@@ -5910,7 +6026,9 @@ impl Engine {
         let mut fake_wrapper_notice_emitted = false;
         let mut pending_message_complete = false;
         let mut last_text_index: Option<usize> = None;
+        let mut saw_message_stop = false;
         let mut stream_errors = 0u32;
+        let mut frame_error_seen = false;
         // #103 transparent retry bookkeeping. `any_content_received` flips
         // on the first non-MessageStart event so we know whether DeepSeek
         // billed us / the user has seen any output for this turn yet.
@@ -6078,6 +6196,16 @@ impl Engine {
                                 // Roll back the error counter — this one
                                 // didn't surface to the user.
                                 stream_errors = stream_errors.saturating_sub(1);
+                                // The dead stream's terminal delta must not
+                                // classify the retry: a stop-reason-only
+                                // prefix is not actionable content (so the
+                                // retry fires) but it lands in `stop_reason`,
+                                // and a clean retry that ends with the bare
+                                // `[DONE]` sentinel never sends a fresh delta
+                                // to overwrite it. The fresh stream owns the
+                                // terminal state (round-6 review).
+                                stop_reason = None;
+                                saw_message_stop = false;
                                 continue;
                             }
                             Err(retry_err) => {
@@ -6522,62 +6650,51 @@ impl Engine {
                         && let Some(tool_state) = tool_uses.get_mut(tool_idx)
                     {
                         tool_state.invalidate_input_parse_proof();
-                        if self.active_turn_tool_security.is_some() {
-                            crate::logging::info("Restricted tool block stop (details redacted)");
-                        } else {
-                            crate::logging::info(format!(
-                                "Tool '{}' block stop. Buffer: '{}', Current input: {:?}",
-                                tool_state.name, tool_state.input_buffer, tool_state.input
+                        crate::logging::info(tool_block_stop_log_message(
+                            self.active_turn_tool_security.is_some(),
+                            &tool_state.name,
+                            &tool_state.input_buffer,
+                            &tool_state.input,
+                        ));
+                        let empty_input_buffer = tool_state.input_buffer.trim().is_empty();
+                        finalize_stream_tool_arguments(self.api_provider, tool_state);
+                        if tool_state.input_parse_error.is_some() {
+                            crate::logging::warn(tool_input_parse_failure_log_message(
+                                self.active_turn_tool_security.is_some(),
+                                &tool_state.name,
+                                &tool_state.input_buffer,
                             ));
-                        }
-                        if !tool_state.input_buffer.trim().is_empty() {
-                            if let Some(value) = parse_tool_input(&tool_state.input_buffer) {
-                                tool_state.input = value;
-                                if self.active_turn_tool_security.is_some() {
-                                    crate::logging::info(
-                                        "Restricted tool final input (details redacted)",
-                                    );
-                                } else {
-                                    crate::logging::info(format!(
-                                        "Tool '{}' final input: {:?}",
-                                        tool_state.name, tool_state.input
-                                    ));
-                                }
-                            } else {
-                                if self.active_turn_tool_security.is_some() {
-                                    crate::logging::warn(
-                                        "Restricted tool input parse failed (details redacted)",
-                                    );
-                                } else {
-                                    crate::logging::warn(format!(
-                                        "Tool '{}' failed to parse final input buffer: '{}'",
-                                        tool_state.name, tool_state.input_buffer
-                                    ));
-                                }
-                                let error =
-                                    malformed_tool_arguments_error(&tool_state.input_buffer);
-                                tool_state.input_parse_error = Some(error);
-                                tool_state.input =
-                                    malformed_tool_arguments_input(&tool_state.input_buffer);
-                                let _ = self
-                                    .tx_event
-                                    .send(Event::status(format!(
-                                        "⚠ Tool '{}' received malformed arguments from model",
-                                        tool_state.name
-                                    )))
-                                    .await;
-                            }
-                        } else {
+                            let _ = self
+                                .tx_event
+                                .send(Event::status(format!(
+                                    "⚠ Tool '{}' received malformed arguments from model",
+                                    tool_state.name
+                                )))
+                                .await;
+                        } else if empty_input_buffer {
+                            // Round-5 R-F3: the finalize refactor dropped
+                            // base's warn for a tool block that closed with
+                            // an empty input buffer. A Moonshot empty buffer
+                            // lands in the parse-error arm above, so this arm
+                            // is the non-Moonshot path that keeps the initial
+                            // input — the exact diagnostic base logged.
                             if self.active_turn_tool_security.is_some() {
                                 crate::logging::warn(
                                     "Restricted tool input buffer is empty (details redacted)",
                                 );
                             } else {
-                                crate::logging::warn(format!(
-                                    "Tool '{}' input buffer is empty, using initial input: {:?}",
-                                    tool_state.name, tool_state.input
+                                crate::logging::warn(tool_input_buffer_empty_log(
+                                    &tool_state.name,
+                                    &tool_state.input,
                                 ));
                             }
+                        } else if self.active_turn_tool_security.is_some() {
+                            crate::logging::info("Restricted tool final input (details redacted)");
+                        } else {
+                            crate::logging::info(format!(
+                                "Tool '{}' final input: {:?}",
+                                tool_state.name, tool_state.input
+                            ));
                         }
 
                         // Now that the input is finalized, announce the
@@ -6607,7 +6724,8 @@ impl Engine {
                         merge_stream_usage(&mut usage, u);
                     }
                 }
-                StreamEvent::MessageStop | StreamEvent::Ping => {}
+                StreamEvent::MessageStop => saw_message_stop = true,
+                StreamEvent::Ping => {}
                 StreamEvent::Error { error } => {
                     // #3014: providers surface mid-stream failures as a
                     // chunk-level `error` object (chat.rs converts the frame
@@ -6620,6 +6738,12 @@ impl Engine {
                     // the same typed envelope contract, record it as the
                     // turn's stream error, and stop consuming. Deltas that
                     // arrive after the failure frame are never forwarded.
+                    // Recording the frame separately keeps the
+                    // truncated-response ladder honest — a `length` stop
+                    // followed by an error frame is a billed incomplete
+                    // response, not the clean-length acceptance branch —
+                    // without also feeding the transparent-retry predicate
+                    // (review 4689524046).
                     let message = error
                         .get("message")
                         .and_then(Value::as_str)
@@ -6632,7 +6756,82 @@ impl Engine {
                     }
                     let _ = self.tx_event.send(Event::error(envelope)).await;
                     stream_error.get_or_insert_with(|| TurnFailure::model(message.to_string()));
+                    frame_error_seen = true;
                     break;
+                }
+            }
+        }
+        // The abnormal-termination guard both completions share; extracted
+        // beside the clean-shape core so the two conjunct lists cannot drift
+        // the way a duplicated inline copy would (round-16 review).
+        let no_abnormal_termination = stream_error.is_none()
+            && !rate_limit_interrupted
+            && pending_resume.is_none()
+            && !self.cancel_token.is_cancelled();
+        let stream_completed = saw_message_stop
+            && no_abnormal_termination
+            && stream_stop_reason_allows_tool_execution(stop_reason.as_deref());
+        // A clean output-limit stop deliberately keeps CLOSED tool calls
+        // executable: the truncated-response ladder accepts complete calls
+        // and continues. Every other `!stream_completed` shape is an abnormal
+        // termination, and a tool whose block already closed still finalized
+        // valid arguments — without this invalidation its call executes
+        // before the saved turn error is ever consulted (review 4689524046).
+        // The clean-shape core is the same predicate the ladder uses (see
+        // `is_clean_output_limit_shape`), so the two sites cannot drift.
+        let closed_tools_stay_valid = stream_completed
+            || (no_abnormal_termination
+                && ((is_incomplete_stop_reason(stop_reason.as_deref())
+                    && is_clean_output_limit_shape(
+                        stop_reason.as_deref(),
+                        stream_errors,
+                        frame_error_seen,
+                    ))
+                    || (stop_reason_is_output_limit(stop_reason.as_deref())
+                        && stream_errors == 0
+                        && !frame_error_seen)));
+        if !closed_tools_stay_valid {
+            let open_tool_indices: std::collections::HashSet<usize> =
+                current_tool_indices.values().copied().collect();
+            for (index, tool_state) in tool_uses.iter_mut().enumerate() {
+                if open_tool_indices.contains(&index) {
+                    continue;
+                }
+                tool_state.invalidate_input_parse_proof();
+                if tool_state.input_parse_error.is_none() {
+                    tool_state.input_parse_error =
+                        Some(INCOMPLETE_STREAM_TOOL_INPUT_ERROR.to_string());
+                }
+            }
+        }
+        let mut unfinished_tool_indices: Vec<usize> = current_tool_indices.into_values().collect();
+        unfinished_tool_indices.sort_unstable();
+        for tool_idx in unfinished_tool_indices {
+            if let Some(tool_state) = tool_uses.get_mut(tool_idx) {
+                tool_state.invalidate_input_parse_proof();
+                if !stream_completed {
+                    tool_state.input_parse_error =
+                        Some(INCOMPLETE_STREAM_TOOL_INPUT_ERROR.to_string());
+                    continue;
+                }
+                finalize_stream_tool_arguments(self.api_provider, tool_state);
+                let final_input = final_tool_input(tool_state);
+                let _ = self
+                    .tx_event
+                    .send(Event::ToolCallStarted {
+                        id: tool_state.id.clone(),
+                        name: tool_state.name.clone(),
+                        input: final_input,
+                    })
+                    .await;
+                if tool_state.input_parse_error.is_some() {
+                    let _ = self
+                        .tx_event
+                        .send(Event::status(format!(
+                            "⚠ Tool '{}' received malformed arguments from model",
+                            tool_state.name
+                        )))
+                        .await;
                 }
             }
         }
@@ -6649,9 +6848,11 @@ impl Engine {
             usage,
             usage_reported,
             stop_reason,
+            closed_tools_stay_valid,
             pending_message_complete,
             last_text_index,
             stream_errors,
+            frame_error_seen,
             pending_resume,
             stream_start,
             first_token_at,
@@ -7756,50 +7957,28 @@ fn resolve_tool_definition<'a>(
             .find(|def| def.name.as_str() == tool_name.as_str());
     }
 
-    // Moonshot digit-led wire recovery: the Moonshot request path prefixes a
-    // digit-led registry name with `_` to satisfy Kimi's documented `name`
-    // pattern, and the response decoder deliberately leaves that prefix in
-    // place — a bare underscore strip here would corrupt genuinely
-    // underscore-led names. This recovery runs BEFORE the fuzzy alias
-    // resolution below: a `_<digit>` spelling is this request's own minted
-    // identity, so it must restore to the exact unprefixed name rather than
-    // alias onto a case-variant or suffix-variant sibling through the
-    // resolver's equivalence chain (with catalog `3d_render` + `_3D_render`,
-    // the wire spelling `_3d_render` must dispatch `3d_render`, not
-    // case-fold onto the sibling's handler — review 5914018939). When the
-    // mint owner was advertised, the ownership claim above already answered;
-    // the raw exact lookup and this recovery cover the remaining shapes: a
-    // registry that really contains both spellings resolves exactly, and a
-    // spelling whose unprefixed name exists only in the registry restores
-    // that name (failing dispatch if no definition carries it). The recovery
-    // is Moonshot-gated (review 4539829148): only the Moonshot request path
-    // mints `_<digit>` spellings, so the same shape from any other provider
-    // can only be a hallucinated name, which must fail dispatch rather than
-    // resolve onto a digit-led registry tool it never saw advertised.
+    // This reservation also covers a registry tool literally NAMED
+    // `_<digit>…` (e.g. an MCP server exposing `_9foo`): active in the
+    // catalog but not offered this request, it stays un-dispatchable on
+    // Moonshot where every other dropped-but-active name still resolves
+    // below — the `_<digit>` namespace belongs to mints, and a raw
+    // spelling that looks like one must not answer for it
+    // (round-13 review documents the exception).
     if moonshot_wire
         && tool_def.is_none()
         && tool_name.len() > 1
         && tool_name.starts_with('_')
         && tool_name.as_bytes()[1].is_ascii_digit()
     {
-        let unprefixed = tool_name[1..].to_string();
-        if let Some(def) = tool_catalog
-            .iter()
-            .find(|def| def.name.as_str() == unprefixed)
-        {
-            tool_def = Some(def);
-            *tool_name = unprefixed;
-        } else if tool_registry.is_some_and(|registry| registry.get(&unprefixed).is_some()) {
-            *tool_name = unprefixed;
-        }
+        return None;
     }
 
     // Resolve hallucinated tool names before policy gates run. Hidden legacy
     // handlers keep their executable name, while policy uses the canonical
-    // model-facing family definition. Minted `_<digit>` spellings only reach
-    // this alias chain when the unprefixed name exists nowhere — the mint's
-    // own tool is gone — so treating the spelling as a hallucinated alias is
-    // the same semantics every other unrecognized name gets.
+    // model-facing family definition. There is deliberately no engine-wide
+    // `_<digit>` stripping fallback: only this request's owner map may restore
+    // a minted identity; an unowned spelling must fail rather than being
+    // rebound to a same-named current registry entry.
     if tool_def.is_none()
         && let Some(registry) = tool_registry
         && let Some(canonical) = registry.resolve(tool_name.as_str())
@@ -7842,18 +8021,126 @@ fn resolve_tool_definition<'a>(
 /// Whether a provider stop reason names an output-length cap. Re-requesting
 /// after one only reproduces it, so those fail honestly (the user needs a
 /// larger max-tokens or a shorter turn) rather than retry.
+///
+/// This is the engine-local superset of the shared
+/// `models::is_output_limit_stop_reason`: both classify `length`,
+/// `max_tokens`, `max_output_tokens`, and the OpenAI-shim `model_length` as
+/// output limits (review round 4 unified `model_length` into the shared set
+/// so a clean `model_length` stop takes the same acceptance ladder as
+/// `length`). The two extra spellings here (`output_limit`,
+/// `max_completion_tokens`) are deliberately not in the shared set — no
+/// in-tree provider has been shown to emit them, and the acceptance ladder
+/// must not admit spellings no provider has been shown to emit. Both are
+/// nevertheless pinned in-tree as members of this engine-local predicate by
+/// `r10_superset_spellings_are_predicate_members` below, including their
+/// case/padding-normalized and `incomplete:`-prefixed forms.
 fn stop_reason_is_output_limit(stop_reason: Option<&str>) -> bool {
+    // An `incomplete:`-prefixed spelling must classify like its bare form:
+    // the shared ladder predicate already strips that marker (models.rs),
+    // but a local-only miss let `incomplete:output_limit` fall through the
+    // allow predicate as fully complete — an explicitly marked incomplete
+    // response accepted as done (round-16 review).
+    let normalized = stop_reason
+        .map(|reason| {
+            reason
+                .trim()
+                .strip_prefix("incomplete:")
+                .unwrap_or_else(|| reason.trim())
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
     matches!(
+        normalized.as_str(),
+        "length"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "model_length"
+            | "output_limit"
+            | "max_completion_tokens"
+    )
+}
+
+/// Round-10 review: the engine-local superset spellings in this predicate
+/// are load-bearing for the closed-tool rescue (round-6/7) — a closed call
+/// also survives an unknown stop reason through the allow predicate's
+/// fall-through, so an outcome-level pin cannot see the spelling. This pin
+/// asserts the membership directly: deleting a spelling (the plausible
+/// "simplify the set" refactor) flips it.
+#[test]
+fn r10_superset_spellings_are_predicate_members() {
+    // Every member of the production list, not a sample (round-13 review:
+    // `max_tokens`/`max_output_tokens` were deletable with the pin green),
+    // plus the trim/case normalization the predicate applies.
+    for spelling in [
+        "length",
+        "max_tokens",
+        "max_output_tokens",
+        "model_length",
+        "output_limit",
+        "max_completion_tokens",
+    ] {
+        assert!(
+            stop_reason_is_output_limit(Some(spelling)),
+            "{spelling} must stay a predicate member"
+        );
+        let shouted = spelling.to_ascii_uppercase();
+        assert!(
+            stop_reason_is_output_limit(Some(&format!("  {shouted} "))),
+            "{spelling} must survive case and padding normalization"
+        );
+        let prefixed = format!("incomplete:{spelling}");
+        assert!(
+            stop_reason_is_output_limit(Some(&prefixed)),
+            "an explicitly incomplete spelling must classify like its bare              form instead of falling through the allow predicate"
+        );
+    }
+    assert!(!stop_reason_is_output_limit(Some("content_filter")));
+    assert!(!stop_reason_is_output_limit(Some(
+        "incomplete:content_filter"
+    )));
+    assert!(!stop_reason_is_output_limit(None));
+}
+
+/// The clean-shape core shared by the truncated-response ladder and the
+/// closed-tool invalidation: an output-limit stop (shared `models.rs`
+/// spelling set) that arrived with no counted stream error, no saved stream
+/// error, and no provider error frame. The acceptance ladder uses this
+/// shared form alone — it must not admit spellings no provider has been
+/// shown to emit. The closed-tool rescue additionally accepts the
+/// engine-local superset spellings (`output_limit`,
+/// `max_completion_tokens`) under the same clean conditions, so the
+/// allow-predicate (`stream_stop_reason_allows_tool_execution`) and the
+/// rescue agree on what a clean output-limit stop means for tool validity
+/// (round-6 review).
+fn is_clean_output_limit_shape(
+    stop_reason: Option<&str>,
+    stream_errors: u32,
+    frame_error_seen: bool,
+) -> bool {
+    is_output_limit_stop_reason(stop_reason) && stream_errors == 0 && !frame_error_seen
+}
+
+fn stream_stop_reason_allows_tool_execution(stop_reason: Option<&str>) -> bool {
+    if stop_reason_is_output_limit(stop_reason) || is_incomplete_stop_reason(stop_reason) {
+        return false;
+    }
+    !matches!(
         stop_reason
             .map(|reason| reason.trim().to_ascii_lowercase())
             .as_deref(),
         Some(
-            "length"
-                | "max_tokens"
-                | "max_output_tokens"
-                | "model_length"
-                | "output_limit"
-                | "max_completion_tokens"
+            "aborted"
+                | "cancelled"
+                | "canceled"
+                | "deadline_exceeded"
+                | "error"
+                | "failed"
+                | "failure"
+                | "interrupted"
+                | "provider_error"
+                | "stream_error"
+                | "timed_out"
+                | "timeout"
         )
     )
 }
@@ -7965,6 +8252,67 @@ pub(super) fn resolve_auto_effort(
     }
 }
 
+/// The `tool_choice` this turn sends.
+///
+/// `strict_tool_mode` forces `required` on every tool-bearing turn. On a
+/// route whose contract cannot express a forced choice, emitting it anyway
+/// failed the whole request LOCALLY before transport (the validator refuses
+/// rather than weakening the semantics), so the turn never ran. Those routes
+/// send the same unforced default a non-strict turn sends and the turn
+/// proceeds. Every other route — including all non-Moonshot providers and the
+/// Moonshot K3/K3.1 routes — keeps `required` exactly as before.
+pub(super) fn turn_tool_choice(
+    has_tools: bool,
+    strict_tool_mode: bool,
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<serde_json::Value> {
+    if !has_tools {
+        return None;
+    }
+    if strict_tool_mode
+        && !crate::config::moonshot_route_refuses_forced_tool_choice(
+            provider, base_url, model, effort,
+        )
+    {
+        return Some(json!("required"));
+    }
+    Some(json!({ "type": "auto" }))
+}
+
+/// The diagnostic for a strict turn whose forced `tool_choice` had to be
+/// downgraded to the unforced default.
+///
+/// Before the route gate existed, this case failed the whole request locally,
+/// so silently sending `{"type":"auto"}` instead of `"required"` would be a
+/// real, unobservable behaviour change for a user who explicitly enabled
+/// `strict_tool_mode` expecting forced tool use. `None` on every turn that
+/// kept its semantics: a tool-less turn, a non-strict turn, and every route
+/// that can still express `required` (including the Moonshot K3/K3.1 rows).
+/// `Some` names the resolved provider/route/model so the user can tell why —
+/// the base URL is safe to print, credentials are never part of this.
+pub(super) fn forced_tool_choice_downgrade_diagnostic(
+    has_tools: bool,
+    strict_tool_mode: bool,
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<String> {
+    if !has_tools || !strict_tool_mode {
+        return None;
+    }
+    if !crate::config::moonshot_route_refuses_forced_tool_choice(provider, base_url, model, effort)
+    {
+        return None;
+    }
+    Some(format!(
+        "strict_tool_mode is on, but route {provider:?} {base_url} (model {model}) cannot express a forced tool_choice; sending the unforced default for this turn"
+    ))
+}
+
 fn is_turn_metadata_text(text: &str) -> bool {
     text.trim_start().starts_with("<turn_meta>")
 }
@@ -7987,6 +8335,134 @@ fn repair_schema_lookup_name<'a>(
         .find(|(_, minted)| minted.as_str() == received)
         .map(|(registry, _)| registry.as_str())
         .unwrap_or(received)
+}
+
+/// The parse error recorded for a tool call whose argument stream ended
+/// without terminal proof: the input is whatever arrived and must not
+/// execute.
+const INCOMPLETE_STREAM_TOOL_INPUT_ERROR: &str =
+    "malformed tool arguments from model: stream ended without normal completion";
+
+/// The schema failure of a partial input: the first required field the
+/// received arguments lack, looked up against the schema of the tool this
+/// call resolves to. Feeds partial-feedback recovery (see the call site).
+fn incomplete_stream_missing_field(
+    registry: Option<&crate::tools::ToolRegistry>,
+    tool_name: &str,
+    input: &Value,
+) -> Option<ToolError> {
+    let canonical_name = crate::tools::canonical_action::canonical_action_alias(tool_name, input);
+    let schema = registry?.get(canonical_name)?.input_schema();
+    let input = input.as_object()?;
+    schema
+        .get("required")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|field| !input.contains_key(*field))
+        .map(ToolError::missing_field)
+}
+
+/// The failure-path log line for a tool input buffer that failed to parse.
+/// The raw buffer never reaches the log unbounded: a hostile or broken
+/// multi-megabyte argument stream would otherwise duplicate itself into the
+/// verbose log, so the message carries the same bounded excerpt the
+/// model-facing malformed-arguments error uses (review round 4, P3-10).
+fn tool_input_parse_failure_log(tool_name: &str, buffer: &str) -> String {
+    format!(
+        "Tool '{tool_name}' failed to parse final input buffer: {}",
+        bounded_raw_arguments_excerpt(buffer)
+    )
+}
+
+/// The log line for a tool-use block that closed with an empty input buffer
+/// (round 5, R-F3): base warned on this path so a provider streaming a tool
+/// call with no argument deltas at all stayed diagnosable. Non-Moonshot
+/// providers keep the initial input in that case, so the message carries it
+/// the same way base did.
+fn tool_input_buffer_empty_log(tool_name: &str, input: &serde_json::Value) -> String {
+    format!("Tool '{tool_name}' input buffer is empty, using initial input: {input:?}")
+}
+
+/// The tool-block-stop log line, selected by whether this turn runs under a
+/// restricted tool security context.
+///
+/// The restricted branch returns a fixed constant: the tool name, the raw
+/// input buffer and the parsed input are all identity/argument content that
+/// must never reach the log on a restricted turn.
+fn tool_block_stop_log_message(
+    restricted: bool,
+    tool_name: &str,
+    input_buffer: &str,
+    input: &serde_json::Value,
+) -> String {
+    if restricted {
+        return "Restricted tool block stop (details redacted)".to_string();
+    }
+    format!(
+        "Tool '{}' block stop. Buffer: {}, Current input: {:?}",
+        tool_name,
+        bounded_raw_arguments_excerpt(input_buffer),
+        input
+    )
+}
+
+/// The tool-input-parse-failure log line, selected by the same restricted
+/// switch as `tool_block_stop_log_message`. The restricted branch is a
+/// fixed constant and never carries the tool name or the raw buffer.
+fn tool_input_parse_failure_log_message(
+    restricted: bool,
+    tool_name: &str,
+    input_buffer: &str,
+) -> String {
+    if restricted {
+        return "Restricted tool input parse failed (details redacted)".to_string();
+    }
+    tool_input_parse_failure_log(tool_name, input_buffer)
+}
+
+fn finalize_stream_tool_arguments(provider: ApiProvider, tool_state: &mut ToolUseState) {
+    if tool_state.input_buffer.trim().is_empty() {
+        if provider == ApiProvider::Moonshot {
+            // An empty buffer is structurally malformed for Moonshot's
+            // object gate; construct the error directly instead of asserting
+            // the parser's behavior with an unreachable `expect_err`. The
+            // wording matches the same gate's non-object message so one
+            // failure class carries one model-facing diagnosis
+            // (round-13 review).
+            tool_state.input_parse_error = Some(format!(
+                "malformed tool arguments from model: expected a JSON object, got {}",
+                bounded_raw_arguments_excerpt(&tool_state.input_buffer)
+            ));
+            tool_state.input = malformed_tool_arguments_input(&tool_state.input_buffer);
+        }
+        return;
+    }
+    match parse_completed_tool_input_for_provider(provider, &tool_state.input_buffer) {
+        Ok(value) => {
+            tool_state.input = value;
+            tool_state.input_parse_error = None;
+        }
+        Err(error) => {
+            tool_state.input_parse_error = Some(error);
+            tool_state.input = malformed_tool_arguments_input(&tool_state.input_buffer);
+        }
+    }
+}
+
+fn reject_non_object_moonshot_tool_inputs(provider: ApiProvider, tool_uses: &mut [ToolUseState]) {
+    if provider != ApiProvider::Moonshot {
+        return;
+    }
+    for tool in tool_uses {
+        if tool.input_parse_error.is_none() && !tool.input.is_object() {
+            tool.input_parse_error = Some(format!(
+                "malformed tool arguments from model: expected a JSON object, got {}",
+                bounded_raw_arguments_excerpt(&tool.input.to_string())
+            ));
+            tool.input = malformed_tool_arguments_input(&tool.input.to_string());
+        }
+    }
 }
 
 /// The schema-directed argument repair seam (`run_turn`): each tool call's
@@ -8022,6 +8498,253 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
+    /// The credential-shaped markers a log line must never carry. The
+    /// redaction pins below assert on these in addition to the tool identity
+    /// and argument content.
+    const SECRET_MARKERS: [&str; 4] = ["secret-token-abc123", "/etc/shadow", "Bearer ", "sk-"];
+
+    #[test]
+    fn restricted_tool_block_stop_log_carries_no_tool_identity_or_arguments() {
+        let name = "run_shell_command";
+        let buffer = r#"{"command":"cat /etc/shadow --secret-token-abc123"}"#;
+        let input = json!({ "command": "cat /etc/shadow --secret-token-abc123" });
+
+        let restricted = tool_block_stop_log_message(true, name, buffer, &input);
+        assert_eq!(
+            restricted, "Restricted tool block stop (details redacted)",
+            "the restricted branch must be the fixed redacted constant"
+        );
+        // The security-relevant half: a restricted turn must emit NO
+        // tool-identifying and NO argument content at all.
+        for forbidden in [name, "command", "cat "].into_iter().chain(SECRET_MARKERS) {
+            assert!(
+                !restricted.contains(forbidden),
+                "restricted block-stop log leaked `{forbidden}`: {restricted}"
+            );
+        }
+
+        // The unrestricted sibling must still be the diagnosable form.
+        let open = tool_block_stop_log_message(false, name, buffer, &input);
+        assert!(open.contains(name), "{open}");
+        assert!(open.contains("secret-token-abc123"), "{open}");
+        assert_ne!(open, restricted);
+    }
+
+    #[test]
+    fn restricted_tool_input_parse_failure_log_carries_no_tool_identity_or_arguments() {
+        let name = "run_shell_command";
+        let buffer = r#"{"command":"cat /etc/shadow --secret-token-abc123"#;
+
+        let restricted = tool_input_parse_failure_log_message(true, name, buffer);
+        assert_eq!(
+            restricted, "Restricted tool input parse failed (details redacted)",
+            "the restricted branch must be the fixed redacted constant"
+        );
+        for forbidden in [name, "command", "cat "].into_iter().chain(SECRET_MARKERS) {
+            assert!(
+                !restricted.contains(forbidden),
+                "restricted parse-failure log leaked `{forbidden}`: {restricted}"
+            );
+        }
+
+        // Unrestricted: byte-identical to the pre-existing bounded-excerpt
+        // helper, so the redaction refactor changed no diagnostic content.
+        let open = tool_input_parse_failure_log_message(false, name, buffer);
+        assert_eq!(open, tool_input_parse_failure_log(name, buffer));
+        assert!(open.contains(name), "{open}");
+        assert!(open.contains("secret-token-abc123"), "{open}");
+        assert_ne!(open, restricted);
+    }
+
+    /// Wiring pin: the strict-tool-mode downgrade must reach the
+    /// always-visible status channel, not only `crate::logging`, which is a
+    /// no-op unless verbose logging is enabled — a verbose-only diagnostic
+    /// would leave a normal run as silent as before the route gate existed.
+    #[test]
+    fn forced_tool_choice_downgrade_is_surfaced_on_the_status_channel() {
+        let source = production_source();
+        let at = source
+            .find("forced_tool_choice_downgrade_diagnostic(")
+            .expect("the downgrade helper call site must exist");
+        let window = &source[at..(at + 700).min(source.len())];
+        assert!(
+            window.contains("Event::status"),
+            "the downgrade must be sent on the status channel: {window}"
+        );
+    }
+
+    /// Wiring pin: the two log call sites must keep routing through the
+    /// redaction helpers. A source-level pin is used because `crate::logging`
+    /// writes straight to `eprintln!` and this crate has no log-capture
+    /// harness (see report).
+    /// The production (non-test) half of this file. Searching only this
+    /// prefix is what keeps a source-level pin from matching its own
+    /// assertion literals.
+    fn production_source() -> &'static str {
+        let source = include_str!("turn_loop.rs");
+        match source.find("#[cfg(test)]\nmod tests {") {
+            Some(index) => &source[..index],
+            None => source,
+        }
+    }
+
+    #[test]
+    fn restricted_log_call_sites_stay_wired_through_the_redaction_helpers() {
+        let source = production_source();
+        assert!(
+            source.contains("crate::logging::info(tool_block_stop_log_message("),
+            "the block-stop site must emit through tool_block_stop_log_message"
+        );
+        assert!(
+            source.contains("crate::logging::warn(tool_input_parse_failure_log_message("),
+            "the parse-failure site must emit through tool_input_parse_failure_log_message"
+        );
+        // The redaction branch must still be selected by the restricted
+        // security context, not by anything else.
+        assert!(
+            source.contains("self.active_turn_tool_security.is_some()"),
+            "the restricted switch must remain the redaction selector"
+        );
+        // And the helpers must actually branch on `restricted`.
+        assert!(
+            source.contains("if restricted {"),
+            "the helpers must keep a restricted branch"
+        );
+    }
+
+    /// Wiring pin for the strict-tool-mode downgrade diagnostic.
+    #[test]
+    fn downgrade_diagnostic_is_emitted_at_the_request_build_site() {
+        let source = production_source();
+        assert!(
+            source.contains("forced_tool_choice_downgrade_diagnostic("),
+            "the downgrade diagnostic helper must exist"
+        );
+        assert!(
+            source.contains("crate::logging::warn(diagnostic)"),
+            "the downgrade diagnostic must actually be emitted, not just computed"
+        );
+    }
+
+    /// `frame_error_seen` keeps the shared clean-shape predicate fail-closed:
+    /// no stop reason and no counted-stream-error value can make a shape
+    /// "clean" once a provider error frame arrived. This pins the conjunct's
+    /// presence without depending on it being reachable as a decider.
+    #[test]
+    fn frame_error_seen_keeps_the_clean_shape_predicate_fail_closed() {
+        for stop in [
+            None,
+            Some("length"),
+            Some("max_tokens"),
+            Some("max_output_tokens"),
+            Some("model_length"),
+            Some("output_limit"),
+            Some("max_completion_tokens"),
+            Some("incomplete:length"),
+            Some("incomplete:output_limit"),
+            Some("  LENGTH "),
+            Some("content_filter"),
+            Some("stop"),
+            Some("end_turn"),
+        ] {
+            for stream_errors in [0u32, 1, 7] {
+                assert!(
+                    !is_clean_output_limit_shape(stop, stream_errors, true),
+                    "{stop:?}/{stream_errors}: an error frame must never read as a clean shape"
+                );
+            }
+            // With no frame seen, the predicate is exactly the shared
+            // output-limit set gated on a zero counted-error stream.
+            assert_eq!(
+                is_clean_output_limit_shape(stop, 0, false),
+                is_output_limit_stop_reason(stop),
+                "{stop:?}"
+            );
+            assert!(!is_clean_output_limit_shape(stop, 1, false), "{stop:?}");
+        }
+    }
+
+    /// Documents that `frame_error_seen` is unreachable as a DECIDING
+    /// conjunct at both call sites, and proves it by exhaustive enumeration
+    /// over the stop-reason / counted-error space.
+    ///
+    /// The single assignment `frame_error_seen = true` sits immediately
+    /// after `stream_error.get_or_insert_with(..)` and before `break`, so
+    /// `frame_error_seen == true` implies `stream_error.is_some()`. Call
+    /// site 1 additionally requires `!stream_error_present` and call site 2
+    /// requires `no_abnormal_termination`, which itself requires
+    /// `stream_error.is_none()` — both already false. So flipping
+    /// `frame_error_seen` cannot change any reachable outcome.
+    #[test]
+    fn frame_error_seen_is_redundant_at_both_call_sites() {
+        // Call site 1 guard, verbatim shape.
+        fn site1(stream_error_present: bool, stop: Option<&str>, n: u32, f: bool) -> bool {
+            !stream_error_present && is_clean_output_limit_shape(stop, n, f)
+        }
+        // Call site 2 guard, verbatim shape.
+        fn site2(no_abnormal_termination: bool, stop: Option<&str>, n: u32, f: bool) -> bool {
+            no_abnormal_termination
+                && ((is_incomplete_stop_reason(stop) && is_clean_output_limit_shape(stop, n, f))
+                    || (stop_reason_is_output_limit(stop) && n == 0 && !f))
+        }
+
+        let mut admitted_with_frame = 0usize;
+        let mut decided_by_frame = 0usize;
+        for stop in [
+            None,
+            Some("length"),
+            Some("max_tokens"),
+            Some("max_output_tokens"),
+            Some("model_length"),
+            Some("output_limit"),
+            Some("max_completion_tokens"),
+            Some("incomplete:length"),
+            Some("incomplete:output_limit"),
+            Some("incomplete:max_completion_tokens"),
+            Some("  MAX_TOKENS "),
+            Some("content_filter"),
+            Some("stop"),
+            Some("end_turn"),
+            Some("tool_use"),
+            Some("error"),
+        ] {
+            for n in [0u32, 1, 7] {
+                // The invariant: a frame implies stream_error is set, so the
+                // outer conjunct is already false at both sites.
+                for f in [false, true] {
+                    let s1 = site1(true, stop, n, f);
+                    let s2 = site2(false, stop, n, f);
+                    assert!(
+                        !s1,
+                        "site1 admitted {stop:?}/{n}/f={f} despite stream_error"
+                    );
+                    assert!(
+                        !s2,
+                        "site2 admitted {stop:?}/{n}/f={f} despite stream_error"
+                    );
+                }
+                admitted_with_frame +=
+                    usize::from(site1(true, stop, n, true) || site2(false, stop, n, true));
+
+                // No reachable state is decided by the conjunct: with the
+                // outer guard already false, the two frame values agree.
+                if site1(true, stop, n, true) != site1(true, stop, n, false)
+                    || site2(false, stop, n, true) != site2(false, stop, n, false)
+                {
+                    decided_by_frame += 1;
+                }
+            }
+        }
+        assert_eq!(
+            admitted_with_frame, 0,
+            "an error frame must never admit either branch"
+        );
+        assert_eq!(
+            decided_by_frame, 0,
+            "frame_error_seen must not decide any reachable outcome at either site"
+        );
+    }
+
     #[test]
     fn denied_call_next_step_names_the_never_posture_deadlock() {
         // Round-4 review pin: under the Never posture the old "wait for the
@@ -8054,6 +8777,43 @@ mod tests {
         assert!(auto.contains("Auto-review"), "{auto}");
         assert!(auto.contains("re-plan"), "{auto}");
         assert!(!auto.contains("wait for the user's approval"), "{auto}");
+    }
+
+    #[test]
+    fn tool_input_buffer_empty_log_names_the_tool_and_the_initial_input() {
+        // Round-5 R-F3 pin: the finalize refactor dropped base's warn for a
+        // tool block that closed with an empty input buffer. The restored
+        // diagnostic must keep both key facts — which tool closed empty, and
+        // that the call would run on the initial input.
+        let log = tool_input_buffer_empty_log("bash", &serde_json::Value::Null);
+        assert!(log.contains("Tool 'bash'"), "{log}");
+        assert!(log.contains("input buffer is empty"), "{log}");
+        assert!(log.contains("using initial input"), "{log}");
+    }
+
+    #[test]
+    fn tool_input_parse_failure_log_carries_only_the_bounded_excerpt() {
+        // The failure log must reuse the model-facing bounded excerpt: an
+        // oversized raw buffer must never be duplicated into the verbose log.
+        let buffer = "x".repeat(2_048);
+        let log = tool_input_parse_failure_log("bash", &buffer);
+        assert!(
+            log.starts_with("Tool 'bash' failed to parse final input buffer: "),
+            "{log}"
+        );
+        assert!(log.ends_with("(2048 bytes total)"), "{log}");
+        assert_eq!(
+            log,
+            format!(
+                "Tool 'bash' failed to parse final input buffer: {}",
+                bounded_raw_arguments_excerpt(&buffer)
+            ),
+            "the log must carry exactly the bounded excerpt, nothing else"
+        );
+        assert!(
+            !log.contains(&buffer),
+            "the raw buffer must not reach the log: {log}"
+        );
     }
 
     #[test]
@@ -8944,12 +9704,9 @@ mod tests {
     }
 
     #[test]
-    fn moonshot_digit_led_wire_name_resolves_to_the_registry_tool() {
-        // The Moonshot chat path advertises a digit-led registry tool as
-        // `_3d_render` on the wire (Kimi's documented name pattern), the
-        // response decoder deliberately keeps that spelling, and dispatch
-        // must fall back to the unprefixed registry name — otherwise the
-        // model's calls can never dispatch.
+    fn moonshot_digit_led_wire_name_requires_a_request_owner() {
+        // The engine never strips a prefix on its own. Only the outgoing
+        // request's mint-owner map may restore the digit-led registry name.
         let tmp = tempfile::tempdir().expect("tempdir");
         let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
         let mut registry = crate::tools::ToolRegistry::new(context);
@@ -8957,8 +9714,18 @@ mod tests {
         let catalog = registry.to_api_tools();
 
         let mut name = "_3d_render".to_string();
-        let tool_def = resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None);
-        assert!(tool_def.is_some(), "digit-led wire name must resolve");
+        assert!(
+            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None).is_none(),
+            "an unowned mint must not be guessed from the current registry"
+        );
+        assert_eq!(name, "_3d_render");
+
+        let owners = [("3d_render".to_string(), "_3d_render".to_string())]
+            .into_iter()
+            .collect();
+        let tool_def =
+            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, Some(&owners));
+        assert!(tool_def.is_some(), "the request-owned mint must resolve");
         assert_eq!(name, "3d_render");
         assert!(registry.get(&name).is_some());
 
@@ -9006,8 +9773,8 @@ mod tests {
     #[test]
     fn moonshot_digit_led_collision_resolves_to_the_exact_spelling() {
         // When the registry contains both spellings, the wire name
-        // `_3d_render` must keep resolving to the underscore twin — the
-        // fallback only fires after every exact lookup missed.
+        // `_3d_render` must keep resolving to the underscore twin through
+        // exact identity; no prefix fallback is involved.
         let tmp = tempfile::tempdir().expect("tempdir");
         let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
         let mut registry = crate::tools::ToolRegistry::new(context);
@@ -9023,13 +9790,16 @@ mod tests {
 
     #[test]
     fn moonshot_collided_projection_resolves_exact_and_never_misdispatches() {
-        // End-to-end round trip over the PROJECTED catalog (review
+        // Unit round trip over a PROJECTED catalog slice (review
         // 5886233560): when both registry spellings exist, the Moonshot wire
-        // drops the digit-led twin, so dispatch only ever sees the
-        // underscore tool. A response call spelling `_3d_render` then
-        // resolves by exact match to that tool — the fallback never fires —
-        // and a hallucinated call for the dropped digit-led name fails
-        // dispatch instead of reaching either handler.
+        // drops the digit-led twin from the ADVERTISED tools. Production
+        // dispatch still receives the FULL catalog — a response call for the
+        // dropped name resolves to its own surviving handler (recorded
+        // decision, round-15 review) — so this test pins the resolver's
+        // behavior against the projected slice the wire advertises: a call
+        // spelling the surviving `_3d_render` resolves by exact match (the
+        // fallback never fires), and the resolver alone, given only the
+        // projected slice, refuses the dropped digit-led name.
         let tmp = tempfile::tempdir().expect("tempdir");
         let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
         let mut registry = crate::tools::ToolRegistry::new(context);
@@ -9076,7 +9846,7 @@ mod tests {
         // missed every exact lookup and fell through to the fuzzy resolver,
         // whose ASCII case-insensitive step selected `_3D_render` and
         // rewrote the execution name onto the sibling's handler. The minted
-        // identity must restore exactly: the unprefixed lookup runs before
+        // identity must restore exactly through the request owner, before
         // the alias chain, so the call dispatches `3d_render`.
         let tmp = tempfile::tempdir().expect("tempdir");
         let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
@@ -9086,7 +9856,16 @@ mod tests {
         let catalog = registry.to_api_tools();
 
         let mut name = "_3d_render".to_string();
-        let tool_def = resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None);
+        assert!(
+            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None).is_none(),
+            "an unowned mint must not fuzzy-alias the case-variant sibling"
+        );
+
+        let owners = [("3d_render".to_string(), "_3d_render".to_string())]
+            .into_iter()
+            .collect();
+        let tool_def =
+            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, Some(&owners));
         assert!(
             tool_def.is_some(),
             "the minted wire spelling must dispatch to its own tool"
@@ -9165,6 +9944,31 @@ mod tests {
         let mut corrupted = serde_json::json!({"payload": "{}"});
         normalize_schema_json_containers(&mut corrupted, &twin_schema);
         assert_eq!(corrupted, serde_json::json!({"payload": {}}));
+    }
+
+    #[test]
+    fn moonshot_text_fallback_arguments_cannot_bypass_the_object_gate() {
+        let mut calls = vec![ToolUseState {
+            id: "call-scalar".to_string(),
+            name: "probe".to_string(),
+            input: serde_json::json!([]),
+            caller: None,
+            thought_signature: None,
+            input_buffer: String::new(),
+            input_parse_error: None,
+            input_parse_proof: Default::default(),
+        }];
+        reject_non_object_moonshot_tool_inputs(ApiProvider::Moonshot, &mut calls);
+        assert!(
+            calls[0]
+                .input_parse_error
+                .as_deref()
+                .is_some_and(|error| error.contains("expected a JSON object"))
+        );
+
+        calls[0].input_parse_error = None;
+        reject_non_object_moonshot_tool_inputs(ApiProvider::Openai, &mut calls);
+        assert!(calls[0].input_parse_error.is_none());
     }
 
     #[test]

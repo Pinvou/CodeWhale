@@ -77,6 +77,15 @@ fn catalog_family_candidates(
         {
             Some("trinity-mini".to_string())
         }
+        // Keys are exact wire ids (`lower == …`), so kimi-k3 never spills onto
+        // kimi-k3.1-pro and friends. K3.1 stays unmapped on purpose: the
+        // vendor roster documents no same-family cheaper sibling for it (the
+        // only cheaper Moonshot ids are the retired K2 generation), so
+        // single-tier fallback is the conservative call. There is no
+        // `kimi-k3` cheap-tier pair at this head (the default stays
+        // kimi-k2.7-code): the default-migration PR's flip to kimi-k3 must
+        // add the `kimi-k3 => kimi-k2.6` pair in the same change, or the
+        // round-5 big-tier-pricing gap re-opens there (round-15 review).
         ApiProvider::Moonshot if lower == "kimi-k2.7-code" => Some("kimi-k2.6".to_string()),
         ApiProvider::Minimax | ApiProvider::MinimaxAnthropic if lower == "minimax-m2.7" => {
             Some("MiniMax-M2.7-highspeed".to_string())
@@ -2381,6 +2390,56 @@ mod tests {
         ] {
             assert_eq!(provider_router_candidates(provider, model).cheap, None);
         }
+    }
+
+    #[test]
+    fn moonshot_default_kimi_k2_7_code_resolves_children_to_kimi_k2_6_cheap_tier() {
+        use crate::config::ApiProvider;
+
+        // The Moonshot default stays kimi-k2.7-code (the kimi-k3 default
+        // flip is the migration PR's change, split out of the
+        // tool-contract wave); the mapping must keep the provider's cheap
+        // tier alive for it, or auto-router children and heuristic
+        // subtasks silently pay big-tier prices.
+        assert_eq!(crate::config::DEFAULT_MOONSHOT_MODEL, "kimi-k2.7-code");
+        let candidates = provider_router_candidates(
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_MODEL,
+        );
+        assert_eq!(candidates.big, "kimi-k2.7-code");
+        assert_eq!(candidates.cheap.as_deref(), Some("kimi-k2.6"));
+
+        // Short and routine subtask prompts ride the cheap tier.
+        for prompt in ["hi", "explain this diff line by line"] {
+            assert_eq!(
+                auto_model_heuristic_for_candidates(prompt, "kimi-k2.7-code", &candidates),
+                "kimi-k2.6",
+                "prompt {prompt:?}"
+            );
+        }
+        // Complex work stays on the parent model.
+        assert_eq!(
+            auto_model_heuristic_for_candidates(
+                "please implement the auth module",
+                "kimi-k2.7-code",
+                &candidates
+            ),
+            "kimi-k2.7-code"
+        );
+    }
+
+    #[test]
+    fn moonshot_kimi_k3_1_pro_has_no_cheap_tier_mapping() {
+        use crate::config::ApiProvider;
+
+        // K3.1 documents pricing (pricing.rs carries its USD rows) but no
+        // same-family cheaper sibling, so the mapping stays conservative:
+        // kimi-k3.1-pro resolves single-tier (cheap = None) instead of
+        // guessing the K3 cheap tier applies. Exact-id keys make this the
+        // natural behavior — no prefix leakage from the kimi-k3 entry.
+        let candidates = provider_router_candidates(ApiProvider::Moonshot, "kimi-k3.1-pro");
+        assert_eq!(candidates.big, "kimi-k3.1-pro");
+        assert_eq!(candidates.cheap, None);
     }
 
     #[test]

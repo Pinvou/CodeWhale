@@ -39,9 +39,9 @@
 //!    `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`,
 //!    `maxItems`, and `ValidateLevelDefault == "ultra"` validates with that
 //!    wider set — the published specification does not list any of them, so
-//!    this module takes the narrower face: those keywords are stripped
-//!    upstream of validation (`strip_mfjs_advisory_keywords`), never
-//!    shipped.
+//!    this module takes the narrower face. Pure annotations are stripped;
+//!    bounds are real constraints and fail closed instead of being removed
+//!    into a wider accepted instance set.
 //!
 //! One pipeline serves every Moonshot route (platform `api.moonshot.cn`/`ai`
 //! and coding `api.kimi.com` / `api.kimi.ai`): all of those routes'
@@ -63,7 +63,275 @@ use crate::models::Tool;
 /// - Collapse single-element `oneOf` / `allOf`
 /// - Walk recursively through all subschemas
 pub fn sanitize(schema: &mut Value) {
+    if !schema_within_structural_depth_limit(schema) {
+        return;
+    }
     sanitize_in_instance(schema, &[]);
+}
+
+/// Provider-neutral recursion protection for the shared registry. This guard
+/// deliberately has no MFJS byte budget: other providers may accept documents
+/// larger than 120000 bytes. The iterative walk cannot overflow the call stack.
+///
+/// Instance-data positions (`default`/`enum`/`const`/`examples`) do not count
+/// toward the depth: no consumer of this guard walks those values as schemas
+/// (every walk dispatches them the way [`sanitize_in_instance`] does), so a
+/// large literal payload would otherwise disable normalization for a schema
+/// whose structure is shallow — the payload is byte-bounded by the parse
+/// limit and by the per-lane budgets instead.
+///
+/// The skip is POSITION-aware, not name-global (round-16 review): a schema
+/// under a property literally named `enum` is a schema the instance walks
+/// still visit, so it must count. The four keywords therefore skip only at
+/// schema-keyword positions; values of the schema name maps
+/// ([`is_schema_name_map_keyword`]) always count.
+pub(crate) fn schema_within_structural_depth_limit(schema: &Value) -> bool {
+    // The bool records whether this node's keys are NAME-map keys (property
+    // / definition names) rather than schema keywords.
+    let mut pending = vec![(schema, 0usize, false)];
+    while let Some((value, depth, in_name_map)) = pending.pop() {
+        if depth > MFJS_MAX_STRUCTURAL_DEPTH {
+            return false;
+        }
+        match value {
+            Value::Object(map) => {
+                if in_name_map {
+                    // Name maps' keys are property names — never instance
+                    // data — so every value is a schema position.
+                    pending.extend(map.values().map(|child| (child, depth + 1, false)));
+                } else {
+                    pending.extend(map.iter().filter_map(|(key, child)| {
+                        if is_schema_name_map_keyword(key) {
+                            Some((child, depth + 1, true))
+                        } else if is_instance_data_keyword(key) {
+                            None
+                        } else {
+                            Some((child, depth + 1, false))
+                        }
+                    }));
+                }
+            }
+            Value::Array(items) => {
+                pending.extend(items.iter().map(|child| (child, depth + 1, false)));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Keys whose values are literal JSON the tool can receive, never schema:
+/// every shared walk dispatches these positions as data (see
+/// [`sanitize_in_instance`]). Only meaningful at schema-keyword positions —
+/// see [`schema_within_structural_depth_limit`].
+fn is_instance_data_keyword(key: &str) -> bool {
+    matches!(key, "default" | "enum" | "const" | "examples")
+}
+
+/// Keys whose values are name→schema maps: their KEYS are property or
+/// definition names, so a map entry named `default` or `enum` is still a
+/// schema. Mirrors the dispatch [`contains_dependent_keywords`] and
+/// [`sanitize_in_instance`] already use — `dependentSchemas` included, or
+/// the depth guard would measure an entry keyed `default` under it as
+/// instance data and skip the whole subtree while every walk descends it
+/// as schemas (round-17 review).
+fn is_schema_name_map_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "properties"
+            | "$defs"
+            | "definitions"
+            | "patternProperties"
+            | "dependencies"
+            | "dependentSchemas"
+    )
+}
+
+/// Moonshot's raw-input admission check, applied before cloning or recursive
+/// normalization. Serialization happens only after depth safety is established.
+pub(crate) fn schema_within_mfjs_local_budgets(schema: &Value) -> bool {
+    schema_within_structural_depth_limit(schema)
+        && serde_json::to_vec(schema).is_ok_and(|encoded| encoded.len() <= MFJS_MAX_SCHEMA_BYTES)
+}
+
+struct RelaxedResourceTask<'a> {
+    value: &'a Value,
+    property_depth: usize,
+    structural_depth: usize,
+}
+
+fn push_relaxed_resource_tasks<'a>(
+    pending: &mut Vec<RelaxedResourceTask<'a>>,
+    value: &'a Value,
+    property_depth: usize,
+    structural_depth: usize,
+) {
+    if let Value::Array(items) = value {
+        pending.extend(items.iter().map(|item| RelaxedResourceTask {
+            value: item,
+            property_depth,
+            structural_depth: structural_depth + 1,
+        }));
+    } else {
+        pending.push(RelaxedResourceTask {
+            value,
+            property_depth,
+            structural_depth: structural_depth + 1,
+        });
+    }
+}
+
+/// Validate only the local resource budgets for the explicit strict:false
+/// Moonshot path. This performs no MFJS keyword/type validation and never
+/// mutates the schema. References stay unexpanded and literal instance data is
+/// never interpreted as a subschema; unsupported composition is still walked
+/// so its resource use cannot hide from the budgets.
+pub(crate) fn validate_kimi_relaxed_resource_budgets(
+    schema: &Value,
+) -> Result<(), KimiParameterSchemaError> {
+    if !schema_within_mfjs_local_budgets(schema) {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
+
+    let mut pending = vec![RelaxedResourceTask {
+        value: schema,
+        property_depth: 0,
+        structural_depth: 0,
+    }];
+    let mut work = 0usize;
+    let mut total_properties = 0usize;
+    let mut total_enum_values = 0usize;
+    while let Some(RelaxedResourceTask {
+        value,
+        property_depth,
+        structural_depth,
+    }) = pending.pop()
+    {
+        work = work
+            .checked_add(1)
+            .ok_or(KimiParameterSchemaError::ResourceLimitExceeded)?;
+        if work > MFJS_MAX_EXPANDED_STATES
+            || property_depth > MFJS_MAX_OBJECT_DEPTH
+            || structural_depth > MFJS_MAX_STRUCTURAL_DEPTH
+        {
+            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+        }
+        let Value::Object(obj) = value else {
+            continue;
+        };
+        if obj
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.len() > MFJS_MAX_ANY_OF_ITEMS)
+        {
+            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+        }
+
+        for (key, child) in obj {
+            match key.as_str() {
+                "properties" => {
+                    if let Some(properties) = child.as_object() {
+                        total_properties = total_properties
+                            .checked_add(properties.len())
+                            .ok_or(KimiParameterSchemaError::ResourceLimitExceeded)?;
+                        if total_properties > MFJS_MAX_TOTAL_PROPERTIES {
+                            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+                        }
+                        for property in properties.values() {
+                            pending.push(RelaxedResourceTask {
+                                value: property,
+                                property_depth: property_depth + 1,
+                                structural_depth: structural_depth + 1,
+                            });
+                        }
+                    } else {
+                        push_relaxed_resource_tasks(
+                            &mut pending,
+                            child,
+                            property_depth,
+                            structural_depth,
+                        );
+                    }
+                }
+                "$defs" | "definitions" => {
+                    if let Some(definitions) = child.as_object() {
+                        for definition in definitions.values() {
+                            pending.push(RelaxedResourceTask {
+                                value: definition,
+                                property_depth: 0,
+                                structural_depth: structural_depth + 1,
+                            });
+                        }
+                    } else {
+                        push_relaxed_resource_tasks(
+                            &mut pending,
+                            child,
+                            property_depth,
+                            structural_depth,
+                        );
+                    }
+                }
+                // Name → schema maps: `dependencies` joins its draft-2020-12
+                // twin so object-form entries' schemas count toward the
+                // relaxed resource budgets instead of escaping the walk
+                // (array-form entries are property-NAME lists, not schemas).
+                "patternProperties" | "dependentSchemas" | "dependencies" => {
+                    if let Some(schemas) = child.as_object() {
+                        for subschema in schemas.values() {
+                            pending.push(RelaxedResourceTask {
+                                value: subschema,
+                                property_depth,
+                                structural_depth: structural_depth + 1,
+                            });
+                        }
+                    } else {
+                        push_relaxed_resource_tasks(
+                            &mut pending,
+                            child,
+                            property_depth,
+                            structural_depth,
+                        );
+                    }
+                }
+                "default" | "const" | "examples" => {}
+                "enum" => {
+                    if let Some(values) = child.as_array() {
+                        total_enum_values = total_enum_values
+                            .checked_add(values.len())
+                            .ok_or(KimiParameterSchemaError::ResourceLimitExceeded)?;
+                        if total_enum_values > MFJS_MAX_TOTAL_ENUM_VALUES {
+                            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+                        }
+                        // The per-string length budget arms at any entry
+                        // count: gating it on a minimum enum size would let a
+                        // small enum carry one oversized string the wire
+                        // rejects (round-4 review).
+                        let mut encoded_length = 0usize;
+                        for value in values {
+                            let literal_length = value
+                                .as_str()
+                                .map(str::len)
+                                .unwrap_or_else(|| value.to_string().len());
+                            encoded_length = encoded_length
+                                .checked_add(literal_length)
+                                .ok_or(KimiParameterSchemaError::ResourceLimitExceeded)?;
+                        }
+                        if encoded_length > MFJS_MAX_ENUM_STRING_LENGTH {
+                            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+                        }
+                    }
+                }
+                "$ref" | "required" => {}
+                _ => push_relaxed_resource_tasks(
+                    &mut pending,
+                    child,
+                    property_depth,
+                    structural_depth,
+                ),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sanitize a schema for one JSON instance scope.
@@ -144,16 +412,33 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
                         sanitize_in_instance(dep, &local_properties);
                     }
                 }
-            } else if key == "enum" || key == "const" {
-                // Instance data, not schema: each enum entry and the const
-                // value is a literal JSON value the tool can receive, so a
-                // schema-shaped entry (`enum: [{"required": ["x"]}]` for a
-                // property named `required`) must reach the wire
-                // byte-for-byte. The generic recursion used to normalize
+            } else if key == "dependencies" {
+                // Draft-07 twin of `dependentSchemas`, still emitted by
+                // legacy MCP servers: object-form values apply to the SAME
+                // instance as the object schema holding them, so they must
+                // keep this scope's property context or a required-only
+                // dependency prunes into an all-accepting `{}` and the
+                // constraint is silently dropped. Array-form values are
+                // property-NAME lists (instance data), never schemas.
+                if let Some(dep_map) = v.as_object_mut() {
+                    for (_name, dep) in dep_map.iter_mut() {
+                        sanitize_in_instance(dep, &local_properties);
+                    }
+                }
+            } else if matches!(key.as_str(), "default" | "enum" | "const" | "examples") {
+                // Instance data, not schema: each enum entry and every const,
+                // default, or examples value is a literal JSON value the tool
+                // can receive, so a schema-shaped entry (`enum: [{"required":
+                // ["x"]}]` for a property named `required`) must reach the
+                // wire byte-for-byte. The generic recursion used to normalize
                 // those literal objects — pruning their `required` into an
                 // all-accepting `{}` — excluding an argument the original
                 // contract admitted and advertising a different one (review
-                // 5911391551).
+                // 5911391551). `examples` is the same annotation category
+                // (`strip_annotation_keywords` already classifies it as one)
+                // and was still walked as schemas here: an example carrying a
+                // literal `required` key had that key deleted from the
+                // example payload (round-13 review).
             } else if matches!(
                 key.as_str(),
                 "properties" | "patternProperties" | "$defs" | "definitions"
@@ -198,6 +483,11 @@ fn sanitize_in_instance(schema: &mut Value, enclosing_properties: &[String]) {
 pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
     let mut all_strict = true;
     for tool in tools {
+        if !schema_within_structural_depth_limit(&tool.input_schema) {
+            tool.strict = None;
+            all_strict = false;
+            continue;
+        }
         if strict_schema_supported(&tool.input_schema) {
             sanitize_for_strict(&mut tool.input_schema);
             tool.strict = Some(true);
@@ -215,6 +505,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
 /// rules: every object must set `additionalProperties: false`, and every
 /// property must be listed in `required`.
 pub fn sanitize_for_strict(schema: &mut Value) {
+    if !schema_within_structural_depth_limit(schema) {
+        return;
+    }
     sanitize(schema);
     enforce_strict_subset(schema);
 }
@@ -257,6 +550,19 @@ pub fn sanitize_for_strict(schema: &mut Value) {
 /// The kill reason is emitted at debug level; the user-facing note stays
 /// the flattening pass's own.
 pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
+    if !schema_within_structural_depth_limit(parameters) {
+        let note = parameters
+            .as_object()
+            .and_then(root_composition_constraint_note);
+        // xAI accepts an object root or a root union whose branches are all
+        // object schemas; any other root composition 400s. Strip the shallow
+        // root composition on the shapes it rejects, exactly as the in-limit
+        // path reaches `sanitize_for_responses` for them.
+        if !root_union_is_all_object_branches(parameters) {
+            strip_root_composition_shallow(parameters);
+        }
+        return note;
+    }
     if root_union_is_all_object_branches(parameters) && union_branches_keep_required(parameters) {
         // Decide on the EFFECTIVE post-normalization shape: the recursive
         // cleanup below can manufacture branch equality that the raw input
@@ -322,7 +628,14 @@ fn strip_annotation_keywords(value: &mut Value) {
                 match key.as_str() {
                     // Name → schema maps: the keys are field names, never
                     // schema keywords; only the values are schemas.
-                    "properties" | "$defs" | "patternProperties" | "dependentSchemas" => {
+                    // `dependencies` joins the arm: its draft-07 entries are
+                    // keyed by property names too, and the object-form values
+                    // are schemas whose annotations must strip the same way
+                    // (`sanitize_in_instance`'s twin arm walks them as
+                    // schemas). Array-form values are property-NAME lists and
+                    // fall through the malformed arm to the historical walk.
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" | "dependencies" => {
                         if let Some(map) = child.as_object_mut() {
                             for subschema in map.values_mut() {
                                 strip_annotation_keywords(subschema);
@@ -448,7 +761,15 @@ impl DefectWalk {
                     match key.as_str() {
                         // Name → schema maps: field names are not schemas, so
                         // the map is never read as a union-bearing node.
-                        "properties" | "$defs" | "patternProperties" | "dependentSchemas" => {
+                        // `dependencies` joins the arm: an object-form entry's
+                        // value is a schema whose nested `oneOf` must reach
+                        // this judgment (the generic arm used to skip an
+                        // entry keyed `default`/`enum`/`const`/`examples` as
+                        // instance data, so a dead union inside it escaped
+                        // the pass-through check). Array-form values are
+                        // property-NAME lists, never unions.
+                        "properties" | "$defs" | "definitions" | "patternProperties"
+                        | "dependentSchemas" | "dependencies" => {
                             if let Some(map) = child.as_object() {
                                 for subschema in map.values() {
                                     if let Some(reason) =
@@ -460,7 +781,7 @@ impl DefectWalk {
                             }
                         }
                         // Instance data is never a union.
-                        "const" | "enum" => {}
+                        "default" | "const" | "enum" | "examples" => {}
                         _ => {
                             if let Some(reason) =
                                 self.subtree_defect(child, &format!("{path}.{key}"))
@@ -756,10 +1077,10 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
 /// equal, flatten the union, and drop one branch's previously valid
 /// input (review 4579521065). When a float participates, JSON Schema
 /// still equates `1` with `1.0`, but an integer converts through f64
-/// losslessly only within ±2^53; outside that window equality is
-/// DECLINED (reported unequal) and the pair fails closed to the
-/// flattening fallback rather than risking a collided proof.
-fn schema_number_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+/// losslessly only within ±2^53; outside that window equality is UNKNOWN
+/// (`None`), never evidence of inequality. Merge callers must abandon the
+/// transformation when they encounter this result.
+fn schema_number_equal(a: &serde_json::Number, b: &serde_json::Number) -> Option<bool> {
     let a_int = a
         .as_i64()
         .map(i128::from)
@@ -769,17 +1090,17 @@ fn schema_number_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
         .map(i128::from)
         .or_else(|| b.as_u64().map(i128::from));
     if let (Some(x), Some(y)) = (a_int, b_int) {
-        return x == y;
+        return Some(x == y);
     }
     let (fa, fb) = (a.as_f64(), b.as_f64());
     if fa != fb {
-        return false;
+        return Some(false);
     }
     let converts_exactly = |int_side: Option<i128>| match int_side {
         Some(value) => value.abs() <= 9_007_199_254_740_992,
         None => true,
     };
-    converts_exactly(a_int) && converts_exactly(b_int)
+    (converts_exactly(a_int) && converts_exactly(b_int)).then_some(true)
 }
 
 /// Whether two pin values are PROVABLY disjoint. Pairwise exclusion is an
@@ -862,26 +1183,45 @@ fn compound_values_provably_disjoint(a: &Value, b: &Value) -> bool {
 /// derived equality compares across integer/float variants as unequal —
 /// representation equality would falsely prove two semantically equivalent
 /// branches disjoint and keep an unsatisfiable union (review 4578150947).
-/// Numbers compare by mathematical value through [`schema_number_equal`]
-/// (never routed through f64); arrays and objects recurse element-wise;
-/// everything else compares structurally.
+/// Boolean consumers retain their conservative unknown-as-not-equal behavior.
+/// Schema intersection must instead use [`schema_value_comparison`] directly
+/// so an unknown comparison aborts the merge rather than deleting literals.
 fn schema_value_equal(left: &Value, right: &Value) -> bool {
+    schema_value_comparison(left, right).unwrap_or(false)
+}
+
+/// Three-state JSON Schema equality: `Some(true)` is proven equal,
+/// `Some(false)` is proven different, and `None` is undecidable with the
+/// available numeric representation.
+fn schema_value_comparison(left: &Value, right: &Value) -> Option<bool> {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => schema_number_equal(a, b),
         (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(x, y)| schema_value_equal(x, y))
+            if a.len() != b.len() {
+                return Some(false);
+            }
+            for (x, y) in a.iter().zip(b.iter()) {
+                if !schema_value_comparison(x, y)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
         }
         (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, value)| {
-                    b.get(key)
-                        .is_some_and(|other| schema_value_equal(value, other))
-                })
+            if a.len() != b.len() {
+                return Some(false);
+            }
+            for (key, value) in a {
+                let Some(other) = b.get(key) else {
+                    return Some(false);
+                };
+                if !schema_value_comparison(value, other)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
         }
-        _ => left == right,
+        _ => Some(left == right),
     }
 }
 
@@ -898,6 +1238,20 @@ fn json_value_is_type(candidate: &Value, expected: &str) -> bool {
         "number" => candidate.is_number(),
         "integer" => candidate.is_i64() || candidate.is_u64(),
         _ => false,
+    }
+}
+
+/// Type check for the instance-data narrowing path. It must agree with the
+/// module's own MFJS integer ruling ([`mfjs_integer_value`]: finite, zero
+/// fractional part, within the interop window), under which an f64 spelling
+/// with a zero fractional part IS an integral value on the wire. Raw serde
+/// integrality — [`json_value_is_type`]'s stricter witness-proof test —
+/// would silently drop such a member from a narrowed enum and shrink the
+/// contract the original schema admitted (round-4 review).
+fn instance_data_is_type(candidate: &Value, expected: &str) -> bool {
+    match expected {
+        "integer" => mfjs_integer_value(candidate).is_some(),
+        _ => json_value_is_type(candidate, expected),
     }
 }
 
@@ -1418,9 +1772,15 @@ fn oneof_node_defect(
             let Some(right_set) = right_props.get(name.as_str()).and_then(pinned_value_set) else {
                 return false;
             };
-            left_set
-                .iter()
-                .all(|candidate| !right_set.contains(candidate))
+            // Same representation trap the oneOf rewrite had: serde_json
+            // calls `1` and `1.0` different, JSON Schema does not — the
+            // exemption must rest on proven disjointness per cross-pair,
+            // never on representation equality (round-16 review).
+            left_set.iter().all(|candidate| {
+                right_set
+                    .iter()
+                    .all(|pinned| pin_values_provably_disjoint(candidate, pinned))
+            })
         })
     };
     let non_discriminating = required_free
@@ -1471,7 +1831,7 @@ fn oneof_node_defect(
     // ambiguous in the original (the union's own semantics, not a
     // preprocessing loss).
     let root_props = enclosing.get("properties").and_then(Value::as_object);
-    let mut group_shapes: std::collections::BTreeMap<(String, String), usize> =
+    let mut group_shapes: std::collections::BTreeMap<(Vec<String>, String), usize> =
         std::collections::BTreeMap::new();
     for branch in branches {
         if branch.get("type").and_then(Value::as_str) != Some("object") {
@@ -1530,7 +1890,22 @@ fn oneof_node_defect(
             }
             None => Value::Object(serde_json::Map::new()),
         };
-        let group_key = (names.join("\u{1}"), signature.to_string());
+        // The key IS the ordered-name vector: every spelling of an
+        // encoded join has collided with some group — a raw separator
+        // joins ["a\u{1}b"] and ["a", "b"] (round-16 review), and the
+        // length-prefixed join still keyed ["a"] and ["b"] alike
+        // (round-18 review: same-length different names read as one
+        // shared group and steered a usable exactly-one union into the
+        // flattening fallback, widening the language). A Vec<String> key
+        // compares the names themselves — no encoding, no collisions,
+        // and the R2 note names the real group.
+        let group_key = (
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+            signature.to_string(),
+        );
         *group_shapes.entry(group_key).or_default() += 1;
     }
     if let Some(((group, _), count)) = group_shapes.iter().find(|(_, count)| **count >= 2) {
@@ -1695,11 +2070,11 @@ fn branch_required_would_be_pruned(branch: &Value) -> bool {
         .and_then(Value::as_object)
         .map(|props| props.keys().collect())
         .unwrap_or_default();
-    required.iter().any(|entry| {
-        !entry
-            .as_str()
-            .is_some_and(|name| known_keys.iter().any(|known| *known == name))
-    })
+    let known_keys: std::collections::HashSet<&str> =
+        known_keys.into_iter().map(|known| known.as_str()).collect();
+    required
+        .iter()
+        .any(|entry| !entry.as_str().is_some_and(|name| known_keys.contains(name)))
 }
 
 /// Sanitize a schema for OpenAI Responses function tools.
@@ -1713,6 +2088,16 @@ fn branch_required_would_be_pruned(branch: &Value) -> bool {
 /// Returns a short description note when root composition constraints with
 /// meaningful `required` groups are dropped.
 pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
+    if !schema_within_structural_depth_limit(schema) {
+        let note = schema
+            .as_object()
+            .and_then(root_composition_constraint_note);
+        // The recursive cleanup cannot run here, but the root composition
+        // strip this lane requires is shallow — apply it so an over-deep
+        // tool does not ship a shape the endpoint rejects outright.
+        strip_root_composition_shallow(schema);
+        return note;
+    }
     let constraint_note = schema
         .as_object()
         .and_then(root_composition_constraint_note);
@@ -1810,6 +2195,29 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
         }
     }
 
+    if !schema_within_structural_depth_limit(schema) {
+        let notes: Vec<String> = ["oneOf", "anyOf", "allOf"]
+            .iter()
+            .filter(|key| schema.get(*key).is_some())
+            .map(|key| {
+                specific_notes
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| root_composition_generic_note(key).to_string())
+            })
+            .collect();
+        // The endpoint rejects a root composition outright, so strip it on
+        // the over-depth path too — the merge is shallow, and the note above
+        // already reads the arms before they go.
+        if strip_root_composition_shallow(schema)
+            && let Some(obj) = schema.as_object_mut()
+            && !obj.contains_key("type")
+        {
+            obj.insert("type".into(), Value::String("object".to_string()));
+        }
+        return (!notes.is_empty()).then(|| notes.join(" "));
+    }
+
     sanitize(schema);
 
     if !schema.is_object() {
@@ -1860,6 +2268,9 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
 }
 
 fn strict_schema_supported(schema: &Value) -> bool {
+    if !schema_within_structural_depth_limit(schema) {
+        return false;
+    }
     let mut normalized = schema.clone();
     sanitize(&mut normalized);
     !has_strict_incompatible_composition(&normalized, true)
@@ -1876,9 +2287,36 @@ fn has_strict_incompatible_composition(schema: &Value, is_root: bool) -> bool {
         if is_root && obj.contains_key("anyOf") {
             return true;
         }
-        return obj
-            .values()
-            .any(|value| has_strict_incompatible_composition(value, false));
+        return obj.iter().any(|(key, value)| match key.as_str() {
+            // Instance data, not schema (see the shared-walk note in
+            // `sanitize_in_instance`): the keyword payload is a literal JSON
+            // value and never carries a schema node the gate must inspect.
+            // `examples` joins the arm: an example shaped like a composition
+            // (`[{"oneOf": [...]}]`) used to mark the tool strict-ineligible
+            // although its schema is clean (round-13 review).
+            "default" | "enum" | "const" | "examples" => false,
+            // A name→schema map: the keys route names and are never keywords,
+            // so a composition keyword stored under a property literally
+            // named `default` must still be seen here (round-10 review).
+            // Walk each VALUE as a schema node, matching `sanitize_in_instance`.
+            // `dependencies` joins the arm: an object-form draft-07 entry is
+            // keyed by a property name, and a composition nested inside it
+            // must still mark the tool strict-ineligible — the generic arm
+            // skipped an entry keyed `default`/`enum`/`const`/`examples` as
+            // instance data and let a nested `oneOf` ship on a `strict: true`
+            // tool (base's gate walked values generically and caught it).
+            // (`dependentSchemas` never reaches this arm: its presence at
+            // schema level already returned true above, so iteration never
+            // sees the key.)
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependencies" => {
+                value.as_object().is_some_and(|name_map| {
+                    name_map
+                        .values()
+                        .any(|prop_schema| has_strict_incompatible_composition(prop_schema, false))
+                })
+            }
+            _ => has_strict_incompatible_composition(value, false),
+        });
     }
     schema.as_array().is_some_and(|arr| {
         arr.iter()
@@ -1895,12 +2333,25 @@ fn collapse_nullable_unions(schema: &mut Value) {
         return;
     };
     for key in ["anyOf", "oneOf"] {
-        let members: Vec<Value> = match obj.get(key).and_then(|v| v.as_array()) {
-            Some(arr) => arr.clone(),
-            None => continue,
+        // The 1-null + 1-non-null shape is the only collapsible one, so test
+        // it on the borrowed array and clone nothing until the merge needs
+        // its own copy: the unconditional whole-array clone used to run on
+        // every union node of every pass, and multi-branch unions — the
+        // common shape — always paid it for nothing (round-13 review).
+        let Some(arr) = obj.get(key).and_then(|v| v.as_array()) else {
+            continue;
         };
+        if arr.len() != 2 || arr.iter().filter(|branch| is_null_type(branch)).count() != 1 {
+            continue;
+        }
+        let members: Vec<Value> = arr.clone();
         let (nulls, nons): (Vec<_>, Vec<_>) = members.into_iter().partition(is_null_type);
         if nulls.len() == 1 && nons.len() == 1 {
+            // Only a bare null branch has an obvious nullable spelling. Extra
+            // constraints on that branch would need their own intersection.
+            if nulls[0].as_object().is_none_or(|branch| branch.len() != 1) {
+                continue;
+            }
             // `nullable` is only meaningful when it annotates a concrete
             // schema type. Collapsing `$ref | null` or another untyped branch
             // would manufacture an annotation-only schema and lose the
@@ -1913,16 +2364,436 @@ fn collapse_nullable_unions(schema: &mut Value) {
             if !has_concrete_non_null_type {
                 continue;
             }
-            obj.remove(key);
-            if let Value::Object(non_obj) = nons.into_iter().next().unwrap() {
-                for (k, v) in non_obj {
-                    if k != "type" || v != "null" {
-                        obj.insert(k, v);
+            let mut outer = obj.clone();
+            outer.remove(key);
+            // These siblings constrain null or are forbidden union siblings
+            // in the strict pipeline. Do not smuggle them into one branch
+            // through an OpenAPI-style nullable marker.
+            if outer.keys().any(|key| {
+                matches!(
+                    key.as_str(),
+                    "default"
+                        | "enum"
+                        | "const"
+                        | "$ref"
+                        | "anyOf"
+                        | "oneOf"
+                        | "allOf"
+                        | "not"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "dependentSchemas"
+                )
+            }) {
+                continue;
+            }
+            let outer_declines_null = outer.get("nullable") == Some(&Value::Bool(false));
+            // Whether the PARENT itself provably excludes null. A declared
+            // `type` is NOT that test: the module reads `nullable: true` (and
+            // a `null` member of a type array) as an ADDITIVE null marker —
+            // `sanitize_for_kimi_parameters` reifies
+            // `{"type": T, "nullable": true}` back into
+            // `anyOf: [{...}, {"type": "null"}]` — so a parent declaring
+            // either admits null and the union null arm is live there.
+            // Dropping the arm on such a parent shipped a schema that rejects
+            // instances the input accepted (round-19 review).
+            let parent_excludes_null = schema_provably_excludes_null(&outer);
+            let Some(non_null) = nons[0].as_object() else {
+                continue;
+            };
+            let Some(mut merged) = merge_schema_intersection(outer, non_null) else {
+                continue;
+            };
+            if parent_excludes_null {
+                // A parent that provably excludes null makes the null arm
+                // redundant: the exact intersection is just the non-null
+                // schema. The surviving branch may still admit null on its
+                // own (`{type: "string", nullable: true}`); that admission is
+                // not provably dead under the parent reading, so decline
+                // rather than narrow (round-19 review).
+                if !schema_provably_excludes_null(non_null) {
+                    continue;
+                }
+            } else {
+                if outer_declines_null {
+                    // The parent explicitly forbids null while a null branch
+                    // survives the merge: the intersection is unsatisfiable,
+                    // so decline instead of widening the parent back to
+                    // nullable (review 6061318874).
+                    continue;
+                }
+                // The parent admits null (`nullable: true`, a `null` member
+                // of its type array, or no `type` at all), so the union null
+                // arm must survive the collapse: the module's own carrier for
+                // it is the additive marker.
+                merged.insert("nullable".into(), Value::Bool(true));
+            }
+            *obj = merged;
+        }
+    }
+}
+
+/// Work ceiling for one merge. The enum arm charges each compared pair by
+/// the operands' serialized size and the required arm charges per compared
+/// name; the `properties` recursion does deep-compares and clones outside
+/// that charge but stays bounded by its own node size and the 64-level
+/// structural depth (round-10 review corrects the earlier "counted across
+/// the whole recursion" wording). Hostile or merely oversized schemas
+/// (uncapped on the shared registry lane) could previously spend unbounded
+/// time in the enum intersection on every request build. Exceeding the
+/// ceiling declines the merge — the original composition is preserved,
+/// which is the merge's own fail-closed contract (review 6061318874).
+const MFJS_MAX_MERGE_WORK: usize = 100_000;
+
+/// Merge two schemas that constrain the same instance. Disjoint keywords
+/// combine directly; collisions need a real intersection or the merge is
+/// declined. Returning `None` leaves the original composition untouched.
+///
+/// Takes `outer` by value: the merge builds its result from the caller's
+/// working copy in place, so a declined merge just drops the copy instead of
+/// paying a second full deep clone of the node on every attempt (round-6
+/// review).
+fn merge_schema_intersection(
+    outer: Map<String, Value>,
+    inner: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let mut work = 0usize;
+    merge_schema_intersection_bounded(outer, inner, &mut work)
+}
+
+fn merge_schema_intersection_bounded(
+    outer: Map<String, Value>,
+    inner: &Map<String, Value>,
+    work: &mut usize,
+) -> Option<Map<String, Value>> {
+    // Declaring a new named property changes the domain of a constraining
+    // additionalProperties keyword on either side. Merging different property
+    // sets would therefore turn previously rejected keys into accepted ones.
+    let outer_properties = schema_property_names(&outer);
+    let inner_properties = schema_property_names(inner);
+    let property_sets_differ = match (&outer_properties, &inner_properties) {
+        (Some(outer), Some(inner)) => outer != inner,
+        _ => true,
+    };
+    if property_sets_differ
+        && (additional_properties_constrains(&outer) || additional_properties_constrains(inner))
+    {
+        return None;
+    }
+
+    // A `$ref` cannot be merged beside constraining keywords: the exact
+    // intersection needs the reference target's constraints (unknown here),
+    // and the plausible spelling — `type` beside `$ref` — is exactly the
+    // sibling pair the MFJS ref-sibling whitelist rejects into a misleading
+    // `InvalidReference`. Declining keeps the original composition, whose
+    // union form is exactly representable (round-4 review). Annotations
+    // beside the reference are the whitelist's own allowance.
+    if (outer.contains_key("$ref") || inner.contains_key("$ref"))
+        && outer
+            .keys()
+            .chain(inner.keys())
+            .any(|key| !matches!(key.as_str(), "$ref" | "description"))
+    {
+        return None;
+    }
+
+    // `outer` is the caller's private working copy, so the merged result is
+    // built in place — no second deep clone of the node per attempt, and the
+    // colliding keyword's outer value is moved out of `merged` by `remove`
+    // instead of cloned out by `get(.cloned())`: the allOf fold hands the
+    // accumulator through every step, so a clone per keyword per step was
+    // quadratic in fold length (round-15 review).
+    // Null admission is a constraint, not an annotation: `nullable: true`
+    // surviving from ONE side while the other provably excludes null would
+    // admit a value the original conjunction rejected (round-16 review).
+    // Snapshot both sides' null facts before `outer` is consumed — the
+    // null-branch union collapse (`{X, {type: "null"}}`) is exempt through
+    // the admits-by-type conjunct, because its `nullable: true` result is
+    // the exact carrier of the union's own null branch.
+    let outer_excludes_null = schema_provably_excludes_null(&outer);
+    let outer_admits_null_by_type = schema_admits_null_by_type(&outer);
+    let inner_excludes_null = schema_provably_excludes_null(inner);
+    let inner_admits_null_by_type = schema_admits_null_by_type(inner);
+    let mut merged = outer;
+    for (key, inner_value) in inner {
+        let Some(outer_value) = merged.remove(key) else {
+            merged.insert(key.clone(), inner_value.clone());
+            continue;
+        };
+        if schema_value_comparison(&outer_value, inner_value)? {
+            merged.insert(key.clone(), outer_value);
+            continue;
+        }
+        match key.as_str() {
+            "type" => {
+                let outer_type = outer_value.as_str()?;
+                let inner_type = inner_value.as_str()?;
+                merged.insert(
+                    key.clone(),
+                    Value::String(intersect_schema_types(outer_type, inner_type)?.to_string()),
+                );
+            }
+            "enum" => {
+                let outer_values = outer_value.as_array()?;
+                let inner_values = inner_value.as_array()?;
+                // The cap bounds element visits, not pair counts: each
+                // charged pair comparison recursively walks both operands,
+                // so compound members must charge by their serialized size
+                // or ~100k pairs of large values cost ~10^10 element visits
+                // on the byte-uncapped registry lane (round-6 review).
+                // Sizes are computed once per element — O(document)
+                // overall — and the pre-arm whole-array equality shortcut
+                // above stays a single linear pass per key.
+                let operand_size = |value: &Value| {
+                    serde_json::to_vec(value)
+                        .map(|encoded| encoded.len().max(1))
+                        .unwrap_or(usize::MAX)
+                };
+                let outer_sizes: Vec<usize> = outer_values.iter().map(operand_size).collect();
+                let inner_sizes: Vec<usize> = inner_values.iter().map(operand_size).collect();
+                let mut intersection = Vec::new();
+                for (outer_index, candidate) in outer_values.iter().enumerate() {
+                    let mut matched = false;
+                    for (inner_index, value) in inner_values.iter().enumerate() {
+                        *work = work
+                            .saturating_add(outer_sizes[outer_index].max(inner_sizes[inner_index]));
+                        if *work > MFJS_MAX_MERGE_WORK {
+                            return None;
+                        }
+                        if schema_value_comparison(value, candidate)? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if matched {
+                        intersection.push(candidate.clone());
                     }
                 }
+                if intersection.is_empty() {
+                    return None;
+                }
+                merged.insert(key.clone(), Value::Array(intersection));
             }
-            obj.insert("nullable".into(), Value::Bool(true));
+            "required" => {
+                let outer_required = outer_value.as_array()?;
+                let inner_required = inner_value.as_array()?;
+                if !outer_required.iter().all(Value::is_string)
+                    || !inner_required.iter().all(Value::is_string)
+                {
+                    return None;
+                }
+                // Membership goes through a set: a bare `contains` scan per
+                // inner name is O(|outer| × |inner|) string compares with no
+                // accounting, and the shared registry lane caps neither the
+                // schema nor the names. Every inner name is charged to the
+                // same work ceiling as the enum arm; tripping it declines the
+                // merge exactly like the enum arm (round-4 review).
+                let mut seen: std::collections::HashSet<&str> =
+                    outer_required.iter().filter_map(Value::as_str).collect();
+                let mut required = outer_required.clone();
+                for name in inner_required {
+                    *work = work.saturating_add(1);
+                    if *work > MFJS_MAX_MERGE_WORK {
+                        return None;
+                    }
+                    if let Some(name) = name.as_str()
+                        && seen.insert(name)
+                    {
+                        required.push(Value::String(name.to_owned()));
+                    }
+                }
+                merged.insert(key.clone(), Value::Array(required));
+            }
+            "properties" => {
+                let inner_properties = inner_value.as_object()?;
+                let Value::Object(mut properties) = outer_value else {
+                    return None;
+                };
+                for (name, inner_schema) in inner_properties {
+                    // Ownership instead of a clone per step, and each
+                    // collision charges the shared work counter like the
+                    // enum/required arms do — the fold's breadth
+                    // (branches × colliding properties) becomes visible to
+                    // the ceiling instead of escaping it (round-15 review).
+                    let Some(outer_schema) = properties.remove(name) else {
+                        properties.insert(name.clone(), inner_schema.clone());
+                        continue;
+                    };
+                    *work = work.saturating_add(1);
+                    if *work > MFJS_MAX_MERGE_WORK {
+                        return None;
+                    }
+                    let intersected = if schema_value_comparison(&outer_schema, inner_schema)? {
+                        inner_schema.clone()
+                    } else {
+                        match (outer_schema, inner_schema) {
+                            (Value::Object(outer), Value::Object(inner)) => Value::Object(
+                                merge_schema_intersection_bounded(outer, inner, work)?,
+                            ),
+                            _ => return None,
+                        }
+                    };
+                    properties.insert(name.clone(), intersected);
+                }
+                merged.insert(key.clone(), Value::Object(properties));
+            }
+            "$defs" => {
+                let outer_definitions = outer_value.as_object()?;
+                let inner_definitions = inner_value.as_object()?;
+                for (name, definition) in outer_definitions {
+                    if let Some(inner) = inner_definitions.get(name)
+                        && !schema_value_comparison(definition, inner)?
+                    {
+                        return None;
+                    }
+                }
+                // The conflict scan borrows; the merge then extends the
+                // caller's owned map in place instead of cloning the whole
+                // accumulated `$defs` a second time per fold step (round-15
+                // review).
+                let Value::Object(mut definitions) = outer_value else {
+                    return None;
+                };
+                for (name, definition) in inner_definitions {
+                    definitions.insert(name.clone(), definition.clone());
+                }
+                merged.insert(key.clone(), Value::Object(definitions));
+            }
+            _ => return None,
         }
+    }
+    if merged.get("nullable") == Some(&Value::Bool(true))
+        && !outer_admits_null_by_type
+        && !inner_admits_null_by_type
+        && (outer_excludes_null || inner_excludes_null)
+    {
+        merged.remove("nullable");
+    }
+    if !narrow_instance_data_to_intersected_type(&mut merged) {
+        return None;
+    }
+    Some(merged)
+}
+
+/// Whether a merged side admits null through its `type` keyword: the exact
+/// `"null"` spelling or a type array carrying a `"null"` member. Such a side
+/// co-admits null regardless of any `nullable` flag.
+fn schema_admits_null_by_type(schema: &Map<String, Value>) -> bool {
+    match schema.get("type") {
+        Some(Value::String(name)) => name == "null",
+        Some(Value::Array(names)) => names.iter().any(|name| name.as_str() == Some("null")),
+        _ => false,
+    }
+}
+
+/// Whether a merged side provably excludes null: a concrete type (or type
+/// array) with no null member and no `nullable: true` escape. An absent
+/// `type` proves nothing either way.
+fn schema_provably_excludes_null(schema: &Map<String, Value>) -> bool {
+    if schema.get("nullable") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    match schema.get("type") {
+        Some(Value::String(name)) => name != "null",
+        Some(Value::Array(names)) => {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| name.as_str().is_some_and(|name| name != "null"))
+        }
+        _ => false,
+    }
+}
+
+/// Narrow enum/const instance data to the intersected type. A `type` that
+/// the intersection produced (for example `number` ∩ `integer` → `integer`)
+/// must also constrain the surviving members: keeping a fractional enum
+/// value beside an `integer` type yields a schema MFJS's value-type check
+/// rejects even though the exact intersection is representable (review
+/// 4689524156). An instance-data member the final type can never admit is
+/// removed, under the schema's own integer ruling
+/// ([`instance_data_is_type`]) so an integral f64 spelling such as `3.0`
+/// survives the narrowing it would fail only under raw serde integrality.
+/// Returns `false` when nothing survives — an emptied enum, or a
+/// const incompatible with the final type — meaning no instance satisfies
+/// the intersection and the merge must be declined.
+fn narrow_instance_data_to_intersected_type(merged: &mut Map<String, Value>) -> bool {
+    let Some(final_type) = merged
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return true;
+    };
+    if let Some(values) = merged.get("enum").and_then(Value::as_array).cloned() {
+        let narrowed: Vec<Value> = values
+            .into_iter()
+            .filter(|value| instance_data_is_type(value, &final_type))
+            .collect();
+        if narrowed.is_empty() {
+            return false;
+        }
+        merged.insert("enum".into(), Value::Array(narrowed));
+    }
+    if let Some(constant) = merged.get("const") {
+        let constant = constant.clone();
+        if !instance_data_is_type(&constant, &final_type) {
+            return false;
+        }
+    }
+    // A `default` the merged schema can never admit is a stranded hint:
+    // the wire schema rejects exactly the value the model is steered
+    // toward. Drop it like the incompatible enum members — the admitted
+    // set is unchanged (annotations do not constrain), and the shipped
+    // form stays self-consistent (round-16 review). The membership check
+    // is three-valued: `schema_value_equal`'s unknown-as-different
+    // fallback would drop a usable default on a representation mismatch
+    // (`1` beside `enum:[1.0]` — JSON-equal, serde-distinct), so only a
+    // PROVEN universal exclusion drops the hint and an undecidable
+    // comparison keeps it (round-17 review).
+    if let Some(default) = merged.get("default").cloned() {
+        let type_admits = instance_data_is_type(&default, &final_type);
+        let enum_excludes = merged
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|values| {
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| schema_value_comparison(value, &default) == Some(false))
+            })
+            .unwrap_or(false);
+        if !type_admits || enum_excludes {
+            merged.remove("default");
+        }
+    }
+    true
+}
+
+fn schema_property_names(schema: &Map<String, Value>) -> Option<std::collections::BTreeSet<&str>> {
+    match schema.get("properties") {
+        None => Some(std::collections::BTreeSet::new()),
+        Some(Value::Object(properties)) => Some(properties.keys().map(String::as_str).collect()),
+        Some(_) => None,
+    }
+}
+
+fn additional_properties_constrains(schema: &Map<String, Value>) -> bool {
+    match schema.get("additionalProperties") {
+        None | Some(Value::Bool(true)) => false,
+        Some(Value::Object(schema)) if schema.is_empty() => false,
+        Some(_) => true,
+    }
+}
+
+fn intersect_schema_types<'a>(outer: &'a str, inner: &'a str) -> Option<&'a str> {
+    if outer == inner || (outer == "integer" && inner == "number") {
+        Some(outer)
+    } else if outer == "number" && inner == "integer" {
+        Some(inner)
+    } else {
+        None
     }
 }
 
@@ -2004,44 +2875,54 @@ fn prune_dangling_required(
         .and_then(|v| v.as_object())
         .map(|props| props.keys().cloned().collect())
         .unwrap_or_default();
-    let known_keys: &[String] = if obj.contains_key("properties") && declared_local {
-        &local_keys
-    } else {
-        enclosing_properties
-    };
+    // Set membership keeps the required prune linear in the schema size on
+    // the shared (uncapped-by-bytes) registry lane instead of an
+    // O(required × properties) scan per node (round-5 review).
+    let known_keys: std::collections::HashSet<&str> =
+        if obj.contains_key("properties") && declared_local {
+            local_keys.iter().map(String::as_str).collect()
+        } else {
+            enclosing_properties.iter().map(String::as_str).collect()
+        };
     let Some(required) = obj.get_mut("required").and_then(|v| v.as_array_mut()) else {
         return;
     };
-    required.retain(|entry| {
-        entry
-            .as_str()
-            .is_some_and(|k| known_keys.iter().any(|known| known == k))
-    });
+    required.retain(|entry| entry.as_str().is_some_and(|k| known_keys.contains(k)));
     if required.is_empty() {
         obj.remove("required");
     }
 }
 
-/// Collapse `{"oneOf": [X]}` → X, same for `allOf`.
-///
-/// Single-element unions are semantically equivalent to the element itself;
-/// DeepSeek's strict validator doesn't always flatten them.
+/// Collapse a single-branch composition only when the branch and every
+/// sibling can be represented by their exact intersection.
 fn collapse_single_element_unions(schema: &mut Value) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
     for key in ["oneOf", "allOf", "anyOf"] {
+        if obj.contains_key("default") {
+            continue;
+        }
         let single = match obj.get(key).and_then(|v| v.as_array()) {
             Some(arr) if arr.len() == 1 => arr[0].clone(),
             _ => continue,
         };
-        obj.remove(key);
-        if let Value::Object(inner) = single {
-            for (k, v) in inner {
-                if !obj.contains_key(&k) {
-                    obj.insert(k, v);
-                }
-            }
+        let Some(inner) = single.as_object() else {
+            continue;
+        };
+        let mut outer = obj.clone();
+        outer.remove(key);
+        // An outer with no remaining keywords contributes nothing, so the
+        // exact intersection is the branch itself — the property-set guard
+        // below has nothing to protect (a root `anyOf:[object]` must
+        // collapse onto its branch rather than be dropped as root
+        // composition, review 4689524141).
+        if outer.is_empty() {
+            *obj = inner.clone();
+            continue;
+        }
+        if let Some(merged) = merge_schema_intersection(outer, inner) {
+            *obj = merged;
         }
     }
 }
@@ -2051,13 +2932,15 @@ fn enforce_strict_subset(schema: &mut Value) {
         strip_unsupported_strict_keywords(obj);
         if is_object_schema(obj) {
             let originally_required = required_names(obj);
+            // Set membership keeps the strict-subset pass linear instead of
+            // an O(properties × required) scan per node (round-5 review).
+            let required_set: std::collections::HashSet<&str> =
+                originally_required.iter().map(String::as_str).collect();
             let properties = ensure_properties_object(obj);
             let mut property_names: Vec<String> = properties.keys().cloned().collect();
             property_names.sort();
             for property_name in &property_names {
-                if !originally_required
-                    .iter()
-                    .any(|required| required == property_name)
+                if !required_set.contains(property_name.as_str())
                     && let Some(property_schema) = properties.get_mut(property_name)
                 {
                     mark_nullable(property_schema);
@@ -2070,8 +2953,41 @@ fn enforce_strict_subset(schema: &mut Value) {
             obj.insert("additionalProperties".into(), Value::Bool(false));
         }
 
-        for value in obj.values_mut() {
-            enforce_strict_subset(value);
+        for (key, value) in obj.iter_mut() {
+            match key.as_str() {
+                // Instance data, not schema: the payload is a literal JSON
+                // value the tool can receive and must reach the wire
+                // byte-for-byte (see `sanitize_in_instance`). `examples`
+                // joins the arm: a schema-shaped example (`[{"properties":
+                // {"kind": {}}}]`) used to gain the strict subset inside the
+                // example payload — a `required` list and
+                // `additionalProperties: false` injected into instance data
+                // (round-13 review).
+                "default" | "enum" | "const" | "examples" => {}
+                // A name→schema map: the keys route names and are never
+                // keywords, so a property literally named `default` is a real
+                // schema that must receive the strict subset (required,
+                // additionalProperties:false) — the key-based skip used to
+                // exempt it while the tool shipped `strict: true` (round-10
+                // review). Walk each VALUE as a schema node, matching
+                // `sanitize_in_instance`. `dependencies` joins the arm: an
+                // object-form draft-07 entry is keyed by a property name, and
+                // the key-based skip used to leave its schema without the
+                // subset while the tool shipped `strict: true` (base walked
+                // values generically and gave it the subset). Array-form
+                // values are property-NAME lists; walking them is a no-op.
+                "properties" | "patternProperties" | "$defs" | "definitions"
+                | "dependentSchemas" | "dependencies" => {
+                    if let Some(name_map) = value.as_object_mut() {
+                        for (_name, prop_schema) in name_map.iter_mut() {
+                            enforce_strict_subset(prop_schema);
+                        }
+                    } else {
+                        enforce_strict_subset(value);
+                    }
+                }
+                _ => enforce_strict_subset(value),
+            }
         }
     } else if let Some(arr) = schema.as_array_mut() {
         for value in arr {
@@ -2154,6 +3070,33 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
     }
 }
 
+/// Apply only the ROOT-level composition strip a provider requires, without
+/// recursing. Used on the over-depth path, where the recursive cleanup
+/// cannot run: shipping a root composition the endpoint rejects fails the
+/// WHOLE request, so an over-deep tool used to be the one shape that turned
+/// a per-tool problem into a request-fatal one while the returned note still
+/// claimed the keyword "was removed".
+///
+/// `merge_root_composition_properties` is shallow — it reads the root arms'
+/// own `properties` maps and clones those entries — so it is safe at any
+/// depth. Returns whether anything was stripped.
+fn strip_root_composition_shallow(schema: &mut Value) -> bool {
+    let Some(obj) = schema.as_object_mut() else {
+        return false;
+    };
+    if !["oneOf", "anyOf", "allOf"]
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return false;
+    }
+    merge_root_composition_properties(obj);
+    obj.remove("oneOf");
+    obj.remove("anyOf");
+    obj.remove("allOf");
+    true
+}
+
 fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> {
     // Aggregate the required-group note for EVERY root composition keyword,
     // in the recorded keyword order: this pass strips all three keywords
@@ -2226,6 +3169,20 @@ fn alternative_admits_omission(item: &Value) -> bool {
     let Some(obj) = item.as_object() else {
         return item == &Value::Bool(true);
     };
+    // Omission-admission is only provable for the plain typed/required-less
+    // shapes below. A typeless branch carrying its own composition or pin
+    // (`not:{}`, `enum:[…]`, `const:…`, a nested `anyOf`) may admit nothing
+    // at all — `{"oneOf":[{"required":["x"]},{"not":{}}]}` must keep the
+    // strong "must be provided" wording, not the weaker "may be" (round-16
+    // review).
+    if obj.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "not" | "enum" | "const" | "anyOf" | "oneOf" | "allOf" | "if"
+        )
+    }) {
+        return false;
+    }
     obj.get("type").is_none_or(|declared| declared == "object")
         && obj
             .get("required")
@@ -2233,20 +3190,10 @@ fn alternative_admits_omission(item: &Value) -> bool {
             .is_none_or(|required| required.is_empty())
 }
 
-/// Strip `dependentSchemas` / `dependentRequired` from every node.
-///
-/// MFJS validates each node against a closed keyword allow-list, so a schema
-/// carrying either keyword is refused outright — and that refusal reaches
-/// `sanitize_moonshot_chat_tools`, which fails the whole request build, so one
-/// composed schema would break *every* tool-bearing Moonshot turn rather than
-/// degrade its own tool.
-///
-/// Status note (2026-11-04): that whole-request failure mode no longer
-/// exists — the request builder degrades per tool (drop + projection
-/// warning). These two conditional keywords remain outside
-/// the MFJS supported keyword set (the walle MFJS specification has no
-/// conditional keywords), so the strip stays the semantics-preserving way to keep such a
-/// tool shippable.
+/// Strip `dependentSchemas` / `dependentRequired` for the compatibility
+/// providers whose existing contract explicitly permits that relaxation.
+/// Moonshot does not call this helper: conditional requirements are real
+/// constraints and its strict pipeline rejects them instead.
 fn drop_dependent_keywords(schema: &mut Value) -> Option<String> {
     strip_dependent_keywords(schema).then(|| {
         "This provider cannot express conditional requirements from the original schema. \
@@ -2268,8 +3215,39 @@ fn strip_dependent_keywords(schema: &mut Value) -> bool {
         Value::Object(obj) => {
             let mut dropped = obj.remove("dependentRequired").is_some();
             dropped |= obj.remove("dependentSchemas").is_some();
-            for value in obj.values_mut() {
-                dropped |= strip_dependent_keywords(value);
+            for (key, value) in obj.iter_mut() {
+                match key.as_str() {
+                    // Instance data, not schema (see `sanitize_in_instance`).
+                    // `examples` joins the arm: a dependent keyword inside an
+                    // example used to be deleted and emit the provider's
+                    // conditional-requirements note for a schema that never
+                    // had one (round-13 review).
+                    "default" | "enum" | "const" | "examples" => {}
+                    // A name→schema map: walk each VALUE as a schema node so
+                    // a dependent keyword under a property literally named
+                    // `default` is still stripped, and a property named
+                    // `dependentRequired`/`dependentSchemas` is treated as a
+                    // field name instead of being deleted from the map
+                    // (round-10 review). `dependencies` joins the arm: its
+                    // draft-07 entries are keyed by property names, and the
+                    // generic walk used to treat the MAP itself as a schema
+                    // node — deleting an entry literally named
+                    // `dependentSchemas` whole (a property name, not the
+                    // keyword) while missing the nested strip under entries
+                    // keyed `default`/`enum`/`const`/`examples`. Array-form
+                    // values are property-NAME lists and strip nothing.
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependencies" => {
+                        if let Some(name_map) = value.as_object_mut() {
+                            for (_name, prop_schema) in name_map.iter_mut() {
+                                dropped |= strip_dependent_keywords(prop_schema);
+                            }
+                        } else {
+                            dropped |= strip_dependent_keywords(value);
+                        }
+                    }
+                    _ => dropped |= strip_dependent_keywords(value),
+                }
             }
             dropped
         }
@@ -2361,7 +3339,10 @@ mod tests {
         // Multi-typed anyOf should collapse to single element after
         // recursive walk — but here neither is null so the collapse
         // doesn't trigger. The anyOf array itself remains.
-        assert!(schema.get("anyOf").is_some());
+        assert_eq!(
+            schema["anyOf"], original["anyOf"],
+            "the surviving union is carried verbatim, not just present"
+        );
     }
 
     #[test]
@@ -2807,51 +3788,563 @@ mod tests {
     }
 
     #[test]
-    fn empty_property_map_merged_from_a_nullable_arm_is_a_declared_scope() {
-        // Provenance is captured after the nullable-union collapse: an arm
-        // carrying an explicitly EMPTY properties map merges that map into
-        // the scope, and it reads as a declaration — strictly local, like
-        // any directly declared empty map — not as a synthetic map to
-        // inherit through (review 5897819279). The untyped sibling branch
-        // at the same instance shows the inherited reading still applies
-        // when nothing was declared.
+    fn nullable_union_with_same_instance_composition_sibling_does_not_collapse() {
         let mut schema = json!({
-            "type": "object",
-            "properties": {
-                "a": {"type": "string"},
-                "b": {"type": "string"}
-            },
+            "anyOf": [
+                {"type": "object", "properties": {}},
+                {"type": "null"}
+            ],
             "oneOf": [
-                {
-                    "anyOf": [
-                        {"type": "object", "properties": {}},
-                        {"type": "null"}
-                    ],
-                    "oneOf": [
-                        {"required": ["a"]},
-                        {"type": "string"}
-                    ]
-                },
-                {
-                    "oneOf": [
-                        {"required": ["a"]},
-                        {"type": "string"}
-                    ]
-                },
+                {"required": ["a"]},
                 {"type": "string"}
             ]
         });
+
+        sanitize(&mut schema);
+
+        assert!(schema["anyOf"].is_array());
+        assert!(schema.get("nullable").is_none());
+    }
+
+    #[test]
+    fn nullable_parent_type_and_non_null_siblings_keep_and_semantics() {
+        let mut schema = json!({
+            "type": "string",
+            "minLength": 2,
+            "anyOf": [
+                {"type": "string", "maxLength": 4},
+                {"type": "null"}
+            ]
+        });
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema["type"], "string");
+        assert_eq!(schema["minLength"], 2);
+        assert_eq!(schema["maxLength"], 4);
+        assert!(schema.get("nullable").is_none());
+        assert!(schema.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn single_branch_union_intersects_conflicting_enum_siblings() {
+        let mut schema = json!({
+            "type": "string",
+            "enum": ["a", "b"],
+            "anyOf": [{"type": "string", "enum": ["b", "c"], "minLength": 1}]
+        });
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema["enum"], json!(["b"]));
+        assert_eq!(schema["minLength"], 1);
+        assert!(schema.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn numeric_type_intersection_narrows_enum_members_to_the_result_type() {
+        // Review 4689524156: `number` ∩ `integer` is `integer`, so the
+        // surviving enum must drop fractional members instead of shipping a
+        // schema the MFJS value-type check rejects wholesale.
+        let mut schema = json!({
+            "type": "number",
+            "enum": [0.5, 1, 2],
+            "anyOf": [{"type": "integer"}]
+        });
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema["type"], "integer");
+        assert_eq!(schema["enum"], json!([1, 2]));
+        assert!(schema.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn numeric_type_intersection_declines_when_no_enum_member_survives() {
+        let mut schema = json!({
+            "type": "number",
+            "enum": [0.5],
+            "anyOf": [{"type": "integer"}]
+        });
+        let original = schema.clone();
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema, original, "an unsatisfiable intersection declines");
+    }
+
+    #[test]
+    fn type_narrowing_preserves_integral_float_enum_members() {
+        // Round-4 review: the narrowing test must agree with the module's own
+        // MFJS integer ruling (`mfjs_integer_value`), under which an f64
+        // spelling with a zero fractional part IS an integral value. Raw
+        // serde integrality used to drop `3.0` and silently shrink the
+        // admitted contract to `[4]`, while a fractional member still goes.
+        let mut schema = json!({
+            "type": "number",
+            "enum": [3.0, 4, 0.5],
+            "anyOf": [{"type": "integer"}]
+        });
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema["type"], "integer");
+        assert_eq!(schema["enum"], json!([3.0, 4]));
+        assert!(schema.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn type_narrowing_preserves_an_integral_float_const() {
+        let mut schema = json!({
+            "type": "number",
+            "const": 3.0,
+            "anyOf": [{"type": "integer"}]
+        });
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema["type"], "integer");
+        assert_eq!(schema["const"], json!(3.0));
+        assert!(schema.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn type_narrowing_follows_the_safe_integer_window_exactly() {
+        // The narrowing ruling must stay aligned with `mfjs_integer_value`:
+        // a negative f64 at the -(2^53-1) floor is an admitted integral
+        // value, while a u64-spelled value one past the window fails the
+        // same ruling the MFJS enum check applies and is dropped instead of
+        // shipping a schema validation rejects wholesale.
+        let mut schema = json!({
+            "type": "number",
+            "enum": [-9_007_199_254_740_991.0, 9_007_199_254_740_993u64, 0.5],
+            "anyOf": [{"type": "integer"}]
+        });
+
+        sanitize(&mut schema);
+
+        assert_eq!(schema["type"], "integer");
+        assert_eq!(schema["enum"], json!([-9_007_199_254_740_991.0]));
+    }
+
+    #[test]
+    fn merge_declines_unknown_large_number_equality_without_deleting_enum_values() {
+        let integer = json!(9_007_199_254_740_994_i64);
+        let float = json!(9_007_199_254_740_994.0);
+        assert_eq!(
+            schema_number_equal(integer.as_number().unwrap(), float.as_number().unwrap()),
+            None
+        );
+        assert_eq!(
+            schema_value_comparison(&json!([integer.clone()]), &json!([float.clone()])),
+            None
+        );
+
+        let mut schema = json!({
+            "type": "number",
+            "enum": [integer, 1],
+            "anyOf": [{
+                "type": "number",
+                "enum": [float, 1.0]
+            }]
+        });
+        let original = schema.clone();
+
+        sanitize(&mut schema);
+
+        assert_eq!(
+            schema, original,
+            "unknown numeric equality must preserve the union and every enum literal"
+        );
+    }
+
+    #[test]
+    fn required_merge_unions_deduplicated_names_in_order() {
+        let merge = |outer: Value, inner: Value| {
+            merge_schema_intersection(
+                outer.as_object().cloned().unwrap(),
+                &inner.as_object().cloned().unwrap(),
+            )
+        };
+        let merged = merge(
+            json!({"type": "object", "required": ["b", "a"]}),
+            json!({"type": "object", "required": ["a", "c", "a"]}),
+        )
+        .expect("a required-vs-required merge is an exact intersection");
+
+        assert_eq!(
+            merged.get("required"),
+            Some(&json!(["b", "a", "c"])),
+            "outer order stands, unseen inner names append in order"
+        );
+    }
+
+    #[test]
+    fn required_merge_completes_fifty_thousand_names_under_the_cap() {
+        // Round-4 review: the `required` arm's bare `contains` scan was
+        // O(|outer| × |inner|) string compares with no work accounting —
+        // ≈1.25e9 compares on this shape, uncapped on the shared registry
+        // lane. With the set-backed scan and the per-name charge the merge
+        // completes into the exact union.
+        let inner_names: Vec<Value> = (0..50_000)
+            .map(|index| Value::String(format!("private-field-{index}")))
+            .collect();
+        let merged = merge_schema_intersection(
+            json!({"type": "object", "required": ["private-field-anchor"]})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            &json!({"type": "object", "required": inner_names})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+        .expect("50_000 charged name comparisons sit under the cap");
+
+        let required = merged.get("required").and_then(Value::as_array).unwrap();
+        assert_eq!(required.len(), 50_001);
+        assert_eq!(required[0], json!("private-field-anchor"));
+    }
+
+    #[test]
+    fn required_merge_declines_when_charged_work_exceeds_the_cap() {
+        // The band pin for the required arm's work ceiling, mirroring the
+        // enum-merge band pattern: 100_001 charged inner names — one past
+        // MFJS_MAX_MERGE_WORK — must decline the merge (returning `None`
+        // preserves the original composition, the merge's fail-closed
+        // contract), and loosening the cap would complete this merge and
+        // flip the assertion.
+        let inner_names: Vec<Value> = (0..100_001)
+            .map(|index| Value::String(format!("private-field-{index}")))
+            .collect();
+        let merged = merge_schema_intersection(
+            json!({"type": "object", "required": ["private-field-anchor"]})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            &json!({"type": "object", "required": inner_names})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+
+        assert!(
+            merged.is_none(),
+            "over-cap required merge work must decline instead of scanning"
+        );
+    }
+
+    #[test]
+    fn merge_declines_rather_than_placing_a_ref_beside_constraining_keywords() {
+        // Round-4 review: merging a `$ref` with a constraining keyword would
+        // manufacture a schema the MFJS ref-sibling whitelist rejects (a
+        // misleading `InvalidReference` for a resolvable reference). The
+        // merge declines so the original union form survives; annotations
+        // beside the reference stay mergeable.
+        let merged = merge_schema_intersection(
+            json!({"type": "object"}).as_object().cloned().unwrap(),
+            &json!({"$ref": "#/$defs/A"}).as_object().cloned().unwrap(),
+        );
+        assert!(merged.is_none(), "type beside $ref is not mergeable");
+
+        let annotated = merge_schema_intersection(
+            json!({"description": "payload"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            &json!({"$ref": "#/$defs/A"}).as_object().cloned().unwrap(),
+        )
+        .expect("an annotation beside a $ref is the whitelist's own allowance");
+        assert_eq!(annotated.get("$ref"), Some(&json!("#/$defs/A")));
+        assert_eq!(annotated.get("description"), Some(&json!("payload")));
+    }
+
+    #[test]
+    fn property_union_does_not_widen_constraining_additional_properties() {
+        for (outer_closed, inner_closed) in [(true, false), (false, true)] {
+            let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "payload": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                        "anyOf": [{
+                            "type": "object",
+                            "properties": {"b": {"type": "string"}}
+                        }]
+                    }
+                }
+            });
+            if outer_closed {
+                schema["properties"]["payload"]["additionalProperties"] = json!(false);
+            }
+            if inner_closed {
+                schema["properties"]["payload"]["anyOf"][0]["additionalProperties"] = json!(false);
+            }
+
+            sanitize(&mut schema);
+
+            let payload = &schema["properties"]["payload"];
+            assert!(payload["anyOf"].is_array(), "unsafe merge must be declined");
+            assert!(payload["properties"].get("b").is_none());
+        }
+    }
+
+    #[test]
+    fn default_literals_are_instance_data_in_every_shared_walk() {
+        let literal = json!({
+            "required": ["x"],
+            "oneOf": [{}, {}],
+            "dependentRequired": {"x": ["y"]},
+            "properties": {"x": {"type": "string"}}
+        });
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"value": {"type": "object"}},
+            "default": literal.clone()
+        });
+
+        sanitize(&mut schema);
+        sanitize_for_strict(&mut schema);
+
+        assert_eq!(schema["default"], literal);
+        assert_eq!(drop_dependent_keywords(&mut schema), None);
+        assert_eq!(oneof_semantic_defect(&schema), None);
+        assert!(!has_strict_incompatible_composition(&schema, true));
+    }
+
+    #[test]
+    fn examples_payloads_are_instance_data_in_every_shared_walk() {
+        // Round-13 review: `examples` is the same annotation category as
+        // `default` (`strip_annotation_keywords` already classifies it as
+        // one), but the four shared walks still funneled its payloads
+        // through the schema arm: an example carrying a literal `required`
+        // key had that key deleted from the example, a `properties`-shaped
+        // example gained the strict subset inside the payload, a
+        // `dependentRequired` key inside an example was deleted AND emitted
+        // the provider's conditional-requirements note, and a `oneOf`-shaped
+        // example marked the tool strict-ineligible. The example carries a
+        // DANGLING required name (`ghost` is not among its own properties):
+        // walked as a schema, the instance-walk prunes exactly such a
+        // dangling entry, so the byte-for-byte assertion below has teeth
+        // against the misdispatch (a fully self-consistent example would
+        // survive the misdispatch unpruned).
+        let example = json!({
+            "type": "object",
+            "required": ["x", "ghost"],
+            "properties": {"x": {"type": "string"}},
+            "dependentRequired": {"x": ["y"]},
+            "oneOf": [{}, {}]
+        });
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"value": {"type": "object"}},
+            "examples": [example.clone()]
+        });
+
         sanitize(&mut schema);
         assert_eq!(
-            schema["oneOf"][0]["oneOf"],
-            json!([{}, {"type": "string"}]),
-            "the merged explicit empty map is a declared scope: required prunes locally: {schema}"
+            schema["examples"],
+            json!([example]),
+            "the shared walk \
+            must leave the example payload byte-for-byte"
         );
+
+        // The strict-subset walk: the example gains no `required` expansion
+        // and no `additionalProperties: false` inside the payload, and the
+        // tool stays strict-eligible (a `oneOf` key inside the example is
+        // instance data, not a schema-level composition).
+        let mut strict_schema = json!({
+            "type": "object",
+            "properties": {"value": {"type": "object", "examples": [example]}}
+        });
+        enforce_strict_subset(&mut strict_schema);
         assert_eq!(
-            schema["oneOf"][1]["oneOf"],
-            json!([{"required": ["a"]}, {"type": "string"}]),
-            "the undeclared sibling branch inherits the ancestor names: {schema}"
+            strict_schema["properties"]["value"]["examples"],
+            json!([example]),
+            "the strict-subset walk must leave the example payload verbatim"
         );
+
+        // The dependent-keyword strip: no note may be produced for a
+        // keyword that only exists inside an example payload.
+        let mut strip_schema = json!({
+            "type": "object",
+            "examples": [example]
+        });
+        assert_eq!(
+            drop_dependent_keywords(&mut strip_schema),
+            None,
+            "a dependent keyword inside an example payload is instance data, \
+             not a schema-level dependency"
+        );
+
+        // The composition gate: the example must not flip eligibility.
+        let mut gate_schema = json!({
+            "type": "object",
+            "properties": {"value": {"examples": [example]}}
+        });
+        assert!(
+            !has_strict_incompatible_composition(&gate_schema, true),
+            "an example shaped like a composition is instance data, not a \
+             schema-level composition"
+        );
+        sanitize_for_strict(&mut gate_schema);
+        assert_eq!(
+            gate_schema["properties"]["value"]["examples"],
+            json!([example])
+        );
+    }
+
+    #[test]
+    fn deep_instance_data_no_longer_disables_any_lane() {
+        // The structural-depth guard counts SCHEMA structure only: instance
+        // data (`default` payloads) is never walked as a schema by any lane,
+        // so a deep payload must not disable normalization for an otherwise
+        // shallow schema (round-14 review). The guard's fail-closed teeth on
+        // genuinely deep structure live in
+        // `overdepth_guard_bites_on_content_the_walks_actually_visit`.
+        let mut literal = json!("leaf");
+        for _ in 0..=MFJS_MAX_STRUCTURAL_DEPTH {
+            literal = json!({"nested": literal});
+        }
+        let plain = json!({"type": "object", "default": literal});
+
+        let mut generic = plain.clone();
+        sanitize(&mut generic);
+        assert_eq!(
+            generic,
+            json!({"type": "object", "default": literal, "properties": {}}),
+            "the registry lane normalizes again: bare-object injection ran",
+        );
+
+        let mut strict = plain.clone();
+        sanitize_for_strict(&mut strict);
+        assert_eq!(
+            strict,
+            json!({"type": "object", "default": literal, "properties": {},
+                "required": [], "additionalProperties": false}),
+            "the strict lane applied the strict subset again",
+        );
+        assert!(strict_schema_supported(&plain));
+        let mut tools = vec![test_tool("deep", plain.clone())];
+        tools[0].strict = Some(true);
+        assert!(prepare_tools_for_strict_mode(&mut tools));
+        assert_eq!(
+            tools[0].strict,
+            Some(true),
+            "the tool stays strict-eligible"
+        );
+
+        let mut responses = plain.clone();
+        assert_eq!(sanitize_for_responses(&mut responses), None);
+        assert_eq!(
+            responses,
+            json!({"type": "object", "default": literal, "properties": {}})
+        );
+        let mut xai = plain.clone();
+        assert_eq!(sanitize_for_xai_parameters(&mut xai), None);
+        assert_eq!(
+            xai,
+            json!({"type": "object", "default": literal, "properties": {}})
+        );
+        let mut anthropic = plain.clone();
+        assert_eq!(sanitize_for_anthropic_messages(&mut anthropic), None);
+        assert_eq!(
+            anthropic,
+            json!({"type": "object", "default": literal, "properties": {}})
+        );
+
+        // The kimi walk never interprets instance data: the node ships with
+        // its payload verbatim, on the direct entry point and the wrapper.
+        let mut kimi = plain.clone();
+        sanitize_for_kimi(&mut kimi).expect("the kimi walk accepts a schema whose payload is deep");
+        assert_eq!(kimi, plain);
+        let mut wrapper = plain.clone();
+        sanitize_for_kimi_parameters(&mut wrapper)
+            .expect("the wrapper budget no longer trips on instance-data depth");
+        assert_eq!(
+            wrapper,
+            json!({"type": "object", "default": literal, "properties": {}}),
+        );
+
+        let composed = json!({
+            "default": literal,
+            "oneOf": [
+                {"required": ["patch"]},
+                {"required": ["replace"]}
+            ]
+        });
+        let expected =
+            "Exactly one of these parameter groups must be provided: `patch` | `replace`."
+                .to_string();
+        let mut responses = composed.clone();
+        assert_eq!(
+            sanitize_for_responses(&mut responses).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(responses["default"], literal);
+        assert!(responses.get("oneOf").is_none());
+        assert_eq!(responses["type"], "object");
+        let mut xai = composed.clone();
+        assert_eq!(
+            sanitize_for_xai_parameters(&mut xai).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(xai["default"], literal);
+        assert!(xai.get("oneOf").is_none());
+        let mut anthropic = composed.clone();
+        sanitize_for_anthropic_messages(&mut anthropic);
+        assert_eq!(anthropic["default"], literal);
+        assert!(anthropic.get("oneOf").is_none());
+        assert_eq!(anthropic["type"], "object");
+    }
+
+    #[test]
+    fn overdepth_guard_bites_on_content_the_walks_actually_visit() {
+        // Round-9 review P2-8: the pointer-table fixture above nests its
+        // deep content under `default`, which no walk visits, so removing
+        // the depth guard left it green. This fixture puts the depth on the
+        // visited path (`anyOf` arms) and ends in a node each walk rewrites.
+        // The legal-depth control proves the walks really do rewrite it, so
+        // "unchanged" for the over-depth twin can only mean the guard fired.
+        let chain = |levels: usize| {
+            let mut node = json!({
+                "type": "string",
+                "anyOf": [{"type": "string"}, {"type": "integer"}]
+            });
+            for _ in 0..levels {
+                node = json!({"anyOf": [node]});
+            }
+            node
+        };
+        for (name, entry) in [
+            ("generic", sanitize as fn(&mut Value)),
+            ("strict", sanitize_for_strict as fn(&mut Value)),
+        ] {
+            let mut control = chain(8);
+            entry(&mut control);
+            assert_ne!(
+                control,
+                chain(8),
+                "{name}: the control shape must be rewritten when visited"
+            );
+            let mut over = chain(MFJS_MAX_STRUCTURAL_DEPTH + 1);
+            assert!(!schema_within_structural_depth_limit(&over));
+            let before = over.clone();
+            entry(&mut over);
+            assert_eq!(over, before, "{name}: overdepth input stays unchanged");
+        }
+        let mut control = chain(8);
+        sanitize_for_kimi(&mut control).expect("legal depth sanitizes");
+        assert_ne!(
+            control,
+            chain(8),
+            "kimi: the control shape must be rewritten when visited"
+        );
+        let mut over = chain(MFJS_MAX_STRUCTURAL_DEPTH + 1);
+        let before = over.clone();
+        sanitize_for_kimi(&mut over).expect("overdepth input takes the guard's silent Ok path");
+        assert_eq!(over, before, "kimi: overdepth input stays unchanged");
     }
 
     #[test]
@@ -3287,7 +4780,9 @@ mod tests {
                 {"required": ["patch"]},
                 {"required": ["replace"]},
                 {"required": ["changes"]}
-            ]
+            ],
+            "enum": ["a", "b"],
+            "not": {"type": "number"}
         });
 
         let note = sanitize_for_responses(&mut schema);
@@ -3296,6 +4791,10 @@ mod tests {
         assert!(schema.get("oneOf").is_none());
         assert!(schema.get("anyOf").is_none());
         assert!(schema.get("allOf").is_none());
+        // The root enum/not removals are load-bearing: the fixture carries
+        // both keys, so a deleted `obj.remove("enum")`/`obj.remove("not")`
+        // flips these asserts (the fixtures before round 17 carried
+        // neither, leaving the removals dead-pinned).
         assert!(schema.get("enum").is_none());
         assert!(schema.get("not").is_none());
         assert!(schema["properties"].get("patch").is_some());
@@ -5289,6 +6788,69 @@ mod tests {
         );
     }
 
+    // Round 18 (fresh r10 review): both branches declare BOTH fields and
+    // only `required` differs — the shared-group signature normalizes
+    // equal (each branch pulls the root-undeclared field in), so the
+    // group key alone must tell the branches apart. The length-prefixed
+    // encoding keyed ["a"] and ["b"] alike ("1\\u{1}"): the exactly-one
+    // union read as one shared group and flattened, letting an object
+    // carrying BOTH fields — which exactly-one must reject — onto the
+    // wire. The key is the ordered-name vector itself now: same-length
+    // different names key apart, the pairwise admission arm's group
+    // discrimination proves the pair (a root-valid instance can omit
+    // the right branch's name), and the genuine exactly-one union ships
+    // verbatim.
+    #[test]
+    fn r2_same_length_different_required_names_key_apart() {
+        let same_length = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "required": ["a"]
+                },
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "required": ["b"]
+                }
+            ]
+        });
+        assert_eq!(
+            oneof_semantic_defect(&same_length),
+            None,
+            "same-length different required names key different groups — the exactly-one union must not flatten"
+        );
+    }
+
+    // The round-16 witness under the vector key: a separator-bearing
+    // name and a two-name group are different vectors outright — the
+    // collision the length-prefix encoded around is structurally gone,
+    // and the pair stays discriminated (each branch names a different
+    // required set).
+    #[test]
+    fn r2_separator_bearing_names_key_apart_from_multi_name_groups() {
+        let separators = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"a\u{1}b": {"type": "string"}},
+                    "required": ["a\u{1}b"]
+                },
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "required": ["a", "b"]
+                }
+            ]
+        });
+        assert_eq!(
+            oneof_semantic_defect(&separators),
+            None,
+            "a separator-bearing name and a two-name group are different vectors — the union stays discriminated"
+        );
+    }
+
     #[test]
     fn xai_sanitize_registry_path_flattens_minproperties_floored_cross_required_union() {
         // Reviews 5808313704 and 5811366579: the registry's preprocessing
@@ -6519,9 +8081,9 @@ mod tests {
         // equality outside the ±2^53 window, but the compound fall-through
         // negated recursive equality into a proof of disjointness. Wrapping
         // the same mathematically-equal pins in arrays
-        // (`[9007199254740994]` vs `[9007199254740994.0]`) therefore
+        // (`[9007199254740994i64]` vs `[9007199254740994.0]`) therefore
         // "proved" a discriminator between branches the rehearsal leaves
-        // equivalent: the original `{"tag":[9007199254740994],"a":"x"}`
+        // equivalent: the original `{"tag":[9007199254740994i64],"a":"x"}`
         // matches only the first branch, while every root-valid instance
         // matches both (dependencies dropped) or neither (scalar pins
         // differ) — the shipped oneOf accepts nothing. Compound disjointness
@@ -7041,73 +8603,404 @@ mod tests {
     }
 }
 
-/// Normalize a tool's function schema for Kimi / Moonshot API compatibility.
-///
-/// Kimi's API enforces stricter JSON Schema validation: when a schema uses
-/// `anyOf` / `oneOf`, the `type` field must be placed inside each item rather
-/// than on the parent object.  This function walks the schema root and any
-/// nested objects, pushing `"type": "object"` down into `anyOf` / `oneOf`
-/// items when present.
-///
-/// Invariant: only mutates objects that carry a top-level `type` + an
-/// `anyOf` or `oneOf` array — pure schemas without conditional alternatives
-/// are left untouched.
-pub fn sanitize_for_kimi(schema: &mut serde_json::Value) {
+/// Intersect a parent `type` with every nested `anyOf` branch. Branches with
+/// a provably disjoint type are removed; an untyped `$ref` branch ships
+/// verbatim only when its resolved target carries the parent type exactly —
+/// any other `$ref` (unresolvable, strictly broader than the intersection,
+/// or without a plain-string target type) aborts the whole node so
+/// validation rejects the retained `type` + `anyOf` pair instead of a
+/// branch whose parent constraint lost its wire carrier — array-form
+/// `type` branches are narrowed to the intersection exactly, and
+/// bool-schema branches are projected exactly (a `false` branch
+/// is removed, a `true` branch collapses the union onto the parent type) so
+/// a representable contract does not fail validation as a whole. A parent
+/// type that conflicts with EVERY branch is reported as
+/// [`KimiParameterSchemaError::ContradictoryParentUnion`] instead of leaving
+/// an emptied union for validation to misreport as a resource failure.
+/// `oneOf` is deliberately not rewritten.
+pub fn sanitize_for_kimi(schema: &mut serde_json::Value) -> Result<(), KimiParameterSchemaError> {
+    // Recursion protection for the walk below: the guard runs once here
+    // instead of at every recursion node — re-walking the full subtree per
+    // node made the pass O(n·d) with a transient allocation per node, and
+    // the entry budgets already bound the root depth (round-6 review).
+    // Mutations below can only add depth bounded by the input structure,
+    // and `validate_mfjs_parameters` re-checks the final depth.
+    if !schema_within_structural_depth_limit(schema) {
+        return Ok(());
+    }
+    // Branch-level `$ref` projection resolves against the root `$defs`.
+    // Snapshot them once (the lane's byte budget bounds the copy) so the
+    // walk can read the author's declared targets without borrowing against
+    // the in-flight mutations.
+    let defs = schema
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    sanitize_kimi_node(schema, &defs)
+}
+
+fn sanitize_kimi_node(
+    schema: &mut serde_json::Value,
+    defs: &serde_json::Map<String, Value>,
+) -> Result<(), KimiParameterSchemaError> {
     if let Some(obj) = schema.as_object_mut() {
-        // Recurse first so a type injected into this object's alternatives is
-        // not immediately removed again by processing that freshly-mutated item.
         for map_key in ["properties", "$defs"] {
             if let Some(children) = obj.get_mut(map_key).and_then(Value::as_object_mut) {
                 for child in children.values_mut() {
-                    sanitize_for_kimi(child);
+                    sanitize_kimi_node(child, defs)?;
                 }
             }
         }
         if let Some(items) = obj.get_mut("items") {
-            sanitize_for_kimi(items);
+            sanitize_kimi_node(items, defs)?;
         }
         if let Some(additional) = obj.get_mut("additionalProperties")
             && additional.is_object()
         {
-            sanitize_for_kimi(additional);
-        }
-        for union_key in ["anyOf", "oneOf"] {
-            if let Some(branches) = obj.get_mut(union_key).and_then(Value::as_array_mut) {
-                for branch in branches {
-                    sanitize_for_kimi(branch);
-                }
-            }
+            sanitize_kimi_node(additional, defs)?;
         }
 
-        // If this object has `type` + `anyOf`/`oneOf`, push `type` into
-        // each item and remove it from the parent. Otherwise leave it alone.
-        let should_push =
-            obj.contains_key("type") && (obj.contains_key("anyOf") || obj.contains_key("oneOf"));
-        if should_push && let Some(type_val) = obj.remove("type") {
-            for key in ["anyOf", "oneOf"] {
-                if let Some(items) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
-                    for item in items {
-                        if let Some(item_obj) = item.as_object_mut()
-                            && !item_obj.contains_key("type")
-                        {
-                            item_obj.insert("type".to_string(), type_val.clone());
-                        }
-                    }
+        let parent_type = obj.get("type").and_then(Value::as_str).map(str::to_string);
+        if parent_type.is_some() && obj.get("anyOf").is_some_and(Value::is_array) {
+            // Bool-schema branches fail MFJS validation verbatim and would
+            // take the whole tool with them; the exact projections are
+            // trivial. A `true` branch admits every instance, so the whole
+            // union is the parent type alone and the union keyword goes —
+            // an emptied union would itself fail validation. A `false`
+            // branch contributes nothing and is dropped before the typed
+            // walk; an all-`false` union is unsatisfiable and reports the
+            // same contradiction the walk reports for a fully disjoint
+            // union (round-4 review).
+            let union_is_vacuous =
+                obj.get("anyOf")
+                    .and_then(Value::as_array)
+                    .is_some_and(|branches| {
+                        branches
+                            .iter()
+                            .any(|branch| matches!(branch, Value::Bool(true)))
+                    });
+            if union_is_vacuous {
+                obj.remove("anyOf");
+            } else if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
+                branches.retain(|branch| !branch.is_boolean());
+                if branches.is_empty() {
+                    return Err(KimiParameterSchemaError::ContradictoryParentUnion);
+                }
+                // All-or-nothing: a branch that cannot be projected exactly
+                // (an unresolvable or over-broad `$ref`, an unrepresentable
+                // `type` form) aborts the node, which is left as
+                // `{type, anyOf}` for the validator's union-sibling whitelist
+                // to reject — fail-closed with the whitelist's generic
+                // sibling-violation diagnosis, not a bespoke one. The
+                // projection is only written back when every branch carries
+                // the exact intersection — a branch must never ship after
+                // its parent constraint lost its wire carrier (round-5
+                // review).
+                if project_typed_union_branches(branches, parent_type.as_deref().unwrap(), defs)? {
+                    obj.remove("type");
                 }
             }
-            // The provider-neutral sanitizer injects an empty `properties`
-            // map on every bare object before this provider pass. MFJS permits
-            // only annotations beside `anyOf`, so remove that semantic no-op
-            // after moving the object type into each branch.
-            if obj
+        }
+        // The projection above runs BEFORE this descent: a branch killed by
+        // its own nested union is dropped there, so the walk below never
+        // enters a branch whose subtree is unsatisfiable — walking it first
+        // raised `ContradictoryParentUnion` for the whole tool even though
+        // the enclosing union keeps live branches (round-6 review).
+        if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
+            // The typed-parent mapping does not run for a union without a
+            // parent `type`, so its descent loop propagated a branch-level
+            // contradiction tool-fatally although an exact surviving form
+            // exists ({anyOf:[{type:"null"}]} and a bare null branch both
+            // ship) — round-10 review. Apply the same mapping here: a branch
+            // whose own subtree is provably unsatisfiable drops while any
+            // sibling stays live, and the tool-fatal diagnosis stays
+            // reserved for a union whose whole branch set dies.
+            // A bare `false` branch admits nothing, so dropping it is the
+            // exact intersection rather than a narrowing — and it would
+            // otherwise fail the validator's bool-schema rejection
+            // tool-fatally although the surviving branches ship. A `true`
+            // branch admits everything, which no MFJS wire form expresses,
+            // so it is left in place for the validator to fail closed
+            // (round-13 review). The typed-parent arm above already
+            // retained bools out, so this only ever fires on an untyped
+            // union.
+            branches.retain(|branch| !matches!(branch, Value::Bool(false)));
+            if branches.is_empty() {
+                return Err(KimiParameterSchemaError::ContradictoryParentUnion);
+            }
+            let mut dead: Vec<usize> = Vec::new();
+            for (index, branch) in branches.iter_mut().enumerate() {
+                match sanitize_kimi_node(branch, defs) {
+                    Ok(()) => {}
+                    Err(KimiParameterSchemaError::ContradictoryParentUnion) => {
+                        dead.push(index);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if !dead.is_empty() {
+                if dead.len() == branches.len() {
+                    return Err(KimiParameterSchemaError::ContradictoryParentUnion);
+                }
+                // Set membership, not iterator consumption: the first
+                // revision advanced a `Vec::into_iter` inside the closure, so
+                // every comparison consumed the next dead index — a dead
+                // branch at any position after 0 kept itself (and a mixed
+                // dead list both kept dead branches and dropped live ones).
+                // `dead` is ascending by construction (the loop pushes in
+                // enumeration order).
+                let dead_indices: std::collections::HashSet<usize> = dead.iter().copied().collect();
+                let mut index = 0usize;
+                branches.retain(|_branch| {
+                    let keep = !dead_indices.contains(&index);
+                    index += 1;
+                    keep
+                });
+            }
+        }
+        if parent_type.is_some()
+            && obj.get("anyOf").is_some()
+            && obj
                 .get("properties")
                 .and_then(Value::as_object)
                 .is_some_and(Map::is_empty)
-            {
-                obj.remove("properties");
-            }
+        {
+            obj.remove("properties");
         }
     }
+    Ok(())
+}
+
+/// Outcome of projecting one branch of a typed union onto the parent type.
+#[derive(Debug)]
+enum BranchProjection {
+    /// The branch carries the exact intersection after in-place projection.
+    Keep,
+    /// The branch is provably disjoint from the parent type.
+    Drop,
+    /// The branch cannot be projected exactly; the enclosing union must be
+    /// left verbatim so its retained `type` beside `anyOf` fails validation
+    /// closed instead of a constraint-free branch shipping.
+    AbortNode,
+}
+
+/// Project every branch of a typed union all-or-nothing. Returns whether the
+/// projection applied: `false` means some branch could not be represented
+/// exactly and the caller must leave the union's `type` in place (the
+/// validator then rejects the `type`-beside-`anyOf` pair, fail-closed). A
+/// provably disjoint branch is dropped; a union whose branches
+/// all vanish reports
+/// [`KimiParameterSchemaError::ContradictoryParentUnion`]. The projected
+/// branches are only written back once every branch projected, so an abort
+/// never leaves a half-projected union behind.
+fn project_typed_union_branches(
+    branches: &mut Vec<Value>,
+    parent_type: &str,
+    defs: &serde_json::Map<String, Value>,
+) -> Result<bool, KimiParameterSchemaError> {
+    let original = branches.clone();
+    let mut kept = Vec::with_capacity(original.len());
+    for mut branch in original {
+        match intersect_kimi_branch_type(&mut branch, parent_type, defs) {
+            Ok(BranchProjection::Keep) => kept.push(branch),
+            Ok(BranchProjection::Drop) => {}
+            Ok(BranchProjection::AbortNode) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    if kept.is_empty() {
+        return Err(KimiParameterSchemaError::ContradictoryParentUnion);
+    }
+    *branches = kept;
+    Ok(true)
+}
+
+/// Project a `$ref` branch of a typed union. The wire allows `$ref` only
+/// beside annotations and `type` only beside the union keyword, so the
+/// parent constraint has no carrier of its own: it survives only inside the
+/// resolved target. An untyped `$ref` therefore ships verbatim when its
+/// target provably carries the intersection, drops when it is provably
+/// disjoint, and aborts the node whenever exactness cannot be proven
+/// (round-5 review: verbatim-keeping used to widen the wire).
+fn project_ref_branch(
+    obj: &mut serde_json::Map<String, Value>,
+    parent_type: &str,
+    defs: &serde_json::Map<String, Value>,
+) -> Result<BranchProjection, KimiParameterSchemaError> {
+    let Some(target) = obj
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| resolve_kimi_ref_target(defs, reference))
+    else {
+        return Ok(BranchProjection::AbortNode);
+    };
+    match target.get("type").and_then(Value::as_str) {
+        Some(target_type) => match intersect_schema_types(parent_type, target_type) {
+            // The target itself carries the intersection exactly: the
+            // reference ships verbatim (the shape round-4 pinned).
+            Some(effective) if effective == target_type => Ok(BranchProjection::Keep),
+            // The intersection is strictly narrower than the target; no
+            // verbatim spelling is exact, so the node aborts closed.
+            Some(_) => Ok(BranchProjection::AbortNode),
+            None => Ok(BranchProjection::Drop),
+        },
+        // A target without a plain-string `type` cannot prove exactness.
+        None => Ok(BranchProjection::AbortNode),
+    }
+}
+
+/// Resolve a branch-level `#/$defs/<name>` reference against the root
+/// `$defs`, admitting one decoded single-name segment exactly like
+/// [`resolve_mfjs_reference`] does (round-4 review).
+fn resolve_kimi_ref_target<'a>(
+    defs: &'a serde_json::Map<String, Value>,
+    reference: &str,
+) -> Option<&'a Value> {
+    let name = reference.strip_prefix("#/$defs/")?;
+    let decoded = name.replace("~1", "/").replace("~0", "~");
+    if decoded.is_empty() || decoded.contains('/') {
+        return None;
+    }
+    defs.get(&decoded).filter(|target| target.is_object())
+}
+
+/// Apply a same-instance parent type to one branch of a typed union. Nested
+/// unions receive the constraint recursively instead of gaining an invalid
+/// `type + anyOf` pair. An untyped `$ref` branch is projected through its
+/// resolved target (see [`project_ref_branch`]); a `$ref` that already
+/// carries a `type` keeps the plain typed-branch path, where a disjoint
+/// spelling is dropped and a satisfiable one is stamped for the validator's
+/// ref-sibling whitelist to judge. Array-form `type` members are narrowed to
+/// their exact intersection with the parent instead of shipping un-narrowed.
+/// Bool-schema branches are projected exactly: `false` admits no instance
+/// and is removed, `true` admits every instance so the union collapses onto
+/// its effective type. A branch that cannot be projected exactly reports
+/// [`BranchProjection::AbortNode`]; a branch whose own nested union has no
+/// live branch left is itself unsatisfiable and drops from the enclosing
+/// union, which surfaces the
+/// [`KimiParameterSchemaError::ContradictoryParentUnion`] diagnosis only
+/// when no live branch remains there.
+fn intersect_kimi_branch_type(
+    branch: &mut Value,
+    parent_type: &str,
+    defs: &serde_json::Map<String, Value>,
+) -> Result<BranchProjection, KimiParameterSchemaError> {
+    let Some(obj) = branch.as_object_mut() else {
+        // Non-object branches stay for the validator to reject verbatim.
+        return Ok(BranchProjection::Keep);
+    };
+    if obj.contains_key("$ref") && !obj.contains_key("type") {
+        return project_ref_branch(obj, parent_type, defs);
+    }
+    let type_node = obj.get("type").cloned();
+    let effective_type = match type_node.as_ref() {
+        Some(Value::String(branch_type)) => {
+            match intersect_schema_types(parent_type, branch_type) {
+                Some(effective) => effective.to_string(),
+                None => return Ok(BranchProjection::Drop),
+            }
+        }
+        Some(Value::Array(members)) => {
+            // Exact projection of an array-form `type`: narrow to the single
+            // MFJS carrier the surviving members share. Every survivor is
+            // either the parent type itself or a strictly narrower subtype,
+            // so the broadest survivor — the parent whenever any member
+            // survives as it — subsumes the rest, and the branch stamps that
+            // plain string. Re-shipping the narrowed array failed MFJS
+            // validation outright (`MissingType` standalone, the
+            // union-sibling whitelist beside a nested `anyOf`), dropping the
+            // whole tool (round-6 review); verbatim-keeping used to ship the
+            // branch un-narrowed, dropping the parent constraint (round-5
+            // review, same class as the `$ref` carrier hole). Falling
+            // through — instead of returning early — lets a nested union
+            // take the same projection the plain-string path uses, so
+            // `type` never ships beside the union keyword.
+            let mut survivor: Option<String> = None;
+            for member in members {
+                match member.as_str() {
+                    Some(member_type) => {
+                        if let Some(effective) = intersect_schema_types(parent_type, member_type) {
+                            let effective = effective.to_string();
+                            if effective == parent_type {
+                                survivor = Some(effective);
+                                break;
+                            }
+                            match &survivor {
+                                Some(existing) if *existing != effective => {
+                                    // Unreachable over the JSON type lattice:
+                                    // only the parent subsumes a narrowed
+                                    // survivor. Fail closed rather than pick.
+                                    return Ok(BranchProjection::AbortNode);
+                                }
+                                _ => survivor = Some(effective),
+                            }
+                        }
+                    }
+                    None => return Ok(BranchProjection::AbortNode),
+                }
+            }
+            match survivor {
+                Some(effective_type) => effective_type,
+                None => return Ok(BranchProjection::Drop),
+            }
+        }
+        // An unrepresentable `type` form cannot be intersected exactly.
+        Some(_) => return Ok(BranchProjection::AbortNode),
+        None => parent_type.to_string(),
+    };
+    if obj.get("anyOf").is_some_and(Value::is_array) {
+        // Both bool spellings fail MFJS validation verbatim and would take
+        // the whole tool with them, while the exact projections are trivial:
+        // a `true` branch makes the union admit everything, so the branch is
+        // exactly its effective type and the union keyword goes; a `false`
+        // branch contributes nothing and is dropped before the typed walk —
+        // an all-`false` union is unsatisfiable and reports the same
+        // contradiction the walk reports for a fully disjoint union
+        // (round-4 review).
+        let union_is_vacuous = obj
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| {
+                branches
+                    .iter()
+                    .any(|branch| matches!(branch, Value::Bool(true)))
+            });
+        if union_is_vacuous {
+            obj.remove("anyOf");
+            obj.insert("type".into(), Value::String(effective_type));
+            return Ok(BranchProjection::Keep);
+        }
+        if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
+            branches.retain(|branch| !branch.is_boolean());
+            if branches.is_empty() {
+                // Every nested branch was a provably disjoint `false`, so
+                // this branch admits no instance under the parent: it drops
+                // from the enclosing union instead of failing the whole
+                // tool. The walk that owns the enclosing union surfaces
+                // `ContradictoryParentUnion` only when no live branch
+                // remains (round-6 review).
+                return Ok(BranchProjection::Drop);
+            }
+            match project_typed_union_branches(branches, &effective_type, defs) {
+                Ok(true) => {}
+                Ok(false) => return Ok(BranchProjection::AbortNode),
+                Err(KimiParameterSchemaError::ContradictoryParentUnion) => {
+                    // The nested walk only reports this when every nested
+                    // branch was provably disjoint, so this branch is
+                    // unsatisfiable under the parent and drops exactly; the
+                    // enclosing union keeps its live branches and reports
+                    // the diagnosis itself if none remain.
+                    return Ok(BranchProjection::Drop);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        obj.remove("type");
+    } else {
+        obj.insert("type".into(), Value::String(effective_type));
+    }
+    Ok(BranchProjection::Keep)
 }
 
 /// A safe, provider-facing reason that Kimi parameters could not be emitted.
@@ -7130,6 +9023,8 @@ pub enum KimiParameterSchemaError {
     UnsupportedNestedAllOf,
     #[error("Moonshot function parameters contain conflicting nested union composition")]
     ConflictingNestedUnion,
+    #[error("Moonshot function parameters contain a contradictory union branch")]
+    ContradictoryParentUnion,
     #[error("Moonshot function parameters contain an unsupported const literal")]
     UnsupportedConstLiteral,
     #[error("Moonshot function parameters contain conflicting literal constraints")]
@@ -7154,21 +9049,18 @@ pub enum KimiParameterSchemaError {
 
 /// Normalize a complete Kimi / Moonshot `function.parameters` object.
 ///
-/// Function parameters have an additional MFJS constraint: the root must end
-/// as a plain `type: "object"` schema. Root composition is flattened using the
-/// same compatibility pass as Responses and xAI, while supported nested
-/// `anyOf` branches remain nested. Internal root `$ref` values are resolved
-/// and inlined before normalization so we never manufacture the invalid
-/// `type + allOf($ref)` shape rejected by MFJS.
+/// Function parameters must have a plain object root in the strict pipeline.
+/// Every root union is rejected, including a union reached through `$ref`;
+/// no Responses-style property merge or first-wins flattening is applied.
+/// Internal root `$ref` values are inlined only when neither the root nor a
+/// chained reference carries siblings that could be lost or override it.
 ///
 /// One pipeline serves every Moonshot route (api.moonshot.cn / ai platform,
 /// api.kimi.com and api.kimi.ai coding endpoints): the documents behind those
 /// routes all point at the same MFJS specification, so the wire contract is
-/// uniform. Keywords the specification does not list are either stripped
-/// (annotation and unlisted bound keywords, whose removal is a
-/// semantics-lossless or soft-constraint-losing simplification) or drop the
-/// whole tool with a projection warning (composition and pattern keywords
-/// with no simplification equivalent).
+/// uniform. Pure annotations outside that specification are stripped. Real
+/// constraints and composition without an exact supported representation
+/// reject the tool instead of being dropped into a wider schema.
 ///
 /// Unsupported, unresolved, cyclic, and non-object root references fail
 /// closed with a non-secret diagnostic instead of being sent to Moonshot.
@@ -7177,146 +9069,171 @@ pub enum KimiParameterSchemaError {
 /// <https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-walle-vs-draft-2020-12.md>
 pub fn sanitize_for_kimi_parameters(
     parameters: &mut Value,
-) -> Result<Option<String>, KimiParameterSchemaError> {
+) -> Result<(), KimiParameterSchemaError> {
+    if !schema_within_mfjs_local_budgets(parameters) {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     // Work on a clone so a rejected schema remains byte-for-byte unchanged for
     // callers that retain the catalog and retry against another provider.
     let mut candidate = parameters.clone();
-    let constraint_note = sanitize_kimi_parameters_candidate(&mut candidate)?;
+    sanitize_kimi_parameters_candidate(&mut candidate)?;
     validate_mfjs_parameters(&candidate)?;
     *parameters = candidate;
-    Ok(constraint_note)
+    Ok(())
 }
 
 fn sanitize_kimi_parameters_candidate(
     parameters: &mut Value,
-) -> Result<Option<String>, KimiParameterSchemaError> {
+) -> Result<(), KimiParameterSchemaError> {
+    if contains_dependent_keywords(parameters) {
+        return Err(KimiParameterSchemaError::UnsupportedKeyword);
+    }
     let Some(root) = parameters.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
-    if root
+    // OpenAPI 3.1 spells root types as arrays. The exact landings are the
+    // singleton object form and the Pydantic-Optional `["object","null"]`
+    // spelling — whose null member is the same dead-at-root case the root
+    // nullable arm inside the normalize pass drops exactly (function
+    // arguments are wire objects; null was never a valid wire instance at
+    // the root). Any other member set has no exact root form and keeps
+    // failing closed (round-15 review: the property-level array expansion
+    // is exact, but this gate ran ahead of it, so the round-14 expansion
+    // claim was false at the root).
+    let mut root_type_landing: Option<Value> = None;
+    if let Some(Value::Array(members)) = root.get("type") {
+        let names: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
+        if names.len() != members.len() {
+            return Err(KimiParameterSchemaError::RootMustBeObject);
+        }
+        root_type_landing = match names.as_slice() {
+            ["object"] => Some(Value::String("object".to_string())),
+            ["object", "null"] | ["null", "object"] => Some(serde_json::json!({
+                "type": "object",
+                "nullable": true
+            })),
+            _ => return Err(KimiParameterSchemaError::RootMustBeObject),
+        };
+    }
+    if let Some(landing) = root_type_landing {
+        let root_mut = parameters
+            .as_object_mut()
+            .ok_or(KimiParameterSchemaError::RootMustBeObject)?;
+        if let Some(nullable) = landing.get("nullable") {
+            root_mut.insert("nullable".to_string(), nullable.clone());
+        }
+        root_mut.insert(
+            "type".to_string(),
+            landing
+                .get("type")
+                .cloned()
+                .unwrap_or_else(|| Value::String("object".to_string())),
+        );
+    }
+    if parameters
         .get("type")
         .is_some_and(|schema_type| schema_type != "object")
     {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     }
 
-    inline_internal_kimi_root_ref(parameters)?;
-
-    // A function schema's root cannot carry MFJS composition because the
-    // Tool Use documentation requires an object root ("The root of
-    // `parameters` must be an `object`",
-    // https://platform.kimi.ai/docs/api/tool-use, fetched 2026-11-05). The
-    // MFJS specification lists `anyOf` as an applicator without authorizing
-    // it at a parameters root, so on the conflicting documents the strict
-    // face wins: every root union is flattened, and the flatten retains the
-    // dropped required-group contract as a prompt note for the model. (The
-    // 2026-11-04 live probe of the coding endpoint accepted a root union with
-    // 200 — an observation, and per policy never a shipping basis against the
-    // documents.)
-    // MFJS has no conditional keywords. The shared compatibility pass drops
-    // them with a bounded description note instead of sending a shape the
-    // validator would reject (which would drop the whole tool).
-    let constraint_note = sanitize_for_responses(parameters);
-
-    // Restore nullable unions collapsed by the registry's provider-neutral
-    // sanitizer, translate MFJS-safe scalar const values, and normalize nested
-    // composition. This changes model-facing schema guidance only; each tool
-    // keeps responsibility for validating its own arguments. Nested allOf
-    // fails closed.
-    normalize_kimi_compatibility(parameters, true)?;
-
-    // MFJS requires `type` to live inside each anyOf branch, never alongside
-    // the union keyword. The root is composition-free at this point, so this
-    // only adjusts valid nested unions.
-    sanitize_for_kimi(parameters);
-
-    // Keywords the MFJS specification does not list are removed before
-    // validation when removal is a semantics-lossless or
-    // soft-constraint-losing simplification, so the tool still ships and the
-    // wire carries only the document's supported set. Anything without such
-    // an equivalent (pattern, format, $schema, prefixItems, nested allOf,
-    // exclusive bounds) is left for the validator to fail closed.
+    // Annotations go first. Every structural pass below judges or merges
+    // around a node's siblings: the union-node whitelist in
+    // `normalize_kimi_compatibility` refused a retained union that carried a
+    // `title`, and the nullable/single-branch collapses merge a branch's
+    // keys into its parent — so an annotation reaching those passes dropped
+    // every Python-SDK/Pydantic tool with an optional or union parameter,
+    // whose generated schemas stamp `title` on every node (round-9 review
+    // P1-1). Only annotations are removed: bounds and dependent keywords are
+    // real constraints, so they remain for validation to reject rather than
+    // being stripped into a wider schema.
     strip_mfjs_advisory_keywords(parameters);
-    // Unsupported `enum` values are NOT stripped: an enum carrying boolean,
-    // null, object, array, or mixed-kind literals is a real constraint the
-    // engine never re-enforces (the supported plugin path forwards input
-    // without revalidating the original schema), so removing the keyword
-    // would silently widen the advertised contract — the exact widening the
-    // boolean-enum fix (review 5910671961) already refuses for fixed pins.
-    // The keyword stays and the validator rejects the whole tool
-    // (review 5914018939): the validator mirrors the MFJS-supported literal
-    // set exactly, so every enum this strip would have removed fails closed
-    // there instead.
-
-    // JSON Schema reads an empty `items` schema as "items are unconstrained",
-    // which is exactly the MFJS-legal shape with the keyword absent. MFJS
-    // itself has no empty schema node and fails the whole tool with
-    // MissingType, so repair the equivalent shape instead of dropping the
-    // tool from the request (the Pinvou browser `evaluate_script` catalog
-    // historically shipped `args: {"type": "array", "items": {}}`).
+    inline_internal_kimi_root_ref(parameters)?;
+    inline_resolvable_kimi_nested_refs(parameters);
+    // Root composition is not rejected here: `normalize_kimi_compatibility`
+    // first collapses exact singleton unions onto their branch (an
+    // `anyOf:[object]` root is the equivalent plain object and must not be
+    // dropped — the final root checks below still reject every surviving
+    // union), so an early rejection would preempt the collapse (review
+    // 4689524141).
+    normalize_kimi_compatibility(parameters, true, false)?;
+    sanitize_for_kimi(parameters)?;
     remove_empty_mfjs_items_schemas(parameters);
 
-    let Some(root) = parameters.as_object() else {
+    let Some(root) = parameters.as_object_mut() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
-    if root.get("type").and_then(Value::as_str) != Some("object")
-        || root.contains_key("anyOf")
-        || root.contains_key("oneOf")
-        || root.contains_key("allOf")
-        || root.contains_key("$ref")
-    {
+    if root.contains_key("oneOf") || root.contains_key("allOf") || root.contains_key("$ref") {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     }
+    if root.contains_key("anyOf") || root.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(KimiParameterSchemaError::RootMustBeObject);
+    }
+    root.entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
 
-    Ok(constraint_note)
+    Ok(())
+}
+
+fn contains_dependent_keywords(schema: &Value) -> bool {
+    match schema {
+        Value::Object(obj) => {
+            if obj.contains_key("dependentRequired") || obj.contains_key("dependentSchemas") {
+                return true;
+            }
+            obj.iter().any(|(key, child)| {
+                if matches!(key.as_str(), "default" | "enum" | "const" | "examples") {
+                    return false;
+                }
+                // Name → schema maps: `dependencies` joins the arm so its
+                // object-form entries' schemas reach the scan — the generic
+                // arm skipped an entry keyed `default`/`enum`/`const`/
+                // `examples` as instance data and missed the nested
+                // dependent keyword that the strip pass (same walk set)
+                // removes, leaving the note unsurfaced.
+                if matches!(
+                    key.as_str(),
+                    "properties" | "$defs" | "definitions" | "patternProperties" | "dependencies"
+                ) {
+                    return child
+                        .as_object()
+                        .is_some_and(|map| map.values().any(contains_dependent_keywords));
+                }
+                contains_dependent_keywords(child)
+            })
+        }
+        Value::Array(items) => items.iter().any(contains_dependent_keywords),
+        _ => false,
+    }
 }
 
 /// Remove the advisory keywords the MFJS specification does not support from
 /// every schema node of a Kimi parameters document.
 ///
-/// The strip/fail-closed boundary this function embodies is the module's
-/// degradation policy: keywords whose removal is lossless (annotations) or
-/// loses only a soft constraint (numeric bounds) are stripped so the wire
-/// still carries the document's supported set; form keywords with no
-/// document support that materially steer generation (`pattern`, `format`,
-/// `prefixItems`, …) keep the baseline whole-tool removal — better a missing
-/// tool than an unguaranteed shape. Source-comparison note (not a shipping
-/// basis): the walle implementation carries `pattern` and friends in its
-/// `FutureKeywords` set — future, i.e. not currently validated — which is
-/// consistent with, and only corroborates, keeping them off the wire.
+/// Only lossless annotations (`title`, `$comment`, `$id`) are removed. The
+/// specification's supported keyword set is closed, and min/max bounds are
+/// validation constraints rather than advisory hints: they stay in the
+/// document so `validate_mfjs_parameters` rejects them. Pattern, format,
+/// prefixItems, exclusive bounds, and unsupported composition fail the same
+/// way. Source-comparison note: walle's `FutureKeywords` are not a shipping
+/// basis for widening this whitelist.
 ///
-/// The specification's supported keyword set is closed ("若官方规范中的某些
-/// 概念、关键字或特性在本文档中未被提及，则表示当前 MFJS 尚未提供官方支持",
-/// <https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.zh.md>,
-/// fetched 2026-11-05), and its unsupported-features list names the
-/// annotation group (`title`, `$comment`) explicitly. The bound keywords
-/// (`minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`)
-/// and the document identity keyword `$id` are likewise unlisted. Stripping
-/// them is either semantics-lossless (annotations) or loses only soft
-/// constraints (bounds the model is free to violate without breaking the
-/// call), so removal keeps the tool shippable instead of degrading it —
-/// strictly more conservative on the wire than shipping an unlisted keyword.
-/// Every other unlisted keyword (pattern, format, $schema, prefixItems,
-/// exclusive bounds, nested allOf) has no such simplification equivalent and
-/// is left for `validate_mfjs_parameters` to fail closed.
+/// The traversal visits schema positions only, never instance data beneath
+/// `default`, `enum`, or `const`.
 ///
 /// The traversal matches `remove_empty_mfjs_items_schemas`: property values,
-/// `$defs` entries, `anyOf` branches, object-form `additionalProperties`, and
-/// `items` are the schema-value positions. `oneOf`/`allOf` need no visit:
-/// this runs after `normalize_kimi_compatibility`, which has already
-/// converted or rejected every such node.
+/// `$defs` entries, `anyOf`/`oneOf`/`allOf` branches, object-form
+/// `additionalProperties`, and `items` are the schema-value positions.
+/// `oneOf`/`allOf` branches are visited because this runs before
+/// `normalize_kimi_compatibility`, whose nullable and single-branch
+/// collapses merge such a branch's keys into its parent: an annotation
+/// inside the branch would otherwise survive the merge to the validator.
+/// Schema values under keywords MFJS rejects outright (`contains`,
+/// `prefixItems`, `patternProperties`, `not`, `if`/`then`/`else`,
+/// `propertyNames`, `unevaluatedProperties`, `unevaluatedItems`) need no
+/// visit: the keyword itself fails closed at validation.
 fn strip_mfjs_advisory_keywords(value: &mut Value) {
-    const ADVISORY_KEYWORDS: [&str; 9] = [
-        "title",
-        "$comment",
-        "$id",
-        "minLength",
-        "maxLength",
-        "minimum",
-        "maximum",
-        "minItems",
-        "maxItems",
-    ];
+    const ADVISORY_KEYWORDS: [&str; 3] = ["title", "$comment", "$id"];
     let Some(obj) = value.as_object_mut() else {
         return;
     };
@@ -7330,9 +9247,11 @@ fn strip_mfjs_advisory_keywords(value: &mut Value) {
             strip_mfjs_advisory_keywords(child);
         }
     }
-    if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
-        for branch in branches.iter_mut() {
-            strip_mfjs_advisory_keywords(branch);
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = obj.get_mut(keyword).and_then(Value::as_array_mut) {
+            for branch in branches.iter_mut() {
+                strip_mfjs_advisory_keywords(branch);
+            }
         }
     }
     if let Some(additional) = obj.get_mut("additionalProperties")
@@ -7354,9 +9273,8 @@ fn strip_mfjs_advisory_keywords(value: &mut Value) {
 /// Empty-schema nodes sit exactly where schema values live: property values,
 /// `items`, object-form `additionalProperties`, `anyOf` branches, and `$defs`
 /// entries. `properties` itself is a name map, so its own emptiness is legal
-/// and only its values are visited. `oneOf` needs no visit: this runs after
-/// `normalize_kimi_compatibility` has converted every non-root `oneOf` to
-/// `anyOf`, and root composition was already flattened before that.
+/// and only its values are visited. `oneOf` needs no visit: normalization
+/// either merges a single branch exactly or rejects the composition.
 /// Schema values under keywords MFJS rejects (`contains`, `prefixItems`,
 /// `patternProperties`, `not`, `if`/`then`/`else`, `propertyNames`,
 /// `unevaluatedProperties`, `unevaluatedItems`, nested `allOf`, tuple-form
@@ -7365,9 +9283,7 @@ fn strip_mfjs_advisory_keywords(value: &mut Value) {
 /// `UnsupportedNestedAllOf` for a nested `allOf` and `InvalidSchemaNode`
 /// for tuple-form `items` already in `normalize_kimi_compatibility` —
 /// before a stranded empty `items` node inside one could matter.
-/// `dependentSchemas` is the one
-/// exception in shape: `strip_dependent_keywords` removes it (with its
-/// subtree) rather than failing closed, so it cannot strand one either.
+/// `dependentSchemas` is rejected before this traversal runs.
 ///
 /// Children are visited before the node's own `items` check so a nested
 /// repair can empty the parent (`"items": {"items": {}}` is vacuously true
@@ -7411,13 +9327,27 @@ fn remove_empty_mfjs_items_schemas(value: &mut Value) {
 }
 
 fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParameterSchemaError> {
-    let document = parameters.clone();
-    let Some(document_root) = document.as_object() else {
+    let Some(document_root) = parameters.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
+    // The snapshot deep-clone only pays for itself once a root `$ref`
+    // exists; the common ref-free document must not pay it to find out
+    // (round-16 review).
+    if !document_root.contains_key("$ref") {
+        return Ok(());
+    }
+    let document = parameters.clone();
     let Some(root_ref) = document_root.get("$ref") else {
         return Ok(());
     };
+    let annotation = |key: &str| matches!(key, "description" | "title" | "$id" | "$comment");
+    let instance_data = |key: &str| matches!(key, "default" | "enum" | "const");
+    if document_root
+        .keys()
+        .any(|key| key != "$ref" && key != "$defs" && !annotation(key) && !instance_data(key))
+    {
+        return Err(KimiParameterSchemaError::UnsupportedRootReference);
+    }
     let Some(mut reference) = root_ref.as_str() else {
         return Err(KimiParameterSchemaError::UnsupportedRootReference);
     };
@@ -7437,6 +9367,12 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
             .as_object()
             .ok_or(KimiParameterSchemaError::ReferencedRootMustBeObject)?;
         if let Some(next_ref) = target.get("$ref") {
+            // Intermediate descriptions are annotations too, but silently
+            // dropping them would lose tool guidance. Keep the strict path
+            // simple: chained references must be bare references.
+            if target.len() != 1 {
+                return Err(KimiParameterSchemaError::UnsupportedRootReference);
+            }
             reference = next_ref
                 .as_str()
                 .ok_or(KimiParameterSchemaError::UnsupportedRootReference)?;
@@ -7445,81 +9381,690 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
         if target.get("type").and_then(Value::as_str) != Some("object") {
             return Err(KimiParameterSchemaError::ReferencedRootMustBeObject);
         }
+        if target.contains_key("$defs") {
+            return Err(KimiParameterSchemaError::UnsupportedRootReference);
+        }
         break target.clone();
     };
 
     let mut inlined = resolved;
     for (key, value) in document_root {
-        if key != "$ref" {
+        if key == "$defs" || annotation(key) {
             inlined.insert(key.clone(), value.clone());
+        } else if instance_data(key) {
+            // Instance data is a constraint (a node default/enum/const binds
+            // the accepted instances), so a target that already carries the
+            // same key composes only when the two agree exactly; a conflict
+            // keeps the fail-closed rejection (round-14 review: the root
+            // `$ref` + `default` spelling is exact once inlined).
+            match inlined.get(key.as_str()).cloned() {
+                None => {
+                    inlined.insert(key.clone(), value.clone());
+                }
+                Some(existing) if schema_value_comparison(&existing, value) == Some(true) => {}
+                Some(_) => return Err(KimiParameterSchemaError::UnsupportedRootReference),
+            }
         }
     }
     *parameters = Value::Object(inlined);
     Ok(())
 }
 
+/// Sufficient pairwise-exclusion proofs for the oneOf → `anyOf` rewrite.
+/// An instance matching two branches at once must contain every field both
+/// branch `required` groups name, so a pair is provably disjoint when:
+///
+/// (a) one branch REQUIRES a field the other forbids — the other closes its
+///     property set with `additionalProperties: false` and does not declare
+///     that field; or
+/// (b) both branches REQUIRE the same field and pin it to disjoint
+///     `enum`/`const` sets (`kind: {"const":"cat"}` vs `{"const":"dog"}`).
+///
+/// Any pair without a proof keeps the whole union fail-closed: the xAI
+/// walk's pairwise machinery is deliberately NOT reused here — it models
+/// instances over the enclosing object's shared property domain, which for
+/// a branch-local union is empty and would vacuously "prove" branches whose
+/// overlap comes from branch-internal properties. The two rules above are
+/// weaker but sound, and they cover the realistic discriminated shapes.
+fn oneof_branches_pairwise_disjoint(branches: &[Value]) -> bool {
+    // Disjointness is symmetric, so unordered pairs halve the work; and a
+    // union wider than the validator's own branch cap is rejected
+    // downstream anyway, so proving it would only burn request-build time
+    // on a request that cannot ship (the O(b²) pair loop with per-pair
+    // pin extractions is the hottest judgment path on this lane — the
+    // cap bounds it like the distribution and validator gates do,
+    // round-16 review).
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return false;
+    }
+    for (left_index, left) in branches.iter().enumerate() {
+        for right in &branches[left_index + 1..] {
+            if !oneof_pair_disjoint(left, right) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn oneof_pair_disjoint(left: &Value, right: &Value) -> bool {
+    let left_required = branch_required_names(left);
+    let right_required = branch_required_names(right);
+    // (a) closed-property exclusion.
+    if left_required
+        .iter()
+        .any(|field| branch_closes_without(field, right))
+        || right_required
+            .iter()
+            .any(|field| branch_closes_without(field, left))
+    {
+        return true;
+    }
+    // (b) shared-required pinned exclusion. A field only one side requires
+    // does not exclude: the other side admits instances that omit it, and
+    // the pins never apply.
+    for field in &left_required {
+        if !right_required.contains(field) {
+            continue;
+        }
+        // Required names are property keys, not pointer syntax: a name
+        // containing `/` or `~` must be escaped or the pointer resolves
+        // into a different node — an optional nested object could then
+        // "prove" a disjointness the real property's identical pins deny
+        // (round-16 review).
+        let pointer = format!("/properties/{}", encode_pointer_segment(field));
+        let (Some(left_pins), Some(right_pins)) = (
+            left.pointer(&pointer).and_then(pinned_value_set),
+            right.pointer(&pointer).and_then(pinned_value_set),
+        ) else {
+            continue;
+        };
+        // Pairwise exclusion is an affirmative proof, and JSON Schema
+        // equates `1` with `1.0` where serde_json's derived equality does
+        // not — a raw `contains` would call two semantically equivalent
+        // branches disjoint and authorize the exactly-one rewrite over a
+        // union that rejects every instance. Every cross-pair must prove
+        // disjoint; an undecidable comparison leaves the rewrite unproven.
+        if left_pins.iter().all(|candidate| {
+            right_pins
+                .iter()
+                .all(|pinned| pin_values_provably_disjoint(candidate, pinned))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `branch` forbids `field` outright: a closed property set
+/// (`additionalProperties: false`) that does not declare the field.
+fn branch_closes_without(field: &str, branch: &Value) -> bool {
+    branch.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+        && branch
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| !properties.contains_key(field))
+}
+
+/// Fold an `allOf` array onto one exact schema. Every branch must be a plain
+/// object carrying only keywords the bounded intersection knows how to merge
+/// (the registry collapse's handled set plus annotations/definitions);
+/// anything else — a `$ref` branch, a boolean schema, an unsupported keyword
+/// beside the composition — declines and the caller keeps its fail-closed
+/// rejection. The shared work counter bounds the fold's pairwise merge
+/// interactions (enum intersections, required unions, per-property
+/// collisions) across every step; each step's own merge stays linear in that
+/// branch's size, so total fold cost is bounded work + linear steps instead
+/// of the deep-clone-per-keyword quadratic it used to be (round-15 review).
+fn merge_all_of_branches(branches: &[Value]) -> Option<Map<String, Value>> {
+    const MERGEABLE_BRANCH_KEYS: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "enum",
+        "const",
+        "description",
+        "$defs",
+    ];
+    // A union wider than the validator's own branch cap cannot ship, so
+    // proving the fold for it only burns the fold's per-step accumulator
+    // work (required-array clones, enum-narrowing copies — real work the
+    // charged counter does not meter) on a request that cannot build; the
+    // cap mirrors the anyOf distribution's bound (round-17 review).
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return None;
+    }
+    // A boolean `true` is the identity of conjunction — `allOf:[X, true]`
+    // is exactly `X` — so identity branches skip instead of declining the
+    // fold (base shipped the exact plain schema for `allOf:[true, ...]`;
+    // `false` admits nothing, has no exact wire form, and keeps the
+    // fail-closed decline below). Descriptions are annotations: a branch
+    // collision keeps the FIRST branch's wording instead of declining, the
+    // same annotation-exactness rule the singleton re-attach already
+    // applies through `schema_value_comparison` agreement (round-17
+    // review).
+    let object_branches: Vec<Value> = branches
+        .iter()
+        .filter(|branch| branch != &&Value::Bool(true))
+        .cloned()
+        .collect();
+    let kept_description = object_branches
+        .iter()
+        .find_map(|branch| branch.get("description").cloned());
+    let mut stripped: Vec<Value> = Vec::with_capacity(object_branches.len());
+    for mut branch in object_branches {
+        if let Some(inner) = branch.as_object_mut() {
+            inner.remove("description");
+        }
+        stripped.push(branch);
+    }
+    for branch in &stripped {
+        let inner = branch.as_object()?;
+        if inner
+            .keys()
+            .any(|key| !MERGEABLE_BRANCH_KEYS.contains(&key.as_str()))
+        {
+            return None;
+        }
+    }
+    let mut acc = stripped.first()?.as_object()?.clone();
+    let mut work = 0usize;
+    for branch in &stripped[1..] {
+        let inner = branch.as_object()?;
+        acc = merge_schema_intersection_bounded(acc, inner, &mut work)?;
+    }
+    if let Some(description) = kept_description {
+        acc.insert("description".to_string(), description);
+    }
+    Some(acc)
+}
+
+/// Inline nested `#/$defs/...` references whose spelling blocks an exact
+/// normalization, in two shapes:
+///
+/// (a) a schema node whose only siblings are instance data (`default`/
+///     `enum`/`const`) and a `description` — the validator rejects instance
+///     data beside `$ref`, although the inlined form is exact. This is the
+///     common Pydantic v2 `{"$ref": ..., "default": ...}` property shape;
+/// (b) any other `$ref`-carrying schema node on the walk's schema positions —
+///     notably a bare `{$ref}` branch inside a retained union, where the
+///     distributor's three-valued admission cannot prove a reference arm and
+///     a node-level `default`/`enum` would decline although the inlined
+///     union admits provably (round-13's Unproven-decline stays in force for
+///     references this pass cannot resolve exactly).
+///
+/// References resolve through the same pointer rules as
+/// [`inline_internal_kimi_root_ref`] (single document, chained bare
+/// references followed, cycle set, `#/$defs/` only) and the resolved target
+/// must be a plain object schema. Total inlined bytes are capped at the
+/// document budget, so a wide shared-`$defs` fan-out cannot grow the wire
+/// form past what the validator accepts anyway. A candidate whose target
+/// already carries a colliding instance-data key is left untouched (the
+/// existing fail-closed paths reject the original spelling).
+fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
+    // Two passes: a freshly inlined target may itself carry a bare-ref
+    // union branch (a model whose field is another named union), and the
+    // second pass inlines that inner reference with the same guards.
+    for _ in 0..2 {
+        let mut candidates: Vec<String> = Vec::new();
+        collect_ref_inline_candidates(parameters, String::new(), false, &mut candidates);
+        // The snapshot clone only pays for itself when there is something
+        // to inline; a candidate-free pass cannot change the document, so
+        // a second pass would find nothing either (round-16 review).
+        if candidates.is_empty() {
+            break;
+        }
+        let document = parameters.clone();
+        let mut inlined_bytes = 0usize;
+        let mut inlined_sizes: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for path in candidates {
+            let Some(node) = parameters.pointer_mut(&path) else {
+                continue;
+            };
+            let Value::Object(node_map) = node else {
+                continue;
+            };
+            let Some(reference) = node_map.get("$ref").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(resolved) = resolve_inline_ref_target(&document, reference) else {
+                continue;
+            };
+            // One serialized size per distinct reference per pass: many
+            // candidates commonly point at the same `$defs` entry, and
+            // re-serializing it per candidate was the quadratic hot path.
+            let added = *inlined_sizes
+                .entry(reference.to_string())
+                .or_insert_with(|| {
+                    serde_json::to_vec(resolved)
+                        .map(|encoded| encoded.len())
+                        .unwrap_or(usize::MAX)
+                });
+            if inlined_bytes.saturating_add(added) > MFJS_MAX_SCHEMA_BYTES {
+                continue;
+            }
+            let carried: Vec<(String, Value)> = node_map
+                .iter()
+                .filter(|(key, _)| {
+                    matches!(key.as_str(), "default" | "enum" | "const" | "description")
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let Some(mut inlined) = resolved.as_object().cloned() else {
+                continue;
+            };
+            let mut exact = true;
+            for (key, value) in carried {
+                match inlined.get(key.as_str()).cloned() {
+                    None => {
+                        inlined.insert(key, value);
+                    }
+                    Some(existing) if schema_value_comparison(&existing, &value) == Some(true) => {}
+                    Some(_) => {
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+            if !exact {
+                continue;
+            }
+            inlined_bytes += added;
+            *node = Value::Object(inlined);
+        }
+    }
+}
+
+/// Collect the JSON-pointer paths of every `$ref`-carrying schema node whose
+/// remaining keys are instance data or a `description` — the shapes
+/// [`inline_resolvable_kimi_nested_refs`] can inline exactly. The traversal
+/// visits schema positions only (property values, `$defs` entries,
+/// `anyOf`/`oneOf`/`allOf` branches, object-form `additionalProperties`,
+/// `items`), matching [`strip_mfjs_advisory_keywords`]; instance-data values
+/// are never visited. Position-aware like that strip and the depth guard
+/// (round-16 review): the four instance-data keys skip only at schema
+/// positions, so a property literally named `default` carrying the Pydantic
+/// `{$ref, default}` shape is collected like any other. The document root is
+/// skipped — [`inline_internal_kimi_root_ref`] owns that position.
+fn collect_ref_inline_candidates(
+    value: &Value,
+    path: String,
+    in_name_map: bool,
+    candidates: &mut Vec<String>,
+) {
+    const CARRIED_KEYS: &[&str] = &["default", "enum", "const", "description"];
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+    if !path.is_empty()
+        && obj.contains_key("$ref")
+        && obj
+            .keys()
+            .all(|key| key == "$ref" || CARRIED_KEYS.contains(&key.as_str()))
+    {
+        candidates.push(path.clone());
+    }
+    for (key, child) in obj {
+        let child_in_name_map = !in_name_map && is_schema_name_map_keyword(key);
+        if !in_name_map
+            && !child_in_name_map
+            && matches!(key.as_str(), "default" | "enum" | "const" | "examples")
+        {
+            continue;
+        }
+        let child_path = format!("{path}/{}", encode_pointer_segment(key));
+        match child {
+            Value::Object(_) => {
+                collect_ref_inline_candidates(child, child_path, child_in_name_map, candidates)
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    collect_ref_inline_candidates(
+                        item,
+                        format!("{child_path}/{index}"),
+                        child_in_name_map,
+                        candidates,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// JSON-pointer escaping for one segment (`~0`/`~1`).
+fn encode_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+/// Resolve one nested reference the way [`inline_internal_kimi_root_ref`]
+/// does: `#/$defs/` pointers only, bare chained references followed with a
+/// cycle set, resolved target must be an object schema carrying no `$ref`
+/// beside siblings (the chained loop already rejects those). `None` leaves
+/// the candidate for the existing fail-closed paths. The pointer grammar is
+/// DELIBERATELY broader than the validator's single-decoded-name rule:
+/// multi-segment pointers (`#/$defs/A/properties/x`) inline their exact
+/// target instead of earning `InvalidReference` — same admitted set, a
+/// friendlier verdict; a slash-bearing `$defs` NAME still fails later at
+/// the validator's addressable-keys check (round-17 review records the
+/// asymmetry).
+/// Resolve a `#/$defs/...` reference (following a chain of single-key
+/// `$ref` targets) to a BORROWED node of `document`.
+///
+/// The inlining pass used to receive an owned clone and then serialize it to
+/// measure the byte cost, so every candidate paid a full deep clone plus a
+/// full serialization BEFORE the budget check could reject it. With many
+/// references pointing at one large `$defs` entry that is O(refs ×
+/// target_size) work — quadratic in document size — for a result the budget
+/// then discards. Borrowing keeps the measurement free of the clone and lets
+/// the caller cache one serialized size per distinct reference.
+fn resolve_inline_ref_target<'a>(document: &'a Value, reference: &str) -> Option<&'a Value> {
+    let mut visited = HashSet::new();
+    let mut reference = reference;
+    loop {
+        if !reference.starts_with("#/$defs/") {
+            return None;
+        }
+        if !visited.insert(reference.to_string()) {
+            return None;
+        }
+        let target = document.pointer(&reference[1..])?;
+        let target_obj = target.as_object()?;
+        match target_obj.get("$ref") {
+            None => {
+                // A target that itself carries instance data beside its own
+                // content is fine — the exactness guard at the call site
+                // handles collisions.
+                return Some(target);
+            }
+            Some(next) => {
+                if target_obj.len() != 1 {
+                    return None;
+                }
+                reference = next.as_str()?;
+            }
+        }
+    }
+}
+
 fn normalize_kimi_compatibility(
     schema: &mut Value,
     is_root: bool,
+    in_typed_union_branch: bool,
 ) -> Result<(), KimiParameterSchemaError> {
+    if matches!(schema, Value::Bool(_)) {
+        // A bool schema carries no keywords to normalize. Its fate is the
+        // parent-union walk's exact projection on a typed union and the
+        // validator's own bool-schema rejection everywhere else — not the
+        // malformed-node error a keyword-less object would earn (round-4
+        // review).
+        return Ok(());
+    }
+    if !is_root {
+        collapse_nullable_unions(schema);
+    }
+    collapse_single_element_unions(schema);
     let Some(obj) = schema.as_object_mut() else {
         return Err(KimiParameterSchemaError::InvalidSchemaNode);
     };
 
-    if !is_root {
-        if obj.contains_key("allOf") {
-            // The walle MFJS specification does not list the keyword anywhere,
-            // and unlike annotation or bound keywords its removal has no
-            // semantics-preserving equivalent, so the whole tool fails
-            // closed with a projection warning.
+    // MFJS takes `type` as one concrete name. The array form is
+    // definitionally the union of its members — `type:[T1,T2]` ≡
+    // `anyOf:[{type:T1},{type:T2}]` exactly (the OpenAPI 3.1 nullable
+    // spelling, dropped by every lane before this expansion) — so expand it
+    // and let the union passes below project the node. At the root the
+    // parameters contract already forces an object, so the unreachable
+    // non-object members (the standard `["object","null"]` spelling) drop
+    // exactly instead of surviving as a root union the validator rejects.
+    // A non-concrete member keeps the old fail-closed rejection. A node
+    // that already carries a union keeps the typed-parent projection's own
+    // array-form handling: expanding here would nest a union inside a
+    // branch and lose the projection's exact per-branch intersection.
+    if let Some(types) = obj.get("type").and_then(Value::as_array)
+        && !obj.contains_key("anyOf")
+        && !obj.contains_key("const")
+        && !in_typed_union_branch
+    {
+        let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+        if names.len() != types.len()
+            || names.is_empty()
+            || !names.iter().all(|name| is_mfjs_concrete_type(name))
+        {
+            return Err(KimiParameterSchemaError::InvalidKeywordValue);
+        }
+        let mut branches: Vec<Value> = names
+            .into_iter()
+            .map(|name| serde_json::json!({"type": name}))
+            .collect();
+        if is_root {
+            branches.retain(|branch| branch["type"] == "object");
+            if branches.is_empty() {
+                return Err(KimiParameterSchemaError::RootMustBeObject);
+            }
+        }
+        obj.shift_remove("type");
+        obj.insert("anyOf".to_string(), Value::Array(branches));
+    }
+
+    if obj.contains_key("allOf") {
+        // MFJS has no `allOf`, but a multi-branch allOf of plain mergeable
+        // schemas has an exact spelling: the same bounded intersection the
+        // registry collapse already trusts (every collision is intersected
+        // exactly; an unknown collision declines, keeping the fail-closed
+        // rejection). Flattening loses nothing here — the fold is the
+        // conjunction — where the registry lane's flattening fallback only
+        // had to approximate (round-14 review: GitHub-style `allOf` merges
+        // and Pydantic inheritance shipped exactly at base only when the
+        // branches happened to merge cleanly; the bounded fold makes that
+        // the rule instead of the accident).
+        let folded = obj
+            .get("allOf")
+            .and_then(Value::as_array)
+            .and_then(|branches| merge_all_of_branches(branches));
+        let Some(mut merged) = folded else {
+            return Err(KimiParameterSchemaError::UnsupportedNestedAllOf);
+        };
+        // Only annotations and definitions compose exactly beside `allOf`;
+        // any other sibling would need its own conjunction step.
+        if obj
+            .keys()
+            .any(|key| !matches!(key.as_str(), "allOf" | "description" | "$defs"))
+        {
             return Err(KimiParameterSchemaError::UnsupportedNestedAllOf);
         }
-        if let Some(one_of) = obj.remove("oneOf") {
-            if obj.contains_key("anyOf") {
-                return Err(KimiParameterSchemaError::ConflictingNestedUnion);
+        if let Some(description) = obj.get("description").cloned() {
+            match merged.get("description").cloned() {
+                None => {
+                    merged.insert("description".to_string(), description);
+                }
+                Some(existing)
+                    if schema_value_comparison(&existing, &description) == Some(true) => {}
+                Some(_) => return Err(KimiParameterSchemaError::UnsupportedNestedAllOf),
             }
-            obj.insert("anyOf".to_string(), one_of);
+        }
+        if let Some(definitions) = obj.get("$defs").and_then(Value::as_object).cloned() {
+            let target = merged
+                .entry("$defs".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(target_map) = target.as_object_mut() else {
+                return Err(KimiParameterSchemaError::UnsupportedNestedAllOf);
+            };
+            for (name, definition) in definitions {
+                match target_map.get(&name).cloned() {
+                    None => {
+                        target_map.insert(name, definition);
+                    }
+                    Some(existing)
+                        if schema_value_comparison(&existing, &definition) == Some(true) => {}
+                    Some(_) => return Err(KimiParameterSchemaError::UnsupportedNestedAllOf),
+                }
+            }
+        }
+        *obj = merged;
+    }
+    if obj.contains_key("oneOf") {
+        // MFJS has no `oneOf` either, but when every branch pair is provably
+        // mutually exclusive the exactly-one and at-least-one readings
+        // coincide and `anyOf` is the exact spelling (GitHub-style oneOf
+        // command objects, zod discriminated unions). Unprovable pairs keep
+        // the fail-closed rejection. The rewrite is only sound when `oneOf`
+        // is the node's SOLE union: an existing `anyOf` (a sibling union, or
+        // the array-form `type` expansion that landed above) carries its own
+        // constraint set, and the conjunction anyOf ∧ exactly-one(oneOf) has
+        // no exact flat spelling — overwriting the sibling would silently
+        // delete that conjunct and widen the contract (round-16 review).
+        if obj.contains_key("anyOf") {
+            return Err(KimiParameterSchemaError::ConflictingNestedUnion);
+        }
+        let exact_any_of = obj
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| {
+                branches.len() >= 2 && oneof_branches_pairwise_disjoint(branches)
+            });
+        if !exact_any_of {
+            return Err(KimiParameterSchemaError::ConflictingNestedUnion);
+        }
+        if let Some(branches) = obj.shift_remove("oneOf") {
+            obj.insert("anyOf".to_string(), branches);
+        } else {
+            return Err(KimiParameterSchemaError::ConflictingNestedUnion);
         }
     }
 
     if let Some(constant) = obj.remove("const") {
-        // A string/number const translates onto the MFJS-supported enum
-        // landing verbatim. A bool/null const has no supported equivalent:
-        // translating it to `enum: [v]` only hands the node to the
-        // unsupported-enum-value strip, which would leave the bare declared
-        // type behind — silently widening the author's pin (`const: true`
-        // becoming "any boolean"), and the engine never re-enforces the
-        // original schema before execution (review 4539829125). Like the
-        // unsupported `allOf` and the non-scalar consts, that fails closed
-        // and drops the tool instead of broadening its contract.
-        if !is_mfjs_scalar_const(&constant) {
-            return Err(KimiParameterSchemaError::UnsupportedConstLiteral);
-        }
-        if !obj.contains_key("type") {
-            // Type inference stays limited to the MFJS-supported enum value
-            // kinds: the strip never invents a type the schema author did
-            // not declare, so an untyped bool/null const ends up with no
-            // type once its translated enum is stripped and fails
-            // MissingType in the validator.
-            if let Some(inferred) = mfjs_literal_kind(&constant) {
-                let schema_type = match inferred {
+        // `{const: null}` binds the instance to the null value. With no
+        // declared type the exact supported spelling is `{type: "null"}` —
+        // the bare null node ships elsewhere (union branches), so that is
+        // a translation, not a widening (round-10 review). No enum
+        // landing: a `null` enum member would fail the validator's
+        // enum/type rule.
+        if constant.is_null() {
+            // With a declared type the pair stays satisfiable only through
+            // a null member: `type: "null"` is already exact, a type array
+            // containing null narrows onto the same exact spelling, and
+            // any other declared type makes the pair unsatisfiable —
+            // dropping the const there would ship the bare declared type
+            // and widen the author's impossible pin (`{type: "object",
+            // const: null}` becoming an ordinary object schema admitting
+            // `{}`, round-12 review). A type-array entry that is not a
+            // concrete type name makes the schema itself invalid, so it
+            // fails closed like a contradictory type instead of being
+            // quietly rescued by its null member — the sibling array-form
+            // projection aborts on the same input (round-13 review).
+            // Contradictions fail closed like a bool const.
+            let satisfiable_with_null = match obj.get("type") {
+                None => true,
+                Some(Value::String(schema_type)) => schema_type == "null",
+                Some(Value::Array(types)) => {
+                    types.iter().all(Value::is_string)
+                        && types
+                            .iter()
+                            .all(|value| value.as_str().is_some_and(is_mfjs_concrete_type))
+                        && types.iter().any(|value| value.as_str() == Some("null"))
+                }
+                Some(_) => false,
+            };
+            // A co-present `enum` without a null member makes the pair
+            // admit nothing (the const binds the instance to null); an
+            // enum containing null is subsumed by the exact
+            // `{type: "null"}` landing and would otherwise fail the
+            // validator's enum/type rule beside it (round-13 review).
+            let enum_conflict = match obj.get("enum").and_then(Value::as_array) {
+                Some(members) => !members.iter().any(Value::is_null),
+                None => false,
+            };
+            if !satisfiable_with_null || enum_conflict {
+                return Err(KimiParameterSchemaError::UnsupportedConstLiteral);
+            }
+            obj.remove("enum");
+            obj.insert("type".to_string(), Value::String("null".to_string()));
+        } else {
+            // A string/number const translates onto the MFJS-supported enum
+            // landing verbatim. A bool const has no supported equivalent: its
+            // enum would fail validation, so accepting the translation here
+            // could only widen the author's pin (`const: true` becoming "any
+            // boolean") if a later pass erased it. Fail closed immediately.
+            if !is_mfjs_scalar_const(&constant) {
+                return Err(KimiParameterSchemaError::UnsupportedConstLiteral);
+            }
+            // An OpenAPI 3.1 `type:[T,"null"]` spelling beside a scalar
+            // const is the nullable twin of a typed const: the const binds
+            // the instance to its own value, so the null member is dead and
+            // picking the kind-agreeing member is the exact landing —
+            // shipping the array beside the enum failed the validator's
+            // type/enum rule although `{type:T, enum:[const]}` exists
+            // (round-15 review; the null-const twin above already
+            // translates the mirrored shape exactly). A member whose kind
+            // disagrees with the const keeps the fail-closed path: the pair
+            // is unsatisfiable, and translating it could only fabricate a
+            // carrier the author never wrote.
+            if let Some(Value::Array(types)) = obj.get("type") {
+                let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+                let kind_name = mfjs_literal_kind(&constant).map(|kind| match kind {
                     MfjsLiteralKind::Integer => "integer",
                     MfjsLiteralKind::Number => "number",
                     MfjsLiteralKind::String => "string",
-                };
-                obj.insert("type".to_string(), Value::String(schema_type.to_string()));
+                });
+                if names.len() == types.len()
+                    && let Some(kind_name) = kind_name
+                    && let [only] = names
+                        .iter()
+                        .copied()
+                        .filter(|name| *name == kind_name)
+                        .collect::<Vec<&str>>()
+                        .as_slice()
+                    && names.iter().all(|name| is_mfjs_concrete_type(name))
+                {
+                    obj.insert("type".to_string(), Value::String((*only).to_string()));
+                }
             }
-        }
-        if let Some(existing) = obj.get("enum") {
-            let agrees = existing
-                .as_array()
-                .is_some_and(|values| values.as_slice() == [constant.clone()]);
-            if !agrees {
-                return Err(KimiParameterSchemaError::ConflictingLiteralConstraint);
+            if !obj.contains_key("type") {
+                // Type inference stays limited to MFJS-supported enum values;
+                // unsupported literals were rejected above.
+                if let Some(inferred) = mfjs_literal_kind(&constant) {
+                    let schema_type = match inferred {
+                        MfjsLiteralKind::Integer => "integer",
+                        MfjsLiteralKind::Number => "number",
+                        MfjsLiteralKind::String => "string",
+                    };
+                    obj.insert("type".to_string(), Value::String(schema_type.to_string()));
+                }
             }
-        } else {
+            if let Some(existing) = obj.get("enum") {
+                let agrees = existing.as_array().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|value| schema_value_equal(value, &constant))
+                });
+                if !agrees {
+                    return Err(KimiParameterSchemaError::ConflictingLiteralConstraint);
+                }
+            }
             obj.insert("enum".to_string(), Value::Array(vec![constant]));
         }
+    }
+
+    // A type-less `enum` at a plain schema position gains its members'
+    // homogeneous MFJS type, exactly the `const` translation above: the
+    // untyped spelling would fail the validator with `MissingType` although
+    // the typed form is exact (round-10 review). A node carrying composition
+    // (`anyOf`/`oneOf`/`allOf`/`$ref`) is a union node whose `enum` is node-
+    // level instance data that the distributor moves onto branches — stamping
+    // the union node itself would fabricate a carrier, so it is left alone;
+    // the distributor stamps the arms it writes instead.
+    if !obj.contains_key("type")
+        && obj.contains_key("enum")
+        && !obj.contains_key("anyOf")
+        && !obj.contains_key("oneOf")
+        && !obj.contains_key("allOf")
+        && !obj.contains_key("$ref")
+        && let Some(members) = obj.get("enum").and_then(Value::as_array)
+        && let Some(schema_type) = mfjs_enum_member_type(members)
+    {
+        obj.insert("type".to_string(), Value::String(schema_type.to_string()));
     }
 
     let nullable = obj.remove("nullable");
@@ -7535,7 +10080,13 @@ fn normalize_kimi_compatibility(
         Some(Some(false)) => {}
         Some(Some(true)) if is_root => {
             // Function parameters are required to be an object at the root;
-            // null was never a valid wire instance there.
+            // null was never a valid wire instance there, so the marker
+            // admits nothing the wire does not already admit and is dropped
+            // exactly. The registry collapse stamps this marker on every
+            // `anyOf: [{type: object, ...}, {type: null}]` root (the
+            // standard Pydantic-Optional shape), so erroring here dropped
+            // those tools from every Moonshot request instead of shipping
+            // the exact object schema (round-6 review).
         }
         Some(Some(true)) => {
             let non_null = Value::Object(std::mem::take(obj));
@@ -7546,8 +10097,634 @@ fn normalize_kimi_compatibility(
         Some(None) => return Err(KimiParameterSchemaError::InvalidNullable),
     }
 
+    let obj = schema
+        .as_object_mut()
+        .ok_or(KimiParameterSchemaError::InvalidSchemaNode)?;
+    // A typed-object parent whose union carries object constraints — the
+    // "root optional model" MCP shape — has an exact fold: the parent
+    // type excludes null and other-type branches outright, and the
+    // parent's object constraints intersect into each surviving
+    // typed-object branch (the same-instance merge the nullable collapse
+    // already trusts). A fold that cannot complete exactly leaves the
+    // node untouched, and the distribution and union-sibling whitelist
+    // below produce exactly their old verdicts and diagnoses. A fold
+    // that dissolves the union (zero or one surviving branch) has
+    // already produced the exact plain schema — the union block below
+    // does not apply to it.
+    let union_dissolved = obj.contains_key("anyOf")
+        && obj.get("type").and_then(Value::as_str) == Some("object")
+        && fold_typed_parent_union(obj).is_some()
+        && !obj.contains_key("anyOf");
+    if obj.contains_key("anyOf") && !union_dissolved {
+        if obj
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err(KimiParameterSchemaError::InvalidKeywordValue);
+        }
+        if obj
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            obj.remove("properties");
+        }
+        // The registry collapse retains union compositions that carry
+        // instance data verbatim (the round-6 carve-out), so without this
+        // distribution the strict lane dropped every tool with the common
+        // `Optional[T] = default` property shape on the union-sibling
+        // whitelist, although the exact wire form exists: move
+        // `default`/`enum` onto the branches that provably admit them (base
+        // shipped exactly this distributed form by flattening first).
+        // Instance data nothing admits stays on the node for the sibling
+        // whitelist to reject, exactly as before (fail-closed).
+        distribute_kimi_union_instance_data(obj)?;
+        if obj.keys().any(|key| {
+            !matches!(key.as_str(), "anyOf" | "type" | "description")
+                && !(is_root && key == "$defs")
+        }) {
+            return Err(KimiParameterSchemaError::InvalidKeywordValue);
+        }
+    } else if is_root && !obj.contains_key("type") {
+        obj.insert("type".into(), Value::String("object".into()));
+    }
+
     normalize_kimi_child_schemas(schema)?;
     Ok(())
+}
+
+/// Fold a typed-object parent's union exactly. The parent `type:"object"`
+/// excludes every non-object branch outright; its object constraints
+/// (`properties`/`required`/`additionalProperties`) are the same-instance
+/// intersection each surviving typed-object branch must carry, and the
+/// merge used is the bounded intersection the nullable collapse already
+/// trusts. `None` declines the whole fold and the caller keeps the old
+/// fail-closed verdict.
+fn fold_typed_parent_union(obj: &mut Map<String, Value>) -> Option<()> {
+    const FOLDABLE_SIBLINGS: [&str; 3] = ["properties", "required", "additionalProperties"];
+    let parent_constraints: Map<String, Value> = obj
+        .iter()
+        .filter(|(key, _)| FOLDABLE_SIBLINGS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let parent_excludes_null = schema_provably_excludes_null(obj);
+    let branches = obj.get("anyOf")?.as_array()?.clone();
+    // The fold merges the parent constraints into every surviving branch, so
+    // its real cost is branches × merge work. `merge_schema_intersection`
+    // starts a fresh work counter per call, which let a 500-branch union
+    // spend 500 × `MFJS_MAX_MERGE_WORK` with no ceiling of its own — only the
+    // document byte budget bounded it, and each branch also deep-cloned the
+    // parent constraints uncharged. Cap the branch count exactly as the enum
+    // distribution does, and charge ONE shared counter across all branches so
+    // the cap means what it says. Declining keeps the old fail-closed verdict.
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return None;
+    }
+    let mut fold_merge_work = 0usize;
+    let mut kept: Vec<Value> = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let Some(branch_obj) = branch.as_object() else {
+            // A bool branch: `false` admits nothing (dead under the parent
+            // too); `true` admits everything, so the parent constraints are
+            // the whole intersection.
+            if branch == Value::Bool(false) {
+                continue;
+            }
+            if branch == Value::Bool(true) {
+                let mut merged = parent_constraints.clone();
+                merged.insert("type".to_string(), Value::String("object".to_string()));
+                kept.push(Value::Object(merged));
+                continue;
+            }
+            return None;
+        };
+        match branch_obj.get("type").and_then(Value::as_str) {
+            // The parent object type excludes every other concrete type.
+            Some(concrete) if concrete != "object" => continue,
+            // A `$ref` or composition arm cannot prove the same-instance
+            // intersection locally — decline rather than guess.
+            _ if branch_obj.contains_key("$ref")
+                || branch_obj.contains_key("anyOf")
+                || branch_obj.contains_key("oneOf")
+                || branch_obj.contains_key("allOf") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let mut merged = merge_schema_intersection_bounded(
+            parent_constraints.clone(),
+            branch_obj,
+            &mut fold_merge_work,
+        )?;
+        if !merged.contains_key("type") {
+            merged.insert("type".to_string(), Value::String("object".to_string()));
+        }
+        // The parent's declared type is part of the same-instance
+        // intersection even though its object constraints are folded
+        // separately: a parent type that provably excludes null strips a
+        // surviving branch's lone `nullable: true`, or the folded form
+        // would admit a null the original composition rejected (round-16
+        // review).
+        if parent_excludes_null && merged.get("nullable") == Some(&Value::Bool(true)) {
+            merged.remove("nullable");
+        }
+        kept.push(Value::Object(merged));
+    }
+    // Siblings that are not object constraints stay on the node (instance
+    // data for the distributor, annotations, root-only `$defs`).
+    let mut remaining = Map::new();
+    for (key, value) in obj.iter() {
+        if !FOLDABLE_SIBLINGS.contains(&key.as_str()) && key != "anyOf" {
+            remaining.insert(key.clone(), value.clone());
+        }
+    }
+    match kept.len() {
+        // Every branch was dead: the original union admits NOTHING, so
+        // replacing it with the parent constraints alone would widen.
+        // Decline and let the fail-closed union paths reject the tool.
+        0 => return None,
+        1 => {
+            // The singleton union IS its branch; the node's remaining
+            // siblings (annotations, instance data, root `$defs`) re-attach
+            // only where they agree exactly — a conflict declines rather
+            // than silently picking one side.
+            let mut folded = kept.into_iter().next().expect("one kept branch");
+            {
+                let folded_obj = folded.as_object_mut().expect("kept branches are objects");
+                for (key, value) in remaining {
+                    match folded_obj.get(&key).cloned() {
+                        None => {
+                            folded_obj.insert(key, value);
+                        }
+                        Some(existing)
+                            if schema_value_comparison(&existing, &value) == Some(true) => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            *obj = folded
+                .as_object()
+                .expect("kept branches are objects")
+                .clone();
+        }
+        _ => {
+            remaining.insert("anyOf".to_string(), Value::Array(kept));
+            *obj = remaining;
+        }
+    }
+    Some(())
+}
+
+/// Move node-level instance data beside a retained `anyOf` onto the
+/// branches that provably admit it. `default` annotates instance data, so
+/// admitting branches gain it verbatim and the accepted instance set is
+/// untouched; `enum` is a constraint, so each admitting branch carries the
+/// subset of values its type admits and a branch admitting none is dropped
+/// exactly (it admits no instance under the original node-level enum).
+/// Admission is three-valued ([`BranchAdmission`]): the enum pass declines
+/// the whole distribution on any `Unproven` branch — `$ref`, nested
+/// composition, or a bare `true` schema — so the key stays on the node for
+/// the union-sibling whitelist to reject, the same fail-closed outcome as
+/// before this helper existed (round-7 review; the first revision read
+/// "cannot prove admission" as "provably excludes" there and silently
+/// narrowed contracts past a green validator, round-13 review). An arm
+/// that pins its own instances (`enum`/`const`) admits exactly its
+/// members — those its declared type also admits (round-9 review P2-1,
+/// round-13 review).
+///
+/// Fails with `ResourceLimitExceeded` as soon as the distributed form is
+/// provably over a validator budget: more branches than the union limit, or
+/// more enum members than the document-wide total. `validate_mfjs_parameters`
+/// rejects exactly those documents, so the verdict is unchanged and only the
+/// work is saved — the enum pass used to materialise `values × arms` before
+/// any budget could object, seconds of CPU for a 31 KB schema and quadratic
+/// from there (round-9 review P1-2).
+fn distribute_kimi_union_instance_data(
+    obj: &mut serde_json::Map<String, Value>,
+) -> Result<(), KimiParameterSchemaError> {
+    let node_default = obj.get("default").cloned();
+    let node_enum = obj.get("enum").and_then(Value::as_array).cloned();
+    if node_enum
+        .as_ref()
+        .is_some_and(|values| values.len() > MFJS_MAX_TOTAL_ENUM_VALUES)
+    {
+        // Every value lands on at least one surviving branch, so the
+        // distributed form carries at least this many enum members.
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
+    // The caller has already established a non-empty `anyOf` array.
+    let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if branches.len() > MFJS_MAX_ANY_OF_ITEMS {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
+    let default_distributed = node_default
+        .is_some_and(|value| distribute_single_instance_value(branches, "default", &value));
+    let enum_distributed = match node_enum {
+        Some(values) => distribute_enum_across_branches(branches, &values)?,
+        None => false,
+    };
+    if default_distributed {
+        obj.remove("default");
+    }
+    if enum_distributed {
+        obj.remove("enum");
+    }
+    Ok(())
+}
+
+/// Whether one branch's admission of an instance value is decidable well
+/// enough to distribute node-level instance data onto it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchAdmission {
+    /// The branch provably admits the value: a pin arm carrying it, or a
+    /// declared type that admits it.
+    Admits,
+    /// The branch provably excludes the value: a pin arm without it, a
+    /// declared type that rejects it, or a bare `false` schema.
+    Excludes,
+    /// Admission cannot be decided locally: `$ref`, a nested composition,
+    /// or a bare `true` schema. Neither verdict is provable — treating
+    /// these as "excludes" silently dropped branches and node values the
+    /// original schema admitted, shipping a narrowed contract past a green
+    /// validator (round-13 review).
+    Unproven,
+}
+
+/// The admission verdict for the ENUM distribution, which must never guess:
+/// an `Unproven` branch declines the whole distribution so the node-level
+/// `enum` fails the union-sibling whitelist exactly as the helper's
+/// contract promises.
+fn branch_admission(branch: &Value, value: &Value) -> BranchAdmission {
+    let Some(branch_obj) = branch.as_object() else {
+        // A bare `false` schema admits nothing; a bare `true` schema
+        // admits everything and can still prove no exclusion, so it is
+        // unproven (and it cannot carry a written subset either).
+        return if branch == &Value::Bool(false) {
+            BranchAdmission::Excludes
+        } else {
+            BranchAdmission::Unproven
+        };
+    };
+    if branch_obj.contains_key("$ref")
+        || branch_obj.contains_key("anyOf")
+        || branch_obj.contains_key("oneOf")
+        || branch_obj.contains_key("allOf")
+    {
+        return BranchAdmission::Unproven;
+    }
+    // A `type` that is neither a string nor an array is a malformed node the
+    // validator rejects wholesale. Reading it as "declares nothing that
+    // admits this value" would silently prove exclusion for every enum
+    // member and drop the branch — converting a fail-closed rejection into
+    // a valid, narrower schema (round-16 review). Cannot decide → the whole
+    // distribution declines.
+    if let Some(declared) = branch_obj.get("type")
+        && !declared.is_string()
+        && !declared.is_array()
+    {
+        return BranchAdmission::Unproven;
+    }
+    // A malformed ARRAY-form member is the same malformed node: the scalar
+    // arm above declines `{type: 42}`, so `{type: ["string", 42]}` must not
+    // fall through to a member scan that reads the junk entry as proof of
+    // exclusion and then stamps a scalar `type` over the array when the
+    // kept branch is built (round-17 review; nothing live narrows — the
+    // validator rejects the document either way — but the decline/ship
+    // boundary should not depend on the malformed spelling).
+    if let Some(Value::Array(members)) = branch_obj.get("type")
+        && members.iter().any(|member| !member.is_string())
+    {
+        return BranchAdmission::Unproven;
+    }
+    // A branch-level `enum` that is NOT an array is the same malformed node:
+    // `validate_mfjs_parameters` rejects the document wholesale
+    // (`InvalidKeywordValue`). Reading it as "this branch declares no pin"
+    // fell through to the declared-type arm below, and the distribution then
+    // REPLACED the invalid keyword with the distributed subset — converting a
+    // fail-closed rejection into a valid, rewritten schema (round-19 review).
+    // Cannot decide → the whole distribution declines, exactly like the
+    // malformed-`type` arms above.
+    if let Some(declared_enum) = branch_obj.get("enum")
+        && !declared_enum.is_array()
+    {
+        return BranchAdmission::Unproven;
+    }
+    // `nullable: true` is the module's additive null marker — the merge
+    // algebra (`schema_provably_excludes_null`'s early return), the
+    // collapses (`mark_nullable`), and the reification all treat the branch
+    // as admitting null beside its declared type. Reading a null value as
+    // excluded by the declared type alone dropped live null members and
+    // their sole admitting branch: `{anyOf:[{type:"string",nullable:true},
+    // {type:"integer"}], enum:[null, 1]}` shipped as
+    // `{anyOf:[{type:"integer",enum:[1]}]}` — a silently narrowed contract
+    // past a green validator (round-17 review). The exact wire form is not
+    // writable (an `enum:[null]` beside `type:"string"` fails the
+    // validator's own per-type rule), so this cannot decide → the whole
+    // distribution declines, the same rule as the malformed-type arm above.
+    if value.is_null() && branch_obj.get("nullable") == Some(&Value::Bool(true)) {
+        return BranchAdmission::Unproven;
+    }
+    // Whether the branch's own declared type admits the instance. A pin
+    // arm admits only members its declared type also admits:
+    // `{type:"string", enum:["a", null]}` genuinely excludes the null
+    // member, and treating it as admitted wrote a validator-rejected
+    // `enum` although dropping the member here is the exact intersection
+    // (round-13 review).
+    let declared_type_admits = |instance: &Value| match branch_obj.get("type") {
+        None => true,
+        Some(Value::String(branch_type)) => instance_data_is_type(instance, branch_type),
+        Some(Value::Array(members)) => members.iter().any(|member| {
+            member
+                .as_str()
+                .is_some_and(|t| instance_data_is_type(instance, t))
+        }),
+        Some(_) => false,
+    };
+    // An arm that already pins its instances admits exactly its members:
+    // `Optional[Literal["a"]] = "a"` and `z.enum([...]).nullable().default(x)`
+    // ship as `anyOf:[{type,enum,default},{type:null}]` — the wire form base
+    // flattened them into — instead of being dropped with the default
+    // stranded on the node (round-9 review P2-1).
+    if let Some(members) = branch_obj.get("enum").and_then(Value::as_array) {
+        // Membership in the pin set must be PROVEN either way: equality
+        // beyond ±2^53 is undecidable (`schema_value_comparison` → `None`),
+        // and `schema_value_equal`'s unknown-as-different fallback would
+        // read a provably-live value as provably dead — dropping it and its
+        // sole admitting branch, a silently narrowed contract past a green
+        // validator (round-15 review). The merge callers abandon on `None`
+        // (helper doc above); this pass's Unproven decline is the same rule.
+        let mut proven_member = false;
+        for member in members {
+            match schema_value_comparison(member, value) {
+                Some(true) => {
+                    proven_member = true;
+                    break;
+                }
+                Some(false) => {}
+                None => return BranchAdmission::Unproven,
+            }
+        }
+        return if proven_member && declared_type_admits(value) {
+            BranchAdmission::Admits
+        } else {
+            BranchAdmission::Excludes
+        };
+    }
+    if let Some(constant) = branch_obj.get("const") {
+        return match schema_value_comparison(constant, value) {
+            // Same undecidability rule as the enum arm above.
+            None => BranchAdmission::Unproven,
+            Some(proven_equal) => {
+                if proven_equal && declared_type_admits(value) {
+                    BranchAdmission::Admits
+                } else {
+                    BranchAdmission::Excludes
+                }
+            }
+        };
+    }
+    match branch_obj.get("type") {
+        None => BranchAdmission::Admits,
+        Some(Value::String(branch_type)) => {
+            if instance_data_is_type(value, branch_type) {
+                BranchAdmission::Admits
+            } else {
+                BranchAdmission::Excludes
+            }
+        }
+        Some(Value::Array(members)) => {
+            if members.iter().any(|member| {
+                member
+                    .as_str()
+                    .is_some_and(|t| instance_data_is_type(value, t))
+            }) {
+                BranchAdmission::Admits
+            } else {
+                BranchAdmission::Excludes
+            }
+        }
+        Some(_) => BranchAdmission::Excludes,
+    }
+}
+
+/// Whether one branch provably admits an instance value for the DEFAULT
+/// distribution: an annotation, so an `Unproven` branch simply receives
+/// nothing rather than declining the pass — the node `default` still
+/// removes only when some provable branch carried it, and a `$ref` branch
+/// can never carry the annotation anyway (the `$ref`-sibling whitelist
+/// rejects it), so skipping it loses no contract, only annotation reach.
+fn branch_admits_instance(branch: &Value, value: &Value) -> bool {
+    branch_admission(branch, value) == BranchAdmission::Admits
+}
+
+/// Annotate every admitting branch with one instance-data value. Returns
+/// whether the value was distributed. An arm that declares its own `default`
+/// keeps it: both are annotations, and the arm's is the more specific
+/// declaration.
+///
+/// Each admission is charged by the serialized operand *before* anything is
+/// cloned: a large node `default` over many type-less branches used to
+/// materialise the whole product and only fail afterwards at the validator's
+/// document budget — the clone-then-reject shape the enum path's round-9 fix
+/// retired. Past the budget the distribution declines (the node keeps its
+/// `default`, which then fails the union-sibling whitelist as before).
+fn distribute_single_instance_value(branches: &mut [Value], key: &str, value: &Value) -> bool {
+    let Ok(value_bytes) = serde_json::to_vec(value) else {
+        return false;
+    };
+    let mut admitting: Vec<usize> = Vec::new();
+    let mut projected_addition = 0usize;
+    for (index, branch) in branches.iter().enumerate() {
+        if branch_admits_instance(branch, value) {
+            admitting.push(index);
+            projected_addition = projected_addition.saturating_add(value_bytes.len());
+            if projected_addition > MFJS_MAX_SCHEMA_BYTES {
+                return false;
+            }
+        }
+    }
+    let mut distributed = false;
+    for index in admitting {
+        if let Some(branch_obj) = branches[index].as_object_mut() {
+            branch_obj
+                .entry(key.to_string())
+                .or_insert_with(|| value.clone());
+            distributed = true;
+        }
+    }
+    distributed
+}
+
+/// Ceiling for the enum-arm membership scans of one enum distribution:
+/// `values × arm members` comparisons, judged up front. Past it the node
+/// keeps its `enum` and fails the union-sibling whitelist, exactly the
+/// outcome such a document had before enum arms were admitted.
+const KIMI_MAX_ENUM_ARM_COMPARISONS: usize = 100_000;
+
+/// Distribute a node-level `enum` across the branches: each admitting
+/// branch carries the values its type admits, and a branch admitting no
+/// value is dropped exactly. A node value admitted by no branch was already
+/// unsatisfiable under the original schema and drops from the distributed
+/// form exactly. Returns whether at least one node value survives on at
+/// least one surviving branch — the all-values-dead case keeps the
+/// fail-closed decline, since no MFJS wire form expresses "never valid".
+///
+/// Admission is recorded as value indices first and cloned only once the
+/// whole pass has stayed inside [`MFJS_MAX_TOTAL_ENUM_VALUES`], so the
+/// product of values and arms is never materialised for a document the
+/// validator rejects anyway.
+fn distribute_enum_across_branches(
+    branches: &mut Vec<Value>,
+    values: &[Value],
+) -> Result<bool, KimiParameterSchemaError> {
+    // Enum arms are scanned per value; bound that product up front instead
+    // of discovering it inside the loop.
+    let arm_members: usize = branches
+        .iter()
+        .filter_map(|branch| branch.get("enum").and_then(Value::as_array))
+        .map(Vec::len)
+        .sum();
+    if values.len().saturating_mul(arm_members) > KIMI_MAX_ENUM_ARM_COMPARISONS {
+        return Ok(false);
+    }
+    // `admitted[index]` lists the indices of `values` that branch `index`
+    // admits, so each value is cloned at most once per admitting branch.
+    let mut admitted: Vec<Vec<usize>> = vec![Vec::new(); branches.len()];
+    let mut admitted_total = 0usize;
+    let mut dead_values = 0usize;
+    for (value_index, value) in values.iter().enumerate() {
+        let mut value_admitted = false;
+        for (index, branch) in branches.iter().enumerate() {
+            match branch_admission(branch, value) {
+                BranchAdmission::Admits => {
+                    value_admitted = true;
+                    admitted_total += 1;
+                    if admitted_total > MFJS_MAX_TOTAL_ENUM_VALUES {
+                        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+                    }
+                    admitted[index].push(value_index);
+                }
+                BranchAdmission::Excludes => {}
+                // `$ref`, nested composition, and bare-`true` branches have
+                // locally undecidable admission: a `false` here is not a
+                // proof of emptiness. The documented contract is to decline
+                // so the node-level `enum` fails the union-sibling
+                // whitelist; reading this arm as "provably dead" instead
+                // dropped such branches and any value only they admitted —
+                // a silently narrowed contract past a green validator,
+                // against this helper's own doc (round-13 review).
+                BranchAdmission::Unproven => return Ok(false),
+            }
+        }
+        // A node value no branch admits was already unsatisfiable under the
+        // ORIGINAL schema — a union requires a live branch beside the node
+        // `enum`, so no instance can be that value. Dropping it from the
+        // distributed form is the exact intersection, not a widening; the
+        // previous early decline dropped the whole tool although the exact
+        // form existed (round-11 review).
+        if !value_admitted {
+            dead_values += 1;
+        }
+    }
+    if dead_values == values.len() {
+        // Every node value is unsatisfiable: the original schema admits no
+        // instance at all, and no MFJS wire form expresses "never valid"
+        // exactly — keep the fail-closed decline.
+        return Ok(false);
+    }
+    let mut kept = Vec::new();
+    for (branch, subset) in branches.iter().zip(admitted) {
+        if subset.is_empty() {
+            continue;
+        }
+        let Some(branch_obj) = branch.as_object() else {
+            return Ok(false);
+        };
+        // `enum` is only shippable on string|number|integer nodes
+        // (`mfjs_keyword_allowed_for_type`), so the written form must match
+        // the branch's carrier (round-10 review): a null branch stays bare —
+        // it admits exactly the null member, which is precisely its admitted
+        // subset — and a value admitted by a boolean branch has no exact wire
+        // form at all, so the whole distribution declines and the node-level
+        // `enum` fails the union-sibling whitelist exactly as before. A
+        // `{const: null}` branch is the same exact null carrier under a
+        // different spelling: it admits the null member and nothing else,
+        // its own const arm stamps `{type: "null"}` in the normalize pass,
+        // and writing `enum: [null]` beside that would be rejected although
+        // the bare branch is the exact distributed form (round-13 review).
+        let branch_type = branch_obj.get("type").and_then(Value::as_str);
+        if branch_type == Some("boolean") {
+            return Ok(false);
+        }
+        let branch_is_null_const = branch_obj.get("const") == Some(&Value::Null);
+        let subset_values: Vec<Value> = subset
+            .into_iter()
+            .map(|index| values[index].clone())
+            .collect();
+        // Whether the admitted subset carries null decides which
+        // null-admission markers the written branch may keep (see below).
+        let subset_admits_null = subset_values.iter().any(Value::is_null);
+        // A branch that admits by being type-less gains the members'
+        // MFJS type, mirroring the `const` inference: an untyped
+        // arm carrying only `enum` would fail `MissingType` although the
+        // typed form is exact (Pydantic v2 emits untyped `{"enum":[...]}` for
+        // plain Python Enums). A string beside a numeric member has no exact
+        // typed landing and fails closed as before.
+        let inferred_type = if branch_type.is_none() {
+            mfjs_enum_member_type(&subset_values)
+        } else {
+            None
+        };
+        let mut branch_obj = branch_obj.clone();
+        if branch_type != Some("null") && !branch_is_null_const {
+            branch_obj.insert("enum".to_string(), Value::Array(subset_values));
+            if let Some(schema_type) = inferred_type {
+                branch_obj.insert("type".to_string(), Value::String(schema_type.to_string()));
+            }
+        }
+        // The written `enum` pins this branch to exactly its admitted
+        // subset, but a null-admission marker that survives the pin is
+        // re-expanded by the child normalize pass into a bare
+        // `{type:"null"}` arm that the pin does not constrain:
+        // `{anyOf:[{type:"string",nullable:true},{type:"integer"}],
+        // enum:["a",1]}` shipped as
+        // `{anyOf:[{anyOf:[{type:"string",enum:["a"]},{type:"null"}]},
+        // {type:"integer",enum:[1]}]}`, re-admitting the null the node
+        // enum forbade — a silent widening past a green validator. The
+        // subset is the exact intersection, so a marker the subset does
+        // not admit is dropped here: `nullable: true`, and a `null` member
+        // of an array-form `type`. A subset that does admit null keeps
+        // both; a type array left with no member has no exact writable
+        // form, so the whole distribution declines (fail closed).
+        if !subset_admits_null {
+            if branch_obj.get("nullable") == Some(&Value::Bool(true)) {
+                branch_obj.remove("nullable");
+            }
+            if let Some(Value::Array(members)) = branch_obj.get("type") {
+                let retained: Vec<Value> = members
+                    .iter()
+                    .filter(|member| member.as_str() != Some("null"))
+                    .cloned()
+                    .collect();
+                if retained.is_empty() {
+                    return Ok(false);
+                }
+                if retained.len() != members.len() {
+                    branch_obj.insert("type".to_string(), Value::Array(retained));
+                }
+            }
+        }
+        kept.push(Value::Object(branch_obj));
+    }
+    if kept.is_empty() {
+        return Ok(false);
+    }
+    *branches = kept;
+    Ok(true)
 }
 
 fn normalize_kimi_child_schemas(schema: &mut Value) -> Result<(), KimiParameterSchemaError> {
@@ -7555,25 +10732,30 @@ fn normalize_kimi_child_schemas(schema: &mut Value) -> Result<(), KimiParameterS
         return Err(KimiParameterSchemaError::InvalidSchemaNode);
     };
 
+    // A branch under a TYPED parent union must keep its array-form `type`
+    // for the typed-parent projection's exact per-branch intersection; the
+    // array-form expansion below would nest a union inside the branch and
+    // lose that narrowing.
+    let typed_union_parent = obj.contains_key("type") && obj.contains_key("anyOf");
     for map_key in ["properties", "$defs"] {
         if let Some(children) = obj.get_mut(map_key).and_then(Value::as_object_mut) {
             for child in children.values_mut() {
-                normalize_kimi_compatibility(child, false)?;
+                normalize_kimi_compatibility(child, false, false)?;
             }
         }
     }
 
     if let Some(items) = obj.get_mut("items") {
-        normalize_kimi_compatibility(items, false)?;
+        normalize_kimi_compatibility(items, false, false)?;
     }
     if let Some(additional) = obj.get_mut("additionalProperties")
         && additional.is_object()
     {
-        normalize_kimi_compatibility(additional, false)?;
+        normalize_kimi_compatibility(additional, false, false)?;
     }
     if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
         for branch in branches {
-            normalize_kimi_compatibility(branch, false)?;
+            normalize_kimi_compatibility(branch, false, typed_union_parent)?;
         }
     }
     Ok(())
@@ -7581,12 +10763,95 @@ fn normalize_kimi_child_schemas(schema: &mut Value) -> Result<(), KimiParameterS
 
 /// Whether a `const` value maps onto an MFJS-supported enum literal:
 /// strings and numbers do (their const→enum landing is verbatim), while
-/// bool/null consts have no supported equivalent — a translated
-/// `enum: [true]` is stripped downstream and would silently widen the pin
-/// to its bare declared type (review 4539829125), so they fail closed
-/// like object/array consts.
+/// bool/null consts have no supported equivalent and fail closed like
+/// object/array consts.
 fn is_mfjs_scalar_const(value: &Value) -> bool {
     value.is_string() || value.is_number()
+}
+
+/// The MFJS validator's supported keyword set, exactly (see
+/// [`validate_mfjs_parameters`]). Exposed for the registry oracle's
+/// relaxed-arm keyword-drift gate: a relaxed schema ships verbatim, so a
+/// keyword appearing there outside this whitelist — or the reviewed
+/// walle-default extras the catalog deliberately carries — must be a
+/// conscious, test-visible decision (round-10 review).
+pub(crate) const MFJS_SUPPORTED_KEYWORDS: &[&str] = &[
+    "$ref",
+    "$defs",
+    "anyOf",
+    "properties",
+    "additionalProperties",
+    "items",
+    "type",
+    "enum",
+    "required",
+    "default",
+    "description",
+];
+
+/// The reviewed keyword extras the relaxed (`strict:false`) Moonshot lane
+/// admits beyond [`MFJS_SUPPORTED_KEYWORDS`]. ONE constant, shared by the
+/// production gate (`client::chat::moonshot_relaxed_schema_keywords_are_supported`)
+/// and the registry catalog oracle's drift gate
+/// (`tools::registry::tests`), so a keyword can never drift between what
+/// production admits and what CI measures (round-19 review; the previous
+/// duplicated copies were kept in step only by a doc comment).
+///
+/// This is NOT a widening of the MFJS contract. It is the exact reviewed set
+/// the first-party relaxed built-ins deliberately carry: the walle
+/// default-level keywords the vendor's own static checker flags, plus the
+/// keywords walle's source accepts at its default level that the published
+/// MFJS specification's narrower whitelist omits. Dropping them would
+/// silently shrink the shipped catalog; the residual they represent is what
+/// the merge-gating live smoke settles, and it is disclosed in the PR body.
+///
+/// Everything outside `MFJS_SUPPORTED_KEYWORDS` ∪ this set — `not`,
+/// `if`/`then`/`else`, `unevaluatedProperties`, `contains`,
+/// `propertyNames`, `patternProperties`, `uniqueItems`, `multipleOf`,
+/// `definitions`, `dependencies`, `examples` and
+/// the rest — drops the tool per-tool rather than reaching the wire, because
+/// the relaxed lane ships a declared schema VERBATIM and a rejection there is
+/// a whole-request 400 against a session-pinned tools array. A new keyword
+/// here must be a conscious, test-visible decision.
+pub(crate) const MOONSHOT_RELAXED_REVIEWED_KEYWORDS: &[&str] = &[
+    // The walle default-level keywords the reviewed relaxed built-ins carry.
+    "oneOf",
+    "const",
+    "dependentSchemas",
+    // The conditional-requirement family ships as a pair: the provider guide
+    // documents both spellings as reaching the wire, and an existing MCP tool
+    // declaring only `dependentRequired` would vanish from the catalog on
+    // this route alone while its `dependentSchemas` sibling passed
+    // (round-19 review P2).
+    "dependentRequired",
+    // Keywords walle's source accepts at its default level but the MFJS
+    // specification's narrower whitelist does not.
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+    "pattern",
+    "format",
+    "title",
+    "$comment",
+    "$id",
+    "$schema",
+    "prefixItems",
+];
+
+/// Whether one keyword is inside the MFJS validator's supported set.
+/// Test-only: production reads [`MFJS_SUPPORTED_KEYWORDS`] directly in
+/// [`validate_mfjs_parameters`]; the predicate exists for the registry
+/// oracle's relaxed-arm keyword-drift gate.
+#[cfg(test)]
+pub(crate) fn mfjs_keyword_is_supported(keyword: &str) -> bool {
+    MFJS_SUPPORTED_KEYWORDS.contains(&keyword)
 }
 
 /// Validate one fully normalized MFJS function-parameters schema.
@@ -7602,39 +10867,54 @@ fn is_mfjs_scalar_const(value: &Value) -> bool {
 /// (walle `SupportedKeywords`) additionally accepts `title`, `$id`, and the
 /// min/max bound keywords, but its published specification does not — on the
 /// conflicting documents the specification text governs, so the narrower set
-/// wins and the advisory keywords are stripped upstream in the sanitizer.
+/// wins. Annotations are stripped upstream; bounds fail validation.
 pub fn validate_mfjs_parameters(parameters: &Value) -> Result<(), KimiParameterSchemaError> {
+    // Depth and byte budgets are checked once here (the caller's entry guard
+    // re-checks defensively); a second byte serialization after the root
+    // checks was dead duplication — nothing mutates in between (round-10
+    // review).
+    if !schema_within_mfjs_local_budgets(parameters) {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     let root = parameters
         .as_object()
         .ok_or(KimiParameterSchemaError::RootMustBeObject)?;
-    if root.get("type").and_then(Value::as_str) != Some("object")
+    if root.contains_key("oneOf")
         || root.contains_key("anyOf")
-        || root.contains_key("oneOf")
         || root.contains_key("allOf")
         || root.contains_key("$ref")
+        || root.get("type").and_then(Value::as_str) != Some("object")
     {
         return Err(KimiParameterSchemaError::RootMustBeObject);
-    }
-    if serde_json::to_vec(parameters)
-        .map(|encoded| encoded.len() > MFJS_MAX_SCHEMA_BYTES)
-        .unwrap_or(true)
-    {
-        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
 
     let mut state = MfjsValidationState::new(parameters);
     state.validate_schema(parameters, true, false, 0, 0)?;
 
     let mut visiting_refs = HashSet::new();
-    let mut prepass_work = 0usize;
+    let mut termination_state = MfjsTerminationState::default();
     if !mfjs_schema_can_terminate(
         parameters,
         parameters,
         &mut visiting_refs,
         0,
-        &mut prepass_work,
+        &mut termination_state,
     )? {
         return Err(KimiParameterSchemaError::NonTerminatingReference);
+    }
+    if let Some(definitions) = root.get("$defs").and_then(Value::as_object) {
+        for definition in definitions.values() {
+            visiting_refs.clear();
+            if !mfjs_schema_can_terminate(
+                definition,
+                parameters,
+                &mut visiting_refs,
+                0,
+                &mut termination_state,
+            )? {
+                return Err(KimiParameterSchemaError::NonTerminatingReference);
+            }
+        }
     }
 
     // One shared walk state across the root and every named definition: the
@@ -7657,22 +10937,17 @@ pub fn validate_mfjs_parameters(parameters: &Value) -> Result<(), KimiParameterS
 // note, not a document clause: the MFJS specification sets no numeric
 // limits): MaxAnyOfItems=500, MaxTotalPropertiesKeysNum=3000,
 // MaxSchemaDepth=30, MaxEnumItems=1000, MaxEnumStringLength=75000.
-// MaxSchemaSize=120000 below already matches. The alignment exists so a
-// third-party schema the server's own validator would accept is not dropped
-// by an engine-local tightening. The enum-length check threshold stays
-// engine-local: applying the same MaxEnumStringLength budget from 250 values
-// up is a stricter checking cadence than walle's 2500-value threshold, never
-// a wider budget. Scope caveat, same spirit: walle's MaxEnumItems is
-// per-node (`len(enum) > MaxEnumItems` in keyword_validators.go) while
-// MFJS_MAX_TOTAL_ENUM_VALUES accumulates across the whole document, so a
-// multi-node document can be dropped here at a total the server would
-// accept node-by-node. MFJS_MAX_STRUCTURAL_DEPTH is engine-only — a
-// recursion guard for this walker, not a walle budget.
+// MaxSchemaSize=120000 below already matches. Local rules deliberately take
+// the stricter intersection and must not be relaxed merely because walle
+// accepts a shape: the enum-length budget arms at any entry count rather
+// than walle's 250-value floor (a small enum must not carry one oversized
+// string), and MFJS_MAX_TOTAL_ENUM_VALUES is document-wide rather than
+// per-node. MFJS_MAX_STRUCTURAL_DEPTH is also an engine-local safety guard;
+// raw input is checked iteratively before clone or recursive normalization.
 const MFJS_MAX_ANY_OF_ITEMS: usize = 500;
 const MFJS_MAX_OBJECT_DEPTH: usize = 30;
 const MFJS_MAX_TOTAL_PROPERTIES: usize = 3_000;
 const MFJS_MAX_TOTAL_ENUM_VALUES: usize = 1_000;
-const MFJS_ENUM_LENGTH_CHECK_THRESHOLD: usize = 250;
 const MFJS_MAX_ENUM_STRING_LENGTH: usize = 75_000;
 const MFJS_MAX_SCHEMA_BYTES: usize = 120_000;
 const MFJS_MAX_STRUCTURAL_DEPTH: usize = 64;
@@ -7728,24 +11003,14 @@ impl<'a> MfjsValidationState<'a> {
         // source's `SupportedKeywords` additionally contains `title`, `$id`,
         // and the min/max bound keywords, but the published specification
         // does not list them; the document governs, so they sit outside this
-        // set (the sanitizer strips them upstream, so only a direct
-        // unsanitized call can reach this rejection).
-        const ALLOWED_KEYWORDS: &[&str] = &[
-            "$ref",
-            "$defs",
-            "anyOf",
-            "properties",
-            "additionalProperties",
-            "items",
-            "type",
-            "enum",
-            "required",
-            "default",
-            "description",
-        ];
+        // set. The Kimi candidate pipeline keeps bounds deliberately (only
+        // annotations are stripped upstream), so a bounds-carrying schema
+        // reaches and fails THIS rejection — which is exactly why tools
+        // carrying such keywords must opt into the explicit strict:false
+        // relaxed lane at their ToolSpec boundary (review 6061318874).
         if obj
             .keys()
-            .any(|keyword| !ALLOWED_KEYWORDS.contains(&keyword.as_str()))
+            .any(|keyword| !MFJS_SUPPORTED_KEYWORDS.contains(&keyword.as_str()))
         {
             return Err(KimiParameterSchemaError::UnsupportedKeyword);
         }
@@ -7765,7 +11030,10 @@ impl<'a> MfjsValidationState<'a> {
                 .as_object()
                 .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
             for (name, definition) in definitions {
-                if name.is_empty() || name.contains('/') {
+                if name.is_empty()
+                    || name.contains('/')
+                    || !mfjs_definition_keys_are_addressable(definition)
+                {
                     return Err(KimiParameterSchemaError::InvalidKeywordValue);
                 }
                 self.validate_schema(definition, false, false, 0, structural_depth + 1)?;
@@ -7951,6 +11219,44 @@ fn mfjs_literal_kind(value: &Value) -> Option<MfjsLiteralKind> {
     }
 }
 
+/// The single MFJS type an `enum` member set maps onto, or `None` when the
+/// members have no exact typed landing: a string beside a numeric member,
+/// or an unsupported literal. Homogeneous members map onto their own type,
+/// and an integral member beside a float member maps onto `number` — MFJS
+/// type `number` admits both spellings (the validator's `number` arm takes
+/// every JSON number, integers included), the members stay pinned by the
+/// `enum`, and the mixed set previously failed `MissingType` although the
+/// typed form was exact (round-13 review; round-10 review — Pydantic v2
+/// emits untyped `{"enum":[...]}` for plain Python Enums, and
+/// `{enum:[...]}` ≡ `{type:"string",enum:[...]}` exactly).
+fn mfjs_enum_member_type(values: &[Value]) -> Option<&'static str> {
+    let mut saw_string = false;
+    let mut saw_integer = false;
+    let mut saw_float = false;
+    for value in values {
+        match mfjs_literal_kind(value)? {
+            MfjsLiteralKind::String => saw_string = true,
+            MfjsLiteralKind::Integer => saw_integer = true,
+            MfjsLiteralKind::Number => saw_float = true,
+        }
+    }
+    if saw_string {
+        return if saw_integer || saw_float {
+            None
+        } else {
+            Some("string")
+        };
+    }
+    if saw_integer || saw_float {
+        // Integer-only keeps the tighter carrier; any float member widens
+        // the exact landing to `number`, which is still exact because the
+        // `enum` keeps pinning the members.
+        Some(if saw_float { "number" } else { "integer" })
+    } else {
+        None
+    }
+}
+
 fn validate_mfjs_enum(
     value: &Value,
     schema_type: &str,
@@ -7980,17 +11286,18 @@ fn validate_mfjs_enum(
         return Err(KimiParameterSchemaError::InvalidKeywordValue);
     }
 
-    if values.len() > MFJS_ENUM_LENGTH_CHECK_THRESHOLD {
-        let encoded_length = values.iter().try_fold(0usize, |total, value| {
-            let literal_length = value
-                .as_str()
-                .map(str::len)
-                .unwrap_or_else(|| value.to_string().len());
-            total.checked_add(literal_length)
-        });
-        if encoded_length.is_none_or(|length| length > MFJS_MAX_ENUM_STRING_LENGTH) {
-            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
-        }
+    // The per-string length budget arms at any entry count: gating it on a
+    // minimum enum size would let a small enum carry one oversized string
+    // the wire rejects (round-4 review).
+    let encoded_length = values.iter().try_fold(0usize, |total, value| {
+        let literal_length = value
+            .as_str()
+            .map(str::len)
+            .unwrap_or_else(|| value.to_string().len());
+        total.checked_add(literal_length)
+    });
+    if encoded_length.is_none_or(|length| length > MFJS_MAX_ENUM_STRING_LENGTH) {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
     Ok(())
 }
@@ -8006,7 +11313,15 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
         return Some(document);
     }
     let name = reference.strip_prefix("#/$defs/")?;
-    if name.is_empty() || name.contains('/') {
+    // Admission and resolution must judge one spelling: the JSON Pointer
+    // lookup below decodes `~1`→`/` and `~0`→`~` (serde_json applies the
+    // same replace order), so the single-name rule runs on the decoded form.
+    // A literal `~1` in a `$defs` key stays reachable through its escaped
+    // `~01` spelling, while an escaped slash can no longer pass the raw-name
+    // check and then resolve elsewhere — deeper into the document or into a
+    // misleading `InvalidReference` (round-4 review).
+    let decoded = name.replace("~1", "/").replace("~0", "~");
+    if decoded.is_empty() || decoded.contains('/') {
         return None;
     }
     document
@@ -8014,26 +11329,58 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
         .filter(|target| target.is_object())
 }
 
-/// The termination prepass runs before the expanded-depth walk, and its
-/// per-branch/per-property `visiting_refs` clones can multiply shared-subgraph
-/// work the same way the walk did: a compact DAG of duplicate refs with a
-/// required non-terminating leaf explores every path before it can answer.
-/// The `work` counter bounds TOTAL visits under
-/// [`MFJS_MAX_EXPANDED_STATES`] and fails closed into the same per-tool drop
-/// (review thread on 5896144003) — the memoized walk downstream does not run
-/// when this prepass answers.
+/// walle's `validateNoSlashInKeys`: inside a `$defs` entry, every object
+/// key at any nesting — through object values and array elements, literal
+/// instance data included — must be slash-free, because a JSON Pointer
+/// segment cannot address a key that carries `/`. The entry budget has
+/// already bounded the depth, so the recursion is stack-safe. Checking only
+/// the entry's own keys let a definition-local property such as
+/// `"text/html"` ship on a document the server rejects (round-9 review).
+fn mfjs_definition_keys_are_addressable(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj
+            .iter()
+            .all(|(key, child)| !key.contains('/') && mfjs_definition_keys_are_addressable(child)),
+        Value::Array(items) => items.iter().all(mfjs_definition_keys_are_addressable),
+        _ => true,
+    }
+}
+
+/// Termination is a pure function of the node: the walk only descends into
+/// schemas a finite instance is actually forced through (required object
+/// properties, arrays with a positive `minItems`), so an untainted verdict
+/// memoizes on node identity and structural depth alone. Nodes whose subtree
+/// hit the reference-cycle guard keep their path context — a guard early
+/// return is only valid for the active reference set — so they are never
+/// memoized and instead re-walk per path under the strict total-state
+/// budget. This keeps shared acyclic reference DAGs linear without paying
+/// one owned active-path key per visited path (review 4689524122).
+#[derive(Default)]
+struct MfjsTerminationState {
+    memo: std::collections::HashMap<(usize, usize), bool>,
+    work: usize,
+    cycle_guard_hits: usize,
+}
+
 fn mfjs_schema_can_terminate(
     schema: &Value,
     document: &Value,
     visiting_refs: &mut HashSet<String>,
     structural_depth: usize,
-    work: &mut usize,
+    state: &mut MfjsTerminationState,
 ) -> Result<bool, KimiParameterSchemaError> {
-    *work += 1;
-    if *work > MFJS_MAX_EXPANDED_STATES {
+    if structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
-    if structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
+    // Every call is charged, reference hops and memo hits included. The
+    // memo makes a state's subtree cost once; what it did not bound was the
+    // fan-out in front of it — a re-walked node with hundreds of `$ref`
+    // children spent one uncharged hop per child per visit, so a ~20 KB
+    // document ran millions of calls against a 100,000 budget (round-9
+    // review P2-2). Each per-branch `visiting_refs` clone precedes exactly
+    // one charged call, so charging calls bounds the clones too.
+    state.work += 1;
+    if state.work > MFJS_MAX_EXPANDED_STATES {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
     let obj = schema
@@ -8042,105 +11389,126 @@ fn mfjs_schema_can_terminate(
 
     if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
         if !visiting_refs.insert(reference.to_string()) {
+            state.cycle_guard_hits += 1;
             return Ok(false);
         }
         let target = resolve_mfjs_reference(document, reference)
             .ok_or(KimiParameterSchemaError::InvalidReference)?;
         let terminates =
-            mfjs_schema_can_terminate(target, document, visiting_refs, structural_depth + 1, work)?;
+            mfjs_schema_can_terminate(target, document, visiting_refs, structural_depth + 1, state);
         visiting_refs.remove(reference);
-        return Ok(terminates);
+        return terminates;
     }
 
-    if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
-        for branch in branches {
-            let mut branch_refs = visiting_refs.clone();
-            if mfjs_schema_can_terminate(
-                branch,
-                document,
-                &mut branch_refs,
-                structural_depth + 1,
-                work,
-            )? {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
+    let key = (schema as *const Value as usize, structural_depth);
+    if let Some(cached) = state.memo.get(&key) {
+        return Ok(*cached);
     }
 
-    match obj.get("type").and_then(Value::as_str) {
-        Some("object") => {
-            let Some(required) = obj.get("required").and_then(Value::as_array) else {
-                return Ok(true);
-            };
-            if required.is_empty() {
-                return Ok(true);
-            }
-            let properties = obj
-                .get("properties")
-                .and_then(Value::as_object)
-                .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
-            for name in required {
-                let property = name
-                    .as_str()
-                    .and_then(|name| properties.get(name))
-                    .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
-                let mut property_refs = visiting_refs.clone();
-                if !mfjs_schema_can_terminate(
-                    property,
+    let guards_before = state.cycle_guard_hits;
+    let result = (|| {
+        if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
+            for branch in branches {
+                let mut branch_refs = visiting_refs.clone();
+                if mfjs_schema_can_terminate(
+                    branch,
                     document,
-                    &mut property_refs,
+                    &mut branch_refs,
                     structural_depth + 1,
-                    work,
+                    state,
                 )? {
-                    return Ok(false);
+                    return Ok(true);
                 }
             }
-            Ok(true)
+            return Ok(false);
         }
-        Some("array") => {
-            // `minItems` is outside the specification's supported set, so the
-            // sanitizer has already stripped it and an absent keyword reads
-            // as 0 — an empty array always satisfies, so the node terminates.
-            // A direct unsanitized validation call can still surface a
-            // carried `minItems` here; reading it as the lower bound stays
-            // the conservative reading.
-            let min_items = obj.get("minItems").and_then(Value::as_u64).unwrap_or(0);
-            if min_items == 0 {
-                return Ok(true);
+
+        match obj.get("type").and_then(Value::as_str) {
+            Some("object") => {
+                // walle's termination test is instance-based ("whether a
+                // finite instance exists"): optional properties and
+                // unconstrained additional keys are omission exits, so only
+                // REQUIRED properties can force a recursion that never
+                // bottoms out. A required name with no declared property is
+                // a malformed node and fails closed.
+                if let Some(required) = obj.get("required").and_then(Value::as_array)
+                    && !required.is_empty()
+                {
+                    let properties = obj
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
+                    for name in required {
+                        let property = name
+                            .as_str()
+                            .and_then(|name| properties.get(name))
+                            .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
+                        let mut property_refs = visiting_refs.clone();
+                        if !mfjs_schema_can_terminate(
+                            property,
+                            document,
+                            &mut property_refs,
+                            structural_depth + 1,
+                            state,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
             }
-            // Ported from codewhale-hq e3e563204 (the #7015 review
-            // follow-up): MFJS allows `items` to be absent, and an
-            // unconstrained array can always be satisfied, so absent `items`
-            // counts as terminating instead of failing with
-            // InvalidSchemaNode.
-            let Some(items) = obj.get("items") else {
-                return Ok(true);
-            };
-            mfjs_schema_can_terminate(items, document, visiting_refs, structural_depth + 1, work)
+            Some("array") => {
+                // An array whose lower bound is zero admits the empty
+                // instance, so a cyclic `items` schema still terminates;
+                // only a positive `minItems` forces an element (and only
+                // MFJS-unsupported bounds ever reach here unsanitized, so
+                // an absent keyword reads as zero).
+                let min_items = obj.get("minItems").and_then(Value::as_u64).unwrap_or(0);
+                if min_items == 0 {
+                    return Ok(true);
+                }
+                // MFJS allows `items` to be absent, and an unconstrained
+                // array can always be satisfied, so absent `items` counts
+                // as terminating instead of failing with InvalidSchemaNode.
+                let Some(items) = obj.get("items") else {
+                    return Ok(true);
+                };
+                mfjs_schema_can_terminate(
+                    items,
+                    document,
+                    visiting_refs,
+                    structural_depth + 1,
+                    state,
+                )
+            }
+            Some(schema_type) if is_mfjs_concrete_type(schema_type) => Ok(true),
+            _ => Err(KimiParameterSchemaError::MissingType),
         }
-        Some(schema_type) if is_mfjs_concrete_type(schema_type) => Ok(true),
-        _ => Err(KimiParameterSchemaError::MissingType),
+    })();
+    if let Ok(terminates) = result
+        && state.cycle_guard_hits == guards_before
+    {
+        state.memo.insert(key, terminates);
     }
+    result
 }
 
 /// Shared state for one [`validate_mfjs_expanded_depth`] traversal.
 ///
-/// `completed` memoizes fully-walked (node identity, property depth,
-/// structural depth) states: the walk's verdict for a state depends only on
-/// the state, and an error propagates before anything is memoized, so a
-/// shared acyclic reference subgraph reached again at the same depths is
-/// skipped instead of re-walked — a compact DAG of shared `$ref`s would
-/// otherwise recompute every path and turn request preparation into
-/// exponential synchronous work on a bounded-size document (review
-/// 5886233560). `visiting_refs` stays the per-path cycle guard; its early
-/// return is path-contextual, so it is never memoized. `work` counts
-/// computed states against [`MFJS_MAX_EXPANDED_STATES`].
+/// `completed` memoizes fully-walked (node identity, depths) states. The
+/// walk descends into schemas a finite instance is forced through, so a
+/// node's traversal is path-independent and needs no active-reference key;
+/// a node whose subtree hit the reference-cycle guard keeps its path
+/// context, so its entry is removed again and other paths re-walk it under
+/// the strict total-state budget (review 4689524122). `visiting_refs` stays
+/// the per-path cycle guard. `work` counts computed states against
+/// [`MFJS_MAX_EXPANDED_STATES`].
 #[derive(Default)]
 struct MfjsExpandedWalkState {
     visiting_refs: HashSet<String>,
     completed: HashSet<(usize, usize, usize)>,
     work: usize,
+    cycle_guard_hits: usize,
 }
 
 fn validate_mfjs_expanded_depth(
@@ -8153,12 +11521,21 @@ fn validate_mfjs_expanded_depth(
     if property_depth > MFJS_MAX_OBJECT_DEPTH || structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
+    // Charged on entry, before the reference arm: like the termination walk,
+    // an uncharged hop per `$ref` child let a re-walked node spend an
+    // unbounded number of calls in front of the budget (round-9 review
+    // P2-2).
+    state.work += 1;
+    if state.work > MFJS_MAX_EXPANDED_STATES {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     let obj = schema
         .as_object()
         .ok_or(KimiParameterSchemaError::InvalidSchemaNode)?;
 
     if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
         if !state.visiting_refs.insert(reference.to_string()) {
+            state.cycle_guard_hits += 1;
             return Ok(());
         }
         let target = resolve_mfjs_reference(document, reference)
@@ -8175,7 +11552,9 @@ fn validate_mfjs_expanded_depth(
     }
 
     // The document is never mutated during validation, so the node address
-    // is a stable identity for the memo.
+    // is a stable identity for the memo. Insert before walking so a
+    // descendant re-entry skips instead of re-descending; a cycle-tainted
+    // node drops its entry after the walk.
     let state_key = (
         schema as *const Value as usize,
         property_depth,
@@ -8184,11 +11563,8 @@ fn validate_mfjs_expanded_depth(
     if !state.completed.insert(state_key) {
         return Ok(());
     }
-    state.work += 1;
-    if state.work > MFJS_MAX_EXPANDED_STATES {
-        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
-    }
 
+    let guards_before = state.cycle_guard_hits;
     if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
         for property in properties.values() {
             validate_mfjs_expanded_depth(
@@ -8226,6 +11602,9 @@ fn validate_mfjs_expanded_depth(
             )?;
         }
     }
+    if state.cycle_guard_hits != guards_before {
+        state.completed.remove(&state_key);
+    }
     Ok(())
 }
 
@@ -8237,28 +11616,26 @@ mod kimi_tests {
     use serde_json::json;
 
     #[test]
-    fn kimi_sanitize_pushes_type_into_anyof_items() {
+    fn kimi_sanitize_intersects_parent_type_and_drops_contradictory_branches() {
         let mut schema = json!({
             "type": "object",
             "properties": {
                 "handle": {
-                    "type": "object",
+                    "type": "string",
                     "anyOf": [
                         {"type": "string"},
-                        {"type": "null"}
+                        {"type": "null"},
+                        {"type": "integer"}
                     ]
                 }
             }
         });
-        sanitize_for_kimi(&mut schema);
+        sanitize_for_kimi(&mut schema).expect("satisfiable schema must sanitize");
         let handle = &schema["properties"]["handle"];
-        assert!(
-            !handle.as_object().unwrap().contains_key("type"),
-            "root type should be removed"
-        );
+        assert!(!handle.as_object().unwrap().contains_key("type"));
         let any_of = handle["anyOf"].as_array().unwrap();
+        assert_eq!(any_of.len(), 1);
         assert_eq!(any_of[0]["type"], "string");
-        assert_eq!(any_of[1]["type"], "null");
     }
 
     #[test]
@@ -8271,7 +11648,7 @@ mod kimi_tests {
             ]
         });
 
-        sanitize_for_kimi(&mut schema);
+        sanitize_for_kimi(&mut schema).expect("satisfiable schema must sanitize");
 
         assert!(
             !schema.as_object().unwrap().contains_key("type"),
@@ -8319,13 +11696,11 @@ mod kimi_tests {
     }
 
     #[test]
-    fn mfjs_termination_prepass_is_bounded_on_shared_reference_dags() {
-        // The termination prepass clones its ref set per required property
-        // and memoizes nothing, so a compact shared DAG costs 2^depth walks
-        // even when every leaf terminates — synchronous request-preparation
-        // work the downstream memoized walk never reaches (review thread on
-        // 5896144003). The prepass now shares the total-work budget and
-        // fails closed into the same per-tool drop.
+    fn mfjs_termination_prepass_memoizes_required_shared_reference_dags() {
+        // Required properties are what the instance-based termination rule
+        // forces the walk through, so the shared-DAG shape below is the
+        // real worst case. The node+depth memo keeps the walk linear
+        // instead of exploring 2^depth duplicate paths.
         let mut definitions = serde_json::Map::new();
         definitions.insert(
             "D21".to_string(),
@@ -8351,13 +11726,108 @@ mod kimi_tests {
             "$defs": Value::Object(definitions)
         });
 
+        validate_mfjs_parameters(&schema)
+            .expect("the context-aware termination memo must keep a shared DAG linear");
+    }
+
+    #[test]
+    fn mfjs_termination_memo_includes_active_reference_context() {
+        // The cycle must run through a REQUIRED property to be real under
+        // the instance-based termination rule: an optional property is an
+        // omission exit. The first context's false verdict is guard-tainted,
+        // so it must not leak into the context without R.
+        let document = json!({
+            "type": "object",
+            "properties": {},
+            "$defs": {
+                "R": {"type": "string"},
+                "Shared": {
+                    "type": "object",
+                    "required": ["again"],
+                    "properties": {"again": {"$ref": "#/$defs/R"}}
+                }
+            }
+        });
+        let shared = document.pointer("/$defs/Shared").unwrap();
+        let mut visiting = HashSet::from(["#/$defs/R".to_string()]);
+        let mut state = MfjsTerminationState::default();
+
         assert!(
-            matches!(
-                validate_mfjs_parameters(&schema),
-                Err(KimiParameterSchemaError::ResourceLimitExceeded)
-            ),
-            "the termination prepass must trip the shared work budget on a \
-             shared-reference DAG: {schema}"
+            !mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut state)
+                .expect("an active R is a cycle in the first context")
+        );
+        visiting.clear();
+        assert!(
+            mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut state)
+                .expect("R terminates when it is no longer active"),
+            "a false result cached under active R must not leak into a context without R"
+        );
+    }
+
+    #[test]
+    fn mfjs_termination_admits_recursion_through_an_optional_property() {
+        // Review 4689524112: walle's termination test is instance-based —
+        // omitting an optional property is a finite instance, so recursion
+        // through it terminates and must not fail the tool.
+        let schema = json!({
+            "type": "object",
+            "properties": {"next": {"$ref": "#/$defs/node"}},
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "string"},
+                        "next": {"$ref": "#/$defs/node"}
+                    }
+                }
+            }
+        });
+
+        validate_mfjs_parameters(&schema)
+            .expect("optional-property recursion has a finite instance");
+    }
+
+    #[test]
+    fn mfjs_termination_admits_recursion_through_an_unbounded_array() {
+        // The empty array is a finite instance when no positive minItems
+        // forces an element, so a recursive `items` schema terminates.
+        let schema = json!({
+            "type": "object",
+            "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/node"}}},
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "children": {"type": "array", "items": {"$ref": "#/$defs/node"}}
+                    }
+                }
+            }
+        });
+
+        validate_mfjs_parameters(&schema).expect("empty-array recursion terminates");
+    }
+
+    #[test]
+    fn mfjs_termination_still_rejects_recursion_through_required_properties() {
+        // A required property forces at least one more nesting level, so the
+        // cycle never bottoms out — exactly walle's rejected shape.
+        let schema = json!({
+            "type": "object",
+            "required": ["next"],
+            "properties": {"next": {"$ref": "#/$defs/node"}},
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "required": ["next"],
+                    "properties": {"next": {"$ref": "#/$defs/node"}}
+                }
+            }
+        });
+
+        assert_eq!(
+            validate_mfjs_parameters(&schema).unwrap_err(),
+            KimiParameterSchemaError::NonTerminatingReference
         );
     }
 
@@ -8405,6 +11875,38 @@ mod kimi_tests {
     }
 
     #[test]
+    fn mfjs_expanded_walk_memo_includes_active_reference_context() {
+        let mut deep = json!({"type": "string"});
+        for _ in 0..MFJS_MAX_OBJECT_DEPTH + 1 {
+            deep = json!({"type": "object", "properties": {"next": deep}});
+        }
+        let document = json!({
+            "type": "object",
+            "properties": {},
+            "$defs": {
+                "R": {"type": "object", "properties": {"deep": deep}},
+                "Shared": {
+                    "type": "object",
+                    "properties": {"again": {"$ref": "#/$defs/R"}}
+                }
+            }
+        });
+        let shared = document.pointer("/$defs/Shared").unwrap();
+        let mut state = MfjsExpandedWalkState::default();
+        state.visiting_refs.insert("#/$defs/R".to_string());
+
+        validate_mfjs_expanded_depth(shared, &document, 0, 0, &mut state)
+            .expect("the active R reference skips its subtree in the first context");
+        state.visiting_refs.clear();
+
+        assert_eq!(
+            validate_mfjs_expanded_depth(shared, &document, 0, 0, &mut state),
+            Err(KimiParameterSchemaError::ResourceLimitExceeded),
+            "a cache entry created under an active R must not hide R's deep subtree"
+        );
+    }
+
+    #[test]
     fn kimi_sanitize_preserves_type_injected_into_nested_anyof_item() {
         let mut schema = json!({
             "type": "object",
@@ -8417,13 +11919,410 @@ mod kimi_tests {
             ]
         });
 
-        sanitize_for_kimi(&mut schema);
+        sanitize_for_kimi(&mut schema).expect("satisfiable schema must sanitize");
 
         let outer_item = &schema["anyOf"][0];
-        assert_eq!(outer_item["type"], "object");
+        assert!(outer_item.get("type").is_none());
+        assert_eq!(outer_item["anyOf"][0]["type"], "object");
         assert!(
             !schema.as_object().unwrap().contains_key("type"),
             "outer parent type should be removed"
+        );
+    }
+
+    #[test]
+    fn kimi_sanitize_keeps_untyped_ref_branches_of_a_typed_parent_union() {
+        // Round-4 review: an untyped `$ref` branch is exactly representable
+        // as a union member when its resolved target carries the parent
+        // type. Stamping the parent type onto it used to manufacture the
+        // `type` + `$ref` sibling pair the MFJS ref-sibling whitelist
+        // rejects, trading a resolvable reference for a misleading
+        // `InvalidReference`.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "anyOf": [{"$ref": "#/$defs/A"}, {"type": "string"}]
+                }
+            },
+            "$defs": {
+                "A": {"type": "object", "properties": {"x": {"type": "string"}}}
+            }
+        });
+
+        sanitize_for_kimi(&mut schema).expect("a $ref union branch must sanitize");
+
+        let payload = &schema["properties"]["payload"];
+        assert!(
+            !payload.as_object().unwrap().contains_key("type"),
+            "the verbatim reference target carries the parent type exactly"
+        );
+        let any_of = payload["anyOf"].as_array().unwrap();
+        assert_eq!(any_of.len(), 1, "the disjoint string branch is removed");
+        assert_eq!(
+            any_of[0],
+            json!({"$ref": "#/$defs/A"}),
+            "the reference branch ships verbatim"
+        );
+    }
+
+    #[test]
+    fn kimi_sanitize_drops_a_ref_branch_disjoint_from_the_typed_parent() {
+        // Round-5 review: verbatim-keeping an untyped `$ref` branch whose
+        // target does not carry the parent type shipped a constraint-free
+        // branch — the parent type has no wire carrier beside `$ref` or the
+        // union keyword. A provably disjoint target is a dead branch and is
+        // dropped exactly like a disjoint typed branch.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "anyOf": [{"$ref": "#/$defs/S"}, {"type": "object"}]
+                }
+            },
+            "$defs": {"S": {"type": "string"}}
+        });
+
+        sanitize_for_kimi(&mut schema).expect("a disjoint ref branch projects as dead");
+
+        let payload = &schema["properties"]["payload"];
+        assert!(!payload.as_object().unwrap().contains_key("type"));
+        assert_eq!(payload["anyOf"], json!([{"type": "object"}]));
+    }
+
+    #[test]
+    fn kimi_sanitize_aborts_a_node_when_a_ref_target_is_broader_than_the_parent() {
+        // The direct sanitizer never follows references: the node keeps its
+        // `type` + `anyOf` pair with the reference verbatim, deferring to
+        // the validator.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "anyOf": [{"$ref": "#/$defs/N"}]
+                }
+            },
+            "$defs": {"N": {"type": "number"}}
+        });
+
+        sanitize_for_kimi(&mut schema)
+            .expect("the sanitizer defers the rejection to the validator");
+
+        let count = &schema["properties"]["count"];
+        assert_eq!(
+            count["type"], "integer",
+            "the parent type must stay on the node when a branch cannot project"
+        );
+        assert_eq!(count["anyOf"], json!([{"$ref": "#/$defs/N"}]));
+
+        // The parameters pipeline inlines the resolvable reference first
+        // (round-14 review), so the typed-parent projection sees the real
+        // branch: `number` is strictly broader than `integer`, and the exact
+        // intersection is the parent type alone — the over-broad branch is
+        // subsumed, not shipped, and the exact form ships instead of the
+        // old fail-closed rejection.
+        let mut candidate = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "anyOf": [{"$ref": "#/$defs/N"}]}
+            },
+            "$defs": {"N": {"type": "number"}}
+        });
+        sanitize_for_kimi_parameters(&mut candidate)
+            .expect("the subsumed over-broad branch leaves the exact parent type");
+        assert_eq!(
+            candidate["properties"]["count"],
+            json!({"type": "integer"}),
+            "the exact intersection is the parent type alone",
+        );
+    }
+
+    #[test]
+    fn kimi_sanitize_aborts_a_node_on_an_unresolvable_ref_branch() {
+        // Same carrier rule for an unresolvable reference: exactness cannot
+        // be proven, so the node keeps `type` + `anyOf` and validation
+        // rejects the tool closed.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "anyOf": [{"$ref": "#/$defs/Missing"}]
+                }
+            }
+        });
+
+        sanitize_for_kimi(&mut schema)
+            .expect("the sanitizer defers the rejection to the validator");
+
+        let count = &schema["properties"]["count"];
+        assert_eq!(count["type"], "integer");
+        assert_eq!(count["anyOf"], json!([{"$ref": "#/$defs/Missing"}]));
+
+        let mut candidate = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "anyOf": [{"$ref": "#/$defs/Missing"}]}
+            }
+        });
+        assert!(
+            sanitize_for_kimi_parameters(&mut candidate).is_err(),
+            "an unresolvable branch reference must fail the tool closed"
+        );
+    }
+
+    #[test]
+    fn kimi_sanitize_narrows_array_typed_branches_to_the_parent_intersection() {
+        // Same carrier rule for array-form `type` branches: members are
+        // narrowed to their exact intersection with the parent, which is
+        // always a single MFJS carrier — the parent whenever any member
+        // survives as it, else the narrowed subtype — and the projection
+        // falls through to the nested-union walk so `type` never ships
+        // beside a union keyword. Re-shipping the narrowed array failed
+        // validation outright and dropped the whole tool (round-6 review),
+        // so this pin runs the full parameters pipeline, validator
+        // included.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {
+                    "type": "object",
+                    "anyOf": [{"type": ["string", "object"]}, {"type": "string"}]
+                },
+                "b": {"type": "number", "anyOf": [{"type": ["string", "integer"]}]}
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("array-form types project onto a shippable wire form");
+
+        let a = &schema["properties"]["a"];
+        assert!(!a.as_object().unwrap().contains_key("type"));
+        assert_eq!(
+            a["anyOf"],
+            json!([{"type": "object"}]),
+            "the surviving member is narrowed to the intersection as a string"
+        );
+        let b = &schema["properties"]["b"];
+        assert!(!b.as_object().unwrap().contains_key("type"));
+        assert_eq!(b["anyOf"], json!([{"type": "integer"}]));
+
+        // The common Optional[X] spelling: an array-form branch beside a
+        // nested union narrows onto the carrier string and the nested union
+        // projects exactly (null branch dies, the branch `type` is
+        // absorbed), so the property ships instead of the tool dropping.
+        let mut optional = json!({
+            "type": "object",
+            "properties": {
+                "c": {
+                    "type": "object",
+                    "anyOf": [{"type": ["object", "null"]}, {"type": "null"}]
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut optional)
+            .expect("array-form + nested union projects exactly");
+        let c = &optional["properties"]["c"];
+        assert!(!c.as_object().unwrap().contains_key("type"));
+        assert_eq!(
+            c["anyOf"],
+            json!([{"type": "object"}]),
+            "the null branch dies and the array-form member stamps its carrier"
+        );
+
+        let mut all_dead = json!({
+            "type": "object",
+            "properties": {"a": {"type": "object", "anyOf": [{"type": ["string"]}]}}
+        });
+        assert_eq!(
+            sanitize_for_kimi(&mut all_dead).unwrap_err(),
+            KimiParameterSchemaError::ContradictoryParentUnion
+        );
+
+        // A member that is not a plain string cannot be intersected; the
+        // node aborts closed instead of shipping un-narrowed.
+        let mut unrepresentable = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "anyOf": [{"type": ["string", 3]}]}
+            }
+        });
+        sanitize_for_kimi(&mut unrepresentable)
+            .expect("the sanitizer defers the rejection to the validator");
+        let a = &unrepresentable["properties"]["a"];
+        assert_eq!(a["type"], "object");
+        assert_eq!(a["anyOf"], json!([{"type": ["string", 3]}]));
+        // The deferral claim itself: the retained form must actually be what
+        // the validator rejects, not a shape that slips through.
+        let error = validate_mfjs_parameters(&unrepresentable)
+            .expect_err("the validator must reject the retained non-string type member");
+        assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn kimi_lane_ships_a_dead_nested_union_branch_by_dropping_the_branch() {
+        // Round-6 review: a branch killed by its own nested union used to
+        // raise the tool-fatal `ContradictoryParentUnion` even though the
+        // node is satisfiable — dropping that one branch is the exact
+        // projection. The diagnosis is reserved for the node whose whole
+        // union dies.
+        let mut satisfiable = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "anyOf": [
+                    {"type": "object"},
+                    {"type": "object", "anyOf": [{"type": "null"}]}
+                ]}
+            }
+        });
+        sanitize_for_kimi_parameters(&mut satisfiable)
+            .expect("the live branch keeps the node satisfiable");
+        let a = &satisfiable["properties"]["a"];
+        assert!(!a.as_object().unwrap().contains_key("type"));
+        assert_eq!(
+            a["anyOf"],
+            json!([{"type": "object"}]),
+            "only the live branch ships"
+        );
+
+        // When every branch dies the node is genuinely unsatisfiable and
+        // the tool-fatal diagnosis stands.
+        let mut all_dead = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "anyOf": [
+                    {"type": "object", "anyOf": [{"type": "null"}]},
+                    {"type": "object", "anyOf": [{"type": "string"}]}
+                ]}
+            }
+        });
+        assert_eq!(
+            sanitize_for_kimi(&mut all_dead).unwrap_err(),
+            KimiParameterSchemaError::ContradictoryParentUnion,
+            "a fully dead union still reports the contradiction"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_ships_a_root_nullable_marker_from_the_registry_collapse() {
+        // Round-6 review: the shared registry collapse stamps `nullable:
+        // true` on every `anyOf: [{type: object, ...}, {type: null}]` root
+        // (the standard Pydantic-Optional shape). At an object-only root
+        // the marker admits nothing the wire does not already admit, so it
+        // is dropped exactly; erroring here dropped those tools from every
+        // Moonshot request.
+        let mut collapsed = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "nullable": true
+        });
+        sanitize_for_kimi_parameters(&mut collapsed)
+            .expect("a root nullable marker ships as the exact object schema");
+        assert!(collapsed.get("nullable").is_none(), "the marker is dropped");
+        assert_eq!(
+            collapsed,
+            json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["a"]
+            })
+        );
+
+        // End-to-end through the shared registry lane that produces the
+        // collapsed form.
+        let mut pydantic_root = json!({
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "null"}
+            ]
+        });
+        sanitize(&mut pydantic_root);
+        sanitize_for_kimi_parameters(&mut pydantic_root)
+            .expect("the registry-collapsed Optional root ships");
+        assert_eq!(
+            pydantic_root["type"], "object",
+            "the collapsed root keeps its object schema"
+        );
+    }
+
+    #[test]
+    fn kimi_sanitize_absorbs_a_true_branch_of_a_typed_parent_union() {
+        // Round-4 review: bool-schema branches fail MFJS validation
+        // verbatim and used to take the whole tool with them, while the
+        // exact projection of `true` is absorption — the union IS the
+        // parent type, including the single-branch case.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "anyOf": [true, {"type": "string"}]},
+                "b": {"type": "string", "anyOf": [true]}
+            }
+        });
+
+        sanitize_for_kimi(&mut schema).expect("true branches project exactly");
+
+        assert_eq!(schema["properties"]["a"]["type"], "string");
+        assert!(schema["properties"]["a"].get("anyOf").is_none());
+        assert_eq!(schema["properties"]["b"]["type"], "string");
+        assert!(schema["properties"]["b"].get("anyOf").is_none());
+    }
+
+    #[test]
+    fn kimi_sanitize_absorbs_a_true_branch_inside_a_nested_union() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "anyOf": [{"anyOf": [false, true]}]}
+            }
+        });
+
+        sanitize_for_kimi(&mut schema)
+            .expect("a nested union with a true branch collapses onto its type");
+
+        let nested = &schema["properties"]["a"]["anyOf"][0];
+        assert_eq!(nested["type"], "object");
+        assert!(nested.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn kimi_sanitize_drops_false_branches_and_reports_an_all_false_union() {
+        // `false` admits no instance: anyOf X,false ≡ X. The typed walk
+        // proceeds on the survivors; a union of only `false` branches is
+        // unsatisfiable and reports the same contradiction a fully
+        // disjoint union does, instead of leaving an emptied union behind.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "anyOf": [false, {"type": "string"}]}
+            }
+        });
+
+        sanitize_for_kimi(&mut schema).expect("the surviving branch keeps the union exact");
+
+        let a = &schema["properties"]["a"];
+        assert!(!a.as_object().unwrap().contains_key("type"));
+        assert_eq!(a["anyOf"], json!([{"type": "string"}]));
+
+        let mut unsatisfiable = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "anyOf": [false]}}
+        });
+        assert_eq!(
+            sanitize_for_kimi(&mut unsatisfiable).unwrap_err(),
+            KimiParameterSchemaError::ContradictoryParentUnion
+        );
+
+        let mut nested_unsatisfiable = json!({
+            "type": "object",
+            "properties": {"a": {"type": "object", "anyOf": [{"anyOf": [false]}]}}
+        });
+        assert_eq!(
+            sanitize_for_kimi(&mut nested_unsatisfiable).unwrap_err(),
+            KimiParameterSchemaError::ContradictoryParentUnion
         );
     }
 
@@ -8435,7 +12334,7 @@ mod kimi_tests {
             "required": ["x"]
         });
         let mut schema = original.clone();
-        sanitize_for_kimi(&mut schema);
+        sanitize_for_kimi(&mut schema).expect("satisfiable schema must sanitize");
         assert_eq!(schema, original);
     }
 
@@ -8462,31 +12361,67 @@ mod kimi_tests {
         assert!(schema["properties"].get("type").is_none());
     }
 
-    // Function parameters must end as a plain object root. Composition stays
-    // available only in valid nested anyOf positions: the Moonshot Tool Use
-    // documentation requires "The root of `parameters` must be an `object`"
-    // (https://platform.kimi.ai/docs/api/tool-use, fetched 2026-11-05), and
-    // the MFJS specification lists `anyOf` as an applicator without
-    // authorizing it at a parameters root — on the conflicting documents the
-    // strict face wins, so every root union is flattened. The tests below pin
-    // those protective shapes.
+    #[test]
+    fn kimi_parameters_rejects_nested_property_union_that_would_widen_additional_properties() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "additionalProperties": false,
+                    "anyOf": [{
+                        "type": "object",
+                        "properties": {"b": {"type": "string"}}
+                    }]
+                }
+            }
+        });
+        let original = schema.clone();
+
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::InvalidKeywordValue
+        );
+        assert_eq!(schema, original);
+    }
+
+    // Strict and default Moonshot handling rejects every root union. Only the
+    // chat layer's explicit strict:false escape may choose another pipeline.
 
     #[test]
-    fn kimi_parameters_add_type_to_anyof_root() {
+    fn kimi_parameters_rejects_all_object_root_anyof_without_flattening() {
         let mut schema = json!({
             "anyOf": [
-                {"type": "object", "properties": {"path": {"type": "string"}}},
-                {"type": "null"}
+                {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "required": ["url"],
+                    "additionalProperties": false
+                }
             ]
         });
-        sanitize_for_kimi_parameters(&mut schema).unwrap();
-        assert_eq!(schema["type"], "object");
-        assert!(schema.get("anyOf").is_none());
-        assert_eq!(schema["properties"]["path"]["type"], "string");
+        let original = schema.clone();
+
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::RootMustBeObject
+        );
+        assert_eq!(schema, original);
+        assert_eq!(
+            validate_mfjs_parameters(&schema).unwrap_err(),
+            KimiParameterSchemaError::RootMustBeObject
+        );
     }
 
     #[test]
-    fn kimi_parameters_add_type_to_allof_root() {
+    fn kimi_parameters_collapses_equivalent_single_allof_root() {
         let mut schema = json!({
             "allOf": [
                 {"type": "object", "properties": {"name": {"type": "string"}}}
@@ -8499,96 +12434,96 @@ mod kimi_tests {
     }
 
     #[test]
-    fn kimi_parameters_add_type_to_oneof_root() {
+    fn kimi_parameters_rejects_root_oneof_without_flattening() {
         let mut schema = json!({
             "oneOf": [
-                {
-                    "type": "object",
-                    "properties": {"id": {"type": "integer"}},
-                    "required": ["id"]
-                },
-                {
-                    "type": "object",
-                    "properties": {"name": {"type": "string"}},
-                    "required": ["name"]
-                }
+                {"type": "object", "properties": {"id": {"type": "integer"}}},
+                {"type": "object", "properties": {"name": {"type": "string"}}}
             ]
         });
+        let original = schema.clone();
 
-        sanitize_for_kimi_parameters(&mut schema).unwrap();
-
-        assert_eq!(schema["type"], "object");
-        assert!(schema.get("oneOf").is_none());
-        assert_eq!(schema["properties"]["id"]["type"], "integer");
-        assert_eq!(schema["properties"]["name"]["type"], "string");
-        validate_mfjs_parameters(&schema).unwrap();
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::ConflictingNestedUnion
+        );
+        assert_eq!(schema, original);
     }
 
     #[test]
-    fn kimi_parameters_still_flattens_root_union_with_non_object_branch() {
-        // A branch without an explicit object type keeps the protective
-        // flatten: the Tool Use documentation requires an object root, and a
-        // union with e.g. a null branch has no documented wire shape.
+    fn kimi_parameters_rejects_root_anyof_with_non_object_branch() {
         let mut schema = json!({
             "anyOf": [
-                {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"]
-                },
+                {"type": "object", "properties": {"path": {"type": "string"}}},
                 {"type": "null"}
             ]
         });
-        sanitize_for_kimi_parameters(&mut schema).unwrap();
-        assert_eq!(schema["type"], "object");
-        assert!(schema.get("anyOf").is_none());
-        assert_eq!(schema["properties"]["path"]["type"], "string");
+        let original = schema.clone();
+
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::RootMustBeObject
+        );
+        assert_eq!(schema, original);
     }
 
     #[test]
-    fn kimi_parameters_still_flattens_root_union_with_extra_root_keywords() {
-        // Keywords beside the union that would be lost by a union passthrough
-        // (here: root `properties`) keep the flatten — a parameters root must
-        // be an object schema, so every root union merges into one.
+    fn kimi_parameters_rejects_root_anyof_with_constraint_siblings() {
+        // With the root union no longer rejected before normalization, the
+        // surviving multi-branch union fails in the compatibility pass on its
+        // disallowed `properties` sibling: MFJS requires `type` inside each
+        // branch, so a root-adjacent sibling constraint has no supported
+        // representation.
+        let mut schema = json!({
+            "anyOf": [
+                {"type": "object", "properties": {"path": {"type": "string"}}},
+                {"type": "object", "properties": {"url": {"type": "string"}}}
+            ],
+            "properties": {"legacy": {"type": "string"}}
+        });
+        let original = schema.clone();
+
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::InvalidKeywordValue
+        );
+        assert_eq!(schema, original);
+    }
+
+    #[test]
+    fn kimi_parameters_collapses_singleton_root_anyof_onto_its_branch() {
+        // Review 4689524141: an exact singleton root union is the equivalent
+        // plain object and must survive instead of being dropped as root
+        // composition.
         let mut schema = json!({
             "anyOf": [
                 {
                     "type": "object",
                     "properties": {"path": {"type": "string"}},
-                    "required": ["path"]
-                },
-                {
-                    "type": "object",
-                    "properties": {"url": {"type": "string"}},
-                    "required": ["url"]
+                    "required": ["path"],
+                    "additionalProperties": false
                 }
-            ],
-            "properties": {"legacy": {"type": "string"}}
+            ]
         });
-        sanitize_for_kimi_parameters(&mut schema).unwrap();
-        assert_eq!(schema["type"], "object");
+
+        sanitize_for_kimi_parameters(&mut schema).expect("singleton collapse");
+
         assert!(schema.get("anyOf").is_none());
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["path"]["type"], "string");
+        assert_eq!(schema["required"], json!(["path"]));
     }
 
     #[test]
-    fn kimi_parameters_flattens_actual_apply_patch_root_and_returns_constraint_note() {
+    fn kimi_parameters_rejects_actual_apply_patch_root_instead_of_flattening() {
         let mut schema = ApplyPatchTool.input_schema();
+        let original = schema.clone();
 
-        let note = sanitize_for_kimi_parameters(&mut schema).unwrap();
-
-        assert_eq!(schema["type"], "object");
-        assert!(schema.get("oneOf").is_none());
-        assert!(schema.get("anyOf").is_none());
-        assert!(schema.get("allOf").is_none());
-        assert_eq!(schema["properties"]["patch"]["type"], "string");
-        assert_eq!(schema["properties"]["replace"]["type"], "array");
-        assert_eq!(schema["properties"]["changes"]["type"], "array");
         assert_eq!(
-            note.as_deref(),
-            Some(
-                "Exactly one of these parameter groups must be provided: `changes` | `patch` | `replace`."
-            )
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::ConflictingNestedUnion
         );
+        assert_eq!(schema, original);
     }
 
     #[test]
@@ -8617,7 +12552,7 @@ mod kimi_tests {
     }
 
     #[test]
-    fn kimi_parameters_converts_nested_oneof_to_supported_anyof() {
+    fn kimi_parameters_rejects_nested_oneof_instead_of_renaming_it() {
         let mut schema = json!({
             "type": "object",
             "properties": {
@@ -8630,13 +12565,13 @@ mod kimi_tests {
                 }
             }
         });
+        let original = schema.clone();
 
-        sanitize_for_kimi_parameters(&mut schema).unwrap();
-
-        let selector = &schema["properties"]["selector"];
-        assert!(selector.get("oneOf").is_none());
-        assert!(selector["anyOf"].is_array());
-        assert!(selector.get("type").is_none());
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::ConflictingNestedUnion
+        );
+        assert_eq!(schema, original);
     }
 
     #[test]
@@ -8704,6 +12639,34 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_parameters_intersects_scalar_const_with_multi_value_enum() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "const": "b", "enum": ["a", "b", "c"]},
+                "level": {"type": "number", "const": 2, "enum": [1, 2, 3]}
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut schema).unwrap();
+
+        assert_eq!(schema["properties"]["kind"]["enum"], json!(["b"]));
+        assert_eq!(schema["properties"]["level"]["enum"], json!([2]));
+        assert!(schema["properties"]["kind"].get("const").is_none());
+
+        let mut disjoint = json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "const": "d", "enum": ["a", "b"]}
+            }
+        });
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut disjoint).unwrap_err(),
+            KimiParameterSchemaError::ConflictingLiteralConstraint
+        );
+    }
+
+    #[test]
     fn kimi_parameters_rejects_unsafe_const_without_mutating_or_leaking() {
         // Non-scalar consts have no scalar-enum translation, so they keep
         // failing closed exactly as before.
@@ -8723,11 +12686,142 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_parameters_preserves_integral_float_enum_members_on_the_wire() {
+        // Round-4 review: `number` ∩ `integer` narrows with the module's own
+        // MFJS integer ruling, so the f64-spelled `3.0` stays an admitted
+        // value. Raw serde integrality used to drop it during the singleton
+        // collapse and silently shrink the wire contract to `[4]`.
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "anyOf": [{"type": "number", "enum": [3.0, 4]}]}
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut parameters)
+            .expect("an integral float enum member is a representable contract");
+
+        assert_eq!(parameters["properties"]["count"]["enum"], json!([3.0, 4]));
+        assert!(parameters["properties"]["count"].get("anyOf").is_none());
+    }
+
+    #[test]
+    fn kimi_parameters_lands_an_integral_float_const_on_the_integer_enum() {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "anyOf": [{"type": "number", "const": 3.0}]}
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut parameters)
+            .expect("an integral float const lands on the integer enum verbatim");
+
+        assert_eq!(parameters["properties"]["count"]["enum"], json!([3.0]));
+        assert!(parameters["properties"]["count"].get("anyOf").is_none());
+    }
+
+    #[test]
+    fn kimi_parameters_drops_enum_members_outside_the_integer_window_instead_of_failing() {
+        // A u64-spelled value one past 2^53-1 fails `mfjs_integer_value`, so
+        // narrowing removes it exactly as the MFJS enum check would rule:
+        // the surviving member ships instead of the whole tool failing
+        // validation on a member the integer contract never admitted.
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "anyOf": [{"type": "number", "enum": [9_007_199_254_740_993u64, 4]}]
+                }
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut parameters)
+            .expect("the in-window member keeps the tool shippable");
+
+        assert_eq!(parameters["properties"]["count"]["enum"], json!([4]));
+    }
+
+    #[test]
+    fn kimi_parameters_ships_a_typed_parent_union_with_a_ref_branch() {
+        // Round-4 review: `{type:"object"}` beside a `$ref` is a sibling
+        // pair the MFJS whitelist rejects, so the tool must ship instead of
+        // failing with a misleading `InvalidReference`. The nested-reference
+        // inline (round-14 review) resolves the branch, and the typed-parent
+        // projection then collapses the singleton union onto the exact
+        // intersection: the parent type already admits everything the
+        // referenced object schema admits.
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "payload": {"type": "object", "anyOf": [{"$ref": "#/$defs/A"}]}
+            },
+            "$defs": {
+                "A": {"type": "object", "properties": {"x": {"type": "string"}}}
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut parameters)
+            .expect("an object-typed $ref union branch is exactly representable");
+
+        let payload = &parameters["properties"]["payload"];
+        assert_eq!(
+            payload,
+            &json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+            "the singleton union collapses onto the inlined reference target exactly",
+        );
+    }
+
+    #[test]
+    fn kimi_parameters_ships_exact_bool_branch_projections_transactionally() {
+        // Round-4 review: bool-schema branches used to fail MFJS validation
+        // wholesale, dropping the whole tool. The exact projections ship:
+        // anyOf X,false ≡ X, and an all-false union is unsatisfiable with
+        // the precise contradiction diagnosis — transactionally, leaving a
+        // rejected schema byte-for-byte unchanged.
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "doc": {
+                    "type": "object",
+                    "anyOf": [
+                        {"type": "object", "properties": {"x": {"type": "string"}}},
+                        false
+                    ]
+                }
+            }
+        });
+
+        sanitize_for_kimi_parameters(&mut parameters)
+            .expect("the false branch is removed instead of failing validation");
+
+        // The typed-parent fold (round-14 review) drops the dead bool
+        // branch and collapses the singleton union onto the exact schema.
+        let doc = &parameters["properties"]["doc"];
+        assert_eq!(
+            doc,
+            &json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+        );
+
+        let mut unsatisfiable = json!({
+            "type": "object",
+            "properties": {"doc": {"type": "object", "anyOf": [false]}}
+        });
+        let original = unsatisfiable.clone();
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut unsatisfiable).unwrap_err(),
+            KimiParameterSchemaError::ContradictoryParentUnion
+        );
+        assert_eq!(unsatisfiable, original, "rejection must be transactional");
+    }
+
+    #[test]
     fn kimi_parameters_fails_closed_on_bool_and_null_const() {
         // MFJS supports enum literals of string/number only, and a bool/null
         // const has no supported equivalent. Translating it to `enum: [v]`
-        // would hand the node to the unsupported-enum-value strip and ship
-        // the bare declared type — silently widening the author's pin
+        // would hand the node to validation for an unsupported literal and
+        // must never ship the bare declared type — silently widening the pin
         // (`const: true` becoming "any boolean" the engine never
         // re-validates against, review 4539829125). Fail closed instead:
         // the tool drops with UnsupportedConstLiteral, exactly like a
@@ -9015,106 +13109,34 @@ mod kimi_tests {
     }
 
     #[test]
-    fn kimi_parameters_min_items_without_absent_items_terminates_upstream() {
-        // Ported from codewhale-hq e3e563204 (the #7015 review follow-up):
-        // once an empty `items` repairs to the keyword being absent, a
-        // required array no longer fails mfjs_schema_can_terminate with
-        // InvalidSchemaNode — MFJS allows `items` to be absent, and an
-        // unconstrained array can always be satisfied, so the repaired tool
-        // ships at every terminator-checked position. `minItems` itself sits
-        // outside the specification's supported set, so the advisory strip
-        // removes it first and the wire carries the document-exact
-        // unconstrained shape.
-        let mut schema = json!({
-            "type": "object",
-            "properties": {"a": {"type": "array", "items": {}, "minItems": 1}},
-            "required": ["a"]
-        });
-        sanitize_for_kimi_parameters(&mut schema)
-            .expect("a required array without items terminates after the repairs");
-        assert_eq!(
-            schema["properties"]["a"],
-            json!({"type": "array"}),
-            "empty items and unlisted minItems both repair to the absent form"
-        );
-
-        // The same repairs apply at the terminator's other checked positions:
-        // an `anyOf` branch and a `$ref` target reached from a required
-        // property.
-        let mut schema = json!({
-            "type": "object",
-            "properties": {
-                "a": {
-                    "anyOf": [
+    fn kimi_parameters_empty_items_does_not_make_min_items_advisory() {
+        for mut schema in [
+            json!({
+                "type": "object",
+                "properties": {"a": {"type": "array", "items": {}, "minItems": 1}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": {"anyOf": [
                         {"type": "array", "items": {}, "minItems": 1},
                         {"type": "string"}
-                    ]
+                    ]}
                 }
-            },
-            "required": ["a"]
-        });
-        sanitize_for_kimi_parameters(&mut schema)
-            .expect("an anyOf branch array without items terminates");
-        assert_eq!(
-            schema["properties"]["a"]["anyOf"][0],
-            json!({"type": "array"})
-        );
-
-        let mut schema = json!({
-            "type": "object",
-            "$defs": {"a": {"type": "array", "items": {}, "minItems": 1}},
-            "properties": {"x": {"$ref": "#/$defs/a"}},
-            "required": ["x"]
-        });
-        sanitize_for_kimi_parameters(&mut schema)
-            .expect("a $ref target array without items terminates");
-        assert_eq!(schema["$defs"]["a"], json!({"type": "array"}));
-
-        // A carried `minItems >= 1` beside present `items` keeps the items
-        // constraint out of the terminator's way only because the strip
-        // already removed the keyword; a direct unsanitized validation call
-        // still reads the conservative lower bound through the port.
-        let mut schema = json!({
-            "type": "object",
-            "properties": {"a": {"type": "array", "minItems": 1, "items": {"type": "string"}}},
-            "required": ["a"]
-        });
-        sanitize_for_kimi_parameters(&mut schema)
-            .expect("the carried items schema survives with minItems stripped");
-        assert_eq!(
-            schema["properties"]["a"],
-            json!({"type": "array", "items": {"type": "string"}})
-        );
-
-        // Tuple semantics stay out of the document entirely: `prefixItems`
-        // is unlisted, has no strip equivalent, and fails the tool closed.
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "a": {
-                    "type": "array",
-                    "minItems": 1,
-                    "prefixItems": [{"type": "string"}]
-                }
-            },
-            "required": ["a"]
-        });
-        validate_mfjs_parameters(&schema).expect_err("prefixItems is outside the document set");
-
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "a": {
-                    "type": "array",
-                    "prefixItems": [
-                        {"type": "array", "items": {"$ref": "#"}}
-                    ]
-                }
-            },
-            "required": ["a"]
-        });
-        validate_mfjs_parameters(&schema)
-            .expect_err("a non-terminating tuple prefix still fails closed");
+            }),
+            json!({
+                "type": "object",
+                "$defs": {"a": {"type": "array", "items": {}, "minItems": 1}},
+                "properties": {"x": {"$ref": "#/$defs/a"}}
+            }),
+        ] {
+            let original = schema.clone();
+            assert_eq!(
+                sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+                KimiParameterSchemaError::UnsupportedKeyword
+            );
+            assert_eq!(schema, original);
+        }
     }
 
     fn probe_observed_keyword_schema() -> Value {
@@ -9247,13 +13269,7 @@ mod kimi_tests {
     }
 
     #[test]
-    fn advisory_keywords_are_stripped_not_shipped() {
-        // Keywords the MFJS specification does not list but whose removal is
-        // a semantics-lossless or soft-constraint-losing simplification are
-        // stripped in place instead of dropping the tool: the annotation
-        // keywords (title, $comment, $id) and the unlisted bound keywords
-        // (minLength, maxLength, minimum, maximum, minItems, maxItems). The
-        // wire must carry only the document's supported set.
+    fn advisory_annotations_are_stripped_without_touching_default_data() {
         let mut schema = json!({
             "title": "Outer annotation",
             "$comment": "why this tool exists",
@@ -9263,50 +13279,32 @@ mod kimi_tests {
                 "label": {
                     "title": "Label",
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 40
-                },
-                "price": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 100
-                },
-                "row": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 2,
-                    "items": {"type": "string"}
+                    "default": {
+                        "title": "instance data",
+                        "minLength": 7,
+                        "dependentRequired": {"x": ["y"]}
+                    }
                 }
             },
             "required": ["label"]
         });
 
-        sanitize_for_kimi_parameters(&mut schema)
-            .expect("advisory keywords must not drop the tool");
+        sanitize_for_kimi_parameters(&mut schema).unwrap();
 
-        for keyword in [
-            "title",
-            "$comment",
-            "$id",
-            "minLength",
-            "maxLength",
-            "minimum",
-            "maximum",
-            "minItems",
-            "maxItems",
-        ] {
-            assert!(
-                !contains_key_anywhere(&schema, keyword),
-                "{keyword} must not reach the wire: {schema}"
-            );
-        }
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["label"]["type"], "string");
-        assert_eq!(schema["properties"]["row"]["items"]["type"], "string");
+        assert!(schema.get("title").is_none());
+        assert!(schema.get("$comment").is_none());
+        assert!(schema.get("$id").is_none());
+        assert!(schema["properties"]["label"].get("title").is_none());
+        assert_eq!(
+            schema["properties"]["label"]["default"],
+            json!({
+                "title": "instance data",
+                "minLength": 7,
+                "dependentRequired": {"x": ["y"]}
+            })
+        );
         validate_mfjs_parameters(&schema).unwrap();
 
-        // The same document sanitizes identically everywhere: one pipeline,
-        // one wire contract for every Moonshot route.
         let mut reference = schema.clone();
         sanitize_for_kimi_parameters(&mut reference).unwrap();
         assert_eq!(schema, reference);
@@ -9448,10 +13446,9 @@ mod kimi_tests {
     #[test]
     fn kimi_parameters_empty_enum_fails_closed_in_the_validator() {
         // An empty enum accepts nothing, so stripping it would silently
-        // widen an unsatisfiable constraint into "anything goes". The strip
-        // keeps the keyword (the homogeneous check is vacuously true for an
-        // empty array) and the validator's non-empty rule fails the whole
-        // tool — the documented "malformed keyword is a schema bug" policy.
+        // widen an unsatisfiable constraint into "anything goes". The
+        // sanitizer keeps the keyword and the validator's non-empty rule
+        // fails the whole tool — the documented malformed-schema policy.
         let mut schema = json!({
             "type": "object",
             "properties": {"choice": {"type": "string", "enum": []}},
@@ -9464,8 +13461,8 @@ mod kimi_tests {
             "empty enum drops via the validator: {error:?}"
         );
 
-        // A non-array `enum` takes the same road: kept by the strip, then
-        // failed closed by the validator.
+        // A non-array `enum` takes the same road: kept by normalization,
+        // then failed closed by the validator.
         let mut malformed = json!({
             "type": "object",
             "properties": {"choice": {"type": "string", "enum": "fast"}}
@@ -9548,6 +13545,72 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_parameters_keeps_stricter_local_validation_rules() {
+        // These are intentional local fail-closed rules, not candidates for
+        // relaxation to match a more permissive validator.
+        let cases = [
+            (
+                json!({
+                    "type": "object",
+                    "properties": {"": {"type": "string"}}
+                }),
+                KimiParameterSchemaError::InvalidKeywordValue,
+            ),
+            (
+                json!({
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x", "x"]
+                }),
+                KimiParameterSchemaError::InvalidKeywordValue,
+            ),
+            // The bare `type`-array + `enum` shape is no longer in this
+            // table: the array-form expansion (round-14 review) ships it as
+            // the exact `anyOf:[{type:string,enum:[a]}]` — the null member
+            // the enum excludes drops exactly — pinned by
+            // `type_array_property_expands_to_the_exact_any_of`.
+            (
+                json!({
+                    "type": "object",
+                    "properties": {"x": {"type": "string", "const": null}}
+                }),
+                KimiParameterSchemaError::UnsupportedConstLiteral,
+            ),
+            // The untyped `{"enum": [...]}` shape is no longer in this table:
+            // the round-10 review stamps the members' homogeneous MFJS type
+            // (the exact typed form the validator accepts; mixed members
+            // still fail `MissingType`), pinned by
+            // `typeless_standalone_enum_gains_its_members_type`.
+            // The `Optional[T] = default` union shape is no longer in this
+            // table: the round-7 instance-data distribution ships it onto the
+            // admitting branch (the exact form base shipped by flattening),
+            // pinned by
+            // `kimi_lane_ships_optional_property_default_into_the_admitting_branch`.
+            // A resolvable `$ref` + `default` property is no longer in this
+            // table either: the nested-reference inline ships it exactly,
+            // pinned by
+            // `property_ref_with_default_sibling_inlines_exactly`. The
+            // unresolvable spelling keeps its fail-closed rejection.
+            (
+                json!({
+                    "type": "object",
+                    "properties": {"x": {"$ref": "#/$defs/Missing", "default": "a"}}
+                }),
+                KimiParameterSchemaError::InvalidReference,
+            ),
+        ];
+
+        for (mut schema, expected) in cases {
+            let original = schema.clone();
+            assert_eq!(
+                sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+                expected
+            );
+            assert_eq!(schema, original);
+        }
+    }
+
+    #[test]
     fn kimi_parameters_rejects_required_direct_and_mutual_recursion() {
         let fixtures = [
             json!({
@@ -9603,7 +13666,7 @@ mod kimi_tests {
     }
 
     #[test]
-    fn kimi_parameters_preserves_optional_and_nullable_recursive_termination() {
+    fn kimi_parameters_rejects_optional_non_terminating_ref_and_preserves_nullable_exit() {
         let mut optional = json!({
             "type": "object",
             "properties": {
@@ -9619,7 +13682,25 @@ mod kimi_tests {
                 }
             }
         });
-        sanitize_for_kimi_parameters(&mut optional).unwrap();
+        let original = optional.clone();
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut optional).unwrap_err(),
+            KimiParameterSchemaError::NonTerminatingReference
+        );
+        assert_eq!(optional, original);
+
+        let mut unused_cycle = json!({
+            "type": "object",
+            "properties": {},
+            "$defs": {
+                "A": {"$ref": "#/$defs/B"},
+                "B": {"$ref": "#/$defs/A"}
+            }
+        });
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut unused_cycle).unwrap_err(),
+            KimiParameterSchemaError::NonTerminatingReference
+        );
 
         let mut nullable = json!({
             "type": "object",
@@ -9752,8 +13833,7 @@ mod kimi_tests {
             KimiParameterSchemaError::ResourceLimitExceeded
         );
 
-        // The encoded-length budget only arms past the check threshold, so
-        // both probes below carry enough values to reach it: 1000 values of
+        // The encoded-length budget arms on every enum node: 1000 values of
         // 74 encoded chars total just under the aligned 75000 budget and
         // must ship; the same count at 88 chars oversteps it and must not.
         let long_enum = |padding: usize| {
@@ -9814,6 +13894,41 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_parameters_check_enum_text_on_small_enums_too() {
+        // Round-4 review: the per-string length check used to arm only past
+        // 250 entries, so a ≤250-value enum could carry one ~100KB string
+        // violating MFJS_MAX_ENUM_STRING_LENGTH and still pass local
+        // validation. The probe sizes the string between the two budgets —
+        // one past 75000 encoded chars, well under the 120000 byte budget —
+        // so only the enum-text check can reject it.
+        let mut small_enum_over = json!({
+            "type": "object",
+            "properties": {
+                "blob": {
+                    "type": "string",
+                    "enum": [Value::String("x".repeat(MFJS_MAX_ENUM_STRING_LENGTH + 1))]
+                }
+            }
+        });
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut small_enum_over).unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+
+        let mut small_enum_at = json!({
+            "type": "object",
+            "properties": {
+                "blob": {
+                    "type": "string",
+                    "enum": [Value::String("x".repeat(MFJS_MAX_ENUM_STRING_LENGTH))]
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut small_enum_at)
+            .expect("a single enum string at the exact budget ships");
+    }
+
+    #[test]
     fn kimi_parameters_total_enum_budget_accumulates_across_nodes() {
         // The enum budget is document-wide (state.total_enum_values), while
         // walle's MaxEnumItems counts per node — the constant block discloses
@@ -9843,8 +13958,8 @@ mod kimi_tests {
 
     #[test]
     fn kimi_parameters_whole_document_byte_budget_rejects_oversized_schemas() {
-        // MFJS_MAX_SCHEMA_BYTES bounds the whole serialized document after
-        // the strip; it has no probe anywhere else, so pin both faces here.
+        // MFJS_MAX_SCHEMA_BYTES bounds the raw document before normalization
+        // and the normalized document again before validation.
         let blob_schema = |description_len: usize| {
             json!({
                 "type": "object",
@@ -9868,12 +13983,202 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_parameters_checks_raw_budget_before_clone_or_annotation_strip() {
+        let mut oversized = json!({
+            "title": "x".repeat(MFJS_MAX_SCHEMA_BYTES),
+            "type": "object",
+            "properties": {}
+        });
+        let original = oversized.clone();
+        assert!(schema_within_structural_depth_limit(&oversized));
+        assert!(!schema_within_mfjs_local_budgets(&oversized));
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut oversized).unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+        assert_eq!(oversized, original);
+
+        let mut literal = json!("leaf");
+        for _ in 0..=MFJS_MAX_STRUCTURAL_DEPTH {
+            literal = json!({"nested": literal});
+        }
+        // The byte budget still bounds instance data, but depth is counted
+        // on schema structure only (round-14 review): a deep `default`
+        // payload no longer trips the wrapper — the walk never interprets
+        // it, and the shallow schema ships with the payload verbatim.
+        let mut deep_default = json!({
+            "type": "object",
+            "properties": {
+                "value": {"type": "string", "default": literal}
+            }
+        });
+        sanitize_for_kimi_parameters(&mut deep_default)
+            .expect("instance-data depth is bounded by the byte budget, not the guard");
+        assert_eq!(
+            deep_default["properties"]["value"],
+            json!({"type": "string", "default": literal}),
+            "the payload ships byte-for-byte",
+        );
+    }
+
+    #[test]
+    fn kimi_relaxed_budgets_reject_501_anyof_and_3001_properties() {
+        let branches =
+            |count| Value::Array((0..count).map(|_| json!({"type": "string"})).collect());
+        let at_any_of_limit = json!({
+            "type": ["object", "null"],
+            "anyOf": branches(500)
+        });
+        let original = at_any_of_limit.clone();
+        validate_kimi_relaxed_resource_budgets(&at_any_of_limit)
+            .expect("500 branches and a non-MFJS type array are resource-valid");
+        assert_eq!(at_any_of_limit, original);
+
+        let over_any_of = json!({"anyOf": branches(501)});
+        let original = over_any_of.clone();
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&over_any_of).unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+        assert_eq!(over_any_of, original);
+
+        let properties = |count| {
+            let mut properties = Map::new();
+            for index in 0..count {
+                properties.insert(format!("p{index}"), json!({}));
+            }
+            Value::Object(properties)
+        };
+        let over_properties = json!({
+            "type": "object",
+            "properties": properties(3001)
+        });
+        let original = over_properties.clone();
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&over_properties).unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+        assert_eq!(over_properties, original);
+    }
+
+    #[test]
+    fn kimi_relaxed_budgets_do_not_interpret_default_or_const_as_schemas() {
+        let literal = json!({
+            "anyOf": (0..501).map(|_| json!({"type": "string"})).collect::<Vec<_>>(),
+            "enum": (0..1001).collect::<Vec<_>>()
+        });
+        let schema = json!({
+            "default": literal.clone(),
+            "const": literal.clone(),
+            "customComposition": {
+                "oneOf": [{"allOf": [{"not": {"type": "string"}}]}]
+            }
+        });
+
+        validate_kimi_relaxed_resource_budgets(&schema)
+            .expect("literal budgets and unsupported semantics must not be enforced");
+        assert_eq!(schema["default"], literal.clone());
+        assert_eq!(schema["const"], literal);
+    }
+
+    #[test]
+    fn kimi_relaxed_budgets_enforce_property_depth_and_document_enum_limits() {
+        let nested = |depth| {
+            let mut node = json!({"type": "string"});
+            for _ in 0..depth {
+                node = json!({"type": "object", "properties": {"next": node}});
+            }
+            node
+        };
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&nested(31)).unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+        validate_kimi_relaxed_resource_budgets(&nested(30))
+            .expect("30 property levels remain within the local budget");
+
+        let enums = |left, right| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "left": {"enum": (0..left).collect::<Vec<_>>()},
+                    "right": {"enum": (0..right).collect::<Vec<_>>()}
+                }
+            })
+        };
+        validate_kimi_relaxed_resource_budgets(&enums(500, 500))
+            .expect("1000 enum values across the document are allowed");
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&enums(500, 501)).unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+    }
+
+    #[test]
+    fn kimi_relaxed_budgets_check_enum_text_at_any_entry_count() {
+        // Round-4 review: the enum-text budget used to arm only past 250
+        // entries, letting a small enum carry one oversized string the wire
+        // rejects. The check now arms at any entry count — a single
+        // over-budget string fails exactly like an over-budget total, while
+        // a moderate enum of the old probe's size still ships.
+        let enum_strings = |count, length| {
+            Value::Array(
+                (0..count)
+                    .map(|index| Value::String(format!("{index}-{}", "x".repeat(length))))
+                    .collect(),
+            )
+        };
+        validate_kimi_relaxed_resource_budgets(&json!({"enum": enum_strings(250, 200)}))
+            .expect("a 250-value enum of moderate strings ships");
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&json!({"enum": enum_strings(251, 300)}))
+                .unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+        validate_kimi_relaxed_resource_budgets(&json!({
+            "enum": [Value::String("x".repeat(MFJS_MAX_ENUM_STRING_LENGTH))]
+        }))
+        .expect("a single string at the exact budget ships");
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&json!({
+                "enum": [Value::String("x".repeat(MFJS_MAX_ENUM_STRING_LENGTH + 1))]
+            }))
+            .unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(
+                &json!({"title": "x".repeat(MFJS_MAX_SCHEMA_BYTES)})
+            )
+            .unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded
+        );
+
+        let mut literal = json!("leaf");
+        for _ in 0..=MFJS_MAX_STRUCTURAL_DEPTH {
+            literal = json!({"nested": literal});
+        }
+        // Depth is counted on schema structure only (round-14 review): the
+        // relaxed walk never descends into a `default` payload, so its
+        // depth cannot trip the budget — the byte budget still bounds it,
+        // and a deep schema POSITION still rejects.
+        validate_kimi_relaxed_resource_budgets(&json!({"default": literal}))
+            .expect("instance-data depth does not trip the relaxed budgets");
+        assert_eq!(
+            validate_kimi_relaxed_resource_budgets(&json!({"properties": {"p": literal}}))
+                .unwrap_err(),
+            KimiParameterSchemaError::ResourceLimitExceeded,
+            "depth on the visited path still rejects",
+        );
+    }
+
+    #[test]
     fn kimi_parameters_structural_depth_boundary_is_engine_local() {
-        // MFJS_MAX_STRUCTURAL_DEPTH=64 counts every node descent (items
-        // chains included) and is an engine-only recursion guard — walle has
-        // no counterpart budget. 63 wrapped item levels reach exactly 64
-        // structural entries from the root and ship; one more level exceeds
-        // the guard.
+        // The raw-input guard counts JSON containers as well as schema nodes,
+        // including the root properties map and the scalar type value. With
+        // 61 wrapped item levels the leaf sits at JSON depth 64; one more
+        // level exceeds the local guard.
         let nested_items = |levels: usize| {
             let mut node = json!({"type": "string"});
             for _ in 0..levels {
@@ -9885,10 +14190,11 @@ mod kimi_tests {
                 "required": ["tree"]
             })
         };
-        let mut at_guard = nested_items(63);
+        let mut at_guard = nested_items(61);
+        assert!(schema_within_mfjs_local_budgets(&at_guard));
         sanitize_for_kimi_parameters(&mut at_guard)
-            .expect("64 structural levels reach the engine guard exactly and ship");
-        let mut over = nested_items(64);
+            .expect("a leaf at raw JSON depth 64 reaches the engine guard exactly and ships");
+        let mut over = nested_items(62);
         assert_eq!(
             sanitize_for_kimi_parameters(&mut over).unwrap_err(),
             KimiParameterSchemaError::ResourceLimitExceeded
@@ -9954,12 +14260,9 @@ mod kimi_tests {
     }
 
     #[test]
-    fn kimi_parameters_strips_bounds_instead_of_rejecting_them() {
-        // The bound keywords sit outside the specification's supported set,
-        // so even malformed or inverted bounds never degrade the tool: the
-        // advisory strip removes them (losing only the soft constraint) and
-        // the wire carries the unconstrained node. No bound value is ever
-        // validated, because none ever ships.
+    fn kimi_parameters_rejects_bounds_instead_of_stripping_real_constraints() {
+        // Every bound is a real validation constraint, including inverted or
+        // fractional spellings. None may be erased into an unconstrained node.
         for (mut schema, keywords) in [
             (
                 json!({
@@ -10007,15 +14310,15 @@ mod kimi_tests {
                 vec!["maximum"],
             ),
         ] {
-            sanitize_for_kimi_parameters(&mut schema)
-                .expect("bounds must strip, never degrade the tool");
+            let original = schema.clone();
+            assert_eq!(
+                sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+                KimiParameterSchemaError::UnsupportedKeyword
+            );
+            assert_eq!(schema, original, "rejection must be transactional");
             for keyword in keywords {
-                assert!(
-                    !contains_key_anywhere(&schema, keyword),
-                    "{keyword} must not reach the wire: {schema}"
-                );
+                assert!(contains_key_anywhere(&schema, keyword));
             }
-            validate_mfjs_parameters(&schema).expect("the stripped schema must validate");
         }
     }
 
@@ -10045,6 +14348,90 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_parameters_rejects_root_and_chained_ref_constraint_siblings() {
+        let mut root_sibling = json!({
+            "$ref": "#/$defs/FileArgs",
+            "$defs": {
+                "FileArgs": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            },
+            "required": [],
+            "properties": {}
+        });
+        let original = root_sibling.clone();
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut root_sibling).unwrap_err(),
+            KimiParameterSchemaError::UnsupportedRootReference
+        );
+        assert_eq!(root_sibling, original);
+
+        let mut chained_sibling = json!({
+            "$ref": "#/$defs/Alias",
+            "$defs": {
+                "Alias": {
+                    "$ref": "#/$defs/FileArgs",
+                    "required": ["other"]
+                },
+                "FileArgs": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        });
+        let original = chained_sibling.clone();
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut chained_sibling).unwrap_err(),
+            KimiParameterSchemaError::UnsupportedRootReference
+        );
+        assert_eq!(chained_sibling, original);
+
+        let mut chained_description = json!({
+            "$ref": "#/$defs/Alias",
+            "$defs": {
+                "Alias": {
+                    "$ref": "#/$defs/FileArgs",
+                    "description": "must not be dropped"
+                },
+                "FileArgs": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }
+            }
+        });
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut chained_description).unwrap_err(),
+            KimiParameterSchemaError::UnsupportedRootReference
+        );
+    }
+
+    #[test]
+    fn kimi_parameters_rejects_root_ref_to_union() {
+        let mut schema = json!({
+            "$ref": "#/$defs/Choice",
+            "$defs": {
+                "Choice": {
+                    "type": "object",
+                    "anyOf": [
+                        {"type": "object", "properties": {"a": {"type": "string"}}},
+                        {"type": "object", "properties": {"b": {"type": "string"}}}
+                    ]
+                }
+            }
+        });
+        let original = schema.clone();
+
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::RootMustBeObject
+        );
+        assert_eq!(schema, original);
+    }
+
+    #[test]
     fn kimi_parameters_rejects_unresolved_root_ref_without_leaking_it() {
         let mut schema = json!({
             "$ref": "#/$defs/private-schema-name-9217",
@@ -10057,6 +14444,68 @@ mod kimi_tests {
         assert_eq!(error, KimiParameterSchemaError::UnresolvedRootReference);
         assert!(!error.to_string().contains("private-schema-name-9217"));
         assert_eq!(schema, original, "a rejected schema must never be emitted");
+    }
+
+    #[test]
+    fn mfjs_reference_resolution_judges_the_decoded_pointer_segment() {
+        // Round-4 review: the JSON Pointer lookup decodes `~1`→`/` and
+        // `~0`→`~`, so the single-name admission rule must judge the same
+        // decoded spelling. A `$defs` key carrying a literal `~1`/`~0`
+        // resolves through its escaped spelling, an escaped slash can no
+        // longer pass the raw-name check and resolve elsewhere (deeper into
+        // a nested schema or into a misleading `InvalidReference`), and the
+        // hostile spellings stay rejected.
+        let document = json!({
+            "type": "object",
+            "properties": {
+                "slash": {"$ref": "#/$defs/patch~01config"},
+                "tilde": {"$ref": "#/$defs/patch~00config"}
+            },
+            "$defs": {
+                "patch~1config": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}}
+                },
+                "patch~0config": {
+                    "type": "object",
+                    "properties": {"b": {"type": "string"}}
+                }
+            }
+        });
+        validate_mfjs_parameters(&document)
+            .expect("escaped reference spellings must reach their literal keys");
+
+        // The discriminating case: an escaped slash spanning pointer
+        // segments used to resolve DEEPER into a live schema — an address
+        // the single-segment `$defs` grammar never admitted.
+        let mut deep = document.clone();
+        deep["properties"] = json!({"probe": {"$ref": "#/$defs/patch~1properties~1a"}});
+        deep["$defs"] = json!({
+            "patch": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}}
+            }
+        });
+        assert_eq!(
+            validate_mfjs_parameters(&deep).unwrap_err(),
+            KimiParameterSchemaError::InvalidReference
+        );
+
+        for (hostile, label) in [
+            (
+                "#/$defs/patch~1config",
+                "an escaped slash decodes into a rejected multi-segment name",
+            ),
+            ("#/$defs/", "an empty name stays rejected"),
+        ] {
+            let mut probing = document.clone();
+            probing["properties"] = json!({"probe": {"$ref": hostile}});
+            assert_eq!(
+                validate_mfjs_parameters(&probing).unwrap_err(),
+                KimiParameterSchemaError::InvalidReference,
+                "{label}"
+            );
+        }
     }
 
     fn contains_key_anywhere(value: &Value, key: &str) -> bool {
@@ -10088,26 +14537,15 @@ mod kimi_tests {
     }
 
     #[test]
-    fn kimi_degrades_dependent_keywords_to_the_flat_schema() {
+    fn kimi_rejects_dependent_keywords_instead_of_flattening_constraints() {
         let mut schema = action_discriminated_schema();
+        let original = schema.clone();
 
-        let note = sanitize_for_kimi_parameters(&mut schema).expect("must not refuse the schema");
-
-        assert!(!contains_key_anywhere(&schema, "dependentSchemas"));
-        assert!(!contains_key_anywhere(&schema, "dependentRequired"));
-        let properties = schema["properties"].as_object().expect("properties");
-        for name in ["action", "prompt", "agent_id"] {
-            assert!(properties.contains_key(name), "{name} left the flat schema");
-        }
-        assert_eq!(schema["required"], json!(["action"]));
-        validate_mfjs_parameters(&schema).expect("degraded schema must validate");
-
-        let note = note.expect("dropping a requirement must be reported to the model");
         assert_eq!(
-            note,
-            "This provider cannot express conditional requirements from the original schema. \
-             Honor any such requirements documented by the tool when calling it."
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::UnsupportedKeyword
         );
+        assert_eq!(schema, original);
     }
 
     #[test]
@@ -10118,17 +14556,12 @@ mod kimi_tests {
             "required": ["path"]
         });
 
-        let note = sanitize_for_kimi_parameters(&mut schema).expect("plain schema");
-
-        assert_eq!(
-            note, None,
-            "a schema that lost nothing must not gain a note"
-        );
+        sanitize_for_kimi_parameters(&mut schema).expect("plain schema");
         assert_eq!(schema["required"], json!(["path"]));
     }
 
     #[test]
-    fn kimi_degrades_dependent_keywords_nested_under_properties() {
+    fn kimi_rejects_dependent_keywords_nested_under_properties() {
         let mut schema = json!({
             "type": "object",
             "properties": {
@@ -10142,34 +14575,30 @@ mod kimi_tests {
                 }
             }
         });
+        let original = schema.clone();
 
-        let note = sanitize_for_kimi_parameters(&mut schema).expect("nested composition");
-
-        assert!(!contains_key_anywhere(&schema, "dependentRequired"));
-        assert!(
-            schema["properties"]["target"]["properties"]
-                .as_object()
-                .expect("nested properties")
-                .contains_key("path")
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::UnsupportedKeyword
         );
-        validate_mfjs_parameters(&schema).expect("degraded schema must validate");
-        assert!(note.is_some(), "nested drop must still be reported");
+        assert_eq!(schema, original);
     }
 
     #[test]
-    fn kimi_reports_malformed_dependent_keywords_that_it_drops() {
+    fn kimi_rejects_malformed_dependent_keywords_too() {
         let mut schema = json!({
             "type": "object",
             "properties": {},
             "dependentRequired": false,
             "dependentSchemas": ["invalid"]
         });
+        let original = schema.clone();
 
-        let note = sanitize_for_kimi_parameters(&mut schema).expect("degraded schema");
-
-        assert!(note.is_some(), "every dropped dependency must be reported");
-        assert!(!contains_key_anywhere(&schema, "dependentRequired"));
-        assert!(!contains_key_anywhere(&schema, "dependentSchemas"));
+        assert_eq!(
+            sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+            KimiParameterSchemaError::UnsupportedKeyword
+        );
+        assert_eq!(schema, original);
     }
 
     #[test]
@@ -10302,12 +14731,8 @@ mod kimi_tests {
         }
 
         let mut parameters = shipped.clone();
-        let note = sanitize_for_kimi_parameters(&mut parameters)
+        sanitize_for_kimi_parameters(&mut parameters)
             .expect("the shipped make_pptx schema must pass Moonshot normalization");
-        assert_eq!(
-            note, None,
-            "the shipped schema drops no composition, so it must stay unannotated"
-        );
         validate_mfjs_parameters(&parameters)
             .expect("the normalized schema must satisfy the MFJS validator");
 
@@ -10355,19 +14780,10 @@ mod kimi_tests {
         // entries. Anything the parent-side schema adds beyond the document
         // set must either be stripped here (advisory keywords) or drop the
         // tool — never ship.
-        let supported: &[&str] = &[
-            "$defs",
-            "$ref",
-            "anyOf",
-            "properties",
-            "additionalProperties",
-            "items",
-            "type",
-            "enum",
-            "required",
-            "default",
-            "description",
-        ];
+        // The whitelist is the production constant itself, so a whitelist
+        // edit cannot drift between the validator and this drift oracle
+        // (round-14 review).
+        let supported = MFJS_SUPPORTED_KEYWORDS;
         let mut wire_keywords: Vec<String> = Vec::new();
         fn collect_schema_keywords(value: &Value, keywords: &mut Vec<String>) {
             let Some(obj) = value.as_object() else {
@@ -10404,6 +14820,3368 @@ mod kimi_tests {
                 .iter()
                 .all(|keyword| supported.contains(&keyword.as_str())),
             "only specification-supported keywords may reach the wire: {wire_keywords:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r7_instance_data_pins {
+    use super::*;
+    use serde_json::json;
+
+    // Round-7 P2-2: the registry collapse retains the common
+    // `Optional[T] = default` union verbatim; the strict lane used to drop
+    // the whole tool on the union-sibling whitelist although the exact wire
+    // form (default inside the admitting branch) exists — base shipped it
+    // by flattening first.
+    #[test]
+    fn kimi_lane_ships_optional_property_default_into_the_admitting_branch() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": "fast"
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema).expect("Optional-with-default must ship exactly");
+        assert_eq!(
+            schema["properties"]["mode"],
+            json!({"anyOf": [
+                {"type": "string", "default": "fast"},
+                {"type": "null"}
+            ]}),
+            "the default rides the admitting branch, not the union node"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_distributes_node_enum_across_branches_by_type() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [{"type": "string"}, {"type": "integer"}],
+                    "enum": ["a", 1]
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("a fully admitted node enum distributes onto the branches");
+        assert_eq!(
+            schema["properties"]["v"],
+            json!({"anyOf": [
+                {"type": "string", "enum": ["a"]},
+                {"type": "integer", "enum": [1]}
+            ]}),
+            "each branch carries exactly its admitted subset"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_drops_a_branch_admitting_no_enum_value_exactly() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [{"type": "string"}, {"type": "integer"}],
+                    "enum": ["a", "b"]
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("the string-only enum admits every original instance");
+        assert_eq!(
+            schema["properties"]["v"],
+            json!({"anyOf": [{"type": "string", "enum": ["a", "b"]}]}),
+            "the integer branch admits no enum value and drops exactly"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_keeps_undistributable_instance_data_fail_closed() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": {"nested": true}
+                }
+            }
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("an object default admits no branch and must keep failing closed");
+        assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    /// Round-11 behavior change: an enum value no branch admits was already
+    /// unsatisfiable under the ORIGINAL schema (a union requires a live
+    /// branch beside the node `enum`), so the exact distributed form drops
+    /// it and ships the admitted subset instead of failing the whole tool
+    /// closed (the r7 pin expected the old decline; the all-dead case keeps
+    /// it — see `enum_distribution_still_declines_when_every_node_value_is_dead`).
+    #[test]
+    fn kimi_lane_drops_an_unadmitted_enum_value_and_ships_the_subset() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "enum": ["a", true]
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("the admitted subset distributes; the unsatisfiable value drops");
+        assert_eq!(
+            schema["properties"]["v"],
+            json!({"anyOf": [{"type": "string", "enum": ["a"]}]}),
+            "`true` admits nowhere and was never producible; `a` ships exactly, \
+             and the null branch (admitting no enum member) drops with it"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_distributes_a_null_default_onto_the_null_branch() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "maybe": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                }
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema).expect("a null default rides the null branch");
+        assert_eq!(
+            schema["properties"]["maybe"],
+            json!({"anyOf": [
+                {"type": "string"},
+                {"type": "null", "default": null}
+            ]}),
+            "the null default rides the admitting null branch"
+        );
+    }
+
+    /// The production pipeline for a registry tool: the shared registry
+    /// normalization every provider lane applies, then the Moonshot strict
+    /// projection. Returns the schema that would reach the wire.
+    fn strict_lane(mut schema: Value) -> Result<Value, KimiParameterSchemaError> {
+        sanitize(&mut schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut schema);
+        sanitize_for_kimi_parameters(&mut schema).map(|()| schema)
+    }
+
+    // Round-9 review P1-1: generated schemas stamp `title` on every node,
+    // and the union-node whitelist ran before the annotation strip — so
+    // every Python-SDK/Pydantic tool with an optional or union parameter was
+    // dropped with `InvalidKeywordValue` while the hand-written round-7
+    // fixtures (no `title`) stayed green. The fixtures below are the shapes
+    // the generators really emit.
+    #[test]
+    fn kimi_lane_ships_pydantic_v2_optional_and_union_properties() {
+        // Pydantic v2 `model_json_schema()` for
+        // `class Args(BaseModel): path: str; limit: int | None = None;
+        //  items: list[str] | None = None`.
+        let wire = strict_lane(json!({
+            "properties": {
+                "path": {"type": "string", "title": "Path"},
+                "limit": {
+                    "anyOf": [{"type": "integer"}, {"type": "null"}],
+                    "default": null,
+                    "title": "Limit"
+                },
+                "items": {
+                    "anyOf": [
+                        {"items": {"type": "string"}, "type": "array"},
+                        {"type": "null"}
+                    ],
+                    "default": null,
+                    "title": "Items"
+                }
+            },
+            "required": ["path"],
+            "title": "Args",
+            "type": "object"
+        }))
+        .expect("a Pydantic args model must ship");
+        assert_eq!(
+            wire,
+            json!({
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"anyOf": [
+                        {"type": "integer"},
+                        {"type": "null", "default": null}
+                    ]},
+                    "items": {"anyOf": [
+                        {"items": {"type": "string"}, "type": "array"},
+                        {"type": "null", "default": null}
+                    ]}
+                },
+                "required": ["path"],
+                "type": "object"
+            }),
+            "annotations are gone and each null default rides the null branch"
+        );
+    }
+
+    #[test]
+    fn kimi_lane_strips_annotations_inside_oneof_branches_before_the_collapse() {
+        // The nullable collapse merges a branch's keys into its parent, so
+        // the strip has to reach `oneOf`/`allOf` branches too.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"mode": {
+                "oneOf": [{"type": "string", "title": "Mode"}, {"type": "null"}],
+                "title": "Mode"
+            }}
+        });
+        sanitize_for_kimi_parameters(&mut schema).expect("an annotated nullable union ships");
+        assert_eq!(
+            schema["properties"]["mode"],
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+            "the annotation inside the branch must not survive to the validator"
+        );
+    }
+
+    // Round-9 review P2-1: an arm that pins its own instances never admitted
+    // them, so the node-level default stayed beside the union and the
+    // whitelist dropped the tool. Base shipped all of these shapes.
+    #[test]
+    fn kimi_lane_lets_enum_and_const_arms_admit_their_own_members() {
+        let enum_arm = json!({
+            "anyOf": [{"type": "string", "enum": ["fast", "slow"]}, {"type": "null"}],
+            "default": "fast"
+        });
+        // Pydantic v2 for `Optional[Literal["a"]] = "a"`.
+        let const_arm = json!({
+            "anyOf": [{"type": "string", "const": "a"}, {"type": "null"}],
+            "default": "a"
+        });
+        let shipped_const = json!({"anyOf": [
+            {"type": "string", "enum": ["a"], "default": "a"},
+            {"type": "null"}
+        ]});
+        for (label, schema, expected) in [
+            (
+                "zod enum",
+                json!({"type": "object", "properties": {"mode": enum_arm.clone()}}),
+                json!({"type": "object", "properties": {"mode": {"anyOf": [
+                    {"type": "string", "enum": ["fast", "slow"], "default": "fast"},
+                    {"type": "null"}
+                ]}}}),
+            ),
+            (
+                "pydantic literal",
+                json!({"type": "object", "properties": {"mode": const_arm.clone()}}),
+                json!({"type": "object", "properties": {"mode": shipped_const.clone()}}),
+            ),
+            (
+                "nested under items",
+                json!({"type": "object", "properties": {
+                    "modes": {"type": "array", "items": const_arm.clone()}
+                }}),
+                json!({"type": "object", "properties": {
+                    "modes": {"type": "array", "items": shipped_const.clone()}
+                }}),
+            ),
+            (
+                "typed parent",
+                json!({"type": "object", "properties": {"mode": {
+                    "type": "string",
+                    "anyOf": [{"enum": ["a"]}, {"enum": ["b"]}],
+                    "default": "a"
+                }}}),
+                json!({"type": "object", "properties": {"mode": {"anyOf": [
+                    {"type": "string", "enum": ["a"], "default": "a"},
+                    {"type": "string", "enum": ["b"]}
+                ]}}}),
+            ),
+            // An arm's own `default` is the more specific declaration and
+            // is kept; the node-level one still leaves the node.
+            (
+                "arm keeps its own default",
+                json!({"type": "object", "properties": {"mode": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["fast", "slow"], "default": "slow"},
+                        {"type": "null"}
+                    ],
+                    "default": "fast"
+                }}}),
+                json!({"type": "object", "properties": {"mode": {"anyOf": [
+                    {"type": "string", "enum": ["fast", "slow"], "default": "slow"},
+                    {"type": "null"}
+                ]}}}),
+            ),
+        ] {
+            let wire = strict_lane(schema).unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(wire, expected, "{label}");
+        }
+    }
+
+    // Round-9 review P1-2: the enum pass cloned `values × arms` in full
+    // before any budget could object — 3 s of CPU for a 31 KB schema and
+    // quadratic from there — although every verdict was
+    // `ResourceLimitExceeded`.
+    #[test]
+    fn kimi_lane_bounds_enum_distribution_before_materialising_the_product() {
+        let union = |arms: usize, values: usize| {
+            let branches = (0..arms).map(|_| json!({})).collect::<Vec<_>>();
+            let enum_values = (0..values).map(|value| json!(value)).collect::<Vec<_>>();
+            json!({
+                "type": "object",
+                "properties": {"x": {"anyOf": branches, "enum": enum_values}}
+            })
+        };
+        let started = std::time::Instant::now();
+        for (label, mut schema) in [
+            ("4,000 type-less arms", union(4_000, 4_000)),
+            ("1,001 values", union(2_000, 1_001)),
+            ("501 arms", union(501, 2)),
+            ("1,500 admitted members", union(500, 3)),
+        ] {
+            let error = sanitize_for_kimi_parameters(&mut schema).expect_err(label);
+            assert_eq!(
+                error,
+                KimiParameterSchemaError::ResourceLimitExceeded,
+                "{label}"
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the rejection must not build the product first"
+        );
+        // The budget counts admitted members, not the raw product: 600
+        // values over two typed branches stay inside it and ship.
+        let typed_values: Vec<Value> = (0..300)
+            .map(|n| json!(format!("v{n}")))
+            .chain((0..300).map(|n| json!(n)))
+            .collect();
+        let mut typed = json!({
+            "type": "object",
+            "properties": {"x": {
+                "anyOf": [{"type": "string"}, {"type": "integer"}],
+                "enum": typed_values
+            }}
+        });
+        sanitize_for_kimi_parameters(&mut typed)
+            .expect("a product over the budget whose admitted total is not must still ship");
+        assert_eq!(
+            typed["properties"]["x"]["anyOf"][0]["enum"]
+                .as_array()
+                .map(Vec::len),
+            Some(300)
+        );
+        assert_eq!(
+            typed["properties"]["x"]["anyOf"][1]["enum"]
+                .as_array()
+                .map(Vec::len),
+            Some(300)
+        );
+        // A past-ceiling enum-arm scan keeps the node-level `enum`, so the
+        // union-sibling whitelist rejects exactly as before enum arms were
+        // admitted.
+        let arm_members: Vec<Value> = (0..200).map(|n| json!(format!("s{n}"))).collect();
+        let node_values: Vec<Value> = (0..600).map(|n| json!(n)).collect();
+        let mut wide_arms = json!({
+            "type": "object",
+            "properties": {"x": {
+                "anyOf": [{"type": "string", "enum": arm_members}, {"type": "integer"}],
+                "enum": node_values
+            }}
+        });
+        let error = sanitize_for_kimi_parameters(&mut wide_arms)
+            .expect_err("a 120,000-comparison membership scan declines instead of running");
+        assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    // Round-9 review P2-2: both walks returned from the `$ref` arm before
+    // the counter, so a re-walked node with a wide `$ref` fan-out spent an
+    // unbounded number of uncharged calls in front of the 100,000 budget —
+    // millions of calls, seconds of CPU, on a document that then shipped.
+    // Each shape below ships at head in seconds; charging every call has to
+    // reject it fast instead.
+    #[test]
+    fn mfjs_walks_charge_every_call_so_a_tainted_ref_fan_out_is_bounded() {
+        const LEVELS: usize = 13;
+        const FAN_OUT: usize = 300;
+        let hub_properties = |back: Option<&str>| {
+            let mut properties = serde_json::Map::new();
+            for index in 0..FAN_OUT {
+                properties.insert(format!("p{index}"), json!({"$ref": "#/$defs/T"}));
+            }
+            if let Some(back) = back {
+                properties.insert("back".to_string(), json!({"$ref": back}));
+            }
+            properties
+        };
+        let levels = |last_target: &str, required: bool| {
+            (0..LEVELS)
+                .map(|level| {
+                    let target = if level + 1 == LEVELS {
+                        last_target.to_string()
+                    } else {
+                        format!("#/$defs/L{}", level + 1)
+                    };
+                    let mut node = json!({
+                        "type": "object",
+                        "properties": {"p": {"$ref": target}, "q": {"$ref": target}}
+                    });
+                    if required {
+                        node["required"] = json!(["p", "q"]);
+                    }
+                    (format!("L{level}"), node)
+                })
+                .collect::<serde_json::Map<String, Value>>()
+        };
+
+        // Termination walk: the diamond runs through REQUIRED properties,
+        // and the hub's first `anyOf` arm re-enters the active `L0`, so the
+        // cycle guard taints every state on every path and none memoizes.
+        let mut termination = levels("#/$defs/H", true);
+        termination.insert("T".into(), json!({"type": "string"}));
+        let mut required = Vec::new();
+        for index in 0..FAN_OUT {
+            required.push(json!(format!("p{index}")));
+        }
+        let fan_out = hub_properties(None);
+        termination.insert(
+            "H".into(),
+            json!({
+                "anyOf": [
+                    {"$ref": "#/$defs/L0"},
+                    {"type": "object", "required": required, "properties": fan_out}
+                ]
+            }),
+        );
+        let termination_doc = json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/L0"}, "h": {"$ref": "#/$defs/H"}},
+            "$defs": Value::Object(termination)
+        });
+
+        // Expanded walk: every property is optional, so the termination
+        // walk is trivial; the hub's `back` property re-enters the active
+        // `L0` and taints the same diamond for this walk.
+        let mut expanded = levels("#/$defs/H", false);
+        expanded.insert("T".into(), json!({"type": "string"}));
+        let fan_out_with_back = hub_properties(Some("#/$defs/L0"));
+        expanded.insert(
+            "H".into(),
+            json!({"type": "object", "properties": fan_out_with_back}),
+        );
+        let expanded_doc = json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/L0"}, "h": {"$ref": "#/$defs/H"}},
+            "$defs": Value::Object(expanded)
+        });
+
+        for (label, document) in [("termination", termination_doc), ("expanded", expanded_doc)] {
+            assert!(
+                schema_within_mfjs_local_budgets(&document),
+                "{label}: the fixture must stay inside the entry budgets"
+            );
+            let started = std::time::Instant::now();
+            let error = validate_mfjs_parameters(&document).expect_err(&format!(
+                "{label}: a multi-million-call document is over the walk budget"
+            ));
+            assert_eq!(
+                error,
+                KimiParameterSchemaError::ResourceLimitExceeded,
+                "{label}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{label}: the budget must cut the walk off, not run it out"
+            );
+        }
+    }
+
+    // Round-9 review P2-8: deleting `contains_dependent_keywords` and its
+    // call left the whole suite green.
+    #[test]
+    fn kimi_lane_rejects_dependent_keywords_wherever_they_appear() {
+        for (label, node) in [
+            (
+                "on a property",
+                json!({
+                    "type": "object",
+                    "properties": {"outer": {
+                        "type": "object",
+                        "dependentRequired": {"a": ["b"]},
+                        "properties": {"a": {"type": "string"}}
+                    }}
+                }),
+            ),
+            (
+                "two levels down",
+                json!({
+                    "type": "object",
+                    "properties": {"outer": {"type": "object", "properties": {"inner": {
+                        "type": "object",
+                        "dependentSchemas": {"a": {"required": ["b"]}}
+                    }}}}
+                }),
+            ),
+            (
+                "inside an anyOf arm",
+                json!({
+                    "type": "object",
+                    "properties": {"v": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "object", "dependentSchemas": {"a": {}}}
+                    ]}}
+                }),
+            ),
+            (
+                "under items",
+                json!({
+                    "type": "object",
+                    "properties": {"v": {"type": "array", "items": {
+                        "type": "object",
+                        "dependentRequired": {"a": ["b"]}
+                    }}}
+                }),
+            ),
+            // Beside a root `$ref` the dependent keyword is what is reported,
+            // not the root-reference rule: the guard runs before any other
+            // candidate pass, so the diagnosis does not depend on where in
+            // the document the keyword sits.
+            (
+                "beside a root $ref",
+                json!({
+                    "$ref": "#/$defs/X",
+                    "dependentSchemas": {"a": {"required": ["b"]}},
+                    "$defs": {"X": {"type": "object", "properties": {"a": {"type": "string"}}}}
+                }),
+            ),
+        ] {
+            let mut schema = node.clone();
+            let error = sanitize_for_kimi_parameters(&mut schema)
+                .expect_err(&format!("{label}: dependent keywords are unsupported"));
+            assert_eq!(
+                error,
+                KimiParameterSchemaError::UnsupportedKeyword,
+                "{label}"
+            );
+            assert_eq!(
+                schema, node,
+                "{label}: a rejected candidate leaves the input untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_lane_reads_neither_instance_data_nor_names_as_dependent_keywords() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "dependentRequired": {"type": "string", "default": "x"},
+                "dependentSchemas": {"type": "string"},
+                "payload": {"type": "object", "default": {
+                    "dependentRequired": {"a": ["b"]},
+                    "dependentSchemas": {"x": {}}
+                }},
+                "tag": {"type": "string", "enum": ["dependentRequired", "dependentSchemas"]}
+            }
+        });
+        sanitize_for_kimi_parameters(&mut schema)
+            .expect("literals and property names are not keyword occurrences");
+        assert_eq!(
+            schema["properties"]["payload"]["default"],
+            json!({"dependentRequired": {"a": ["b"]}, "dependentSchemas": {"x": {}}})
+        );
+    }
+
+    // Round-9 review P2-9: walle's `validateNoSlashInKeys` walks every dict
+    // and list inside a `$defs` entry, literal instance data included; the
+    // local check looked only at the entry's own name.
+    #[test]
+    fn mfjs_defs_entries_reject_slash_keys_at_every_depth() {
+        for definition in [
+            json!({"type": "object", "properties": {"text/html": {"type": "string"}}}),
+            json!({"type": "object", "properties": {"mime": {
+                "type": "string",
+                "default": {"text/html": "x"}
+            }}}),
+            json!({"anyOf": [{"type": "object", "properties": {"a/b": {"type": "string"}}}, {"type": "null"}]}),
+        ] {
+            let document = json!({
+                "type": "object",
+                "properties": {"v": {"$ref": "#/$defs/D"}},
+                "$defs": {"D": definition}
+            });
+            let error = validate_mfjs_parameters(&document)
+                .expect_err("a slash key inside a definition is not addressable");
+            assert_eq!(error, KimiParameterSchemaError::InvalidKeywordValue);
+        }
+        // The rule is definition-local: outside `$defs` the same key keeps
+        // its pre-existing verdict.
+        validate_mfjs_parameters(&json!({
+            "type": "object",
+            "properties": {"text/html": {"type": "string"}}
+        }))
+        .expect("a slash key outside $defs is unaffected");
+    }
+}
+// NOTE: appended inside the file's existing test module boundary is not
+// possible from a script; these two tests live in their own module that
+// reaches the private walkers through the public `sanitize` seam.
+
+#[cfg(test)]
+mod review_wave_tests {
+    use super::{
+        BranchAdmission, KimiParameterSchemaError, branch_admission, sanitize,
+        sanitize_for_kimi_parameters, sanitize_for_responses, sanitize_for_strict,
+        strict_schema_supported, strip_annotation_keywords,
+    };
+    use serde_json::{Value, json};
+
+    #[test]
+    fn nullable_false_parent_declines_the_null_branch_collapse() {
+        // Review 6061318874: an explicit `nullable: false` parent intersected
+        // with a surviving null branch is unsatisfiable — the collapse must
+        // decline (keep the original) instead of widening the parent back to
+        // nullable.
+        let schema = json!({
+            "nullable": false,
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        });
+        let original = schema.clone();
+        let mut worked = schema;
+        crate::tools::schema_sanitize::sanitize(&mut worked);
+        assert_eq!(
+            worked, original,
+            "an explicit nullable:false must decline the collapse, not widen"
+        );
+    }
+
+    /// Whether a sanitized node still admits null under the module's own
+    /// reading: the additive `nullable: true` marker, a `null` member of a
+    /// type array, or a surviving null arm in a union.
+    fn node_admits_null(node: &Value) -> bool {
+        let Some(obj) = node.as_object() else {
+            return false;
+        };
+        let by_marker = obj.get("nullable") == Some(&Value::Bool(true));
+        let by_type = match obj.get("type") {
+            Some(Value::String(name)) => name == "null",
+            Some(Value::Array(names)) => names.iter().any(|n| n.as_str() == Some("null")),
+            _ => false,
+        };
+        let by_union = ["anyOf", "oneOf"].iter().any(|key| {
+            obj.get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|branches| branches.iter().any(node_admits_null))
+        });
+        by_marker || by_type || by_union
+    }
+
+    #[test]
+    fn nullable_parent_keeps_null_admission_through_the_union_collapse() {
+        // Round-19 review: a parent that declares `nullable: true` admits
+        // null — the marker is the module's own ADDITIVE spelling (the kimi
+        // lane reifies `{"type": T, "nullable": true}` back into
+        // `anyOf: [{...}, {"type": "null"}]`), so the union's null arm is not
+        // redundant there. Head shipped `{"minLength": 1, "type": "string"}`
+        // where base shipped
+        // `{"type": "string", "nullable": true, "minLength": 1}`.
+        let shapes = [
+            json!({
+                "type": "string",
+                "nullable": true,
+                "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]
+            }),
+            json!({
+                "type": "string",
+                "nullable": true,
+                "anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "null"}]
+            }),
+            json!({
+                "type": "object",
+                "nullable": true,
+                "properties": {"p": {"type": "string"}},
+                "anyOf": [{"type": "object", "required": ["p"]}, {"type": "null"}]
+            }),
+        ];
+        for shape in shapes {
+            let mut worked = shape.clone();
+            sanitize(&mut worked);
+            assert!(
+                node_admits_null(&worked),
+                "a parent that admits null must keep admitting it: {worked}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_array_parent_carrying_null_keeps_null_admission() {
+        // The same rule for the OpenAPI 3.1 spelling: a `null` member of the
+        // parent type array co-admits null, so the collapse must not narrow.
+        let mut schema = json!({
+            "type": ["string", "null"],
+            "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]
+        });
+        sanitize(&mut schema);
+        assert!(
+            node_admits_null(&schema),
+            "a null-carrying type array must keep admitting null: {schema}"
+        );
+    }
+
+    #[test]
+    fn null_excluding_parent_still_drops_the_null_arm() {
+        // Unchanged behavior: a parent that provably excludes null keeps the
+        // exact intersection, which is the non-null schema alone.
+        let mut schema = json!({
+            "type": "string",
+            "minLength": 2,
+            "anyOf": [{"type": "string", "maxLength": 4}, {"type": "null"}]
+        });
+        sanitize(&mut schema);
+        assert_eq!(schema["type"], "string");
+        assert_eq!(schema["minLength"], 2);
+        assert_eq!(schema["maxLength"], 4);
+        assert!(schema.get("nullable").is_none(), "{schema}");
+        assert!(schema.get("anyOf").is_none(), "{schema}");
+    }
+
+    #[test]
+    fn null_excluding_parent_declines_when_the_surviving_branch_admits_null() {
+        // The surviving branch's own `nullable: true` is an admission the
+        // parent cannot prove dead: decline (keeping the union and its null
+        // arm) instead of shipping a narrowed contract.
+        let schema = json!({
+            "type": "string",
+            "anyOf": [{"type": "string", "nullable": true}, {"type": "null"}]
+        });
+        let mut worked = schema.clone();
+        sanitize(&mut worked);
+        assert_eq!(
+            worked, schema,
+            "the collapse must decline, preserving the original union"
+        );
+        assert!(node_admits_null(&worked));
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_malformed_branch_enum() {
+        // Round-19 review: a branch `enum` that is not an array is a
+        // malformed node `validate_mfjs_parameters` rejects wholesale.
+        // Reading it as "this branch declares no pin" let the distribution
+        // OVERWRITE it with the distributed subset — a fail-open rewrite that
+        // turned a rejected document into a shipped, fabricated enum.
+        for malformed in [json!("a"), json!(42)] {
+            let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "p": {
+                        "anyOf": [
+                            {"type": "string", "enum": malformed.clone()},
+                            {"type": "integer"}
+                        ],
+                        "enum": ["a", "b"]
+                    }
+                },
+                "required": ["p"]
+            });
+            let err = sanitize_for_kimi_parameters(&mut schema).expect_err(
+                "a malformed branch enum must refuse the tool, not ship a rewritten enum",
+            );
+            assert!(
+                matches!(err, KimiParameterSchemaError::InvalidKeywordValue),
+                "unexpected verdict for {malformed}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enum_intersection_work_is_capped_and_declines_instead_of_hanging() {
+        // Review 6061318874: the enum intersection is O(outer × inner) per
+        // collision. Beyond MFJS_MAX_MERGE_WORK comparisons the merge must
+        // decline (preserving the union) in bounded time rather than spin.
+        let build_enum = |start: u64, count: u64| -> Value {
+            Value::Array((start..start + count).map(Value::from).collect())
+        };
+        let schema = json!({
+            "type": "integer",
+            "enum": build_enum(0, 30_000),
+            "anyOf": [{"type": "integer", "enum": build_enum(30_000, 30_000)}]
+        });
+        let mut worked = schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut worked);
+        assert_eq!(
+            worked, schema,
+            "the over-budget merge must decline, preserving the original union"
+        );
+    }
+
+    #[test]
+    fn enum_intersection_merge_completes_under_the_cap_and_declines_at_it() {
+        // The decline pinned by
+        // `enum_intersection_work_is_capped_and_declines_instead_of_hanging`
+        // fires for any cap value: the disjoint enums there also decline on
+        // the empty intersection, and with no cap at all the bounded scan
+        // still ends in the same decline. This test pins the cap VALUE. The
+        // control performs 50 × 100 candidate comparisons and must COMPLETE
+        // into the exact five-value intersection; the band case performs
+        // ≈500 × 1000 = 500k comparisons — over the 100_000 cap and under
+        // 100_000_000 — so loosening the cap past 500k would complete the
+        // band merge and flip this assertion. The five shared values sit at
+        // the END of the inner enum so the per-candidate match short-circuit
+        // cannot undercut the O(outer × inner) accounting: every outer
+        // candidate scans essentially the whole inner enum either way.
+        let build_enum = |start: u64, count: u64| -> Value {
+            Value::Array((start..start + count).map(Value::from).collect())
+        };
+        let enum_with_shared_tail =
+            |filler_start: u64, filler_count: u64, shared_start: u64, shared_count: u64| -> Value {
+                let mut values: Vec<Value> = (filler_start..filler_start + filler_count)
+                    .map(Value::from)
+                    .collect();
+                values.extend((shared_start..shared_start + shared_count).map(Value::from));
+                Value::Array(values)
+            };
+
+        // Control: well under the cap — the merge must complete.
+        let mut worked = json!({
+            "type": "integer",
+            "enum": build_enum(0, 50),
+            "anyOf": [{
+                "type": "integer",
+                "enum": enum_with_shared_tail(1_000, 95, 45, 5)
+            }]
+        });
+        crate::tools::schema_sanitize::sanitize(&mut worked);
+        assert_eq!(
+            worked,
+            json!({"type": "integer", "enum": build_enum(45, 5)}),
+            "under the merge-work cap the exact intersection must complete"
+        );
+
+        // Band: ≈500k comparisons — over the real cap, under any loosened
+        // value a mutation would introduce — so the merge must decline and
+        // the ORIGINAL union must be preserved verbatim.
+        let band = json!({
+            "type": "integer",
+            "enum": build_enum(0, 500),
+            "anyOf": [{
+                "type": "integer",
+                "enum": enum_with_shared_tail(1_000, 995, 495, 5)
+            }]
+        });
+        let mut worked = band.clone();
+        crate::tools::schema_sanitize::sanitize(&mut worked);
+        assert_eq!(
+            worked, band,
+            "≈500k comparisons exceed the 100_000 merge-work cap: the merge \
+             must decline and preserve the original union, not collapse it \
+             to the five shared values"
+        );
+    }
+
+    #[test]
+    fn enum_merge_work_is_charged_by_comparison_cost_not_pair_count() {
+        // Round-6 review: each charged pair comparison recursively walks
+        // both operands, so pricing the cap at one unit per pair let ~100k
+        // pairs of compound members cost ~10^10 element visits on the
+        // byte-uncapped registry lane. The cap is now charged by the
+        // operands' serialized size. The discriminating fixture shares one
+        // large compound member between the two enum sides, so the pair
+        // comparison SHORT-CIRCUITS on equality and a merge under pair-count
+        // pricing would complete onto the intersection — while size charging
+        // trips the cap mid-loop and declines, preserving the original
+        // union. The final assertion is observable only in the declined
+        // world, which is what makes this pin bite for the pricing mutation
+        // (a pair-count revert fails it).
+        let shared = {
+            let mut fields = serde_json::Map::new();
+            for index in 0..800 {
+                fields.insert(
+                    format!("field-{index:04}"),
+                    Value::String(format!("shared-payload-{index:04}-value-long-suffix")),
+                );
+            }
+            fields.insert("tail".into(), Value::String("shared-tail".to_string()));
+            Value::Object(fields)
+        };
+        let differing_outer = {
+            let mut fields = shared.as_object().expect("shared is an object").clone();
+            fields.insert("tail".into(), Value::String("outer-a-tail".to_string()));
+            Value::Object(fields)
+        };
+        let differing_inner = {
+            let mut fields = shared.as_object().expect("shared is an object").clone();
+            fields.insert("tail".into(), Value::String("inner-b-tail".to_string()));
+            Value::Object(fields)
+        };
+        // ~43 KB per operand: the merge attempt charges (shared,shared),
+        // then (outer-a,shared), then (outer-a,inner-b) — the third charge
+        // crosses the 100_000 cap before its comparison runs, so the merge
+        // declines even though its intersection would have been the shared
+        // member.
+        let compound = json!({
+            "type": "object",
+            "enum": [shared.clone(), differing_outer],
+            "anyOf": [{"type": "object", "enum": [shared, differing_inner]}]
+        });
+        let mut worked = compound.clone();
+        crate::tools::schema_sanitize::sanitize(&mut worked);
+        assert_eq!(
+            worked["enum"], compound["enum"],
+            "size charging must decline this merge: three ~36KB-sized pair charges exhaust the 100_000 cap before the third comparison runs, so the original union survives verbatim — pair-count pricing (1 per pair) would complete the merge and collapse the enum onto the shared member, flipping this assertion"
+        );
+        assert_eq!(
+            worked["anyOf"][0]["enum"], compound["anyOf"][0]["enum"],
+            "the inner enum must equally survive the declined merge verbatim"
+        );
+
+        // Control: the same pair count with tiny members — the pair loop
+        // completes (declining only on the empty intersection), so the
+        // collapse behaves exactly as it did before the size-charging.
+        let small = json!({
+            "type": "string",
+            "enum": ["outer-a", "outer-b", "outer-c"],
+            "anyOf": [{"type": "string", "enum": ["inner-a", "inner-b", "inner-c"]}]
+        });
+        let mut worked = small.clone();
+        crate::tools::schema_sanitize::sanitize(&mut worked);
+        assert_eq!(
+            worked, small,
+            "9 tiny pairs stay under the cap: the merge must decline only \
+             on the empty intersection, preserving the union — both \
+             spellings differ, so the union form survives identically"
+        );
+    }
+
+    #[test]
+    fn contradictory_parent_union_reports_the_conflict_instead_of_a_resource_limit() {
+        // A parent `type` that provably excludes every `anyOf` branch is a
+        // schema contradiction. The reconciliation used to leave the emptied
+        // union behind for MFJS validation to trip over, surfacing as the
+        // misleading `ResourceLimitExceeded` (or a root-shape error); the
+        // fail-closed outcome must carry the precise diagnosis instead.
+        let expect_contradiction = |schema: &Value, label: &str| {
+            let mut candidate = schema.clone();
+            let error = crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut candidate)
+                .expect_err("a parent type excluding every anyOf branch must be rejected");
+            assert_eq!(
+                error,
+                crate::tools::schema_sanitize::KimiParameterSchemaError::ContradictoryParentUnion,
+                "{label}: the rejection must name the parent/branch contradiction"
+            );
+            assert!(
+                error.to_string().contains("contradictory union branch"),
+                "{label}: the message must name the conflict, got: {error}"
+            );
+        };
+        // The review's shape: the contradiction sits on a property, so the
+        // emptied union used to surface at validation as
+        // `ResourceLimitExceeded`.
+        expect_contradiction(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "victim": {
+                        "type": "object",
+                        "anyOf": [{"type": "string"}, {"type": "integer"}]
+                    }
+                }
+            }),
+            "property-level contradiction",
+        );
+        // The same contradiction at the root.
+        expect_contradiction(
+            &json!({
+                "type": "object",
+                "anyOf": [{"type": "string"}, {"type": "integer"}]
+            }),
+            "root-level contradiction",
+        );
+        // And inside a branch: the effective parent type flows through the
+        // outer branch and conflicts with every nested branch.
+        expect_contradiction(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "victim": {
+                        "type": "object",
+                        "anyOf": [{
+                            "type": "object",
+                            "anyOf": [{"type": "string"}, {"type": "integer"}]
+                        }]
+                    }
+                }
+            }),
+            "branch-nested contradiction",
+        );
+    }
+
+    // === Round-10 review: property names vs keyword skips and the
+    // distribution holes ===
+
+    /// The production Moonshot strict pipeline (same shape as
+    /// `r7_instance_data_pins::strict_lane`).
+    fn strict_lane(mut schema: Value) -> Result<Value, KimiParameterSchemaError> {
+        sanitize(&mut schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut schema);
+        sanitize_for_kimi_parameters(&mut schema).map(|()| schema)
+    }
+
+    fn strict_subset_lane(schema: &mut Value) {
+        sanitize_for_strict(schema);
+    }
+
+    // Round-10 P2-1 (thread r4728193944): the strict gate and the strict
+    // subset skipped every value keyed `default`/`enum`/`const` — including
+    // inside `properties` name maps, where those strings are legal property
+    // names whose values are real schemas. Base enforced both.
+    #[test]
+    fn strict_subset_enforces_a_property_named_default() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "default": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}}
+                }
+            },
+            "required": ["default"]
+        });
+        strict_subset_lane(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "default": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string", "nullable": true}},
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["default"],
+                "additionalProperties": false
+            }),
+            "a property named `default` must receive the strict subset its \
+             schema owes the wire contract (its optional x becomes \
+             nullable+required, the pass's documented shape)"
+        );
+    }
+
+    #[test]
+    fn strict_gate_refuses_a_property_named_default_carrying_composition() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "default": {
+                    "oneOf": [{"type": "string"}, {"type": "integer"}]
+                }
+            },
+            "required": ["default"]
+        });
+        assert!(
+            !strict_schema_supported(&schema),
+            "a `oneOf` under a property named `default` is composition at a \
+             schema position and must fail the strict gate instead of \
+             shipping inside strict:true"
+        );
+        // The plain nested object stays supported.
+        let plain = json!({
+            "type": "object",
+            "properties": {
+                "default": {"type": "object", "properties": {"x": {"type": "string"}}}
+            },
+            "required": ["default"]
+        });
+        assert!(strict_schema_supported(&plain));
+    }
+
+    #[test]
+    fn strict_gate_refuses_a_composition_inside_a_draft07_dependency_entry() {
+        // Draft-07 `dependencies` entries are keyed by PROPERTY names, so an
+        // object-form entry keyed `default`/`enum`/`const`/`examples` used to
+        // hit the instance-data skip in the gate's generic arm: a nested
+        // `oneOf` escaped the strict gate and shipped on a `strict: true`
+        // tool (base's gate walked values generically and degraded the tool
+        // — a head regression, not a base carry-over).
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "default": {"oneOf": [{"type": "object"}, {"type": "string"}]}
+            }
+        });
+        assert!(
+            !strict_schema_supported(&schema),
+            "a `oneOf` inside a draft-07 `dependencies` entry keyed `default` \
+             is composition at a schema position and must fail the strict \
+             gate instead of shipping inside strict:true"
+        );
+        // The array-form entry (a property-NAME list) stays supported.
+        let array_form = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {"p": ["q"]}
+        });
+        assert!(strict_schema_supported(&array_form));
+    }
+
+    #[test]
+    fn strict_subset_enforces_a_draft07_dependency_entry() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "p": {"type": "object", "properties": {"x": {"type": "string"}}}
+            },
+            "required": ["p"],
+            "dependencies": {
+                "default": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }
+        });
+        strict_subset_lane(&mut schema);
+        let entry = schema
+            .get("dependencies")
+            .and_then(|deps| deps.get("default"))
+            .expect("the draft-07 dependency entry stays in place");
+        assert_eq!(
+            entry.get("required"),
+            Some(&json!(["q"])),
+            "an object-form `dependencies` entry is a schema and must receive \
+             the strict subset its schema owes the wire contract (base's \
+             generic walk gave it one)"
+        );
+        assert_eq!(entry.get("additionalProperties"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn strict_subset_enforces_a_defs_entry_named_default() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"d": {"$ref": "#/$defs/default"}},
+            "required": ["d"],
+            "$defs": {
+                "default": {"type": "object", "properties": {"x": {"type": "string"}}}
+            }
+        });
+        strict_subset_lane(&mut schema);
+        let entry = schema
+            .get("$defs")
+            .and_then(|defs| defs.get("default"))
+            .expect("a $defs entry named `default` stays in place");
+        assert_eq!(
+            entry.get("required"),
+            Some(&json!(["x"])),
+            "the $defs entry named `default` is a schema and must receive \
+             the strict subset"
+        );
+        assert_eq!(entry.get("additionalProperties"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn strict_subset_keeps_the_properties_map_a_map() {
+        // A property literally named `patternProperties` must survive as a
+        // field (the old generic recursion deleted it from the map and
+        // injected `required`/`additionalProperties` into the map itself).
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "patternProperties": {"type": "string"},
+                "properties": {"type": "string"}
+            },
+            "required": ["patternProperties", "properties"]
+        });
+        strict_subset_lane(&mut schema);
+        let properties = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties stays a name map");
+        assert!(
+            properties.contains_key("patternProperties"),
+            "a property named `patternProperties` is a field name, not the \
+             keyword"
+        );
+        assert!(
+            properties.contains_key("properties"),
+            "a property named `properties` is a field name, not the keyword"
+        );
+        assert!(
+            properties.get("required").is_none()
+                && properties.get("additionalProperties").is_none(),
+            "the name map must not be mistaken for an object schema"
+        );
+    }
+
+    // Round-11 review: `strip_annotation_keywords` and the union-defect walk
+    // omitted `definitions` from their name-map arms, so on the xAI
+    // rehearsal clone a draft-07 `definitions` ENTRY named `title` was
+    // deleted as if the key were the annotation keyword — the reference
+    // target vanished from the decision copy and `oneof_semantic_defect`
+    // judged a mangled tree. The entry is a schema; its name is a field
+    // name.
+    #[test]
+    fn annotation_strip_keeps_a_definitions_entry_named_title() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"w": {"$ref": "#/definitions/widget"}},
+            "definitions": {
+                "title": {"type": "string"},
+                "widget": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                    "title": "inner"
+                }
+            }
+        });
+        strip_annotation_keywords(&mut schema);
+        let definitions = schema
+            .get("definitions")
+            .and_then(Value::as_object)
+            .expect("definitions stays in place");
+        assert!(
+            definitions.contains_key("title"),
+            "a definitions ENTRY named `title` is a schema reference target, \
+             not the annotation keyword"
+        );
+        assert!(
+            definitions.contains_key("widget"),
+            "the referenced entry stays"
+        );
+        // The annotation INSIDE the entry is still stripped correctly.
+        assert!(
+            definitions
+                .get("widget")
+                .and_then(|w| w.get("title"))
+                .is_none(),
+            "the keyword position loses its annotation as before"
+        );
+        assert!(
+            schema["definitions"]["title"].get("type").is_some(),
+            "the entry's own schema survives untouched"
+        );
+    }
+
+    // Round-10 P2-1 third walk: dependent keywords under a property named
+    // `default` were no longer stripped on the Responses/xAI lanes and the
+    // disclosure note was dropped.
+    #[test]
+    fn responses_lane_strips_dependent_keywords_under_a_property_named_default() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "default": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "dependentRequired": {"id": ["id"]}
+                }
+            },
+            "required": ["default"]
+        });
+        let note = sanitize_for_responses(&mut schema);
+        assert!(
+            note.is_some(),
+            "the provider cannot express the conditional requirement, so the \
+             disclosure note must survive"
+        );
+        let property = &schema["properties"]["default"];
+        assert!(
+            property.get("dependentRequired").is_none(),
+            "the dependent keyword under the property named `default` must be \
+             stripped like any other"
+        );
+        // And a property literally NAMED `dependentRequired` is a field:
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "dependentRequired": {"type": "string"}
+            },
+            "required": ["dependentRequired"]
+        });
+        sanitize_for_responses(&mut schema);
+        assert!(
+            schema["properties"].get("dependentRequired").is_some(),
+            "a property named `dependentRequired` is a field name, not the \
+             keyword"
+        );
+    }
+
+    // Round-10 P2-5: `enum` was written onto `{type:"null"}` branches, which
+    // the validator rejects (`mfjs_keyword_allowed_for_type` admits `enum`
+    // only on string|number|integer) — dropping the tool although the exact
+    // distributed form ships.
+    #[test]
+    fn enum_distribution_keeps_a_null_branch_bare() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "enum": ["a", serde_json::Value::Null]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect("the exact distributed form exists: null branch stays bare");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [{"type": "string", "enum": ["a"]}, {"type": "null"}]}),
+            "the null branch admits exactly the null member, so it ships bare"
+        );
+    }
+
+    #[test]
+    fn enum_distribution_drops_a_branch_admitting_nothing_and_keeps_null_bare() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "enum": [serde_json::Value::Null]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect("null is admitted by the null branch alone");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [{"type": "null"}]}),
+            "the string branch admits nothing and drops; the null branch \
+             ships bare"
+        );
+    }
+
+    #[test]
+    fn enum_distribution_declines_when_only_a_boolean_branch_admits() {
+        // `enum` has no carrier on a boolean branch and no other branch
+        // admits the value, so no exact wire form exists: the distribution
+        // declines and the node-level enum fails the union-sibling whitelist
+        // exactly as before the distribution existed.
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "flag": {
+                    "anyOf": [{"type": "boolean"}, {"type": "string"}],
+                    "enum": [true, "a"]
+                }
+            },
+            "required": ["flag"]
+        }))
+        .expect_err("boolean-only admission has no exact wire form");
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    /// A node value that NO branch admits was already unsatisfiable under
+    /// the original schema (a union requires a live branch beside the node
+    /// `enum`), so the exact distributed form drops that value and ships the
+    /// admitted subset instead of declining the whole tool. `green` is on
+    /// the arm but not on the node, so the arm's subset is `["red"]` alone.
+    #[test]
+    fn enum_distribution_drops_a_node_value_no_branch_admits() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"enum": ["red", "green"]}, {"type": "number"}],
+                    "enum": ["red", "blue", 7]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect("the admitted subset distributes; the unsatisfiable value drops");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [
+                {"type": "string", "enum": ["red"]},
+                {"type": "number", "enum": [7]}
+            ]}),
+            "blue admits nowhere and was never producible; `red` and `7` ship \
+             exactly as the original intersection"
+        );
+    }
+
+    /// The conservative anchor for the same rule: when EVERY node value
+    /// admits nowhere, the schema admits no instance at all and no MFJS
+    /// wire form expresses "never valid" — the decline stays.
+    #[test]
+    fn enum_distribution_still_declines_when_every_node_value_is_dead() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"type": "number"}],
+                    "enum": ["red", "blue"]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect_err("all-dead node values have no exact wire form");
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    // Round-10 P2-6: type-less `enum` never gained a type although the
+    // `const` path infers one — Pydantic v2 emits untyped enums for plain
+    // Python Enums.
+    #[test]
+    fn typeless_enum_arm_gains_its_members_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"enum": ["red", "green"]}, {"type": "null"}],
+                    "default": "red"
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect("the homogeneous enum arm has the exact typed form");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({
+                "anyOf": [
+                    {"type": "string", "enum": ["red", "green"], "default": "red"},
+                    {"type": "null"}
+                ]
+            }),
+            "the untyped arm ships typed exactly as the const path does"
+        );
+    }
+
+    #[test]
+    fn typeless_standalone_enum_gains_its_members_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {"mode": {"enum": ["a", "b"]}},
+            "required": ["mode"]
+        }))
+        .expect("{enum:[...]} equals {type:string,enum:[...]} exactly");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"type": "string", "enum": ["a", "b"]})
+        );
+    }
+
+    #[test]
+    fn mixed_type_enum_stays_fail_closed() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {"anyOf": [{"enum": ["a", 1]}, {"type": "null"}]}
+            },
+            "required": ["mode"]
+        }))
+        .expect_err("mixed members have no single exact type");
+        assert_eq!(err, KimiParameterSchemaError::MissingType);
+    }
+
+    // Round-10 P2-7: the dead-branch drop mapping existed only in the
+    // typed-parent projection; an untyped parent propagated a branch-level
+    // contradiction tool-fatally although the exact surviving form ships.
+    #[test]
+    fn untyped_parent_union_drops_a_dead_branch_and_ships() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]},
+                        {"type": "null"}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the dead branch drops exactly; the null branch stays live");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "null"}]}),
+            "the dead branch drops exactly; the surviving bare null union is \
+             validator-legal (the shared singleton collapse already ran \
+             before the drop)"
+        );
+    }
+
+    #[test]
+    fn untyped_parent_union_drops_a_dead_branch_at_a_later_position() {
+        // Round-10 follow-up: the drop bookkeeping must not depend on the
+        // dead branch's position — the first revision advanced an iterator
+        // inside the retain closure, so a dead branch after position 0 kept
+        // itself (a mixed dead list also dropped live siblings). The exact
+        // surviving form is `{anyOf:[{type:"null"}]}`.
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the dead branch at position 1 drops; the null branch stays live");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "null"}]})
+        );
+    }
+
+    #[test]
+    fn untyped_parent_union_drops_one_live_and_one_dead_branch_in_order() {
+        // Three branches, dead at positions 0 and 2: the surviving middle
+        // branch must be exactly what ships, and neither dead sibling may
+        // survive.
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]},
+                        {"type": "string"},
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the live middle branch survives the two dead siblings");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "string"}]}),
+            "the live middle branch survives alone (the shared singleton collapse already ran before the drop, so the surviving bare union ships — validator-legal)"
+        );
+    }
+
+    #[test]
+    fn all_dead_untyped_union_stays_tool_fatal() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect_err(
+            "a union whose whole branch set dies keeps the tool-fatal \
+                     diagnosis",
+        );
+        assert_eq!(err, KimiParameterSchemaError::ContradictoryParentUnion);
+    }
+
+    /// The dead branch is not always the first one: a contradiction in a
+    /// LATER branch must drop exactly that branch while earlier live
+    /// siblings survive (this is the shape an index-tracking removal gets
+    /// wrong if it consumes its dead list one element per branch instead of
+    /// checking membership).
+    #[test]
+    fn untyped_parent_union_drops_a_later_dead_branch_and_ships() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "victim": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]},
+                        {"type": "string"}
+                    ]
+                }
+            },
+            "required": ["victim"]
+        }))
+        .expect("the middle dead branch drops exactly; siblings 0 and 2 stay live");
+        assert_eq!(
+            wire["properties"]["victim"],
+            json!({"anyOf": [{"type": "null"}, {"type": "string"}]}),
+            "only the branch whose own subtree is unsatisfiable drops; the \
+             first and last branches ship untouched"
+        );
+    }
+
+    // Round-10 P3: `{const: null}` has the exact supported spelling
+    // `{type:"null"}` — the translation is exact, not a widening.
+    #[test]
+    fn const_null_translates_to_the_null_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {"kind": {"const": serde_json::Value::Null}},
+            "required": ["kind"]
+        }))
+        .expect("null const equals the supported null type exactly");
+        assert_eq!(wire["properties"]["kind"], json!({"type": "null"}));
+        // A bool const keeps its fail-closed rejection.
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {"kind": {"const": true}},
+            "required": ["kind"]
+        }))
+        .expect_err("a boolean const has no exact MFJS spelling");
+        assert_eq!(err, KimiParameterSchemaError::UnsupportedConstLiteral);
+    }
+
+    // Round-12 review P2: `{const: null}` with a declared type keeps the
+    // constraint intersection. `type: "null"` is already exact, a type
+    // array admitting null narrows onto the same exact spelling, and any
+    // other declared type makes the pair unsatisfiable — which must fail
+    // closed instead of silently shipping the bare declared type (the
+    // round-12 witness shipped an ordinary object schema admitting `{}`).
+    #[test]
+    fn typed_null_const_preserves_the_constraint_intersection() {
+        // `type: "null"` plus the const agree exactly.
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {"kind": {"type": "null", "const": serde_json::Value::Null}},
+            "required": ["kind"]
+        }))
+        .expect("null type and null const agree exactly");
+        assert_eq!(wire["properties"]["kind"], json!({"type": "null"}));
+        // Any other declared type: unsatisfiable, fail closed. The
+        // object-shaped and string-shaped witnesses both lose their
+        // impossible null constraint if the const is dropped.
+        for (declared, why) in [
+            (
+                "object",
+                "an object child under a null const is unsatisfiable",
+            ),
+            (
+                "string",
+                "a string child under a null const is unsatisfiable",
+            ),
+        ] {
+            let mut typed = json!({
+                "type": "object",
+                "properties": {"kind": {"type": declared, "const": serde_json::Value::Null}},
+                "required": ["kind"]
+            });
+            let err = sanitize_for_kimi_parameters(&mut typed).unwrap_err();
+            assert_eq!(
+                err,
+                KimiParameterSchemaError::UnsupportedConstLiteral,
+                "{why}: {err:?}"
+            );
+        }
+        // A type array admitting null narrows onto the exact spelling
+        // (the array survives the entry point into this pass).
+        let mut admitting = json!({
+            "type": "object",
+            "properties": {"kind": {"type": ["string", "null"], "const": serde_json::Value::Null}},
+            "required": ["kind"]
+        });
+        sanitize_for_kimi_parameters(&mut admitting)
+            .expect("the null member is the only live intersection");
+        assert_eq!(admitting["properties"]["kind"], json!({"type": "null"}));
+        // And an array without a null member is the same contradiction.
+        let mut refusing = json!({
+            "type": "object",
+            "properties": {"kind": {"type": ["string", "integer"], "const": serde_json::Value::Null}},
+            "required": ["kind"]
+        });
+        let err = sanitize_for_kimi_parameters(&mut refusing).unwrap_err();
+        assert_eq!(err, KimiParameterSchemaError::UnsupportedConstLiteral);
+    }
+
+    // Round-13 review: the enum distribution's admission predicate read
+    // "cannot prove admission" (`$ref`, nested composition, bare `true`) as
+    // "provably excludes" and dropped such branches — and any node value
+    // only they admitted — shipping a silently narrowed contract past a
+    // green validator, against this helper's own documented contract. The
+    // decline below is that contract: the node `enum` stays and fails the
+    // union-sibling whitelist.
+    #[test]
+    fn enum_distribution_declines_when_a_ref_branch_cannot_prove_admission() {
+        // An UNINLINABLE reference keeps the branch locally undecidable: the
+        // distribution must decline instead of dropping the branch and the
+        // value only it admits. (A resolvable `#/$defs/...` branch is
+        // inlined first — round-14 review — so its admission is provable
+        // and the exact distributed form ships; the decline contract here
+        // covers every spelling the inline pass leaves untouched.)
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [{"$ref": "https://schemas.example.com/mode"}, {"type": "string"}],
+                    "enum": ["fast", 5]
+                }
+            },
+            "required": ["v"]
+        }))
+        .expect_err(
+            "an unresolvable $ref branch has locally undecidable admission: the \
+                     distribution must decline instead of dropping the \
+                     branch and the value only it admits",
+        );
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn enum_distribution_declines_when_a_value_is_admitted_only_by_an_unproven_branch() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [{"type": "string"}, {"$ref": "https://schemas.example.com/mode"}],
+                    "enum": ["fast", 5]
+                }
+            },
+            "required": ["v"]
+        }))
+        .expect_err(
+            "5 is admitted only by the unproven branch; dropping it \
+                     would narrow the contract silently",
+        );
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_nested_composition_branch() {
+        // A single-branch nested union would already have been collapsed by
+        // the shared canonicalizer, so the nested composition that reaches
+        // this pass is a multi-branch one.
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [
+                        {"anyOf": [{"type": "number"}, {"type": "boolean"}]},
+                        {"type": "string"}
+                    ],
+                    "enum": ["fast", 5]
+                }
+            },
+            "required": ["v"]
+        }))
+        .expect_err("a nested anyOf branch cannot prove admission either");
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_an_undecidable_pin_member() {
+        // Round-15 review: the pin arm used `schema_value_equal`, whose
+        // unknown-as-different fallback read equality beyond ±2^53 as
+        // "different" — dropping a provably-live value and its sole
+        // admitting branch and shipping a narrowed contract past a green
+        // validator. 9007199254740994 is 2^53+2, f64-exact but outside the
+        // decidable window, so the two spellings are one JSON number whose
+        // comparison is `None`. The documented answer is the same decline
+        // the unproven arms take: node `enum` stays, whitelist rejects.
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "integer", "enum": [9007199254740994i64]}
+                    ],
+                    "enum": ["a", 9007199254740994.0]
+                }
+            },
+            "required": ["v"]
+        }))
+        .expect_err(
+            "9007199254740994.0 equals the pinned integer outside the \
+                     decidable window; the distribution must decline, not \
+                     silently narrow",
+        );
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn pin_arm_escalates_undecidable_equality_to_unproven() {
+        // Unit-level: the pin arm's member test and const test route
+        // through the three-state comparison, so an undecidable number is
+        // Unproven (decline), never a proven exclusion. Decidable values
+        // keep their verdicts.
+        let branch = json!({"type": "integer", "enum": [9007199254740994i64]});
+        assert_eq!(
+            branch_admission(&branch, &json!(9007199254740994.0)),
+            BranchAdmission::Unproven,
+            "equality beyond ±2^53 is undecidable; guessing \"different\" \
+             narrowed the contract silently"
+        );
+        let const_branch = json!({"const": 9007199254740994i64});
+        assert_eq!(
+            branch_admission(&const_branch, &json!(9007199254740994.0)),
+            BranchAdmission::Unproven,
+            "the const arm follows the same three-state rule"
+        );
+        // Decidable values keep the proven verdicts.
+        let small = json!({"type": "integer", "enum": [5]});
+        assert_eq!(
+            branch_admission(&small, &json!(5.0)),
+            BranchAdmission::Admits,
+            "int/float spellings inside the window are proven equal"
+        );
+        assert_eq!(
+            branch_admission(&small, &json!(6)),
+            BranchAdmission::Excludes,
+            "a proven-different member still excludes"
+        );
+    }
+
+    #[test]
+    fn root_type_array_singleton_lands_exactly() {
+        let schema = json!({
+            "type": ["object"],
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let landed =
+            strict_lane(schema).expect("the singleton object array is the plain object root");
+        assert_eq!(landed["type"], json!("object"));
+    }
+
+    #[test]
+    fn root_type_array_object_null_lands_exactly() {
+        let schema = json!({
+            "type": ["object", "null"],
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"]
+        });
+        let landed = strict_lane(schema).expect(
+            "the null member is dead at the root (wire arguments are \
+             objects), so the plain object form is the exact landing",
+        );
+        assert_eq!(landed["type"], json!("object"));
+        assert!(
+            landed.get("nullable").is_none(),
+            "the root nullable marker drops exactly, like the root nullable arm"
+        );
+    }
+
+    #[test]
+    fn root_type_array_with_a_live_extra_member_fails_closed() {
+        let err = strict_lane(json!({
+            "type": ["object", "string"],
+            "properties": {"x": {"type": "string"}}
+        }))
+        .expect_err("a root admitting non-object instances has no exact MFJS landing");
+        assert_eq!(err, KimiParameterSchemaError::RootMustBeObject);
+    }
+
+    #[test]
+    fn const_beside_a_null_array_type_picks_the_exact_member() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"mode": {"type": ["string", "null"], "const": "fast"}},
+            "required": ["mode"]
+        });
+        let landed = strict_lane(schema).expect(
+            "the const binds the instance to its own value, so the null \
+             type member is dead and the typed enum landing is exact",
+        );
+        assert_eq!(
+            landed["properties"]["mode"],
+            json!({"type": "string", "enum": ["fast"]}),
+            "shipping the array beside the enum failed the validator \
+             although this exact form exists"
+        );
+    }
+
+    // Round-13 review: a `{const: null}` branch is the exact null carrier
+    // under a different spelling — it admits the null member and nothing
+    // else, and its own const arm stamps `{type: "null"}` in the normalize
+    // pass. Writing `enum: [null]` beside it was validator-rejected
+    // although the bare branch is the exact distributed form.
+    #[test]
+    fn enum_distribution_writes_a_const_null_branch_bare() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [{"const": null}, {"type": "string"}],
+                    "enum": [null, "a"]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect(
+            "the const-null branch stays bare; the exact distributed \
+                 form ships",
+        );
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [
+                {"type": "null"},
+                {"type": "string", "enum": ["a"]}
+            ]}),
+            "the const:null branch ships as the exact null-type carrier \
+             instead of carrying a validator-rejected enum:[null]"
+        );
+    }
+
+    // Round-13 review: a pin arm admits only members its declared type also
+    // admits — `{type:"string", enum:["fast", null]}` genuinely excludes
+    // null, so treating null as admitted wrote a validator-rejected enum
+    // although dropping it here is the exact intersection.
+    #[test]
+    fn enum_distribution_drops_branch_members_the_declared_type_excludes() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["fast", null]},
+                        {"type": "null"}
+                    ],
+                    "enum": ["fast", null]
+                }
+            },
+            "required": ["mode"]
+        }))
+        .expect(
+            "the string branch excludes null by its declared type; \
+                 null rides the null branch exactly",
+        );
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [
+                {"type": "string", "enum": ["fast"]},
+                {"type": "null"}
+            ]})
+        );
+    }
+
+    // Round-13 review: an integral member beside a float member has the
+    // exact `number` landing (the validator's `number` arm takes both
+    // spellings and the `enum` keeps pinning the members); the mixed set
+    // used to fail `MissingType` although the typed form was exact.
+    #[test]
+    fn mixed_numeric_enum_members_stamp_the_exact_number_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {"n": {"enum": [5, 6.5]}}
+        }))
+        .expect("5 and 6.5 are both JSON numbers; number is the exact type");
+        assert_eq!(
+            wire["properties"]["n"],
+            json!({"type": "number", "enum": [5, 6.5]})
+        );
+    }
+
+    #[test]
+    fn enum_distribution_stamps_the_number_type_on_an_untyped_branch() {
+        // A type-less branch admits every value, so the node enum must be
+        // numeric-only for the untyped arm to gain a homogeneous carrier
+        // (a string member would land in its subset with no exact type).
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "n": {"anyOf": [{"type": "string"}, {}], "enum": [5, 6.5]}
+            },
+            "required": ["n"]
+        }))
+        .expect(
+            "the type-less branch admits 5 and 6.5 and gains the exact \
+                 number carrier",
+        );
+        assert_eq!(
+            wire["properties"]["n"],
+            json!({"anyOf": [{"type": "number", "enum": [5, 6.5]}]}),
+            "the string branch admits no numeric member and drops exactly; \
+             the untyped arm stamps number"
+        );
+    }
+
+    // Round-13 review: a non-type entry inside a `type` array makes the
+    // schema itself invalid; the null translation must fail closed like the
+    // sibling array-form projection instead of being rescued by the null
+    // member.
+    #[test]
+    fn typed_null_const_fails_closed_on_a_malformed_type_array() {
+        for types in [json!(["potato", "null"]), json!(["string", 42])] {
+            let err = strict_lane(json!({
+                "type": "object",
+                "properties": {"kind": {"type": types, "const": null}}
+            }))
+            .expect_err(
+                "a malformed type array is an invalid schema; the \
+                         null translation must not narrow onto its null \
+                         member",
+            );
+            assert_eq!(err, KimiParameterSchemaError::UnsupportedConstLiteral);
+        }
+    }
+
+    // Round-13 review: a co-present `enum` interacts with a null const —
+    // an enum containing null is subsumed by the exact `{type:"null"}`
+    // landing (keeping it failed the validator's enum/type rule beside
+    // null), and an enum without null contradicts the const (the pair
+    // admits nothing).
+    #[test]
+    fn typed_null_const_drops_an_enum_the_const_subsumes() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {"kind": {"enum": ["a", null], "const": null}}
+        }))
+        .expect(
+            "the const pins the instance to null; the null enum member \
+                 is subsumed and the exact spelling ships",
+        );
+        assert_eq!(wire["properties"]["kind"], json!({"type": "null"}));
+    }
+
+    #[test]
+    fn typed_null_const_fails_closed_on_an_enum_without_null() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {"kind": {"enum": ["a"], "const": null}}
+        }))
+        .expect_err(
+            "an enum without a null member contradicts the null \
+                     const: the pair admits nothing",
+        );
+        assert_eq!(err, KimiParameterSchemaError::UnsupportedConstLiteral);
+    }
+
+    // Round-13 review: a bare `false` branch under an untyped union admits
+    // nothing, so dropping it is the exact intersection — it used to fail
+    // the validator's bool-schema rejection tool-fatally although the
+    // surviving branches ship. A bare `true` branch admits everything,
+    // which no MFJS form expresses, so it stays fail-closed.
+    #[test]
+    fn untyped_union_drops_a_bare_false_branch_exactly() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "mode": {"anyOf": [false, {"type": "string"}]}
+            },
+            "required": ["mode"]
+        }))
+        .expect("the dead exact branch drops; the live branch ships");
+        assert_eq!(
+            wire["properties"]["mode"],
+            json!({"anyOf": [{"type": "string"}]}),
+            "the singleton collapse already ran (normalize precedes the \
+             descent), so the surviving bare union ships — validator-legal"
+        );
+    }
+
+    #[test]
+    fn all_false_untyped_union_stays_tool_fatal() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {"mode": {"anyOf": [false, false]}}
+        }))
+        .expect_err(
+            "a union whose whole branch set is dead keeps the \
+                     tool-fatal diagnosis",
+        );
+        assert_eq!(err, KimiParameterSchemaError::ContradictoryParentUnion);
+    }
+
+    #[test]
+    fn untyped_union_with_a_true_branch_stays_fail_closed() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {"mode": {"anyOf": [true, {"type": "string"}]}}
+        }))
+        .expect_err(
+            "a true branch admits everything, which no MFJS form \
+                     expresses; the validator keeps the tool closed",
+        );
+        assert_eq!(err, KimiParameterSchemaError::InvalidSchemaNode);
+    }
+
+    // Round-10 P3: the default distribution charged nothing before cloning
+    // the value into every admitting branch; a large default over many
+    // type-less branches materialised megabytes the validator then rejected.
+    #[test]
+    fn default_distribution_declines_past_the_byte_budget() {
+        let big = "x".repeat(60_000);
+        let mut branches = Vec::new();
+        for _ in 0..500 {
+            branches.push(json!({}));
+        }
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "victim": {"default": big, "anyOf": branches}
+            },
+            "required": ["victim"]
+        });
+        sanitize(&mut schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut schema);
+        let err = sanitize_for_kimi_parameters(&mut schema).expect_err(
+            "the distributed form would exceed the document byte \
+                         budget and fail validation anyway",
+        );
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+}
+
+/// Round-14 review pins: the exact-form recoveries (oneOf → `anyOf` under
+/// pairwise exclusion, the `allOf` fold, nested `$ref` inlining) and the
+/// shared-walk fixes (depth-guard instance-data skip, `examples` in the
+/// defect walk, draft-07 `dependencies`). Every Moonshot-side pin runs the
+/// full pipeline including [`validate_mfjs_parameters`].
+#[cfg(test)]
+mod round14_exact_form_pins {
+    use super::*;
+    use serde_json::json;
+
+    fn sanitize_ok(schema: &mut Value) -> Value {
+        sanitize_for_kimi_parameters(schema)
+            .unwrap_or_else(|error| panic!("expected an exact form, got: {error}"));
+        schema.clone()
+    }
+
+    fn sanitize_err(schema: &mut Value) -> KimiParameterSchemaError {
+        match sanitize_for_kimi_parameters(schema) {
+            Ok(_) => panic!("expected the fail-closed rejection"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn oneof_of_pairwise_exclusive_object_branches_rewrites_to_the_exact_any_of() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"config": {"oneOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}},
+                    "required": ["a"], "additionalProperties": false},
+                {"type": "object", "properties": {"b": {"type": "integer"}},
+                    "required": ["b"], "additionalProperties": false}
+            ]}},
+            "required": ["config"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["config"],
+            json!({"anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}},
+                    "required": ["a"], "additionalProperties": false},
+                {"type": "object", "properties": {"b": {"type": "integer"}},
+                    "required": ["b"], "additionalProperties": false}
+            ]}),
+        );
+    }
+
+    #[test]
+    fn overlapping_one_of_branches_stay_fail_closed() {
+        // Without `additionalProperties: false` both branches admit
+        // `{"a": "x", "b": 1}`, so the exactly-one and at-least-one readings
+        // differ and `anyOf` would widen.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"config": {"oneOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]}
+            ]}},
+            "required": ["config"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn oneof_rewrite_never_discards_a_sibling_any_of_conjunction() {
+        // `{anyOf: A, oneOf: B}` means A AND exactly-one(B). The disjointness
+        // proof only judges B, so landing the rewrite over the sibling
+        // `anyOf` would delete that conjunct — the original schema's
+        // intersection with `{b: 1}` is empty, and the overwritten form
+        // would admit it.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {
+                "anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}},
+                        "required": ["a"], "additionalProperties": false},
+                    {"type": "object", "properties": {"a": {"type": "integer"}},
+                        "required": ["a"], "additionalProperties": false}
+                ],
+                "oneOf": [
+                    {"type": "object", "properties": {"b": {"const": 1}},
+                        "required": ["b"], "additionalProperties": false},
+                    {"type": "object", "properties": {"b": {"const": 2}},
+                        "required": ["b"], "additionalProperties": false}
+                ]
+            }},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn type_array_beside_disjoint_oneof_declines_instead_of_overwriting() {
+        // The array-form `type` expands to `anyOf` first; the oneOf rewrite
+        // must decline on that sibling rather than replace the expansion.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {
+                "type": ["object", "string"],
+                "oneOf": [
+                    {"type": "object", "properties": {"b": {"const": 1}},
+                        "required": ["b"], "additionalProperties": false},
+                    {"type": "object", "properties": {"b": {"const": 2}},
+                        "required": ["b"], "additionalProperties": false}
+                ]
+            }},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn numeric_pin_representations_do_not_prove_disjoint_branches() {
+        // JSON Schema equates `1` and `1.0`; serde_json's derived equality
+        // does not. `{"kind": 1}` matches BOTH branches, so the original
+        // exactly-one union admits nothing here and the rewrite must stay
+        // fail-closed instead of trusting `Vec::contains`.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {"oneOf": [
+                {"type": "object", "properties": {"kind": {"type": "number", "const": 1}},
+                    "required": ["kind"], "additionalProperties": false},
+                {"type": "object", "properties": {"kind": {"type": "number", "const": 1.0}},
+                    "required": ["kind"], "additionalProperties": false}
+            ]}},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn pointer_escaped_required_names_cannot_prove_disjoint_branches() {
+        // A required name containing `/` is one literal property key, but a
+        // raw JSON Pointer `/properties/kind/properties/tag` resolves into
+        // the OPTIONAL `kind` object's `tag` — the decoy's disjoint enum
+        // pins would fake the proof while the real property's pins are
+        // identical, so `{"kind/properties/tag": "x"}` (admitted by both
+        // branches, rejected by exactly-one) would ship admitted.
+        let branch = |tag: &str| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind/properties/tag": {"type": "string"},
+                    "kind": {"type": "object", "properties": {"tag": {"enum": [tag]}}}
+                },
+                "required": ["kind/properties/tag"],
+                "additionalProperties": false
+            })
+        };
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {"oneOf": [branch("a"), branch("b")]}},
+            "required": ["v"]
+        });
+        assert_eq!(
+            sanitize_err(&mut schema),
+            KimiParameterSchemaError::ConflictingNestedUnion,
+        );
+    }
+
+    #[test]
+    fn one_sided_nullable_does_not_survive_the_exact_intersection() {
+        // `nullable` is the null-admission constraint on the lanes that
+        // support it, not an annotation: the exact intersection of a schema
+        // that admits null with one that provably excludes it admits no
+        // null. Dropping the lone `nullable: true` is exact; keeping it
+        // would let the model pass `null` where the original composition
+        // rejected it.
+        let root = |property: Value| {
+            json!({
+                "type": "object",
+                "properties": {"v": property},
+                "required": ["v"]
+            })
+        };
+        let mut outer_only = root(json!({
+            "type": "string",
+            "nullable": true,
+            "anyOf": [{"type": "string", "enum": ["a"]}]
+        }));
+        let output = sanitize_ok(&mut outer_only);
+        assert_eq!(
+            output["properties"]["v"],
+            json!({"type": "string", "enum": ["a"]}),
+            "the exact intersection keeps the pin and drops the null admission",
+        );
+
+        let mut inner_only = root(json!({
+            "type": "number",
+            "anyOf": [{"type": "integer", "nullable": true}]
+        }));
+        let output = sanitize_ok(&mut inner_only);
+        assert_eq!(output["properties"]["v"].get("nullable"), None);
+
+        let mut over_type = root(json!({
+            "type": "number",
+            "nullable": true,
+            "anyOf": [{"type": "integer"}]
+        }));
+        let output = sanitize_ok(&mut over_type);
+        assert_eq!(output["properties"]["v"], json!({"type": "integer"}));
+    }
+
+    #[test]
+    fn typed_parent_fold_strips_null_admission_the_parent_type_excludes() {
+        // The parent's `type: "object"` excludes null outright; a surviving
+        // branch's own `nullable: true` must not ship on the folded form.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"v": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "anyOf": [{
+                    "type": "object", "nullable": true,
+                    "properties": {"b": {"type": "string"}}
+                }]
+            }},
+            "required": ["v"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(output["properties"]["v"].get("nullable"), None);
+    }
+
+    #[test]
+    fn structural_depth_guard_counts_schemas_under_reserved_property_names() {
+        // The guard walks the document by KEY NAME; a property literally
+        // named `enum` holds a schema, not instance data, so its subtree
+        // must count toward structural depth exactly like any other
+        // property (the instance walks still visit it as schemas).
+        let chain = |levels: usize, leaf_name: &str| {
+            let mut node = json!({"type": "string"});
+            for _ in 0..levels {
+                node = json!({"type": "object", "properties": {leaf_name: node}});
+            }
+            node
+        };
+        // Over the limit under a reserved name: the subtree is schema and
+        // must count.
+        let mut deep = json!({
+            "type": "object",
+            "properties": {"enum": chain(80, "n")},
+            "required": ["enum"]
+        });
+        assert!(
+            !schema_within_structural_depth_limit(&deep),
+            "80 levels under a property named `enum` must count",
+        );
+        // Control: the same shape under a neutral name is over the limit for
+        // the same reason — proving the reserved name was not what made the
+        // first assertion pass.
+        deep["properties"] = json!({"neutral": chain(80, "n")});
+        assert!(!schema_within_structural_depth_limit(&deep));
+        // Instance data at a real instance-data position stays exempt: a
+        // deep `default` payload is a bounded literal, not schema recursion.
+        let mut payload = json!({"leaf": true});
+        for _ in 0..80 {
+            payload = json!({"nested": payload});
+        }
+        let shallow_schema = json!({"type": "object", "default": payload});
+        assert!(schema_within_structural_depth_limit(&shallow_schema));
+    }
+
+    #[test]
+    fn ref_inline_walks_a_property_named_default() {
+        // The walker's own contract is position-based: property VALUES are
+        // schemas regardless of the property's NAME. A Pydantic-style
+        // `{$ref, default}` on a field named `default` must inline exactly
+        // like the same shape on any other name, or the ref-sibling
+        // whitelist drops the whole tool.
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {"Color": {"enum": ["red", "green"], "type": "string"}},
+            "properties": {"default": {"$ref": "#/$defs/Color", "default": "red"}},
+            "required": ["default"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["default"],
+            json!({"enum": ["red", "green"], "type": "string", "default": "red"}),
+        );
+    }
+
+    #[test]
+    fn discriminated_one_of_ref_branches_inline_and_rewrite() {
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {
+                "Cat": {"type": "object",
+                    "properties": {"kind": {"type": "string", "const": "cat"},
+                        "meows": {"type": "integer"}},
+                    "required": ["kind"]},
+                "Dog": {"type": "object",
+                    "properties": {"kind": {"type": "string", "const": "dog"},
+                        "barks": {"type": "integer"}},
+                    "required": ["kind"]}
+            },
+            "properties": {"pet": {"oneOf": [
+                {"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}
+            ]}},
+            "required": ["pet"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["pet"],
+            json!({"anyOf": [
+                {"type": "object",
+                    "properties": {"kind": {"type": "string", "enum": ["cat"]},
+                        "meows": {"type": "integer"}},
+                    "required": ["kind"]},
+                {"type": "object",
+                    "properties": {"kind": {"type": "string", "enum": ["dog"]},
+                        "barks": {"type": "integer"}},
+                    "required": ["kind"]}
+            ]}),
+        );
+        assert!(output["$defs"].is_object(), "root $defs survive");
+    }
+
+    #[test]
+    fn all_of_of_mergeable_object_branches_folds_exactly() {
+        let mut schema = json!({
+            "allOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "integer"}}}
+            ]
+        });
+        let output = sanitize_ok(&mut schema);
+        // The conjunction keeps branch 1's `required` — exactly the original
+        // contract (the registry flattening fallback used to drop it).
+        assert_eq!(
+            output,
+            json!({"type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+                "required": ["a"]}),
+        );
+    }
+
+    #[test]
+    fn all_of_beside_unmergeable_keywords_stays_fail_closed() {
+        let mut bounded = json!({
+            "allOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "integer"}}}
+            ],
+            "minimum": 0
+        });
+        assert_eq!(
+            sanitize_err(&mut bounded),
+            KimiParameterSchemaError::UnsupportedNestedAllOf,
+        );
+
+        // A colliding property with differing constraints declines the fold.
+        let mut conflicting = json!({
+            "allOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"a": {"type": "integer"}}}
+            ]
+        });
+        assert_eq!(
+            sanitize_err(&mut conflicting),
+            KimiParameterSchemaError::UnsupportedNestedAllOf,
+        );
+    }
+
+    #[test]
+    fn property_ref_with_default_sibling_inlines_exactly() {
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {"Color": {"enum": ["red", "green"], "type": "string"}},
+            "properties": {"c": {"$ref": "#/$defs/Color", "default": "red"}},
+            "required": ["c"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["c"],
+            json!({"enum": ["red", "green"], "type": "string", "default": "red"}),
+        );
+    }
+
+    #[test]
+    fn type_array_property_expands_to_the_exact_any_of() {
+        // OpenAPI 3.1's nullable spelling: `type:[T,"null"]` is definitionally
+        // `anyOf:[{type:T},{type:null}]`, and an `enum` beside it partitions
+        // onto the surviving branches exactly (the null member the enum
+        // excludes drops with the branch that cannot admit it).
+        let mut nullable = json!({
+            "type": "object",
+            "properties": {"id": {"type": ["string", "null"]}},
+            "required": ["id"]
+        });
+        let output = sanitize_ok(&mut nullable);
+        assert_eq!(
+            output["properties"]["id"],
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+        );
+
+        let mut partitioned = json!({
+            "type": "object",
+            "properties": {"id": {"type": ["string", "null"], "enum": ["a"]}},
+            "required": ["id"]
+        });
+        let output = sanitize_ok(&mut partitioned);
+        assert_eq!(
+            output["properties"]["id"],
+            json!({"anyOf": [{"type": "string", "enum": ["a"]}]}),
+            "the null branch admits no enum member and drops exactly",
+        );
+
+        // A non-concrete member keeps the fail-closed rejection.
+        let mut malformed = json!({
+            "type": "object",
+            "properties": {"id": {"type": ["string", 5]}}
+        });
+        assert_eq!(
+            sanitize_err(&mut malformed),
+            KimiParameterSchemaError::InvalidKeywordValue,
+        );
+    }
+
+    #[test]
+    fn typed_parent_union_with_constraints_folds_to_the_exact_intersection() {
+        // The "root optional model" MCP shape: the parent object type kills
+        // the null branch, and the parent constraints intersect into the
+        // surviving branch — the exact form the flattening fallback used to
+        // ship only by silently dropping the parent constraints.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "anyOf": [
+                {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]},
+                {"type": "null"}
+            ]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output,
+            json!({"type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+                "required": ["a", "b"]}),
+        );
+
+        // A constraint the fold cannot intersect exactly keeps the old
+        // fail-closed rejection.
+        let mut conflicting = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "integer"}}},
+                {"type": "null"}
+            ]
+        });
+        assert_eq!(
+            sanitize_err(&mut conflicting),
+            KimiParameterSchemaError::InvalidKeywordValue,
+        );
+    }
+
+    #[test]
+    fn union_ref_branch_inline_lets_instance_data_distribute() {
+        // Pydantic v2 `Optional[Model] = some_default`: the object default is
+        // admitted by the referenced model exactly, so the distributed form
+        // ships instead of the tool being dropped.
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {"M": {"type": "object",
+                "properties": {"a": {"type": "string"}}, "required": ["a"],
+                "additionalProperties": false}},
+            "properties": {"m": {"anyOf": [{"$ref": "#/$defs/M"}, {"type": "null"}],
+                "default": {"a": "x"}}},
+            "required": ["m"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["m"],
+            json!({"anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}},
+                    "required": ["a"], "additionalProperties": false,
+                    "default": {"a": "x"}},
+                {"type": "null"}
+            ]}),
+        );
+    }
+
+    #[test]
+    fn unresolvable_and_cyclic_refs_stay_fail_closed() {
+        let mut missing = json!({
+            "type": "object",
+            "$defs": {"M": {"type": "object", "properties": {"a": {"type": "string"}},
+                "required": ["a"]}},
+            "properties": {"m": {"$ref": "#/$defs/Missing", "default": {"a": "x"}}},
+            "required": ["m"]
+        });
+        assert_eq!(
+            sanitize_err(&mut missing),
+            KimiParameterSchemaError::InvalidReference,
+        );
+
+        // A cyclic union arm stays unproven: the distributor declines and the
+        // union-sibling whitelist rejects the retained `default`.
+        let mut cyclic = json!({
+            "type": "object",
+            "$defs": {"Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "string"}]}},
+            "properties": {"m": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}],
+                "default": {"a": "x"}}},
+            "required": ["m"]
+        });
+        assert_eq!(
+            sanitize_err(&mut cyclic),
+            KimiParameterSchemaError::InvalidKeywordValue,
+        );
+    }
+
+    #[test]
+    fn root_ref_with_default_sibling_inlines_exactly() {
+        let mut schema = json!({
+            "$ref": "#/$defs/Root",
+            "default": {"a": "x"},
+            "$defs": {"Root": {"type": "object", "properties": {"a": {"type": "string"}},
+                "required": ["a"]}}
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output,
+            json!({"type": "object", "properties": {"a": {"type": "string"}},
+                "required": ["a"], "$defs": {"Root": {"type": "object",
+                    "properties": {"a": {"type": "string"}}, "required": ["a"]}},
+                "default": {"a": "x"}}),
+        );
+
+        // A target that already carries a conflicting default declines.
+        let mut conflicting = json!({
+            "$ref": "#/$defs/Root",
+            "default": {"a": "other"},
+            "$defs": {"Root": {"type": "object", "properties": {"a": {"type": "string"}},
+                "required": ["a"], "default": {"a": "x"}}}
+        });
+        assert_eq!(
+            sanitize_err(&mut conflicting),
+            KimiParameterSchemaError::UnsupportedRootReference,
+        );
+    }
+
+    #[test]
+    fn depth_guard_counts_schema_structure_not_instance_data() {
+        let mut deep_default = json!(1);
+        for _ in 0..70 {
+            deep_default = json!({"wrap": deep_default});
+        }
+        let mut shallow_schema = json!({
+            "type": "object",
+            "properties": {
+                "u": {"anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}},
+                        "required": ["a"]},
+                    {"type": "null"}
+                ]},
+                "d": {"type": "object", "default": deep_default}
+            },
+            "required": ["u"]
+        });
+        assert!(schema_within_structural_depth_limit(&shallow_schema));
+        // Generic registry lane: normalization ran — the collapse stamped
+        // the nullable marker on the union the pre-fix guard (counting the
+        // deep `default` payload) would have skipped verbatim.
+        let mut registry_copy = shallow_schema.clone();
+        sanitize(&mut registry_copy);
+        assert_eq!(
+            registry_copy["properties"]["u"],
+            json!({"type": "object", "properties": {"a": {"type": "string"}},
+                "required": ["a"], "nullable": true}),
+        );
+        // Moonshot lane: the same schema sanitizes exactly (the pre-fix
+        // guard rejected it before any pass ran); the nested nullable
+        // marker normalizes back to the union spelling the wire accepts.
+        let output = sanitize_ok(&mut shallow_schema);
+        assert_eq!(
+            output["properties"]["u"],
+            json!({"anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}},
+                    "required": ["a"]},
+                {"type": "null"}
+            ]}),
+        );
+
+        // Control: genuinely deep schema STRUCTURE still trips the guard.
+        let mut deep_properties = json!({"type": "object"});
+        let mut cursor = &mut deep_properties;
+        for _ in 0..70 {
+            cursor = cursor
+                .as_object_mut()
+                .unwrap()
+                .entry("properties")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap()
+                .entry("p")
+                .or_insert_with(|| json!({}));
+        }
+        assert!(!schema_within_structural_depth_limit(&deep_properties));
+        let untouched = deep_properties.clone();
+        sanitize(&mut deep_properties);
+        assert_eq!(
+            deep_properties, untouched,
+            "an over-deep schema ships verbatim",
+        );
+    }
+
+    #[test]
+    fn one_of_defect_walk_treats_examples_as_instance_data() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"x": {"examples": [{"oneOf": [
+                {"type": "string"}, {"type": "string"}, {"type": "string"}
+            ]}]}}
+        });
+        assert_eq!(oneof_semantic_defect(&schema), None);
+    }
+
+    #[test]
+    fn known_keywords_on_the_wrong_type_fail_closed_with_invalid_keyword_value() {
+        // The per-type placement rule is independent of the whitelist: a
+        // SUPPORTED keyword on a type that cannot carry it must reject the
+        // tool exactly like an unlisted keyword, not ship a form the
+        // provider rejects at request level.
+        // Nested under a property so the root-object gate does not pre-empt
+        // the per-type rule (the validator walks property values as roots
+        // of their own placement checks).
+        for (name, misplaced) in [
+            (
+                "items on object",
+                json!({"type": "object", "properties": {}, "items": {"type": "string"}}),
+            ),
+            (
+                "properties on string",
+                json!({"type": "string", "properties": {}}),
+            ),
+            (
+                "enum on boolean",
+                json!({"type": "boolean", "enum": [true, false]}),
+            ),
+            (
+                "required on array",
+                json!({"type": "array", "items": {"type": "string"}, "required": ["x"]}),
+            ),
+        ] {
+            let schema = json!({
+                "type": "object",
+                "properties": {"value": misplaced},
+                "required": ["value"]
+            });
+            let mut schema = schema.clone();
+            assert_eq!(
+                sanitize_for_kimi_parameters(&mut schema).unwrap_err(),
+                KimiParameterSchemaError::InvalidKeywordValue,
+                "{name} must drop the tool with InvalidKeywordValue"
+            );
+        }
+    }
+
+    #[test]
+    fn dependent_keyword_scan_treats_examples_as_instance_data() {
+        // The early dependent-keyword scan owns the same instance-data rule
+        // as the shared walks: a literal key inside an `examples` payload is
+        // data, not a schema-level dependency, so the scan must not fire on
+        // it. (On the Moonshot parameters lane the `examples` keyword itself
+        // still fails closed at validation — MFJS does not support it — so
+        // this scan-level rule matters on the lanes that tolerate the
+        // keyword, exactly like the other shared walks' skip arms.)
+        let schema = json!({
+            "type": "object",
+            "properties": {"x": {"type": "string",
+                "examples": [{"dependentRequired": {"a": ["b"]}}]}},
+            "required": ["x"]
+        });
+        assert!(
+            !contains_dependent_keywords(&schema),
+            "a dependent keyword inside an examples payload is instance data"
+        );
+        assert!(contains_dependent_keywords(&json!({
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "dependentRequired": {"x": ["y"]}
+        })));
+    }
+
+    #[test]
+    fn draft07_dependencies_keep_their_same_instance_context() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "required": ["a"],
+            "dependencies": {"a": {"required": ["b"]}}
+        });
+        sanitize(&mut schema);
+        assert_eq!(
+            schema["dependencies"],
+            json!({"a": {"required": ["b"]}}),
+            "the dependency's required group is declared at this scope and survives",
+        );
+
+        // Array-form dependencies are property-name lists (instance data).
+        let mut array_form = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "dependencies": {"a": ["b"]}
+        });
+        sanitize(&mut array_form);
+        assert_eq!(array_form["dependencies"], json!({"a": ["b"]}));
+    }
+
+    #[test]
+    fn dependent_strip_walks_draft07_dependency_entries() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "dependentSchemas": {"p": {"required": ["q"]}},
+                "default": {"dependentRequired": {"p": ["q"]}}
+            }
+        });
+        let note = drop_dependent_keywords(&mut schema);
+        assert!(
+            note.is_some(),
+            "the conditional requirement nested under the `default`-keyed \
+             entry must surface the disclosure note"
+        );
+        let deps = schema
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .expect("the dependencies map stays");
+        assert!(
+            deps.contains_key("dependentSchemas"),
+            "an entry NAMED `dependentSchemas` is a dependency on a property \
+             of that name, not the keyword — the old generic walk treated the \
+             map itself as a schema node and deleted the entry whole"
+        );
+        assert!(
+            deps.contains_key("default") && deps["default"].get("dependentRequired").is_none(),
+            "the nested dependent keyword under the `default`-keyed entry is \
+             stripped like any other"
+        );
+    }
+
+    #[test]
+    fn dependent_keyword_scan_reads_draft07_dependency_entries() {
+        // A dependent keyword nested inside an object-form draft-07
+        // `dependencies` entry keyed like instance data must still surface:
+        // the strip pass (same walk set) removes it, so the scan must fire
+        // the disclosure note instead of staying silent while the constraint
+        // is dropped.
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "default": {"dependentRequired": {"p": ["q"]}}
+            }
+        });
+        assert!(
+            contains_dependent_keywords(&schema),
+            "a dependent keyword inside a `default`-keyed draft-07 \
+             `dependencies` entry is a schema-position keyword, not instance \
+             data"
+        );
+    }
+
+    #[test]
+    fn all_of_fold_charges_property_collisions_and_declines_past_the_cap() {
+        // Round-15 review: the fold's property arm used to escape the shared
+        // work counter — and deep-clone the accumulated map per keyword per
+        // step — so a wide fold cost quadratic time with no ceiling. Each
+        // colliding property now charges the counter, and tripping it
+        // declines the merge (the caller keeps the fail-closed rejection).
+        // Colliding names whose per-name intersection still succeeds (a
+        // description beside the type): whole-map equality would take the
+        // linear shortcut before the arm runs, so every name here reaches
+        // the charged collision path.
+        let plain: Map<String, Value> = (0..MFJS_MAX_MERGE_WORK + 1)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let described: Map<String, Value> = (0..MFJS_MAX_MERGE_WORK + 1)
+            .map(|index| {
+                (
+                    format!("p{index}"),
+                    json!({"type": "string", "description": "d"}),
+                )
+            })
+            .collect();
+        let wide = vec![
+            json!({"type": "object"}),
+            Value::Object(
+                [("properties".to_string(), Value::Object(plain))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::Object(
+                [("properties".to_string(), Value::Object(described))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        assert!(
+            merge_all_of_branches(&wide).is_none(),
+            "a fold whose colliding-property breadth exceeds the shared work \
+             ceiling must decline instead of escaping the counter"
+        );
+        // A fold inside the ceiling still merges.
+        let small: Map<String, Value> = (0..4)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let small_branches = vec![
+            json!({"type": "object"}),
+            Value::Object(
+                [("properties".to_string(), Value::Object(small.clone()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::Object(
+                [("properties".to_string(), Value::Object(small))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        let folded = merge_all_of_branches(&small_branches)
+            .expect("a fold inside the work ceiling still merges");
+        assert_eq!(folded["properties"].as_object().map(Map::len), Some(4));
+    }
+}
+
+/// Round-17 fresh-review pins: every fix in this wave fails its pin before
+/// the fix and passes after (each fixture below was executed RED on the
+/// pre-fix head before the wave landed).
+#[cfg(test)]
+mod round17_fresh_review_pins {
+    use super::*;
+    use serde_json::json;
+
+    fn sanitize_ok(schema: &mut Value) -> Value {
+        sanitize_for_kimi_parameters(schema)
+            .unwrap_or_else(|error| panic!("expected an exact form, got: {error}"));
+        schema.clone()
+    }
+
+    #[test]
+    fn enum_distribution_declines_when_a_nullable_branch_admits_null() {
+        // `branch_admission` read a `nullable: true` branch's declared type
+        // alone, judged null excluded, dropped the live null member AND its
+        // sole admitting branch, and shipped the narrowed single-branch
+        // union `{anyOf:[{type:"integer",enum:[1]}]}` past a green
+        // validator — the silent-narrowing class the round-13 tri-state
+        // rule exists for. The exact wire form is not writable (`enum:[
+        // null]` beside `type:"string"` fails the validator's per-type
+        // rule), so the distribution must decline and the node enum must
+        // fail the union-sibling whitelist.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "anyOf": [
+                        {"type": "string", "nullable": true},
+                        {"type": "integer"}
+                    ],
+                    "enum": [null, 1]
+                }
+            },
+            "required": ["m"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a nullable branch admitting null must decline the distribution");
+        assert!(
+            matches!(error, KimiParameterSchemaError::InvalidKeywordValue),
+            "the undistributable node enum stays for the union-sibling whitelist: {error}"
+        );
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_nullable_pin_arm() {
+        // The pin arm `{type:"string",nullable:true,enum:["a",null]}`
+        // admits null under the module's additive model (the marker is a
+        // constraint, not an annotation); the declared-type-only reading
+        // judged Excludes, dropped the null member, and shipped the branch
+        // with its null admission silently deleted.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "anyOf": [
+                        {"type": "string", "nullable": true, "enum": ["a", null]},
+                        {"type": "integer"}
+                    ],
+                    "enum": [null, "a", 1]
+                }
+            },
+            "required": ["m"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a nullable pin arm admitting null must decline the distribution");
+        assert!(
+            matches!(error, KimiParameterSchemaError::InvalidKeywordValue),
+            "the undistributable node enum stays for the union-sibling whitelist: {error}"
+        );
+    }
+
+    #[test]
+    fn enum_distribution_declines_on_a_malformed_type_array_member() {
+        // `{type:["string", 42]}` is malformed the same way `{type:42}` is:
+        // the scalar spelling declines (round-16), so the array spelling
+        // must not read the junk member as exclusion proof and then stamp a
+        // scalar `type` over the array when the kept branch is built.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "anyOf": [
+                        {"type": ["string", 42]},
+                        {"type": "string"}
+                    ],
+                    "enum": ["a"]
+                }
+            },
+            "required": ["m"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema).expect_err(
+            "a malformed type-array member must decline the distribution like its scalar twin",
+        );
+        assert!(
+            matches!(error, KimiParameterSchemaError::InvalidKeywordValue),
+            "the malformed branch declines the whole distribution: {error}"
+        );
+    }
+
+    #[test]
+    fn all_of_bool_true_branch_folds_as_the_identity() {
+        // `allOf:[X, true]` is exactly `X`: the boolean `true` is the
+        // identity of conjunction and must skip the fold instead of
+        // declining it (base shipped the exact plain schema here).
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "allOf": [
+                        true,
+                        {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"]
+                        }
+                    ]
+                }
+            },
+            "required": ["x"]
+        });
+        let output = sanitize_ok(&mut schema);
+        let folded = &output["properties"]["x"];
+        assert_eq!(folded.get("allOf"), None, "the identity branch folds away");
+        assert_eq!(folded["type"], json!("object"));
+        assert_eq!(folded["required"], json!(["a"]));
+        assert_eq!(folded["properties"]["a"], json!({"type": "string"}));
+    }
+
+    #[test]
+    fn all_of_description_collision_keeps_the_first_branch_wording() {
+        // Descriptions are annotations: a branch collision keeps the FIRST
+        // wording instead of declining the fold — the admitted set is
+        // unchanged and the fold becomes the rule instead of the accident.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "allOf": [
+                        {
+                            "description": "First",
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}}
+                        },
+                        {"description": "Second", "required": ["a"]}
+                    ]
+                }
+            },
+            "required": ["x"]
+        });
+        let output = sanitize_ok(&mut schema);
+        let folded = &output["properties"]["x"];
+        assert_eq!(folded.get("allOf"), None, "the branches fold");
+        assert_eq!(
+            folded.get("description"),
+            Some(&json!("First")),
+            "the first branch's annotation survives: {folded}"
+        );
+        assert_eq!(folded["required"], json!(["a"]));
+    }
+
+    #[test]
+    fn all_of_fold_caps_its_branch_count_like_the_any_of_distribution() {
+        // Beyond the validator's own branch cap the folded form cannot
+        // ship, and the fold's per-step accumulator work (required-array
+        // clones, enum-narrowing copies) is real work the charged counter
+        // does not meter — decline instead of spending it.
+        let branch_at = |index: usize| json!({"required": [format!("r{index}")]});
+        let over: Vec<Value> = (0..=MFJS_MAX_ANY_OF_ITEMS).map(branch_at).collect();
+        assert!(
+            merge_all_of_branches(&over).is_none(),
+            "{} branches must decline past the cap",
+            over.len()
+        );
+        let at: Vec<Value> = (0..MFJS_MAX_ANY_OF_ITEMS).map(branch_at).collect();
+        let folded = merge_all_of_branches(&at).expect("a fold at the cap completes");
+        let required = folded["required"].as_array().expect("required array");
+        assert_eq!(required.len(), MFJS_MAX_ANY_OF_ITEMS);
+    }
+
+    #[test]
+    fn merged_default_survives_an_undecidable_enum_comparison() {
+        // `schema_value_equal`'s unknown-as-different fallback dropped a
+        // usable default on a representation-undecidable enum comparison:
+        // `enum:[9007199254740994.0]` with `default: 9007199254740994` is
+        // f64-equal but beyond the exact-conversion window, so the
+        // three-valued comparator returns None and only a PROVEN universal
+        // exclusion may drop the annotation.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "number",
+                    "enum": [9007199254740994.0],
+                    "anyOf": [{"default": 9007199254740994u64}]
+                }
+            },
+            "required": ["p"]
+        });
+        let output = sanitize_ok(&mut schema);
+        assert_eq!(
+            output["properties"]["p"].get("default"),
+            Some(&json!(9007199254740994u64)),
+            "an undecidable comparison keeps the default hint"
+        );
+        // Control: a PROVEN exclusion still drops it.
+        let mut control = json!({
+            "type": "object",
+            "properties": {
+                "p": {"type": "number", "enum": [1], "anyOf": [{"default": 2}]}
+            },
+            "required": ["p"]
+        });
+        let control = sanitize_ok(&mut control);
+        assert_eq!(
+            control["properties"]["p"].get("default"),
+            None,
+            "a provably excluded default is still dropped"
+        );
+    }
+
+    #[test]
+    fn structural_depth_guard_counts_schemas_under_dependent_schemas_names() {
+        // `dependentSchemas` is a name→schema map like `properties`: a
+        // trigger literally named `default` holds a schema, not instance
+        // data, so its subtree must count toward structural depth exactly
+        // like any other entry (every shared walk descends it as schemas).
+        let chain = |levels: usize| {
+            let mut node = json!({"type": "string"});
+            for _ in 0..levels {
+                node = json!({"dependentSchemas": {"default": node}});
+            }
+            node
+        };
+        assert!(
+            !schema_within_structural_depth_limit(&chain(80)),
+            "a deep subtree under a dependentSchemas trigger named `default` must count"
+        );
+        assert!(
+            schema_within_structural_depth_limit(&chain(8)),
+            "a shallow chain stays legal"
+        );
+    }
+
+    #[test]
+    fn defect_walk_reads_draft07_dependency_entries_as_schemas() {
+        // The DefectWalk's `dependencies` arm: an object-form entry keyed
+        // with an instance-data name is a SCHEMA whose nested `oneOf` must
+        // reach the judgment — the generic arm skipped it as instance data,
+        // so a dead union inside it escaped the pass-through check. The
+        // round-15 arm was unpinned until this fixture (a `oneOf` fixture
+        // keyed `default` is the exact mutation surface).
+        let schema = json!({
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "dependencies": {
+                "default": {
+                    "oneOf": [
+                        {"type": "object", "properties": {"a": {"type": "string"}}},
+                        {"type": "object", "properties": {"b": {"type": "string"}}}
+                    ]
+                }
+            }
+        });
+        let reason = oneof_semantic_defect(&schema)
+            .expect("the defective union inside the dependency entry must be found");
+        assert!(
+            reason.starts_with("R2"),
+            "the nested union is judged with its entry as the parent node: {reason}"
+        );
+    }
+
+    #[test]
+    fn nullable_collapse_keeps_an_instance_data_sibling_on_the_node() {
+        // The sibling guard blocks the OpenAPI-style nullable collapse when
+        // the node carries `default`/`enum`/`const`: collapsing would
+        // smuggle the instance data into the ONE branch, so the union must
+        // survive verbatim. The guard list's instance-data entries were
+        // unpinned until this shared-lane fixture — the kimi tests bypass
+        // the shared collapse by calling the wrapper directly, so deleting
+        // the `default` entry from the guard list stayed green (round-17
+        // review).
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": "x"
+                }
+            },
+            "required": ["p"]
+        });
+        sanitize(&mut schema);
+        let node = &schema["properties"]["p"];
+        assert_eq!(
+            node.get("anyOf"),
+            Some(&json!([{"type": "string"}, {"type": "null"}])),
+            "the union survives verbatim beside the instance-data sibling: {node}"
+        );
+        assert_eq!(node.get("nullable"), None, "no nullable marker is stamped");
+        assert_eq!(node.get("default"), Some(&json!("x")));
+    }
+
+    #[test]
+    fn per_type_keyword_placement_matrix_is_pinned() {
+        // The deny-by-default placement rule was pinned only through four
+        // incidental cells, so a loosened arm (e.g. `array` admitting
+        // `enum`) stayed green (round-17 review).
+        for keyword in ["enum", "const", "required", "properties", "$ref"] {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, "array", false),
+                "`{keyword}` must not sit on an array node"
+            );
+        }
+        for keyword in [
+            "const",
+            "required",
+            "additionalProperties",
+            "items",
+            "properties",
+            "$ref",
+        ] {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, "string", false),
+                "`{keyword}` must not sit on a string node"
+            );
+        }
+        for keyword in ["enum", "const", "items", "$ref"] {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, "object", false),
+                "`{keyword}` must not sit on an object node"
+            );
+        }
+        for schema_type in ["boolean", "null"] {
+            assert!(
+                !mfjs_keyword_allowed_for_type("enum", schema_type, false),
+                "`enum` must not sit on a {schema_type} node"
+            );
+        }
+        assert!(mfjs_keyword_allowed_for_type("items", "array", false));
+        assert!(mfjs_keyword_allowed_for_type("properties", "object", false));
+        assert!(mfjs_keyword_allowed_for_type("enum", "string", false));
+        assert!(mfjs_keyword_allowed_for_type("enum", "number", false));
+        assert!(mfjs_keyword_allowed_for_type("enum", "integer", false));
+        assert!(mfjs_keyword_allowed_for_type("default", "boolean", false));
+        assert!(mfjs_keyword_allowed_for_type("$defs", "object", true));
+        assert!(!mfjs_keyword_allowed_for_type("$defs", "object", false));
+    }
+
+    #[test]
+    fn validator_rejects_every_unlisted_keyword_fail_closed() {
+        // The whitelist is deny-by-default, so an ADDED keyword is silent
+        // unless each member of the out-of-whitelist set is pinned. The
+        // pre-round-17 probe covered six keywords; this enumerates the
+        // rest of the JSON-Schema vocabulary a generator can emit
+        // (round-17 review).
+        let rejected = [
+            "contains",
+            "propertyNames",
+            "patternProperties",
+            "dependencies",
+            "definitions",
+            "dependentSchemas",
+            "dependentRequired",
+            "if",
+            "then",
+            "else",
+            "not",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "prefixItems",
+            "multipleOf",
+            "maximum",
+            "minimum",
+            "exclusiveMaximum",
+            "exclusiveMinimum",
+            "maxLength",
+            "minLength",
+            "pattern",
+            "maxItems",
+            "minItems",
+            "uniqueItems",
+            "maxProperties",
+            "minProperties",
+            "format",
+            "contentEncoding",
+            "contentMediaType",
+            "title",
+            "$comment",
+            "$id",
+            "$schema",
+            "$anchor",
+            "examples",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "oneOf",
+            "allOf",
+            "nullable",
+        ];
+        let schema_type = "string";
+        for keyword in rejected {
+            assert!(
+                !mfjs_keyword_allowed_for_type(keyword, schema_type, false),
+                "`{keyword}` must stay outside the MFJS whitelist"
+            );
+        }
+        // End-to-end: one representative rides the real entry point and
+        // drops the tool with UnsupportedKeyword.
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string", "contains": {"type": "string"}}},
+            "required": ["p"]
+        });
+        let error = sanitize_for_kimi_parameters(&mut schema)
+            .expect_err("a whitelist keyword on the wire must fail closed");
+        assert!(
+            matches!(error, KimiParameterSchemaError::UnsupportedKeyword),
+            "the whitelist verdict is precise: {error}"
         );
     }
 }

@@ -10,108 +10,215 @@
 //!
 //! 1. Sort every `"required"` array alphabetically.
 //! 2. Sort every `"dependentRequired"` sub-array alphabetically.
-//! 3. Recurse into all nested objects and arrays.
+//! 3. Walk every nested object and array.
 //!
 //! `serde_json::Value::Object` uses `IndexMap` when `preserve_order` is
 //! enabled (which this crate does). We therefore rebuild the map with sorted
 //! keys to guarantee deterministic key ordering.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-/// Recursively canonicalize a JSON Schema value in-place.
+/// Keys whose values carry INSTANCE data, not schema: an object under them is
+/// a literal argument, and a `required` key inside that literal is plugin
+/// data. Sorting its array or rebuilding its keys rewrites the only permitted
+/// value — `enum: [{"required": ["b","a"]}]` advertised as `["a","b"]`
+/// excludes the argument the plugin declared — so these subtrees are skipped
+/// entirely. Their bytes come from the manifest verbatim on every reconnect,
+/// so prefix-cache stability is preserved (review 5915330170, the registry
+/// companion to the sanitizer's instance-data rule; `examples` joined the
+/// sanitizer's skip set in round 13 and the canonicalizer — which runs right
+/// after it on the registry lane — takes the same set in round 17: sorting an
+/// example payload's `required` rewrote the byte-for-byte literal the
+/// sanitizer had just preserved).
+const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples"];
+
+/// Keys whose values are name→schema maps. Their keys are names, not
+/// keywords, so a property literally named `enum` is NOT instance data —
+/// its schema must still canonicalize (two schemas differing only in
+/// `properties.enum.required` order otherwise keep different bytes,
+/// regressing the cache-stability contract, review 5986025535). The
+/// traversal is EXCLUSIVE: each map value is walked as a schema node once,
+/// the map's own keys are sorted explicitly, and the map is never re-entered
+/// as a schema node — falling through to the generic recursion re-dispatched
+/// its names as keywords (a property named `properties` descending into its
+/// enum literal and reordering `required`, reviews 5986731697/5986738054),
+/// and nested name maps were visited twice per level (work exponential in
+/// depth). `dependentSchemas` is included: its keys are dependency TRIGGER
+/// names, and a trigger literally named `properties` used to dispatch as the
+/// keyword and walk the dependency schema's const literal as a schema
+/// (review 5987169388).
+const NAME_MAP_KEYS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+];
+
+/// One unit of work on the explicit stack.
+enum Step {
+    /// Canonicalize this value; the result is pushed onto `results`.
+    Node(Value),
+    /// Assemble an object from these slots, popping one `results` entry per
+    /// pending slot in slot order, then sorting the keys.
+    Object(Vec<(String, Slot)>),
+    /// Assemble a name→schema map from these names, popping one `results`
+    /// entry per name in order, then sorting the names. The map is never
+    /// re-entered as a schema node, so its names are never dispatched as
+    /// keywords.
+    NameMap(Vec<String>),
+    /// Assemble an array from `len` `results` entries, preserving order.
+    Array(usize),
+}
+
+/// An object entry whose value is already final, or one a child node still
+/// has to produce.
+enum Slot {
+    Ready(Value),
+    Pending,
+}
+
+/// Canonicalize a JSON Schema value in-place.
 ///
 /// After canonicalization, two schemas that are semantically equivalent
 /// (same keys, same `required` set, same `dependentRequired` sets) will
 /// serialize to byte-identical JSON regardless of the original field or
 /// array order.
+///
+/// The walk is ITERATIVE — an explicit work stack plus a result stack — so a
+/// schema of any depth canonicalizes without consuming call-stack frames.
+/// That is what lets the registry canonicalize an over-depth MCP schema
+/// instead of skipping it (which used to ship raw key/`required` order and
+/// let an order-varying server move the session-pinned tools prefix after a
+/// re-attach). Output is byte-for-byte identical to the previous recursive
+/// implementation for every schema it handled.
 pub fn canonicalize_schema(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            // `enum`, `const`, and `default` carry INSTANCE data, not
-            // schema: an object under them is a literal argument, and a
-            // `required` key inside that literal is plugin data. Sorting
-            // its array or rebuilding its keys rewrites the only permitted
-            // value — `enum: [{"required": ["b","a"]}]` advertised as
-            // `["a","b"]` excludes the argument the plugin declared — so
-            // these subtrees are skipped entirely. Their bytes come from
-            // the manifest verbatim on every reconnect, so prefix-cache
-            // stability is preserved (review 5915330170, the registry
-            // companion to the sanitizer's enum/const instance-data rule).
-            const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default"];
-            // Sort `required` arrays (they are sets per JSON Schema spec).
-            if let Some(Value::Array(req)) = map.get_mut("required") {
-                sort_string_array(req);
-            }
-            // Sort `dependentRequired` sub-arrays.
-            if let Some(Value::Object(deps)) = map.get_mut("dependentRequired") {
-                for dep_value in deps.values_mut() {
-                    if let Value::Array(arr) = dep_value {
-                        sort_string_array(arr);
+    let mut results: Vec<Value> = Vec::new();
+    let mut stack: Vec<Step> = vec![Step::Node(std::mem::take(value))];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Node(Value::Object(mut map)) => {
+                // Sort `required` arrays (they are sets per JSON Schema spec).
+                if let Some(Value::Array(req)) = map.get_mut("required") {
+                    sort_string_array(req);
+                }
+                // Sort `dependentRequired` sub-arrays.
+                if let Some(Value::Object(deps)) = map.get_mut("dependentRequired") {
+                    for dep_value in deps.values_mut() {
+                        if let Value::Array(arr) = dep_value {
+                            sort_string_array(arr);
+                        }
                     }
                 }
-            }
-            // Recurse into every child value, leaving instance data alone.
-            for (k, v) in map.iter_mut() {
-                if INSTANCE_DATA_KEYS.contains(&k.as_str()) {
-                    continue;
-                }
-                // A name→schema map (`dependentSchemas` included: its keys
-                // are dependency TRIGGER names, and a trigger literally
-                // named `properties` dispatched as the keyword walked the
-                // dependency schema's const literal as a schema, reordering
-                // its `required` — review 5987169388): the keys are names,
-                // not keywords, so a
-                // property literally named `enum` is NOT instance data — its
-                // schema must still canonicalize (two schemas differing only
-                // in `properties.enum.required` order otherwise keep
-                // different bytes, regressing the cache-stability contract,
-                // review 5986025535). The traversal is EXCLUSIVE: walk each
-                // value as a schema node once, sort the map's own keys
-                // explicitly, and continue — falling through to the generic
-                // recursion re-entered the map and redispatched its names as
-                // keywords (a property named `properties` descending into
-                // its enum literal and reordering `required`, reviews
-                // 5986731697/5986738054), and nested name maps were visited
-                // twice per level (work exponential in depth).
-                if matches!(
-                    k.as_str(),
-                    "properties"
-                        | "patternProperties"
-                        | "$defs"
-                        | "definitions"
-                        | "dependentSchemas"
-                ) && let Some(name_map) = v.as_object_mut()
-                {
-                    let old = std::mem::take(name_map);
-                    let mut entries: Vec<(String, Value)> = old.into_iter().collect();
-                    entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (_name, prop_schema) in entries.iter_mut() {
-                        canonicalize_schema(prop_schema);
+                // Classify every entry and collect the children that still
+                // need a node walk. The frame is pushed BELOW its children so
+                // it is popped only once every child result exists.
+                let mut slots: Vec<(String, Slot)> = Vec::with_capacity(map.len());
+                let mut children: Vec<Step> = Vec::new();
+                for (key, child) in std::mem::take(&mut map) {
+                    if INSTANCE_DATA_KEYS.contains(&key.as_str()) {
+                        // Instance data: never walked, never rewritten.
+                        slots.push((key, Slot::Ready(child)));
+                    } else if NAME_MAP_KEYS.contains(&key.as_str()) {
+                        match child {
+                            // A name→schema map: every value is a schema node
+                            // and the names sort as plain keys. It gets its
+                            // own frame so it stays a map of its own instead
+                            // of being flattened into this node.
+                            Value::Object(name_map) => {
+                                let mut names = Vec::with_capacity(name_map.len());
+                                let mut prop_schemas = Vec::with_capacity(name_map.len());
+                                for (name, prop_schema) in name_map {
+                                    names.push(name);
+                                    prop_schemas.push(prop_schema);
+                                }
+                                slots.push((key, Slot::Pending));
+                                children.push(Step::NameMap(names));
+                                for prop_schema in prop_schemas {
+                                    children.push(Step::Node(prop_schema));
+                                }
+                            }
+                            // A name-map keyword carrying a non-object value
+                            // takes the generic walk, as before.
+                            other => {
+                                slots.push((key, Slot::Pending));
+                                children.push(Step::Node(other));
+                            }
+                        }
+                    } else {
+                        slots.push((key, Slot::Pending));
+                        children.push(Step::Node(child));
                     }
-                    for (name, prop_schema) in entries {
-                        name_map.insert(name, prop_schema);
-                    }
-                    continue;
                 }
-                canonicalize_schema(v);
+                stack.push(Step::Object(slots));
+                for child in children {
+                    stack.push(child);
+                }
             }
-            // Rebuild the map with sorted keys so serialization is deterministic.
-            // serde_json::Map backed by IndexMap (preserve_order) doesn't have
-            // drain(), so we swap to a temporary and rebuild.
-            let old = std::mem::take(map);
-            let mut entries: Vec<(String, Value)> = old.into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (k, v) in entries {
-                map.insert(k, v);
+            Step::Node(Value::Array(arr)) => {
+                let len = arr.len();
+                stack.push(Step::Array(len));
+                for item in arr {
+                    stack.push(Step::Node(item));
+                }
+            }
+            Step::Node(other) => results.push(other),
+            Step::Object(slots) => {
+                let mut entries: Vec<(String, Value)> = Vec::with_capacity(slots.len());
+                for (key, slot) in slots {
+                    let child = match slot {
+                        Slot::Ready(child) => child,
+                        Slot::Pending => results
+                            .pop()
+                            .expect("every pending slot has a completed child result"),
+                    };
+                    entries.push((key, child));
+                }
+                // Rebuild the map with sorted keys so serialization is
+                // deterministic. serde_json::Map backed by IndexMap
+                // (preserve_order) keeps insertion order.
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut map = Map::new();
+                for (key, child) in entries {
+                    map.insert(key, child);
+                }
+                results.push(Value::Object(map));
+            }
+            Step::NameMap(names) => {
+                let mut entries: Vec<(String, Value)> = Vec::with_capacity(names.len());
+                for name in names {
+                    let prop_schema = results
+                        .pop()
+                        .expect("every name-map value has a completed result");
+                    entries.push((name, prop_schema));
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut map = Map::new();
+                for (name, prop_schema) in entries {
+                    map.insert(name, prop_schema);
+                }
+                results.push(Value::Object(map));
+            }
+            Step::Array(len) => {
+                // Children are pushed in element order, so the first one
+                // completes last and sits on top of `results`: popping
+                // `len` times restores the original array order.
+                let mut items: Vec<Value> = Vec::with_capacity(len);
+                for _ in 0..len {
+                    items.push(
+                        results
+                            .pop()
+                            .expect("every array element has a completed result"),
+                    );
+                }
+                results.push(Value::Array(items));
             }
         }
-        Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                canonicalize_schema(v);
-            }
-        }
-        _ => {}
     }
+    *value = results
+        .pop()
+        .expect("the root node's result is on the result stack");
 }
 
 /// Sort a JSON array of string values alphabetically in-place.
@@ -435,5 +542,114 @@ mod tests {
         assert_eq!(schema["enum"][1]["other"], json!(["q", "p"]));
         assert_eq!(schema["const"]["required"], json!(["d", "c"]));
         assert_eq!(schema["default"]["sorted"], json!(["k", "j"]));
+    }
+
+    #[test]
+    fn examples_payloads_stay_byte_verbatim() {
+        // Round 13 made `examples` instance data in every sanitizer walk
+        // (its payloads reach the wire byte-for-byte); the canonicalizer —
+        // which runs right after sanitize on the registry lane — kept
+        // sorting example payloads' `required` arrays and rebuilding their
+        // keys, rewriting the literal the sanitizer had just preserved
+        // (round-17 review). The subtree must stay verbatim while the
+        // schema's own contract arrays still canonicalize.
+        let mut schema = json!({
+            "type": "object",
+            "required": ["zeta", "alpha"],
+            "examples": [
+                {"required": ["b", "a"], "mode": {"sorted": ["y", "x"]}},
+                {"query": "z", "other": 1}
+            ]
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(
+            schema["required"],
+            json!(["alpha", "zeta"]),
+            "the schema's own required set is still canonicalized"
+        );
+        assert_eq!(
+            schema["examples"][0]["required"],
+            json!(["b", "a"]),
+            "the example payload's required array keeps its declared order"
+        );
+        assert_eq!(
+            serde_json::to_string(&schema["examples"][1]).unwrap(),
+            r#"{"query":"z","other":1}"#,
+            "the example payload's key order is not rebuilt: {schema}"
+        );
+        assert_eq!(
+            schema["examples"][0]["mode"]["sorted"],
+            json!(["y", "x"]),
+            "nested data arrays inside the example stay untouched"
+        );
+    }
+
+    #[test]
+    fn draft07_dependency_schemas_canonicalize_despite_instance_named_triggers() {
+        // draft-07 `dependencies` entries are keyed by TRIGGER names, so an
+        // entry keyed `enum` used to hit the instance-data skip in the
+        // generic recursion and its schema was never canonicalized — two
+        // orderings of the same dependency kept different bytes across
+        // reconnects (round-17 review; the sanitizer's six walks got the
+        // dependencies name-map arm in round 15).
+        let mut a = json!({
+            "type": "object",
+            "dependencies": {
+                "enum": {"const": {"x": 1}, "required": ["b", "a"]}
+            }
+        });
+        let mut b = json!({
+            "type": "object",
+            "dependencies": {
+                "enum": {"required": ["a", "b"], "const": {"x": 1}}
+            }
+        });
+        canonicalize_schema(&mut a);
+        canonicalize_schema(&mut b);
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+            "logically equivalent dependency schemas must produce identical bytes"
+        );
+        assert_eq!(
+            a["dependencies"]["enum"]["const"],
+            json!({"x": 1}),
+            "the dependency's const literal stays verbatim: {a}"
+        );
+        assert_eq!(
+            a["dependencies"]["enum"]["required"],
+            json!(["a", "b"]),
+            "the dependency schema's required order is canonicalized"
+        );
+    }
+
+    #[test]
+    fn over_depth_schema_canonicalizes_without_recursion() {
+        // The registry used to skip canonicalization entirely for a schema
+        // past the shared structural-depth limit, so an order-varying MCP
+        // server could move the session-pinned tools prefix after a
+        // re-attach. The walk is now iterative, so depth cannot exhaust the
+        // call stack: this fixture is far deeper than the depth limit and
+        // must still come out canonical at EVERY level.
+        const DEPTH: usize = 2_000;
+        let mut schema = json!({"type": "string"});
+        for _ in 0..DEPTH {
+            schema = json!({
+                "type": "object",
+                "properties": {"n": schema},
+                "required": ["n", "m"]
+            });
+        }
+        canonicalize_schema(&mut schema);
+        let mut node = &schema;
+        for _ in 0..DEPTH {
+            assert_eq!(
+                node["required"],
+                json!(["m", "n"]),
+                "every level's required array is canonicalized"
+            );
+            node = &node["properties"]["n"];
+        }
+        assert_eq!(node, &json!({"type": "string"}));
     }
 }

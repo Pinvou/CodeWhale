@@ -359,9 +359,11 @@ impl AgenticPromptError {
 /// A tool call the model requested, assembled from streamed
 /// `content_block_start` / `content_block_delta` / `content_block_stop`
 /// events. `parse_error` is set when the accumulated `input_json_delta`
-/// bytes did not parse as JSON — the call is still surfaced (rather than
-/// silently dropped) so the model gets a clear tool-result error instead of
-/// the turn hanging.
+/// bytes did not parse as JSON, or when they parsed to something that is not
+/// a JSON object — the call is still surfaced (rather than silently dropped)
+/// so the model gets a clear tool-result error instead of the turn hanging.
+/// The receipt it carries is bounded (see
+/// [`bounded_malformed_args_receipt`]).
 #[derive(Debug, Clone)]
 struct PendingToolCall {
     id: String,
@@ -380,29 +382,61 @@ struct ToolUseAccumulator {
     buffer: String,
 }
 
+/// Ceiling for the model- and client-facing malformed-arguments receipt.
+///
+/// The accumulated argument stream is provider- and attacker-controlled, so a
+/// receipt must never carry it verbatim: a hostile or broken multi-megabyte
+/// payload would otherwise be echoed back in full on the ACP session update
+/// and in the `tool_result` fed to the model. This matches the 1024-byte
+/// ceiling the subagent child loop applies to its malformed-arguments receipt
+/// (`crate::tools::subagent`), cut on a char boundary with an ellipsis.
+const MALFORMED_ARGS_RECEIPT_MAX_BYTES: usize = 1024;
+
+fn bounded_malformed_args_receipt(text: &str) -> String {
+    crate::utils::truncate_with_ellipsis(text, MALFORMED_ARGS_RECEIPT_MAX_BYTES, "…")
+}
+
 impl ToolUseAccumulator {
     fn finalize(self) -> PendingToolCall {
-        if self.buffer.trim().is_empty() {
+        let input = if self.buffer.trim().is_empty() {
+            self.initial_input
+        } else {
+            match serde_json::from_str::<Value>(&self.buffer) {
+                Ok(input) => input,
+                Err(_) => {
+                    return PendingToolCall {
+                        id: self.id,
+                        name: self.name,
+                        input: json!({}),
+                        parse_error: Some(format!(
+                            "tool arguments were not valid JSON: {}",
+                            bounded_malformed_args_receipt(&self.buffer)
+                        )),
+                    };
+                }
+            }
+        };
+        // Object gate: this adapter is a third executor of decoder output, so
+        // it enforces the same contract as the Chat and Responses paths —
+        // arguments that are not a JSON object never execute. The call is
+        // still surfaced (rather than silently dropped) so the model gets a
+        // clear tool-result error instead of the turn hanging.
+        if !input.is_object() {
             return PendingToolCall {
                 id: self.id,
                 name: self.name,
-                input: self.initial_input,
-                parse_error: None,
+                input: json!({}),
+                parse_error: Some(format!(
+                    "malformed tool arguments from model: expected a JSON object, got {}",
+                    bounded_malformed_args_receipt(&input.to_string())
+                )),
             };
         }
-        match serde_json::from_str(&self.buffer) {
-            Ok(input) => PendingToolCall {
-                id: self.id,
-                name: self.name,
-                input,
-                parse_error: None,
-            },
-            Err(_) => PendingToolCall {
-                id: self.id,
-                name: self.name,
-                input: json!({}),
-                parse_error: Some(self.buffer),
-            },
+        PendingToolCall {
+            id: self.id,
+            name: self.name,
+            input,
+            parse_error: None,
         }
     }
 }
@@ -1109,7 +1143,11 @@ where
         write_tool_call_start(writer, session_id, &call).await?;
 
         if let Some(parse_error) = call.parse_error.clone() {
-            let content = format!("Error: tool arguments were not valid JSON: {parse_error}");
+            // Bounded at the consumer as well: `parse_error` is plain data on
+            // this struct, so a hand-built or future call site can carry an
+            // arbitrarily large receipt into the session update and the
+            // `tool_result`.
+            let content = format!("Error: {}", bounded_malformed_args_receipt(&parse_error));
             write_tool_call_update(writer, session_id, &call, "failed", Some(&content)).await?;
             result_messages.push(tool_result_message(&call.id, content, true));
             continue;
@@ -3978,6 +4016,168 @@ mod tests {
 
         assert_eq!(tool_calls.len(), 1);
         assert!(tool_calls[0].parse_error.is_some());
+    }
+
+    #[test]
+    fn acp_non_object_tool_arguments_are_refused_by_the_accumulator() {
+        for buffer in [r#"["src/lib.rs"]"#, r#""just a string""#, "42", "null"] {
+            let call = ToolUseAccumulator {
+                id: "call_1".to_string(),
+                name: "File".to_string(),
+                initial_input: json!({}),
+                buffer: buffer.to_string(),
+            }
+            .finalize();
+
+            assert_eq!(call.input, json!({}), "{buffer}");
+            let receipt = call
+                .parse_error
+                .expect("non-object arguments must never be usable");
+            assert!(
+                receipt.contains("expected a JSON object"),
+                "{buffer} must name the object gate: {receipt}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_prompt_bounds_the_malformed_arguments_receipt() {
+        let huge = format!("{{{}", "x".repeat(500_000));
+        let mut events = tool_use_events(0, "call_1", "File", &huge);
+        events.push(StreamEvent::MessageStop);
+        let stream = ready_stream(events);
+        let mut reader = lines_from("");
+        let mut out = Vec::new();
+
+        let (_outcome, tool_calls) = drive_prompt_stream(
+            stream,
+            "sess_1",
+            JsonRpcResponseIdPolicy::Preserve,
+            &mut reader,
+            &mut out,
+        )
+        .await
+        .expect("driver ok");
+
+        assert_eq!(tool_calls.len(), 1);
+        let receipt = tool_calls[0]
+            .parse_error
+            .clone()
+            .expect("a malformed payload still surfaces the call");
+        let prefix = "tool arguments were not valid JSON: ".len();
+        assert!(
+            receipt.len() <= prefix + MALFORMED_ARGS_RECEIPT_MAX_BYTES,
+            "receipt is {len} bytes; the accumulator must bound it at {MALFORMED_ARGS_RECEIPT_MAX_BYTES} bytes: {receipt:.80}",
+            len = receipt.len()
+        );
+        assert!(
+            receipt.ends_with('…'),
+            "truncation is marked: {receipt:.80}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_malformed_arguments_receipt_is_bounded_at_the_executor() {
+        let (_dir, registry) = workspace_registry();
+        let mut call = pending_call("File", json!({"action": "read", "path": "safe.txt"}));
+        call.parse_error = Some("x".repeat(500_000));
+        let mut reader = lines_from("");
+        let mut out = Vec::new();
+
+        let outcome = execute_tool_calls_with_cancellation(
+            AcpTurnContext {
+                config: &Config::default(),
+                model: "test-model",
+                session_id: "sess_1",
+                tool_registry: &registry,
+                response_id_policy: JsonRpcResponseIdPolicy::Preserve,
+            },
+            vec![call],
+            &mut reader,
+            &mut out,
+        )
+        .await
+        .expect("batch completes");
+
+        let ToolBatchOutcome::Completed(results) = outcome else {
+            panic!("a malformed call completes with a failed tool result");
+        };
+        let ContentBlock::ToolResult { content, .. } = &results[0].content[0] else {
+            panic!("expected tool result");
+        };
+        let prefix = "Error: ".len();
+        assert!(
+            content.len() <= prefix + MALFORMED_ARGS_RECEIPT_MAX_BYTES,
+            "receipt is {} bytes; the executor must bound it at {MALFORMED_ARGS_RECEIPT_MAX_BYTES} bytes",
+            content.len()
+        );
+        assert!(content.ends_with('…'), "truncation is marked");
+        let lines = parse_lines(out);
+        let statuses = lines
+            .iter()
+            .filter_map(|message| {
+                message
+                    .pointer("/params/update/status")
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, vec!["pending", "failed"]);
+    }
+
+    #[tokio::test]
+    async fn acp_non_object_tool_arguments_never_execute() {
+        let (dir, registry) = workspace_registry();
+        let target = dir.path().join("refused.txt");
+        let call = ToolUseAccumulator {
+            id: "call_1".to_string(),
+            name: "File".to_string(),
+            initial_input: json!({}),
+            buffer: format!(r#"["write", "{}"]"#, target.to_string_lossy()),
+        }
+        .finalize();
+        let mut reader = lines_from("");
+        let mut out = Vec::new();
+
+        let outcome = execute_tool_calls_with_cancellation(
+            AcpTurnContext {
+                config: &Config::default(),
+                model: "test-model",
+                session_id: "sess_1",
+                tool_registry: &registry,
+                response_id_policy: JsonRpcResponseIdPolicy::Preserve,
+            },
+            vec![call],
+            &mut reader,
+            &mut out,
+        )
+        .await
+        .expect("batch completes");
+
+        assert!(!target.exists(), "a non-object payload must never execute");
+        let ToolBatchOutcome::Completed(results) = outcome else {
+            panic!("a refused call completes with a failed tool result");
+        };
+        let ContentBlock::ToolResult {
+            content, is_error, ..
+        } = &results[0].content[0]
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(*is_error, Some(true));
+        assert!(
+            content.contains("expected a JSON object"),
+            "the refusal receipt names the gate: {content}"
+        );
+        let lines = parse_lines(out);
+        let statuses = lines
+            .iter()
+            .filter_map(|message| {
+                message
+                    .pointer("/params/update/status")
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, vec!["pending", "failed"]);
     }
 
     #[test]

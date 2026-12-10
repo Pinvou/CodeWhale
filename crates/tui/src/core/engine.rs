@@ -491,7 +491,9 @@ pub struct EngineConfig {
     /// construction; the engine never touches disk for it.
     pub locale_tag: String,
     /// When true, force `tool_choice: "required"` and opt compatible function
-    /// schemas into DeepSeek beta strict mode.
+    /// schemas into strict mode. A tool that declares `strict: false` is
+    /// exempt on every provider: it keeps its declared schema and is never
+    /// sent as strict.
     pub strict_tool_mode: bool,
     /// Workshop / large-tool-output routing (#548). `None` disables routing.
     pub workshop: Option<crate::tools::large_output_router::WorkshopConfig>,
@@ -9749,6 +9751,7 @@ mod idle_shutdown;
 mod run_completion;
 pub use run_completion::EngineRunCompletion;
 pub mod preview;
+pub(crate) use self::dispatch::bounded_raw_arguments_excerpt;
 pub(crate) use self::handle::ApprovalAckUnknownError;
 use crate::compaction::estimate_input_tokens_conservative;
 #[cfg(test)]
@@ -9795,12 +9798,16 @@ use self::approval::{ApprovalDecision, ApprovalResult, UserInputDecision};
 use self::dispatch::{
     ParallelToolResult, ParallelToolResultEntry, ToolApprovalStamp, ToolExecGuard, ToolExecOutcome,
     ToolExecutionBatch, ToolExecutionPlan, caller_allowed_for_tool, caller_type_for_tool_use,
-    final_tool_input, format_tool_error_with_schema, malformed_tool_arguments_error,
-    malformed_tool_arguments_input, mcp_tool_is_parallel_safe, parse_parallel_tool_calls,
-    parse_tool_input, plan_tool_execution_batches, stamp_tool_result_approval,
+    final_tool_input, format_tool_error_with_schema, malformed_tool_arguments_input,
+    mcp_tool_is_parallel_safe, parse_parallel_tool_calls, plan_tool_execution_batches,
+    stamp_tool_result_approval,
 };
+// The blocking response decoder represents one malformed Moonshot tool call
+// through the same per-tool sentinel instead of failing the whole response
+// (review 4689524205); aliased re-export beside the engine's private import.
+pub(crate) use self::dispatch::malformed_tool_arguments_input as malformed_tool_arguments_sentinel;
 #[cfg(test)]
-use self::dispatch::{format_tool_error, should_parallelize_tool_batch};
+use self::dispatch::{format_tool_error, parse_tool_input, should_parallelize_tool_batch};
 #[cfg(test)]
 use self::lsp_hooks::edited_paths_for_tool;
 #[cfg(test)]

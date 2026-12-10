@@ -1097,6 +1097,68 @@ async fn exhausted_active_goal_remains_previewable() {
 }
 
 #[tokio::test]
+async fn strict_preview_prepares_with_auto_on_a_route_that_refuses_forced_choice() {
+    // Round-19 review P2 (consumer parity): the preview derived the old
+    // forced choice independently, so a strict, tool-bearing Moonshot K2.6
+    // route reported a request-preparation failure while the live turn —
+    // selecting through the shared route-aware gate — prepared with `auto`.
+    // The preview now consults the same selector, so the manifest shows the
+    // available body the live turn actually sends.
+    let providers = crate::config::ProvidersConfig {
+        moonshot: crate::config::ProviderConfig {
+            api_key: Some("sk-test-k26-preview".to_string()),
+            base_url: Some(crate::config::DEFAULT_MOONSHOT_BASE_URL.to_string()),
+            model: Some(crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string()),
+            ..crate::config::ProviderConfig::default()
+        },
+        ..crate::config::ProvidersConfig::default()
+    };
+    let config = crate::config::Config {
+        provider: Some("moonshot".to_string()),
+        providers: Some(providers),
+        ..crate::config::Config::default()
+    };
+    let identity = crate::config::ProviderIdentity {
+        provider: ApiProvider::Moonshot,
+        key: "moonshot".to_string(),
+        exact_id: None,
+        migrated_legacy_ollama_cloud_route: false,
+    };
+    let (mut engine, _handle, _tmp) = preview_engine(&config);
+    engine.config.features.disable(Feature::Mcp);
+    engine.config.strict_tool_mode = true;
+
+    let prompt = "inspect the strict route";
+    let planned = plan_with_reasoning(
+        &config,
+        &identity,
+        ApiProvider::Moonshot,
+        crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        false,
+        crate::tui::app::ReasoningEffort::High,
+        prompt,
+    )
+    .await;
+    let manifest = engine
+        .build_request_manifest(inputs(false, Some(planned), prompt))
+        .await;
+    assert!(
+        manifest.tools.exact().is_some(),
+        "the strict K2.6 route keeps its tool surface"
+    );
+    let body = manifest.body.exact().expect(
+        "the preview must prepare the same body the live turn prepares, not report a preparation failure",
+    );
+    assert_eq!(
+        body.tool_choice
+            .as_ref()
+            .map(crate::safe_label::SafeLabel::as_str),
+        Some("auto"),
+        "a route that refuses the forced choice previews the unforced default"
+    );
+}
+
+#[tokio::test]
 async fn resumed_goal_with_raised_budget_becomes_previewable_again() {
     let config = deepseek_config();
     let identity = deepseek_identity();

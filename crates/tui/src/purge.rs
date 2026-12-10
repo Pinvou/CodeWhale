@@ -260,6 +260,19 @@ fn format_content_block(buf: &mut String, blk_idx: usize, block: &ContentBlock) 
     }
 }
 
+/// Ceiling for the malformed-arguments receipt this executor surfaces.
+///
+/// `malformed_tool_arguments` is plain serde input, so a foreign or
+/// hand-built response can carry an arbitrarily large recorded message; the
+/// `Event::PurgeFailed` text must not absorb it. Same 1024-byte ceiling the
+/// subagent child loop applies to its malformed-arguments receipt, cut on a
+/// char boundary with an ellipsis.
+const PURGE_RECEIPT_MAX_BYTES: usize = 1024;
+
+fn bounded_purge_receipt(text: &str) -> String {
+    crate::utils::truncate_with_ellipsis(text, PURGE_RECEIPT_MAX_BYTES, "…")
+}
+
 fn truncate_str(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -606,17 +619,35 @@ pub async fn run_purge(
     }
 
     // 5. Find the `purge_context` tool call in the response.
-    let tool_input = response.content.iter().find_map(|block| {
-        if let ContentBlock::ToolUse { name, input, .. } = block
+    let tool_call = response.content.iter().find_map(|block| {
+        if let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
             && name == "purge_context"
         {
-            return Some(input.clone());
+            return Some((id.clone(), input.clone()));
         }
         None
     });
 
-    match tool_input {
-        Some(input) => {
+    match tool_call {
+        Some((tool_use_id, input)) => {
+            // Refusal is decided by the decoder's RECORDED provenance,
+            // never by the argument shape — the same contract the subagent
+            // child loop applies (round-17 review). A malformed Moonshot
+            // call arrives as the `raw_arguments` sentinel; the shape check
+            // in `parse_purge_operations` happened to reject it, but the
+            // recorded receipt names the real cause.
+            if let Some(receipt) = response
+                .malformed_tool_arguments
+                .as_ref()
+                .and_then(|receipts| receipts.get(&tool_use_id))
+            {
+                return Err(format!(
+                    "Purge parse error: {}",
+                    bounded_purge_receipt(receipt)
+                ));
+            }
             let ops = parse_purge_operations(&input, messages.len())
                 .map_err(|e| format!("Purge parse error: {e}"))?;
             Ok(execute_purge_operations(messages, &ops))
@@ -867,6 +898,7 @@ mod tests {
 
     fn msg_response_with_tool_call(operations: serde_json::Value) -> MessageResponse {
         MessageResponse {
+            malformed_tool_arguments: None,
             id: "resp_test".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),
@@ -887,6 +919,7 @@ mod tests {
 
     fn msg_response_without_tool_call(text: &str) -> MessageResponse {
         MessageResponse {
+            malformed_tool_arguments: None,
             id: "resp_plain".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),
@@ -990,5 +1023,86 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("Purge API error"));
+    }
+
+    #[tokio::test]
+    async fn run_purge_refuses_a_malformed_call_by_the_recorded_provenance() {
+        // The other blocking executor of decoder output must honor the same
+        // contract as the subagent child loop: refusal is decided by the
+        // decoder's RECORDED provenance, never by the argument shape. A
+        // malformed Moonshot call arrives as the `raw_arguments` sentinel —
+        // which the shape check in `parse_purge_operations` happened to
+        // reject with a generic parse error instead of the real cause
+        // (round-17 review).
+        let _cost_guard = crate::cost_status::test_scope();
+        let mock = MockLlmClient::new(vec![]);
+        let mut response = msg_response_with_tool_call(json!([]));
+        response.content = vec![ContentBlock::ToolUse {
+            id: "call_purge".to_string(),
+            name: "purge_context".to_string(),
+            input: json!({"raw_arguments": "not-json{"}),
+            caller: None,
+            thought_signature: None,
+        }];
+        response.malformed_tool_arguments = Some(
+            [(
+                "call_purge".to_string(),
+                "malformed tool arguments from model: expected a JSON object, got not-json{"
+                    .to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        mock.push_message_response(response);
+
+        let messages = vec![msg_text("user", "hi")];
+        let err = run_purge(&mock, ApiProvider::Deepseek, &messages, "mock", None, 4096)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("malformed tool arguments from model"),
+            "the surfaced error names the recorded provenance: {err}"
+        );
+        assert!(
+            !err.contains("operations"),
+            "not the generic shape-check parse error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_purge_bounds_the_malformed_arguments_receipt() {
+        // The recorded provenance is plain serde input: a foreign or
+        // hand-built response can carry an arbitrarily large receipt, and the
+        // `Event::PurgeFailed` text must not absorb it.
+        let _cost_guard = crate::cost_status::test_scope();
+        let mock = MockLlmClient::new(vec![]);
+        let mut response = msg_response_with_tool_call(json!([]));
+        response.content = vec![ContentBlock::ToolUse {
+            id: "call_purge".to_string(),
+            name: "purge_context".to_string(),
+            input: json!({"raw_arguments": "not-json{"}),
+            caller: None,
+            thought_signature: None,
+        }];
+        let huge_receipt = "x".repeat(500_000);
+        response.malformed_tool_arguments = Some(
+            [("call_purge".to_string(), huge_receipt.clone())]
+                .into_iter()
+                .collect(),
+        );
+        mock.push_message_response(response);
+
+        let messages = vec![msg_text("user", "hi")];
+        let err = run_purge(&mock, ApiProvider::Deepseek, &messages, "mock", None, 4096)
+            .await
+            .unwrap_err();
+
+        let prefix = "Purge parse error: ".len();
+        assert!(
+            err.len() <= prefix + PURGE_RECEIPT_MAX_BYTES,
+            "receipt is {} bytes; it must stay within the {PURGE_RECEIPT_MAX_BYTES}-byte ceiling",
+            err.len()
+        );
+        assert!(err.ends_with('…'), "truncation is marked");
     }
 }

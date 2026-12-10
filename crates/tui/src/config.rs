@@ -1429,14 +1429,12 @@ fn canonical_moonshot_model_id(model: &str) -> Option<&'static str> {
     let normalized = model.trim().to_ascii_lowercase();
     let normalized = normalized.replace(['_', ' '], "-");
     match normalized.as_str() {
-        "kimi"
-        | "kimi-k2"
-        | "kimi-k2.7"
+        "kimi" | "kimi-k2" | "kimi-code" => Some(DEFAULT_MOONSHOT_MODEL),
+        "kimi-k2.7"
         | "kimi-k2-7"
         | "kimi-k2.7-code"
         | "kimi-k2-7-code"
-        | "kimi-code"
-        | "moonshot-kimi-k2.7-code" => Some(DEFAULT_MOONSHOT_MODEL),
+        | "moonshot-kimi-k2.7-code" => Some(MOONSHOT_KIMI_K2_7_CODE_MODEL),
         "kimi-k2.6" | "kimi-k2-6" | "moonshot-kimi-k2.6" => Some(MOONSHOT_KIMI_K2_6_MODEL),
         _ => None,
     }
@@ -1733,8 +1731,7 @@ pub fn model_completion_names_for_provider(provider: ApiProvider) -> Vec<&'stati
         }
         ApiProvider::Arcee => vec![DEFAULT_ARCEE_MODEL, ARCEE_TRINITY_LARGE_PREVIEW_MODEL],
         // Moonshot's direct platform API (the provider's default route) serves
-        // `kimi-k3`; advertising only `kimi-k2.7-code` is half of why a
-        // dogfood user reported "I can't find k3" on v0.9.1.
+        // the current K3/K3.1 family and the still-supported K2.6/K2.7 ids.
         //
         // The bare `k3` id and `kimi-for-coding` deliberately stay out: they
         // belong to the Kimi Code coding-plan endpoint
@@ -1745,8 +1742,15 @@ pub fn model_completion_names_for_provider(provider: ApiProvider) -> Vec<&'stati
         // ids through the configured model and the route-aware picker rows.
         ApiProvider::Moonshot => vec![
             DEFAULT_MOONSHOT_MODEL,
+            // DEFAULT_MOONSHOT_MODEL is the kimi-k2.7-code spelling today,
+            // so K3 needs its explicit entry; the migration PR flips the
+            // default to kimi-k3, at which point the explicit entry moves
+            // to MOONSHOT_KIMI_K2_7_CODE_MODEL (never list an id twice).
             MOONSHOT_KIMI_K3_MODEL,
+            MOONSHOT_KIMI_K31_PRO_MODEL,
+            MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
             MOONSHOT_KIMI_K2_6_MODEL,
+            MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
         ],
         ApiProvider::Huggingface => {
             vec![DEFAULT_HUGGINGFACE_MODEL, DEFAULT_HUGGINGFACE_FLASH_MODEL]
@@ -3324,7 +3328,9 @@ pub struct Config {
     /// alternatives, required nullables (`nullable` / null-type union
     /// branches), or tools whose runtime demands schema-optional parameters
     /// (`update_goal`, `send_later`, `agents/message`, `agents/followup`,
-    /// `agent`, `Web`) — stay non-strict: they keep their original schema.
+    /// `agent`, `Web`) — stay non-strict: they keep their original schema,
+    /// and a tool that declares `strict: false` is exempt on every
+    /// provider: it keeps its declared schema and is never sent as strict.
     /// `tool_choice` is to follow the route gate on the parent turn
     /// surface, not per-tool outcomes: it stays `required` on an in-scope
     /// route even when some tools fail closed, and falls back to `auto`
@@ -3336,6 +3342,15 @@ pub struct Config {
     /// flag-gated today; only the route-gated wiring of it lands with the
     /// stack's later layers.)
     pub strict_tool_mode: Option<bool>,
+    /// Kill switch for the Moonshot relaxed tool lane (round-10 review
+    /// disposition): when true, tools declaring `strict: false` lose the
+    /// relaxed lane on Moonshot Chat Completions and run through the same
+    /// strict sanitizer as every other tool, so a schema the strict
+    /// intersection cannot represent drops per-tool and no complex schema
+    /// ships on the wire at all — the whole-request-400 residual of the
+    /// relaxed lane cannot fire. Moonshot-scoped; ignored on every other
+    /// provider. Default false (the relaxed lane ships).
+    pub moonshot_strict_tool_elimination: Option<bool>,
     /// Additional user-owned system-prompt sources concatenated in declared
     /// order (#454). Paths are expanded via `expand_path` so `~` and env vars
     /// work. Project-scope config is not allowed to set this field; the TUI
@@ -5251,6 +5266,9 @@ impl Config {
         ) {
             Err(error) if error == KIMI_CODE_CLAUDE_ALIAS_GUIDANCE => {
                 return Err(SafeConfigDiagnostic::KimiCodeClaudeAlias.into());
+            }
+            Err(error) if error == KIMI_CODE_K31_CLAUDE_ALIAS_GUIDANCE => {
+                return Err(SafeConfigDiagnostic::KimiCodeK31ClaudeAlias.into());
             }
             result => result.map_err(anyhow::Error::msg)?,
         }
@@ -10268,6 +10286,36 @@ pub(crate) fn is_exact_direct_moonshot_k3_route(
         && model.trim().eq_ignore_ascii_case(MOONSHOT_KIMI_K3_MODEL)
 }
 
+/// Exact direct route carrying a model for which the strict current-model
+/// parameter intersection is known. Retired K2.5/moonshot-v1 ids and compatible
+/// gateways deliberately stay outside this gate.
+pub(crate) fn is_exact_direct_moonshot_supported_route(
+    provider: ApiProvider,
+    base_url: &str,
+    model: &str,
+) -> bool {
+    provider == ApiProvider::Moonshot
+        && moonshot_base_url_is_exact_direct_platform(base_url)
+        && (MOONSHOT_DIRECT_PLATFORM_MODELS
+            .iter()
+            .chain(MOONSHOT_KIMI_K31_MODELS.iter())
+            .any(|id| model.trim().eq_ignore_ascii_case(id)))
+}
+
+/// Exact membership route carrying one of the six currently supported ids.
+pub(crate) fn is_exact_kimi_code_supported_route(
+    provider: ApiProvider,
+    base_url: &str,
+    model: &str,
+) -> bool {
+    provider == ApiProvider::Moonshot
+        && moonshot_base_url_is_exact_kimi_code(base_url)
+        && (KIMI_CODE_MEMBERSHIP_MODELS
+            .iter()
+            .chain(KIMI_CODE_K31_MODELS.iter())
+            .any(|id| model.trim().eq_ignore_ascii_case(id)))
+}
+
 /// Whether a route is exactly xAI's first-party Grok 4.6 endpoint.
 #[must_use]
 pub(crate) fn is_exact_xai_grok_4_6_route(
@@ -10294,6 +10342,93 @@ pub(crate) fn is_exact_kimi_code_k3_route(
         && [KIMI_CODE_K3_MODEL, KIMI_CODE_K3_256K_MODEL]
             .iter()
             .any(|id| model.trim().eq_ignore_ascii_case(id))
+}
+
+/// Whether the resolved Moonshot route REFUSES a forced `tool_choice`
+/// outright.
+///
+/// This is the ONE effective-route judgment shared by both consumers of the
+/// forced-choice contract, so they cannot drift (round-19 review P2: the
+/// engine's turn gate carried the membership K3 thinking-disabled arm while
+/// the wire validator judged by the nominal spelling, so a direct
+/// `MessageRequest` call could bypass the K2.8 fallback protection):
+///
+/// - the engine's turn selector (`turn_tool_choice` in `core/engine/turn_loop.rs`)
+///   downgrades the forced choice to the unforced default on a refusing
+///   route;
+/// - the wire validator (`validate_moonshot_tool_choice` in
+///   `client/chat.rs`) refuses `required`/`any` outright on a refusing
+///   route, exactly as it already does for the K2 rows.
+///
+/// A supported Moonshot route whose documented `tool_choice` contract has no
+/// `required`/`any` (the K2 rows) refuses the forced choice for the WHOLE
+/// request. Routes outside the supported intersection keep their existing
+/// behavior, and every non-Moonshot provider is unaffected — the gates below
+/// require `ApiProvider::Moonshot`.
+///
+/// One route reaches that refusal through a different door. A membership K3
+/// route that explicitly disables thinking is NOT served by K3: the Kimi Code
+/// model table routes the K3 series to K2.8 Preview without thinking when
+/// thinking is disabled (kimi.com/code/docs/en/kimi-code/models.html, "Before
+/// you switch -> Check thinking behavior", fetched 2026-12-07), and
+/// `apply_kimi_code_k3_reasoning_effort` emits that disabled payload for an
+/// explicit off. K2.8 Preview is a K2 row, so `required` is refused for the
+/// whole request even though the route looks like a K3 route to the
+/// route-only gate below. That is the same wedge the K2 gate fixes, reached
+/// through a K3 spelling, so it is refused here too.
+///
+/// `effort` is the turn's resolved reasoning effort, the same value
+/// `prepare_primary_turn_request` hands to the wire builder and therefore the
+/// same value both `validate_moonshot_tool_choice` and
+/// `apply_kimi_code_k3_reasoning_effort` see.
+#[must_use]
+pub(crate) fn moonshot_route_refuses_forced_tool_choice(
+    provider: ApiProvider,
+    base_url: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    let supported = is_exact_direct_moonshot_supported_route(provider, base_url, model)
+        || is_exact_kimi_code_supported_route(provider, base_url, model);
+    if !supported {
+        return false;
+    }
+    // Membership K3 `k3`/`k3-256k` with thinking explicitly disabled is served
+    // by K2.8 Preview — a K2 row that refuses `required`. Scoped to the
+    // MEMBERSHIP route on purpose: the vendor sentence above comes from the
+    // Kimi Code membership page and says nothing about the direct platform's
+    // behavior for disabled thinking, and K3.1 rejects a disabled payload
+    // outright so it is never in this state.
+    if is_exact_kimi_code_k3_route(provider, base_url, model)
+        && effort_explicitly_disables_thinking(effort)
+    {
+        return true;
+    }
+    // The documented K3-series routes DO carry `required`; they must keep
+    // emitting it verbatim.
+    !(is_exact_direct_moonshot_k3_route(provider, base_url, model)
+        || is_kimi_k31_on_direct_platform_route(provider, base_url, model)
+        || is_exact_kimi_code_k3_route(provider, base_url, model)
+        || is_kimi_code_k31_route(provider, base_url, model))
+}
+
+/// Whether a reasoning effort EXPLICITLY disables thinking.
+///
+/// This deliberately reuses the disabled arm of
+/// `apply_kimi_code_k3_reasoning_effort` (`client/chat.rs`) rather than
+/// introducing a second notion: the same trimmed, ASCII-lowercased
+/// `off|none|disabled|false` set, and an OMITTED effort is not a disable —
+/// the vendor default (thinking on) stays in control. An unrecognised legacy
+/// value is not a disable either, because the shaper's `_ => return` leaves
+/// the wire body alone, so the request never actually said "no thinking" and
+/// must keep the route's own contract.
+fn effort_explicitly_disables_thinking(effort: Option<&str>) -> bool {
+    effort.is_some_and(|effort| {
+        matches!(
+            effort.trim().to_ascii_lowercase().as_str(),
+            "off" | "none" | "disabled" | "false"
+        )
+    })
 }
 
 /// Whether a route uses plan-tier-dependent bare `k3`.
@@ -10335,7 +10470,9 @@ pub(crate) fn is_kimi_k31_model_spelling(model: &str) -> bool {
 pub(crate) fn is_kimi_code_k31_route(provider: ApiProvider, base_url: &str, model: &str) -> bool {
     provider == ApiProvider::Moonshot
         && moonshot_base_url_is_exact_kimi_code(base_url)
-        && is_kimi_k31_model_spelling(model)
+        && KIMI_CODE_K31_MODELS
+            .iter()
+            .any(|id| model.trim().eq_ignore_ascii_case(id))
 }
 
 /// The direct-platform counterpart of [`is_kimi_code_k31_route`]: the exact
@@ -10351,7 +10488,9 @@ pub(crate) fn is_kimi_k31_on_direct_platform_route(
 ) -> bool {
     provider == ApiProvider::Moonshot
         && moonshot_base_url_is_exact_direct_platform(base_url)
-        && is_kimi_k31_model_spelling(model)
+        && MOONSHOT_KIMI_K31_MODELS
+            .iter()
+            .any(|id| model.trim().eq_ignore_ascii_case(id))
 }
 
 /// Whether a route is one of Z.ai's exact first-party Chat endpoints.
@@ -10526,18 +10665,22 @@ pub(crate) fn is_kimi_code_membership_model(model: &str) -> bool {
 
 /// The Moonshot direct-platform roster, as one fact. Mirror of
 /// [`KIMI_CODE_MEMBERSHIP_MODELS`] for the pay-as-you-go product.
-pub(crate) const MOONSHOT_DIRECT_PLATFORM_MODELS: [&str; 3] = [
+pub(crate) const MOONSHOT_DIRECT_PLATFORM_MODELS: [&str; 4] = [
     MOONSHOT_KIMI_K3_MODEL,
-    DEFAULT_MOONSHOT_MODEL,
     MOONSHOT_KIMI_K2_6_MODEL,
+    MOONSHOT_KIMI_K2_7_CODE_MODEL,
+    MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
 ];
 
 pub(crate) const KIMI_CODE_CLAUDE_ALIAS_GUIDANCE: &str = "Kimi Code model `k3[1m]` is a Claude Code environment convention, not an API model id. Use model = \"k3\". If your Kimi Code plan includes 1M context, also set context_window = 1048576; otherwise keep the 262144 safe default.";
+pub(crate) const KIMI_CODE_K31_CLAUDE_ALIAS_GUIDANCE: &str = "Kimi Code model `k3.1-pro[1m]` is a Claude Code environment convention, not an API model id. Use model = \"k3.1-pro\". Direct Moonshot uses model = \"kimi-k3.1-pro\".";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SafeConfigDiagnostic {
     #[error("{}", KIMI_CODE_CLAUDE_ALIAS_GUIDANCE)]
     KimiCodeClaudeAlias,
+    #[error("{}", KIMI_CODE_K31_CLAUDE_ALIAS_GUIDANCE)]
+    KimiCodeK31ClaudeAlias,
 }
 
 /// The two official Kimi Code membership endpoints, named as one fact so the
@@ -10557,7 +10700,12 @@ const MOONSHOT_DIRECT_ROUTE_GUIDANCE: &str = "(api.moonshot.ai/v1 or api.moonsho
 /// Canonical endpoints reject `k3[1m]` and known membership/direct cross-pairings,
 /// including the K3.1 family spellings the vendor serves on the opposite
 /// endpoint. Unknown IDs and custom Moonshot-compatible gateways remain
-/// pass-through.
+/// pass-through. The bracketed Claude-Code-only spellings stay inside the
+/// exact-endpoint branches: membership remediation names the membership id,
+/// direct remediation names the direct-platform id (naming `k3` on the
+/// direct route would walk the user into the very cross-pairing rejection
+/// below), and a custom gateway keeps the documented pass-through (review
+/// 4689524239).
 pub(crate) fn validate_kimi_code_api_model_id(
     provider: ApiProvider,
     base_url: &str,
@@ -10574,6 +10722,9 @@ pub(crate) fn validate_kimi_code_api_model_id(
     if moonshot_base_url_is_exact_kimi_code(base_url) {
         if model.eq_ignore_ascii_case("k3[1m]") {
             return Err(KIMI_CODE_CLAUDE_ALIAS_GUIDANCE.to_string());
+        }
+        if model.eq_ignore_ascii_case("k3.1-pro[1m]") {
+            return Err(KIMI_CODE_K31_CLAUDE_ALIAS_GUIDANCE.to_string());
         }
         for direct_id in MOONSHOT_DIRECT_PLATFORM_MODELS {
             if model.eq_ignore_ascii_case(direct_id) {
@@ -10593,6 +10744,16 @@ pub(crate) fn validate_kimi_code_api_model_id(
     }
 
     if moonshot_base_url_is_exact_direct_platform(base_url) {
+        if model.eq_ignore_ascii_case("k3[1m]") {
+            return Err(format!(
+                "Kimi Code model `k3[1m]` is a Claude Code environment convention, not an API model id, and it is a Kimi Code membership id besides. On the direct Moonshot route {MOONSHOT_DIRECT_ROUTE_GUIDANCE} use model = \"kimi-k3\"."
+            ));
+        }
+        if model.eq_ignore_ascii_case("k3.1-pro[1m]") {
+            return Err(format!(
+                "Kimi Code model `k3.1-pro[1m]` is a Claude Code environment convention, not an API model id, and it is a Kimi Code membership id besides. On the direct Moonshot route {MOONSHOT_DIRECT_ROUTE_GUIDANCE} use model = \"kimi-k3.1-pro\"."
+            ));
+        }
         for membership_id in KIMI_CODE_MEMBERSHIP_MODELS {
             if model.eq_ignore_ascii_case(membership_id) {
                 return Err(format!(
@@ -10637,11 +10798,7 @@ mod kimi_code_pairing_tests {
 
     #[test]
     fn direct_platform_ids_fail_on_kimi_code_endpoint() {
-        for model in [
-            MOONSHOT_KIMI_K3_MODEL,
-            DEFAULT_MOONSHOT_MODEL,
-            MOONSHOT_KIMI_K2_6_MODEL,
-        ] {
+        for model in MOONSHOT_DIRECT_PLATFORM_MODELS {
             let err = validate_kimi_code_api_model_id(
                 ApiProvider::Moonshot,
                 DEFAULT_KIMI_CODE_BASE_URL,
@@ -10726,21 +10883,25 @@ mod kimi_code_pairing_tests {
         }
     }
 
-    /// The K3.1 family predicates stay route-scoped: canonical spellings on
-    /// the membership endpoint (both hosts, any spelling) match, while the
-    /// direct platform, custom gateways, and near-miss spellings do not.
+    /// The K3.1 family predicates stay route-scoped: only canonical
+    /// membership spellings on either membership host match. Direct-platform
+    /// spellings, custom gateways, and near-miss spellings do not.
     #[test]
     fn k31_route_predicate_scopes_to_the_exact_membership_endpoint() {
         for base_url in [DEFAULT_KIMI_CODE_BASE_URL, "https://api.kimi.ai/coding/v1"] {
+            for model in [KIMI_CODE_K31_PRO_MODEL, KIMI_CODE_K31_PRO_HIGHSPEED_MODEL] {
+                assert!(
+                    is_kimi_code_k31_route(ApiProvider::Moonshot, base_url, model),
+                    "{base_url} / {model} must be a K3.1 membership route"
+                );
+            }
             for model in [
-                KIMI_CODE_K31_PRO_MODEL,
-                KIMI_CODE_K31_PRO_HIGHSPEED_MODEL,
                 MOONSHOT_KIMI_K31_PRO_MODEL,
                 MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
             ] {
                 assert!(
-                    is_kimi_code_k31_route(ApiProvider::Moonshot, base_url, model),
-                    "{base_url} / {model} must be a K3.1 membership route"
+                    !is_kimi_code_k31_route(ApiProvider::Moonshot, base_url, model),
+                    "{base_url} / {model} is a direct-platform spelling, not membership"
                 );
             }
         }
@@ -10769,6 +10930,16 @@ mod kimi_code_pairing_tests {
             (DEFAULT_KIMI_CODE_BASE_URL, KIMI_CODE_HIGHSPEED_MODEL),
             (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K3_MODEL),
             (DEFAULT_MOONSHOT_BASE_URL, DEFAULT_MOONSHOT_MODEL),
+            // The explicit k2.7 spellings are pinned separately from the
+            // DEFAULT constant: today they are equal strings, and after the
+            // migration PR flips the default, a duplicate entry here would
+            // silently un-pin `kimi-k2.7-code`'s direct-endpoint acceptance
+            // (round-16 review).
+            (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K2_7_CODE_MODEL),
+            (
+                DEFAULT_MOONSHOT_BASE_URL,
+                MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+            ),
             (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K2_6_MODEL),
             // The K3.1 canonical pairs stay pass-through on their own
             // endpoints (both membership hosts).
@@ -10938,17 +11109,17 @@ fn model_for_provider(provider: ApiProvider, normalized: String) -> String {
         (ApiProvider::Together, "inkling" | "together-inkling" | "thinkingmachines/inkling") => {
             TOGETHER_INKLING_MODEL.to_string()
         }
+        (ApiProvider::Moonshot, "kimi" | "kimi-k2" | "kimi-code") => {
+            DEFAULT_MOONSHOT_MODEL.to_string()
+        }
         (
             ApiProvider::Moonshot,
-            "kimi"
-            | "kimi-k2"
-            | "kimi-k2.7"
+            "kimi-k2.7"
             | "kimi-k2-7"
             | "kimi-k2.7-code"
             | "kimi-k2-7-code"
-            | "kimi-code"
             | "moonshot-kimi-k2.7-code",
-        ) => DEFAULT_MOONSHOT_MODEL.to_string(),
+        ) => MOONSHOT_KIMI_K2_7_CODE_MODEL.to_string(),
         (ApiProvider::Moonshot, "kimi-k2.6" | "kimi-k2-6" | "moonshot-kimi-k2.6") => {
             MOONSHOT_KIMI_K2_6_MODEL.to_string()
         }
@@ -11166,6 +11337,9 @@ fn merge_config(base: Config, override_cfg: Config) -> Config {
         workflow: override_cfg.workflow.or(base.workflow),
         subagents: override_cfg.subagents.or(base.subagents),
         strict_tool_mode: override_cfg.strict_tool_mode.or(base.strict_tool_mode),
+        moonshot_strict_tool_elimination: override_cfg
+            .moonshot_strict_tool_elimination
+            .or(base.moonshot_strict_tool_elimination),
         runtime_api: override_cfg.runtime_api.or(base.runtime_api),
         workshop: override_cfg.workshop.or(base.workshop),
         exec_policy_engine: override_cfg.exec_policy_engine,

@@ -9845,6 +9845,10 @@ impl ToolSpec for AgentTool {
     /// knobs, deliberate/spawn-contract knobs, wait/status extras) stays
     /// parse-accepted unchanged for saved transcripts, ACP/MCP clients and
     /// Fleet configs, exactly like `token_budget`; see docs/SUBAGENTS.md.
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn input_schema(&self) -> Value {
         let target_required = json!([
             {
@@ -13127,6 +13131,26 @@ async fn cancelled_subagent_result(
     }
 }
 
+/// Bound the malformed-arguments receipt at the consumer: the provenance
+/// field is plain serde input, so a foreign or hand-built response can carry
+/// an arbitrarily large recorded message and the child transcript must not
+/// absorb it (round-17 review). The cut lands on a char boundary and the
+/// ellipsis marks the truncation.
+fn malformed_arguments_receipt(tool_name: &str, core_message: &str) -> String {
+    const RECEIPT_BOUND_BYTES: usize = 1024;
+    if core_message.len() <= RECEIPT_BOUND_BYTES {
+        return format!("Error: Invalid input for tool '{tool_name}': {core_message}");
+    }
+    let mut cut = RECEIPT_BOUND_BYTES;
+    while !core_message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "Error: Invalid input for tool '{tool_name}': {}…",
+        &core_message[..cut]
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_subagent(
     runtime: &SubAgentRuntime,
@@ -13865,6 +13889,43 @@ async fn run_subagent(
         );
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         for (tool_id, tool_name, tool_input) in tool_uses {
+            // The engine's object gate covers the parent turn loop, but this
+            // blocking child loop executes tool_use blocks straight from the
+            // blocking decoder. A Moonshot malformed/non-object argument
+            // payload arrives here as the malformed-arguments sentinel
+            // `{"raw_arguments": ...}` — a structurally valid JSON OBJECT,
+            // which a schema-permissive tool would otherwise accept where
+            // base's non-object fallback input was invalid for any object
+            // schema. Refusal is decided by the decoder's RECORDED
+            // provenance, never by the argument shape: a legitimate call
+            // whose arguments merely look like the sentinel (a third-party
+            // tool can declare exactly that schema) must reach its handler
+            // (round-14 review; round-16 review replaced the shape gate).
+            if let Some(core_message) = response
+                .malformed_tool_arguments
+                .as_ref()
+                .and_then(|receipts| receipts.get(&tool_id))
+            {
+                let receipt = malformed_arguments_receipt(&tool_name, core_message.as_str());
+                record_agent_progress(
+                    runtime,
+                    &agent_id,
+                    AgentProgressEventMeta::new(AgentWorkerStatus::RunningTool)
+                        .with_step(steps)
+                        .with_tool(tool_name.clone()),
+                    format!(
+                        "{}: tool '{tool_name}' received malformed arguments",
+                        format_step_counter(steps, max_steps)
+                    ),
+                );
+                tool_results.push(ContentBlock::ToolResult {
+                    tool_use_id: tool_id,
+                    content: ToolResult::error(receipt).content,
+                    is_error: None,
+                    content_blocks: None,
+                });
+                continue;
+            }
             let activity_tool_name = canonical_action_alias(&tool_name, &tool_input).to_string();
             let tool_display_name = subagent_progress_tool_display_name(&activity_tool_name);
             record_agent_progress(

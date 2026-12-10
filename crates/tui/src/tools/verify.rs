@@ -844,6 +844,7 @@ mod tests {
 
     fn text_response(model: &str, body: &str) -> crate::models::MessageResponse {
         crate::models::MessageResponse {
+            malformed_tool_arguments: None,
             id: "msg_test".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),

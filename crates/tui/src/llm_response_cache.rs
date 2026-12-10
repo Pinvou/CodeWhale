@@ -81,6 +81,7 @@ mod tests {
 
     fn response_with_usage(id: &str) -> MessageResponse {
         MessageResponse {
+            malformed_tool_arguments: None,
             id: id.to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),
@@ -192,6 +193,35 @@ mod tests {
         let hit = cache.get(&key).expect("cache hit");
         assert_eq!(hit.id, "cached");
         assert_eq!(hit.usage, Usage::default());
+    }
+
+    #[test]
+    fn malformed_tool_arguments_provenance_survives_the_cache_round_trip() {
+        // The blocking decoder records sentinel provenance on the response;
+        // the child loop may receive a CACHED hit, so the map must survive
+        // put → get or a cached malformed call would lose its refusal
+        // receipt (round-16 review).
+        let cache = ResponseCache::with_capacity(NonZeroUsize::new(2).unwrap());
+        let key =
+            ResponseCache::make_key("moonshot", "https://api.example.com", None, "key", b"{}");
+
+        let mut response = response_with_usage("sentinel");
+        response.malformed_tool_arguments = Some(std::collections::BTreeMap::from([(
+            "call_a".to_string(),
+            "malformed tool arguments from model: expected a JSON object, got \"not-json{\""
+                .to_string(),
+        )]));
+        cache.put(key, response);
+
+        let hit = cache.get(&key).expect("cache hit");
+        let receipts = hit
+            .malformed_tool_arguments
+            .as_ref()
+            .expect("provenance must round-trip");
+        assert_eq!(
+            receipts.get("call_a").map(String::as_str),
+            Some("malformed tool arguments from model: expected a JSON object, got \"not-json{\""),
+        );
     }
 
     #[test]
