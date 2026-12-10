@@ -7956,6 +7956,23 @@ fn small_surface_starts_with_only_pi_head_and_search() {
         assert_eq!(tool.input_schema, original.input_schema);
     }
 }
+
+
+    let relaxed = surface.request_tools(
+        surface.catalog.clone(),
+        true,
+        crate::config::ToolSchemaPolicy::Relaxed,
+    );
+    for tool in relaxed {
+        let original = surface
+            .catalog
+            .iter()
+            .find(|candidate| candidate.name == tool.name)
+            .expect("original child catalog tool");
+        assert_eq!(tool.strict, Some(false));
+        assert_eq!(tool.input_schema, original.input_schema);
+    }
+}
 #[tokio::test]
 async fn small_surface_read_only_child_discovers_web_deferred() {
     let registry = small_surface_registry(FleetRole::Scout);

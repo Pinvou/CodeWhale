@@ -38332,8 +38332,13 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
     ];
     let active: HashSet<String> = catalog.iter().map(|tool| tool.name.clone()).collect();
 
-    let selected = active_tools_for_request(&catalog, &active, true)
-        .expect("a non-empty catalog yields a request tool list");
+    let selected = active_tools_for_request(
+        &catalog,
+        &active,
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("a non-empty catalog yields a request tool list");
 
 
     let relaxed = selected
