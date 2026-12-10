@@ -8579,9 +8579,18 @@ async fn read_only_inspection_roles_cannot_write_through_text_filters() {
             "git branch (bare/flag-only",
             "git worktree list (flags only)",
             "sort, uniq, cut, tr, comm",
+            // The remaining per-family enumeration literals: the od dumps,
+            // the npm registry metadata family, the gh reads, and the find
+            // wall. Dropping one admitted family from the copy reddens
+            // nothing else, and the model's map of the grammar is exactly
+            // this sentence (the round-27 audit found these four unpinned).
+            "read-only od dumps",
+            "npm view/show/info",
+            "gh issue/pr/release/repo/run/workflow reads",
+            "find without mutating primaries",
             // The two shell-divergence walls the copy names for the seam.
             "a trailing `/` after a final `**`",
-            "an operand carrying `=~`",
+            "an operand carrying `=~` or `:~`",
         ] {
             assert!(
                 posture_refusal.contains(claim),
