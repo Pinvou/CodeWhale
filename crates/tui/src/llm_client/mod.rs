@@ -56,6 +56,7 @@ pub struct PreparedStreamCall {
     pub request: MessageRequest,
     pub operation_identity: Option<String>,
     pub(crate) requires_native_tool_calls: bool,
+    pub(crate) extra_mixed_replay_tokens: usize,
     transport: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -66,6 +67,7 @@ impl PreparedStreamCall {
             request,
             operation_identity: None,
             requires_native_tool_calls: false,
+            extra_mixed_replay_tokens: 0,
             transport: None,
         }
     }
@@ -75,10 +77,18 @@ impl PreparedStreamCall {
         identity: String,
         payload: T,
     ) -> Self {
+        Self::with_optional_transport(request, Some(identity), payload)
+    }
+    pub(crate) fn with_optional_transport<T: Any + Send + Sync>(
+        request: MessageRequest,
+        identity: Option<String>,
+        payload: T,
+    ) -> Self {
         Self {
             request,
-            operation_identity: Some(identity),
+            operation_identity: identity,
             requires_native_tool_calls: false,
+            extra_mixed_replay_tokens: 0,
             transport: Some(Arc::new(payload)),
         }
     }

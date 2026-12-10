@@ -33539,6 +33539,7 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
 struct VerifiedResponsesFixture {
     model: Arc<crate::llm_client::mock::MockLlmClient>,
     first_stream_error: std::sync::Mutex<Option<&'static str>>,
+    extra_mixed_replay_tokens: usize,
 }
 
 impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
@@ -33556,6 +33557,7 @@ impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
     ) -> anyhow::Result<crate::llm_client::PreparedStreamCall> {
         let mut prepared = crate::llm_client::PreparedStreamCall::plain(request);
         prepared.requires_native_tool_calls = true;
+        prepared.extra_mixed_replay_tokens = self.extra_mixed_replay_tokens;
         Ok(prepared)
     }
 
@@ -33639,6 +33641,7 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
             Arc::new(VerifiedResponsesFixture {
                 model: model.clone(),
                 first_stream_error: std::sync::Mutex::new(None),
+                extra_mixed_replay_tokens: 0,
             });
         let (mut engine, handle) = Engine::new_with_model_client(
             deterministic_engine_config(workspace.path()),
@@ -33709,12 +33712,14 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
     const STEER: &str = "Read the fixture file before answering.";
     const TOOL_ID: &str = "verified_read|fc_verified_read";
     const FILE_TEXT: &str = "verified read result";
+    const PREAMBLE: &str = "I will read the fixture first.";
     let workspace = tempdir().expect("workspace");
     fs::write(workspace.path().join("fixture.txt"), FILE_TEXT).unwrap();
     let model = Arc::new(MockLlmClient::new(Vec::new()));
     let client = Arc::new(VerifiedResponsesFixture {
         model: model.clone(),
         first_stream_error: std::sync::Mutex::new(Some(FIRST_ERROR)),
+        extra_mixed_replay_tokens: 0,
     });
     let (mut engine, handle) = Engine::new_with_model_client(
         deterministic_engine_config(workspace.path()),
@@ -33741,6 +33746,14 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
         canned::simple_text_turn("Visible prefix from the failed response.")
     });
     let mut response = canned::tool_call_turn(TOOL_ID, "read", r#"{"path":"fixture.txt"}"#);
+    let reasoning = OpaqueReasoningState {
+        provider: "fixture".to_owned(),
+        api: "openai-responses".to_owned(),
+        model: "fixture".to_owned(),
+        id: Some("rs_verified_read".to_owned()),
+        encrypted_content: "opaque-verified-read".to_owned(),
+        endpoint: Some("fixture-proof".to_owned()),
+    };
     response.splice(
         1..1,
         [
@@ -33753,17 +33766,24 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
             StreamEvent::ContentBlockDelta {
                 index: 1,
                 delta: Delta::ReasoningStateDelta {
-                    state: OpaqueReasoningState {
-                        provider: "fixture".to_owned(),
-                        api: "openai-responses".to_owned(),
-                        model: "fixture".to_owned(),
-                        id: Some("rs_verified_read".to_owned()),
-                        encrypted_content: "opaque-verified-read".to_owned(),
-                        endpoint: Some("fixture-proof".to_owned()),
-                    },
+                    state: reasoning.clone(),
                 },
             },
             canned::block_stop(1),
+            canned::text_block_start(2),
+            canned::text_delta(2, PREAMBLE),
+            canned::block_stop(2),
+            // The completed batch seals the same reasoning item after the
+            // preamble is already visible and before any tool is dispatched.
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: Delta::ReasoningStateDelta {
+                    state: OpaqueReasoningState {
+                        endpoint: Some("sealed-mixed-fixture-proof".to_owned()),
+                        ..reasoning
+                    },
+                },
+            },
         ],
     );
     model.push_turn(response);
@@ -33798,7 +33818,7 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
             .flat_map(|msg| &msg.content)
             .any(|block| { matches!(block, ContentBlock::Text { text, .. } if text == STEER) })
     );
-    let mut continuation = requests[2].messages.iter().flat_map(|msg| &msg.content);
+    let continuation = requests[2].messages.iter().flat_map(|msg| &msg.content);
     let (content, is_error) = continuation
         .clone()
         .find_map(|block| match block {
@@ -33815,11 +33835,51 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
         !is_error.unwrap_or(false) && content.contains(FILE_TEXT),
         "{content}"
     );
-    assert!(continuation.any(|block| {
-        matches!(block, ContentBlock::Thinking { state: Some(state), .. } if state.encrypted_content == "opaque-verified-read")
-    }));
+    assert!(requests[2].messages.iter().any(|msg| matches!(
+        msg.content.as_slice(),
+        [
+            ContentBlock::Thinking { state: Some(state), .. },
+            ContentBlock::Text { text, .. },
+            ContentBlock::ToolUse { id, .. },
+        ] if state.encrypted_content == "opaque-verified-read"
+            && state.endpoint.as_deref() == Some("sealed-mixed-fixture-proof")
+            && text == PREAMBLE
+            && id == TOOL_ID
+    )));
     assert_eq!(status, TurnOutcomeStatus::Failed);
     assert!(error.is_some_and(|message| message.contains(FIRST_ERROR)));
+}
+
+#[tokio::test]
+async fn responses_engine_does_not_send_prepared_replay_after_budget_recovery_fails() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().unwrap();
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
+            "summary",
+        )])),
+        first_stream_error: std::sync::Mutex::new(Some("outbound stream was dispatched")),
+        extra_mixed_replay_tokens: 1_000_000,
+    });
+    let (mut engine, _handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client.clone(),
+    );
+    let surface = test_tool_surface(
+        &engine,
+        crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        )),
+        None,
+        AppMode::Agent,
+    );
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some_and(|message| message.contains("including Responses replay")));
+    assert!(client.first_stream_error.lock().unwrap().is_some());
 }
 
 /// R1: a turn that keeps calling tools past its model-step ceiling ends as a

@@ -22,6 +22,7 @@ use crate::models::{
 use crate::tools::schema_sanitize;
 
 use super::prepared::WireDialect;
+use super::reasoning_scope::{MAX_MIXED_REPLAY_BYTES, ReplayScope};
 use super::role_placement::{RolePlacement, role_placement};
 use super::wire::{extract_sse_data_value, next_sse_line};
 use super::{
@@ -66,12 +67,30 @@ pub(super) fn responses_route_sends_encrypted_reasoning_include(provider: ApiPro
 /// Captured reasoning can replay only on the same provider table, API, exact
 /// model and authorization scope. Prior URL-only values do not match the
 /// current scoped binding, even when the provider uses its official endpoint.
+#[cfg(test)]
 pub(super) fn build_responses_body_for_provider(
     request: &MessageRequest,
     provider: ApiProvider,
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
 ) -> Value {
+    build_scoped_responses_body(
+        request,
+        provider,
+        reasoning_provider_tag,
+        reasoning_endpoint_fingerprint,
+        None,
+    )
+    .0
+}
+
+pub(super) fn build_scoped_responses_body(
+    request: &MessageRequest,
+    provider: ApiProvider,
+    reasoning_provider_tag: &str,
+    reasoning_endpoint_fingerprint: &str,
+    scope: Option<&ReplayScope>,
+) -> (Value, usize) {
     let is_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN);
     // Concentrate documents `model`, `input`, `stream`, `max_output_tokens`,
     // `tools` / `tool_choice` / `parallel_tool_calls`, and `reasoning.effort`;
@@ -122,11 +141,12 @@ pub(super) fn build_responses_body_for_provider(
         .unwrap_or_else(|| "You are a helpful assistant.".to_string());
 
     // Convert messages to Responses input items.
-    let mut input = convert_messages_to_responses_input(
+    let (mut input, extra_mixed_replay_tokens) = scoped_responses_input(
         request,
         provider,
         reasoning_provider_tag,
         reasoning_endpoint_fingerprint,
+        scope,
     );
     if is_concentrate {
         input.insert(
@@ -181,7 +201,7 @@ pub(super) fn build_responses_body_for_provider(
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
 
-    body
+    (body, extra_mixed_replay_tokens)
 }
 
 impl DeepSeekClient {
@@ -353,6 +373,9 @@ impl DeepSeekClient {
             let mut tool_order_is_replayable = true;
             let mut verified_tool_response = false;
             let mut finalized_items = Vec::new();
+            let mut streamed_assistant_text = Some(String::new());
+            let mut captured_reasoning = None;
+            let mut mixed_replay_state = None;
             let mut saw_text_item = false;
             let mut saw_tool_call = false;
             let mut saw_unopened_tool_call = false;
@@ -602,6 +625,13 @@ impl DeepSeekClient {
                                     if verify_tool_batches && !opened_output_item.as_ref().is_some_and(|(_, kind)| kind == "message") {
                                         tool_order_is_replayable = false;
                                     }
+                                    if verify_tool_batches && let Some(text) = streamed_assistant_text.as_mut() {
+                                        if text.len().saturating_add(delta_text.len()) <= MAX_MIXED_REPLAY_BYTES {
+                                            text.push_str(delta_text);
+                                        } else {
+                                            streamed_assistant_text = None;
+                                        }
+                                    }
                                     if let Some(event) = buffer_tool_event(
                                         verify_tool_batches && saw_tool_call,
                                         &mut buffered_tool_events,
@@ -743,6 +773,9 @@ impl DeepSeekClient {
                                                 state.endpoint = scope.sign_item(&state);
                                                 if state.endpoint.is_some() {
                                                     verified_reasoning_items += 1;
+                                                    if state.encrypted_content.len() <= MAX_MIXED_REPLAY_BYTES {
+                                                        captured_reasoning = Some((idx, state.clone()));
+                                                    }
                                                 }
                                                 if let Some(event) = buffer_tool_event(
                                                     verify_tool_batches && saw_tool_call,
@@ -787,6 +820,19 @@ impl DeepSeekClient {
                                         items.iter().map(completed_item_fingerprint)
                                             .eq(finalized_items.iter().cloned())
                                     });
+                                if verified_tool_response
+                                    && saw_text_item
+                                    && saw_tool_call
+                                    && let Some(output) = output
+                                    && let Some(text) = streamed_assistant_text.as_deref()
+                                    && mixed_output_matches_text(output, text)
+                                    && let Some((index, mut state)) = captured_reasoning.take()
+                                    && let Some((_, scope, _)) = reasoning_origin.as_ref()
+                                    && let Some(proof) = scope.sign_mixed_output(&state, output)
+                                {
+                                    state.endpoint = Some(proof);
+                                    mixed_replay_state = Some((index, state));
+                                }
                                 if let Some(resp) = event.get("response") {
                                     response_used_reasoning = resp.get("model").and_then(Value::as_str)
                                         .is_some_and(crate::models::model_supports_reasoning);
@@ -856,18 +902,28 @@ impl DeepSeekClient {
                     || response_used_reasoning || reasoning_items > 0;
                 // Stored assistant messages put thinking before all calls.
                 // A response with multiple reasoning groups cannot be replayed
-                // in its original order. Assistant message items also lose their
-                // identity and content-part boundaries in that representation.
+                // in its original order.
                 if !done
                     || !verified_tool_response
                     || saw_unopened_tool_call
                     || current_block_index.is_some()
                     || !tool_order_is_replayable
-                    || saw_text_item
                     || (requires_reasoning && (reasoning_items != 1 || verified_reasoning_items != 1))
                 {
                     yield Err(tool_continuation_unverified());
                     return;
+                }
+                if saw_text_item {
+                    let Some((index, state)) = mixed_replay_state else {
+                        yield Err(tool_continuation_unverified());
+                        return;
+                    };
+                    // Complete the existing opaque block before any buffered
+                    // native tool events can reach the dispatcher.
+                    yield Ok(StreamEvent::ContentBlockDelta {
+                        index,
+                        delta: Delta::ReasoningStateDelta { state },
+                    });
                 }
                 for event in buffered_tool_events {
                     yield Ok(event);
@@ -1145,6 +1201,137 @@ fn completed_item_fingerprint(item: &Value) -> String {
     crate::hashing::sha256_hex(canonical.to_string())
 }
 
+fn mixed_output_matches_text(output: &[Value], text: &str) -> bool {
+    let [reasoning, message, tools @ ..] = output else {
+        return false;
+    };
+    if reasoning["type"] != "reasoning"
+        || !only_item_fields(
+            reasoning,
+            &[
+                "type",
+                "id",
+                "encrypted_content",
+                "summary",
+                "content",
+                "status",
+            ],
+        )
+        || !completed_item_status(reasoning)
+        || !reasoning["summary"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .all(|part| is_reasoning_text_part(part, "summary_text"))
+        })
+        || !reasoning.get("content").is_none_or(|value| {
+            value.is_null()
+                || value.as_array().is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .all(|part| is_reasoning_text_part(part, "reasoning_text"))
+                })
+        })
+        || message["type"] != "message"
+        || message["role"] != "assistant"
+        || !only_item_fields(
+            message,
+            &["type", "id", "role", "content", "phase", "status"],
+        )
+        || !completed_item_status(message)
+        || !message.get("phase").is_none_or(|phase| {
+            phase.is_null() || matches!(phase.as_str(), Some("commentary" | "final_answer"))
+        })
+        || tools.is_empty()
+        || tools.iter().any(|tool| {
+            tool["type"] != "function_call"
+                || !only_item_fields(
+                    tool,
+                    &["type", "id", "call_id", "name", "arguments", "status"],
+                )
+        })
+        || text.trim().is_empty()
+    {
+        return false;
+    }
+    message["content"].as_array().is_some_and(|parts| {
+        parts.iter().try_fold(text, |rest, part| {
+            if part["type"] != "output_text"
+                || !only_item_fields(part, &["type", "text", "annotations", "logprobs"])
+                || ["annotations", "logprobs"].into_iter().any(|field| {
+                    part.get(field)
+                        .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+                })
+            {
+                return None;
+            }
+            rest.strip_prefix(part["text"].as_str()?)
+        }) == Some("")
+    })
+}
+
+fn only_item_fields(item: &Value, allowed: &[&str]) -> bool {
+    item.as_object()
+        .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn completed_item_status(item: &Value) -> bool {
+    item.get("status")
+        .is_none_or(|status| status == "completed")
+}
+
+fn is_reasoning_text_part(part: &Value, kind: &str) -> bool {
+    part["type"] == kind && part["text"].is_string() && only_item_fields(part, &["type", "text"])
+}
+
+fn replay_mixed_output(
+    content: &[ContentBlock],
+    scope: &ReplayScope,
+    provider: &str,
+    model: &str,
+) -> Option<(Vec<Value>, usize)> {
+    let [
+        ContentBlock::Thinking {
+            state: Some(state),
+            redacted_data: None,
+            ..
+        },
+        ContentBlock::Text { text, .. },
+        tools @ ..,
+    ] = content
+    else {
+        return None;
+    };
+    if state.provider != provider || state.api != "openai-responses" || state.model != model {
+        return None;
+    }
+    let (output, output_bytes) = scope.verified_mixed_output(state)?;
+    if !mixed_output_matches_text(&output, text)
+        || output[0]["id"].as_str() != state.id.as_deref()
+        || output[0]["encrypted_content"].as_str() != Some(&state.encrypted_content)
+        || output.len() - 2 != tools.len()
+    {
+        return None;
+    }
+    for (item, tool) in output[2..].iter().zip(tools) {
+        let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = tool
+        else {
+            return None;
+        };
+        let (call_id, item_id) = parse_tool_use_id(id);
+        let arguments: Value = serde_json::from_str(item["arguments"].as_str()?).ok()?;
+        if item["call_id"].as_str() != Some(&call_id)
+            || item["id"].as_str() != Some(&item_id)
+            || item["name"].as_str() != Some(&to_api_tool_name(name))
+            || arguments != *input
+        {
+            return None;
+        }
+    }
+    Some((output, output_bytes))
+}
+
 fn tool_continuation_unverified() -> anyhow::Error {
     ErrorEnvelope::new(
         ErrorCategory::Tool,
@@ -1173,12 +1360,30 @@ fn tool_continuation_unverified() -> anyhow::Error {
 /// or by a build that did not capture it), its whole tool chain — reasoning,
 /// function calls, and their outputs — is dropped instead of shipping a
 /// request the API rejects outright.
+#[cfg(test)]
 pub(super) fn convert_messages_to_responses_input(
     request: &MessageRequest,
     provider: ApiProvider,
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
 ) -> Vec<Value> {
+    scoped_responses_input(
+        request,
+        provider,
+        reasoning_provider_tag,
+        reasoning_endpoint_fingerprint,
+        None,
+    )
+    .0
+}
+
+fn scoped_responses_input(
+    request: &MessageRequest,
+    provider: ApiProvider,
+    reasoning_provider_tag: &str,
+    reasoning_endpoint_fingerprint: &str,
+    scope: Option<&ReplayScope>,
+) -> (Vec<Value>, usize) {
     let is_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN);
     // Replay rides the same predicate that sends the `include`: a provider
     // whose body omits `include: ["reasoning.encrypted_content"]` (DeepSeek's
@@ -1192,6 +1397,7 @@ pub(super) fn convert_messages_to_responses_input(
     let mut items = Vec::new();
     let mut orphaned_tool_ids: HashSet<String> = HashSet::new();
     let mut dropped_chains: usize = 0;
+    let mut extra_mixed_replay_tokens = 0usize;
 
     for msg in &request.messages {
         // Channel selection lives in the shared placement table; this adapter
@@ -1270,6 +1476,24 @@ pub(super) fn convert_messages_to_responses_input(
             }
             RolePlacement::Assistant | RolePlacement::InterruptedAssistant => {
                 orphaned_tool_ids.clear();
+                if replays_encrypted_reasoning
+                    && placement == RolePlacement::Assistant
+                    && let Some(scope) = scope
+                    && let Some((output, output_bytes)) = replay_mixed_output(
+                        &msg.content,
+                        scope,
+                        reasoning_provider_tag,
+                        &request.model,
+                    )
+                {
+                    let additional = output_bytes
+                        .div_ceil(4)
+                        .saturating_sub(crate::compaction::estimate_tokens_for_message(msg, true));
+                    extra_mixed_replay_tokens =
+                        extra_mixed_replay_tokens.saturating_add(additional);
+                    items.extend(output);
+                    continue;
+                }
                 // Tool calls whose producing reasoning is not replayable on
                 // this route would ship as orphaned `function_call` items —
                 // an automatic 400 on reasoning models. Drop the whole chain
@@ -1512,7 +1736,7 @@ pub(super) fn convert_messages_to_responses_input(
         items = paired;
     }
 
-    items
+    (items, extra_mixed_replay_tokens)
 }
 
 /// Convert a CodeWhale tool definition to a Responses API function tool.

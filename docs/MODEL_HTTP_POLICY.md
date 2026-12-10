@@ -79,11 +79,15 @@ directly and overrides any redirect configuration the policy applies through
 On routes that include encrypted reasoning, CodeWhale waits for the complete
 native tool output before dispatch. It rejects a tool batch when the required
 reasoning cannot be verified or when its layout cannot be preserved on the next
-request. A batch that mixes an assistant message item with tool calls cannot
-be replayed by the current transcript format and its tools are refused. Saved
-mixed batches contribute their visible text to the next request, with the
-unreplayable tool chain omitted. Without a replay scope, this route refuses
-native tools before dispatch, including after a redirect, and reports that
+request. A completed batch with one verified encrypted reasoning item, one
+nonempty assistant text item, and subsequent native calls can replay in its
+original order. Rich text annotations and token log probabilities are outside
+this tool replay contract and cause refusal before dispatch. The stored proof
+preserves the assistant item ID, phase and
+content parts. Replay also checks that the saved text and calls still match
+that output. Saved mixed batches without a matching proof contribute their
+visible text, with the unreplayable tool chain omitted. Without a replay scope,
+this route refuses native tools before dispatch, including after a redirect, and reports that
 the replay scope is missing. Hosts can check the effective endpoint and the
 policy's `responses_replay_scope` implementation. The runtime
 does not execute text tool markers or inline REPL blocks on these routes. Plain

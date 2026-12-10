@@ -2116,12 +2116,13 @@ impl Engine {
             }
 
             let estimated_input = self.estimated_input_tokens();
-            if let Some(budget) = route_context_budget_for_route(
+            let route_budget = route_context_budget_for_route(
                 self.api_provider,
                 &self.session.model,
                 self.active_route_limits,
                 estimated_input,
-            ) {
+            );
+            if let Some(budget) = route_budget {
                 let input_budget =
                     usize::try_from(budget.input_budget_ceiling).unwrap_or(usize::MAX);
                 let triggered = estimated_input > input_budget;
@@ -2469,6 +2470,50 @@ impl Engine {
                     Ok::<_, anyhow::Error>((call, identity))
                 } => result,
             };
+            // Mixed Responses items are counted only if the exact outbound
+            // adapter verified and included them. The generic history estimate
+            // stays usable after switching credentials or protocols.
+            if let Ok((call, _)) = &preparation
+                && call.extra_mixed_replay_tokens > 0
+                && let Some(budget) = route_budget
+            {
+                let extra_replay_tokens = call.extra_mixed_replay_tokens;
+                let input_budget =
+                    usize::try_from(budget.input_budget_ceiling).unwrap_or(usize::MAX);
+                let with_replay = self
+                    .estimated_input_tokens()
+                    .saturating_add(extra_replay_tokens);
+                if with_replay > input_budget {
+                    if estimated_input <= input_budget
+                        && context_recovery_attempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
+                    {
+                        let revision = self.session.messages_revision;
+                        context_recovery_attempts = context_recovery_attempts.saturating_add(1);
+                        self.recover_context_overflow(
+                            client.as_ref(),
+                            "verified Responses replay exceeds input budget",
+                        )
+                        .await;
+                        if self.cancel_token.is_cancelled() {
+                            self.settle_steers_on_interrupt().await;
+                            return (TurnOutcomeStatus::Interrupted, None);
+                        }
+                        if self.session.messages_revision != revision {
+                            continue;
+                        }
+                    }
+                    let message = format!(
+                        "Context exceeds the model limit (~{with_replay} tokens including Responses replay, ~{input_budget} budget). Please run /compact or /clear."
+                    );
+                    let _ = self
+                        .tx_event
+                        .send(Event::error(ErrorEnvelope::context_overflow(
+                            message.clone(),
+                        )))
+                        .await;
+                    return TurnFailure::runtime(message).finish(turn);
+                }
+            }
             let prepared_stream = preparation.as_ref().ok().map(|(call, _)| call.clone());
             let operation_id = match preparation.as_ref().ok() {
                 Some((_, identity)) => {
@@ -6142,6 +6187,7 @@ impl Engine {
         // original order, so finished blocks are parked here in arrival order
         // instead of being overwritten by the next block's deltas.
         let mut completed_thinking: Vec<ContentBlock> = Vec::new();
+        let mut closed_opaque_reasoning = None;
         let mut tool_uses: Vec<ToolUseState> = Vec::new();
         // Mint ownership the outgoing Moonshot request advertised (arrives
         // as a pre-stream receipt on the same seam as the projection
@@ -6726,7 +6772,26 @@ impl Engine {
                         }
                     }
                     Delta::ReasoningStateDelta { state } => {
-                        current_thinking_state = Some(state);
+                        if let Some((closed_index, position)) = closed_opaque_reasoning
+                            && closed_index == index
+                        {
+                            if let Some(ContentBlock::Thinking {
+                                state: Some(previous),
+                                ..
+                            }) = completed_thinking.get_mut(position)
+                                && previous.provider == state.provider
+                                && previous.api == state.api
+                                && previous.model == state.model
+                                && previous.id == state.id
+                                && previous.encrypted_content == state.encrypted_content
+                            {
+                                // Responses seals the mixed output at the
+                                // response terminal, after this block closed.
+                                *previous = state;
+                            }
+                        } else {
+                            current_thinking_state = Some(state);
+                        }
                     }
                     Delta::ReasoningDetailsDelta { details } => {
                         // Each decoder event carries the complete
@@ -6809,6 +6874,9 @@ impl Engine {
                             // a following thinking block cannot overwrite it
                             // (adaptive/interleaved thinking emits several per
                             // turn; Anthropic replays the whole sequence).
+                            if current_thinking_state.is_some() {
+                                closed_opaque_reasoning = Some((index, completed_thinking.len()));
+                            }
                             flush_thinking_block(
                                 &mut current_thinking,
                                 &mut current_thinking_signature,

@@ -3388,6 +3388,247 @@ async fn responses_refuses_tool_turn_with_an_empty_message_item() {
     );
 }
 
+#[tokio::test]
+async fn responses_replays_verified_mixed_message_after_session_reload() {
+    use crate::core::model_client::ModelClient;
+    use futures_util::TryStreamExt;
+
+    let server = MockServer::start().await;
+    let reasoning = json!({
+        "id": "rs_fixture", "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "s".repeat(136 * 1024)}],
+        "encrypted_content": "fixture_reasoning",
+    });
+    let preamble = json!({
+        "id": "msg_fixture", "type": "message", "role": "assistant", "phase": "commentary",
+        "content": [
+            {"type": "output_text", "text": "Checking ", "annotations": []},
+            {"type": "output_text", "text": "the request.", "annotations": []},
+        ],
+    });
+    let tool = json!({
+        "id": "fc_fixture", "type": "function_call", "call_id": "call_fixture",
+        "name": "fixture_tool", "status": "completed", "arguments": "{\"value\":42}",
+    });
+    let events = [
+        json!({"type": "response.output_item.added", "item": {"type": "reasoning", "id": "rs_fixture"}}),
+        json!({"type": "response.output_item.done", "item": reasoning}),
+        json!({"type": "response.output_item.added", "item": {"type": "message", "id": "msg_fixture", "role": "assistant"}}),
+        json!({"type": "response.output_text.delta", "delta": "Checking "}),
+        json!({"type": "response.output_text.delta", "delta": "the request."}),
+        json!({"type": "response.output_item.done", "item": preamble}),
+        json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "fixture_tool"}}),
+        json!({"type": "response.output_item.done", "item": tool}),
+        json!({"type": "response.completed", "response": {"status": "completed", "output": [reasoning, preamble, tool]}}),
+    ];
+    let sse = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "mixed_message_replay",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.5".to_owned();
+    let first = client
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap();
+    let response = client.handle_responses_message(&first).await.unwrap();
+    let saved = Message {
+        role: Role::Assistant,
+        content: response.content,
+    };
+    assert!(saved.content.iter().any(|item| matches!(item,
+        ContentBlock::Text { text, .. } if text == "Checking the request."
+    )));
+    let reloaded: Message = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    let raw_output = serde_json::to_vec(&[&reasoning, &preamble, &tool]).unwrap();
+    let ordinary_tokens = crate::compaction::estimate_tokens_for_message(&reloaded, true);
+    assert!(ordinary_tokens < 100);
+    let receipt: Message = serde_json::from_value(json!({
+        "role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_fixture|fc_fixture", "content": "done"},
+        ],
+    }))
+    .unwrap();
+    request.messages.extend([reloaded, receipt]);
+
+    let rebuilt = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let second = rebuilt
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap();
+    assert_eq!(
+        second.extra_mixed_replay_tokens,
+        raw_output.len().div_ceil(4) - ordinary_tokens
+    );
+    assert!(second.extra_mixed_replay_tokens > 32 * 1024);
+    assert_eq!(second.body["store"], false);
+    let input = second.body["input"].as_array().unwrap();
+    let replay = &input[input.len() - 4..];
+    assert_eq!(replay[0], reasoning);
+    assert_eq!(replay[1], preamble);
+    assert_eq!(replay[2], tool);
+    assert_eq!(
+        replay[3],
+        json!({"type": "function_call_output", "call_id": "call_fixture", "output": "done"})
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(wiremock::matchers::body_json(second.body.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let prepared_stream = rebuilt.prepare_stream_call(request.clone()).unwrap();
+    assert_eq!(
+        prepared_stream.extra_mixed_replay_tokens,
+        second.extra_mixed_replay_tokens
+    );
+    let mut idempotent = rebuilt.clone();
+    idempotent.request_idempotency_header =
+        Some(reqwest::header::HeaderName::from_static("idempotency-key"));
+    let cross_policy_call = idempotent
+        .create_prepared_message_stream_for_operation(prepared_stream.clone(), uuid::Uuid::new_v4())
+        .await;
+    assert!(matches!(cross_policy_call, Err(error) if error.to_string().contains("another route")));
+    let idempotent_call = idempotent.prepare_stream_call(request.clone()).unwrap();
+    idempotent.request_idempotency_header =
+        Some(reqwest::header::HeaderName::from_static("x-operation-key"));
+    let cross_header_call = idempotent
+        .create_prepared_message_stream_for_operation(idempotent_call, uuid::Uuid::new_v4())
+        .await;
+    assert!(matches!(cross_header_call, Err(error) if error.to_string().contains("another route")));
+    rebuilt
+        .create_prepared_message_stream_for_operation(prepared_stream, uuid::Uuid::new_v4())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let alternate_config = crate::test_support::custom_named_table_config(
+        "mixed_message_replay",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "different-fixture-key",
+        "gpt-5.5",
+    );
+    let alternate_route = crate::route_runtime::resolve_runtime_route(
+        &alternate_config,
+        ApiProvider::Custom,
+        Some("gpt-5.5"),
+    )
+    .unwrap();
+    let alternate =
+        DeepSeekClient::from_candidate(&alternate_route.config, &alternate_route.candidate)
+            .unwrap();
+    let wrong_scope = alternate
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap();
+    assert_eq!(
+        alternate
+            .prepare_stream_call(request.clone())
+            .unwrap()
+            .extra_mixed_replay_tokens,
+        0
+    );
+    let assistant = &mut request.messages[1];
+    let ContentBlock::Text { text, .. } = &mut assistant.content[1] else {
+        panic!("expected the persisted preamble");
+    };
+    text.push_str(" Edited.");
+    let edited = rebuilt.prepare_outbound_request(request, true).unwrap();
+    for (rejected, text) in [
+        (wrong_scope, "Checking the request."),
+        (edited, "Checking the request. Edited."),
+    ] {
+        assert_eq!(rejected.extra_mixed_replay_tokens, 0);
+        let input = rejected.body["input"].as_array().unwrap();
+        assert!(input.iter().all(|item| !matches!(
+            item["type"].as_str(),
+            Some("reasoning" | "function_call" | "function_call_output")
+        )));
+        assert_eq!(input.last().unwrap()["content"][0]["text"], text);
+    }
+
+    for (item_type, index, field, value) in [
+        ("message", 1usize, "/phase", json!(false)),
+        ("message", 1, "/content/0/annotations", json!([false])),
+        ("reasoning", 0, "/summary/0/text", json!(false)),
+    ] {
+        server.verify().await;
+        server.reset().await;
+        let mut malformed = events.clone();
+        for event in &mut malformed {
+            let item = if event["type"] == "response.output_item.done"
+                && event["item"]["type"] == item_type
+            {
+                &mut event["item"]
+            } else if event["type"] == "response.completed" {
+                &mut event["response"]["output"][index]
+            } else {
+                continue;
+            };
+            *item.pointer_mut(field).unwrap() = value.clone();
+        }
+        let sse = malformed
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut stream = rebuilt.handle_responses_stream(&first).await.unwrap();
+        let mut refusal = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::ContentBlockStart {
+                    content_block: ContentBlockStart::ToolUse { .. },
+                    ..
+                }) => panic!("malformed {item_type}{field} released a native tool"),
+                Err(error) => refusal = error.downcast::<ErrorEnvelope>().ok(),
+                Ok(_) => {}
+            }
+        }
+        assert_eq!(
+            refusal.unwrap().code,
+            "responses_tool_continuation_unverified"
+        );
+    }
+}
+
 /// Both scoped and scope-less reasoning routes must use the verified native
 /// tool path so the engine cannot execute a text-marker fallback.
 #[tokio::test]

@@ -549,6 +549,7 @@ struct PreparedOperationStream {
     auth_disabled: bool,
     path_suffix: Option<String>,
     reasoning_scope_tag: Option<String>,
+    idempotency_header: Option<HeaderName>,
     prepared: PreparedOutboundRequest,
 }
 
@@ -3354,11 +3355,12 @@ impl DeepSeekClient {
                 if let Some(scope) = &self.reasoning_scope {
                     scope.verify_request_items(&mut request);
                 }
-                let body = responses::build_responses_body_for_provider(
+                let (body, extra_mixed_replay_tokens) = responses::build_scoped_responses_body(
                     &request,
                     self.api_provider,
                     &self.reasoning_provider_tag(),
                     self.reasoning_endpoint_fingerprint().unwrap_or_default(),
+                    self.reasoning_scope.as_deref(),
                 );
                 let is_codex = self.api_provider == ApiProvider::OpenaiCodex;
                 let url = if is_codex {
@@ -3388,7 +3390,8 @@ impl DeepSeekClient {
                     requested_effort,
                     None,
                     entrypoint,
-                ))
+                )
+                .with_extra_mixed_replay_tokens(extra_mixed_replay_tokens))
             }
         }
     }
@@ -5349,14 +5352,22 @@ impl LlmClient for DeepSeekClient {
         // native-tool verification, including when the replay scope is absent.
         let requires_native_tool_calls = self.wire_format == WireFormat::Responses
             && responses::responses_route_sends_encrypted_reasoning_include(self.api_provider);
-        if self.request_idempotency_header.is_none() {
+        let may_replay_mixed = requires_native_tool_calls
+            && self.reasoning_scope.is_some()
+            && reasoning_scope::has_mixed_history(&request.messages);
+        if self.request_idempotency_header.is_none() && !may_replay_mixed {
             let mut call = crate::llm_client::PreparedStreamCall::plain(request);
             call.requires_native_tool_calls = requires_native_tool_calls;
             return Ok(call);
         }
         let prepared = self.prepare_outbound_request(request.clone(), true)?;
-        let identity = self.prepared_operation_identity(&prepared)?;
-        let mut call = crate::llm_client::PreparedStreamCall::with_transport(
+        let extra_mixed_replay_tokens = prepared.extra_mixed_replay_tokens;
+        let identity = self
+            .request_idempotency_header
+            .is_some()
+            .then(|| self.prepared_operation_identity(&prepared))
+            .transpose()?;
+        let mut call = crate::llm_client::PreparedStreamCall::with_optional_transport(
             request,
             identity,
             PreparedOperationStream {
@@ -5368,10 +5379,12 @@ impl LlmClient for DeepSeekClient {
                     .reasoning_scope
                     .as_ref()
                     .map(|scope| scope.tag().to_owned()),
+                idempotency_header: self.request_idempotency_header.clone(),
                 prepared,
             },
         );
         call.requires_native_tool_calls = requires_native_tool_calls;
+        call.extra_mixed_replay_tokens = extra_mixed_replay_tokens;
         Ok(call)
     }
 
@@ -5380,27 +5393,26 @@ impl LlmClient for DeepSeekClient {
         call: crate::llm_client::PreparedStreamCall,
         operation_id: uuid::Uuid,
     ) -> Result<crate::llm_client::StreamEventBox> {
-        let payload = if self.request_idempotency_header.is_none() {
-            anyhow::ensure!(
-                call.operation_identity.is_none(),
-                "Prepared operation belongs to another route"
-            );
-            None
-        } else {
-            let payload = call
-                .transport::<PreparedOperationStream>()
-                .context("Missing prepared operation transport")?;
+        let payload = call.transport::<PreparedOperationStream>();
+        anyhow::ensure!(
+            call.operation_identity.is_some() == self.request_idempotency_header.is_some(),
+            "Prepared operation belongs to another route"
+        );
+        if self.request_idempotency_header.is_some() {
+            anyhow::ensure!(payload.is_some(), "Missing prepared operation transport");
+        }
+        if let Some(payload) = payload {
             anyhow::ensure!(
                 payload.route_identity == self.operation_route_identity
                     && payload.wire_format == self.wire_format
                     && payload.auth_disabled == self.auth_disabled
                     && payload.path_suffix == self.path_suffix
+                    && payload.idempotency_header == self.request_idempotency_header
                     && payload.reasoning_scope_tag.as_deref()
                         == self.reasoning_scope.as_ref().map(|scope| scope.tag()),
                 "Prepared operation belongs to another route"
             );
-            Some(payload)
-        };
+        }
         let client = self.for_operation(operation_id);
         let inference = client.acquire_remote_control_inference_permit().await;
         let permit = client.acquire_provider_request_permit().await;
@@ -6237,6 +6249,7 @@ mod prepared;
 mod provider_native_search;
 mod reasoning_scope;
 mod responses;
+pub(crate) use reasoning_scope::omit_mixed_responses_proof;
 mod role_placement;
 mod stream_entry;
 #[cfg(test)]

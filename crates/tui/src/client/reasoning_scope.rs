@@ -8,10 +8,43 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::header::HeaderMap;
 use ring::{hmac, rand::SecureRandom};
 
-use crate::models::{ContentBlock, MessageRequest, OpaqueReasoningState};
+use crate::models::{ContentBlock, Message, MessageRequest, OpaqueReasoningState};
 
 const KEY_BYTES: usize = 32;
 const KEY_FILE: &str = "responses-replay-key";
+const MIXED_PROOF_PREFIX: &str = "mixed-v1:";
+pub(super) const MAX_MIXED_REPLAY_BYTES: usize = 1024 * 1024;
+
+fn mixed_proof_parts(proof: &str) -> Option<(&str, &str)> {
+    let (tag, output) = proof.strip_prefix(MIXED_PROOF_PREFIX)?.split_once(':')?;
+    (tag.len() == 43 && output.len() <= (MAX_MIXED_REPLAY_BYTES * 4).div_ceil(3))
+        .then_some((tag, output))
+}
+
+fn has_mixed_proof(state: &OpaqueReasoningState) -> bool {
+    state
+        .endpoint
+        .as_deref()
+        .is_some_and(|proof| proof.starts_with(MIXED_PROOF_PREFIX))
+}
+
+pub(crate) fn omit_mixed_responses_proof(state: &mut OpaqueReasoningState) {
+    if has_mixed_proof(state) {
+        state.endpoint = None;
+    }
+}
+
+pub(super) fn has_mixed_history(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|block| match block {
+            ContentBlock::Thinking {
+                state: Some(state), ..
+            } => has_mixed_proof(state),
+            _ => false,
+        })
+}
 
 pub(super) fn has_authenticated_transport(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url) else {
@@ -86,6 +119,47 @@ impl ReplayScope {
         hmac::verify(&self.key, &bytes, &tag).is_ok()
     }
 
+    fn mixed_identity(&self, state: &OpaqueReasoningState, output: &[u8]) -> Option<Vec<u8>> {
+        let item = self.item_identity(state).ok()?;
+        let mut message = b"responses-mixed-output-v1\0".to_vec();
+        message.extend_from_slice(&item);
+        message.push(0);
+        message.extend_from_slice(output);
+        Some(message)
+    }
+
+    pub(super) fn sign_mixed_output(
+        &self,
+        state: &OpaqueReasoningState,
+        output: &[serde_json::Value],
+    ) -> Option<String> {
+        let mut counter = crate::utils::CountingWriter::new();
+        serde_json::to_writer(&mut counter, output).ok()?;
+        if counter.count() > MAX_MIXED_REPLAY_BYTES {
+            return None;
+        }
+        let mut encoded = Vec::with_capacity(counter.count());
+        serde_json::to_writer(&mut encoded, output).ok()?;
+        let bytes = self.mixed_identity(state, &encoded)?;
+        let tag = hmac::sign(&self.key, &bytes);
+        Some(format!(
+            "{MIXED_PROOF_PREFIX}{}:{}",
+            URL_SAFE_NO_PAD.encode(tag.as_ref()),
+            URL_SAFE_NO_PAD.encode(encoded)
+        ))
+    }
+
+    pub(super) fn verified_mixed_output(
+        &self,
+        state: &OpaqueReasoningState,
+    ) -> Option<(Vec<serde_json::Value>, usize)> {
+        let (tag, output) = mixed_proof_parts(state.endpoint.as_deref()?)?;
+        let output = URL_SAFE_NO_PAD.decode(output).ok()?;
+        let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
+        hmac::verify(&self.key, &self.mixed_identity(state, &output)?, &tag).ok()?;
+        Some((serde_json::from_slice(&output).ok()?, output.len()))
+    }
+
     pub(super) fn verify_request_items(&self, request: &mut MessageRequest) {
         for message in &mut request.messages {
             for block in &mut message.content {
@@ -93,9 +167,12 @@ impl ReplayScope {
                     state: Some(state), ..
                 } = block
                 {
-                    // The adapter receives only an in-memory route marker.
-                    // A serialized marker alone is never accepted as proof.
-                    state.endpoint = self.verifies_item(state).then(|| self.tag.clone());
+                    // The mixed-output proof is verified together with its
+                    // persisted assistant message by the Responses encoder.
+                    // Ordinary items retain the existing in-memory marker.
+                    if !has_mixed_proof(state) {
+                        state.endpoint = self.verifies_item(state).then(|| self.tag.clone());
+                    }
                 }
             }
         }
@@ -269,6 +346,17 @@ mod tests {
         };
         captured.endpoint = scope.sign_item(&captured);
         assert!(scope.verifies_item(&captured));
+        let mut mixed = captured.clone();
+        let mut output = [serde_json::json!({"type": "message", "phase": "commentary"})];
+        mixed.endpoint = scope.sign_mixed_output(&mixed, &output);
+        assert_eq!(scope.verified_mixed_output(&mixed).unwrap().0, output);
+        let (tag, _) = mixed_proof_parts(mixed.endpoint.as_deref().unwrap()).unwrap();
+        output[0]["phase"] = serde_json::json!("final_answer");
+        mixed.endpoint = Some(format!(
+            "{MIXED_PROOF_PREFIX}{tag}:{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&output).unwrap())
+        ));
+        assert!(scope.verified_mixed_output(&mixed).is_none());
         assert!(
             !ReplayScope {
                 tag: "other-route".to_owned(),

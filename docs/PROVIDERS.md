@@ -289,10 +289,12 @@ when preparing a request that omits tool chains. Run `codewhale doctor` to find
 the runtime log directory.
 On Responses routes that request encrypted reasoning, native tools require a
 replay scope and any required reasoning must verify before dispatch. Plain text
-replies can still complete. The session stores an individual keyed proof for
-each captured item. See [Model HTTP policy](MODEL_HTTP_POLICY.md) for the local
-replay trust boundary.
-The proof contains no credentials, raw headers, or query values. The
+replies can still complete. The session stores a keyed proof for each captured
+reasoning item. For supported mixed batches, the proof also carries the
+original provider output so the assistant message and native calls can replay
+in order. Public `/share` transcripts omit the mixed replay payload. See
+[Model HTTP policy](MODEL_HTTP_POLICY.md) for the local replay trust boundary.
+The scope binding does not store request credentials, raw headers, or query values. The
 `responses-replay-key` file in the CodeWhale home is private to the local
 account. If the key cannot be read, or a session is restored without that
 key, its conversation remains readable and its opaque items cannot replay.
