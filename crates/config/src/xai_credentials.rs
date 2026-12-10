@@ -953,13 +953,17 @@ fn open_owned_credentials_directory(directory: &Path) -> Result<XaiOAuthCredenti
         !handles.is_empty(),
         "Codewhale credentials directory cannot be a volume root"
     );
-    let final_directory = open_windows_owner_security_directory(directory, |access| {
-        fs::OpenOptions::new()
-            .access_mode(access)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(directory)
-    })?;
+    let final_directory = open_windows_owner_security_directory(
+        directory,
+        |access| {
+            fs::OpenOptions::new()
+                .access_mode(access)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(directory)
+        },
+        || std::thread::sleep(std::time::Duration::from_secs(2)),
+    )?;
     handles.push(final_directory);
     Ok(XaiOAuthCredentialStore {
         directory: directory.to_path_buf(),
@@ -1378,6 +1382,7 @@ fn normalize_windows_path_for_comparison(path: &Path) -> Result<String> {
 fn open_windows_owner_security_directory(
     directory: &Path,
     open: impl Fn(u32) -> std::io::Result<File>,
+    wait_before_retry: impl Fn(),
 ) -> Result<File> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, WRITE_DAC, WRITE_OWNER};
@@ -1389,22 +1394,35 @@ fn open_windows_owner_security_directory(
         )
     };
     let access = FILE_GENERIC_READ | WRITE_DAC;
-    let (handle, set_owner) = match open(access | WRITE_OWNER) {
-        Ok(handle) => (handle, true),
-        // Owners can have WRITE_DAC without WRITE_OWNER. Keep ownership intact
-        // on this path and verify it on the same handle before securing the DACL.
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            (
-                open(access).with_context(|| {
-                    format!(
-                        "reopening Codewhale credentials directory without WRITE_OWNER after {error}: {}",
-                        crate::quote_os_path(directory)
-                    )
-                })?,
-                false,
-            )
+    let mut retries = 4;
+    let (handle, set_owner) = loop {
+        match open(access | WRITE_OWNER) {
+            Ok(handle) => break (handle, true),
+            // Owners can have WRITE_DAC without WRITE_OWNER. Try that path
+            // before waiting, then verify the owner before securing the DACL.
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                match open(access) {
+                    Ok(handle) => break (handle, false),
+                    Err(reopen_error)
+                        if retries > 0
+                            && reopen_error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) =>
+                    {
+                        // Both opens can be denied transiently during an AV scan.
+                        retries -= 1;
+                        wait_before_retry();
+                    }
+                    Err(reopen_error) => {
+                        return Err(reopen_error).with_context(|| {
+                            format!(
+                                "reopening Codewhale credentials directory without WRITE_OWNER after {error}: {}",
+                                crate::quote_os_path(directory)
+                            )
+                        });
+                    }
+                }
+            }
+            Err(error) => return Err(error).with_context(open_context),
         }
-        Err(error) => return Err(error).with_context(open_context),
     };
     validate_windows_handle_path(&handle, directory, true)?;
     secure_windows_owner_only_handle(&handle, true, set_owner).with_context(|| {
@@ -2114,12 +2132,16 @@ mod tests {
         use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
         let attempts = Cell::new(0);
-        let error = open_windows_owner_security_directory(Path::new("credentials"), |_| {
-            attempts.set(attempts.get() + 1);
-            Err(std::io::Error::from_raw_os_error(
-                ERROR_SHARING_VIOLATION as i32,
-            ))
-        })
+        let error = open_windows_owner_security_directory(
+            Path::new("credentials"),
+            |_| {
+                attempts.set(attempts.get() + 1);
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_SHARING_VIOLATION as i32,
+                ))
+            },
+            || panic!("sharing violation should not wait"),
+        )
         .expect_err("a sharing violation is not a privilege error");
         assert_eq!(attempts.get(), 1);
         assert_eq!(
@@ -2128,6 +2150,64 @@ mod tests {
                 .and_then(std::io::Error::raw_os_error),
             Some(ERROR_SHARING_VIOLATION as i32),
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_retries_transient_directory_open_and_bounds_denial() {
+        use std::cell::{Cell, RefCell};
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
+        };
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let directory = root.path().canonicalize().unwrap().join("credentials");
+        let store = open_owned_credentials_directory(&directory).expect("create owned directory");
+        let narrow = FILE_GENERIC_READ | WRITE_DAC;
+        let strong = narrow | WRITE_OWNER;
+        for allowed_on_retry in [true, false] {
+            let attempts = RefCell::new(Vec::new());
+            let waits = Cell::new(0);
+            let result = open_windows_owner_security_directory(
+                &directory,
+                |access| {
+                    attempts.borrow_mut().push(access);
+                    if allowed_on_retry && waits.get() == 1 {
+                        fs::OpenOptions::new()
+                            .access_mode(access)
+                            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(&directory)
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(
+                            ERROR_ACCESS_DENIED as i32,
+                        ))
+                    }
+                },
+                || waits.set(waits.get() + 1),
+            );
+            if allowed_on_retry {
+                verify_windows_owner_only_handle(&result.expect("strong open recovers"))
+                    .expect("recovered directory remains secure");
+                assert_eq!(attempts.into_inner(), [strong, narrow, strong]);
+                assert_eq!(waits.get(), 1);
+            } else {
+                let error = result.expect_err("permanent denial stops");
+                assert_eq!(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error),
+                    Some(ERROR_ACCESS_DENIED as i32),
+                );
+                assert_eq!(attempts.into_inner(), [strong, narrow].repeat(5));
+                assert_eq!(waits.get(), 4);
+            }
+        }
+        verify_windows_owner_only_handle(store._component_handles.last().unwrap())
+            .expect("denied retries do not alter the protected directory");
     }
 
     #[cfg(windows)]
