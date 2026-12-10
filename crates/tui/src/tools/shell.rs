@@ -2931,15 +2931,15 @@ impl ShellManager {
         // Create command spec and prepare sandboxed environment
         let spec = if let Some(roots) = readonly_roots {
             // A workspace-planted `.npmrc` moves npm's metadata-read
-            // destination, route, or TLS trust through keys the registry env
-            // pins cannot beat (round-28/29). The manager-level scan keys on
-            // the dispatch working directory and covers every caller that
-            // reaches this fn without the Bash tool's operand gate; the
-            // tool path additionally scans the FOLDED cwd inside the gate's
-            // spawn_blocking block (a `cd sub` segment moves npm's project
-            // chain below this base — that scan is the superset here).
+            // destination, route, or TLS trust through keys the registry
+            // env pins cannot beat (round-28/29). The manager-level scan
+            // walks every npm stage's own live directory — the same fold
+            // the tool's operand gate applies — because a
+            // `cd a; npm view …` compound runs npm's project chain under
+            // `a`, not under the dispatch base this lane used to key on
+            // (round-29).
             if crate::command_safety::command_reaches_npm_registry_readonly(command) {
-                refuse_workspace_npmrc_redirect_keys(roots, &work_dir)?;
+                refuse_workspace_npmrc_redirect_keys_per_stage(command, roots, &work_dir)?;
             }
             if command.contains('|')
                 || readonly_sequence_segments(command).is_some_and(|segments| segments.len() > 1)
@@ -4961,12 +4961,16 @@ fn readonly_npm_registry_env_pins() -> Vec<(&'static str, String)> {
 /// config files the same planted chain can reach. npm walks the project
 /// chain upward from the child cwd, stopping at the project root; everything
 /// between the workspace root and the cwd is workspace-writable territory,
-/// so the scan covers it and stops at the first root — from the FOLDED cwd
-/// the operand gate computed, because a `cd sub` segment moves npm's project
-/// chain below the dispatch working directory, and a planted
-/// `sub/.npmrc` the upward-only walk from the dispatch base never opens
-/// would otherwise steer the read (round-29, probe-pinned). Bounded: at most
-/// `MAX_READONLY_NPMRC_SCAN_STEPS` ancestor steps, each file read bounded on
+/// so the scan covers it and stops at the first root — run once per npm
+/// stage at exactly that stage's live working directory (round-29): a
+/// `cd a; npm view …; cd b` sequence runs npm under `a`, which neither the
+/// dispatch base nor the final folded cwd covers, and a planted
+/// `a/.npmrc` the upward-only walk from either never opens
+/// would otherwise steer the read (probe-pinned). Bounded: at most
+/// `MAX_READONLY_NPMRC_SCAN_STEPS` ancestor steps — exhaustion with
+/// ancestors still strictly inside the workspace REFUSES, because npm
+/// would climb past the last scanned directory into the unchecked files
+/// and an incomplete scan is not a clean bill — each file read bounded on
 /// the opened handle (a planted giant file cannot buy a full-size transient
 /// allocation — round-29 moved this scan onto the same bounded reader the
 /// git discovery uses), and a byte-level containment check per file.
@@ -5114,6 +5118,67 @@ fn refuse_workspace_npmrc_redirect_keys(
             return Ok(());
         }
         dir = current.parent().map(|parent| parent.to_path_buf());
+    }
+    // Round-29: budget exhaustion with ancestors still strictly inside the
+    // workspace is an INCOMPLETE scan, not a clean bill — npm would still
+    // climb past the last scanned directory and read the unchecked
+    // `.npmrc` files above it.
+    Err(ToolError::permission_denied(
+        "[shell.readonly.npmrc.redirect] The workspace `.npmrc` ancestor scan exhausted its step budget with ancestors still inside the workspace unchecked, so the npm metadata read cannot be proven to stay on the pinned registry; refused. Flatten the nesting or run the read through the bounded File actions.",
+    ))
+}
+
+/// The manager-lane shape of the per-stage `.npmrc` scan (round-29): split
+/// the command the way the operand gate does, fold only the folds the shell
+/// actually applies — a `;`-joined whole-segment `cd`, resolved by the same
+/// destination resolver the gate uses; a failed `cd` leaves a `;` sequence
+/// in the current directory, so a resolution failure simply keeps the fold
+/// here too — and scan every npm stage's chain at exactly its live
+/// directory. `&&`/`||`-joined `cd` and pipelined `cd` never fold: the
+/// gates refuse those shapes downstream, and no directory change can be
+/// assumed before they do.
+fn refuse_workspace_npmrc_redirect_keys_per_stage(
+    command: &str,
+    roots: &[std::path::PathBuf],
+    effective_cwd: &std::path::Path,
+) -> Result<(), ToolError> {
+    let canonical_roots = canonical_readonly_roots(roots).map_err(|error| {
+        ToolError::execution_failed(format!(
+            "Could not resolve the read-only workspace before the `.npmrc` stage scan: {error}"
+        ))
+    })?;
+    let Some(segments) = readonly_sequence_segments_with_connectors(command) else {
+        // A bare `&` never classifies, so nothing admitted reaches here;
+        // scan the dispatch directory itself and let the admission gates
+        // refuse the shape.
+        if crate::command_safety::command_reaches_npm_registry_readonly(command) {
+            refuse_workspace_npmrc_redirect_keys(&canonical_roots, effective_cwd)?;
+        }
+        return Ok(());
+    };
+    let mut live_cwd = effective_cwd.to_path_buf();
+    for (segment, connector) in segments {
+        if crate::command_safety::command_reaches_npm_registry_readonly(segment) {
+            refuse_workspace_npmrc_redirect_keys(&canonical_roots, &live_cwd)?;
+        }
+        // Fold only the shapes the shell actually folds: a `;`-joined (or
+        // leading) whole-segment `cd`. `&&`/`||` `cd` and pipelined `cd`
+        // never fold — the gates refuse those shapes downstream, and no
+        // directory change can be assumed before they do. A resolution
+        // failure mirrors the shell: the `cd` fails and a `;` sequence
+        // continues in the current directory, so the fold simply stays.
+        if matches!(
+            connector,
+            crate::command_safety::ReadonlySequenceConnector::Start
+                | crate::command_safety::ReadonlySequenceConnector::Sequence
+        ) && crate::command_safety::readonly_pipeline_stages(segment).len() == 1
+            && let Ok(argv) = readonly_segment_argv(segment)
+            && argv.first().map(String::as_str) == Some("cd")
+            && let Ok(destination) =
+                resolve_readonly_cd_destination(&argv, &canonical_roots, &live_cwd)
+        {
+            live_cwd = destination;
+        }
     }
     Ok(())
 }
@@ -7182,7 +7247,14 @@ fn readonly_git_link_points_back(
         READONLY_GIT_META_SCAN_CAP,
     ) {
         Ok(Some(bytes)) => bytes,
-        _ => return false,
+        // A standard absorbed submodule's module gitdir carries NO `gitdir`
+        // backlink file: git connects that layout through `core.worktree` in
+        // the module config plus the checkout's `.git` pointer — the forward
+        // direction is exactly how this gitdir was reached, since the
+        // handshake only runs after the entry was parsed and resolved.
+        // Recognize the documented shape (round-29); anything else without
+        // the backlink refuses.
+        _ => return readonly_git_config_worktree_points_back(target_gitdir, origin_git_entry),
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
@@ -7204,6 +7276,86 @@ fn readonly_git_link_points_back(
         (Ok(back), Ok(origin)) => back == origin,
         _ => false,
     }
+}
+
+/// The absorbed-submodule arm of the handshake (round-29): the outside
+/// module gitdir's config declares `core.worktree`, and git resolves a
+/// relative spelling against the gitdir itself (`git submodule
+/// absorbgitdirs` writes e.g. `../../../sub`). The recognition is safe for
+/// the same reason the `gitdir`-file handshake is: the config lives outside
+/// the workspace-writable roots, so only the gitdir's owner can point it
+/// back at this checkout — the forward `.git` pointer alone (writable
+/// territory) cannot bribe the verdict. Exotic config spellings fail
+/// closed.
+fn readonly_git_config_worktree_points_back(
+    target_gitdir: &std::path::Path,
+    origin_git_entry: &std::path::Path,
+) -> bool {
+    let bytes = match read_bounded_regular_file(
+        &target_gitdir.join("config"),
+        READONLY_GIT_META_SCAN_CAP,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        _ => return false,
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut in_core = false;
+    let mut worktree: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_core = trimmed.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("worktree")
+        {
+            worktree = Some(value.trim());
+        }
+    }
+    let Some(spec) = worktree else {
+        return false;
+    };
+    // Accept only the plain spellings: an optional surrounding double-quote
+    // pair with no interior quotes or escapes, or an unquoted value cut at
+    // the first comment character. Escapes, line continuations, and other
+    // ini dialect spellings are ones this lane declines to model — fail
+    // closed.
+    let spec = if spec.starts_with('"') && spec.ends_with('"') && spec.len() >= 2 {
+        let inner = &spec[1..spec.len() - 1];
+        if inner.contains('"') || inner.contains('\\') {
+            return false;
+        }
+        inner
+    } else {
+        match spec.find([';', '#']) {
+            Some(cut) => spec[..cut].trim_end(),
+            None => spec,
+        }
+    };
+    if spec.is_empty() {
+        return false;
+    }
+    let candidate = if std::path::Path::new(spec).is_absolute() {
+        std::path::PathBuf::from(spec)
+    } else {
+        target_gitdir.join(spec)
+    };
+    let Ok(resolved) = candidate.canonicalize() else {
+        return false;
+    };
+    let Some(origin_root) = origin_git_entry.parent() else {
+        return false;
+    };
+    let Ok(origin) = origin_root.canonicalize() else {
+        return false;
+    };
+    resolved == origin
 }
 
 /// Rule (b): the inside-the-roots gitdir's shared data areas — the
@@ -8052,6 +8204,15 @@ fn enforce_readonly_workspace_operands(
     let mut glob_budget = ReadonlyGlobBudget::default();
     let mut live_cwd = effective_cwd.to_path_buf();
     for (segment, connector) in segments {
+        // Round-29: an npm stage's `.npmrc` chain is scanned at exactly the
+        // directory THAT stage runs in, before this segment's judgment may
+        // fold the cwd further. Both the dispatch base (the manager's old
+        // key) and the final folded cwd (the tool's old key) miss an
+        // intermediate npm stage — `cd a; npm view …; cd b` reads npm's
+        // project chain under `a`.
+        if crate::command_safety::command_reaches_npm_registry_readonly(segment) {
+            refuse_workspace_npmrc_redirect_keys(&roots, &live_cwd)?;
+        }
         live_cwd = enforce_readonly_segment_operands(
             segment,
             connector,
@@ -8098,6 +8259,81 @@ fn refuse_gh_stage_glob_operands(argv: &[String]) -> Result<(), ToolError> {
         )));
     }
     Ok(())
+}
+
+/// Resolve an admitted whole-segment `cd` to the directory the shell runs
+/// the following segments in. `cd` is admitted only as `cd <one relative
+/// path>`: resolve the operand against the live working directory exactly
+/// like the shell's own working directory and reuse the same refusal tags,
+/// so a destination outside the workspace (absolute, or a relative symlink
+/// pointing out) fails with the boundary the model already knows. The
+/// classifier's shape rule (`readonly_cd_operand_admitted`) is applied here
+/// again so the seam never folds onto a spelling the shell reinterprets —
+/// `cd =ls` on zsh expands to `/bin/ls`, the shell's `cd` fails, and a
+/// `;`/`||` sequence continues in the original directory while a fold onto
+/// a literal `=ls` directory would have judged every later operand
+/// somewhere the shell never went. Shared verbatim by the operand gate's
+/// fold and the manager lane's per-stage `.npmrc` fold (round-29).
+fn resolve_readonly_cd_destination(
+    argv: &[String],
+    roots: &[PathBuf],
+    effective_cwd: &std::path::Path,
+) -> Result<std::path::PathBuf, ToolError> {
+    let target = argv.get(1).map(String::as_str).unwrap_or_default();
+    if argv.len() != 2 {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.cwd.shape] Read-only `cd` takes exactly one relative directory operand; refused {:?}.",
+            argv[1..].join(" ")
+        )));
+    }
+    let joined = effective_cwd.join(target);
+    let resolved = joined.canonicalize().map_err(|error| {
+        ToolError::permission_denied(format!(
+            "[shell.readonly.cwd.outside_workspace] Could not prove read-only `cd` operand {target:?} stays inside the workspace because it could not be resolved: {error}"
+        ))
+    })?;
+    if !roots.iter().any(|root| resolved.starts_with(root)) {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.cwd.outside_workspace] Read-only `cd` operand {target:?} resolves outside the workspace."
+        )));
+    }
+    // Judged after containment so an outside destination keeps the
+    // boundary message; what remains are inside-resolving spellings the
+    // shell would still reinterpret.
+    if !crate::command_safety::readonly_cd_operand_admitted(target) {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.cwd.shape] Read-only `cd` takes exactly one relative directory operand without `..`, `~`, `=`, `=~`/`:~`, `\\`, a `+`/`-` prefix, or a wildcard; refused {target:?}."
+        )));
+    }
+    // The fold below is only exact while the shell's `cd` succeeds. A
+    // destination that exists but is not a directory (`cd notes.txt`)
+    // canonicalizes fine, yet the shell's `cd` fails on it and a `;`/`||`
+    // sequence continues in the ORIGINAL directory — while the gate would
+    // resolve every later operand under a path nothing exists beneath,
+    // skipping each one, and `cd notes.txt; cat link` would read a
+    // planted outside symlink at the root unjudged. Refuse before the
+    // fold can lie.
+    if !resolved.is_dir() {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.cwd.not_a_directory] Read-only `cd` operand {target:?} is not a directory; the sequence would continue in the original working directory while the gate judged it under {target:?}."
+        )));
+    }
+    // A directory the process cannot enter fails the shell's `cd` just as
+    // deterministically (`chdir` needs search permission on the
+    // destination itself, while `canonicalize`/`is_dir` need it only on
+    // the ancestors), so a mode-000 or foreign-owned directory would lie
+    // to the fold the same way. Resolving `<dir>/.` forces a lookup
+    // inside the directory — the exact permission `chdir` needs — without
+    // listing it, so a directory that is searchable but unreadable stays
+    // admitted exactly as the shell admits it. The remaining gap is the
+    // race between this probe and the shell's `cd`, which no pre-spawn
+    // check can close.
+    if std::fs::metadata(resolved.join(".")).is_err() {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.cwd.unsearchable] Read-only `cd` operand {target:?} is a directory the shell could not enter; the sequence would continue in the original working directory while the gate judged it under {target:?}."
+        )));
+    }
+    Ok(resolved)
 }
 
 /// Operand containment for one sequence segment of a read-only command.
@@ -8208,72 +8444,11 @@ fn enforce_readonly_segment_operands(
                     .to_string(),
             ));
         }
-        // `cd` is admitted only as `cd <one relative path>`. Resolve the
-        // operand against the workspace exactly like the shell's own working
-        // directory and reuse the same refusal tag, so a destination outside
-        // the workspace (absolute, or a relative symlink pointing out) fails
-        // with the boundary the model already knows. The classifier's shape
-        // rule (`readonly_cd_operand_admitted`) is then applied here again so
-        // the seam never folds onto a spelling the shell reinterprets —
-        // `cd =ls` on zsh expands to `/bin/ls`, the shell's `cd` fails, and a
-        // `;`/`||` sequence continues in the original directory while a fold
-        // onto a literal `=ls` directory would have judged every later
-        // operand somewhere the shell never went.
-        let target = argv.get(1).map(String::as_str).unwrap_or_default();
-        if argv.len() != 2 {
-            return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.shape] Read-only `cd` takes exactly one relative directory operand; refused {:?}.",
-                argv[1..].join(" ")
-            )));
-        }
-        let joined = effective_cwd.join(target);
-        let resolved = joined.canonicalize().map_err(|error| {
-            ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.outside_workspace] Could not prove read-only `cd` operand {target:?} stays inside the workspace because it could not be resolved: {error}"
-            ))
-        })?;
-        if !roots.iter().any(|root| resolved.starts_with(root)) {
-            return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.outside_workspace] Read-only `cd` operand {target:?} resolves outside the workspace."
-            )));
-        }
-        // Judged after containment so an outside destination keeps the
-        // boundary message; what remains are inside-resolving spellings the
-        // shell would still reinterpret.
-        if !crate::command_safety::readonly_cd_operand_admitted(target) {
-            return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.shape] Read-only `cd` takes exactly one relative directory operand without `..`, `~`, `=`, `=~`/`:~`, `\\`, a `+`/`-` prefix, or a wildcard; refused {target:?}."
-            )));
-        }
-        // The fold below is only exact while the shell's `cd` succeeds. A
-        // destination that exists but is not a directory (`cd notes.txt`)
-        // canonicalizes fine, yet the shell's `cd` fails on it and a `;`/`||`
-        // sequence continues in the ORIGINAL directory — while the gate would
-        // resolve every later operand under a path nothing exists beneath,
-        // skipping each one, and `cd notes.txt; cat link` would read a
-        // planted outside symlink at the root unjudged. Refuse before the
-        // fold can lie.
-        if !resolved.is_dir() {
-            return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.not_a_directory] Read-only `cd` operand {target:?} is not a directory; the sequence would continue in the original working directory while the gate judged it under {target:?}."
-            )));
-        }
-        // A directory the process cannot enter fails the shell's `cd` just as
-        // deterministically (`chdir` needs search permission on the
-        // destination itself, while `canonicalize`/`is_dir` need it only on
-        // the ancestors), so a mode-000 or foreign-owned directory would lie
-        // to the fold the same way. Resolving `<dir>/.` forces a lookup
-        // inside the directory — the exact permission `chdir` needs — without
-        // listing it, so a directory that is searchable but unreadable stays
-        // admitted exactly as the shell admits it. The remaining gap is the
-        // race between this probe and the shell's `cd`, which no pre-spawn
-        // check can close.
-        if std::fs::metadata(resolved.join(".")).is_err() {
-            return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.unsearchable] Read-only `cd` operand {target:?} is a directory the shell could not enter; the sequence would continue in the original working directory while the gate judged it under {target:?}."
-            )));
-        }
-        return Ok(resolved);
+        // `cd` is admitted only as `cd <one relative path>`; the destination
+        // resolution and its refusal tags live in
+        // `resolve_readonly_cd_destination`, shared verbatim with the
+        // manager lane's per-stage `.npmrc` fold (round-29).
+        return resolve_readonly_cd_destination(&argv, roots, effective_cwd);
     }
     if argv.first().is_some_and(|program| program == "git") {
         // Same accumulated-root judgment as a piped git stage: a chained
@@ -10467,20 +10642,14 @@ impl ToolSpec for BashTool {
                         "Could not prove the read-only shell working directory stays in the workspace: {error}"
                     ))
                 })?;
-                let folded_cwd =
-                    enforce_readonly_workspace_operands(&command, &roots, &effective_cwd)?;
-                // A workspace-planted `.npmrc` moves npm's metadata-read
-                // destination, route, or TLS trust through keys the registry
-                // env pins cannot beat. The scan walks the cwd chain the way
-                // npm does — from the FOLDED cwd the operand gate computed,
-                // because a `cd sub` segment moves npm's project chain below
-                // the dispatch working directory (round-29). It runs here,
-                // on the blocking pool with the canonical roots already
+                // Round-29: the per-stage `.npmrc` scan lives INSIDE the
+                // operand gate's segment fold — every npm stage is scanned
+                // at its own live cwd (a final-folded-cwd key misses an
+                // intermediate `cd a; npm view …; cd b`). It runs here on
+                // the blocking pool with the canonical roots already
                 // resolved, where the old dispatch-time site paid its
                 // canonicalize and file reads on the async runtime thread.
-                if crate::command_safety::command_reaches_npm_registry_readonly(&command) {
-                    refuse_workspace_npmrc_redirect_keys(&roots, &folded_cwd)?;
-                }
+                enforce_readonly_workspace_operands(&command, &roots, &effective_cwd)?;
                 discover_readonly_git_filter_pins(&command, &effective_cwd, &roots)
             })
             .await

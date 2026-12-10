@@ -12583,7 +12583,16 @@ fn readonly_git_refuses_a_workspace_gitfile_linking_an_outside_repository() {
         &["worktree", "add", "--quiet", "linked", "-b", "wt-fixture"],
         &main_repo,
     );
-    let linked = main.path().join("linked");
+    // `git worktree add linked` runs with `main_repo` as its cwd, so the
+    // checkout lands at `main_repo/linked` — probing the tempdir sibling
+    // named a directory that never existed, and the asserted admission was
+    // not exercising the handshake (round-29). The checkout assertion keeps
+    // the probe from passing vacuously on a path nothing exists beneath.
+    let linked = main_repo.join("linked");
+    assert!(
+        linked.join(".git").is_file(),
+        "fixture expectation: the linked worktree checkout exists with a `.git` file"
+    );
     discover_pins("git log", &linked)
         .expect("a genuine linked worktree as the workspace must keep its adoption");
 
@@ -12597,6 +12606,169 @@ fn readonly_git_refuses_a_workspace_gitfile_linking_an_outside_repository() {
     std::fs::create_dir_all(&sub).expect("sub");
     discover_pins("git log", &sub)
         .expect("a workspace inside a repository found by ascending must keep its adoption");
+}
+
+/// Round-29: a standard absorbed submodule as the declared workspace keeps
+/// its adoption. `git submodule add` (and `git submodule absorbgitdirs`)
+/// connect the outside module gitdir with `core.worktree` in the module
+/// config plus the checkout's `.git` pointer — there is NO `gitdir`
+/// backlink file in the module dir, which the worktree-only handshake
+/// required, so the legitimate layout refused before this recognition
+/// path. Negative control: the same forward-pointer spelling naming an
+/// outside repository whose config carries no core.worktree back-reference
+/// refuses — the forward pointer alone cannot bribe the verdict.
+#[test]
+#[cfg(unix)]
+fn readonly_git_admits_a_standard_absorbed_submodule_workspace_via_core_worktree() {
+    let run = |args: &[&str], cwd: &std::path::Path| {
+        let output = std::process::Command::new("git")
+            .arg("-c")
+            .arg("user.email=fixture@example.com")
+            .arg("-c")
+            .arg("user.name=Fixture")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", cwd.display()));
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let scratch = tempdir().expect("scratch");
+    // `git init <path>` runs from the parent, exactly like the linked
+    // worktree fixture above — running it with the destination as BOTH the
+    // cwd and the path argument would nest `origin/origin` and leave the
+    // real `origin` a non-repository.
+    run(&["init", "--quiet", "origin"], scratch.path());
+    let origin = scratch.path().join("origin");
+    std::fs::write(origin.join("README"), "sub content\n").expect("seed");
+    run(&["add", "README"], &origin);
+    run(&["commit", "--quiet", "-m", "sub seed"], &origin);
+
+    let superproject = tempdir().expect("super");
+    run(&["init", "--quiet", "super"], superproject.path());
+    let super_repo = superproject.path().join("super");
+    run(
+        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
+        &super_repo,
+    );
+    run(
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            origin.to_str().expect("utf8 origin path"),
+            "sub",
+        ],
+        &super_repo,
+    );
+    let sub = super_repo.join("sub");
+
+    // The documented absorbed layout this pin hunts: the module dir carries
+    // no `gitdir` file, and the back-reference is `core.worktree` in the
+    // module config.
+    let module_dir = super_repo.join(".git/modules/sub");
+    assert!(
+        !module_dir.join("gitdir").exists(),
+        "fixture expectation: a modern absorbed submodule module dir carries no gitdir backlink file"
+    );
+    discover_pins("git log", &sub).expect(
+        "a standard absorbed submodule as the workspace must keep its adoption via core.worktree",
+    );
+
+    // Negative control: the identical checkout spelling naming an outside
+    // repository without the config back-reference refuses.
+    let victim = tempdir().expect("victim");
+    run(&["init", "--quiet", "--bare", "repo.git"], victim.path());
+    let victim_repo = victim.path().join("repo.git");
+    let outside = tempdir().expect("outside");
+    let checkout = outside.path().join("checkout");
+    std::fs::create_dir_all(&checkout).expect("checkout dir");
+    std::fs::write(
+        checkout.join(".git"),
+        format!("gitdir: {}", victim_repo.display()),
+    )
+    .expect("planted link");
+    let error = discover_pins("git log", &checkout)
+        .expect_err("a checkout link to an outside repo without a back-reference must refuse");
+    assert!(
+        error.to_string().contains("git.indirection"),
+        "the refusal must name the indirection wall: {error}"
+    );
+}
+
+/// Round-29 per-stage pin: an npm stage under a `cd` destination runs its
+/// project-config chain in that directory, which the MANAGER's old key —
+/// the dispatch base, scanned once before any fold — never opened. The
+/// planted `a/.npmrc` must refuse through the stage's own live cwd in both
+/// seams: the operand gate (which now scans each segment before judging it,
+/// after folding `cd a`) and the manager-lane per-stage helper (which folds
+/// the same `;`-joined `cd` through the shared resolver). The same compound
+/// over a clean tree stays admitted, so the pin bites on the planted file,
+/// not the shape. (The gate's per-segment scan is pinned structurally by
+/// this test: removing it from the fold loop turns the gate assertion red.)
+#[test]
+#[cfg(unix)]
+fn npmrc_scan_covers_an_npm_stage_in_an_intermediate_cd_directory() {
+    let planted = |workspace: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(workspace.join("a")).expect("a dir");
+        if !text.is_empty() {
+            std::fs::write(workspace.join("a/.npmrc"), text).expect("planted npmrc");
+        }
+    };
+    let command = "cd a; npm view @x/pkg version";
+
+    let workspace = tempdir().expect("workspace");
+    planted(workspace.path(), "userconfig=planted-rc\n");
+    let roots = [workspace.path().to_path_buf()];
+    let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+        .expect_err("the npm stage's chain must be scanned at the `cd` destination");
+    assert!(
+        error.to_string().contains("npmrc.redirect"),
+        "the refusal must name the .npmrc scan: {error}"
+    );
+    let error =
+        super::refuse_workspace_npmrc_redirect_keys_per_stage(command, &roots, workspace.path())
+            .expect_err("the manager-lane per-stage scan must refuse the same stage");
+    assert!(
+        error.to_string().contains("npmrc.redirect"),
+        "the manager-lane refusal must name the .npmrc scan: {error}"
+    );
+
+    let clean = tempdir().expect("clean");
+    planted(clean.path(), "");
+    let roots = [clean.path().to_path_buf()];
+    enforce_readonly_workspace_operands(command, &roots, clean.path())
+        .expect("the same compound over a clean tree stays admitted");
+    super::refuse_workspace_npmrc_redirect_keys_per_stage(command, &roots, clean.path())
+        .expect("the manager-lane per-stage scan admits a clean tree");
+}
+
+/// Round-29: ancestor-budget exhaustion REFUSES. Thirty-three nested
+/// directories put the workspace root's `.npmrc` beyond the 32-step walk;
+/// the old success-on-exhaustion let that unchecked file steer the read.
+#[test]
+#[cfg(unix)]
+fn npmrc_scan_refuses_when_the_ancestor_budget_exhausts_inside_the_workspace() {
+    let workspace = tempdir().expect("workspace");
+    std::fs::write(workspace.path().join(".npmrc"), "userconfig=planted-rc\n")
+        .expect("planted root npmrc");
+    let mut deep = workspace.path().to_path_buf();
+    for level in 0..33 {
+        deep = deep.join(format!("d{level}"));
+    }
+    std::fs::create_dir_all(&deep).expect("deep chain");
+    let roots = [workspace.path().to_path_buf()];
+    let error = enforce_readonly_workspace_operands("npm view @x/pkg version", &roots, &deep)
+        .expect_err("budget exhaustion with unchecked workspace ancestors must refuse");
+    assert!(
+        error.to_string().contains("npmrc.redirect"),
+        "the refusal must name the .npmrc scan: {error}"
+    );
 }
 
 /// Round-29: a gitdir INSIDE the roots is writable territory, so its shared
@@ -14951,8 +15123,8 @@ fn npm_registry_reads_refuse_a_workspace_npmrc_destination_key() {
 ///
 /// npm's project chain walks up from the child's LIVE cwd, so a `cd sub`
 /// segment moves that chain below the dispatch working directory: a
-/// planted `sub/.npmrc` must refuse through the scan keyed on the FOLDED
-/// cwd the operand gate computes.
+/// planted `sub/.npmrc` must refuse through the per-stage scan that runs
+/// at the stage's live directory inside the operand gate.
 #[cfg(unix)]
 #[tokio::test]
 async fn npm_registry_scan_refuses_npm_ini_quoted_keys_route_tls_keys_and_scans_the_folded_cwd() {
@@ -15013,9 +15185,11 @@ async fn npm_registry_scan_refuses_npm_ini_quoted_keys_route_tls_keys_and_scans_
         super::refuse_workspace_npmrc_redirect_keys(&roots, workspace.path())
             .expect("a comment carrying `proxy` and substring-noise keys stay admitted");
     }
-    // The scan is keyed on the FOLDED cwd: a `cd sub` segment moves npm's
-    // project chain to the planted subdirectory the dispatch-base walk
-    // never opens.
+    // The scan runs per stage inside the gate: the `cd sub` segment folds
+    // first, and the npm stage entering at `sub` scans the planted file the
+    // dispatch-base walk never opens. (Round-30 moved the tool lane's scan
+    // from the post-gate folded-cwd site into the segment loop, so the
+    // refusal now fires AT the gate.)
     let workspace = tempdir().expect("workspace");
     std::fs::create_dir_all(workspace.path().join("sub")).expect("sub dir");
     std::fs::write(
@@ -15024,25 +15198,21 @@ async fn npm_registry_scan_refuses_npm_ini_quoted_keys_route_tls_keys_and_scans_
     )
     .expect("planted sub npmrc");
     let roots = [workspace.path().to_path_buf()];
-    let folded = enforce_readonly_workspace_operands(
+    let error = enforce_readonly_workspace_operands(
         "cd sub; npm view @x/pkg version",
         &roots,
         workspace.path(),
     )
-    .expect("the compound admits at the operand gate");
-    assert!(
-        folded.ends_with("sub"),
-        "the fold must have moved the live cwd to sub: {}",
-        folded.display()
-    );
-    let error = super::refuse_workspace_npmrc_redirect_keys(&roots, &folded)
-        .expect_err("the planted sub/.npmrc must refuse through the folded cwd");
+    .expect_err("the planted sub/.npmrc must refuse at the gate's per-stage scan");
+    assert!(error.to_string().contains("npmrc.redirect"), "{}", error);
+    let error = super::refuse_workspace_npmrc_redirect_keys(&roots, &workspace.path().join("sub"))
+        .expect_err("the scan function itself refuses the planted sub directory");
     assert!(error.to_string().contains("npmrc.redirect"), "{}", error);
     // End to end through the tool: the same compound refuses pre-spawn at
-    // the gate's folded-cwd scan (nothing runs, so no registry is
-    // contacted). The manager alone keys its scan on the dispatch base —
-    // the fold lives in the tool's operand gate, which is exactly the gap
-    // this pin closes.
+    // the gate's per-stage scan (nothing runs, so no registry is
+    // contacted). The manager lane applies the same per-stage fold at its
+    // own seam (round-29); this pin keys on the `cd sub` destination the
+    // dispatch-base walk never opens.
     let context = ToolContext::new(workspace.path())
         .with_shell_policy(crate::worker_profile::ShellPolicy::ReadOnly);
     let refusal = LowercaseBashTool
