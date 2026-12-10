@@ -15173,6 +15173,7 @@ mod doctor_endpoint_tests {
 
     #[test]
     fn strict_tool_mode_doctor_reports_explicit_beta_endpoint_as_strict() {
+        let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
         for base_url in [
             "https://api.deepseek.com/beta",
             "https://api.deepseek.com/beta/",
