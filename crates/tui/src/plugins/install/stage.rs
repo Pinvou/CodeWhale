@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::plugins::manifest::PluginManifest;
-use crate::skills::install::validate_skill_name_segment;
+use crate::skills::install::{add_entry_size, validate_skill_name_segment};
 
 use super::{INSTALLED_FROM_MARKER, PluginInstallError};
 
@@ -164,10 +164,8 @@ fn copy_bundle_regular_files(
             if budget.files > MAX_BUNDLE_FILES {
                 bail!("bundle exceeds the {MAX_BUNDLE_FILES} file limit");
             }
-            budget.bytes = budget.bytes.saturating_add(metadata.len());
-            if budget.bytes > max_size {
-                return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
-            }
+            budget.bytes = add_entry_size(budget.bytes, metadata.len(), max_size)
+                .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
             fs::copy(&path, &target).with_context(|| {
                 format!("failed to copy {} to {}", path.display(), target.display())
             })?;
