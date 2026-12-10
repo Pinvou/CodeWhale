@@ -29,8 +29,9 @@ use serde_json::{Map, Value};
 /// sanitizer's skip set in round 13 and the canonicalizer — which runs right
 /// after it on the registry lane — takes the same set in round 17: sorting an
 /// example payload's `required` rewrote the byte-for-byte literal the
-/// sanitizer had just preserved).
-const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples"];
+/// sanitizer had just preserved; round 25 adds the singular `example`
+/// spelling the sanitizer's literal-key line already carries).
+const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples", "example"];
 
 /// Keys whose values are name→schema maps. Their keys are names, not
 /// keywords, so a property literally named `enum` is NOT instance data —
@@ -237,6 +238,33 @@ fn sort_string_array(arr: &mut [Value]) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn examples_literals_are_instance_data_and_keep_their_bytes() {
+        // `examples`/`example` are instance data like `enum`/`const`/
+        // `default` (round 25): an object literal under them is plugin
+        // data whose key order and array order are the only permitted
+        // bytes, so canonicalize must not reorder them. The sanitizer's
+        // byte-for-byte example pins cover sanitize alone; this pin covers
+        // the registry chain (sanitize → canonicalize) those pins skipped.
+        let mut schema = json!({
+            "type": "object",
+            "required": ["z", "a"],
+            "properties": {
+                "q": {
+                    "type": "string",
+                    "examples": [{"b": 1, "a": [2, 1]}]
+                }
+            }
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(schema["required"], json!(["a", "z"]));
+        assert_eq!(
+            schema["properties"]["q"]["examples"],
+            json!([{"b": 1, "a": [2, 1]}]),
+            "the examples literal keeps manifest order verbatim"
+        );
+    }
 
     #[test]
     fn sorts_required_array() {
