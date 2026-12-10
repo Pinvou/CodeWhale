@@ -7639,9 +7639,22 @@ fn enforce_readonly_argv_operands(
         // (`a-b=~/x`) lose nothing real; and a quoted inert occurrence
         // reaches this check as the decoded word and refuses fail-closed
         // like every per-shell divergence wall.
-        if token.contains("=~") {
+        //
+        // The colon-tilde sibling expands the same word past the judged
+        // spelling: bash and /bin/sh expand a tilde immediately after a
+        // `:` inside an assignment-shaped word (`cat a=b:~/secret` opens
+        // `a=b:$HOME/secret`, probe-pinned on bash 5.3 and sh), so the
+        // same judged-literal-skipped-then-shell-rewrites shape fires
+        // with no planted tree at all. `:~` covers every expanding
+        // spelling (`a=b:~/x`, `a=b:c:~/x`, `a=b:~`); the inert
+        // neighbours (`a:~/x` without an assignment prefix, `a=b~c`)
+        // stay literal on every probed shell and refuse only as the
+        // documented fail-closed over-approximation. Option words are
+        // never assignment-shaped, so their refusal here is pure
+        // over-approximation (`--path=a=b:~/x` is ground-truth literal).
+        if token.contains("=~") || token.contains(":~") {
             return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.operand.tilde_assignment] Read-only shell operands may not carry `=~` (bash 5.2 expands the tilde after an unquoted `=` into `$HOME`, rewriting the word past the judged spelling); refused {token:?}. Spell the path literally, or use the bounded File read/search actions."
+                "[shell.readonly.operand.tilde_assignment] Read-only shell operands may not carry `=~` or `:~` (bash expands the tilde after an unquoted `=` or `:` in an assignment-shaped word into `$HOME`, rewriting the word past the judged spelling); refused {token:?}. Spell the path literally, or use the bounded File read/search actions."
             )));
         }
         // Only an option carries its path after an `=` (`--file=notes.md`).

@@ -5664,6 +5664,28 @@ fn readonly_operand_gate_refuses_a_bash_tilde_assignment_operand() {
         .expect("the tilde-free spelling stays admitted");
 }
 
+/// bash and /bin/sh expand a tilde immediately after a `:` in an
+/// assignment-shaped word exactly like the `=` sibling (`cat a=b:~/secret`
+/// opens `a=b:$HOME/secret` — probe-pinned on bash 5.3 and sh), so the
+/// gate's literal judgment of `a=b:~/secret` would skip a name that does
+/// not exist and hand the program the expanded outside word. The wall
+/// refuses every `:~` spelling beside `=~`; the tilde-off-the-separator
+/// neighbour (`a=b~c`) stays literal and admitted.
+#[test]
+fn readonly_operand_gate_refuses_a_colon_tilde_assignment_operand() {
+    let workspace = tempdir().expect("workspace");
+    std::fs::write(workspace.path().join("plain.txt"), "text").expect("seed");
+    let roots = [workspace.path().to_path_buf()];
+
+    let error = enforce_readonly_workspace_operands("cat a=b:~/secret", &roots, workspace.path())
+        .expect_err("a colon-tilde assignment operand must refuse")
+        .to_string();
+    assert!(error.contains("tilde_assignment"), "{error}");
+
+    enforce_readonly_workspace_operands("cat a=b~c/plain.txt", &roots, workspace.path())
+        .expect("a tilde off the separator is an ordinary name character");
+}
+
 /// sh/dash expand a dot-glob to `.` and `..` (modern bash and zsh do not)
 /// and `read_dir` never yields them, so the walker synthesizes both
 /// candidates at every level a dot-component matches and judges them by
