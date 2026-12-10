@@ -483,6 +483,7 @@
   "CmdPluginDetailSchema": "架构：\n{schema}",
   "CmdPluginDetailApproval": "审批：{approval}",
   "CmdPluginDetailPath": "路径：{path}",
+  "MemorySensitiveNoteRefusal": "记忆内容可能包含凭据、令牌、密码、电话号码或身份证号等敏感信息，因此已拒绝保存。记忆会以纯文本存储并加入后续提示词。请去掉敏感值后重新表述需要长期保留的事实，或改用专用凭据存储。",
   "CmdMemoryDescription": "查看或管理持久用户记忆文件",
   "CmdModeDescription": "切换权限或打开模式选择器",
   "CmdModelDescription": "切换或查看当前模型",

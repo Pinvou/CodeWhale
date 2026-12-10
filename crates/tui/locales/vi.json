@@ -483,6 +483,7 @@
   "CmdPluginDetailSchema": "Lược đồ:\n{schema}",
   "CmdPluginDetailApproval": "Phê duyệt: {approval}",
   "CmdPluginDetailPath": "Đường dẫn: {path}",
+  "MemorySensitiveNoteRefusal": "Ghi chú bộ nhớ đã bị từ chối vì có thể chứa dữ liệu nhạy cảm như thông tin xác thực, mã thông báo, mật khẩu, số điện thoại hoặc số định danh. Bộ nhớ được lưu dưới dạng văn bản thuần và đưa vào các prompt sau này. Hãy diễn đạt lại thông tin cần lưu giữ mà không có giá trị nhạy cảm, hoặc dùng kho thông tin xác thực chuyên dụng.",
   "CmdMemoryDescription": "Kiểm tra hoặc quản lý tệp bộ nhớ người dùng liên tục",
   "CmdModeDescription": "Chuyển quyền hạn hoặc mở trình chọn chế độ",
   "CmdModelDescription": "Chuyển đổi hoặc xem mô hình AI hiện tại",

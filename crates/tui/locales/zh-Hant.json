@@ -354,6 +354,7 @@
   "PluginKimiMarketplaceZipUnsupported": "Codewhale 的已審查安裝程式不支援 Kimi ZIP 套件；請從本機目錄安裝，或匯入上游 Kimi 受管外掛程式。",
   "PluginKimiMarketplaceRemoteUnsupported": "供 Codewhale 安裝的 Kimi 遠端來源必須以 .tar.gz 或 .tgz 結尾；可辨識 .zip，但目前不支援。",
   "PluginKimiMarketplaceGzipTarball": "gzip 壓縮 tar 套件 URL",
+  "MemorySensitiveNoteRefusal": "記憶內容可能包含憑證、權杖、密碼、電話號碼或身分證字號等敏感資訊，因此已拒絕儲存。記憶會以純文字儲存並加入後續提示詞。請移除敏感值後重新表述需要長期保留的事實，或改用專用憑證儲存庫。",
   "CmdMemoryDescription": "檢視或管理持久使用者記憶檔案",
   "CmdModeDescription": "切換權限或開啟模式選擇器",
   "CmdModelDbDescription": "參考：瀏覽內置的模型資料庫",

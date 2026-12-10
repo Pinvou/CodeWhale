@@ -483,6 +483,7 @@
   "CmdPluginDetailSchema": "Esquema:\n{schema}",
   "CmdPluginDetailApproval": "Aprovação: {approval}",
   "CmdPluginDetailPath": "Caminho: {path}",
+  "MemorySensitiveNoteRefusal": "A anotação de memória foi recusada porque pode conter dados sensíveis, como credenciais, tokens, senhas, números de telefone ou de identidade. A memória é armazenada em texto simples e incluída em prompts futuros. Reformule a informação que deve ser mantida sem os valores sensíveis ou use um armazenamento de credenciais dedicado.",
   "CmdMemoryDescription": "Inspecionar ou gerenciar o arquivo persistente de memória do usuário",
   "CmdModeDescription": "Alternar permissões ou abrir o seletor de modo",
   "CmdModelDescription": "Trocar ou exibir o modelo atual",

@@ -480,6 +480,7 @@
   "CmdPluginDetailSchema": "Esquema:\n{schema}",
   "CmdPluginDetailApproval": "Aprovació: {approval}",
   "CmdPluginDetailPath": "Ruta: {path}",
+  "MemorySensitiveNoteRefusal": "S'ha rebutjat la nota de memòria perquè pot contenir dades sensibles, com ara credencials, testimonis, contrasenyes, números de telèfon o d'identitat. La memòria es desa com a text pla i s'inclou en prompts futurs. Reformula la informació que cal conservar sense els valors sensibles o utilitza un magatzem de credencials dedicat.",
   "CmdMemoryDescription": "Inspecciona o gestiona el fitxer persistent de memòria de l'usuari",
   "CmdModeDescription": "Canvia els permisos o obre el selector de mode",
   "CmdModelDescription": "Canvia o mostra el model actual",
