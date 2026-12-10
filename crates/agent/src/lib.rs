@@ -2025,10 +2025,13 @@ mod tests {
     }
 
     #[test]
-    fn moonshot_default_and_aliases_use_kimi_k27_code() {
+    fn moonshot_default_and_aliases_use_kimi_k2_7_code() {
         let registry = ModelRegistry::default();
 
-        for requested in [None, Some("kimi"), Some("kimi-k2.7-code")] {
+        // The built-in default stays kimi-k2.7-code: the kimi-k3 default
+        // flip is the migration PR's change, split out of the tool-contract
+        // wave. The generic aliases keep resolving to the default entry.
+        for requested in [None, Some("kimi"), Some("kimi-k2")] {
             let resolved = registry.resolve_ok(requested, Some(ProviderKind::Moonshot));
 
             assert_eq!(resolved.resolved.provider, ProviderKind::Moonshot);
@@ -2036,6 +2039,11 @@ mod tests {
             assert!(resolved.resolved.supports_tools);
             assert!(resolved.resolved.supports_reasoning);
         }
+
+        // Explicit K3 stays resolvable without crossing the products.
+        let explicit_k3 = registry.resolve_ok(Some("kimi-k3"), Some(ProviderKind::Moonshot));
+        assert_eq!(explicit_k3.resolved.id, "kimi-k3");
+        assert!(explicit_k3.resolved.supports_tools);
     }
 
     #[test]

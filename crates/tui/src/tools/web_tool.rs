@@ -62,6 +62,15 @@ impl WebTool {
 
 #[async_trait]
 impl ToolSpec for WebTool {
+    // The schema uses MFJS-unsupported keywords (bounds / nested or root
+    // composition), so the strict projection would drop this tool from
+    // every Moonshot request. Opt into the explicit strict:false relaxed
+    // lane: the original schema ships verbatim behind the object-root
+    // proof and local resource budgets (same escape as apply_patch).
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
@@ -116,7 +125,7 @@ impl ToolSpec for WebTool {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum search results (action=search; 1-10, default 5)"
+                    "description": "Maximum search results (action=search; 1-25, default 10)"
                 },
                 "timeout_ms": {
                     "type": "integer",

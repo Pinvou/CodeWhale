@@ -184,6 +184,15 @@ impl Default for FinanceTool {
 
 #[async_trait]
 impl ToolSpec for FinanceTool {
+    // The schema uses MFJS-unsupported keywords (bounds / nested or root
+    // composition), so the strict projection would drop this tool from
+    // every Moonshot request. Opt into the explicit strict:false relaxed
+    // lane: the original schema ships verbatim behind the object-root
+    // proof and local resource budgets (same escape as apply_patch).
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &'static str {
         "finance"
     }
@@ -555,7 +564,10 @@ fn millis_to_timeout_seconds(timeout_ms: u64) -> u64 {
 }
 
 fn truncate_for_error(text: &str) -> String {
-    const MAX_ERROR_CHARS: usize = 120;
+    // Error bodies are the only diagnostic for a failed upstream quote —
+    // JSON error envelopes regularly exceed 120 chars, so keep enough of the
+    // body to actually read the provider's message.
+    const MAX_ERROR_CHARS: usize = 600;
     let mut out = String::new();
     for ch in text.chars().take(MAX_ERROR_CHARS) {
         out.push(ch);

@@ -18,6 +18,20 @@ impl RuntimeDynamicTool {
 
 #[async_trait]
 impl ToolSpec for RuntimeDynamicTool {
+    // The schema is supplied by the runtime (a `DynamicToolSpec` handed in
+    // over the protocol boundary), so it is externally owned exactly like an
+    // MCP server manifest or a plugin frontmatter schema: nothing in this
+    // crate can guarantee it stays inside the MFJS strict subset, and the
+    // strict projection drops the WHOLE tool from every Moonshot request on
+    // `UnsupportedKeyword`. Take the provider-independent relaxed lane, the
+    // same escape `McpToolAdapter` uses: on Moonshot the declared schema ships
+    // verbatim behind the local resource budgets and the object-root proof,
+    // and a schema that cannot prove an object root still degrades per-tool
+    // with the standard omitted-tool receipt.
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &str {
         &self.spec.name
     }

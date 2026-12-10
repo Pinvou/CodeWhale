@@ -25,30 +25,6 @@ pub const KIMI_K3_CONTEXT_WINDOW_TOKENS: u32 = 1_048_576;
 /// not inherit that direct-platform maximum.
 pub const KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS: u32 = 131_072;
 
-/// The K3.1 family's documented **maximum** generation size. The official
-/// K3.1 quickstart distinguishes it from the 131,072 default: the default
-/// stays a request-sizing fact (route_budget keeps automatic requests at the
-/// ordinary 64K cap), while this value is what the static catalogue may
-/// publish as the model's output ceiling. Explicit operator overrides within
-/// the resolved route/window ceiling must survive it (review 5927442709).
-pub const KIMI_K31_MAX_OUTPUT_TOKENS: u32 = 1_048_576;
-
-/// Whether this id's catalogue output row is the K3.1 family's documented
-/// maximum (see [`KIMI_K31_MAX_OUTPUT_TOKENS`]). Route budget demotes that
-/// ceiling on routes that report no output limit of their own — a gateway
-/// gives no evidence it accepts requests that large, so such routes keep
-/// the family's default-sized conservative ceiling (review 5929534479).
-#[must_use]
-pub(crate) fn is_kimi_k31_documented_maximum_row(model: &str) -> bool {
-    // Delegate to the shared family matcher (case-insensitive with
-    // insignificant padding): the downgrade guard runs on the
-    // user-configured spelling, so a `KIMI-K3.1-PRO` variant must name the
-    // same row as its lowercase form instead of dodging the conservative
-    // gateway ceiling. The roster constants list exactly these four
-    // spellings, so delegation is behavior-preserving for the lowercase
-    // forms and strictly wider for the variants.
-    crate::config::is_kimi_k31_model_spelling(model)
-}
 /// Documented maximum output for the exact direct Kimi K3 API route.
 ///
 /// Source: <https://platform.kimi.ai/docs/guide/kimi-k3-quickstart> (verified 2026-07-20).
@@ -109,10 +85,32 @@ pub struct MessageResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerInfo>,
     pub usage: Usage,
+    /// Blocking-decoder provenance for the malformed-arguments sentinel:
+    /// tool_use id → the bounded core message recorded when the decoder
+    /// minted the sentinel for that call. Out-of-band by design — any
+    /// in-band JSON marker the decoder can mint, a legitimate model call
+    /// can emit identically, so shape can never be the signal (round-16
+    /// review). The cache replays it by struct clone; the serde attributes
+    /// keep the field absent on the wire when empty and decodable on any
+    /// serialized surface. Only the Moonshot arm of the blocking decoder
+    /// mints entries, so every other lane decodes to `None`; absent on
+    /// streaming responses, whose provenance is the engine's own per-block
+    /// parse-error flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_tool_arguments: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// True when the provider ended generation because its output allowance was
-/// exhausted. Providers use several wire spellings for the same condition.
+/// exhausted. Providers use several wire spellings for the same condition,
+/// including the OpenAI-shim `model_length` (review round 4: kept in step
+/// with the engine turn loop's wider local alias set in
+/// `stop_reason_is_output_limit`, which additionally accepts `output_limit`
+/// and `max_completion_tokens`; that residual difference is deliberate —
+/// no in-tree provider has been shown to emit those two spellings, so
+/// widening the shared incomplete-handling for them is unproven. Both are
+/// nevertheless pinned in-tree as members of the engine-local predicate by
+/// `r10_superset_spellings_are_predicate_members` (turn_loop.rs), including
+/// their case/padding-normalized and `incomplete:`-prefixed forms).
 #[must_use]
 pub(crate) fn is_output_limit_stop_reason(reason: Option<&str>) -> bool {
     reason.is_some_and(|reason| {
@@ -122,7 +120,7 @@ pub(crate) fn is_output_limit_stop_reason(reason: Option<&str>) -> bool {
             .unwrap_or_else(|| reason.trim());
         matches!(
             reason.to_ascii_lowercase().as_str(),
-            "length" | "max_tokens" | "max_output_tokens"
+            "length" | "max_tokens" | "max_output_tokens" | "model_length"
         )
     })
 }
@@ -262,11 +260,16 @@ fn known_context_window_for_model(model_lower: &str) -> Option<u32> {
         // like `kimi-k3`. The membership spellings are plan-tier dependent
         // like bare `k3` and inherit the same safe membership baseline, with
         // 1M reached through the entitlement report / explicit override.
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => Some(KIMI_K3_CONTEXT_WINDOW_TOKENS),
+        "moonshotai/kimi-k3.1-pro"
+        | "moonshotai/kimi-k3.1-pro-highspeed"
+        | "kimi-k3.1-pro"
+        | "kimi-k3.1-pro-highspeed" => Some(KIMI_K3_CONTEXT_WINDOW_TOKENS),
         "k3.1-pro" | "k3.1-pro-highspeed" => Some(KIMI_CODE_K3_CONTEXT_WINDOW_TOKENS),
         // `kimi-k2.7-code-highspeed` is the same model on the direct
         // platform's high-speed tier (262,144 context), per
-        // https://platform.kimi.ai/docs/pricing/chat-k27-code (2026-08-17).
+        // https://platform.kimi.ai/docs/pricing/chat (the per-model
+        // chat-k27-code URL is gone from the docs index; re-verified
+        // 2026-11-29).
         "moonshotai/kimi-k2.7-code"
         | "moonshotai/kimi-k2.7-code-highspeed"
         | "moonshotai/kimi-k2.6"
@@ -401,18 +404,24 @@ pub fn max_output_tokens_for_model(model: &str) -> Option<u32> {
         "moonshotai/kimi-k3" | "kimi-k3" | "k3" | "k3-256k" | "opencode-go/kimi-k3" => {
             Some(KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS)
         }
-        // The K3.1 family publishes its documented **maximum** generation
-        // size, not the 131,072 default: the catalogue row is consumed as a
-        // capability ceiling (`OutputCeilingSource::Documented`), and a
-        // default-sized row there clamped explicit operator overrides on the
-        // direct route even though the route correctly records the 1M
-        // maximum (review 5927442709). Default request sizing stays
-        // separate — route_budget caps automatic requests at the ordinary
-        // 64K — and membership/gateway limits stay scoped through the
-        // endpoint-aware route intersection and the entitlement report.
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" | "k3.1-pro" | "k3.1-pro-highspeed" => {
-            Some(KIMI_K31_MAX_OUTPUT_TOKENS)
-        }
+        // Direct-platform K3.1 rows carry the documented 1,048,576 K3-series
+        // route output maximum (models-overview's K3-series column, verified
+        // 2026-11-16). This static row is what an offline / no-route-fact
+        // route resolves through, so an explicit operator override must be
+        // honored up to that maximum instead of being silently downgraded to
+        // the 131,072 default generation size. Automatic request sizing is
+        // unaffected: `effective_max_output_tokens` still caps a documented
+        // ceiling at the ordinary 64K request cap.
+        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS),
+        // The membership spellings are plan-tier dependent and the
+        // vendor-prefixed spellings name a third-party gateway rather than the
+        // direct platform, so neither inherits the direct maximum from a model
+        // spelling alone: they keep the family's conservative default
+        // generation ceiling, and only a concrete route fact promotes them.
+        "moonshotai/kimi-k3.1-pro"
+        | "moonshotai/kimi-k3.1-pro-highspeed"
+        | "k3.1-pro"
+        | "k3.1-pro-highspeed" => Some(KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS),
         // Kimi K2.7 Code has a 256K context window but its documented default
         // maximum generation is 32K. Keeping those separate prevents the
         // input budget from collapsing to the 1K emergency floor (#4368). The
@@ -491,6 +500,14 @@ pub fn model_supports_reasoning(model: &str) -> bool {
     if lower.starts_with("kimi-") {
         return true;
     }
+    // NOTE: the bare Kimi Code K3/K3.1 membership spellings (`k3`,
+    // `k3-256k`, `k3.1-pro`, `k3.1-pro-highspeed`) are deliberately NOT
+    // matched here. Direct Moonshot and arbitrary OpenAI-compatible routes
+    // can also expose a model named `k3`, and this heuristic's consumers
+    // include the route-scoped replay and stream-dialect gates, which must
+    // not let those routes inherit the vendor dialect. The registry carries
+    // the documented always-thinking fact for the exact seeded ids at the
+    // seed boundary instead (review 4689524231).
     if lower.starts_with("mistral-medium")
         || lower.starts_with("mistral-small")
         || lower.starts_with("magistral")
@@ -900,8 +917,10 @@ mod tests {
             "length",
             "max_tokens",
             "max_output_tokens",
+            "model_length",
             " MAX_TOKENS ",
             "incomplete:max_output_tokens",
+            "incomplete:model_length",
         ] {
             assert!(is_output_limit_stop_reason(Some(reason)), "{reason}");
         }
@@ -918,6 +937,7 @@ mod tests {
             "model_context_window_exceeded"
         )));
         assert!(is_incomplete_stop_reason(Some("max_tokens")));
+        assert!(is_incomplete_stop_reason(Some("model_length")));
         assert!(!is_incomplete_stop_reason(Some("end_turn")));
         assert_eq!(
             stop_reason_detail(Some("incomplete:content_filter")),
@@ -1129,8 +1149,8 @@ mod tests {
 
     #[test]
     fn kimi_k2_7_code_highspeed_shares_the_k2_7_code_limits() {
-        // https://platform.kimi.ai/docs/pricing/chat-k27-code (2026-08-17):
-        // same model as kimi-k2.7-code, 262,144 context.
+        // https://platform.kimi.ai/docs/pricing/chat (re-verified
+        // 2026-11-29): same model as kimi-k2.7-code, 262,144 context.
         for model in [
             "kimi-k2.7-code-highspeed",
             "moonshotai/kimi-k2.7-code-highspeed",
@@ -1377,12 +1397,10 @@ mod tests {
         assert_eq!(max_output_tokens_for_model("kimi-k3"), Some(131_072));
         // The K3.1 family sits in the same K3-series column for context: the
         // direct spellings carry `kimi-k3`'s 1M, the membership spellings
-        // bare `k3`'s plan-dependent safe floor. Output rows publish the
-        // family's documented **maximum** (1,048,576 per the K3.1 quickstart,
-        // distinguished from its 131,072 default) so explicit operator
-        // overrides survive the capability intersection; the 131,072 default
-        // remains a request-sizing fact owned by route_budget, not a ceiling
-        // (review 5927442709).
+        // bare `k3`'s plan-dependent safe floor. The direct spellings also
+        // carry the documented 1,048,576 output maximum, so an explicit
+        // override is honored offline instead of being downgraded to the
+        // 131,072 vendor default; the membership spellings stay conservative.
         assert_eq!(context_window_for_model("kimi-k3.1-pro"), Some(1_048_576));
         assert_eq!(
             context_window_for_model("kimi-k3.1-pro-highspeed"),
@@ -1395,16 +1413,16 @@ mod tests {
         );
         assert_eq!(
             max_output_tokens_for_model("kimi-k3.1-pro"),
-            Some(1_048_576)
+            Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
         );
         assert_eq!(
             max_output_tokens_for_model("kimi-k3.1-pro-highspeed"),
-            Some(1_048_576)
+            Some(DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
         );
-        assert_eq!(max_output_tokens_for_model("k3.1-pro"), Some(1_048_576));
+        assert_eq!(max_output_tokens_for_model("k3.1-pro"), Some(131_072));
         assert_eq!(
             max_output_tokens_for_model("k3.1-pro-highspeed"),
-            Some(1_048_576)
+            Some(131_072)
         );
         // Never project max output as the context window.
         assert_ne!(
@@ -1493,5 +1511,80 @@ mod tests {
             context_window_for_model("deepseek-v3.2-2k-preview"),
             Some(LEGACY_DEEPSEEK_CONTEXT_WINDOW_TOKENS)
         );
+    }
+
+    /// The bundled Models.dev route facts must report the vendor-documented
+    /// 1,048,576 K3 route output maximum for `kimi-k3` (K3 quickstart), so the
+    /// `route_cap == Some(1_048_576)` promotion in `route_budget` is
+    /// reachable on a bundled route instead of being dead code. The static
+    /// model rows stay conservative (`max_output_tokens_for_model("kimi-k3")`
+    /// is still 131,072); only the concrete route fact promotes the ceiling.
+    /// The membership spellings stay fail-closed: the promotion is
+    /// spelling-gated, so no route fact can lift `k3` / `k3-256k` above the
+    /// conservative ceiling.
+    #[test]
+    fn bundled_kimi_k3_route_fact_reaches_the_documented_output_maximum() {
+        use codewhale_config::route::{LogicalModelRef, RouteRequest, RouteResolver};
+
+        let resolve = |model: &str, base_url: Option<&str>| {
+            RouteResolver::new()
+                .resolve(&RouteRequest {
+                    explicit_provider: crate::config::ApiProvider::Moonshot.kind(),
+                    model_selector: Some(LogicalModelRef::from(model)),
+                    saved_provider_model: None,
+                    base_url_override: base_url.map(str::to_string),
+                    limit_overrides: Vec::new(),
+                    wire_override: None,
+                })
+                .unwrap_or_else(|err| panic!("Moonshot {model} route must resolve: {err}"))
+        };
+
+        let direct = resolve("kimi-k3", Some(crate::config::DEFAULT_MOONSHOT_BASE_URL));
+        assert_eq!(
+            direct.limits().output_tokens,
+            Some(1_048_576),
+            "the bundled kimi-k3 row must report the documented K3 route maximum"
+        );
+
+        let _env_lock = crate::test_support::lock_test_env();
+        // The override resolver falls back to the legacy DeepSeek variable.
+        let _removed_legacy =
+            crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
+        let _override =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "262144");
+
+        // Reachability: with the bundled route fact in hand, an explicit
+        // override above the conservative 131,072 static ceiling survives.
+        // Without the promotion (bundled cap back at 131,072) this clamps to
+        // 131,072 and the assertion fails.
+        assert_eq!(
+            crate::route_budget::effective_max_output_tokens_for_route(
+                crate::config::ApiProvider::Moonshot,
+                "kimi-k3",
+                Some(direct.limits())
+            ),
+            262_144,
+            "a bundled kimi-k3 route reporting the documented maximum must promote the ceiling"
+        );
+
+        // The membership spellings never inherit the direct maximum, whatever
+        // the bundled asset says about the direct row.
+        for spelling in ["k3", "k3-256k"] {
+            let membership = resolve(spelling, Some(crate::config::DEFAULT_KIMI_CODE_BASE_URL));
+            assert_ne!(
+                membership.limits().output_tokens,
+                Some(1_048_576),
+                "{spelling} must not inherit the direct K3 route maximum"
+            );
+            assert_eq!(
+                crate::route_budget::effective_max_output_tokens_for_route(
+                    crate::config::ApiProvider::Moonshot,
+                    spelling,
+                    Some(membership.limits())
+                ),
+                KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS,
+                "{spelling} keeps the conservative ceiling under an explicit override"
+            );
+        }
     }
 }

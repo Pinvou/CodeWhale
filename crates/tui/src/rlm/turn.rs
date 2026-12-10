@@ -937,6 +937,7 @@ mod tests {
         };
         let mock = Arc::new(MockLlmClient::new(Vec::new()));
         mock.push_message_response(MessageResponse {
+            malformed_tool_arguments: None,
             id: "mock_truncated_rlm".to_string(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),

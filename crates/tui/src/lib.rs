@@ -4748,6 +4748,10 @@ async fn run_doctor(
             crate::doctor::structural_url_authority(recommended)
         );
     }
+    println!(
+        "  · tool_schema_policy: {}",
+        config.tool_schema_policy.unwrap_or_default().as_str()
+    );
     let capability = crate::config::provider_capability(config.api_provider(), &api_target.model);
     if let Some(alias) = capability.alias_deprecation.as_ref() {
         println!(
@@ -7081,6 +7085,7 @@ fn run_doctor_json(
         },
         "route": doctor_route_report(config),
         "strict_tool_mode": doctor_strict_tool_mode_report_json(&strict_tool_mode),
+        "tool_schema_policy": config.tool_schema_policy.unwrap_or_default().as_str(),
         "tls": {
             "certificate_verification": tls_status.certificate_verification,
             "insecure_skip_tls_verify": tls_status.insecure_skip_tls_verify,
@@ -7529,6 +7534,16 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
             recommended_base_url: None,
         };
     }
+    if config.tool_schema_policy.unwrap_or_default() == crate::config::ToolSchemaPolicy::Relaxed {
+        return DoctorStrictToolModeStatus {
+            enabled: true,
+            status: "schema_relaxed",
+            function_strict_sent: false,
+            message: "enabled for required tool choice; relaxed sets engine Tool.strict = Some(false) without additional strict-schema preparation"
+                .to_string(),
+            recommended_base_url: None,
+        };
+    }
 
     let target = doctor_api_target(config);
     match known_deepseek_base_url_kind(&target.base_url) {
@@ -7608,14 +7623,10 @@ enum DeepSeekBaseUrlKind {
 
 fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
     let normalized = base_url.trim_end_matches('/');
-    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/beta")
-    {
+    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta") {
         Some(DeepSeekBaseUrlKind::Beta)
     } else if normalized.eq_ignore_ascii_case("https://api.deepseek.com")
         || normalized.eq_ignore_ascii_case("https://api.deepseek.com/v1")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com")
-        || normalized.eq_ignore_ascii_case("https://api.deepseeki.com/v1")
     {
         Some(DeepSeekBaseUrlKind::NonBeta)
     } else {
@@ -7635,10 +7646,7 @@ fn doctor_timeout_recovery_lines(config: &Config) -> Vec<String> {
     )];
 
     match config.api_provider() {
-        crate::config::ApiProvider::Deepseek
-            if target.base_url.contains("api.deepseek.com")
-                && !target.base_url.contains("api.deepseeki.com") =>
-        {
+        crate::config::ApiProvider::Deepseek if target.base_url.contains("api.deepseek.com") => {
             lines.push(
                 "If this is a custom DeepSeek-compatible endpoint, set its HTTPS base URL in ~/.codewhale/config.toml and rerun `codewhale doctor`."
                     .to_string(),
@@ -8512,7 +8520,7 @@ fn fork_session(
         Ok(roots) => roots,
         Err(reason) => bail!("source session root set no longer passes intake: {reason}"),
     };
-    manager.save_session(&forked)?;
+    manager.save_session_edit(&forked)?;
 
     let source_title = saved.metadata.title.trim();
     let source_label = if source_title.is_empty() {
@@ -10276,7 +10284,10 @@ fn run_sandbox_command(args: SandboxArgs) -> Result<()> {
         exclude_slash_tmp,
     )?;
     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let timeout = Duration::from_millis(timeout_ms.clamp(1000, 600_000));
+    // Clamp 1 s..4 h: build-like sandbox operations routinely exceed 10
+    // minutes, so the ceiling allows multi-hour runs without letting a typo
+    // block forever.
+    let timeout = Duration::from_millis(timeout_ms.clamp(1000, 14_400_000));
 
     let (program, args) = command
         .split_first()
@@ -10611,8 +10622,13 @@ fn recover_interrupted_checkpoint_for_resume(launch_workspace: &Path) -> Option<
     // id — unless a newer regular session file for the same id already
     // exists (e.g. `--continue` ran before and the session advanced since).
     // A stale checkpoint must never overwrite newer durable session state.
+    // This save must not arm the throttled retention janitor: on a fresh
+    // per-boot manager its first run always fires with no `keep`, so with
+    // `MAX_SESSIONS` newer records it would prune the just-recovered
+    // session immediately after recovery. Retention at boot belongs to the
+    // boot janitor's keep-protected cleanup.
     if !saved_session_is_newer(&manager, &best.session)
-        && manager.save_session(&best.session).is_err()
+        && manager.save_session_edit(&best.session).is_err()
     {
         return None;
     }
@@ -12318,6 +12334,7 @@ async fn build_direct_workflow_tool(
     )
     .with_role_models(role_models)
     .with_api_config(config.clone())
+    .with_tool_schema_policy(config.tool_schema_policy.unwrap_or_default())
     .with_auto_model(route.auto_model)
     .with_reasoning_effort(reasoning_effort, reasoning_effort_auto)
     .with_agent_tool_surface_options(surface)
@@ -14049,6 +14066,38 @@ mod doctor_endpoint_tests {
     }
 
     #[test]
+    fn relaxed_schema_policy_doctor_does_not_claim_strict_schemas_are_sent() {
+        let config = Config {
+            strict_tool_mode: Some(true),
+            tool_schema_policy: Some(crate::config::ToolSchemaPolicy::Relaxed),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert!(status.enabled);
+        assert_eq!(status.status, "schema_relaxed");
+        assert!(!status.function_strict_sent);
+        assert!(status.recommended_base_url.is_none());
+        assert!(status.message.contains("required tool choice"));
+        assert!(status.message.contains("Tool.strict = Some(false)"));
+        assert!(
+            status
+                .message
+                .contains("without additional strict-schema preparation")
+        );
+        assert!(!status.message.contains("sends function.strict"));
+        assert_eq!(
+            doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
+            false
+        );
+        assert_eq!(
+            config.tool_schema_policy.unwrap_or_default().as_str(),
+            "relaxed"
+        );
+    }
+
+    #[test]
     fn strict_tool_mode_doctor_warns_for_non_beta_deepseek_endpoint() {
         let config = Config {
             strict_tool_mode: Some(true),
@@ -14463,7 +14512,6 @@ mod doctor_endpoint_tests {
 
         assert!(text.contains("/v1/models"));
         assert!(text.contains("/v1/chat/completions"));
-        assert!(!text.contains("api.deepseeki.com"));
     }
 }
 

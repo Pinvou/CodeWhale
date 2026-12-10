@@ -326,6 +326,7 @@ impl DeepSeekClient {
             // Emit synthetic MessageStart.
             yield Ok(StreamEvent::MessageStart {
                 message: MessageResponse {
+                    malformed_tool_arguments: None,
                     id: String::new(),
                     r#type: "message".to_string(),
                     role: "assistant".to_string(),
@@ -852,7 +853,8 @@ impl DeepSeekClient {
                 // A response with multiple reasoning groups cannot be replayed
                 // in its original order. Assistant message items also lose their
                 // identity and content-part boundaries in that representation.
-                if reasoning_origin.is_none()
+                if !done
+                    || reasoning_origin.is_none()
                     || !verified_tool_response
                     || saw_unopened_tool_call
                     || current_block_index.is_some()
@@ -866,6 +868,13 @@ impl DeepSeekClient {
                 for event in buffered_tool_events {
                     yield Ok(event);
                 }
+            }
+
+            if !done {
+                yield Err(anyhow::anyhow!(
+                    "Responses API stream closed before a terminal response event or [DONE]"
+                ));
+                return;
             }
 
             // Emit MessageStop.
@@ -892,6 +901,7 @@ impl DeepSeekClient {
         let mut stream = self.handle_responses_stream(prepared).await?;
 
         let mut response = MessageResponse {
+            malformed_tool_arguments: None,
             id: String::new(),
             r#type: "message".to_string(),
             role: "assistant".to_string(),
@@ -1502,7 +1512,12 @@ pub(super) fn convert_messages_to_responses_input(
 }
 
 /// Convert a CodeWhale tool definition to a Responses API function tool.
+/// The explicit non-strict clone only happens when normalization actually
+/// applies and the schema is within the shared depth limit (review
+/// 4689524222); otherwise the borrowed tool is used verbatim.
 fn tool_to_responses_function(tool: &Tool) -> Value {
+    let normalized = super::normalized_explicit_non_strict_tool(tool);
+    let tool = normalized.as_ref().unwrap_or(tool);
     let mut parameters = tool.input_schema.clone();
     let constraint_note = schema_sanitize::sanitize_for_responses(&mut parameters);
     let description = match constraint_note {

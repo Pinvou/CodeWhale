@@ -314,23 +314,26 @@ pub(crate) fn effective_max_output_tokens_for_route(
     route_limits: Option<RouteLimits>,
 ) -> u32 {
     let window = route_context_window_tokens(provider, model, route_limits);
-    let mut compatibility_source = output_ceiling_source(provider, model);
-    // Review 5929534479: the K3.1 catalogue rows publish the family's
-    // documented maximum, but a route that reports no output limit of its
-    // own (a custom gateway) provides no evidence it accepts requests that
-    // large. Scope the promoted maximum to routes that actually report it;
-    // such routes keep the family's default-sized conservative ceiling, and
-    // direct hosts and reported plan limits still carry the full maximum.
-    if compatibility_source
-        == OutputCeilingSource::Documented(crate::models::KIMI_K31_MAX_OUTPUT_TOKENS)
-        && crate::models::is_kimi_k31_documented_maximum_row(model)
-        && route_output_limit_tokens(route_limits).is_none()
-    {
-        compatibility_source =
-            OutputCeilingSource::Documented(crate::models::KIMI_K3_DEFAULT_MAX_COMPLETION_TOKENS);
-    }
-    let compatibility_cap = compatibility_source.clamp_tokens();
     let route_cap = route_output_limit_tokens(route_limits);
+    // The promotion keys on the route-reported cap being exactly the
+    // documented 1,048,576 K3/K3.1 maximum plus the `kimi-k3`/K3.1-family
+    // spelling — deliberately with no provider/endpoint conjunct: fresh route
+    // facts are authoritative, so an endpoint reporting the documented
+    // maximum for a documented-family spelling is treated as the documented
+    // surface. That concrete route fact provides stronger evidence than the
+    // conservative static model rows. Automatic request sizing still goes
+    // through effective_max_output_tokens.
+    let compatibility_source = if route_cap == Some(crate::models::DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
+        && (model
+            .trim()
+            .eq_ignore_ascii_case(crate::config::MOONSHOT_KIMI_K3_MODEL)
+            || crate::config::is_kimi_k31_model_spelling(model))
+    {
+        OutputCeilingSource::Documented(crate::models::DIRECT_KIMI_K3_MAX_OUTPUT_TOKENS)
+    } else {
+        output_ceiling_source(provider, model)
+    };
+    let compatibility_cap = compatibility_source.clamp_tokens();
     // With a known route window and no published output limit, reserve a
     // conservative part of that window. The model-only fallback reserved 64K even
     // for a configured 32K Ollama route, leaving just 1K for input (#5820).
@@ -441,44 +444,71 @@ pub(crate) fn auto_compact_default_for_route(
 
 #[cfg(test)]
 mod tests {
-    /// The K3.1 family inherits the K3-series budget facts (the static
-    /// model-facts rows plus the endpoint-aware route overrides), so no
-    /// spelling may fall to the uncatalogued 8,192 compat clamp and each
-    /// route's effective cap must match its K3 sibling exactly.
+    /// The K3.1 family inherits the K3-series budget facts, but the two
+    /// direct-platform spellings now carry the documented 1,048,576 output
+    /// maximum while the plan-tier-dependent membership spellings keep the
+    /// conservative 131,072 default. No spelling may fall to the uncatalogued
+    /// 8,192 compat clamp, and automatic (no-override) sizing must stay at the
+    /// ordinary 64K request cap for every spelling.
     #[test]
-    fn kimi_k31_budget_facts_match_the_k3_siblings() {
+    fn kimi_k31_budget_facts_split_direct_maximum_from_membership_floor() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let _removed = crate::test_support::EnvVarGuard::remove("CODEWHALE_MAX_OUTPUT_TOKENS");
+        // The override resolver falls back to the legacy DeepSeek var; a
+        // developer's exported DEEPSEEK_MAX_OUTPUT_TOKENS would clamp the
+        // cap to 8,192 and fail the sibling-equality assert spuriously
+        // (round-16 review).
+        let _removed_legacy =
+            crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
         use super::{
             OutputCeilingSource, effective_max_output_tokens_for_route, output_ceiling_source,
             route_context_window_tokens,
         };
         use crate::config::ApiProvider;
-        for model in [
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-            "k3.1-pro",
-            "k3.1-pro-highspeed",
-        ] {
+        for model in ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
             assert_eq!(
                 output_ceiling_source(ApiProvider::Moonshot, model),
                 OutputCeilingSource::Documented(1_048_576),
-                "{model} must publish the K3.1 documented output maximum"
+                "{model} must carry the documented direct-platform output maximum"
             );
             let cap = effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None);
             assert_ne!(
                 cap, 8_192,
                 "{model} must not take the uncatalogued compat clamp"
             );
+            assert_eq!(
+                cap, 65_536,
+                "{model}: automatic sizing stays the ordinary 64K request cap"
+            );
         }
-        // The K3.1 output rows publish the family's documented maximum
-        // (1,048,576) while the K3 rows keep the conservative default-sized
-        // ceiling. The provenance diverges; automatic default sizing does
-        // not (both route to the ordinary 64K cap), which is exactly the
-        // separation review 5927442709 asks for: default sizing stays a
-        // request-sizing fact, the ceiling is what clamps overrides.
-        assert_ne!(
+        for model in ["k3.1-pro", "k3.1-pro-highspeed"] {
+            assert_eq!(
+                output_ceiling_source(ApiProvider::Moonshot, model),
+                OutputCeilingSource::Documented(131_072),
+                "{model} must keep the conservative static output ceiling"
+            );
+            let cap = effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None);
+            assert_ne!(
+                cap, 8_192,
+                "{model} must not take the uncatalogued compat clamp"
+            );
+            assert_eq!(
+                cap, 65_536,
+                "{model}: automatic sizing stays the ordinary 64K request cap"
+            );
+        }
+        // Membership K3.1 and K3 rows still share the conservative
+        // default-sized ceiling; the direct spellings no longer do, because
+        // they carry the documented maximum rather than the K3 default.
+        assert_eq!(
             output_ceiling_source(ApiProvider::Moonshot, "k3.1-pro"),
             output_ceiling_source(ApiProvider::Moonshot, "k3"),
-            "K3.1 carries the documented maximum, not bare k3's default-sized ceiling"
+            "membership rows must not promote K3.1 by spelling alone"
+        );
+        assert_ne!(
+            output_ceiling_source(ApiProvider::Moonshot, "kimi-k3.1-pro"),
+            output_ceiling_source(ApiProvider::Moonshot, "k3"),
+            "direct K3.1 spellings carry the documented maximum, not the K3 default"
         );
         assert_eq!(
             effective_max_output_tokens_for_route(ApiProvider::Moonshot, "k3.1-pro", None),
@@ -497,18 +527,23 @@ mod tests {
         );
     }
 
-    /// The downgrade guard runs on the user-configured spelling, so case
-    /// variants and padding must name the same documented-maximum row as
-    /// their lowercase form and take the same conservative gateway ceiling
-    /// (review 5929534479). The drift is observable under an explicit
-    /// operator override between the two ceilings: with
-    /// `CODEWHALE_MAX_OUTPUT_TOKENS=262144` the guard must clamp every
-    /// spelling to 131,072, while the pre-delegation predicate let a
-    /// `KIMI-K3.1-PRO` variant keep the full 262,144 override against its
-    /// 1M ceiling. (With no override the ordinary 64K automatic sizing
-    /// masks the difference at this layer.)
+    /// Case variants keep the same ceiling split as their lowercase form
+    /// (review 5929534479). Under an explicit operator override
+    /// (`CODEWHALE_MAX_OUTPUT_TOKENS=262144`) the direct-platform variants
+    /// now reach the documented 1,048,576 maximum with no route facts — the
+    /// override is no longer silently downgraded to 131,072 — while the
+    /// plan-tier-dependent membership variants stay clamped to the
+    /// conservative ceiling. The route-fact-keyed promotion
+    /// (`route_cap == Some(1_048_576)`) still exists on top of this; this
+    /// test pins the no-route-fact direction, whatever letter case the id
+    /// uses.
     #[test]
-    fn kimi_k31_downgrade_guard_matches_spelling_variants() {
+    fn kimi_k31_variant_spellings_split_direct_maximum_from_membership_ceiling() {
+        // #175's fail-closed direction is preserved where it still applies:
+        // a membership variant (`K3.1-PRO-HIGHSPEED`) must not dodge the
+        // conservative ceiling. The direct variant (`KIMI-K3.1-PRO`) is the
+        // deliberate change: an explicit override is honored up to the
+        // documented maximum instead of being downgraded.
         use super::{
             OutputCeilingSource, effective_max_output_tokens_for_route, output_ceiling_source,
         };
@@ -516,108 +551,158 @@ mod tests {
         let _env_lock = crate::test_support::lock_test_env();
         let _override =
             crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "262144");
-        for model in ["kimi-k3.1-pro", "KIMI-K3.1-PRO", "K3.1-PRO-HIGHSPEED"] {
-            assert!(
-                crate::models::is_kimi_k31_documented_maximum_row(model),
-                "{model} must be recognized as a documented-maximum row"
-            );
+        for model in ["kimi-k3.1-pro", "KIMI-K3.1-PRO"] {
+            // Exact values, not just negatives: a mutation that clamped the
+            // variants to some other number (8K, 200K, …) must fail here.
             assert_eq!(
                 output_ceiling_source(ApiProvider::Moonshot, model),
                 OutputCeilingSource::Documented(1_048_576),
-                "{model} must publish the family's documented maximum"
+                "{model} must carry the documented direct-platform maximum"
+            );
+            assert_eq!(
+                effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None),
+                262_144,
+                "{model} must honor the explicit override on a route with no output limit"
+            );
+        }
+        for model in ["k3.1-pro-highspeed", "K3.1-PRO-HIGHSPEED"] {
+            assert_eq!(
+                output_ceiling_source(ApiProvider::Moonshot, model),
+                OutputCeilingSource::Documented(131_072),
+                "{model} must keep the family's conservative documented ceiling"
             );
             assert_eq!(
                 effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None),
                 131_072,
-                "{model} must take the conservative K3.1 ceiling on a route with no output limit, not the operator override"
+                "{model} must clamp to the conservative ceiling on a route with no output limit"
             );
         }
         // Padding is a different story: the capability layer matches the
         // catalogue by lowercased id without trimming, so a padded spelling
         // is not catalogue-recognized at all and fails closed (stricter
-        // than the guard). Pin that direction too.
+        // than any ceiling). Pin that direction too.
         assert_eq!(
             effective_max_output_tokens_for_route(ApiProvider::Moonshot, " Kimi-K3.1-Pro ", None),
             8_192,
             "a padded spelling must fail closed, not inherit either ceiling"
         );
         // Neighboring families stay negative for the variant spellings too.
-        assert!(!crate::models::is_kimi_k31_documented_maximum_row(
-            "KIMI-K3"
-        ));
-        assert!(!crate::models::is_kimi_k31_documented_maximum_row(
-            "KIMI-K2"
-        ));
+        assert_ne!(
+            output_ceiling_source(ApiProvider::Moonshot, "KIMI-K3"),
+            OutputCeilingSource::Documented(1_048_576)
+        );
+        assert_ne!(
+            output_ceiling_source(ApiProvider::Moonshot, "KIMI-K2"),
+            OutputCeilingSource::Documented(1_048_576)
+        );
     }
-
     #[test]
-    fn kimi_k31_explicit_override_survives_the_direct_route_maximum() {
+    fn kimi_k3_family_explicit_override_survives_the_direct_route_maximum() {
         let _env_lock = crate::test_support::lock_test_env();
-        // Review 5927442709: the K3.1 catalogue rows must publish the
-        // family's documented maximum, not its 131,072 default — otherwise
-        // an explicit override larger than the default was clamped to the
-        // default even though the direct route correctly records the 1M
-        // maximum. The resolved-route cap here plus the prepared-request pin
-        // in the client tests cover the chain end to end.
-        let _guard = crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "262144");
+        let _removed_legacy =
+            crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
+        // Static rows stay conservative, while exact direct-route facts carry
+        // the documented 1M maximum. The resolved-route cap here plus the
+        // prepared-request pin in the client tests cover the chain end to end.
+        let _guard =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "1048576");
         let limits = RouteLimits {
-            context_tokens: Some(1_048_576),
+            // Isolate the output-ceiling regression from the independent
+            // context-window input/headroom reservation.
+            context_tokens: Some(1_048_576 + 2_048),
             output_tokens: Some(1_048_576),
             ..RouteLimits::default()
         };
-        for model in ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
+        for model in ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
             assert_eq!(
                 effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, Some(limits)),
-                262_144,
-                "{model} must keep the explicit override under the 1M direct-route maximum"
+                1_048_576,
+                "{model} must keep the explicit override up to the 1M direct-route maximum"
             );
         }
         for model in ["k3.1-pro", "k3.1-pro-highspeed"] {
             assert_eq!(
                 effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, Some(limits)),
-                262_144,
+                1_048_576,
                 "{model} must keep the explicit override under the reported plan maximum"
             );
         }
         drop(_guard);
         let _removed = crate::test_support::EnvVarGuard::remove("CODEWHALE_MAX_OUTPUT_TOKENS");
-        assert_eq!(
-            effective_max_output_tokens_for_route(
-                ApiProvider::Moonshot,
-                "kimi-k3.1-pro",
-                Some(limits)
-            ),
-            65_536,
-            "automatic K3.1 requests keep the ordinary 64K default sizing"
-        );
+        for model in ["kimi-k3", "kimi-k3.1-pro"] {
+            assert_eq!(
+                effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, Some(limits)),
+                65_536,
+                "automatic {model} requests keep the ordinary 64K default sizing"
+            );
+        }
     }
 
     #[test]
-    fn kimi_k31_gateway_without_an_output_limit_keeps_the_conservative_ceiling() {
-        // Review 5929534479: the 1M maximum is scoped to routes that report
-        // it. A gateway supplies no output limit, so it gives no evidence it
-        // accepts requests that large — the explicit override keeps the
-        // family's default-sized conservative ceiling there, exactly as on
-        // the pre-promotion rows.
+    fn one_m_route_fact_does_not_promote_non_k3_spellings() {
+        // The promotion is spelling-gated: a 1,048,576 route fact promotes
+        // the K3 family only. Deleting the spelling disjunct let a plain K2
+        // spelling inherit a 1M compatibility ceiling on a 1M-reporting
+        // route while its static ceiling stays 32,768 — the negative
+        // direction was unpinned until this test (round-17 review).
         let _env_lock = crate::test_support::lock_test_env();
+        let _guard =
+            crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "1048576");
+        let limits = RouteLimits {
+            context_tokens: Some(1_048_576 + 2_048),
+            output_tokens: Some(1_048_576),
+            ..RouteLimits::default()
+        };
+        for model in ["kimi-k2.7-code", "kimi-k2.6", "kimi-k2.7-code-highspeed"] {
+            assert_eq!(
+                effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, Some(limits)),
+                32_768,
+                "{model} keeps its static ceiling even when the route reports 1M"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_k31_direct_override_survives_a_gateway_without_an_output_limit() {
+        // A gateway (or an offline start) supplies no output limit, so there
+        // are no route facts to promote anything. An explicit operator
+        // override on a DIRECT K3.1 spelling must still be honored up to the
+        // documented 1,048,576 maximum rather than silently downgraded to the
+        // 131,072 vendor default. `kimi-k3` and the plan-tier-dependent
+        // membership spellings keep the conservative ceiling, and fresh route
+        // facts remain authoritative when they explicitly report a maximum.
+        let _env_lock = crate::test_support::lock_test_env();
+        let _removed_legacy =
+            crate::test_support::EnvVarGuard::remove("DEEPSEEK_MAX_OUTPUT_TOKENS");
         let _guard = crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "262144");
-        for model in [
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-            "k3.1-pro",
-            "k3.1-pro-highspeed",
-        ] {
+        let context_only = RouteLimits {
+            context_tokens: Some(1_048_576),
+            ..RouteLimits::default()
+        };
+        for model in ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
             // No route facts at all.
+            assert_eq!(
+                effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None),
+                262_144,
+                "{model} on a route with no output fact must honor the explicit override"
+            );
+            // Route reports context but no output limit — same conclusion.
+            assert_eq!(
+                effective_max_output_tokens_for_route(
+                    ApiProvider::Moonshot,
+                    model,
+                    Some(context_only)
+                ),
+                262_144,
+                "{model} with a context-only route must honor the explicit override"
+            );
+        }
+        for model in ["kimi-k3", "k3.1-pro", "k3.1-pro-highspeed"] {
             assert_eq!(
                 effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None),
                 131_072,
                 "{model} on a route with no output fact keeps the conservative ceiling"
             );
-            // Route reports context but no output limit — same conclusion.
-            let context_only = RouteLimits {
-                context_tokens: Some(1_048_576),
-                ..RouteLimits::default()
-            };
             assert_eq!(
                 effective_max_output_tokens_for_route(
                     ApiProvider::Moonshot,
@@ -642,6 +727,39 @@ mod tests {
             ),
             262_144
         );
+        // The documented maximum itself is reachable without an output fact
+        // when the route window leaves room for the input floor + headroom.
+        drop(_guard);
+        let _max = crate::test_support::EnvVarGuard::set("CODEWHALE_MAX_OUTPUT_TOKENS", "1048576");
+        let roomy_context_only = RouteLimits {
+            context_tokens: Some(1_048_576 + 2_048),
+            ..RouteLimits::default()
+        };
+        assert_eq!(
+            effective_max_output_tokens_for_route(
+                ApiProvider::Moonshot,
+                "kimi-k3.1-pro",
+                Some(roomy_context_only)
+            ),
+            1_048_576,
+            "a context-only route must not cap the override below the documented maximum"
+        );
+        // With no route facts at all the 1M window only leaves room for the
+        // 1,024 input floor plus 1,024 headroom — never a 131,072 downgrade.
+        assert_eq!(
+            effective_max_output_tokens_for_route(ApiProvider::Moonshot, "kimi-k3.1-pro", None),
+            1_048_576 - 2_048,
+            "offline, the override is limited only by the window's input floor and headroom"
+        );
+        drop(_max);
+        let _removed = crate::test_support::EnvVarGuard::remove("CODEWHALE_MAX_OUTPUT_TOKENS");
+        for model in ["kimi-k3.1-pro", "k3.1-pro"] {
+            assert_eq!(
+                effective_max_output_tokens_for_route(ApiProvider::Moonshot, model, None),
+                65_536,
+                "automatic {model} requests keep the ordinary 64K default sizing"
+            );
+        }
     }
 
     #[test]

@@ -269,6 +269,25 @@ pub struct Tool {
     pub defer_loading: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_examples: Option<Vec<serde_json::Value>>,
+    /// Strict-mode choice for this tool, honored on every provider.
+    ///
+    /// - `None`: the provider default. Moonshot Chat Completions applies its
+    ///   strict schema projection, and a strict tool mode may opt the schema
+    ///   in when it is strict-eligible.
+    /// - `Some(true)`: strict.
+    /// - `Some(false)`: an explicit, provider-independent opt-out from strict
+    ///   schema handling. No lane rewrites the schema into a strict subset or
+    ///   sends `strict: true` for it; the flag itself reaches the wire only
+    ///   where the dialect has a non-strict entry (Moonshot Chat
+    ///   Completions).
+    ///
+    /// For `Some(true)` the flag itself also reaches lanes that carry it:
+    /// Anthropic Messages emits `strict: true` for a `Some(true)` tool, and
+    /// generic OpenAI-compatible Chat lanes keep the field for a `Some(true)`
+    /// tool (it is stripped only for `Some(false)` and when the DeepSeek
+    /// base URL has no strict entry), so a user opt-in transmits the flag to
+    /// those endpoints, not only to Moonshot (round-11 review corrects the
+    /// earlier "Moonshot-only wire" wording).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

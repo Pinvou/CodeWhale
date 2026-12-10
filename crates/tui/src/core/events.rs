@@ -850,10 +850,22 @@ pub fn bounded_gate_reason(reason: &str) -> String {
     out
 }
 
-fn is_bidi_format_control(c: char) -> bool {
+/// One shared predicate for every hostile-text surface (provider error
+/// frames, projection warnings, permission escapes): the full bidi/isolate
+/// control set PLUS the Arabic letter mark and the line/paragraph
+/// separators, which the older divergent copies disagreed on — U+061C is a
+/// format control `char::is_control()` does not catch, and a surviving one
+/// flips the bidi rendering of everything after it (round-16 review).
+pub(crate) fn is_bidi_format_control(c: char) -> bool {
     matches!(
         c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
     )
 }
 

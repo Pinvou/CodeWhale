@@ -58,6 +58,15 @@ pub struct MemorySearchTool;
 
 #[async_trait]
 impl ToolSpec for MemorySearchTool {
+    // The schema uses MFJS-unsupported keywords (bounds / nested or root
+    // composition), so the strict projection would drop this tool from
+    // every Moonshot request. Opt into the explicit strict:false relaxed
+    // lane: the original schema ships verbatim behind the object-root
+    // proof and local resource budgets (same escape as apply_patch).
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &'static str {
         "memory_search"
     }
@@ -229,9 +238,6 @@ mod tests {
         assert!(result.content.contains("lines="));
         assert_eq!(result.metadata.unwrap()["untrusted"], true);
 
-        // Round-2 review pin: every hit must print the `#<id>` that
-        // memory_get accepts, or memory_get is unreachable through its
-        // documented input.
         let hit_line = result
             .content
             .lines()
@@ -308,11 +314,14 @@ mod tests {
                 "first workspace note",
             )
             .unwrap();
+        // The fixture word must not trip the sensitive-content gate the
+        // write path enforces; the test is about scope boundaries, not
+        // content screening.
         let second_hit = store
             .remember(
                 crate::native_memory::MemoryScope::Workspace,
                 Some(&second_id),
-                "second workspace secret",
+                "second workspace exclusion",
             )
             .unwrap();
 
@@ -322,7 +331,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.content.contains("first workspace note"));
-        assert!(!result.content.contains("second workspace secret"));
+        assert!(!result.content.contains("second workspace exclusion"));
 
         let error = MemoryGetTool
             .execute(json!({"id": second_hit.id}), &context)

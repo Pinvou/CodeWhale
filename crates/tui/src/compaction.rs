@@ -2066,6 +2066,7 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("scripted summary responses exhausted"))?;
             let content = outcome?;
             Ok(crate::models::MessageResponse {
+                malformed_tool_arguments: None,
                 id: "summary-scripted".to_string(),
                 r#type: "message".to_string(),
                 role: "assistant".to_string(),
@@ -2115,6 +2116,7 @@ mod tests {
         ) -> anyhow::Result<crate::models::MessageResponse> {
             *self.request.lock().expect("capture summary request") = Some(request);
             Ok(crate::models::MessageResponse {
+                malformed_tool_arguments: None,
                 id: "summary-fixture".to_string(),
                 r#type: "message".to_string(),
                 role: "assistant".to_string(),
@@ -2794,6 +2796,7 @@ mod tests {
             _request: MessageRequest,
         ) -> anyhow::Result<crate::models::MessageResponse> {
             Ok(crate::models::MessageResponse {
+                malformed_tool_arguments: None,
                 id: "summary-truncated".to_string(),
                 r#type: "message".to_string(),
                 role: "assistant".to_string(),
