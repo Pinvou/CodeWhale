@@ -483,6 +483,7 @@
   "CmdPluginDetailSchema": "Schema:\n{schema}",
   "CmdPluginDetailApproval": "Approval: {approval}",
   "CmdPluginDetailPath": "Path: {path}",
+  "MemorySensitiveNoteRefusal": "Memory note refused because it may contain sensitive data such as credentials, tokens, passwords, phone numbers, or ID numbers. Memory is stored as plain text and included in future prompts. Restate the durable fact without sensitive values, or use a dedicated credential store.",
   "CmdMemoryDescription": "Inspect or manage the persistent user-memory file",
   "CmdModeDescription": "Switch permissions or open the mode picker",
   "CmdModelDescription": "Switch or view current model",

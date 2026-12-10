@@ -483,6 +483,7 @@
   "CmdPluginDetailSchema": "スキーマ:\n{schema}",
   "CmdPluginDetailApproval": "承認: {approval}",
   "CmdPluginDetailPath": "パス: {path}",
+  "MemorySensitiveNoteRefusal": "認証情報、トークン、パスワード、電話番号、ID 番号などの機密情報が含まれている可能性があるため、メモを保存できません。メモはプレーンテキストとして保存され、今後のプロンプトに含まれます。機密情報を除いて、長期保存が必要な情報に言い換えるか、専用の認証情報ストアを使用してください。",
   "CmdMemoryDescription": "永続ユーザーメモリファイルを確認・管理",
   "CmdModeDescription": "権限を切り替えるか、モードピッカーを開く",
   "CmdModelDescription": "現在のモデルを切り替え・確認",

@@ -826,7 +826,16 @@ impl CommandMemoryContext for MemoryAdapter<'_> {
                 source: hit.source,
                 line_start: hit.line_start,
             }),
-            Err(err) => Err(err.to_string()),
+            Err(err) => {
+                if err
+                    .downcast_ref::<crate::native_memory::SensitiveNoteRefusal>()
+                    .is_some()
+                {
+                    Err(tr(app.ui_locale, MessageId::MemorySensitiveNoteRefusal).into_owned())
+                } else {
+                    Err(err.to_string())
+                }
+            }
         }
     }
 
@@ -843,7 +852,16 @@ impl CommandMemoryContext for MemoryAdapter<'_> {
                 destination: store.global_path(),
             }),
             Ok(false) => Ok(MemoryImportOutcome::Skipped),
-            Err(err) => Err(err.to_string()),
+            Err(err) => {
+                if err
+                    .downcast_ref::<crate::native_memory::SensitiveNoteRefusal>()
+                    .is_some()
+                {
+                    Err(tr(app.ui_locale, MessageId::MemorySensitiveNoteRefusal).into_owned())
+                } else {
+                    Err(err.to_string())
+                }
+            }
         }
     }
 
@@ -3658,6 +3676,25 @@ mod tests {
             memory.import().expect("second"),
             MemoryImportOutcome::Skipped
         );
+    }
+
+    #[test]
+    fn memory_adapter_localizes_sensitive_remember_and_import_refusals() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("memory.md"), "`sk-live-abc123`").unwrap();
+        let mut app = memory_test_app(&tmp, true);
+        app.ui_locale = Locale::ZhHans;
+        let expected = tr(app.ui_locale, MessageId::MemorySensitiveNoteRefusal).into_owned();
+        let mut bundle = app.command_contexts();
+        let memory = bundle.parts().memory.expect("memory facet");
+
+        let remember = memory
+            .remember(MemoryRememberTarget::Global, "`sk-live-abc123`")
+            .unwrap_err();
+        assert_eq!(remember, expected);
+
+        let import = memory.import().unwrap_err();
+        assert_eq!(import, expected);
     }
 
     #[test]
