@@ -959,12 +959,33 @@ fn open_owned_credentials_directory(directory: &Path) -> Result<XaiOAuthCredenti
         .access_mode(FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    let final_directory = secure_options.open(directory).with_context(|| {
-        format!(
-            "opening Codewhale credentials directory for owner-only security: {}",
-            crate::quote_os_path(directory)
-        )
-    })?;
+    // A directory freshly created by a test fixture can stay briefly held by
+    // an indexer/AV scan, so this WRITE_DAC open fails with ERROR_ACCESS_DENIED
+    // even though the tree is ours. Retry a few times before giving up; any
+    // other error propagates immediately.
+    let final_directory = {
+        let mut final_directory = None;
+        for attempt in 0..5 {
+            match secure_options.open(directory) {
+                Ok(handle) => {
+                    final_directory = Some(handle);
+                    break;
+                }
+                Err(error) if error.raw_os_error() == Some(5) && attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "opening Codewhale credentials directory for owner-only security: {}",
+                            crate::quote_os_path(directory)
+                        )
+                    });
+                }
+            }
+        }
+        final_directory.expect("the loop always sets the handle or returns")
+    };
     validate_windows_handle_path(&final_directory, directory, true)?;
     secure_windows_owner_only_handle(&final_directory, true)
         .context("securing Codewhale credentials directory for the current user")?;
