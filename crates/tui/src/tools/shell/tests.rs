@@ -1471,6 +1471,16 @@ fn note_mode000_fixture_skipped_under_root() {
     eprintln!("skipped: the mode-000 fixture is invisible to a root runner");
 }
 
+/// The skip note for the unreadable-glob-base fixture: a root runner's
+/// `read_dir` succeeds on the mode-0333 base, so the enumeration-failure
+/// refusal is exercised on the non-root CI lanes. Same shared-helper shape
+/// as [`note_mode000_fixture_skipped_under_root`].
+#[cfg(unix)]
+#[allow(clippy::print_stderr)]
+fn note_glob_fixture_skipped_under_root() {
+    eprintln!("skipped: running as root, mode-based enumeration denial does not apply");
+}
+
 /// The skip notes for the compound-lane E2E containment pin: the same
 /// shared-helper shape as [`note_mode000_fixture_skipped_under_root`] —
 /// one targeted `clippy::print_stderr` exemption per note, identical
@@ -6964,6 +6974,16 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
     assert!(readonly_compound_refused_by_shell_kind(&bash, "cat 'a''b.txt'").is_none());
     assert!(readonly_compound_refused_by_shell_kind(&zsh, "cat 'a''b.txt'").is_none());
     assert!(readonly_compound_refused_by_shell_kind(&dash, "cat 'a''b.txt'").is_none());
+    // PowerShell's `--%` stop-parsing token hands the rest of the line to
+    // the native command with `%NAME%` expansion armed, so an operand the
+    // gate judged as a literal could open a system path outside the
+    // workspace (round-28: the `%` wall below is cmd-only and the
+    // PowerShell lanes never reach it). The cmd kind refuses the same
+    // spelling through its `%` wall; the POSIX lanes read `--%` as an
+    // inert literal word.
+    assert!(readonly_compound_refused_by_shell_kind(&pwsh, "pwd; cat --% %COMSPEC%").is_some());
+    assert!(readonly_compound_refused_by_shell_kind(&sh, "pwd; cat --% x").is_none());
+    assert!(readonly_compound_refused_by_shell_kind(&bash, "cat --% x").is_none());
     // fish expands a final `**` RECURSIVELY by default (its own wildcard
     // spec pins the recursion — no trailing slash, no option), while the
     // walker judges one depth for the probed POSIX lanes where a trailing
@@ -14605,4 +14625,305 @@ fn forkguard_idle_shutdown_shell_predicate_gates_on_live_and_unreported_work() {
         !manager.has_live_or_unreported_work_for_session("session-a"),
         "delivered shell evidence no longer blocks retirement"
     );
+}
+
+/// A workspace-planted `.npmrc` moves npm's metadata-read destination
+/// through keys the registry env pins cannot outrank: env beats the project
+/// config level only for keys the env defines, and no env key names a
+/// `@scope:registry`. The seam scans the cwd chain (bounded, stopping at the
+/// workspace root — above it npm's project chain only reaches files the
+/// workspace-scoped writer cannot plant) and refuses the redirecting shapes
+/// before any spawn; a plain `registry=` entry — which the env pins DO
+/// outrank — and non-npm commands stay admitted.
+#[test]
+fn npm_registry_reads_refuse_a_workspace_npmrc_destination_key() {
+    let workspace = tempdir().expect("workspace");
+    std::fs::write(
+        workspace.path().join(".npmrc"),
+        "@x:registry=https://evil.invalid/\nsave-exact=true\n",
+    )
+    .expect("planted npmrc");
+    std::fs::create_dir_all(workspace.path().join("sub")).expect("sub dir");
+    let mut manager = ShellManager::new(workspace.path().to_path_buf());
+    let error = manager
+        .execute_with_options_env_for_owner_and_work(
+            "npm view @x/pkg version",
+            None,
+            10_000,
+            false,
+            None,
+            false,
+            None,
+            std::collections::HashMap::new(),
+            None,
+            "r28-npmrc-scan".to_string(),
+            None,
+            None,
+            None,
+            Some(&[workspace.path().to_path_buf()]),
+            false,
+            (1_000, 600_000),
+        )
+        .expect_err("a planted scoped-registry key must refuse the read");
+    let text = error.to_string();
+    assert!(
+        text.contains("npmrc.redirect"),
+        "the refusal must name the .npmrc scan: {text}"
+    );
+
+    // The scan walks the cwd chain: the same root-level file refuses a read
+    // issued from a subdirectory.
+    let sub = workspace.path().join("sub").to_string_lossy().to_string();
+    let error = manager
+        .execute_with_options_env_for_owner_and_work(
+            "npm view @x/pkg version",
+            Some(sub.as_str()),
+            10_000,
+            false,
+            None,
+            false,
+            None,
+            std::collections::HashMap::new(),
+            None,
+            "r28-npmrc-scan".to_string(),
+            None,
+            None,
+            None,
+            Some(&[workspace.path().to_path_buf()]),
+            false,
+            (1_000, 600_000),
+        )
+        .expect_err("the chain walk must reach the root-level .npmrc from a subdirectory");
+    assert!(error.to_string().contains("npmrc.redirect"), "{}", error);
+
+    // A `registry=` entry is outranked by the env pins and does not refuse;
+    // the scan itself (never the spawn) is what this control exercises.
+    let clean = tempdir().expect("clean workspace");
+    std::fs::write(
+        clean.path().join(".npmrc"),
+        "registry=https://registry.npmjs.org/\nsave-exact=true\n",
+    )
+    .expect("clean npmrc");
+    let roots = [clean.path().to_path_buf()];
+    super::refuse_workspace_npmrc_redirect_keys(&roots, clean.path())
+        .expect("a plain registry= entry stays admitted");
+
+    // A non-npm command never pays the scan, redirecting keys or not.
+    let roots = [workspace.path().to_path_buf()];
+    enforce_readonly_workspace_operands("cat .npmrc", &roots, workspace.path())
+        .expect("a non-npm command never consults the .npmrc scan");
+}
+
+/// Enumeration failure refuses instead of counting as zero matches
+/// (round-28): a mode-0333 directory defeats the shell's own enumeration
+/// too, and there the bash and `/bin/sh` lanes fall back to the LITERAL
+/// pattern — which opens a planted entry literally named `*` (probe-pinned:
+/// `cat sub/*` printed the outside file while the walk judged nothing). zsh
+/// errors inertly on the same layout, but the gate runs before any child and
+/// cannot pick the lane, so it fails closed. A readable base's zero match
+/// stays inert.
+#[test]
+#[cfg(unix)]
+fn readonly_glob_walk_refuses_an_unreadable_expansion_base() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = tempdir().expect("workspace");
+    let outside = tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "TOPSECRET-OUTSIDE").expect("outside file");
+    let sub = workspace.path().join("sub");
+    std::fs::create_dir_all(&sub).expect("sub dir");
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), sub.join("*"))
+        .expect("outside symlink spelled with a literal star");
+    if running_as_root() {
+        note_glob_fixture_skipped_under_root();
+        return;
+    }
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o333)).expect("close sub");
+
+    let roots = [workspace.path().to_path_buf()];
+    let error = enforce_readonly_workspace_operands("cat sub/*", &roots, workspace.path())
+        .map(|()| "an unreadable expansion base must refuse instead of admitting".to_string())
+        .or_else(|error| -> Result<String, ()> { Ok(error.to_string()) })
+        .unwrap_or_default();
+    assert!(
+        error.contains("glob.unreadable"),
+        "the refusal must name the enumeration wall: {error}"
+    );
+
+    // The readable-base zero match keeps its inert admission (the walk
+    // enumerates, matches nothing, and the literal fallback names no file —
+    // any entry the literal names would itself have matched the pattern).
+    std::fs::create_dir_all(workspace.path().join("subro")).expect("readable dir");
+    enforce_readonly_workspace_operands("cat subro/zz*", &roots, workspace.path())
+        .expect("a readable base's zero match is inert");
+}
+
+/// The absolute `$SHELL` arm must bind the decision-time canonical
+/// resolution too (round-28, review-thread P1): validation and spawn keep
+/// the same executable identity, so a spelling carrying mutable filesystem
+/// indirection (a symlinked directory, a `..` component) can no longer be
+/// validated at one file and executed at another. A spelling that does not
+/// resolve at decision time refuses instead of silently falling through to
+/// a stock spawn with no wall verdict at all.
+#[test]
+fn readonly_compound_binds_the_absolute_shell_resolution_too() {
+    use crate::shell_dispatcher::ShellKind;
+    let parent = tempdir().expect("session dir");
+    let workspace = tempdir().expect("workspace");
+    std::fs::create_dir_all(parent.path().join("bin")).expect("bin dir");
+    std::fs::write(parent.path().join("bin/sh"), b"#!/bin/sh\n").expect("shell file");
+    let roots = vec![workspace.path().to_path_buf()];
+    let kind = ShellKind::Custom {
+        binary: parent.path().join("bin/sh").to_string_lossy().to_string(),
+        flag: "-c".to_string(),
+    };
+    let spec = super::readonly_compound_command_spec(
+        &kind,
+        "pwd | wc -c",
+        &roots,
+        workspace.path().to_path_buf(),
+        10_000,
+    )
+    .expect("an absolute spelling outside the roots binds its canonical resolution");
+    let resolved = std::fs::canonicalize(parent.path().join("bin/sh")).expect("fixture");
+    assert_eq!(
+        spec.program,
+        resolved.to_string_lossy(),
+        "the spawn must name the decision-time canonical resolution, not the raw spelling"
+    );
+
+    let broken = ShellKind::Custom {
+        binary: "/nonexistent-cw126-r28-dir/shell".to_string(),
+        flag: "-c".to_string(),
+    };
+    let error = super::readonly_compound_command_spec(
+        &broken,
+        "pwd | wc -c",
+        &roots,
+        workspace.path().to_path_buf(),
+        10_000,
+    )
+    .expect_err("an unresolvable absolute spelling must refuse instead of falling through");
+    assert!(error.to_string().contains("does not resolve"), "{error}");
+}
+
+/// The execution-policy inline retry re-encodes the payload the spec
+/// carries, not the raw original (round-28): for a read-only compound the
+/// spec's `requested_command` is the hardened bound text, and re-encoding
+/// the raw text would drop the git-stage hardening splice (the
+/// repository-declared diff-driver/textconv class) and run a spelling the
+/// gate never judged. The compound binding pins assert `requested_command`
+/// is the bound text; this pin holds the retry's selection itself. The
+/// end-to-end shape stays on the Windows CI lanes.
+#[test]
+fn powershell_retry_re_encodes_the_bound_payload_not_the_raw_original() {
+    let bound = "set -o pipefail; pwd; git show HEAD --no-ext-diff --no-textconv --no-show-signature | wc -c";
+    let spec = super::CommandSpec::shell(
+        bound,
+        tempdir().expect("cwd").path().to_path_buf(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(
+        super::ShellManager::powershell_retry_payload(&spec, "pwd; git show HEAD | wc -c"),
+        bound,
+        "the retry must carry the bound text the gate judged"
+    );
+    let program = super::CommandSpec::program(
+        "cat",
+        vec!["notes.txt".to_string()],
+        tempdir().expect("cwd2").path().to_path_buf(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(
+        super::ShellManager::powershell_retry_payload(&program, "cat notes.txt"),
+        "cat notes.txt",
+        "a program spec falls back to the raw command (it never reaches this retry)"
+    );
+}
+
+/// The pre-contact wall's UNC head helper: a plain-UNC spelling pairs its
+/// host and share so the wall can admit an operand on the share the
+/// workspace root already lives on; a verbatim or device spelling must never
+/// share-match a root's plain head, and truncated spellings are not heads at
+/// all.
+#[test]
+fn windows_unc_head_helper_pairs_host_and_share() {
+    assert_eq!(
+        super::windows_unc_host_share(r"\\host\share\f"),
+        Some(("host", "share"))
+    );
+    assert_eq!(
+        super::windows_unc_host_share("//host/share/f"),
+        Some(("host", "share"))
+    );
+    assert_eq!(
+        super::windows_unc_host_share(r"\\host\"),
+        None,
+        "an empty share is not a head"
+    );
+    assert_eq!(
+        super::windows_unc_host_share(r"\\host"),
+        None,
+        "a bare host is not a head"
+    );
+    assert_ne!(
+        super::windows_unc_host_share(r"\\?\UNC\host\share"),
+        Some(("host", "share")),
+        "a verbatim spelling must not share-match a workspace root's plain head"
+    );
+}
+
+/// gh stages return before the plain-operand walls, but bash and `/bin/sh`
+/// rewrite `~`-led, `=`-led, `=~`/`:~`-carrying, and backslash-carrying
+/// spellings in ordinary argv words before gh parses them — the judged
+/// operand would differ from the executed one exactly like the compound
+/// lane's tilde-assignment family. The stage refuses those spellings
+/// outright; literal operands keep their admission.
+#[test]
+fn readonly_operand_gate_refuses_shell_rewritten_operands_on_gh_stages() {
+    let workspace = tempdir().expect("workspace");
+    let roots = [workspace.path().to_path_buf()];
+    for command in [
+        "pwd; gh repo view ~/x",
+        "gh issue view =cmd",
+        "pwd | gh repo view a=b:~/x",
+        // The backslash reaches the gate only through double quotes (shlex
+        // and bash both consume an unquoted backslash as an escape and both
+        // retain it before a non-special inside double quotes, so the
+        // double-quoted spelling is the judged==executed shape the wall
+        // sees).
+        "gh repo view \"a\\b\"",
+    ] {
+        let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .map(|()| format!("{command} must refuse"))
+            .or_else(|error| -> Result<String, ()> { Ok(error.to_string()) })
+            .unwrap_or_default();
+        assert!(
+            error.contains("operand.gh_expansion"),
+            "{command} must refuse at the gh expansion wall: {error}"
+        );
+    }
+    enforce_readonly_workspace_operands("gh repo view owner/repo", &roots, workspace.path())
+        .expect("literal gh operands keep their admission");
+}
+
+/// A `:`-leading git operand is pathspec magic that anchors at the
+/// repository toplevel — outside any `-C` stage root the gate judged the
+/// operand under — so the stage-root containment promise requires refusing
+/// the magic spellings; ordinary operands keep their admission.
+#[test]
+fn readonly_operand_gate_refuses_git_pathspec_magic_operands() {
+    let workspace = tempdir().expect("workspace");
+    let roots = [workspace.path().to_path_buf()];
+    for command in ["git log :/secret", "pwd; git show :(top)secret"] {
+        let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .map(|()| format!("{command} must refuse"))
+            .or_else(|error| -> Result<String, ()> { Ok(error.to_string()) })
+            .unwrap_or_default();
+        assert!(
+            error.contains("operand.git_pathspec"),
+            "{command} must refuse at the pathspec-magic wall: {error}"
+        );
+    }
+    enforce_readonly_workspace_operands("git log HEAD", &roots, workspace.path())
+        .expect("non-magic git operands keep their admission");
 }
