@@ -2931,11 +2931,13 @@ impl ShellManager {
         // Create command spec and prepare sandboxed environment
         let spec = if let Some(roots) = readonly_roots {
             // A workspace-planted `.npmrc` moves npm's metadata-read
-            // destination through keys the registry env pins cannot beat:
-            // env outranks the project config level only for keys the env
-            // defines, and no env key names a `@scope:registry`. Scan the
-            // cwd chain the way npm walks it and refuse the redirecting
-            // shapes loudly (round-28).
+            // destination, route, or TLS trust through keys the registry env
+            // pins cannot beat (round-28/29). The manager-level scan keys on
+            // the dispatch working directory and covers every caller that
+            // reaches this fn without the Bash tool's operand gate; the
+            // tool path additionally scans the FOLDED cwd inside the gate's
+            // spawn_blocking block (a `cd sub` segment moves npm's project
+            // chain below this base — that scan is the superset here).
             if crate::command_safety::command_reaches_npm_registry_readonly(command) {
                 refuse_workspace_npmrc_redirect_keys(roots, &work_dir)?;
             }
@@ -4950,26 +4952,76 @@ fn readonly_npm_registry_env_pins() -> Vec<(&'static str, String)> {
 }
 
 /// Refuse an admitted npm metadata read when the workspace cwd chain carries
-/// an `.npmrc` that could move the read's destination. The registry env pins
-/// beat the project config level only for keys they define — env outranks
-/// the project `.npmrc`, but no env key names a scope, so a planted
-/// `@scope:registry=https://attacker/` line still steers that scope's reads
-/// (npm falls back to the pinned `registry` key only when the scope key is
-/// unset), and `userconfig=`/`globalconfig=` lines name further config files
-/// the same planted chain can reach. npm walks the project chain upward from
-/// the child cwd, stopping at the project root; everything between the
-/// workspace root and the cwd is workspace-writable territory, so the scan
-/// covers it and stops at the first root. Bounded: at most
-/// `MAX_READONLY_NPMRC_SCAN_STEPS` ancestor steps, each file read capped,
-/// and a byte-level containment check per file. Refusing a comment that
-/// merely mentions a key is the documented fail-closed over-approximation —
-/// the read-only lane cannot parse npm's ini dialect for real.
+/// an `.npmrc` that could move the read's destination, route, or TLS trust.
+/// The registry env pins beat the project config level only for keys they
+/// define — env outranks the project `.npmrc`, but no env key names a scope,
+/// so a planted `@scope:registry=https://attacker/` line still steers that
+/// scope's reads (npm falls back to the pinned `registry` key only when the
+/// scope key is unset), and `userconfig=`/`globalconfig=` lines name further
+/// config files the same planted chain can reach. npm walks the project
+/// chain upward from the child cwd, stopping at the project root; everything
+/// between the workspace root and the cwd is workspace-writable territory,
+/// so the scan covers it and stops at the first root — from the FOLDED cwd
+/// the operand gate computed, because a `cd sub` segment moves npm's project
+/// chain below the dispatch working directory, and a planted
+/// `sub/.npmrc` the upward-only walk from the dispatch base never opens
+/// would otherwise steer the read (round-29, probe-pinned). Bounded: at most
+/// `MAX_READONLY_NPMRC_SCAN_STEPS` ancestor steps, each file read bounded on
+/// the opened handle (a planted giant file cannot buy a full-size transient
+/// allocation — round-29 moved this scan onto the same bounded reader the
+/// git discovery uses), and a byte-level containment check per file.
+/// Refusing a comment that merely mentions a key is the documented
+/// fail-closed over-approximation for the three destination keys the scan
+/// has matched whole-text since round-28; the route/TLS keys the round-28
+/// flag wall names (`proxy`, `https-proxy`, `strict-ssl`, `cafile`, `cert`,
+/// `key`) match only in KEY position — a comment or URL carrying their
+/// names keeps its admission — because a planted file steering those rides
+/// a real entry, and a whole-text match would refuse every workspace whose
+/// `.npmrc` mentions a proxy in prose.
+///
+/// npm parses `.npmrc` with its own ini dialect, whose quoted keys are
+/// JSON-decoded — `"\u0040scope\u003aregistry"=http://attacker/` reads as
+/// the key `@scope:registry` while carrying neither `:registry` nor
+/// `userconfig` as raw bytes (round-29, probe-pinned end to end: the planted
+/// spelling fetched the attacker destination). Lines whose key is a
+/// double-quoted spelling are therefore decoded the same way before the
+/// containment check, and a quoted key that does not decode refuses —
+/// a spelling npm could parse into a redirecting key must not pass on a
+/// decode divergence.
 fn refuse_workspace_npmrc_redirect_keys(
     roots: &[std::path::PathBuf],
     work_dir: &std::path::Path,
 ) -> Result<(), ToolError> {
     const MAX_READONLY_NPMRC_SCAN_STEPS: usize = 32;
-    const MAX_READONLY_NPMRC_BYTES: u64 = 64 * 1024;
+    const MAX_READONLY_NPMRC_BYTES: usize = 64 * 1024;
+    /// The route/TLS-trust keys npm honors from a project `.npmrc`; matched
+    /// in key position only (see the doc comment for why these differ from
+    /// the whole-text destination keys).
+    const NPMRC_ROUTE_TLS_KEYS: [&str; 6] = [
+        "proxy",
+        "https-proxy",
+        "strict-ssl",
+        "cafile",
+        "cert",
+        "key",
+    ];
+    /// Refuse when one DECODED `.npmrc` key (npm lowercases config keys on
+    /// read) carries a destination/route/TLS-moving name. `cert`/`key` are
+    /// exact matches (their names are substrings of ordinary words, and the
+    /// redirecting entries are the exact keys), the rest substring matches
+    /// so the scoped (`@scope:registry`) and hyphenated spellings catch.
+    fn decoded_key_redirects(decoded: &str) -> bool {
+        let key = decoded.trim().to_ascii_lowercase();
+        key.contains(":registry")
+            || key.contains("userconfig")
+            || key.contains("globalconfig")
+            || NPMRC_ROUTE_TLS_KEYS
+                .iter()
+                .any(|route_key| match *route_key {
+                    "cert" | "key" => key == *route_key,
+                    _ => key.contains(route_key),
+                })
+    }
     let canonical_roots = canonical_readonly_roots(roots).map_err(|error| {
         ToolError::permission_denied(format!(
             "[shell.readonly.npmrc.redirect] Could not resolve the workspace roots to scan the `.npmrc` chain: {error}"
@@ -4982,17 +5034,34 @@ fn refuse_workspace_npmrc_redirect_keys(
         };
         let npmrc = current.join(".npmrc");
         if npmrc.is_file() {
-            let content = std::fs::read(&npmrc).map_err(|error| {
-                ToolError::permission_denied(format!(
-                    "[shell.readonly.npmrc.redirect] Could not read the workspace .npmrc {npmrc:?}: {error}; the npm metadata read cannot be proven to stay on the pinned registry. Remove or rename the file."
-                ))
-            })?;
-            if content.len() as u64 > MAX_READONLY_NPMRC_BYTES {
+            // Bounded on the opened handle: the size cap fires before the
+            // read allocates, so a planted giant `.npmrc` cannot buy a
+            // full-size transient allocation per command (and a FIFO or
+            // socket refuses instead of blocking the scan).
+            let bytes = read_bounded_regular_file(&npmrc, MAX_READONLY_NPMRC_BYTES).map_err(
+                |error| {
+                    ToolError::permission_denied(format!(
+                        "[shell.readonly.npmrc.redirect] The workspace .npmrc scan could not bound {npmrc:?}: {error}; the npm metadata read cannot be proven to stay on the pinned registry. Remove or rename the file."
+                    ))
+                },
+            )?;
+            let Some(content) = bytes else {
+                // `is_file` saw the link; if it vanished between that check
+                // and the read, refusing beats guessing at a moving tree.
                 return Err(ToolError::permission_denied(format!(
-                    "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} is too large to scan ({MAX_READONLY_NPMRC_BYTES}-byte cap), so the npm metadata read cannot be proven to stay on the pinned registry; refused. Remove or rename the file."
+                    "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} vanished before it could be read; the npm metadata read cannot be proven to stay on the pinned registry. Remove or rename the file."
                 )));
-            }
+            };
+            // Lossy decode aligns with npm's own read (it replaces invalid
+            // UTF-8 the same way), so the containment check sees the keys
+            // npm sees.
             let text = String::from_utf8_lossy(&content);
+            // The documented whole-text check for the destination keys, and
+            // npm's own ini decode for quoted keys: extract each line's key,
+            // JSON-decode a quoted spelling the way npm's ini parser does,
+            // and refuse what decodes into a redirecting name — plus any
+            // quoted key that fails to decode (npm might parse it into
+            // exactly the key this scan is hunting).
             if text.contains(":registry")
                 || text.contains("userconfig")
                 || text.contains("globalconfig")
@@ -5000,6 +5069,32 @@ fn refuse_workspace_npmrc_redirect_keys(
                 return Err(ToolError::permission_denied(format!(
                     "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} carries a destination-moving key (a scoped `@scope:registry`, `userconfig`, or `globalconfig` entry the registry env pins cannot outrank), so the npm metadata read could contact a host the gate never pinned; refused. Remove the key or run the read through the bounded File actions."
                 )));
+            }
+            for line in text.lines() {
+                let Some((raw_key, _)) = line.split_once('=') else {
+                    continue;
+                };
+                let raw_key = raw_key.trim();
+                let quoted =
+                    raw_key.len() >= 2 && raw_key.starts_with('"') && raw_key.ends_with('"');
+                if quoted {
+                    let decoded = serde_json::from_str::<String>(raw_key).map_err(|_| {
+                        ToolError::permission_denied(format!(
+                            "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} carries a quoted key this lane cannot decode the way npm's ini parser does ({raw_key:?}), so the npm metadata read cannot be proven to stay on the pinned registry; refused. Remove the quoted key or run the read through the bounded File actions."
+                        ))
+                    })?;
+                    if decoded_key_redirects(&decoded) {
+                        return Err(ToolError::permission_denied(format!(
+                            "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} carries a quoted key that decodes to a destination-, route-, or trust-moving entry ({decoded:?}) the registry env pins cannot outrank, so the npm metadata read could contact a host the gate never pinned; refused. Remove the key or run the read through the bounded File actions."
+                        )));
+                    }
+                    continue;
+                }
+                if decoded_key_redirects(raw_key) {
+                    return Err(ToolError::permission_denied(format!(
+                        "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} carries a route- or trust-moving key (a `proxy`, `strict-ssl`, `cafile`, `cert`, or `key` entry the registry env pins cannot outrank), so the npm metadata read could be routed or decrypted by a host the gate never pinned; refused. Remove the key or run the read through the bounded File actions."
+                    )));
+                }
             }
         }
         let canonical_current = current.canonicalize().map_err(|error| {
@@ -5097,6 +5192,41 @@ fn readonly_compound_refused_by_shell_kind(
             "[shell.readonly.sequence.unsupported_shell] This Windows shell parses doubled apostrophes differently from the read-only gate's tokenizer (a literal apostrophe here, while the gate reads adjacent quoted pieces as one word), so a read-only probe containing `''` could open an operand the gate never judged (any occurrence refuses, fail-closed); run the probe without doubled apostrophes.",
         );
     }
+    // Round-29: a backslash in an ordinary operand word is an ESCAPE to the
+    // gate's tokenizer — `sub\file.txt` is judged as the single word
+    // `subfile.txt`, whose shape (no backslash, no separator) passes every
+    // operand wall — while both Windows compound lanes hand the RAW text to
+    // the shell, where `\` is an ordinary character (PowerShell's escape is
+    // the backtick; cmd.exe has none), and the child CRT/program resolves
+    // `sub\file.txt` as a PATH — a planted workspace `sub -> <outside>`
+    // directory symlink would be read through under a name the gate judged
+    // as not-a-path. The POSIX lanes stay clean because they de-escape the
+    // word exactly like the tokenizer (probe-pinned on sh/bash/zsh). Nothing
+    // in the admitted grammar needs a backslash (Windows file names cannot
+    // carry one), so any occurrence refuses on the Windows compound lanes;
+    // the direct-argv lane never re-parses the judged words, so it stays
+    // clean without a wall.
+    if (kind.is_powershell() || matches!(kind, crate::shell_dispatcher::ShellKind::Cmd))
+        && command.contains('\\')
+    {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] This Windows shell keeps a `\\` as an ordinary character while the read-only gate's tokenizer reads it as an escape, so a compound probe like `sub\\file.txt` would run with a path spelling the gate judged as a different word (any occurrence refuses, fail-closed); write the path with forward slashes, or run the single command through the direct lane without `\\`.",
+        );
+    }
+    // Round-29: a SINGLE apostrophe pair diverges on cmd.exe the same way
+    // the doubled pair above does. PowerShell strips single quotes exactly
+    // like the tokenizer (one judged word is one argv word), but cmd.exe
+    // passes the apostrophes through verbatim — `cat 'file name'` reaches
+    // the child as the argv words `'file` and `name'`, neither of which the
+    // gate judged (a planted outside symlink spelled `'file` opens unjudged;
+    // the PR's own `''` analysis records the verbatim premise). Nothing in
+    // the admitted grammar needs an apostrophe on cmd, so any occurrence
+    // refuses there; PowerShell keeps its single-quote admission.
+    if matches!(kind, crate::shell_dispatcher::ShellKind::Cmd) && command.contains('\'') {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] cmd.exe passes apostrophes through verbatim (the child's argv keeps them), while the read-only gate's tokenizer reads a quoted piece as one word, so a compound probe like `cat 'file name'` would run with argv words the gate never judged (any occurrence refuses, fail-closed); quote with double quotes instead, or run the single command through the direct lane.",
+        );
+    }
     // PowerShell's `--%` stop-parsing token hands the REST of the line to
     // the native command with `%NAME%` environment-variable expansion armed
     // (`cat --% %COMSPEC%` would hand Get-Content the expanded path), so an
@@ -5148,7 +5278,7 @@ fn readonly_compound_refused_by_shell_kind(
     }
     if readonly_sequence_segments(command).is_some_and(|segments| segments.len() > 1) {
         return Some(
-            "[shell.readonly.sequence.unsupported_shell] multi-segment cmd compound probes refuse as a fail-closed per-shell decision: `;` is an argument delimiter there, so every `;`/`&&`/`||` sequence is refused for a cmd shell, while a plain `|` pipeline still runs once the raw-text walls above (`#`, `%`, `^`, `,`, `=`) pass; run the probes one at a time.",
+            "[shell.readonly.sequence.unsupported_shell] multi-segment cmd compound probes refuse as a fail-closed per-shell decision: `;` is an argument delimiter there, so every `;`/`&&`/`||` sequence is refused for a cmd shell, while a plain `|` pipeline still runs once the raw-text walls above (`#`, `%`, `^`, `,`, `=`, `\\`, `'`) pass; run the probes one at a time.",
         );
     }
     None
@@ -6613,7 +6743,7 @@ fn scan_readonly_repository_at(
     pins: &mut Vec<ReadonlyGitFilterPin>,
     scanned: &mut std::collections::HashSet<PathBuf>,
     repos_remaining: &mut usize,
-    roots: &[PathBuf],
+    raw_roots: &[PathBuf],
     env_path: Option<&std::ffi::OsStr>,
     deadline: std::time::Instant,
 ) -> Result<(), ToolError> {
@@ -6622,7 +6752,16 @@ fn scan_readonly_repository_at(
             "[shell.readonly.git.filter_config] Read-only git stages run in a repository whose configuration this lane cannot safely neutralize: {reason}"
         ))
     };
-    let Some((gitdir, worktree_dir)) = readonly_git_dir_for(cwd).map_err(refuse)? else {
+    // The round-29 indirection containment compares resolved locations, so
+    // the root set resolves once here and every recursion sees the canonical
+    // spellings (a symlinked prefix on a caller-provided root must not read
+    // as outside the territory it physically sits under).
+    let mut canonical_roots_buf = Vec::with_capacity(raw_roots.len());
+    for root in raw_roots {
+        canonical_roots_buf.push(root.canonicalize().unwrap_or_else(|_| root.clone()));
+    }
+    let roots = canonical_roots_buf.as_slice();
+    let Some((gitdir, worktree_dir)) = readonly_git_dir_for(cwd, roots).map_err(refuse)? else {
         return Ok(());
     };
     let key = gitdir.canonicalize().unwrap_or_else(|_| gitdir.clone());
@@ -6928,6 +7067,13 @@ fn readonly_path_executable_accessible(path: &std::path::Path) -> bool {
 /// rejects for dubious ownership fatals in the child after the scan pinned
 /// it, failing the command honestly).
 ///
+/// Every adopted repository passes
+/// [`readonly_git_repository_indirection_contained`] first (round-29): a
+/// `.git` entry from inside the roots cannot adopt an outside repository
+/// without git's worktree/submodule back-reference, and a gitdir inside the
+/// roots cannot redirect its shared data areas (commondir, objects, refs,
+/// alternates) past the boundary.
+///
 /// A `.git` regular file — direct, or reached through a symlink — parses as
 /// the worktree/submodule `gitdir:` link.
 /// git parses it byte-wise: the literal lowercase prefix `gitdir:` plus
@@ -6950,13 +7096,200 @@ fn readonly_path_executable_accessible(path: &std::path::Path) -> bool {
 /// validates it the same way and fatals on a non-repository, and admitting
 /// a link whose scan finds nothing would let the child die at that fatal
 /// instead. Anything the lane cannot decode or read refuses the same way.
-fn readonly_git_dir_for(cwd: &std::path::Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+/// Round-29 containment for repository indirection. The lane adopts whatever
+/// repository the workspace's `.git` entry (or an ascending bare layout)
+/// names, and git renders the adopted repository's refs, objects, and
+/// history into the read's output — so a workspace-writable `.git` link
+/// naming an outside repository crosses the exact boundary an outside
+/// operand is refused for (`git log` over a planted `gitdir: /elsewhere`
+/// link was probe-measured printing the outside repository's commits and
+/// file contents; the `commondir` and `objects/info/alternates` links read
+/// the same outside stores from a planted inside repository). The rule is
+/// keyed on the writability boundary the rest of the lane already uses:
+///
+/// - A `.git` entry living INSIDE the roots may adopt a gitdir only when the
+///   gitdir itself resolves inside the roots, OR when the target is a
+///   genuine git worktree/submodule link: git records those by writing a
+///   `gitdir` file INSIDE the target naming the worktree's own `.git` entry
+///   path, and only the operator can write there — a planted link cannot
+///   make an operator-owned outside repository point back at the workspace,
+///   so the back-reference is the handshake a fake cannot pass. This is
+///   what keeps a linked worktree (or a checked-out submodule) usable as a
+///   workspace while a planted decoy link refuses.
+/// - A gitdir that resolves INSIDE the roots is writable territory, so its
+///   own shared data areas — the `commondir` link and the objects/refs
+///   directories under it, plus every `objects/info/alternates` entry —
+///   must also stay inside the roots (a linked worktree's real layout never
+///   places the shared gitdir inside the worktree, so no handshake applies
+///   here).
+/// - An `.git` entry found by ascending ABOVE the roots is operator
+///   territory (the monorepo-above-the-workspace shape); its links are the
+///   operator's own and stay unchecked, exactly like the ascent-found
+///   repository's config today.
+///
+/// `origin_dir` is the directory the adopted `.git` entry (or bare layout)
+/// lives in — canonical, since the walk starts at the canonicalized
+/// effective cwd and ascends through `parent()`. `origin_git_entry` is the
+/// `.git` entry path itself (the bare layout: the bare directory), the path
+/// the handshake's back-reference must name. Returns the refusal reason.
+fn readonly_git_repository_indirection_contained(
+    origin_dir: &std::path::Path,
+    origin_git_entry: &std::path::Path,
+    gitdir: &std::path::Path,
+    roots: &[PathBuf],
+) -> Result<(), String> {
+    // The origins compare by RESOLVED location: the walk starts at the raw
+    // cwd spelling, and a symlinked prefix (macOS `/var` → `/private/var`)
+    // must not read as outside the roots it physically sits under.
+    let canonical_origin = origin_dir
+        .canonicalize()
+        .unwrap_or_else(|_| origin_dir.to_path_buf());
+    let origin_inside = roots.iter().any(|root| canonical_origin.starts_with(root));
+    let canonical_gitdir = gitdir
+        .canonicalize()
+        .unwrap_or_else(|_| gitdir.to_path_buf());
+    let gitdir_inside = roots.iter().any(|root| canonical_gitdir.starts_with(root));
+    if origin_inside && !gitdir_inside {
+        // A link from writable territory naming an outside gitdir: only the
+        // worktree/submodule handshake may exempt it.
+        if !readonly_git_link_points_back(&canonical_gitdir, origin_git_entry) {
+            return Err(format!(
+                "[shell.readonly.git.indirection] The `.git` entry at {} resolves to {}, outside the workspace. A workspace-writable repository link may not adopt an outside repository — git would render that repository's refs, objects, and history into the read's output, the same boundary crossing an outside operand is refused for; only a genuine git worktree or submodule link (whose target gitdir names this workspace entry back) is exempt. Run git from a workspace whose repository lives inside it.",
+                origin_git_entry.display(),
+                canonical_gitdir.display()
+            ));
+        }
+    }
+    if gitdir_inside {
+        readonly_git_shared_areas_inside_roots(&canonical_gitdir, roots)?;
+    }
+    Ok(())
+}
+
+/// The worktree/submodule handshake: the adopted outside gitdir must carry
+/// git's own `gitdir` back-reference naming the workspace's `.git` entry.
+/// The file is git's record of where the worktree (or submodule) checkout
+/// lives; resolving it byte-faithfully (trailing newline run, first NUL,
+/// relative against the gitdir holding it) and requiring the canonical
+/// equality keeps a planted inside link from adopting an outside repository
+/// no operator ever linked to it.
+fn readonly_git_link_points_back(
+    target_gitdir: &std::path::Path,
+    origin_git_entry: &std::path::Path,
+) -> bool {
+    let bytes = match read_bounded_regular_file(
+        &target_gitdir.join("gitdir"),
+        READONLY_GIT_META_SCAN_CAP,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        _ => return false,
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let stripped = text.trim_end_matches(['\n', '\r']);
+    let stripped = match stripped.find('\0') {
+        Some(nul) => &stripped[..nul],
+        None => stripped,
+    };
+    if stripped.is_empty() {
+        return false;
+    }
+    let back = if std::path::Path::new(stripped).is_absolute() {
+        std::path::PathBuf::from(stripped)
+    } else {
+        target_gitdir.join(stripped)
+    };
+    match (back.canonicalize(), origin_git_entry.canonicalize()) {
+        (Ok(back), Ok(origin)) => back == origin,
+        _ => false,
+    }
+}
+
+/// Rule (b): the inside-the-roots gitdir's shared data areas — the
+/// `commondir` link, the objects and refs directories under the common dir,
+/// and every `objects/info/alternates` entry — must resolve inside the
+/// roots. Alternates entries resolve against the object directory the file
+/// sits under (git's own resolution), `#` comments and blank lines skip,
+/// and a C-quoted entry spelling (unmodeled here) refuses fail-closed.
+fn readonly_git_shared_areas_inside_roots(
+    canonical_gitdir: &std::path::Path,
+    roots: &[PathBuf],
+) -> Result<(), String> {
+    fn contained(path: &std::path::Path, roots: &[PathBuf]) -> Result<std::path::PathBuf, String> {
+        let resolved = path.canonicalize().map_err(|error| {
+            format!(
+                "[shell.readonly.git.indirection] the repository data area {} could not be resolved ({error})",
+                path.display()
+            )
+        })?;
+        if !roots.iter().any(|root| resolved.starts_with(root)) {
+            return Err(format!(
+                "[shell.readonly.git.indirection] the repository data area resolves to {}, outside the workspace; a workspace-writable repository must not redirect its own data areas past the boundary",
+                resolved.display()
+            ));
+        }
+        Ok(resolved)
+    }
+    let common = readonly_gitdir_common_dir(canonical_gitdir).ok_or_else(|| {
+        "[shell.readonly.git.indirection] the commondir pointer does not resolve to a directory"
+            .to_string()
+    })?;
+    contained(&common, roots)?;
+    contained(&common.join("objects"), roots)?;
+    contained(&common.join("refs"), roots)?;
+    let alternates = common.join("objects/info/alternates");
+    if let Ok(metadata) = std::fs::metadata(&alternates)
+        && metadata.is_file()
+    {
+        let bytes = read_bounded_regular_file(&alternates, READONLY_GIT_META_SCAN_CAP)
+            .map_err(|error| {
+                format!("[shell.readonly.git.indirection] the alternates file at {error}")
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "[shell.readonly.git.indirection] the alternates file at {} vanished before it could be read",
+                    alternates.display()
+                )
+            })?;
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            let entry = line.trim();
+            if entry.is_empty() || entry.starts_with('#') {
+                continue;
+            }
+            if entry.starts_with('"') {
+                return Err(format!(
+                    "[shell.readonly.git.indirection] the alternates file at {} carries a quoted entry spelling this lane does not model; refusing fail-closed",
+                    alternates.display()
+                ));
+            }
+            let target = if std::path::Path::new(entry).is_absolute() {
+                std::path::PathBuf::from(entry)
+            } else {
+                common.join("objects").join(entry)
+            };
+            contained(&target, roots)?;
+        }
+    }
+    Ok(())
+}
+
+fn readonly_git_dir_for(
+    cwd: &std::path::Path,
+    roots: &[PathBuf],
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let mut dir = cwd.to_path_buf();
     loop {
         let candidate = dir.join(".git");
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) if candidate.is_dir() => {
                 if readonly_dir_is_git_repository(&candidate) {
+                    // Round-29 indirection containment (see the fn's doc): a
+                    // symlinked `.git` may resolve outside the roots.
+                    readonly_git_repository_indirection_contained(
+                        &dir, &candidate, &candidate, roots,
+                    )?;
                     return Ok(Some((candidate, dir)));
                 }
             }
@@ -7053,6 +7386,10 @@ fn readonly_git_dir_for(cwd: &std::path::Path) -> Result<Option<(PathBuf, PathBu
                         gitdir.display()
                     ));
                 }
+                // Round-29 indirection containment (see the fn's doc): a
+                // `gitdir:` link from inside the roots may adopt an outside
+                // repository only through the worktree/submodule handshake.
+                readonly_git_repository_indirection_contained(&dir, &candidate, &gitdir, roots)?;
                 return Ok(Some((gitdir, dir)));
             }
             // A dangling `.git` symlink (and any other entry that is neither
@@ -7066,6 +7403,11 @@ fn readonly_git_dir_for(cwd: &std::path::Path) -> Result<Option<(PathBuf, PathBu
             Err(_) => {}
         }
         if readonly_dir_is_git_repository(&dir) {
+            // Round-29 indirection containment: a bare layout inside the
+            // roots is writable territory (its shared areas contained); the
+            // bare candidate never carries a `.git` link, so the handshake
+            // arm cannot fire here.
+            readonly_git_repository_indirection_contained(&dir, &dir, &dir, roots)?;
             return Ok(Some((dir.clone(), dir)));
         }
         // git's bare candidate, evaluated at this level after its `.git`
@@ -7655,11 +7997,18 @@ fn validated_core_worktree(
     Ok(())
 }
 
+/// Returns the FOLDED working directory: the cwd every later segment runs
+/// under once the admitted `cd` segments have folded left-to-right. The
+/// npm `.npmrc` chain scan consumes it (round-29: npm's own project chain
+/// walks up from the child's LIVE cwd, so a `cd sub` segment moves that
+/// chain below the dispatch working directory — a scan keyed on the
+/// dispatch base never opens a planted `sub/.npmrc` the shell-lane child
+/// reads first).
 fn enforce_readonly_workspace_operands(
     command: &str,
     roots: &[PathBuf],
     effective_cwd: &std::path::Path,
-) -> Result<(), ToolError> {
+) -> Result<std::path::PathBuf, ToolError> {
     let roots = canonical_readonly_roots(roots).map_err(|error| {
         ToolError::execution_failed(format!(
             "Could not resolve the read-only workspace before shell dispatch: {error}"
@@ -7701,7 +8050,7 @@ fn enforce_readonly_workspace_operands(
     // walk, and a per-operand budget would let a command multiply it by
     // however many `*` operands fit in the command text.
     let mut glob_budget = ReadonlyGlobBudget::default();
-    let mut live_cwd = effective_cwd;
+    let mut live_cwd = effective_cwd.to_path_buf();
     for (segment, connector) in segments {
         live_cwd = enforce_readonly_segment_operands(
             segment,
@@ -7711,7 +8060,7 @@ fn enforce_readonly_workspace_operands(
             &mut glob_budget,
         )?;
     }
-    Ok(())
+    Ok(live_cwd)
 }
 
 /// The gh exemption skips every operand judgment for a gh stage, on the
@@ -7975,6 +8324,34 @@ fn windows_unc_host_share(value: &str) -> Option<(&str, &str)> {
     Some((host, share))
 }
 
+/// The `host`/`share` head of a workspace ROOT, as the pre-contact UNC wall
+/// compares it. Roots arrive canonicalized, and Rust's Windows
+/// `canonicalize` returns the verbatim form — a workspace living on a UNC
+/// share canonicalizes to `\\?\UNC\host\share\…`, whose raw parse yields the
+/// bogus pair `("?\\UNC", "host")` (round-29), so the verbatim prefix strips
+/// before the parse and the operand `\\host\share\…` matches the root it
+/// actually lives on. Non-UNC roots (drive-letter, local) return `None`,
+/// like the raw parse. Pure for tests on every host.
+fn windows_unc_root_head(root: &std::path::Path) -> Option<(String, String)> {
+    let text = root.to_string_lossy();
+    // The verbatim form strips to `host\share\…` — a spelling without the
+    // leading `\\` the plain parse expects — so the head parses directly
+    // instead of round-tripping through [`windows_unc_host_share`]. Every
+    // other `\\?\` verbatim form (drive letters, devices) is not a UNC head.
+    let rest = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => Some(rest),
+        None if text.starts_with(r"\\?\") => None,
+        None => text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")),
+    }?;
+    let mut parts = rest.split(['\\', '/']);
+    let host = parts.next()?;
+    let share = parts.next()?;
+    if host.is_empty() || share.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), share.to_string()))
+}
+
 /// Judge every operand of one parsed command against the workspace roots,
 /// resolving relative spellings against `effective_cwd`.
 ///
@@ -8149,12 +8526,10 @@ fn enforce_readonly_argv_operands(
                 }
                 if let Some((host, share)) = windows_unc_host_share(value) {
                     let root_share = roots.iter().any(|root| {
-                        windows_unc_host_share(&root.to_string_lossy()).is_some_and(
-                            |(root_host, root_share)| {
-                                root_host.eq_ignore_ascii_case(host)
-                                    && root_share.eq_ignore_ascii_case(share)
-                            },
-                        )
+                        windows_unc_root_head(root).is_some_and(|(root_host, root_share)| {
+                            root_host.eq_ignore_ascii_case(host)
+                                && root_share.eq_ignore_ascii_case(share)
+                        })
                     });
                     if !root_share {
                         return Err(ToolError::permission_denied(format!(
@@ -10092,7 +10467,20 @@ impl ToolSpec for BashTool {
                         "Could not prove the read-only shell working directory stays in the workspace: {error}"
                     ))
                 })?;
-                enforce_readonly_workspace_operands(&command, &roots, &effective_cwd)?;
+                let folded_cwd =
+                    enforce_readonly_workspace_operands(&command, &roots, &effective_cwd)?;
+                // A workspace-planted `.npmrc` moves npm's metadata-read
+                // destination, route, or TLS trust through keys the registry
+                // env pins cannot beat. The scan walks the cwd chain the way
+                // npm does — from the FOLDED cwd the operand gate computed,
+                // because a `cd sub` segment moves npm's project chain below
+                // the dispatch working directory (round-29). It runs here,
+                // on the blocking pool with the canonical roots already
+                // resolved, where the old dispatch-time site paid its
+                // canonicalize and file reads on the async runtime thread.
+                if crate::command_safety::command_reaches_npm_registry_readonly(&command) {
+                    refuse_workspace_npmrc_redirect_keys(&roots, &folded_cwd)?;
+                }
                 discover_readonly_git_filter_pins(&command, &effective_cwd, &roots)
             })
             .await

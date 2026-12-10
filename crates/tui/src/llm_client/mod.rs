@@ -141,6 +141,23 @@ pub trait LlmClient: Send + Sync {
         self.create_message(request)
     }
 
+    /// Creates a non-streaming message completion WITHOUT consulting or
+    /// updating the process-global response cache. Default: the ordinary
+    /// cached path. Round-29: the Auto-Review guardian consult goes through
+    /// this override — the reviewer is deliberately stateless
+    /// (`core/engine/reviewer.rs`), and a replayed verdict is a verdict
+    /// nobody reached this time: a cached ALLOW would execute a call the
+    /// guardian was never asked about (probe-pinned: two sibling tests whose
+    /// mock servers collided on a reused ephemeral port saw the deny test
+    /// replay the allow test's cached verdict and run the call). The Auto
+    /// router classifier already bypasses the cache for the same reason.
+    fn create_message_without_response_cache(
+        &self,
+        request: MessageRequest,
+    ) -> impl Future<Output = Result<MessageResponse>> + Send {
+        self.create_message(request)
+    }
+
     fn create_message_stream_for_operation(
         &self,
         request: MessageRequest,
