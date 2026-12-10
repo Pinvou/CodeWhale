@@ -33851,6 +33851,233 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
 }
 
 #[tokio::test]
+async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PREFIX: &str = "I can describe the fixture.";
+    const NEXT_REPLY: &str = "The next turn completed.";
+    const REASONING: &str = "opaque-fixture-for-this-turn";
+    let _env_lock = lock_test_env();
+    let _no_proxy = EnvVarGuard::set("NO_PROXY", "127.0.0.1");
+    let _cli_key = EnvVarGuard::remove(codewhale_config::CLI_API_KEY_ENV);
+    let _extra_ca = EnvVarGuard::remove("SSL_CERT_FILE");
+    // Use the normal Engine prompt builder with only fixture instructions.
+    let fixture_root = tempdir().expect("fixture home");
+    let _fixture_home = EnvVarGuard::set("HOME", fixture_root.path());
+    let _fixture_profile = EnvVarGuard::set("USERPROFILE", fixture_root.path());
+    let _fixture_runtime =
+        EnvVarGuard::set("CODEWHALE_HOME", fixture_root.path().join(".codewhale"));
+    let _fixture_config = EnvVarGuard::set(
+        "CODEWHALE_CONFIG_PATH",
+        fixture_root.path().join("config.toml"),
+    );
+    let workspace = tempfile::tempdir_in(fixture_root.path()).expect("workspace");
+    // Stop repository instruction discovery at this fixture.
+    let git_metadata = workspace.path().join(".git");
+    fs::create_dir_all(git_metadata.join("objects")).unwrap();
+    fs::create_dir(git_metadata.join("refs")).unwrap();
+    fs::write(git_metadata.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(workspace.path().join("fixture.txt"), "read fixture").unwrap();
+    let server = MockServer::start().await;
+    let sse = |events: &[Value]| {
+        ResponseTemplate::new(200)
+            .insert_header("Content-Type", "text/event-stream")
+            .set_body_string(
+                events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>(),
+            )
+    };
+    let reasoning =
+        json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":REASONING});
+    let message = json!({"type":"message","id":"msg_fixture","role":"assistant",
+        "content":[{"type":"output_text","text":PREFIX}]});
+    let tool = json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture",
+        "name":"read","status":"completed","arguments":r#"{"path":"fixture.txt"}"#});
+    let mut different_terminal_tool = tool.clone();
+    different_terminal_tool["arguments"] = json!(r#"{"path":"different.txt"}"#);
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(sse(&[
+            json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_fixture"}}),
+            json!({"type":"response.output_item.done","item":reasoning}),
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_fixture","role":"assistant"}}),
+            json!({"type":"response.output_text.delta","delta":PREFIX}),
+            json!({"type":"response.output_item.done","item":message}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_fixture","call_id":"call_fixture","name":"read"}}),
+            json!({"type":"response.output_item.done","item":tool}),
+            json!({"type":"response.completed","response":{"status":"completed",
+                "output":[reasoning,message,different_terminal_tool]}}),
+        ]))
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let api_config = crate::test_support::custom_named_table_config(
+        "responses_engine_refusal",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let engine_config = EngineConfig {
+        model: "gpt-5.5".to_owned(),
+        locale_tag: "ja".to_owned(),
+        max_steps: 3,
+        ..deterministic_engine_config(workspace.path())
+    };
+    let (mut engine, handle) = Engine::new(engine_config, &api_config);
+    assert!(
+        engine
+            .deepseek_client
+            .as_ref()
+            .and_then(DeepSeekClient::reasoning_endpoint_fingerprint)
+            .is_some(),
+        "the real route must have a replay scope before the terminal mismatch"
+    );
+    let tool_surface = |engine: &Engine| {
+        let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+        let tools = registry.to_api_tools_with_cache(true);
+        test_tool_surface(engine, registry, Some(tools), AppMode::Agent)
+    };
+    engine.session.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Describe the fixture.".to_owned(),
+            cache_control: None,
+        }],
+    });
+    let surface = tool_surface(&engine);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+
+    assert_eq!(status, TurnOutcomeStatus::Failed, "{error:?}");
+    let mut refusal = None;
+    let mut events = handle.rx_event.write().await;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::Error { envelope, .. }
+                if envelope.code
+                    == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED =>
+            {
+                assert!(refusal.replace(envelope).is_none());
+            }
+            Event::ToolCallStarted { .. } | Event::ToolCallComplete { .. } => {
+                panic!("a refused adapter batch reached the tool dispatcher");
+            }
+            _ => {}
+        }
+    }
+    let refusal = refusal.expect("Engine must publish the original typed refusal");
+    assert!(!refusal.recoverable);
+    let expected_message = crate::localization::tr(
+        crate::localization::resolve_locale(&engine.config.locale_tag),
+        crate::localization::MessageId::ResponsesToolContinuationUnverified,
+    );
+    assert_eq!(refusal.message.as_str(), expected_message.as_ref());
+    assert_eq!(error.as_deref(), Some(refusal.message.as_str()));
+    drop(events);
+
+    let mut saved = engine
+        .session
+        .messages
+        .iter()
+        .flat_map(|message| &message.content);
+    assert!(engine.session.messages.iter().any(|message| {
+        message.role == Role::Assistant
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == PREFIX))
+    }));
+    assert!(!saved.any(|block| matches!(
+        block,
+        ContentBlock::Thinking { state: Some(_), .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. }
+    )));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1, "the refused turn must not retry");
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["type"] == "function" && tool["name"] == "read" })
+    );
+    assert!(
+        request["include"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reasoning.encrypted_content"))
+    );
+    server.verify().await;
+
+    server.reset().await;
+    let next_message = json!({"type":"message","id":"msg_next","role":"assistant",
+        "content":[{"type":"output_text","text":NEXT_REPLY}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(sse(&[
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_next","role":"assistant"}}),
+            json!({"type":"response.output_text.delta","delta":NEXT_REPLY}),
+            json!({"type":"response.output_item.done","item":next_message}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[next_message]}}),
+        ]))
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    engine.session.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Continue with text.".to_owned(),
+            cache_control: None,
+        }],
+    });
+    let surface = tool_surface(&engine);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    assert!(
+        engine
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == NEXT_REPLY))
+    );
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests.len(),
+        1,
+        "one response should complete the next turn"
+    );
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let input = request["input"].as_array().expect("Responses input");
+    assert!(input.iter().any(|item| {
+        item["role"] == "assistant"
+            && item["content"][0]["type"] == "output_text"
+            && item["content"][0]["text"] == PREFIX
+    }));
+    assert!(!input.iter().any(|item| matches!(
+        item["type"].as_str(),
+        Some("reasoning" | "function_call" | "function_call_output")
+    )));
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn responses_engine_does_not_send_prepared_replay_after_budget_recovery_fails() {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
