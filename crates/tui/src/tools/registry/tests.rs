@@ -3358,7 +3358,7 @@ fn web_relaxed_wire_parameters() -> Value {
             }),
             "max_results": json!({
                 "type": "integer",
-                "description": "Maximum search results (action=search; 1-10, default 5)"
+                "description": "Maximum search results (action=search; 1-25, default 10)"
             }),
             "timeout_ms": json!({
                 "type": "integer",

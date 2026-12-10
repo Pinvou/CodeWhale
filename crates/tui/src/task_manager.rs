@@ -1609,16 +1609,6 @@ impl TaskManager {
             .await
     }
 
-    /// Enqueue one task attempt under a stable host-owned conversation.
-    pub(crate) async fn add_task_with_conversation_key(
-        &self,
-        req: NewTaskRequest,
-        conversation_key: Option<String>,
-    ) -> Result<TaskRecord> {
-        self.add_task_with_id_and_conversation_key(req, Self::new_task_id(), conversation_key)
-            .await
-    }
-
     /// Allocate the durable owner identity before queue insertion so callers
     /// can register graph spawn intent first.
     #[must_use]
@@ -1637,7 +1627,7 @@ impl TaskManager {
             .await
     }
 
-    async fn add_task_with_id_and_conversation_key(
+    pub(crate) async fn add_task_with_id_and_conversation_key(
         &self,
         req: NewTaskRequest,
         task_id: String,
@@ -1863,6 +1853,18 @@ impl TaskManager {
             .get(&id)
             .cloned()
             .ok_or_else(|| anyhow!("Task not found: {id_or_prefix}"))
+    }
+
+    pub(crate) fn durable_task_exists(&self, task_id: &str) -> Result<bool> {
+        ensure_safe_storage_id("Task id", task_id)?;
+        let path = self.tasks_dir.join(format!("{task_id}.json"));
+        match fs::metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                Err(err).with_context(|| format!("Failed to check durable task {}", path.display()))
+            }
+        }
     }
 
     /// Delete one terminal task and its task-owned artifacts.

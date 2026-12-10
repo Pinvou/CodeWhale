@@ -193,16 +193,7 @@ async fn delete(
     }
 
     match manager.delete_automation(id) {
-        Ok(record) => HistoryCell::Automation(
-            AutomationCell::mutated(
-                display_text(&record.name),
-                tr(locale, MessageId::AutomationReceiptDeleted).into_owned(),
-            )
-            .with_detail(Some(
-                tr(locale, MessageId::AutomationDeletedRunsDetail)
-                    .replace("{run_count}", &runs.len().to_string()),
-            )),
-        ),
+        Ok(record) => deletion_receipt(locale, &record, manager.list_archived_runs(id)),
         Err(error) => system(action_failed(
             locale,
             MessageId::AutomationActionDelete,
@@ -210,6 +201,25 @@ async fn delete(
             &error,
         )),
     }
+}
+
+fn deletion_receipt(
+    locale: Locale,
+    record: &AutomationRecord,
+    archived: anyhow::Result<Vec<AutomationRunRecord>>,
+) -> HistoryCell {
+    let cell = AutomationCell::mutated(
+        display_text(&record.name),
+        tr(locale, MessageId::AutomationReceiptDeleted).into_owned(),
+    );
+    let cell = match archived {
+        Ok(archived) => cell.with_detail(Some(
+            tr(locale, MessageId::AutomationDeletedRunsDetail)
+                .replace("{run_count}", &archived.len().to_string()),
+        )),
+        Err(_) => cell,
+    };
+    HistoryCell::Automation(cell)
 }
 
 fn system(content: String) -> HistoryCell {
@@ -761,6 +771,21 @@ mod tests {
         assert!(content.contains("missing"), "{content}");
     }
 
+    #[test]
+    fn deletion_receipt_survives_archive_read_failure_without_count() {
+        let receipt = deletion_receipt(
+            Locale::En,
+            &record(AutomationStatus::Active),
+            Err(anyhow::anyhow!("archive unreadable")),
+        );
+        let HistoryCell::Automation(receipt) = receipt else {
+            panic!("successful deletion must always emit a deletion receipt");
+        };
+        assert_eq!(receipt.kind, AutomationCellKind::Mutated);
+        assert_eq!(receipt.verb, "deleted");
+        assert_eq!(receipt.detail, None);
+    }
+
     #[tokio::test]
     async fn delete_is_a_noop_until_snapshot_confirmation_then_removes_definition_and_runs() {
         let temp = TempDir::new().expect("temp dir");
@@ -804,6 +829,19 @@ mod tests {
             serde_json::to_vec_pretty(&run).expect("serialize run"),
         )
         .expect("write run");
+        let archived_run = AutomationRunRecord {
+            id: "run_already_archived".to_string(),
+            created_at: now - chrono::Duration::hours(1),
+            scheduled_for: now - chrono::Duration::hours(1),
+            ..run.clone()
+        };
+        let archive_dir = temp.path().join("archive").join(&automation.id);
+        fs::create_dir_all(&archive_dir).expect("archive dir");
+        fs::write(
+            archive_dir.join("run_already_archived.json"),
+            serde_json::to_vec_pretty(&archived_run).expect("serialize archived run"),
+        )
+        .expect("write archived run");
         let manager = Arc::new(Mutex::new(manager));
 
         let HistoryCell::System { content: preview } =
@@ -852,12 +890,14 @@ mod tests {
         assert_eq!(deleted.kind, AutomationCellKind::Mutated);
         assert_eq!(deleted.verb, "deleted");
         assert_eq!(deleted.name, "Nightly checks");
-        assert!(
-            deleted
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains('1')),
-            "the run count rides the receipt detail: {deleted:?}"
+        assert_eq!(
+            deleted.detail.as_deref(),
+            Some(
+                tr(Locale::En, MessageId::AutomationDeletedRunsDetail)
+                    .replace("{run_count}", "2")
+                    .as_str()
+            ),
+            "the receipt counts the final archive, including earlier interrupted-delete history"
         );
         assert!(
             manager.lock().await.get_automation(&automation.id).is_err(),

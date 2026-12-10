@@ -53,7 +53,7 @@ pub(crate) struct ModelInventory {
     pub(crate) router_model: String,
     /// Thinking tier for the classifier call (None = off) (#auto.router).
     pub(crate) router_thinking: Option<String>,
-    /// Classifier call timeout in seconds (default 4; clamped at config load).
+    /// Classifier call timeout in seconds (default 15; clamped at config load).
     pub(crate) router_timeout_secs: u64,
     /// Whether an explicit legacy `[auto.router]` classifier route is
     /// configured. Absent configuration means legacy Auto stays local/free —
@@ -782,11 +782,16 @@ mod tests {
     fn inventory_router_timeout_secs_respects_config_with_clamp() {
         let _env_lock = crate::test_support::lock_test_env();
 
-        // Unset: the legacy default (4 s) survives.
+        // Unset: the default classifier timeout survives. The literal pin
+        // keeps the audited value (4s → 15s) from drifting silently.
+        assert_eq!(crate::config::DEFAULT_AUTO_ROUTER_TIMEOUT_SECS, 15);
         let config = Config {
             ..Default::default()
         };
-        assert_eq!(ModelInventory::from_config(&config).router_timeout_secs, 4);
+        assert_eq!(
+            ModelInventory::from_config(&config).router_timeout_secs,
+            crate::config::DEFAULT_AUTO_ROUTER_TIMEOUT_SECS
+        );
 
         // Explicit value is honored.
         let config = Config {
@@ -795,13 +800,13 @@ mod tests {
                     provider: Some("custom".to_string()),
                     model: Some("local-router".to_string()),
                     thinking: None,
-                    timeout_secs: Some(15),
+                    timeout_secs: Some(20),
                 }),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        assert_eq!(ModelInventory::from_config(&config).router_timeout_secs, 15);
+        assert_eq!(ModelInventory::from_config(&config).router_timeout_secs, 20);
 
         // Out-of-range values clamp to the safety ceiling, never to zero.
         let config = Config {
@@ -834,7 +839,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(ModelInventory::from_config(&config).router_timeout_secs, 4);
+        assert_eq!(
+            ModelInventory::from_config(&config).router_timeout_secs,
+            crate::config::DEFAULT_AUTO_ROUTER_TIMEOUT_SECS
+        );
     }
 
     #[test]
