@@ -1527,9 +1527,10 @@ mod tests {
         // `deepseek_anthropic_omits_tool_choice_while_thinking_is_on_the_wire`,
         // this locks the rest of the fate matrix. `auto` omitted is
         // behavior-neutral (the server default is auto); `none` omitted is
-        // the semantic change now named in CONFIGURATION.md's carve-out
-        // (tools become callable); a
-        // thinking-off request ships the mapped value verbatim.
+        // the semantic change named beside the chat dialect in
+        // CONFIGURATION.md's `tool_choice` carve-out (tools become
+        // callable); a thinking-off request ships the mapped value
+        // verbatim.
         let client = deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL);
 
         for choice in ["auto", "none"] {

@@ -1689,9 +1689,10 @@ fn route_identity_with_model_selector_keys_the_identity_on_the_explicit_model() 
     // settings chain) through this selector while session-side callers keep
     // the config default — pin that the selector, not the config default,
     // keys the identity's model, and that the plain wrapper still answers
-    // the config default. Without this pin, reverting the doctor to the
-    // raw-root `codewhale_route_identity` failed nothing (the change rode
-    // on sibling-section similarity).
+    // the config default. The pin guards the function contract itself; the
+    // doctor call site is not separately covered by this suite, so a
+    // doctor-side revert to the raw-root wrapper would still pass here
+    // (the lib.rs doctor tests own that surface).
     let config = crate::config::Config {
         provider: Some("deepseek".to_string()),
         ..Default::default()
