@@ -1072,13 +1072,14 @@ model ids for that provider; it does not report credential presence.
 The ids returned here are the values accepted by `POST /v1/threads`'s
 `model` field and by the switch route below. On official endpoints the route
 validates against the provider's catalog; a custom/non-official endpoint owns
-its model-id namespace and additionally accepts any non-blank id verbatim
-(the provider API is the authority; the closed Chat-Completions rosters, such
-as OpenCode Go's, stay closed on every endpoint). `image_input` is the exact resolved
-provider/model route's capability state: `supported`, `unsupported`, or
-`unknown`. Keep `unknown` unknown rather than inferring from the model name or
-wire protocol. `supported` describes the model route; it does not mean a given
-client implements an image-upload control.
+its model-id namespace and additionally accepts any non-blank id free of
+control characters verbatim (the provider API is the authority; the closed
+Chat-Completions rosters, such as OpenCode Go's, stay closed on every
+endpoint). `image_input` is the exact resolved provider/model route's
+capability state: `supported`, `unsupported`, or `unknown`. Keep `unknown`
+unknown rather than inferring from the model name or wire protocol.
+`supported` describes the model route; it does not mean a given client
+implements an image-upload control.
 
 For a thread-scoped choice, send the provider fields from the selected entry
 alongside the selected model. Omit `model_provider_id` when it is null:
@@ -1109,9 +1110,18 @@ Runtime's provider or model defaults.
 writes plus a reload.** Provider and model move together here, the model is
 validated against the dispatched endpoint before it is applied (official
 endpoints check the provider's catalog; custom/non-official endpoints own
-their model-id namespace and forward a non-blank id verbatim), and `persisted`
-reports whether it was written to config or applied to the live session only.
+their model-id namespace and forward a non-blank id free of control
+characters verbatim), and `persisted` reports whether it was written to
+config or applied to the live session only.
 Rejects an unknown provider id and the `deepseek-cn` alias with `400`.
+
+A model id that only a custom endpoint accepts is persisted verbatim, so
+removing that endpoint later can strand it: if the Deepseek route becomes
+official again while the persisted root `default_text_model` still names a
+custom-only id, the next process start fails config validation with an
+error naming the field and value. Recovery is to remove or replace that
+`default_text_model` value in the config file; a session that is already
+running keeps its loaded config until the next start.
 
 Embedding hosts can retain in-memory model transport capabilities across Runtime
 API reloads and provider switches; see [Host model HTTP policies](MODEL_HTTP_POLICY.md)

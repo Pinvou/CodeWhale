@@ -591,8 +591,9 @@ Model ids may be **any model the active provider accepts** — validation is
 provider- and endpoint-aware and happens at spawn time, not load time. On the
 official DeepSeek API only DeepSeek ids are accepted; a custom/non-official
 DeepSeek-compatible endpoint owns its model-id namespace and forwards any
-non-blank id verbatim; every other provider passes the id through to the
-provider API, which is the authority. A non-DeepSeek example:
+non-blank id free of control characters verbatim; every other provider
+passes the id through to the provider API, which is the authority. A
+non-DeepSeek example:
 
 ```toml
 provider = "moonshot"
