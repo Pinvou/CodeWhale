@@ -77,7 +77,9 @@
 //! - **Boundaries are component-wise.** `~/.awsome/notes.md` is not under
 //!   `~/.aws`; a plain string `starts_with` would have said it was. Containment
 //!   uses the shared exec-policy parser: an invalid deny comparison refuses the
-//!   read, while an invalid exemption comparison does not subtract a rule.
+//!   read — as its own refusal, not blamed on whichever rule happened to be
+//!   consulted first — while an invalid exemption comparison does not subtract
+//!   a rule.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -114,6 +116,19 @@ impl ReadDenial {
         } else {
             ""
         };
+        if matches!(self.rule, DenyRule::Unverifiable) {
+            // The comparison could not be made at all. No configured rule
+            // matched, so the exempt advice below would send the user to
+            // relax a rule that never fired; the honest answer is to re-spell
+            // the path in its ordinary form.
+            return format!(
+                "{tool} refused to read {}{via}: the path spelling is ambiguous or \
+                 unsupported on this platform, and the sandbox read deny-list \
+                 treats a comparison it cannot represent as a denial rather \
+                 than guess. Read the path in its ordinary absolute form.",
+                self.requested.display(),
+            );
+        }
         format!(
             "{tool} refused to read {}{via}: the sandbox read deny-list blocks {}. \
              This path is treated as a credential store. If it is genuinely needed, \
@@ -164,6 +179,12 @@ pub enum DenyRule {
         /// Human label.
         label: &'static str,
     },
+    /// The requested path could not be compared at all — its spelling is
+    /// ambiguous or unsupported on this platform (a Windows device namespace,
+    /// a drive-relative form). No configured rule matched; the read is
+    /// refused because an unrepresentable comparison must not be read as a
+    /// safe non-match. Carries no label: it is no rule's doing.
+    Unverifiable,
 }
 
 impl DenyRule {
@@ -171,9 +192,11 @@ impl DenyRule {
     fn subtree(path: PathBuf, label: &'static str) -> Self {
         let parsed = parse_containment_path(&path).ok();
         let resolved = canonicalize_best_effort(&path);
-        let resolved = (resolved != path && parse_containment_path(&resolved).is_ok())
-            .then_some(resolved);
-        let parsed_resolved = resolved.as_ref().and_then(|r| parse_containment_path(r).ok());
+        let resolved =
+            (resolved != path && parse_containment_path(&resolved).is_ok()).then_some(resolved);
+        let parsed_resolved = resolved
+            .as_ref()
+            .and_then(|r| parse_containment_path(r).ok());
         DenyRule::Subtree {
             resolved,
             parsed,
@@ -200,7 +223,9 @@ impl DenyRule {
             let Ok(root_parsed) = parse_containment_path(root) else {
                 return false;
             };
-            parsed.as_ref().is_some_and(|rule| root_parsed.contains(rule))
+            parsed
+                .as_ref()
+                .is_some_and(|rule| root_parsed.contains(rule))
                 || parsed_resolved
                     .as_ref()
                     .is_some_and(|real| root_parsed.contains(real))
@@ -212,6 +237,9 @@ impl DenyRule {
         match self {
             DenyRule::Subtree { label, .. } => (*label).to_string(),
             DenyRule::FileName { label } => (*label).to_string(),
+            DenyRule::Unverifiable => {
+                "an ambiguous path spelling the sandbox cannot compare".to_string()
+            }
         }
     }
 }
@@ -314,7 +342,7 @@ impl ReadDenylist {
             .iter()
             .filter_map(|rule| match rule {
                 DenyRule::Subtree { path, .. } => Some(path.clone()),
-                DenyRule::FileName { .. } => None,
+                DenyRule::FileName { .. } | DenyRule::Unverifiable => None,
             })
             .collect()
     }
@@ -338,10 +366,9 @@ impl ReadDenylist {
         let literal_parsed = parse_containment_path(&literal).ok();
         let resolved_parsed = parse_containment_path(&resolved).ok();
 
-        for (candidate, candidate_parsed) in [
-            (&literal, &literal_parsed),
-            (&resolved, &resolved_parsed),
-        ] {
+        for (candidate, candidate_parsed) in
+            [(&literal, &literal_parsed), (&resolved, &resolved_parsed)]
+        {
             if self.deny_env_files && is_env_file(candidate) {
                 return Err(ReadDenial {
                     requested: requested.to_path_buf(),
@@ -361,23 +388,34 @@ impl ReadDenylist {
                     continue;
                 };
                 let hit = match (candidate_parsed.as_ref(), rule_parsed.as_ref()) {
-                    (Some(candidate), Some(rule)) => {
+                    (Some(candidate), Some(rule)) => Some(
                         rule.contains(candidate)
                             || parsed_resolved
                                 .as_ref()
-                                .is_some_and(|real| real.contains(candidate))
-                    }
+                                .is_some_and(|real| real.contains(candidate)),
+                    ),
                     // Fail closed, as before: a candidate or rule spelling the
                     // comparison cannot represent counts as a hit, never as a
-                    // safe non-match.
-                    _ => true,
+                    // safe non-match. But the failure is not this rule's doing,
+                    // so the denial does not blame it.
+                    _ => None,
                 };
-                if hit {
-                    return Err(ReadDenial {
-                        requested: requested.to_path_buf(),
-                        rule: rule.clone(),
-                        via_symlink: via_symlink && candidate == &resolved,
-                    });
+                match hit {
+                    Some(true) => {
+                        return Err(ReadDenial {
+                            requested: requested.to_path_buf(),
+                            rule: rule.clone(),
+                            via_symlink: via_symlink && candidate == &resolved,
+                        });
+                    }
+                    Some(false) => {}
+                    None => {
+                        return Err(ReadDenial {
+                            requested: requested.to_path_buf(),
+                            rule: DenyRule::Unverifiable,
+                            via_symlink: via_symlink && candidate == &resolved,
+                        });
+                    }
                 }
             }
         }
@@ -844,6 +882,38 @@ mod tests {
             label: "test credential store",
         };
         assert!(!rule.is_within_any(&[unsupported.to_path_buf()]));
+    }
+
+    // The end-to-end face of the fail-closed comparison above: a requested
+    // path the comparison cannot represent is denied through check() itself,
+    // and the denial is honest about the cause instead of blaming whichever
+    // rule was consulted first. Windows-only by reachability: the spelling is
+    // verbatim-absolute only where the platform sees it as absolute — on a
+    // POSIX host it cwd-joins into a representable relative path (see the
+    // unix counterpart of the configured-root pin). The fork's PR CI is
+    // Linux-only today, so this pin currently executes only where a Windows
+    // test job runs; the portable parser-level arm lives in
+    // `invalid_containment_fails_closed_without_applying_an_exemption`.
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_requested_path_is_denied_without_blaming_a_rule() {
+        let list = ReadDenylist::build(true, &[], &[]);
+        let denial = list
+            .check(Path::new(
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+            ))
+            .expect_err("an unrepresentable requested path must fail closed");
+        assert!(
+            matches!(denial.rule, DenyRule::Unverifiable),
+            "the denial must not blame an unrelated rule: {:?}",
+            denial.rule
+        );
+        let message = denial.message("read_file");
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(
+            !message.contains("SSH keys"),
+            "no default rule may be named for a comparison error: {message}"
+        );
     }
 
     // The install-time counterpart of the fail-closed comparison above: on
