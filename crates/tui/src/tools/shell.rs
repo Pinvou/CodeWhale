@@ -4898,6 +4898,28 @@ fn readonly_shell_startup_env_walls() -> [(&'static str, &'static str); 2] {
 /// territory, the same reason the ZDOTDIR wall exists. Extracted so the
 /// application site has one pinned source and a dropped call site turns
 /// into dead code under `deny(warnings)`.
+/// The npm registry destination pins, shared by the read-only env build
+/// site: npm's config precedence puts process env above the project
+/// `.npmrc`, so these two keys pin the admitted `npm view|show|info`
+/// metadata reads to the default registry against a workspace-planted
+/// `.npmrc` redirect and the operator's inherited environment (the
+/// `--registry`/`--userconfig` flag spellings refuse at the classifier).
+/// `remove_readonly_redirect_env` treats the key as safe so this pin
+/// survives its wholesale `NPM_CONFIG_` strip. A dropped insertion site
+/// turns this fn dead (deny(warnings)); a changed value reds at the pin.
+fn readonly_npm_registry_env_pins() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "NPM_CONFIG_REGISTRY",
+            "https://registry.npmjs.org/".to_string(),
+        ),
+        (
+            "npm_config_registry",
+            "https://registry.npmjs.org/".to_string(),
+        ),
+    ]
+}
+
 fn readonly_spawn_env_overrides() -> Vec<(&'static str, String)> {
     let mut overrides: Vec<(&'static str, String)> = readonly_shell_startup_env_walls()
         .iter()
@@ -5060,22 +5082,30 @@ fn shell_binary_speaks_pipefail(kind: &crate::shell_dispatcher::ShellKind) -> bo
 }
 
 /// Whether the read-only compound lane's resolved shell binary lives
-/// inside the declared workspace roots. Only the `Custom` kind carries an
-/// attacker-influenceable path — Unix `$SHELL`, taken verbatim when
-/// absolute and resolved through the RAW operator PATH when a bare
-/// spelling — while the `Sh` fallback and the Windows kinds are system
-/// defaults. The lane's own program rules distrust workspace binaries
-/// (the direct lane resolves programs through the sanitized PATH), but
-/// the compound lane would execute that binary as THE shell for every
-/// admitted probe: a script planted inside the workspace, or a workspace
-/// PATH entry a hostile `$SHELL` spelling reaches first, runs with the
-/// read-only child's whole environment (live-proven through the real
-/// tool entry: marker written outside the workspace, outside content
-/// returned in the tool output). A binary that does not resolve, or a
-/// root set that cannot canonicalize, is not this wall's verdict — a
-/// bare spelling fails its exec-time PATH search on its own, and a
-/// path-bearing relative spelling is the spawn-consistency decision's
-/// verdict (see `readonly_compound_command_spec`).
+/// inside the declared workspace roots. This is the wall's decision
+/// function in its own right (the unit pins drive it directly); the
+/// spec fn carries the same verdict inline against its ONE canonicalize
+/// so the wall and the binder cannot disagree through a resolution
+/// race — see `readonly_compound_command_spec`. Only the `Custom` kind
+/// carries an attacker-influenceable path — Unix `$SHELL`, taken
+/// verbatim when absolute and resolved through the RAW operator PATH
+/// when a bare spelling — while the `Sh` fallback and the Windows kinds
+/// are system defaults. The lane's own program rules distrust workspace
+/// binaries (the direct lane resolves programs through the sanitized
+/// PATH), but the compound lane would execute that binary as THE shell
+/// for every admitted probe: a script planted inside the workspace, or
+/// a workspace PATH entry a hostile `$SHELL` spelling reaches first,
+/// runs with the read-only child's whole environment (live-proven
+/// through the real tool entry: marker written outside the workspace,
+/// outside content returned in the tool output). A binary that does not
+/// resolve, or a root set that cannot canonicalize, is not this wall's
+/// verdict — a bare spelling fails its exec-time PATH search on its
+/// own, and a path-bearing relative spelling is the spawn-consistency
+/// decision's verdict (see `readonly_compound_command_spec`). Test-facing
+/// seam: the spec fn carries the same verdict inline against its one
+/// canonicalize, so the wall and the binder cannot disagree through a
+/// resolution race.
+#[cfg(test)]
 fn readonly_compound_shell_inside_roots(
     kind: &crate::shell_dispatcher::ShellKind,
     roots: &[PathBuf],
@@ -5114,12 +5144,52 @@ fn readonly_compound_command_spec(
     work_dir: PathBuf,
     timeout_ms: u64,
 ) -> Result<CommandSpec> {
-    if readonly_compound_shell_inside_roots(kind, roots) {
-        return Err(anyhow!(
-            "the read-only compound shell resolves inside the workspace, so no admitted compound may run through it; point $SHELL at an installed shell outside the workspace"
-        ));
+    // One canonicalize feeds both the containment wall and the spawn
+    // binder. Resolving twice would hand a local filesystem racer two
+    // adjacent syscalls to swap: verdict-outside-then-bind-inside, or the
+    // wall's resolution failing silently (this wall's verdict shape) while
+    // the binder's succeeds — binding a program with NO verdict at all.
+    // The wall judges the resolution's location; the binder binds exactly
+    // that resolution as the spawn program (commit-round note below keeps
+    // the full binding rationale).
+    let resolved = match kind {
+        crate::shell_dispatcher::ShellKind::Custom { binary, .. } => {
+            Some(std::path::Path::new(binary).canonicalize())
+        }
+        _ => None,
+    };
+    if let Some(Ok(resolved)) = &resolved {
+        let inside = canonical_readonly_roots(roots)
+            .map(|canonical| canonical.iter().any(|root| resolved.starts_with(root)))
+            .unwrap_or(false);
+        if inside {
+            return Err(anyhow!(
+                "the read-only compound shell resolves inside the workspace, so no admitted compound may run through it; point $SHELL at an installed shell outside the workspace"
+            ));
+        }
     }
-    let spawn_program = readonly_compound_shell_spawn_program(kind)?;
+    let spawn_program = match (kind, resolved) {
+        (crate::shell_dispatcher::ShellKind::Custom { binary, .. }, Some(resolved)) => {
+            let path = std::path::Path::new(binary);
+            if path.is_absolute() || !binary.contains('/') {
+                // Absolute spellings are judged by resolved location above
+                // (canonicalize and the exec-time resolution agree); bare
+                // PATH-searched names resolve through the child's sanitized
+                // PATH, which excludes the workspace. Neither rebinding.
+                None
+            } else {
+                match resolved {
+                    Ok(resolved) => Some(readonly_compound_spawn_program_string(resolved)?),
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "the read-only compound shell is a relative path that does not resolve from the session directory, so the workspace would pick the executable; point $SHELL at an absolute installed shell outside the workspace"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => None,
+    };
     let hardened = harden_readonly_shell_git_stages(command)?;
     let shell_bound = readonly_shell_bound_command(kind, &hardened);
     if let Some(program) = spawn_program {
@@ -5140,36 +5210,6 @@ fn readonly_compound_command_spec(
             Duration::from_millis(timeout_ms),
         ))
     }
-}
-
-/// The decision-time canonical resolution of a path-bearing relative
-/// `$SHELL` spelling, to be bound as the compound spawn's absolute
-/// program. A spelling that does not resolve at decision time is an
-/// error: the child would resolve it against the workspace, so running
-/// it would let the workspace pick the executable. The canonical
-/// target must also be losslessly representable as the String-typed
-/// spawn program — canonicalize resolves symlinks, so a UTF-8 spelling
-/// can land on a non-UTF-8 target, and the lossy replacement would
-/// bind a spelling that names a different file than the one the wall
-/// validated; that boundary is refused the way the direct read-only
-/// lane refuses non-UTF-8 programs. Absolute spellings and bare
-/// PATH-searched names need no rebinding.
-fn readonly_compound_shell_spawn_program(
-    kind: &crate::shell_dispatcher::ShellKind,
-) -> Result<Option<String>> {
-    let crate::shell_dispatcher::ShellKind::Custom { binary, .. } = kind else {
-        return Ok(None);
-    };
-    let path = std::path::Path::new(binary);
-    if path.is_absolute() || !binary.contains('/') {
-        return Ok(None);
-    }
-    let resolved = path.canonicalize().map_err(|_| {
-        anyhow!(
-            "the read-only compound shell is a relative path that does not resolve from the session directory, so the workspace would pick the executable; point $SHELL at an absolute installed shell outside the workspace"
-        )
-    })?;
-    readonly_compound_spawn_program_string(resolved).map(Some)
 }
 
 /// Bind a canonical target as the String-typed spawn program. The
@@ -6038,9 +6078,18 @@ fn readonly_git_stage_root(
                 // resolver canonicalizes the literal spelling. The
                 // plain-operand gate refuses `=~` operands for exactly
                 // this expansion but never sees `-C` values.
-                if target.contains("=~") {
+                //
+                // The colon-tilde sibling expands identically in the
+                // assignment-shaped word (`git -C a=b:~/repo status`
+                // chdirs to `a=b:$HOME/repo`, probe-pinned on bash 5.3
+                // and sh), so the resolver would scan a planted literal
+                // repository while git reads the expanded outside one.
+                // `:~` covers every expanding spelling; the inert
+                // neighbours (`a:~/x`, `a=b~c`) refuse only as the
+                // documented fail-closed over-approximation.
+                if target.contains("=~") || target.contains(":~") {
                     return Err(format!(
-                        "read-only git `-C` operand {target:?} carries `=~`, which bash 5.2 expands into `$HOME` outside the judged location"
+                        "read-only git `-C` operand {target:?} carries `=~` or `:~`, which bash expands into `$HOME` outside the judged location"
                     ));
                 }
                 let joined = if std::path::Path::new(target).is_absolute() {
@@ -6748,11 +6797,13 @@ fn readonly_path_executable_accessible(path: &std::path::Path) -> bool {
 /// (probe-pinned: `gitdir: <target>\0junk` resolves `<target>` and runs
 /// THAT repository). Every other spelling is the `invalid gitfile format`
 /// git itself fatals on. A value that is empty, or carries leading or
-/// trailing space/tab, is one this lane refuses rather than resolves: git
-/// would resolve it against the link's directory and run a repository
-/// found at the padded path (probe-pinned), so the refusal is the
-/// fail-closed side of a mirror this lane declines to follow for a link
-/// class no legitimate checkout writes. The resolved target must pass the
+/// trailing space/tab, is one this lane refuses rather than resolves: the
+/// git 2.43 probes resolved a padded spelling against the link's
+/// directory and ran a repository found there, while the git 2.54 build
+/// on the round-27 review host refuses padded spellings outright — the
+/// lane's refusal is fail-closed under either behavior, the fail-closed
+/// side of a mirror this lane declines to follow for a link class no
+/// legitimate checkout writes. The resolved target must pass the
 /// same [`readonly_dir_is_git_repository`] predicate — `read_gitfile`
 /// validates it the same way and fatals on a non-repository, and admitting
 /// a link whose scan finds nothing would let the child die at that fatal
@@ -6818,9 +6869,10 @@ fn readonly_git_dir_for(cwd: &std::path::Path) -> Result<Option<(PathBuf, PathBu
                 // git requires the literal lowercase prefix plus exactly one
                 // space; a missing, doubled, or tab-replaced space fatals
                 // there (`invalid gitfile format`). Trailing space or tab rides
-                // inside the value as an ordinary path byte — git resolves the
-                // padded spelling against the link's directory and runs a
-                // repository found at the padded path (probe-pinned) — and this
+                // inside the value as an ordinary path byte — the git 2.43
+                // probes resolved a padded spelling against the link's
+                // directory and ran a repository found there (the git 2.54
+                // review-host build refuses the spelling outright), and this
                 // lane refuses that class instead of following it, the
                 // fail-closed side of a mirror no legitimate checkout needs.
                 let Some(target) = stripped.strip_prefix("gitdir: ") else {
@@ -6963,12 +7015,13 @@ fn readonly_git_config_filter_names(
             // non-UTF-8 path bytes included — so this lane scans exactly
             // the shared directory git reads. git
             // resolves the value it consumed (a dangling spelling fatals
-            // there before anything runs, while a padded one resolves a
-            // path carrying the padding and runs a directory found there —
-            // probe-pinned — which this mirror follows just as exactly), so
-            // a value this lane cannot resolve refuses instead of silently
-            // scanning a config git never opens. An empty pointer names no
-            // shared directory in git either.
+            // there before anything runs; the padded-value behavior is
+            // version-sensitive — git 2.43 resolved the padded path, the
+            // git 2.54 review-host build refuses it outright — and this
+            // lane's unresolvable-value refusal is fail-closed under both),
+            // so a value this lane cannot resolve refuses instead of
+            // silently scanning a config git never opens. An empty pointer
+            // names no shared directory in git either.
             let common_dir = readonly_git_pointer_target(&bytes, gitdir).map_err(|error| {
                 format!(
                     "the commondir pointer at {} {error}",
@@ -7813,9 +7866,22 @@ fn enforce_readonly_argv_operands(
         // (`a-b=~/x`) lose nothing real; and a quoted inert occurrence
         // reaches this check as the decoded word and refuses fail-closed
         // like every per-shell divergence wall.
-        if token.contains("=~") {
+        //
+        // The colon-tilde sibling expands the same word past the judged
+        // spelling: bash and /bin/sh expand a tilde immediately after a
+        // `:` inside an assignment-shaped word (`cat a=b:~/secret` opens
+        // `a=b:$HOME/secret`, probe-pinned on bash 5.3 and sh), so the
+        // same judged-literal-skipped-then-shell-rewrites shape fires
+        // with no planted tree at all. `:~` covers every expanding
+        // spelling (`a=b:~/x`, `a=b:c:~/x`, `a=b:~`); the inert
+        // neighbours (`a:~/x` without an assignment prefix, `a=b~c`)
+        // stay literal on every probed shell and refuse only as the
+        // documented fail-closed over-approximation. Option words are
+        // never assignment-shaped, so their refusal here is pure
+        // over-approximation (`--path=a=b:~/x` is ground-truth literal).
+        if token.contains("=~") || token.contains(":~") {
             return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.operand.tilde_assignment] Read-only shell operands may not carry `=~` (bash 5.2 expands the tilde after an unquoted `=` into `$HOME`, rewriting the word past the judged spelling); refused {token:?}. Spell the path literally, or use the bounded File read/search actions."
+                "[shell.readonly.operand.tilde_assignment] Read-only shell operands may not carry `=~` or `:~` (bash expands the tilde after an unquoted `=` or `:` in an assignment-shaped word into `$HOME`, rewriting the word past the judged spelling); refused {token:?}. Spell the path literally, or use the bounded File read/search actions."
             )));
         }
         // Only an option carries its path after an `=` (`--file=notes.md`).
@@ -7839,15 +7905,19 @@ fn enforce_readonly_argv_operands(
         // stripping the prefix the operand falls into the shape refusal and
         // every canonical absolute read is denied on Windows. The stripped
         // form resolves to the same location, so location-based judgement is
-        // unchanged. Note the `\\.\` branch strips only the three-byte
-        // `\\.`: every device-namespace spelling (`\\.\PhysicalDrive0`,
-        // `\\.\pipe\name`) and verbatim-UNC form keeps a leading `\`, which
-        // the shape gate below refuses fail-closed — the strip only ever
-        // normalizes drive-letter remainders. On unix the strip stays off: a
-        // `\\?\`-prefixed word there is a plain (odd) POSIX file name, and
-        // stripping it would judge a different name than the program opens
-        // (`cat '\\.\secret'` read a planted outside symlink as `secret`);
-        // the shape gate below fails such spellings closed.
+        // unchanged. The whole-command transform upstream now strips only the
+        // drive-letter `\\?\` form, so a verbatim-UNC or device `\\?\` operand
+        // cannot reach this gate at all — its live `?` refuses at the
+        // classifier's charset gate (round-27: the blanket strip used to
+        // delete the `?` first and let the compound lane open the network
+        // path the gate never judged). The `\\.\` branch strips only the
+        // three-byte `\\.`: every device-namespace spelling
+        // (`\\.\PhysicalDrive0`, `\\.\pipe\name`) keeps a leading `\`, which
+        // the shape gate below refuses fail-closed. On unix the strip stays
+        // off: a `\\?\`-prefixed word there is a plain (odd) POSIX file name,
+        // and stripping it would judge a different name than the program
+        // opens (`cat '\\.\secret'` read a planted outside symlink as
+        // `secret`); the shape gate below fails such spellings closed.
         let value = if cfg!(windows) {
             value
                 .strip_prefix(r"\\?\")
@@ -8751,7 +8821,11 @@ fn remove_readonly_redirect_env(cmd: &mut Command, env: &HashMap<String, String>
             let upper = key.to_string_lossy().to_ascii_uppercase();
             let guarded = upper.starts_with("GIT_")
                 || upper.starts_with("GH_")
-                || upper.starts_with("GITHUB_");
+                || upper.starts_with("GITHUB_")
+                // npm config env can redirect the registry destination the
+                // same way GIT_DIR redirects discovery; the registry key the
+                // env block pins survives via the safe list below.
+                || upper.starts_with("NPM_CONFIG_");
             let safe = matches!(
                 upper.as_str(),
                 "GIT_OPTIONAL_LOCKS"
@@ -8768,6 +8842,7 @@ fn remove_readonly_redirect_env(cmd: &mut Command, env: &HashMap<String, String>
                     | "GH_NO_UPDATE_NOTIFIER"
                     | "GH_HOST"
                     | "GH_REPO"
+                    | "NPM_CONFIG_REGISTRY"
             ) || upper.starts_with("GIT_CONFIG_KEY_")
                 || upper.starts_with("GIT_CONFIG_VALUE_");
             (guarded && !safe).then(|| key.to_os_string())
@@ -9833,6 +9908,16 @@ impl ToolSpec for BashTool {
             // cannot redirect the call after api.github.com was approved.
             extra_env.insert("GH_HOST".to_string(), "github.com".to_string());
             extra_env.insert("GH_REPO".to_string(), String::new());
+            // npm's config precedence puts process env above the project
+            // `.npmrc`, so pinning the registry key here beats a
+            // workspace-planted `.npmrc` redirect (and the operator's own
+            // inherited value): the admitted `npm view|show|info` metadata
+            // reads can only contact the default registry. Both documented
+            // casings pin, and `remove_readonly_redirect_env` treats the key
+            // as safe so this pin survives its wholesale `NPM_CONFIG_` strip.
+            for (key, value) in readonly_npm_registry_env_pins() {
+                extra_env.insert(key.to_string(), value);
+            }
             extra_env.insert("PAGER".to_string(), String::new());
             extra_env.insert("ENV".to_string(), String::new());
             extra_env.insert("BASH_ENV".to_string(), String::new());

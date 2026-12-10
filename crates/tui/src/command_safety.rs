@@ -439,7 +439,32 @@ pub(crate) fn normalize_windows_command_paths(command: &str) -> std::borrow::Cow
 }
 
 pub(crate) fn protected_windows_command_paths(command: &str) -> String {
-    let stripped = command.replace(r"\\?\", "");
+    // The verbatim prefix is only cosmetic for the drive-letter spelling:
+    // `\\?\C:\ws\a` resolves to the same location as `C:\ws\a`, so
+    // stripping it keeps the judged spelling and the executed bytes the
+    // same string. Every other `\\?\` form names a live namespace path —
+    // verbatim UNC (`\\?\UNC\host\share`), device (`\\?\Volume{…}`),
+    // `\\?\globalroot` — whose `?` must reach the glob-charset gate and
+    // whose backslashes must NOT be shlex-decoded into an inert-looking
+    // relative word: a blanket strip collapsed `\\?\UNC\h\s` to the
+    // judged-and-skipped token `UNChs` while the compound lane bound the
+    // raw text verbatim and the child opened the network path the gate
+    // never saw (judged≠executed; probe-pinned by
+    // `windows_path_strip_keeps_non_drive_verbatim_spellings` below).
+    let mut stripped = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(index) = rest.find(r"\\?\") {
+        stripped.push_str(&rest[..index]);
+        let after = &rest[index + 4..];
+        let bytes = after.as_bytes();
+        if bytes.first().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.get(1) == Some(&b':') {
+            rest = after;
+        } else {
+            stripped.push_str(r"\\?\");
+            rest = after;
+        }
+    }
+    stripped.push_str(rest);
     let mut out = String::with_capacity(stripped.len());
     let mut word_start = 0;
     let bytes = stripped.as_bytes();
@@ -763,7 +788,10 @@ pub(crate) fn command_reaches_github_readonly(command: &str) -> bool {
 /// (`npm view|show|info`): the family contacts the package registry with a
 /// bare package argument — no URL-bearing field — so the URL-shaped network
 /// scan cannot see it, and a network-denied child's gate needs this shape
-/// predicate to cover the family's inherent reach.
+/// predicate to cover the family's inherent reach. The predicate deliberately
+/// over-recognizes the flag surface (`--registry`/`--userconfig` refuse at
+/// admission and narrower than this), so the network pre-checks still fail
+/// closed on every spelling the family could grow.
 fn is_npm_registry_readonly_stage(stage: &str) -> bool {
     let tokens = shell_words(stage.trim());
     matches!(tokens.first().map(String::as_str), Some("npm"))
@@ -1381,10 +1409,25 @@ fn is_agent_readonly_sed(tokens: &[String]) -> bool {
 }
 
 fn is_agent_readonly_npm(tokens: &[String]) -> bool {
-    matches!(
+    if !matches!(
         tokens.get(1).map(String::as_str),
         Some("view" | "show" | "info")
-    )
+    ) {
+        return false;
+    }
+    // The registry destination must stay the default the env pins point at:
+    // npm honors `--registry <url>`/`--registry=<url>` and
+    // `--userconfig <file>` on every metadata read, and a workspace-planted
+    // file named on `--userconfig` (or its own project `.npmrc`, beaten only
+    // by the process-env pin) would redirect the read — and any auth the
+    // planted config carries — to an attacker-chosen host. Refuse the two
+    // flags in every spelling (glued and separated); every other documented
+    // npm flag (`--json`, `--long`, …) does not move the destination and
+    // keeps its admission.
+    !tokens[2..].iter().any(|token| {
+        let flag = token.split('=').next().unwrap_or(token);
+        flag == "--registry" || flag == "--userconfig"
+    })
 }
 
 /// Admit exactly `cd <one relative path>`: one operand, relative, no `..`,
@@ -1431,7 +1474,19 @@ pub(crate) fn readonly_cd_operand_admitted(target: &str) -> bool {
         // never reaches the cd arm. Quoted forms reach this rule shlex-
         // decoded as the same word, so the spelling itself is the only
         // judgeable surface.
+        //
+        // The colon-tilde sibling expands identically: bash and /bin/sh
+        // expand a tilde immediately after a `:` in an assignment-shaped
+        // word (`cd a=b:~/x` runs as `cd a=b:$HOME/x`, probe-pinned on
+        // bash 5.3 and sh; dash keeps cd arguments literal), so the same
+        // fold-lie follows from `cd a=b:~/x; cat link`. The `:~`
+        // substring covers every expanding spelling (`a=b:~/x`,
+        // `a=b:c:~/x`, `a=b:~`); the inert neighbours (`a:~/x` without an
+        // assignment prefix, `a=b~c` with the tilde off the separator)
+        // stay literal on every probed shell and are refused only as the
+        // documented fail-closed over-approximation.
         || target.contains("=~")
+        || target.contains(":~")
         || target.contains('\\')
         || target.contains('*')
         || looks_like_windows_absolute_path(target)
@@ -3045,6 +3100,41 @@ mod tests {
         assert!(is_agent_readonly_shell_command(
             r"git -C C:\Users\foo log --oneline -20"
         ));
+    }
+
+    #[test]
+    fn windows_path_strip_keeps_non_drive_verbatim_spellings() {
+        // Host-independent (the inner transform is exposed for tests): the
+        // strip used to delete every `\\?\` unconditionally, so a verbatim-UNC
+        // operand collapsed to the shlex-decoded inert word `UNChost...`
+        // while the compound lane bound the RAW command text verbatim and the
+        // child opened the network path the gate never saw (judged≠executed).
+        // Only the drive-letter spelling resolves to the same location
+        // stripped, so only it may lose the prefix; every other form keeps
+        // the prefix and its `?`, which refuses at the glob-charset gate.
+        assert_eq!(
+            protected_windows_command_paths(r"cat \\?\C:\ws\a.txt"),
+            r"cat C:\\ws\\a.txt",
+            "the drive-letter verbatim spelling still strips and doubles"
+        );
+        for (input, expected) in [
+            (
+                r"cat \\?\UNC\host\share\f",
+                r"cat \\\\?\\UNC\\host\\share\\f",
+            ),
+            (r"cat \\?\Volume{abc}\x", r"cat \\\\?\\Volume{abc}\\x"),
+            (r"echo \\?\globalroot", r"echo \\\\?\\globalroot"),
+        ] {
+            assert_eq!(
+                protected_windows_command_paths(input),
+                expected,
+                "the non-drive verbatim prefix must survive the strip"
+            );
+            assert!(
+                input.contains('?') && expected.contains('?'),
+                "the live glob `?` must survive for the charset gate"
+            );
+        }
     }
 
     #[test]
