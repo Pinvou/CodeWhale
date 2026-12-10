@@ -54,7 +54,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Result, bail};
 
-use crate::{Ruleset, platform_paths_are_case_insensitive};
+use crate::{Ruleset, has_windows_drive_prefix, platform_paths_are_case_insensitive};
 
 /// Directory names whose contents are credentials or session material.
 ///
@@ -254,14 +254,70 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// U+212A to `k`, and U+0131 to `i`, then Unicode-lowercases. Non-Unicode
 /// native components remain byte-for-byte distinct instead of being merged
 /// through lossy UTF-8 conversion.
+///
+/// Parsing is the cost of every comparison here, so a caller that holds fixed
+/// roots and many candidates (a deny list, an ingest gate) should parse the
+/// roots once with [`parse_containment_path`] and compare with
+/// [`ParsedPath::contains`] instead of re-parsing both sides of every pair.
 pub fn contains(dir: &Path, candidate: &Path) -> Result<bool> {
     contains_with_case(dir, candidate, platform_paths_are_case_insensitive())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RealPathForMatching {
     root: Option<String>,
     components: Vec<OsString>,
+}
+
+/// A path parsed into the form [`contains`] compares: a normalized root plus
+/// folded components. Parsing is the entire cost of a containment comparison,
+/// so callers that compare many candidates against fixed roots (deny lists,
+/// ingest gates) parse the roots once with [`parse_containment_path`] and
+/// reuse them instead of re-parsing both sides of every pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPath {
+    inner: RealPathForMatching,
+    case_insensitive: bool,
+}
+
+impl ParsedPath {
+    /// True when `candidate` is `self` itself or lives beneath it, at a strict
+    /// component boundary — the parsed form of [`contains`]. Both sides must
+    /// come from [`parse_containment_path`] (or the same [`contains`]-family
+    /// entry point), so they share one case-folding flag; mixing flags would
+    /// compare a folded path against an unfolded one.
+    #[must_use]
+    pub fn contains(&self, candidate: &ParsedPath) -> bool {
+        debug_assert_eq!(
+            self.case_insensitive, candidate.case_insensitive,
+            "both ParsedPaths must come from the same case-folding flag"
+        );
+        self.inner.root == candidate.inner.root
+            && candidate
+                .inner
+                .components
+                .starts_with(&self.inner.components[..])
+    }
+}
+
+/// Parse `path` into the form [`contains`] compares, under this platform's
+/// case-folding flag ([`platform_paths_are_case_insensitive`]).
+///
+/// Errors exactly when [`contains`] would error for this spelling — empty,
+/// traversing (`..`), drive-relative, current-drive-rooted, or an unsupported
+/// Windows namespace — so `parse_containment_path(p).is_err()` is the
+/// representability probe. The parse is pure: a spelling that parses here
+/// parses identically for the life of the process, which is what makes a
+/// cached [`ParsedPath`] safe to reuse. See [`contains`] for the comparison
+/// semantics; this function does no filesystem access.
+pub fn parse_containment_path(path: &Path) -> Result<ParsedPath> {
+    let case_insensitive = platform_paths_are_case_insensitive();
+    parse_real_path(path, case_insensitive)
+        .map(|inner| ParsedPath {
+            inner,
+            case_insensitive,
+        })
+        .ok_or_else(|| anyhow::anyhow!("cannot compare an ambiguous or unsupported path"))
 }
 
 fn folded_string(value: &str, case_insensitive: bool) -> String {
@@ -285,11 +341,6 @@ fn folded_os_string(value: &OsStr, case_insensitive: bool) -> OsString {
         Some(text) => folded_string(text, case_insensitive).into(),
         None => value.to_os_string(),
     }
-}
-
-fn has_windows_drive_prefix(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn parse_windows_path(value: &str, case_insensitive: bool) -> Option<RealPathForMatching> {
@@ -458,16 +509,18 @@ fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMat
 }
 
 fn contains_with_case(dir: &Path, candidate: &Path, case_insensitive: bool) -> Result<bool> {
-    let (Some(dir), Some(candidate)) = (
-        parse_real_path(dir, case_insensitive),
-        parse_real_path(candidate, case_insensitive),
-    ) else {
+    let dir = parse_real_path(dir, case_insensitive).map(|inner| ParsedPath {
+        inner,
+        case_insensitive,
+    });
+    let candidate = parse_real_path(candidate, case_insensitive).map(|inner| ParsedPath {
+        inner,
+        case_insensitive,
+    });
+    let (Some(dir), Some(candidate)) = (dir, candidate) else {
         bail!("cannot compare an ambiguous or unsupported path");
     };
-    if dir.root != candidate.root {
-        return Ok(false);
-    }
-    Ok(candidate.components.starts_with(&dir.components[..]))
+    Ok(dir.contains(&candidate))
 }
 
 /// True when any single component of `path` is in [`SENSITIVE_COMPONENT_NAMES`].

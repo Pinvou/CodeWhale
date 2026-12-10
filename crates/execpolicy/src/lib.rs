@@ -1269,7 +1269,7 @@ fn absolute_path_rule_matches(rule_path: &str, call_path: &str) -> bool {
     rooted && rule == fold(call_path)
 }
 
-fn has_windows_drive_prefix(value: &str) -> bool {
+pub(crate) fn has_windows_drive_prefix(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
