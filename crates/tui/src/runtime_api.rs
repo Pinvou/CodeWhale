@@ -766,6 +766,10 @@ struct McpServerActionReceipt {
 #[derive(Debug, Deserialize)]
 struct AutomationRunsQuery {
     limit: Option<usize>,
+    /// Serve the terminal-run archive kept for deleted automations instead of
+    /// the live run history.
+    #[serde(default)]
+    archived: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -970,7 +974,7 @@ pub async fn run_http_server(
         task_manager,
         runtime_threads,
         cors_origins: options.cors_origins.clone(),
-        sessions_dir,
+        sessions_dir: sessions_dir.clone(),
         config_path: options.config_path.clone(),
         config_profile: options.config_profile.clone(),
         automations,
@@ -1045,6 +1049,14 @@ pub async fn run_http_server(
             auth = auth_enabled,
         );
     }
+    // Serve mode has no TUI persistence actor, boot janitor, exec persist, or
+    // `/sessions prune` route, so this periodic janitor is the topology's
+    // only session-retention executor (see `save_session_edit`'s doc).
+    // Spawned only after the listener binds, so failed startup leaves no
+    // ticking task behind.
+    let retention_cancel = CancellationToken::new();
+    let retention_handle =
+        spawn_server_retention_janitor(sessions_dir.clone(), retention_cancel.clone());
     let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1053,7 +1065,64 @@ pub async fn run_http_server(
     .map_err(|e| anyhow!("Runtime API server error: {e}"));
     scheduler_cancel.cancel();
     scheduler_handle.abort();
+    retention_cancel.cancel();
+    retention_handle.abort();
     serve_result
+}
+
+/// Run one serve-mode retention pass on the blocking pool. A retention error
+/// is best-effort (logged, never fatal): retention is hygiene, and a failed
+/// pass simply defers to the next tick.
+async fn retention_janitor_tick(sessions_dir: &FsPath) {
+    let manager = match crate::session_manager::SessionManager::new(sessions_dir.to_path_buf()) {
+        Ok(manager) => manager,
+        Err(err) => {
+            tracing::warn!(
+                target: "sessions",
+                ?err,
+                "serve-mode retention janitor could not open the session store",
+            );
+            return;
+        }
+    };
+    match tokio::task::spawn_blocking(move || manager.cleanup_old_sessions()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(
+            target: "sessions",
+            ?err,
+            "serve-mode retention janitor pass failed",
+        ),
+        Err(err) => tracing::warn!(
+            target: "sessions",
+            ?err,
+            "serve-mode retention janitor task failed",
+        ),
+    }
+}
+
+/// Periodically enforce session retention in serve mode, at the same cadence
+/// as the TUI save-path throttle. The HTTP session routes persist lifecycle
+/// edits through `save_session_edit` (a per-request fresh manager must not
+/// run the O(records) scan on the request path), and a `codewhale serve`
+/// process has no autosave actor, boot janitor, exec persist, or prune
+/// route — so without this loop the serve topology would have no retention
+/// executor at all. The first tick runs immediately, mirroring the TUI boot
+/// janitor.
+fn spawn_server_retention_janitor(
+    sessions_dir: PathBuf,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let interval = Duration::from_secs(crate::session_manager::JANITOR_MIN_INTERVAL_SECS as u64);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => retention_janitor_tick(&sessions_dir).await,
+                _ = cancel.cancelled() => break,
+            }
+        }
+    })
 }
 
 /// Mobile control uses plain HTTP only on loopback. It has no TLS or verified
@@ -4085,9 +4154,19 @@ async fn list_automation_runs(
     Query(query): Query<AutomationRunsQuery>,
 ) -> Result<Json<Vec<AutomationRunRecord>>, ApiError> {
     let manager = state.automations.lock().await;
-    let runs = manager
-        .list_runs(&id, query.limit)
-        .map_err(map_automation_err)?;
+    let runs = if query.archived {
+        let mut runs = manager
+            .list_archived_runs(&id)
+            .map_err(map_automation_err)?;
+        if let Some(limit) = query.limit {
+            runs.truncate(limit);
+        }
+        runs
+    } else {
+        manager
+            .list_runs(&id, query.limit)
+            .map_err(map_automation_err)?
+    };
     Ok(Json(runs))
 }
 
@@ -7359,10 +7438,23 @@ fn map_task_err(err: anyhow::Error) -> ApiError {
 
 fn map_automation_err(err: anyhow::Error) -> ApiError {
     let message = err.to_string();
-    if message.contains("Failed to read automation")
-        || message.contains("No such file or directory")
+    let io_errors = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .collect::<Vec<_>>();
+    if io_errors
+        .iter()
+        .any(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        ApiError::not_found(message)
+        return ApiError::not_found(message);
+    }
+    if !io_errors.is_empty()
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some())
+        || (message.contains("schema v") && message.contains("newer than supported"))
+    {
+        ApiError::internal(message)
     } else {
         ApiError::bad_request(message)
     }
