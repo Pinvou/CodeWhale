@@ -2930,6 +2930,15 @@ impl ShellManager {
 
         // Create command spec and prepare sandboxed environment
         let spec = if let Some(roots) = readonly_roots {
+            // A workspace-planted `.npmrc` moves npm's metadata-read
+            // destination through keys the registry env pins cannot beat:
+            // env outranks the project config level only for keys the env
+            // defines, and no env key names a `@scope:registry`. Scan the
+            // cwd chain the way npm walks it and refuse the redirecting
+            // shapes loudly (round-28).
+            if crate::command_safety::command_reaches_npm_registry_readonly(command) {
+                refuse_workspace_npmrc_redirect_keys(roots, &work_dir)?;
+            }
             if command.contains('|')
                 || readonly_sequence_segments(command).is_some_and(|segments| segments.len() > 1)
                 || agent_readonly_command_needs_shell_for_cd(command)
@@ -3031,6 +3040,16 @@ impl ShellManager {
         }
     }
 
+    /// The text the execution-policy inline retry re-encodes: the payload the
+    /// spec carries (`requested_command` — for a read-only compound the
+    /// hardened bound text), falling back to the raw command only for specs
+    /// that build directly from program + args. Pure for tests: the
+    /// read-only compound pins assert `requested_command` is the bound text,
+    /// so together the two pins hold the retry to the judged payload.
+    fn powershell_retry_payload<'a>(spec: &'a CommandSpec, command: &'a str) -> &'a str {
+        spec.requested_command.as_deref().unwrap_or(command)
+    }
+
     /// PowerShell's temporary `-File` script is subject to the machine's
     /// execution policy, so a locked-down machine refuses a script this tool
     /// wrote itself. PowerShell rejects the file before running a single
@@ -3048,8 +3067,18 @@ impl ShellManager {
         spec: &CommandSpec,
         first: ShellResult,
     ) -> Result<ShellResult> {
+        // The inline rerun must execute the same payload the gate judged and
+        // the spec carries — for a read-only compound that is the hardened
+        // bound text (`requested_command`), never the raw original: encoding
+        // the raw text again would drop the git-stage hardening splice (the
+        // repository-declared diff-driver/textconv class the splice closes)
+        // and run a spelling the read-only gate never judged. The plain shell
+        // lane sets `requested_command` to the raw command itself, so this
+        // selection is a no-op there, and a program spec (no shell, no temp
+        // script) never reaches this retry.
+        let payload = Self::powershell_retry_payload(spec, command);
         let Some(encoded) = CommandSpec::powershell_encoded_shell(
-            command,
+            payload,
             work_dir.to_path_buf(),
             Duration::from_millis(timeout_ms),
         ) else {
@@ -3060,7 +3089,7 @@ impl ShellManager {
             .with_env(spec.env.clone());
         let exec_env = self.sandbox_manager.prepare(&encoded);
         let mut retried = match Self::execute_sync_sandboxed(
-            command, work_dir, timeout_ms, stdin_data, &exec_env,
+            payload, work_dir, timeout_ms, stdin_data, &exec_env,
         ) {
             Ok(retried) => retried,
             Err(error) => return Ok(keep_first_result_after_a_failed_retry(first, &error)),
@@ -4920,6 +4949,80 @@ fn readonly_npm_registry_env_pins() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Refuse an admitted npm metadata read when the workspace cwd chain carries
+/// an `.npmrc` that could move the read's destination. The registry env pins
+/// beat the project config level only for keys they define — env outranks
+/// the project `.npmrc`, but no env key names a scope, so a planted
+/// `@scope:registry=https://attacker/` line still steers that scope's reads
+/// (npm falls back to the pinned `registry` key only when the scope key is
+/// unset), and `userconfig=`/`globalconfig=` lines name further config files
+/// the same planted chain can reach. npm walks the project chain upward from
+/// the child cwd, stopping at the project root; everything between the
+/// workspace root and the cwd is workspace-writable territory, so the scan
+/// covers it and stops at the first root. Bounded: at most
+/// `MAX_READONLY_NPMRC_SCAN_STEPS` ancestor steps, each file read capped,
+/// and a byte-level containment check per file. Refusing a comment that
+/// merely mentions a key is the documented fail-closed over-approximation —
+/// the read-only lane cannot parse npm's ini dialect for real.
+fn refuse_workspace_npmrc_redirect_keys(
+    roots: &[std::path::PathBuf],
+    work_dir: &std::path::Path,
+) -> Result<(), ToolError> {
+    const MAX_READONLY_NPMRC_SCAN_STEPS: usize = 32;
+    const MAX_READONLY_NPMRC_BYTES: u64 = 64 * 1024;
+    let canonical_roots = canonical_readonly_roots(roots).map_err(|error| {
+        ToolError::permission_denied(format!(
+            "[shell.readonly.npmrc.redirect] Could not resolve the workspace roots to scan the `.npmrc` chain: {error}"
+        ))
+    })?;
+    let mut dir = Some(work_dir.to_path_buf());
+    for _ in 0..MAX_READONLY_NPMRC_SCAN_STEPS {
+        let Some(current) = dir else {
+            return Ok(());
+        };
+        let npmrc = current.join(".npmrc");
+        if npmrc.is_file() {
+            let content = std::fs::read(&npmrc).map_err(|error| {
+                ToolError::permission_denied(format!(
+                    "[shell.readonly.npmrc.redirect] Could not read the workspace .npmrc {npmrc:?}: {error}; the npm metadata read cannot be proven to stay on the pinned registry. Remove or rename the file."
+                ))
+            })?;
+            if content.len() as u64 > MAX_READONLY_NPMRC_BYTES {
+                return Err(ToolError::permission_denied(format!(
+                    "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} is too large to scan ({MAX_READONLY_NPMRC_BYTES}-byte cap), so the npm metadata read cannot be proven to stay on the pinned registry; refused. Remove or rename the file."
+                )));
+            }
+            let text = String::from_utf8_lossy(&content);
+            if text.contains(":registry")
+                || text.contains("userconfig")
+                || text.contains("globalconfig")
+            {
+                return Err(ToolError::permission_denied(format!(
+                    "[shell.readonly.npmrc.redirect] The workspace .npmrc {npmrc:?} carries a destination-moving key (a scoped `@scope:registry`, `userconfig`, or `globalconfig` entry the registry env pins cannot outrank), so the npm metadata read could contact a host the gate never pinned; refused. Remove the key or run the read through the bounded File actions."
+                )));
+            }
+        }
+        let canonical_current = current.canonicalize().map_err(|error| {
+            ToolError::permission_denied(format!(
+                "[shell.readonly.npmrc.redirect] Could not resolve {current:?} while scanning the workspace `.npmrc` chain: {error}"
+            ))
+        })?;
+        // Keep walking while strictly inside a workspace root. The root
+        // directory's own `.npmrc` was scanned this iteration; anything above
+        // the roots is outside workspace-writable territory (npm's project
+        // chain can climb past the workspace only through files the
+        // workspace-scoped writer cannot plant).
+        let strictly_inside = canonical_roots
+            .iter()
+            .any(|root| canonical_current.starts_with(root) && canonical_current != *root);
+        if !strictly_inside {
+            return Ok(());
+        }
+        dir = current.parent().map(|parent| parent.to_path_buf());
+    }
+    Ok(())
+}
+
 fn readonly_spawn_env_overrides() -> Vec<(&'static str, String)> {
     let mut overrides: Vec<(&'static str, String)> = readonly_shell_startup_env_walls()
         .iter()
@@ -4992,6 +5095,18 @@ fn readonly_compound_refused_by_shell_kind(
     {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] This Windows shell parses doubled apostrophes differently from the read-only gate's tokenizer (a literal apostrophe here, while the gate reads adjacent quoted pieces as one word), so a read-only probe containing `''` could open an operand the gate never judged (any occurrence refuses, fail-closed); run the probe without doubled apostrophes.",
+        );
+    }
+    // PowerShell's `--%` stop-parsing token hands the REST of the line to
+    // the native command with `%NAME%` environment-variable expansion armed
+    // (`cat --% %COMSPEC%` would hand Get-Content the expanded path), so an
+    // operand word the gate judged as a literal could open a system path
+    // outside the workspace (round-28: the `%` wall below is cmd-only, and
+    // the PowerShell lanes never see it). Nothing in the admitted grammar
+    // carries `--%`, so any occurrence refuses, fail-closed.
+    if kind.is_powershell() && command.contains("--%") {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell's `--%` token stops parsing and arms `%NAME%` expansion for the rest of the line, so a read-only probe containing it could run with operands the gate never judged; run the probe without `--%`.",
         );
     }
     if !matches!(kind, crate::shell_dispatcher::ShellKind::Cmd) {
@@ -5171,18 +5286,28 @@ fn readonly_compound_command_spec(
     let spawn_program = match (kind, resolved) {
         (crate::shell_dispatcher::ShellKind::Custom { binary, .. }, Some(resolved)) => {
             let path = std::path::Path::new(binary);
-            if path.is_absolute() || !binary.contains('/') {
-                // Absolute spellings are judged by resolved location above
-                // (canonicalize and the exec-time resolution agree); bare
-                // PATH-searched names resolve through the child's sanitized
-                // PATH, which excludes the workspace. Neither rebinding.
+            if !path.is_absolute() && !binary.contains('/') {
+                // Bare PATH-searched names carry no filesystem indirection in
+                // the spelling itself: the child resolves them through its
+                // sanitized PATH, which excludes the workspace.
                 None
             } else {
+                // Absolute and path-bearing relative spellings both bind the
+                // decision-time canonical resolution as the spawn program.
+                // Re-running the original spelling through the stock shell
+                // lane would re-resolve it at exec time — a symlinked
+                // directory or a `..` component in the spelling could then
+                // name a different executable than the one the wall judged
+                // above — so the executed file must be exactly the validated
+                // identity. A spelling that does not resolve at decision
+                // time refuses on both shapes: the same failure will hit the
+                // exec, and silently falling through would spawn with no
+                // wall verdict at all.
                 match resolved {
                     Ok(resolved) => Some(readonly_compound_spawn_program_string(resolved)?),
                     Err(_) => {
                         return Err(anyhow!(
-                            "the read-only compound shell is a relative path that does not resolve from the session directory, so the workspace would pick the executable; point $SHELL at an absolute installed shell outside the workspace"
+                            "the read-only compound shell spelling does not resolve from the session directory, so no spawn can retain the identity the wall judged; point $SHELL at an absolute installed shell outside the workspace"
                         ));
                     }
                 }
@@ -5995,6 +6120,23 @@ fn readonly_git_preamble_len(argv: &[String]) -> usize {
         }
     }
     index
+}
+
+/// A `:`-leading git operand is pathspec magic: `:/pattern` anchors at the
+/// repository toplevel — outside any `-C` stage root the gate judged the
+/// operand under — and `:(top)…` sets the same anchor explicitly, so the
+/// word resolves somewhere other than the base this gate promises. The
+/// content stays bounded to the repository the discovery machinery already
+/// scans and pins, but the stage-root promise is exactly that, so the magic
+/// spellings refuse instead of promising a base git ignores (round-28).
+fn refuse_git_stage_pathspec_magic(argv: &[String]) -> Result<(), ToolError> {
+    let preamble = readonly_git_preamble_len(argv);
+    if let Some(token) = argv[preamble..].iter().find(|token| token.starts_with(':')) {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.operand.git_pathspec] Read-only git stages judge operands under the accumulated stage root, and {token:?} is pathspec magic that anchors elsewhere (`:/` resolves from the repository toplevel); refused. Name the path relative to the stage root."
+        )));
+    }
+    Ok(())
 }
 
 /// The directory one git stage's operands resolve against and the repository
@@ -7586,6 +7728,26 @@ fn refuse_gh_stage_glob_operands(argv: &[String]) -> Result<(), ToolError> {
             "[shell.readonly.operand.gh_glob] Read-only gh stages are judged by their literal operands, and {token:?} carries a wildcard; the lane refuses any wildcard token on a gh stage — quoted or bare — because a gh stage's operand scope cannot be bounded host-side. Spell the operand literally or drop it."
         )));
     }
+    // The plain-operand walls below (`=`, `=~`/`:~`, tilde, backslash) never
+    // run for a gh stage — the stage returns before them — but bash and
+    // /bin/sh rewrite those spellings in ordinary argv words before gh parses
+    // them, so the judged operand would differ from the executed one exactly
+    // like the compound lane's tilde-assignment family. Today the expansion
+    // injects `$HOME`-bearing components that cannot parse as a
+    // HOST/OWNER/REPO target and `GH_HOST` is pinned, so the divergence is
+    // inert — this wall keeps the lane honest without leaning on that
+    // accident (round-28).
+    if let Some(token) = argv.iter().skip(1).find(|token| {
+        token.starts_with('~')
+            || token.starts_with('=')
+            || token.contains("=~")
+            || token.contains(":~")
+            || token.contains('\\')
+    }) {
+        return Err(ToolError::permission_denied(format!(
+            "[shell.readonly.operand.gh_expansion] Read-only gh stages are judged by their literal operands, and {token:?} is a spelling the shell would rewrite (a tilde, `=` command-path, or `=~`/`:~` assignment expansion) before gh sees it; refused. Spell the operand literally."
+        )));
+    }
     Ok(())
 }
 
@@ -7641,6 +7803,7 @@ fn enforce_readonly_segment_operands(
                                 "[shell.readonly.operand.outside_workspace] {reason}"
                             ))
                         })?;
+                    refuse_git_stage_pathspec_magic(&argv)?;
                     enforce_readonly_argv_operands(
                         &argv[readonly_git_preamble_len(&argv)..],
                         roots,
@@ -7730,7 +7893,7 @@ fn enforce_readonly_segment_operands(
         // shell would still reinterpret.
         if !crate::command_safety::readonly_cd_operand_admitted(target) {
             return Err(ToolError::permission_denied(format!(
-                "[shell.readonly.cwd.shape] Read-only `cd` takes exactly one relative directory operand without `..`, `~`, `=`, `\\`, a `+`/`-` prefix, or a wildcard; refused {target:?}."
+                "[shell.readonly.cwd.shape] Read-only `cd` takes exactly one relative directory operand without `..`, `~`, `=`, `=~`/`:~`, `\\`, a `+`/`-` prefix, or a wildcard; refused {target:?}."
             )));
         }
         // The fold below is only exact while the shell's `cd` succeeds. A
@@ -7773,6 +7936,7 @@ fn enforce_readonly_segment_operands(
                     "[shell.readonly.operand.outside_workspace] {reason}"
                 ))
             })?;
+        refuse_git_stage_pathspec_magic(&argv)?;
         enforce_readonly_argv_operands(
             &argv[readonly_git_preamble_len(&argv)..],
             roots,
@@ -7791,6 +7955,24 @@ fn readonly_segment_argv(segment: &str) -> Result<Vec<String>, ToolError> {
     shlex::split(&normalize_windows_command_paths(segment)).ok_or_else(|| {
         ToolError::invalid_input("Could not parse read-only command arguments".to_string())
     })
+}
+
+/// The `host`/`share` head of a plain-UNC operand spelling (`\\host\share\…`
+/// or its forward-slash form), case-preserved: the pre-contact wall compares
+/// it case-insensitively against the workspace roots' own UNC heads so an
+/// operand on the share the workspace already lives on stays admitted while
+/// any other host refuses before `canonicalize` can dial it.
+fn windows_unc_host_share(value: &str) -> Option<(&str, &str)> {
+    let rest = value
+        .strip_prefix(r"\\")
+        .or_else(|| value.strip_prefix("//"))?;
+    let mut parts = rest.split(['\\', '/']);
+    let host = parts.next()?;
+    let share = parts.next()?;
+    if host.is_empty() || share.is_empty() {
+        return None;
+    }
+    Some((host, share))
 }
 
 /// Judge every operand of one parsed command against the workspace roots,
@@ -7852,17 +8034,19 @@ fn enforce_readonly_argv_operands(
                 "[shell.readonly.operand.shape] Read-only shell operands may not start with `=` (shell command-path expansion); refused {token:?}. Use the bounded File read/search actions for project evidence."
             )));
         }
-        // bash 5.2 expands a tilde after an unquoted `=` in an
+        // bash expands a tilde after an unquoted `=` in an
         // assignment-shaped argument word: `cat a=~/pwn` hands the program
-        // `a=/home/asto/pwn` (probe-pinned on bash 5.2.21 — the expansion is
-        // silent on zsh 5.9, dash, and quoted or non-assignment spellings),
+        // `a=/home/asto/pwn` (probe-pinned on bash 5.2.21 and on the macOS
+        // system bash 3.2 — the expansion is silent on zsh 5.9, dash, and
+        // quoted or non-assignment spellings),
         // while this gate judged the literal spelling, found no such name,
         // and skipped it. The shell then resolves a word the gate never
         // judged, and a workspace-resident symlink chain planted at the
         // expanded spelling reads an outside file — proven end to end
         // through a planted `a=` directory. An operand carrying `=~`
-        // refuses on every lane: the expanding spellings are exactly the
-        // `NAME=~` shapes; the non-expanding odd-name spellings
+        // refuses on every lane: the expanding spellings are the `NAME=~`
+        // shapes and their `+=` siblings (`a+=~/x` expands too and carries
+        // the same substring); the non-expanding odd-name spellings
         // (`a-b=~/x`) lose nothing real; and a quoted inert occurrence
         // reaches this check as the decoded word and refuses fail-closed
         // like every per-shell divergence wall.
@@ -7910,19 +8094,20 @@ fn enforce_readonly_argv_operands(
         // cannot reach this gate at all — its live `?` refuses at the
         // classifier's charset gate (round-27: the blanket strip used to
         // delete the `?` first and let the compound lane open the network
-        // path the gate never judged). The `\\.\` branch strips only the
-        // three-byte `\\.`: every device-namespace spelling
-        // (`\\.\PhysicalDrive0`, `\\.\pipe\name`) keeps a leading `\`, which
-        // the shape gate below refuses fail-closed. On unix the strip stays
-        // off: a `\\?\`-prefixed word there is a plain (odd) POSIX file name,
-        // and stripping it would judge a different name than the program
-        // opens (`cat '\\.\secret'` read a planted outside symlink as
-        // `secret`); the shape gate below fails such spellings closed.
+        // path the gate never judged). The device-namespace `\\.\` spelling
+        // is NOT stripped (round-28): its single-component forms
+        // (`\\.\PhysicalDrive0`) became an unjudged plain word that the shape
+        // gate passes and the exists() miss skips, while the compound lane
+        // binds the raw spelling — the old strip's "keeps a leading `\`"
+        // claim held only for interior-backslash spellings. The absolute
+        // branch below refuses the device namespace outright before any
+        // filesystem call instead. On unix the strip stays off: a
+        // `\\?\`-prefixed word there is a plain (odd) POSIX file name, and
+        // stripping it would judge a different name than the program opens
+        // (`cat '\\.\secret'` read a planted outside symlink as `secret`);
+        // the shape gate below fails such spellings closed.
         let value = if cfg!(windows) {
-            value
-                .strip_prefix(r"\\?\")
-                .or_else(|| value.strip_prefix(r"\\.\"))
-                .unwrap_or(value)
+            value.strip_prefix(r"\\?\").unwrap_or(value)
         } else {
             value
         };
@@ -7943,6 +8128,41 @@ fn enforce_readonly_argv_operands(
         // case. Requiring canonicalization also keeps nonexistent output-like
         // targets fail-closed, while symlinks are judged by their destination.
         if candidate.is_absolute() {
+            // Pre-contact wall (Windows): `Path::canonicalize` OPENS its
+            // operand, so two absolute families must refuse BEFORE it runs —
+            // the gate process itself would otherwise reach an
+            // attacker-chosen endpoint (a plain-UNC spelling dials the SMB
+            // host with a credential handshake; a device-namespace spelling
+            // opens the device or pipe), and only the refusal would come
+            // after. The verbatim `\\?\UNC\…` shape already fails closed at
+            // the classifier's charset gate, which is the ordering plain UNC
+            // missed. A UNC operand whose host/share matches a workspace
+            // root stays admitted: the root resolution already contacts that
+            // share, so no new endpoint is reached. On unix `\\`-spellings
+            // are ordinary relative names the shape wall refuses and `//x`
+            // fails canonicalize locally, so the wall is `cfg!(windows)`.
+            if cfg!(windows) {
+                if value.starts_with(r"\\.\") {
+                    return Err(ToolError::permission_denied(format!(
+                        "[shell.readonly.operand.device_namespace] Read-only shell operands may not name the device namespace; refused {value:?}. Use the bounded File read/search actions for workspace evidence."
+                    )));
+                }
+                if let Some((host, share)) = windows_unc_host_share(value) {
+                    let root_share = roots.iter().any(|root| {
+                        windows_unc_host_share(&root.to_string_lossy()).is_some_and(
+                            |(root_host, root_share)| {
+                                root_host.eq_ignore_ascii_case(host)
+                                    && root_share.eq_ignore_ascii_case(share)
+                            },
+                        )
+                    });
+                    if !root_share {
+                        return Err(ToolError::permission_denied(format!(
+                            "[shell.readonly.operand.network_path] Read-only shell operands may not name a network share outside the workspace; refused {value:?}. Use the bounded File read/search actions for workspace evidence."
+                        )));
+                    }
+                }
+            }
             let resolved = candidate.canonicalize().map_err(|error| {
                 ToolError::permission_denied(format!(
                     "[shell.readonly.operand.unresolved] Could not prove absolute read-only operand {value:?} stays inside the workspace because it could not be resolved: {error}"
@@ -8103,9 +8323,13 @@ fn enforce_readonly_argv_operands(
 /// entries the reader selects, and judging them on the POSIX lanes is the
 /// same fail-safe over-approximation as the case fold below. The matching
 /// folds case because the Windows lanes bind operands case-insensitively —
-/// see [`readonly_star_match`]. No match is inert: the shell
-/// either errors (zsh `nomatch`) or hands the literal spelling to a program
-/// that finds no file.
+/// see [`readonly_star_match`]. A zero-match walk on a READABLE base is
+/// inert: any entry the literal fallback could name (the pattern text is
+/// itself a legal file name) would have matched the pattern, so the shell
+/// hands the literal spelling to a program that finds no file — but an
+/// UNREADABLE base enumerates nothing, and there the literal fallback can
+/// name a real planted entry, so an enumeration failure refuses (see the
+/// `read_dir` arm in the walk).
 ///
 /// sh/dash expand a dot-glob (`.*`) to include `.` and `..` (modern bash and
 /// zsh do not), and `read_dir` never yields them, so those two candidates are
@@ -8487,9 +8711,21 @@ fn collect_readonly_glob_matches(
             }
         }
     }
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return Ok(());
-    };
+    // Enumeration failure refuses; it must not count as zero matches. When
+    // the shell cannot enumerate the base either (unreadable directory), it
+    // falls back to the LITERAL pattern — and that spelling can name a real
+    // planted entry: a file (or outside symlink) literally named `*` under a
+    // mode-0333 directory opens through the literal fallback (probe-pinned on
+    // bash and /bin/sh: `cat sub/*` printed the outside file while the walk
+    // judged nothing), so "no matches" here would admit a read the gate never
+    // judged. zsh would error inertly on the same layout, but the gate runs
+    // before any child and cannot pick the lane; fail closed like the rest of
+    // the gate.
+    let entries = std::fs::read_dir(base).map_err(|error| {
+        ToolError::permission_denied(format!(
+            "[shell.readonly.glob.unreadable] Could not enumerate the glob expansion base {base:?}: {error}; the shell would fall back to the literal pattern, and a literally-named entry there would be opened unjudged. Name the directory levels explicitly, or use the bounded File read/search actions."
+        ))
+    })?;
     for entry in entries.flatten() {
         walk.examine()?;
         let name = entry.file_name();
