@@ -993,11 +993,7 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
 ///
 /// Source: the DeepSeek strict function-calling contract, "`strict` Mode
 /// (Beta)" (<https://api-docs.deepseek.com/guides/tool_calls/>, fetched
-/// 2026-11-05). `api.deepseeki.com` is not an official host — the docs never
-/// mention it, and `docs/REBRAND.md` records it as a legacy typo kept only in
-/// URL heuristics for existing configs (see `docs/REBRAND.md`); it is accepted
-/// here to mirror the compat set the rest of the codebase already recognizes
-/// (`client.rs`, `client/chat.rs`, the doctor layer).
+/// 2026-11-05).
 pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) -> bool {
     if !matches!(
         provider,
@@ -1010,15 +1006,15 @@ pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) 
 
 // The canonical DeepSeek URL sets live in the config crate as the single
 // source (`codewhale_config::DEEPSEEK_CANONICAL_*`), and the official
-// matcher there derives from the same lists, so the two crates' copies of
-// the six-URL set cannot drift again (round 2 — the set existed in both
-// crates with no cross-pin). Membership is about the wire: the legacy compat
-// host is canonical here and non-official for the config crate's
-// model-namespace and credential axes.
+// matcher there derives from the same lists, so the two crates cannot drift
+// again (round 2 — the set existed in both crates with no cross-pin).
+// Canonical membership IS officialness: `provider_base_url_is_official`'s
+// DeepSeek arm consumes these same lists, so a URL that is canonical for the
+// wire is also inside the model-namespace and credential family.
 pub(crate) use codewhale_config::{DEEPSEEK_CANONICAL_BETA_URLS, DEEPSEEK_CANONICAL_NON_BETA_URLS};
 
 /// Whether the URL sits on an official DeepSeek host: the scheme-and-host
-/// prefixes the strict gate, the client, and the doctor all recognize,
+/// prefix the strict gate, the client, and the doctor all recognize,
 /// matched with an exact boundary — a prefix must be the whole URL or be
 /// followed by a path (`/`), so `api.deepseek.com.evil.example`, userinfo
 /// tricks, explicit ports, and lookalike hosts all fail. No whitespace
@@ -1104,7 +1100,7 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
             .split('/')
             .any(|segment| segment == "." || segment == "..")
     };
-    official_host("https://api.deepseek.com") || official_host("https://api.deepseeki.com")
+    official_host("https://api.deepseek.com")
 }
 
 /// Whether the DeepSeek strict tool pipeline (schema reshaping plus
@@ -3314,8 +3310,8 @@ pub struct Config {
     /// When true, set `tool_choice: "required"` and opt compatible function
     /// schemas into DeepSeek beta strict mode — meant to be effective only
     /// on official DeepSeek-family routes (provider-typed DeepSeek on the
-    /// `api.deepseek.com` / legacy `api.deepseeki.com` hosts; the scope
-    /// gate is `strict_tool_mode_for_route`), because the schema reshaping
+    /// `api.deepseek.com` host; the scope gate is
+    /// `strict_tool_mode_for_route`), because the schema reshaping
     /// follows DeepSeek's strict documents and would otherwise strip
     /// keywords other providers document (e.g. OpenAI's
     /// `minItems`/`maxItems`). At this stack layer every consuming surface
@@ -5398,12 +5394,6 @@ impl Config {
             .as_deref()
             .filter(|base| base.contains("integrate.api.nvidia.com"))
             .map(|_| ApiProvider::NvidiaNim)
-            .or_else(|| {
-                self.base_url
-                    .as_deref()
-                    .filter(|base| base.contains("api.deepseeki.com"))
-                    .map(|_| ApiProvider::DeepseekCN)
-            })
             .unwrap_or(ApiProvider::Deepseek)
     }
 
@@ -10968,11 +10958,7 @@ fn model_for_provider(provider: ApiProvider, normalized: String) -> String {
 
 fn normalize_base_url(base: &str) -> String {
     let trimmed = base.trim_end_matches('/');
-    let deepseek_domains = ["api.deepseek.com", "api.deepseeki.com"];
-    if deepseek_domains
-        .iter()
-        .any(|domain| trimmed.contains(domain))
-    {
+    if trimmed.contains("api.deepseek.com") {
         return trimmed.trim_end_matches("/v1").to_string();
     }
     trimmed.to_string()
