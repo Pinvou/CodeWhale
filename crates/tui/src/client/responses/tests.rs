@@ -1094,6 +1094,67 @@ fn codex_drops_orphaned_reasoning_items_without_a_following_output() {
     );
 }
 
+#[test]
+fn responses_replay_omissions_reach_the_default_tui_log() {
+    const PROBE: &str = "CODEWHALE_TEST_RESPONSES_REPLAY_TUI_LOG";
+    const NAME: &str =
+        "client::responses::tests::responses_replay_omissions_reach_the_default_tui_log";
+
+    const PROBE_ARGS: [&str; 3] = ["--exact", NAME, "--test-threads=1"];
+
+    // The runtime logger installs a process-wide subscriber and redirects stderr.
+    let probe_root = std::env::var_os(PROBE).filter(|_| std::env::args_os().skip(1).eq(PROBE_ARGS));
+    let Some(probe_root) = probe_root else {
+        // The parent cleans up after the child closes the subscriber's log file.
+        let probe_root = tempfile::tempdir().expect("probe root");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(PROBE_ARGS)
+            .env(PROBE, probe_root.path())
+            .output()
+            .expect("run replay log probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "replay log probe failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let _env_lock = crate::test_support::lock_test_env();
+    let runtime_home = tempfile::tempdir_in(probe_root).expect("fixture runtime home");
+    let _runtime = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", runtime_home.path());
+    let _filter = crate::test_support::EnvVarGuard::remove("RUST_LOG");
+    assert!(!crate::logging::is_verbose());
+    assert_eq!(
+        crate::runtime_log::log_directory(),
+        Some(runtime_home.path().join("logs")),
+        "the production logger must resolve the fixture directory"
+    );
+    let log = crate::runtime_log::init().expect("initialize TUI runtime log");
+
+    codex_chain_drops_tool_calls_whose_reasoning_is_not_replayable();
+    codex_drops_orphaned_reasoning_items_without_a_following_output();
+
+    let contents = std::fs::read_to_string(log.log_path()).expect("read TUI runtime log");
+    let chain_counts: Vec<_> = contents
+        .split_whitespace()
+        .filter(|word| word.starts_with("dropped_chains="))
+        .collect();
+    let orphan_counts: Vec<_> = contents
+        .split_whitespace()
+        .filter(|word| word.starts_with("dropped_orphans="))
+        .collect();
+    assert_eq!(chain_counts, ["dropped_chains=1", "dropped_chains=2"]);
+    assert_eq!(orphan_counts, ["dropped_orphans=1"]);
+    for fixture_value in ["enc_test_payload", "fc_mixed", "stale output"] {
+        assert!(
+            !contents.contains(fixture_value),
+            "log included replay payload"
+        );
+    }
+}
+
 #[tokio::test]
 async fn codex_stream_captures_encrypted_reasoning_as_opaque_state() {
     let server = MockServer::start().await;
