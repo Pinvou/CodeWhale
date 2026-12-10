@@ -552,6 +552,11 @@ fn doctor_provider_json_redacts_every_credential_url_to_its_authority() {
 }
 #[test]
 fn doctor_provider_url_reports_omit_secret_capable_components() {
+    // The api target and route report derive the launch surface (a
+    // settings read): an ambient launch override or a shared-root
+    // `default_provider` would re-point the report and vacuously pass the
+    // negative sentinel asserts (round 35 seal sweep).
+    let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
     let sentinels = [
         "PROVIDER-URL-USER-SENTINEL",
         "PROVIDER-URL-PASSWORD-SENTINEL",

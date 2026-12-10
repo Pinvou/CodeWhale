@@ -6153,6 +6153,13 @@ fn doctor_inherited_setup_facts(
 
     codewhale_config::InheritedConfigFacts {
         language: None,
+        // Answers from the raw config document's default model, not the
+        // launch model chain: a settings-only `/model` memory serving a
+        // route with no configured `default_text_model` reports "no
+        // provider route" here while the route sections report a servable
+        // route. This is the setup section's disclosed raw-document
+        // boundary one fact wider than the credential facts the
+        // `DoctorLaunchSurface` doc names.
         has_provider_route: !config.default_model().trim().is_empty(),
         has_credentials_or_local_runtime: doctor_has_credentials_or_local_runtime(config),
         trust_chosen: !crate::tui::onboarding::needs_trust(workspace),
@@ -7574,9 +7581,9 @@ fn doctor_provider_source_for(
     // `default_provider` re-point wins at launch (the `/model` →
     // "Remember as my default" band), so a label that only inspects the
     // raw document's `provider` field mislabels a settings-served route as
-    // `config` (round 23). The detection mirrors `doctor_launch_identity`'s
-    // precedence: explicit override > fleet > settings re-point > raw
-    // config > default. The re-point test compares the raw spelling, not
+    // `config` (round 23). The detection mirrors the shared launch chain's
+    // precedence (`config.rs::launch_provider_identity`): explicit override
+    // > fleet > settings re-point > raw config > default. The re-point test compares the raw spelling, not
     // resolved identities, on purpose: the label names which SURFACE chose
     // the route. The comparison is case-sensitive, and that is the honest
     // split: a settings value that exactly matches the raw document's
@@ -7870,10 +7877,12 @@ struct DoctorLaunchSurface {
 /// half is exactly what `config.rs::launch_provider_identity` derives for
 /// `init.rs`; the two cannot drift.
 ///
-/// Fidelity boundary (round 30): the doctor loads structural config only
-/// (`load_doctor_config_from_cli`) — it never applies a selected fleet
-/// operator (`apply_selected_fleet_operator_for_launch`) or a project
-/// config overlay (`merge_user_workspace_config`), the two channels the
+/// Fidelity boundary (round 30): the doctor's route facts come from the
+/// structural config load (`load_doctor_config_from_cli`; the probe modes
+/// upgrade to the full load, which adds no route fields) — and neither
+/// load ever applies a selected fleet operator
+/// (`apply_selected_fleet_operator_for_launch`) or a project config
+/// overlay (`merge_user_workspace_config`), the two channels the
 /// interactive launch layers on top of this same chain. In a workspace
 /// with a selected fleet the real launch serves the operator's route,
 /// which this prediction cannot see; the `fleet_operator_route_applied`
@@ -14206,6 +14215,11 @@ mod doctor_setup_state_tests {
     #[test]
     fn doctor_setup_provider_model_json_covers_cn_codex_and_local_matrix() {
         let _guard = crate::test_support::lock_test_env();
+        // The test asserts the launch identity's provider pin, so the
+        // ambient launch overrides must go with the sealed home (round 35
+        // seal sweep; the identity re-point channels reach past an empty
+        // home).
+        let _ambient = crate::test_support::remove_ambient_launch_env();
         let tmp = TempDir::new().expect("tempdir");
         let (_home_guard, _codewhale_home) = prepare_env(&tmp);
         let _home = crate::test_support::EnvVarGuard::set("HOME", tmp.path());
@@ -21023,6 +21037,11 @@ mod setup_helper_tests {
     #[test]
     fn auth_mode_none_reports_distinct_no_auth_source_and_scheme() {
         let _lock = crate::test_support::lock_test_env();
+        // The assertion pins the scoped identity's auth scheme, so the
+        // ambient launch overrides must go: a shared-root settings
+        // `default_provider` or an exported override re-points the
+        // identity the scheme answers from (round 35 seal sweep).
+        let _ambient = crate::test_support::remove_ambient_launch_env();
         let _openrouter =
             crate::test_support::EnvVarGuard::set("OPENROUTER_API_KEY", "ambient-key");
         let mut providers = crate::config::ProvidersConfig::default();

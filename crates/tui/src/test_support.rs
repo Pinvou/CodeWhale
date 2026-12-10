@@ -231,13 +231,18 @@ pub(crate) fn sealed_empty_settings_env() -> (
 /// the DeepSeek-family root and `OLLAMA_BASE_URL` the legacy cloud and
 /// local routes, so an ambient export re-points the served endpoint (and,
 /// on a local-route test, flips local-runtime credential answers) with
-/// the home sealed (round 34).
+/// the home sealed (round 34). `DEEPSEEK_DEFAULT_TEXT_MODEL` is the
+/// legacy fallback alias in the same unconditional chain as
+/// `CODEWHALE_MODEL`/`DEEPSEEK_MODEL`, feeding `config.default_model()` —
+/// the configured-model answer the launch model chain starts from (round
+/// 35).
 pub(crate) fn remove_ambient_launch_env() -> Vec<EnvVarGuard> {
     [
         "CODEWHALE_PROVIDER",
         "DEEPSEEK_PROVIDER",
         "CODEWHALE_MODEL",
         "DEEPSEEK_MODEL",
+        "DEEPSEEK_DEFAULT_TEXT_MODEL",
         "CODEWHALE_CONFIG_PATH",
         "DEEPSEEK_CONFIG_PATH",
         "CODEWHALE_BASE_URL",
