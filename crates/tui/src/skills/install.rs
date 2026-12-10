@@ -1249,10 +1249,7 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
         // self-describing so this is reliable for non-malicious inputs and
         // catches the gzip-bomb case.
         if let Ok(size) = header.size() {
-            total_size = total_size.saturating_add(size);
-            if total_size > max_size {
-                return Err(InstallError::OversizedTarball { limit: max_size }.into());
-            }
+            total_size = add_entry_size(total_size, size, max_size)?;
         }
 
         // Detect prefix from the first entry. GitHub archives wrap everything
@@ -1276,7 +1273,7 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             }
         }
 
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type_is_link(entry_type) {
             link_paths.push(path_str);
             continue;
         }
@@ -1443,7 +1440,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
         if !is_safe_path(stripped_path) {
             return Err(InstallError::PathTraversal(stripped).into());
         }
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type_is_link(entry_type) {
             return Err(InstallError::SymlinkRejected.into());
         }
 
@@ -1473,10 +1470,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
             entry
                 .read_to_end(&mut buf)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            total_size = total_size.saturating_add(buf.len() as u64);
-            if total_size > max_size {
-                return Err(InstallError::OversizedTarball { limit: max_size }.into());
-            }
+            total_size = add_entry_size(total_size, buf.len() as u64, max_size)?;
             let mut out = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -1520,6 +1514,27 @@ pub(crate) fn is_safe_path(path: &Path) -> bool {
         }
     }
     true
+}
+
+/// Whether a tar entry is a symbolic or hard link.
+pub(crate) fn entry_type_is_link(entry_type: tar::EntryType) -> bool {
+    entry_type.is_symlink() || entry_type.is_hard_link()
+}
+
+/// Accumulate one entry's size, rejecting arithmetic overflow and totals above
+/// `max_size`. A total exactly equal to `max_size` is allowed.
+pub fn add_entry_size(
+    total: u64,
+    added: u64,
+    max_size: u64,
+) -> std::result::Result<u64, InstallError> {
+    let total = total
+        .checked_add(added)
+        .ok_or(InstallError::OversizedTarball { limit: max_size })?;
+    if total > max_size {
+        return Err(InstallError::OversizedTarball { limit: max_size });
+    }
+    Ok(total)
 }
 
 fn skill_target_path(name: &str, skills_dir: &Path) -> Result<PathBuf> {
@@ -1746,6 +1761,47 @@ mod tests {
         assert!(!is_safe_path(Path::new("/etc/passwd")));
         assert!(is_safe_path(Path::new("foo/bar/baz")));
         assert!(is_safe_path(Path::new("SKILL.md")));
+    }
+
+    #[test]
+    fn entry_type_is_link_accepts_only_link_entries() {
+        assert!(entry_type_is_link(tar::EntryType::Symlink));
+        assert!(entry_type_is_link(tar::EntryType::Link));
+        // The judgment is an exact match on the two link flavors; pin every
+        // other named variant so a future tar-crate reclassification cannot
+        // silently widen it. GNULongLink in particular is a metadata header
+        // ("long link name"), not a link entry.
+        for other in [
+            tar::EntryType::Regular,
+            tar::EntryType::Directory,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+            tar::EntryType::Fifo,
+            tar::EntryType::Continuous,
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::GNUSparse,
+            tar::EntryType::XHeader,
+            tar::EntryType::XGlobalHeader,
+        ] {
+            assert!(!entry_type_is_link(other), "{other:?} must not be a link");
+        }
+    }
+
+    #[test]
+    fn add_entry_size_rejects_entries_past_the_cap() {
+        assert_eq!(add_entry_size(0, 4, 5).unwrap(), 4);
+        // Exactly at the cap is still allowed (the check is `>`, not `>=`).
+        assert_eq!(add_entry_size(4, 1, 5).unwrap(), 5);
+        // One byte past the cap rejects with the oversized error.
+        let err = add_entry_size(5, 1, 5).unwrap_err();
+        assert!(matches!(err, InstallError::OversizedTarball { limit: 5 }));
+        // Overflow rejects even when saturation would otherwise stay at the cap.
+        let err = add_entry_size(u64::MAX, 1, u64::MAX).unwrap_err();
+        assert!(matches!(
+            err,
+            InstallError::OversizedTarball { limit: u64::MAX }
+        ));
     }
 
     #[test]

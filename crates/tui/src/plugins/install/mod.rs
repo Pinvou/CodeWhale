@@ -3,11 +3,13 @@
 //! Fetches a plugin bundle from a local directory, a `github:owner/repo`
 //! archive, or a direct tarball URL, and places it under the user plugins
 //! root (`~/.codewhale/plugins/<name>/`). This module deliberately mirrors
-//! [`crate::skills::install`]: the download, network-gating, traversal
-//! rejection, and marker machinery is *reused* from there (`fetch_tarball`,
-//! `is_safe_path`, `write_installed_from_v2`, `INSTALLED_FROM_MARKER`), while
-//! the scan/extract step is plugin-shaped (a bundle is rooted at the single
-//! supported plugin manifest in the tree, not at a `SKILL.md`).
+//! [`crate::skills::install`]: the download, network-gating, safety checks,
+//! and marker machinery are *reused* from there (`fetch_tarball`,
+//! `is_safe_path`, `entry_type_is_link`, `add_entry_size`,
+//! `validate_skill_name_segment`, `write_installed_from_v2`,
+//! `INSTALLED_FROM_MARKER`), while the scan/extract step is plugin-shaped (a
+//! bundle is rooted at the single supported plugin manifest in the tree, not
+//! at a `SKILL.md`).
 //!
 //! # Hard rules
 //!
