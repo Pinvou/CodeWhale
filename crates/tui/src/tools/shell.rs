@@ -6407,23 +6407,19 @@ fn readonly_git_stage_root(
                         "read-only git `-C` operand {target:?} starts with `=`, which zsh expands to a command's path outside the judged location"
                     ));
                 }
-                // bash 5.2's assignment-shaped member of the same family:
-                // an unquoted `=~` in the word expands the tilde into
-                // `$HOME` (`git -C a=~/x` chdirs to `a=/home/asto/x`), so
-                // the stage root — and every pathspec judged under it —
-                // belongs to a directory git never uses while this
-                // resolver canonicalizes the literal spelling. The
-                // plain-operand gate refuses `=~` operands for exactly
-                // this expansion but never sees `-C` values.
-                //
-                // The colon-tilde sibling expands identically in the
-                // assignment-shaped word (`git -C a=b:~/repo status`
-                // chdirs to `a=b:$HOME/repo`, probe-pinned on bash 5.3
-                // and sh), so the resolver would scan a planted literal
-                // repository while git reads the expanded outside one.
-                // `:~` covers every expanding spelling; the inert
-                // neighbours (`a:~/x`, `a=b~c`) refuse only as the
-                // documented fail-closed over-approximation.
+                // The colon-tilde and equals-tilde siblings expand
+                // identically in the assignment-shaped word (`git -C
+                // a=b:~/repo status` chdirs to `a=b:$HOME/repo`,
+                // probe-pinned on bash 5.3 and sh), so the resolver would
+                // scan a planted literal repository while git reads the
+                // expanded outside one — the pipeline and sequence lanes
+                // strip this preamble before the ordinary operand wall
+                // runs, so the `-C` value never reaches that wall and
+                // needs its own admission here. `:~` covers every
+                // expanding spelling; the inert neighbours (`a:~/x`,
+                // `a=b~c`) refuse only as the documented fail-closed
+                // over-approximation.
+
                 if target.contains("=~") || target.contains(":~") {
                     return Err(format!(
                         "read-only git `-C` operand {target:?} carries `=~` or `:~`, which bash expands into `$HOME` outside the judged location"
