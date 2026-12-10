@@ -255,9 +255,15 @@ pub(crate) fn preflight_route(
     // `config::endpoint_owns_model_ids`. Judged on the endpoint this route is
     // actually dispatched to: `prepared_route_config` drops a legacy root
     // `base_url` that names another vendor before the client is built, so
-    // `base_url` above can name a host the request never reaches.
+    // `base_url` above can name a host the request never reaches. The prepared
+    // view is derived from `scoped` in place — the verdict helper restores the
+    // configured root `base_url` — so one config clone per member serves both
+    // the configured checks below and the prepared verdict.
     let endpoint_owns_model_ids =
-        crate::route_runtime::dispatch_endpoint_owns_model_ids(&scoped, identity.provider);
+        crate::route_runtime::dispatch_endpoint_owns_model_ids_on_scoped_config(
+            &mut scoped,
+            &identity,
+        );
 
     // The canonical wire model, resolved once. The receipt and the child spawn
     // both read this value, so they cannot disagree about what actually ran.
