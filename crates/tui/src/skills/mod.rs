@@ -18,7 +18,7 @@ mod system;
 pub use install::{
     DEFAULT_MAX_SIZE_BYTES, DEFAULT_REGISTRY_URL, INSTALLED_FROM_MARKER, InstallOutcome,
     InstallSource, InstalledSkill, RegistryDocument, RegistryEntry, RegistryFetchResult,
-    SkillSyncOutcome, SyncResult, UpdateResult, default_cache_skills_dir,
+    SkillSyncOutcome, SyncResult, UpdateResult, add_entry_size, default_cache_skills_dir,
 };
 #[allow(unused_imports)]
 pub use roots::{
