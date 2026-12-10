@@ -766,6 +766,10 @@ struct McpServerActionReceipt {
 #[derive(Debug, Deserialize)]
 struct AutomationRunsQuery {
     limit: Option<usize>,
+    /// Serve the terminal-run archive kept for deleted automations instead of
+    /// the live run history.
+    #[serde(default)]
+    archived: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4085,9 +4089,19 @@ async fn list_automation_runs(
     Query(query): Query<AutomationRunsQuery>,
 ) -> Result<Json<Vec<AutomationRunRecord>>, ApiError> {
     let manager = state.automations.lock().await;
-    let runs = manager
-        .list_runs(&id, query.limit)
-        .map_err(map_automation_err)?;
+    let runs = if query.archived {
+        let mut runs = manager
+            .list_archived_runs(&id)
+            .map_err(map_automation_err)?;
+        if let Some(limit) = query.limit {
+            runs.truncate(limit);
+        }
+        runs
+    } else {
+        manager
+            .list_runs(&id, query.limit)
+            .map_err(map_automation_err)?
+    };
     Ok(Json(runs))
 }
 
@@ -7359,10 +7373,23 @@ fn map_task_err(err: anyhow::Error) -> ApiError {
 
 fn map_automation_err(err: anyhow::Error) -> ApiError {
     let message = err.to_string();
-    if message.contains("Failed to read automation")
-        || message.contains("No such file or directory")
+    let io_errors = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .collect::<Vec<_>>();
+    if io_errors
+        .iter()
+        .any(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        ApiError::not_found(message)
+        return ApiError::not_found(message);
+    }
+    if !io_errors.is_empty()
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some())
+        || (message.contains("schema v") && message.contains("newer than supported"))
+    {
+        ApiError::internal(message)
     } else {
         ApiError::bad_request(message)
     }
