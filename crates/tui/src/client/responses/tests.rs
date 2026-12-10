@@ -3629,6 +3629,76 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
     }
 }
 
+#[tokio::test]
+async fn codex_replays_partial_answer_before_native_tool_continuation() {
+    const PREAMBLE: &str = "I have one result.";
+    let server = MockServer::start().await;
+    let items = [
+        json!({"type": "reasoning", "id": "rs_fixture", "encrypted_content": "fixture", "summary": []}),
+        json!({"type": "message", "id": "msg_fixture", "role": "assistant", "phase": "partial_answer",
+            "content": [{"type": "output_text", "text": PREAMBLE}]}),
+        json!({"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+            "name": "fixture_tool", "arguments": "{}", "status": "completed"}),
+    ];
+    assert!(!mixed_output_matches_text(&items, PREAMBLE, false));
+
+    let mut events = Vec::new();
+    for item in &items {
+        events.push(json!({"type": "response.output_item.added", "item": item}));
+        if item["type"] == "message" {
+            events.push(json!({"type": "response.output_text.delta", "delta": PREAMBLE}));
+        }
+        events.push(json!({"type": "response.output_item.done", "item": item}));
+    }
+    events.push(
+        json!({"type": "response.completed", "response": {"status": "completed", "output": items}}),
+    );
+    let sse = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path(CODEX_RESPONSES_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let _env_lock = crate::test_support::lock_test_env();
+    let _codex_token =
+        crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-token");
+    let _legacy_codex_token = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
+    let client = DeepSeekClient::new(&test_codex_config(&server)).unwrap();
+    let mut request = minimal_responses_request();
+    let first = client
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap();
+    let response = client.handle_responses_message(&first).await.unwrap();
+    request.messages.push(Message {
+        role: Role::Assistant,
+        content: response.content,
+    });
+    request.messages.push(serde_json::from_value(json!({
+        "role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_fixture|fc_fixture", "content": "done"},
+        ],
+    })).unwrap());
+    let resumed = client.prepare_outbound_request(request, true).unwrap();
+    let input = resumed.body["input"].as_array().unwrap();
+    let replay = &input[input.len() - 4..];
+    assert_eq!(&replay[..3], &items);
+    assert_eq!(
+        replay[3],
+        json!({
+            "type": "function_call_output", "call_id": "call_fixture", "output": "done"
+        })
+    );
+}
+
 /// Both scoped and scope-less reasoning routes must use the verified native
 /// tool path so the engine cannot execute a text-marker fallback.
 #[tokio::test]

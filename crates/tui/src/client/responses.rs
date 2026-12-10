@@ -825,7 +825,7 @@ impl DeepSeekClient {
                                     && saw_tool_call
                                     && let Some(output) = output
                                     && let Some(text) = streamed_assistant_text.as_deref()
-                                    && mixed_output_matches_text(output, text)
+                                    && mixed_output_matches_text(output, text, is_codex)
                                     && let Some((index, mut state)) = captured_reasoning.take()
                                     && let Some((_, scope, _)) = reasoning_origin.as_ref()
                                     && let Some(proof) = scope.sign_mixed_output(&state, output)
@@ -1201,7 +1201,7 @@ fn completed_item_fingerprint(item: &Value) -> String {
     crate::hashing::sha256_hex(canonical.to_string())
 }
 
-fn mixed_output_matches_text(output: &[Value], text: &str) -> bool {
+fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bool {
     let [reasoning, message, tools @ ..] = output else {
         return false;
     };
@@ -1239,7 +1239,9 @@ fn mixed_output_matches_text(output: &[Value], text: &str) -> bool {
         )
         || !completed_item_status(message)
         || !message.get("phase").is_none_or(|phase| {
-            phase.is_null() || matches!(phase.as_str(), Some("commentary" | "final_answer"))
+            phase.is_null()
+                || matches!(phase.as_str(), Some("commentary" | "final_answer"))
+                || (is_codex && phase == "partial_answer")
         })
         || tools.is_empty()
         || tools.iter().any(|tool| {
@@ -1288,6 +1290,7 @@ fn replay_mixed_output(
     scope: &ReplayScope,
     provider: &str,
     model: &str,
+    is_codex: bool,
 ) -> Option<(Vec<Value>, usize)> {
     let [
         ContentBlock::Thinking {
@@ -1305,7 +1308,7 @@ fn replay_mixed_output(
         return None;
     }
     let (output, output_bytes) = scope.verified_mixed_output(state)?;
-    if !mixed_output_matches_text(&output, text)
+    if !mixed_output_matches_text(&output, text, is_codex)
         || output[0]["id"].as_str() != state.id.as_deref()
         || output[0]["encrypted_content"].as_str() != Some(&state.encrypted_content)
         || output.len() - 2 != tools.len()
@@ -1484,6 +1487,7 @@ fn scoped_responses_input(
                         scope,
                         reasoning_provider_tag,
                         &request.model,
+                        provider == ApiProvider::OpenaiCodex,
                     )
                 {
                     let additional = output_bytes

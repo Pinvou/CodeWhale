@@ -85,7 +85,8 @@ original order. Rich text annotations and token log probabilities are outside
 this tool replay contract and cause refusal before dispatch. The stored proof
 preserves the assistant item ID, phase and
 content parts. Replay also checks that the saved text and calls still match
-that output. Saved mixed batches without a matching proof contribute their
+that output. The Codex route also preserves its `partial_answer` phase. Saved
+mixed batches without a matching proof contribute their
 visible text, with the unreplayable tool chain omitted. Without a replay scope,
 this route refuses native tools before dispatch, including after a redirect, and reports that
 the replay scope is missing. Hosts can check the effective endpoint and the
