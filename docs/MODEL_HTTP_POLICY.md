@@ -83,6 +83,8 @@ request. A batch that mixes an assistant message item with tool calls cannot
 be replayed by the current transcript format and its tools are refused. Saved
 mixed batches contribute their visible text to the next request, with the
 unreplayable tool chain omitted. Without a replay scope, this route refuses
-native tools before dispatch, including after a redirect. The runtime
+native tools before dispatch, including after a redirect, and reports that
+the replay scope is missing. Hosts can check the effective endpoint and the
+policy's `responses_replay_scope` implementation. The runtime
 does not execute text tool markers or inline REPL blocks on these routes. Plain
 text replies can still complete.

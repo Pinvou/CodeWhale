@@ -6306,9 +6306,15 @@ impl Engine {
                     {
                         tool_continuation_refused = true;
                         let mut envelope = envelope.clone();
+                        let message_id =
+                            if e.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>() {
+                                crate::localization::MessageId::ResponsesReplayScopeMissing
+                            } else {
+                                crate::localization::MessageId::ResponsesToolContinuationUnverified
+                            };
                         envelope.message = crate::localization::tr(
                             crate::localization::resolve_locale(&self.config.locale_tag),
-                            crate::localization::MessageId::ResponsesToolContinuationUnverified,
+                            message_id,
                         )
                         .into_owned();
                         stream_error

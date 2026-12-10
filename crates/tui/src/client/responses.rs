@@ -847,6 +847,11 @@ impl DeepSeekClient {
             }
 
             if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
+                if reasoning_origin.is_none() {
+                    yield Err(tool_continuation_unverified()
+                        .context(crate::error_taxonomy::ResponsesReplayScopeMissing));
+                    return;
+                }
                 let requires_reasoning = requested_reasoning || reasoning_capable_model
                     || response_used_reasoning || reasoning_items > 0;
                 // Stored assistant messages put thinking before all calls.
@@ -854,7 +859,6 @@ impl DeepSeekClient {
                 // in its original order. Assistant message items also lose their
                 // identity and content-part boundaries in that representation.
                 if !done
-                    || reasoning_origin.is_none()
                     || !verified_tool_response
                     || saw_unopened_tool_call
                     || current_block_index.is_some()

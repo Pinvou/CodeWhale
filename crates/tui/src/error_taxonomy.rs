@@ -7,6 +7,14 @@ use crate::tools::spec::ToolError;
 pub(crate) const RESPONSES_TOOL_CONTINUATION_UNVERIFIED: &str =
     "responses_tool_continuation_unverified";
 
+/// Extra context for a continuation refusal that keeps the public error code.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "[error] {}: Tool call skipped because this Responses route has no replay scope. Check the endpoint or host replay policy.",
+    RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+)]
+pub(crate) struct ResponsesReplayScopeMissing;
+
 /// Broad category for typed error handling and policy decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

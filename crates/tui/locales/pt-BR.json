@@ -283,6 +283,7 @@
   "ScreenModeMouseCaptureOff": "Captura do mouse desativada; o terminal controla a seleção.",
   "ScreenModeUnchanged": "Tela inalterada: {reason}.",
   "ImageInputRejectedResent": "{model} não aceita imagens — reenviado como texto; use image_ocr para lê-las",
+  "ResponsesReplayScopeMissing": "A chamada de ferramenta foi ignorada porque esta rota de Responses não tem um escopo de reprodução. Verifique o endpoint ou a política de reprodução do host.",
   "ResponsesToolContinuationUnverified": "A chamada de ferramenta foi ignorada porque esta rota de Responses não conseguiu verificar se o turno pode continuar.",
   "ResponsesTextToolMarkersNotExecuted": "Marcadores de ferramentas em texto e blocos REPL em linha não são executados nesta rota de Responses.",
   "ConfigLabelShowThinking": "Raciocínio do modelo no chat",

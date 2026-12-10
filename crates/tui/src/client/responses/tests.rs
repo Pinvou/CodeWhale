@@ -3164,6 +3164,10 @@ async fn responses_scopeless_route_refuses_reasoning_tools_before_dispatch() {
             Ok(_) => {}
         }
     };
+    assert!(error.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>());
+    let displayed = error.to_string();
+    assert!(displayed.starts_with("[error] responses_tool_continuation_unverified: "));
+    assert!(displayed.contains("no replay scope"));
     let error = error.downcast_ref::<ErrorEnvelope>().unwrap();
     assert_eq!(error.code, "responses_tool_continuation_unverified");
     assert!(!error.recoverable);
