@@ -5243,6 +5243,12 @@ impl LlmClient for DeepSeekClient {
         )
         .await
     }
+    async fn create_message_without_response_cache(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        Self::create_message_without_response_cache(self, request).await
+    }
     async fn create_message_stream_for_operation(
         &self,
         request: MessageRequest,

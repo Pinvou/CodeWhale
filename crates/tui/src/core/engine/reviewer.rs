@@ -141,12 +141,20 @@ pub(crate) async fn consult_reviewer(
     if cancel_token.is_cancelled() {
         return ReviewerResult::finish(ReviewerOutcome::Cancelled, None);
     }
+    // The reviewer is deliberately stateless: the consult goes out UNCACHED,
+    // because a replayed response-cache entry is a verdict nobody reached
+    // this time — a cached ALLOW would execute a call the guardian was
+    // never asked about (round-29: probe-pinned with two sibling consults
+    // whose providers differed only by base URL).
     let response = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => {
             return ReviewerResult::finish(ReviewerOutcome::Cancelled, None);
         }
-        response = tokio::time::timeout(REVIEWER_TIMEOUT, client.create_message(request)) => response,
+        response = tokio::time::timeout(
+            REVIEWER_TIMEOUT,
+            client.create_message_without_response_cache(request),
+        ) => response,
     };
     let response = match response {
         Err(_) => return ReviewerResult::unavailable("the reviewer timed out", None),

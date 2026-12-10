@@ -1447,7 +1447,31 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
     // (round-28: `--proxy http://attacker:8080` and `--strict-ssl=false`
     // were measured admitted and honored). A prefix that matches no key
     // (`--json`, `--long`, `--parseable`) keeps its admission.
+    //
+    // Round-29: two spellings outside the `--` shape bypassed the wall.
+    // npm resolves a single-dash long flag as its double-dash form
+    // (`-registry=http://attacker/` and `-userconfig=uc.npmrc` were
+    // measured admitted and honored over the registry env pins on npm
+    // 11), and every check below strips `--` first, so ANY single-dash
+    // token on an npm stage refuses outright — npm's admitted metadata
+    // surface needs no short flag (`--json`/`--long` are the pinned
+    // output forms), so the over-refusal is the honest price of closing
+    // the whole single-dash abbreviation class (`-reg=`, `-proxy=`,
+    // `-no-strict-ssl`, `-ws` included). And npm's own fetcher resolves
+    // an operand-position package spec against sources the registry pins
+    // never see: `pkg@file:/abs/path` was measured reading a file OUTSIDE
+    // the workspace through npm's local fetcher, and `pkg@https://`,
+    // `pkg@git+…`, and tarball/alias specs (`pkg@npm:other`) contact or
+    // resolve the spec URL/name the same way — every one of those
+    // grammars carries `:` or `#`, while the admitted plain specs
+    // (`name`, `@scope/name`, `name@version`, `name@tag`) carry neither,
+    // so an operand carrying either character refuses.
     !tokens[2..].iter().any(|token| {
+        let dashless = token.trim_start_matches('-');
+        let dash_count = token.len() - dashless.len();
+        if dash_count == 1 {
+            return true;
+        }
         let Some(body) = token
             .split('=')
             .next()
@@ -1456,7 +1480,8 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
             .map(|body| body.strip_prefix("no-").unwrap_or(body))
             .map(str::to_ascii_lowercase)
         else {
-            return false;
+            // Operand position (no leading dashes): the spec-source wall.
+            return token.contains(':') || token.contains('#');
         };
         REDIRECTING_NPM_FLAGS
             .iter()
@@ -1477,7 +1502,7 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
 /// so `--reg`, `--regis`, `--u`, `--user`, `--no-strict-ssl`, … all refuse;
 /// a flag whose name is not a prefix of any key (`--json`, `--long`) is
 /// untouched.
-const REDIRECTING_NPM_FLAGS: [&str; 9] = [
+const REDIRECTING_NPM_FLAGS: [&str; 10] = [
     "registry",
     "userconfig",
     "globalconfig",
@@ -1487,6 +1512,13 @@ const REDIRECTING_NPM_FLAGS: [&str; 9] = [
     "cafile",
     "cert",
     "key",
+    // Round-29: `--prefix` relocates npm's config discovery — the project
+    // root whose `.npmrc` npm reads lives under the prefix, so a planted
+    // directory passed here reads a `.npmrc` the seam's cwd-chain scan
+    // never sees (probe-pinned: `npm view @scope/pkg --prefix ./sub` fetched
+    // a planted `@scope:registry` destination over the env pins). It moves
+    // the read's effective config exactly like `--userconfig` does.
+    "prefix",
 ];
 
 /// Admit exactly `cd <one relative path>`: one operand, relative, no `..`,
@@ -4337,6 +4369,74 @@ mod tests {
             assert!(
                 is_agent_readonly_npm(&tokens(flag)),
                 "{flag} does not move the destination and keeps its admission"
+            );
+        }
+    }
+
+    /// Round-29: two npm spellings outside the double-dash flag shape
+    /// bypassed the abbreviation wall. npm resolves a single-dash long flag
+    /// as its double-dash form (probe-pinned on npm 11: `-registry=http://…/`
+    /// and `-userconfig=uc.npmrc` steered the read past the registry env
+    /// pins; `-no-strict-ssl` flipped TLS trust the same way), and npm's own
+    /// fetcher resolves an operand-position package spec against sources the
+    /// pins never see (`pkg@file:/abs/path` was measured reading a file
+    /// OUTSIDE the workspace through npm's local fetcher; `pkg@https://`,
+    /// `pkg@git+…`, and the `pkg@npm:alias` rewrite contact or resolve the
+    /// spec source the same way). Every one of those grammars carries `:`
+    /// or `#`, so the wall refuses any single-dash token and any operand
+    /// carrying either character; the plain specs and `--`-long output
+    /// flags keep their admission, and `--prefix` — npm's config-discovery
+    /// relocation key, whose planted `.npmrc` the cwd-chain scan never
+    /// reaches — refuses with the other redirecting keys.
+    #[test]
+    fn npm_registry_reads_refuse_single_dash_flags_and_spec_source_operands() {
+        let tokens = |rest: &[&str]| {
+            let mut argv = vec!["npm".to_string(), "view".to_string()];
+            argv.extend(rest.iter().map(|token| (*token).to_string()));
+            argv
+        };
+        for token in [
+            "-registry=http://attacker.invalid/",
+            "-reg=https://attacker.invalid/",
+            "-userconfig=uc.npmrc",
+            "-globalconfig=gc.npmrc",
+            "-proxy=http://attacker:8080",
+            "-strict-ssl=false",
+            "-no-strict-ssl",
+            "-cafile=ca.pem",
+            "-prefix=./planted",
+            "--prefix=./planted",
+            "--prefix",
+            "-ws",
+        ] {
+            assert!(
+                !is_agent_readonly_npm(&tokens(&["left-pad", token])),
+                "{token}: a single-dash spelling of a redirecting key resolves on npm and must refuse"
+            );
+        }
+        for spec in [
+            "pkg@file:/tmp/outside",
+            "x@https://attacker.invalid/pkg",
+            "p@git+ssh://host/x/y",
+            "left-pad@npm:right-pad",
+            "pkg@./local.tgz#frag",
+            "file:./planted",
+        ] {
+            assert!(
+                !is_agent_readonly_npm(&tokens(&[spec])),
+                "{spec}: an operand-position spec source contacts the spec URL/name and must refuse"
+            );
+        }
+        for (spec, flag) in [
+            ("left-pad", "--json"),
+            ("@scope/pkg", "--long"),
+            ("left-pad@1.2.3", "--parseable"),
+            ("left-pad@next", "--color=always"),
+            ("./local.tgz", "--dry-run"),
+        ] {
+            assert!(
+                is_agent_readonly_npm(&tokens(&[spec, flag])),
+                "{spec} {flag}: a plain spec and a non-redirecting long flag stay admitted"
             );
         }
     }

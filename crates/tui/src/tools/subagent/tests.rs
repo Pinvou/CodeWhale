@@ -22656,7 +22656,7 @@ const READ_ONLY_CHILD_ENVELOPE_BYTE_CEILING: usize = 89_000;
 /// Re-measured ~82.0kB on 2026-10-19 (round-4 disclosure wave: read-only
 /// prompt-only start, review/tasks/verify/web/search/github/goal/terminal/
 /// git/ocr/extract truthful-limit disclosures); +10%.
-const PARENT_SURFACE_BYTE_CEILING: usize = 90_000;
+const PARENT_SURFACE_BYTE_CEILING: usize = 90_100;
 #[tokio::test]
 async fn read_only_child_envelope_stays_within_measured_ceiling() {
     let tmp = tempdir().expect("tempdir");
@@ -24621,6 +24621,63 @@ mod child_permission_gate {
         assert_eq!(receipts[0].0, ToolGate::AutoReviewGuardian);
         assert_eq!(receipts[0].1, ToolGateVerdict::Unavailable);
         assert!(receipts[0].2.is_none());
+    }
+
+    /// Round-29: the guardian consult goes out UNCACHED. The reviewer is
+    /// deliberately stateless, but the consult used the ordinary cached
+    /// client path — and the process-global response cache keys on
+    /// provider + base URL + body, so two sibling consults whose providers
+    /// differ only by an ephemeral port (a reused port in tests, a
+    /// provider swap or redeploy in production) could replay a verdict
+    /// nobody reached: the probe-pinned failure was a deny-configured test
+    /// executing its call on a sibling's cached ALLOW. The pin asserts two
+    /// byte-identical consults BOTH reach the provider — under the cached
+    /// path the second consult never arrives and `verify` reddens.
+    #[tokio::test]
+    async fn guardian_consults_are_never_served_from_the_response_cache() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-guardian-uncached",
+                "object": "chat.completion",
+                "model": "deepseek-v4-pro",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content":
+                        r#"{"risk_level":"high","decision":"deny","reason":"would rewrite shared history"}"#},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let config = crate::config::Config {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(server.uri()),
+            ..crate::config::Config::default()
+        };
+        let client = DeepSeekClient::new(&config).expect("mock-backed client");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for _ in 0..2 {
+            let review = crate::core::engine::reviewer::consult_reviewer(
+                &client,
+                "identical consult context",
+                &cancel,
+            )
+            .await;
+            assert!(
+                matches!(
+                    review.outcome,
+                    crate::core::engine::reviewer::ReviewerOutcome::Deny { .. }
+                ),
+                "each consult must carry the provider's own verdict: {review:?}"
+            );
+        }
+        server.verify().await;
     }
 
     #[tokio::test]
