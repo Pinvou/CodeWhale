@@ -10298,6 +10298,13 @@ pub(crate) fn endpoint_owns_model_ids(provider: ApiProvider, base_url: &str) -> 
     if provider == ApiProvider::OpencodeGo {
         return false;
     }
+    // An empty `base_url` is no provider's official endpoint, so it counts as
+    // custom and owns the namespace here. Intentional and currently harmless:
+    // a real route always resolves to a concrete URL, so an empty string at a
+    // call site is corruption, and the official-leg controls (the role-model
+    // official strictness test and the official-endpoint fleet/subagent
+    // controls) fail when a call site substitutes one — flipping an official
+    // endpoint to this custom verdict is what those tests catch.
     provider_preserves_custom_base_url_model(provider, base_url)
 }
 

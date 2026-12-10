@@ -933,7 +933,7 @@ fn set_model_for_route(config: &mut Config, provider: ApiProvider, model: &str) 
     config.set_provider_model_override(provider, Some(model.to_string()));
 }
 
-/// The base URL a client built for `provider` will actually dispatch to.
+/// The base URL the route resolver derives `provider`'s client endpoint from.
 ///
 /// `prepared_route_config` drops a legacy root `base_url` that names another
 /// vendor (and pins the NvidiaNim default) before the client is built, so
@@ -943,11 +943,24 @@ fn set_model_for_route(config: &mut Config, provider: ApiProvider, model: &str) 
 /// default. The endpoint the resolver picks comes from this prepared config
 /// and does not depend on the model selector, so no model is needed here.
 ///
+/// One exception, for the DeepseekCN legacy client arm: `DeepseekCN` carries
+/// no provider metadata, so `DeepSeekClient::new` takes its legacy arm and
+/// dispatches to the *configured* `deepseek_base_url()` of the identity-scoped
+/// config instead of resolving through `resolve_runtime_route`. On
+/// `provider = "deepseek_cn"` with a file-owned root `base_url` naming
+/// another vendor, this function therefore reports the official DeepSeek
+/// endpoint the gates should judge while such a client would send its request
+/// to the configured foreign host — the gates are stricter than dispatch
+/// there, never looser. Do not present this value as the DeepseekCN client's
+/// wire destination.
+///
 /// Namespace and credential gates must judge this URL, not the configured one,
 /// or they can widen a guard for a request that goes to the official endpoint.
 pub(crate) fn dispatch_base_url_for(config: &Config, provider: ApiProvider) -> String {
     // Same identity resolution as `resolve_runtime_route`, so this cannot
-    // disagree with the route a client is actually built from.
+    // disagree with the route a model-aware client is actually built from.
+    // (The DeepseekCN legacy arm in `DeepSeekClient::new` is the one client
+    // shape built outside the resolver; see the doc comment above.)
     let identity = if provider == ApiProvider::Custom {
         config.active_provider_identity(provider)
     } else {
@@ -968,7 +981,11 @@ pub(crate) fn dispatch_base_url_for(config: &Config, provider: ApiProvider) -> S
 /// Judged on the dispatch URL from [`dispatch_base_url_for`], never on
 /// `Config::base_url_for_route`: the two disagree whenever a legacy root
 /// `base_url` names another vendor, and judging the configured URL would
-/// accept a foreign id for a request sent to the official endpoint.
+/// accept a foreign id for a request sent to the official endpoint. One
+/// edge runs the other way: a DeepseekCN client takes the legacy arm in
+/// `DeepSeekClient::new` and dispatches to the configured URL while this
+/// verdict already judges the prepared (official) endpoint — so the only
+/// known divergence leaves the gates stricter than dispatch, never looser.
 pub(crate) fn dispatch_endpoint_owns_model_ids(config: &Config, provider: ApiProvider) -> bool {
     let base_url = dispatch_base_url_for(config, provider);
     crate::config::endpoint_owns_model_ids(provider, &base_url)
