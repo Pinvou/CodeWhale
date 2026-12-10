@@ -902,8 +902,7 @@ fn validate_owned_file_handle(file: &File, path: &Path) -> Result<fs::Metadata> 
 fn open_owned_credentials_directory(directory: &Path) -> Result<XaiOAuthCredentialStore> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     anyhow::ensure!(
@@ -954,22 +953,13 @@ fn open_owned_credentials_directory(directory: &Path) -> Result<XaiOAuthCredenti
         !handles.is_empty(),
         "Codewhale credentials directory cannot be a volume root"
     );
-    let mut secure_options = fs::OpenOptions::new();
-    secure_options
-        .access_mode(FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    let final_directory = secure_options.open(directory).with_context(|| {
-        format!(
-            "opening Codewhale credentials directory for owner-only security: {}",
-            crate::quote_os_path(directory)
-        )
+    let final_directory = open_windows_owner_security_directory(directory, |access| {
+        fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(directory)
     })?;
-    validate_windows_handle_path(&final_directory, directory, true)?;
-    secure_windows_owner_only_handle(&final_directory, true)
-        .context("securing Codewhale credentials directory for the current user")?;
-    verify_windows_owner_only_handle(&final_directory)
-        .context("verifying Codewhale credentials directory ownership")?;
     handles.push(final_directory);
     Ok(XaiOAuthCredentialStore {
         directory: directory.to_path_buf(),
@@ -1052,7 +1042,7 @@ impl XaiOAuthCredentialStore {
             };
             let secured = (|| -> Result<()> {
                 validate_windows_file_shape(&file, &path)?;
-                secure_windows_owner_only_handle(&file, false)
+                secure_windows_owner_only_handle(&file, false, true)
                     .context("securing a new xAI OAuth lifecycle lock")?;
                 validate_owned_file_handle(&file, &path)?;
                 Ok(())
@@ -1085,7 +1075,7 @@ impl XaiOAuthCredentialStore {
         let temporary_path = temporary.path().to_path_buf();
         let security_handle =
             reopen_windows_file_for_owner_security(temporary.as_file(), &temporary_path)?;
-        secure_windows_owner_only_handle(&security_handle, false)
+        secure_windows_owner_only_handle(&security_handle, false, true)
             .context("securing a new xAI OAuth temporary file before writing credentials")?;
         validate_owned_file_handle(&security_handle, &temporary_path)
             .context("verifying a new xAI OAuth temporary file before writing credentials")?;
@@ -1385,20 +1375,89 @@ fn normalize_windows_path_for_comparison(path: &Path) -> Result<String> {
 }
 
 #[cfg(windows)]
-fn secure_windows_owner_only_handle(file: &File, inherit_to_children: bool) -> Result<()> {
+fn open_windows_owner_security_directory(
+    directory: &Path,
+    open: impl Fn(u32) -> std::io::Result<File>,
+) -> Result<File> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, WRITE_DAC, WRITE_OWNER};
+
+    let open_context = || {
+        format!(
+            "opening Codewhale credentials directory for owner-only security: {}",
+            crate::quote_os_path(directory)
+        )
+    };
+    let access = FILE_GENERIC_READ | WRITE_DAC;
+    let (handle, set_owner) = match open(access | WRITE_OWNER) {
+        Ok(handle) => (handle, true),
+        // Owners can have WRITE_DAC without WRITE_OWNER. Keep ownership intact
+        // on this path and verify it on the same handle before securing the DACL.
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            (open(access).with_context(open_context)?, false)
+        }
+        Err(error) => return Err(error).with_context(open_context),
+    };
+    validate_windows_handle_path(&handle, directory, true)?;
+    secure_windows_owner_only_handle(&handle, true, set_owner)
+        .context("securing Codewhale credentials directory for the current user")?;
+    verify_windows_owner_only_handle(&handle)
+        .context("verifying Codewhale credentials directory ownership")?;
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn secure_windows_owner_only_handle(
+    file: &File,
+    inherit_to_children: bool,
+    set_owner: bool,
+) -> Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetSecurityInfo,
-        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        EXPLICIT_ACCESS_W, GetSecurityInfo, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        DACL_SECURITY_INFORMATION, EqualSid, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     let user = CurrentWindowsUser::open()?;
+    let mut security_information = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    let owner = if set_owner {
+        security_information |= OWNER_SECURITY_INFORMATION;
+        user.sid()
+    } else {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the file handle is live and both output pointers are writable.
+        let result = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(result as i32))
+                .context("reading the owner of Codewhale-owned xAI OAuth storage");
+        }
+        let _descriptor = WindowsLocalAllocation(descriptor.cast());
+        // SAFETY: both SIDs remain live through the comparison.
+        anyhow::ensure!(
+            !owner.is_null() && unsafe { EqualSid(owner, user.sid()) } != 0,
+            "Codewhale-owned xAI OAuth storage owner is not the current user"
+        );
+        std::ptr::null_mut()
+    };
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: FILE_ALL_ACCESS,
         grfAccessMode: SET_ACCESS,
@@ -1425,16 +1484,14 @@ fn secure_windows_owner_only_handle(file: &File, inherit_to_children: bool) -> R
     }
     let _acl = WindowsLocalAllocation(acl.cast());
     // SAFETY: the file handle remains owned by `file`, and the ACL remains
-    // allocated for the duration of the call. The owner and protected DACL are
-    // committed together so the verifier never observes a half-secured file.
+    // allocated for the duration of the call. Apply the protected DACL with
+    // the owner, or after verifying that the current user already owns it.
     let result = unsafe {
         SetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
-            user.sid(),
+            security_information,
+            owner,
             std::ptr::null_mut(),
             acl,
             std::ptr::null(),
@@ -1943,6 +2000,48 @@ mod tests {
             .expect("generation exists");
         validate_owned_file_handle(&generation_file, &credentials.join(generation))
             .expect("current-user-only generation");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_secures_owned_directory_without_write_owner() {
+        use std::cell::Cell;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
+        };
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let root = root
+            .path()
+            .canonicalize()
+            .expect("canonical temporary root");
+        let directory = root.join("credentials");
+        // Set up a known current-user owner, including on elevated accounts.
+        let store = open_owned_credentials_directory(&directory).expect("create owned directory");
+        drop(store);
+        let attempts = Cell::new(0);
+        let handle = open_windows_owner_security_directory(&directory, |access| {
+            let attempt = attempts.replace(attempts.get() + 1);
+            if attempt == 0 {
+                assert_eq!(access, FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER);
+                return Err(std::io::Error::from_raw_os_error(
+                    ERROR_ACCESS_DENIED as i32,
+                ));
+            }
+            assert_eq!(attempt, 1);
+            assert_eq!(access, FILE_GENERIC_READ | WRITE_DAC);
+            fs::OpenOptions::new()
+                .access_mode(access)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&directory)
+        })
+        .expect("owner can set a protected DACL without WRITE_OWNER");
+        assert_eq!(attempts.get(), 2);
+        verify_windows_owner_only_handle(&handle).expect("owner and DACL remain current-user-only");
     }
 
     #[cfg(windows)]
