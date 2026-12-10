@@ -244,27 +244,61 @@ pub(crate) fn preflight_route(
             detail,
         })?;
 
-    // The canonical wire model, resolved once. The receipt and the child spawn
-    // both read this value, so they cannot disagree about what actually ran.
-    let wire_model = crate::config::requested_model_for_provider(identity.provider, model.trim())
-        .ok_or_else(|| PreflightError::ModelUnresolved {
-        member: member_id.to_string(),
-        provider: identity.key.clone(),
-        model: model.to_string(),
-        detail: "not a known model for this provider".to_string(),
-    })?;
-    crate::config::validate_route(identity.provider, &wire_model).map_err(|detail| {
-        PreflightError::ModelUnresolved {
-            member: member_id.to_string(),
-            provider: identity.key.clone(),
-            model: wire_model.clone(),
-            detail,
-        }
-    })?;
-
     let mut scoped = config.clone();
     scoped.scope_to_provider_identity(&identity);
     let base_url = scoped.deepseek_base_url();
+
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: the route may not reject
+    // an id it cannot prove foreign. Official endpoints keep the provider-owned
+    // gate, and the closed Chat-Completions rosters stay closed — see
+    // `config::endpoint_owns_model_ids`. Judged on the endpoint this route is
+    // actually dispatched to: `prepared_route_config` drops a legacy root
+    // `base_url` that names another vendor before the client is built, so
+    // `base_url` above can name a host the request never reaches. The prepared
+    // view is derived from `scoped` in place — the verdict helper restores the
+    // configured root `base_url` — so one config clone per member serves both
+    // the configured checks below and the prepared verdict. (One caveat: a
+    // DeepseekCN member's client takes the legacy arm in `DeepSeekClient::new`
+    // and still dispatches to the configured URL — see
+    // `dispatch_base_url_for`.)
+    let endpoint_owns_model_ids =
+        crate::route_runtime::dispatch_endpoint_owns_model_ids_on_scoped_config(
+            &mut scoped,
+            &identity,
+        );
+
+    // The canonical wire model, resolved once. The receipt and the child spawn
+    // both read this value, so they cannot disagree about what actually ran.
+    let wire_model = if endpoint_owns_model_ids {
+        crate::config::normalize_custom_model_id(model.trim()).ok_or_else(|| {
+            PreflightError::ModelUnresolved {
+                member: member_id.to_string(),
+                provider: identity.key.clone(),
+                model: model.to_string(),
+                detail: "the id must not be blank or contain control characters".to_string(),
+            }
+        })?
+    } else {
+        crate::config::requested_model_for_provider(identity.provider, model.trim()).ok_or_else(
+            || PreflightError::ModelUnresolved {
+                member: member_id.to_string(),
+                provider: identity.key.clone(),
+                model: model.to_string(),
+                detail: "not a known model for this provider".to_string(),
+            },
+        )?
+    };
+    if !endpoint_owns_model_ids {
+        crate::config::validate_route(identity.provider, &wire_model).map_err(|detail| {
+            PreflightError::ModelUnresolved {
+                member: member_id.to_string(),
+                provider: identity.key.clone(),
+                model: wire_model.clone(),
+                detail,
+            }
+        })?;
+    }
 
     // Locally decided. A concrete loopback/self-hosted route is keyless by
     // design, and that is a valid, first-class state — not a downgrade and
@@ -2419,6 +2453,106 @@ permissions = "read_only"
         ));
         assert!(!custom_route.endpoint.local);
         assert!(custom_route.require_ready().is_err());
+    }
+
+    /// A custom endpoint owns its model-id namespace, but a closed
+    /// Chat-Completions roster must stay closed: OpenCode Go publishes one
+    /// roster across two wire protocols and is deliberately bound to Chat
+    /// Completions, so a custom base URL must not let preflight report a
+    /// member ready for a route the resolver refuses. Without this, the fleet
+    /// pays for a Router decision for a worker that could never have spawned.
+    #[test]
+    fn preflight_route_keeps_closed_rosters_closed_on_custom_endpoints() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let custom = Config {
+            provider: Some("opencode_go".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                opencode_go: crate::config::ProviderConfig {
+                    base_url: Some("https://llm.example.com/v1".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = preflight_route("worker", "opencode_go", "claude-sonnet-4-5", &custom)
+            .expect_err("a custom base URL must not reopen OpenCode Go's roster");
+        assert!(
+            matches!(err, PreflightError::ModelUnresolved { .. }),
+            "expected ModelUnresolved, got {err:?}"
+        );
+
+        // Control: an allowlisted id still resolves structurally on the same
+        // custom endpoint.
+        assert!(
+            preflight_route("worker", "opencode_go", "grok-4.5", &custom).is_ok(),
+            "an allowlisted OpenCode Go id is unaffected"
+        );
+    }
+
+    /// The namespace verdict must follow the endpoint the request is actually
+    /// dispatched to. `prepared_route_config` drops a legacy root `base_url`
+    /// that names another vendor before the client is built, so judging
+    /// `Config::base_url_for_route` would accept a foreign id for a request
+    /// sent to the official DeepSeek endpoint.
+    #[test]
+    fn dispatch_verdict_follows_the_prepared_endpoint_not_the_configured_url() {
+        let stale_root = Config {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("https://openrouter.ai/api/v1".to_string()),
+            ..Default::default()
+        };
+
+        assert_ne!(
+            crate::route_runtime::dispatch_base_url_for(&stale_root, ApiProvider::Deepseek),
+            stale_root.base_url_for_route(ApiProvider::Deepseek),
+            "the stale root base_url names a host the request never reaches"
+        );
+        assert!(
+            !crate::route_runtime::dispatch_endpoint_owns_model_ids(
+                &stale_root,
+                ApiProvider::Deepseek
+            ),
+            "the route dispatches to the official DeepSeek endpoint, so the \
+             provider-owned namespace gate must still apply"
+        );
+    }
+
+    /// The positive side of the namespace change: on a custom endpoint the
+    /// preflight must actually forward a foreign id verbatim instead of
+    /// rejecting one the route cannot prove foreign, while the official
+    /// endpoint keeps the provider-owned gate. Without the custom arm this
+    /// regresses to `requested_model_for_provider` and no other fleet test
+    /// notices — the custom-endpoint forwarding behavior is what this pins.
+    #[test]
+    fn preflight_route_forwards_foreign_ids_on_custom_endpoints() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let custom = Config {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("https://llm.example.com/v1".to_string()),
+            ..Default::default()
+        };
+
+        let route = preflight_route("worker", "deepseek", "kimi-k2.5", &custom)
+            .expect("a custom DeepSeek-compatible endpoint owns its model-id namespace");
+        assert_eq!(
+            route.wire_model, "kimi-k2.5",
+            "foreign id forwarded verbatim on a custom endpoint"
+        );
+
+        // Control: the official DeepSeek endpoint keeps the provider-owned
+        // gate for the same id.
+        let official = Config {
+            provider: Some("deepseek".to_string()),
+            ..Default::default()
+        };
+        let err = preflight_route("worker", "deepseek", "kimi-k2.5", &official)
+            .expect_err("official DeepSeek must reject foreign ids");
+        assert!(
+            matches!(err, PreflightError::ModelUnresolved { .. }),
+            "expected ModelUnresolved, got {err:?}"
+        );
     }
 
     #[tokio::test]

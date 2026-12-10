@@ -877,6 +877,27 @@ fn prepared_route_config(
     model_selector: Option<&str>,
 ) -> Config {
     let mut route_config = config.clone();
+    prepare_route_config_in_place(&mut route_config, identity);
+    if let Some(model) = model_selector {
+        set_model_for_route(&mut route_config, identity.provider, model);
+    }
+    route_config
+}
+
+/// [`prepared_route_config`]'s scoping and endpoint rewrites, applied to a
+/// config the caller already owns, so a caller that holds an identity-scoped
+/// clone does not pay a second full-config clone to see the prepared view.
+/// Scoping runs here too so both entry points share one code path; on an
+/// already-scoped config it is a no-op (`scope_to_provider_identity` pins the
+/// same selector and re-applies an already-applied table retention).
+///
+/// Only the root `base_url` field is rewritten. A caller that still needs the
+/// configured view afterwards can save that one field and restore it — see
+/// [`dispatch_endpoint_owns_model_ids_on_scoped_config`].
+pub(crate) fn prepare_route_config_in_place(
+    route_config: &mut Config,
+    identity: &ProviderIdentity,
+) {
     route_config.scope_to_provider_identity(identity);
     let provider = identity.provider;
     if matches!(provider, ApiProvider::NvidiaNim)
@@ -897,10 +918,6 @@ fn prepared_route_config(
     {
         route_config.base_url = None;
     }
-    if let Some(model) = model_selector {
-        set_model_for_route(&mut route_config, provider, model);
-    }
-    route_config
 }
 
 fn configured_model_for_route(config: &Config, provider: ApiProvider) -> Option<&str> {
@@ -914,6 +931,89 @@ fn configured_model_for_route(config: &Config, provider: ApiProvider) -> Option<
 
 fn set_model_for_route(config: &mut Config, provider: ApiProvider, model: &str) {
     config.set_provider_model_override(provider, Some(model.to_string()));
+}
+
+/// The base URL the route resolver derives `provider`'s client endpoint from.
+///
+/// `prepared_route_config` drops a legacy root `base_url` that names another
+/// vendor (and pins the NvidiaNim default) before the client is built, so
+/// `Config::base_url_for_route` can report a host the request never reaches —
+/// for example `provider = "deepseek"` with a stale root
+/// `base_url = "https://openrouter.ai/api/v1"` dispatches to the DeepSeek
+/// default. The endpoint the resolver picks comes from this prepared config
+/// and does not depend on the model selector, so no model is needed here.
+///
+/// One exception, for the DeepseekCN legacy client arm: `DeepseekCN` carries
+/// no provider metadata, so `DeepSeekClient::new` takes its legacy arm and
+/// dispatches to the *configured* `deepseek_base_url()` of the identity-scoped
+/// config instead of resolving through `resolve_runtime_route`. On
+/// `provider = "deepseek_cn"` with a file-owned root `base_url` naming
+/// another vendor, this function therefore reports the official DeepSeek
+/// endpoint the gates should judge while such a client would send its request
+/// to the configured foreign host — the gates are stricter than dispatch
+/// there, never looser. Do not present this value as the DeepseekCN client's
+/// wire destination.
+///
+/// Namespace and credential gates must judge this URL, not the configured one,
+/// or they can widen a guard for a request that goes to the official endpoint.
+pub(crate) fn dispatch_base_url_for(config: &Config, provider: ApiProvider) -> String {
+    // Same identity resolution as `resolve_runtime_route`, so this cannot
+    // disagree with the route a model-aware client is actually built from.
+    // (The DeepseekCN legacy arm in `DeepSeekClient::new` is the one client
+    // shape built outside the resolver; see the doc comment above.)
+    let identity = if provider == ApiProvider::Custom {
+        config.active_provider_identity(provider)
+    } else {
+        config.resolve_persisted_provider_identity(Some(provider.as_str()), Some(provider.as_str()))
+    };
+    match identity {
+        Ok(identity) => prepared_route_config(config, &identity, None).deepseek_base_url(),
+        // An unresolvable identity cannot produce a client, so no request will
+        // be dispatched and the gate verdict is moot; report the configured URL
+        // rather than failing a caller that only needs a namespace decision.
+        Err(_) => config.base_url_for_route(provider),
+    }
+}
+
+/// Whether the endpoint `provider`'s route actually dispatches to owns its
+/// model-id namespace, so a namespace gate may forward a raw id verbatim.
+///
+/// Judged on the dispatch URL from [`dispatch_base_url_for`], never on
+/// `Config::base_url_for_route`: the two disagree whenever a legacy root
+/// `base_url` names another vendor, and judging the configured URL would
+/// accept a foreign id for a request sent to the official endpoint. One
+/// edge runs the other way: a DeepseekCN client takes the legacy arm in
+/// `DeepSeekClient::new` and dispatches to the configured URL while this
+/// verdict already judges the prepared (official) endpoint — so the only
+/// known divergence leaves the gates stricter than dispatch, never looser.
+pub(crate) fn dispatch_endpoint_owns_model_ids(config: &Config, provider: ApiProvider) -> bool {
+    let base_url = dispatch_base_url_for(config, provider);
+    crate::config::endpoint_owns_model_ids(provider, &base_url)
+}
+
+/// [`dispatch_endpoint_owns_model_ids`] for a config the caller has already
+/// cloned and scoped to `identity` — fleet preflight's `scoped` config, whose
+/// single per-member clone would otherwise be cloned and re-scoped a second
+/// time inside [`dispatch_base_url_for`].
+///
+/// The prepared endpoint rewrites are applied to `scoped` in place, the
+/// verdict is read from that prepared view, and the configured root `base_url`
+/// is restored before returning, so callers that judge the configured
+/// endpoint afterwards (fleet's receipt endpoint and credential checks do)
+/// see the same config this helper was handed. Verdicts are identical to
+/// [`dispatch_endpoint_owns_model_ids`]: re-resolving the identity of a
+/// config scoped to it returns that same identity, so `prepared_route_config`
+/// would produce exactly the prepared view read here.
+pub(crate) fn dispatch_endpoint_owns_model_ids_on_scoped_config(
+    scoped: &mut Config,
+    identity: &ProviderIdentity,
+) -> bool {
+    let configured_root_base_url = scoped.base_url.clone();
+    prepare_route_config_in_place(scoped, identity);
+    let owns =
+        crate::config::endpoint_owns_model_ids(identity.provider, &scoped.deepseek_base_url());
+    scoped.base_url = configured_root_base_url;
+    owns
 }
 
 fn root_base_url_belongs_to_non_deepseek_provider(base_url: &str) -> bool {

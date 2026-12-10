@@ -15203,8 +15203,12 @@ fn resolve_spawn_model_selection(
     request: &SpawnRequest,
 ) -> Result<SpawnModelSelection, ToolError> {
     if let Some(model) = request.model.as_deref() {
-        let model =
-            normalize_requested_subagent_model(model, "model", runtime.client.api_provider())?;
+        let model = normalize_requested_subagent_model(
+            model,
+            "model",
+            runtime.client.api_provider(),
+            runtime.client.base_url(),
+        )?;
         return Ok(SpawnModelSelection {
             model_route: ModelRoute::Fixed(model),
             source: SpawnRouteSource::TaskModel,
@@ -15383,10 +15387,30 @@ pub(crate) fn normalize_requested_subagent_model(
     value: &str,
     field: &str,
     provider: crate::config::ApiProvider,
+    base_url: &str,
 ) -> Result<String, ToolError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(format!("{field} cannot be blank")));
+    }
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: this gate must not reject
+    // an id the route it dispatches to cannot prove foreign. Official
+    // endpoints keep the provider-owned gate below, and the closed
+    // Chat-Completions rosters stay closed — see
+    // `config::endpoint_owns_model_ids`. `base_url` must be the URL the child
+    // is actually dispatched to (`runtime.client.base_url()`), never a
+    // configured URL the request never reaches.
+    if crate::config::endpoint_owns_model_ids(provider, base_url) {
+        return crate::config::normalize_custom_model_id(trimmed).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters, so naming the official catalog here would point the
+            // operator at a list this endpoint does not serve.
+            ToolError::invalid_input(format!(
+                "Invalid {field} '{trimmed}' for provider {}: the id must not be blank or contain control characters",
+                provider_name_for_error(provider)
+            ))
+        });
     }
     // #3018: Use provider-aware validation so non-DeepSeek providers can
     // accept their own model IDs instead of failing with "Expected a
@@ -15455,6 +15479,7 @@ pub(crate) fn configured_model_for_role_or_type(
                 model,
                 &format!("subagents.{key}.model"),
                 runtime.client.api_provider(),
+                runtime.client.base_url(),
             )
             .map(Some);
         }
@@ -15571,12 +15596,32 @@ fn operator_model_for_subagent(runtime: &SubAgentRuntime) -> String {
 /// Reject or remap a resolved sub-agent model so it matches the runtime
 /// provider before spawn. Explicit fixed pins fail fast; inherit/faster/auto
 /// fall back to the operator route instead of cross-wiring namespaces.
+///
+/// A custom/non-official endpoint owns its model-id namespace, exactly as the
+/// admission gates upstream (`normalize_requested_subagent_model`,
+/// `runtime_api`, fleet preflight) now treat it: this final pre-spawn check
+/// must not reject — or silently remap — an id the route it dispatches to
+/// cannot prove foreign. `runtime.client.base_url()` is the URL the child
+/// actually dispatches to. Official endpoints keep the provider-owned gate
+/// below, and the closed Chat-Completions rosters stay closed — see
+/// `config::endpoint_owns_model_ids`.
 pub(crate) fn ensure_subagent_model_for_provider(
     runtime: &SubAgentRuntime,
     model_route: &ModelRoute,
     model: String,
 ) -> Result<String, ToolError> {
     let provider = runtime.client.api_provider();
+    if crate::config::endpoint_owns_model_ids(provider, runtime.client.base_url()) {
+        return crate::config::normalize_custom_model_id(&model).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters, so naming the official catalog here would point the
+            // operator at a list this endpoint does not serve.
+            ToolError::invalid_input(format!(
+                "Model '{model}' is not a valid id for provider {}: the id must not be blank or contain control characters",
+                provider_name_for_error(provider)
+            ))
+        });
+    }
     if crate::config::validate_route(provider, &model).is_ok() {
         return Ok(model);
     }

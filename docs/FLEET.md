@@ -118,7 +118,16 @@ member rows that pin it are the roles it fills. There is no second list.
   reads "Your fleet is the session model only".
 - `/fleet add <provider> <model> [role…]` adds a model (one member row per
   role; none for a role-less add). The provider must be one you configured
-  and, when the catalog knows the provider, must serve that exact id.
+  and, when the catalog knows the provider, must serve that exact id — the
+  typed command reads the static catalog and never sees the endpoint, so
+  this holds on custom endpoints too (a user-defined custom provider name
+  bypasses that catalog gate entirely, and blank ids never reach it). A
+  custom/non-official endpoint owns its model-id namespace at fleet start:
+  the start preflight forwards any non-blank id free of control characters
+  verbatim for members already in the fleet file, however they got there
+  (hand-edited rows included), while official endpoints keep the
+  provider-owned gate and closed Chat-Completions rosters such as OpenCode
+  Go's stay closed on every endpoint.
   With no fleet selected, a user-global fleet named `My fleet` is created and
   selected first. `/fleet remove <provider> <model>` drops every row that pins
   the route; the operator route is changed with `/fleet save`, not removed.
