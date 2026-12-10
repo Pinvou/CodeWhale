@@ -73,11 +73,15 @@ Two earlier behaviors are rejected, matching the DeepSeek Harness design:
 Tool-result redaction (`prepare_model_bound_request`) is content-preserving
 except for one unconditional pass: the credential-shaped scrubber
 (`RedactionPolicy::CredentialShaped`) masks token/JWT/PEM/auth-scheme-shaped
-values even with **no** configured secret, so a tool result that echoes
-credential-shaped text moves the prefix. Beyond that scrubber, redaction is
-content-preserving when no secret is configured, so it does not move the prefix.
-When a configured secret appears in a tool result, redacting it is a security
-requirement that correctly overrides cache stability for that one message.
+values even with **no** configured secret. The scrubber is a pure function
+of the text, applied on every request through the same outbound seam, with
+the secret-value set fixed for the client's lifetime — so it is
+prefix-stable from a result's first transmission: what it changes is that
+the masked bytes, not the raw echo, are what extends the prefix. Beyond
+that scrubber, redaction is content-preserving when no secret is
+configured, so it does not move the prefix. When a configured secret
+appears in a tool result, redacting it is a security requirement that
+correctly overrides cache stability for that one message.
 
 ## Verifying the fix
 
@@ -115,9 +119,9 @@ registry, and the pair-judge budget pools per tool (round 28) so no
 catalog order can change a later tool's verdict. One boundary is
 deliberate (round 25): the pattern-compile memo persists across requests
 while the per-tool compile budget refills with each tool's preparation
-(the memo is entry-bounded at
-512 sources ≈ 8 MB of keys per thread, refuses rather than evicts at the
-bound, and the cached automata are the unaccounted part), so a
+(the memo is bounded per thread — 4096 entries under a 32 MiB total
+budget with the compiled automata priced into it, evicting oldest-first
+when either bound is hit), so a
 pattern that abstained on a budget-refused first pass can be judged on a
 later pass and flip its tool's verdict — the bytes then differ between the
 first preparation and a warm one without a declared change. (The memo is

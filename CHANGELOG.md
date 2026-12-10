@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The doctor's strict-mode verdict retires the `official_route` value: the
+  strict route gate admits only Chat Completions wires, so the verdict's
+  Anthropic-Messages arm was unreachable and carried a claim (per-tool
+  `strict` forwarding on the Messages wire) the gate categorically refuses.
+  A DeepSeek-Anthropic route now answers `route_not_eligible` like every
+  other gate-refused family route; code keying on the literal
+  `official_route` value must switch.
+- `codewhale doctor --recovery-json` restores the `legacy_receipt` field
+  on the located shape: the locator names both receipt files the repair
+  workflow can target (the selected route's account receipt, and the
+  selected bearer's legacy receipt when its file exists on disk); the
+  launch-scoping sweep had shrunk the JSON to `receipt` alone without a
+  disclosure.
 - `codewhale doctor` now serves the launch model everywhere, not just the
   launch identity. The model answer the doctor fed the shared launch chain
   was the raw `CODEWHALE_MODEL`/`DEEPSEEK_MODEL` spelling; the launch feeds
