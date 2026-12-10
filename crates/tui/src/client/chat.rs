@@ -1688,7 +1688,10 @@ fn sanitize_moonshot_chat_tools(
             return true;
         };
         match crate::tools::schema_sanitize::sanitize_for_kimi_parameters(parameters) {
-            Ok(()) => true,
+            // The carried constraint note is informational here: the caller
+            // only needs the admission verdict, and the warning path below
+            // already names the dropped tool.
+            Ok(_) => true,
             Err(error) => {
                 let name = function
                     .get("name")
