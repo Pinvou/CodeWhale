@@ -10114,7 +10114,7 @@ api_key = "test-key"
     )?;
 
     let Some((addr, _runtime_threads, handle)) =
-        spawn_test_server_with_config_path(official_config).await?
+        spawn_test_server_with_config_path(official_config.clone()).await?
     else {
         return Ok(());
     };
@@ -10125,6 +10125,220 @@ api_key = "test-key"
         status,
         StatusCode::BAD_REQUEST,
         "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    // The rejection must happen before any persistence: the root field the
+    // next load validates stays untouched.
+    let persisted = fs::read_to_string(&official_config)?;
+    assert!(
+        !persisted.contains("default_text_model"),
+        "a rejected default_model write must not persist. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_follows_the_active_zai_route_over_stale_root_base_url()
+-> Result<()> {
+    // `default_model` writes the SHARED root `default_text_model` field the
+    // ACTIVE provider consumes. With `zai` active and a stale legacy root
+    // `base_url` naming a DeepSeek-compatible custom host, judging the id
+    // on the DeepSeek route (the historical mirror) accepts anything the
+    // custom host might serve — including a DeepSeek-family id the official
+    // Z.ai route cannot execute. The verdict must come from the active
+    // route: Z.ai's own gate rejects DeepSeek-family ids, and both model
+    // keys agree on every id because they judge the same route.
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-zai-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "zai"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+default_text_model = "GLM-5.2"
+
+[providers.zai]
+api_key = "zai-test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    // A DeepSeek-family id is foreign to the active Z.ai route: rejected,
+    // and the shared root field keeps its servable value.
+    let (status, body) =
+        post_set_config(&client, &addr, "default_model", "deepseek-v4-pro", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "default_model must be judged on the active Z.ai route, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"GLM-5.2\""),
+        "a rejected default_model write must leave the root field untouched. \
+         Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("deepseek-v4-pro"),
+        "the rejected id must not appear anywhere in the persisted config. \
+         Actual config:\n{persisted}"
+    );
+
+    // Two-key consistency: the "model" key judges the same active route,
+    // so the same id gets the same verdict from both keys.
+    let (status, body) = post_set_config(&client, &addr, "model", "deepseek-v4-pro", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the model key must reject the same foreign id, body: {body}"
+    );
+
+    // The Z.ai route's own pass-through posture is provider-owned: an id
+    // its catalog gate cannot prove foreign is accepted by BOTH keys
+    // identically (the model key has always behaved this way for zai).
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "both keys share the active route's provider-owned verdict, body: {body}"
+    );
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "both keys share the active route's provider-owned verdict, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_model_and_default_model_agree_on_the_deepseek_cn_route() -> Result<()> {
+    // DeepseekCN persists both model keys to the SHARED root
+    // `default_text_model` field, but its route resolves its OWN endpoint
+    // (here a `[providers.deepseek_cn]` table base_url; the legacy root
+    // `base_url` is the other reachable shape). Judging `default_model` on
+    // the Deepseek route while `model` judges the active CN route gave the
+    // same id opposite verdicts on the same field; both keys must judge
+    // the active route.
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-cn-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "deepseek-cn"
+api_key = "test-key"
+
+[providers.deepseek_cn]
+api_key = "cn-test-key"
+base_url = "https://llm.example.com/v1"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    // The active CN route dispatches to the custom table endpoint, which
+    // owns its model-id namespace: the foreign id is accepted verbatim.
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "default_model must follow the active DeepseekCN route, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "the accepted id must be persisted verbatim into the shared root field. \
+         Actual config:\n{persisted}"
+    );
+
+    // The "model" key writes the same field through the same route: the
+    // verdicts must agree.
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the model key must agree with default_model on the CN route, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_rejects_foreign_ids_for_opencode_go_before_persistence()
+-> Result<()> {
+    // `default_model` writes the shared root field `Config::validate`
+    // re-checks on every load. OpenCode Go serves a closed Chat
+    // Completions roster on every endpoint (`endpoint_owns_model_ids` is
+    // false even for custom hosts), so a foreign id must be rejected
+    // BEFORE persistence — accepting it through the DeepSeek-route mirror
+    // would brick the next config load until the TOML is hand-edited.
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-ogo-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "opencode-go"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the closed OpencodeGo roster must reject foreign ids for the active \
+         provider, body: {body}"
+    );
+
+    // Nothing may be persisted: the root field the next load validates
+    // stays untouched.
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        !persisted.contains("kimi-k2.5"),
+        "a rejected default_model write must not persist. Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("default_text_model"),
+        "the root default_text_model field must stay untouched. Actual config:\n{persisted}"
+    );
+
+    // Control: the closed roster itself is still accepted and persists.
+    let (status, body) = post_set_config(&client, &addr, "default_model", "grok-4.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the OpencodeGo roster must stay writable through default_model, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"grok-4.5\""),
+        "the roster id must be persisted into the shared root field. \
+         Actual config:\n{persisted}"
     );
 
     handle.abort();

@@ -6652,6 +6652,18 @@ async fn switch_provider(
         // provider→model mapping, and for DeepSeek also pin the global
         // `default_model`. Failures here are non-fatal — the config.toml
         // write above is the source of truth.
+        //
+        // The `default_model` pin is deliberately NOT endpoint-aware: on a
+        // custom DeepSeek endpoint the forwarded id can be a foreign one the
+        // settings slot rejects (`Settings::set` → `normalize_default_model`
+        // → `normalize_model_name`, a DeepSeek-family gate), so the pin
+        // silently keeps its stale value — display/startup-default drift
+        // only, because the settings load path re-normalizes the same way
+        // and the per-provider map above still records the real id. The
+        // settings slot must stay a DeepSeek-family startup default: it is
+        // consumed at startup with no endpoint context, so forwarding a
+        // verbatim foreign id here would seed a route the next launch
+        // cannot execute.
         let _ = crate::settings::Settings::transact(|settings| {
             settings.set_model_for_provider(target.as_str(), model);
             if matches!(target, ApiProvider::Deepseek | ApiProvider::DeepseekCN) {
@@ -6869,42 +6881,31 @@ async fn set_config(
         (provider, config.provider_identity_for(provider))
     };
     match key.as_str() {
-        "model" => {
-            // Computed lazily inside the model arm: the dispatch resolution
-            // clones the config and resolves identity under the read lock,
-            // and unrelated keys must not pay for it.
+        // Both model keys share one verdict, computed lazily inside the arm:
+        // the dispatch resolution clones the config and resolves identity
+        // under the read lock, and unrelated keys must not pay for it.
+        //
+        // `default_model` writes root `default_text_model` — the same field
+        // the "model" key writes for Deepseek/DeepseekCN
+        // (`persist_provider_model_key`) and the field the ACTIVE provider
+        // consumes (`Config::default_model()`) whenever its own table does
+        // not pin a model. The write gate therefore judges the route the
+        // field is consumed on: the active provider's dispatch endpoint.
+        // For a deepseek active this is byte-identical to the historical
+        // DeepSeek mirror; a deepseek_cn active now follows its own route
+        // instead of the DeepSeek one, so the two keys cannot hand the same
+        // id opposite verdicts; and for every other active provider an id
+        // the active route cannot execute is rejected here instead of being
+        // persisted into the shared root field it would break after reload
+        // (a non-blank custom-host id accepted through a stale legacy root
+        // `base_url` must not seed a route that cannot serve it).
+        "model" | "default_model" => {
             let endpoint_owns_model_ids = {
                 let config = state.config.read();
                 crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, active_route.0)
             };
             value =
                 normalize_runtime_config_model(active_route.0, endpoint_owns_model_ids, &value)?;
-        }
-        // `default_model` writes root `default_text_model` — the same field
-        // the "model" key writes for Deepseek/DeepseekCN
-        // (`persist_provider_model_key`), and `Config::default_model()`
-        // honours custom root defaults on custom routes
-        // (`active_provider_preserves_custom_base_url_model`). The write
-        // gate therefore follows the same verdict as the "model" key for
-        // the provider it validates against: the dispatched DeepSeek
-        // endpoint owns the namespace on a custom endpoint, and the
-        // official provider-owned gate applies on official ones. Other
-        // active providers keep the historical DeepSeek mirror because
-        // their "model" writes land in `[providers.<key>].model`, not in
-        // this shared root field.
-        "default_model" => {
-            let endpoint_owns_model_ids = {
-                let config = state.config.read();
-                crate::route_runtime::dispatch_endpoint_owns_model_ids(
-                    &config,
-                    ApiProvider::Deepseek,
-                )
-            };
-            value = normalize_runtime_config_model(
-                ApiProvider::Deepseek,
-                endpoint_owns_model_ids,
-                &value,
-            )?;
         }
         "tool_schema_policy" => {
             value = crate::config::ToolSchemaPolicy::parse(&value)
