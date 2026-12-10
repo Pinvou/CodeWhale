@@ -109,6 +109,14 @@ pub const DEFAULT_ARCEE_BASE_URL: &str = "https://api.arcee.ai/api/v1";
 pub const DEFAULT_MOONSHOT_MODEL: &str = "kimi-k2.7-code";
 /// Moonshot's direct pay-as-you-go K3 wire model id.
 pub const MOONSHOT_KIMI_K3_MODEL: &str = "kimi-k3";
+/// Deliberately equal to [`DEFAULT_MOONSHOT_MODEL`] today: the alias
+/// migration (`kimi`/`kimi-k2`/`kimi-code` → the DEFAULT constant,
+/// explicit k2.7 spellings → this constant) exists so the default-model
+/// flip can land in the migration PR without dragging the explicit
+/// spellings with it. Keep them separate constants; the flip changes only
+/// the default.
+pub const MOONSHOT_KIMI_K2_7_CODE_MODEL: &str = "kimi-k2.7-code";
+pub const MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL: &str = "kimi-k2.7-code-highspeed";
 pub const MOONSHOT_KIMI_K2_6_MODEL: &str = "kimi-k2.6";
 pub const DEFAULT_MOONSHOT_BASE_URL: &str = "https://api.moonshot.ai/v1";
 pub const DEFAULT_KIMI_CODE_MODEL: &str = "kimi-for-coding";
@@ -195,8 +203,6 @@ pub const OPENAI_CODEX_EFFECTIVE_CONTEXT_WINDOW_TOKENS: u32 = 128_000;
 ///
 /// DeepSeek's official API host is the same worldwide. Keep this alias for
 /// old configs, but route it through the normal beta-enabled DeepSeek default.
-/// Legacy typo hostname `api.deepseeki.com` remains recognized in URL
-/// heuristics for backward compatibility.
 pub const DEFAULT_DEEPSEEKCN_BASE_URL: &str = DEFAULT_DEEPSEEK_BASE_URL;
 pub const COMMON_DEEPSEEK_MODELS: &[&str] = &[
     "deepseek-v4-pro",

@@ -233,7 +233,9 @@ impl ResponseLength {
     fn max_results(self) -> usize {
         match self {
             Self::Short => DEFAULT_SEARCH_RESULTS,
-            Self::Medium => 8,
+            // Keep the short < medium < long ladder: the 5→10 default raise
+            // would otherwise leave Medium (8) below Short.
+            Self::Medium => 15,
             Self::Long => usize::from(MAX_SEARCH_RESULTS),
         }
     }
@@ -352,6 +354,15 @@ pub struct WebRunTool;
 
 #[async_trait]
 impl ToolSpec for WebRunTool {
+    // The schema uses MFJS-unsupported keywords (bounds / nested or root
+    // composition), so the strict projection would drop this tool from
+    // every Moonshot request. Opt into the explicit strict:false relaxed
+    // lane: the original schema ships verbatim behind the object-root
+    // proof and local resource budgets (same escape as apply_patch).
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &'static str {
         "web.run"
     }
@@ -1865,7 +1876,17 @@ mod tests {
             ResponseLength::Long.max_results(),
             usize::from(MAX_SEARCH_RESULTS)
         );
-        assert!(ResponseLength::Medium.max_results() <= usize::from(MAX_SEARCH_RESULTS));
+        // The sizing ladder must stay monotonic across the shared contract's
+        // default→max span (the 5→10 default raise once inverted Short/Medium).
+        let ladder = [
+            ResponseLength::Short.max_results(),
+            ResponseLength::Medium.max_results(),
+            ResponseLength::Long.max_results(),
+        ];
+        assert!(
+            ladder[0] < ladder[1] && ladder[1] < ladder[2],
+            "response_length result counts must form a strictly rising ladder: {ladder:?}"
+        );
     }
 
     #[test]

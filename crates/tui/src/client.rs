@@ -132,7 +132,66 @@ pub(super) fn to_api_tool_name(name: &str) -> String {
     out
 }
 
+/// Decode only the canonical, delimited spelling emitted by
+/// [`to_api_tool_name`]. Bare `xRRRRRR` text is never guessed to be an escape,
+/// and re-encoding the result must reproduce the input byte-for-byte.
+pub(super) fn try_from_api_tool_name(name: &str) -> Result<String> {
+    if name.is_empty() || !name.is_ascii() {
+        bail!("tool wire name is empty or non-ASCII");
+    }
+    let bytes = name.as_bytes();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'-' {
+            out.push(char::from(bytes[index]));
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'-') {
+            out.push('-');
+            index += 2;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'x')
+            && index + 9 <= bytes.len()
+            && bytes[index + 8] == b'-'
+            && bytes[index + 2..index + 8]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+        {
+            let hex = std::str::from_utf8(&bytes[index + 2..index + 8])?;
+            let code = u32::from_str_radix(hex, 16)?;
+            let decoded = std::char::from_u32(code)
+                .ok_or_else(|| anyhow::anyhow!("tool wire escape is not a Unicode scalar"))?;
+            out.push(decoded);
+            index += 9;
+            continue;
+        }
+        bail!("tool wire name contains a non-canonical escape");
+    }
+    if to_api_tool_name(&out) != name {
+        bail!("tool wire name is not the canonical encoding of one identity");
+    }
+    Ok(out)
+}
+
+/// Lenient decoder for GENERIC (non-Moonshot) provider responses — the
+/// legacy decoder this file shipped before #176. It recovers previously
+/// supported resolution of model-mangled names such as `foo_x00002Ebar` →
+/// `foo_.bar` (review 4689524212). Moonshot identity checks never use this —
+/// they go through [`try_from_api_tool_name`] and the request-owned owner
+/// map, where a guessed identity must fail closed instead.
 pub(super) fn from_api_tool_name(name: &str) -> String {
+    legacy_lenient_api_tool_name(name)
+}
+
+/// The legacy decoder this file shipped before #176: delimiter-tolerant
+/// `-xRRRRRR-` recovery plus the bare-hex second pass for names where the
+/// model stripped or replaced the leading delimiter dash. Only characters
+/// `to_api_tool_name` would have encoded decode back; everything else stays
+/// literal.
+fn legacy_lenient_api_tool_name(name: &str) -> String {
     let mut out = String::new();
     let mut iter = name.chars().peekable();
     while let Some(ch) = iter.next() {
@@ -206,6 +265,164 @@ pub(super) fn decode_bare_hex_escapes(input: &str) -> String {
         caps[0].to_string()
     });
     result.into_owned()
+}
+
+/// Normalized form of an explicitly non-strict tool for the relaxed lanes.
+///
+/// Returns `None` — meaning "send the tool verbatim, no clone needed" — when
+/// the tool is not explicitly non-strict (normalization would be a no-op) or
+/// when its schema exceeds the shared structural-depth limit: `sanitize`
+/// already no-ops past that limit, and canonicalizing past it would reorder a
+/// schema the sanitizer deliberately left alone. `canonicalize_schema` needs
+/// no guard of its own for this: it walks an explicit work stack plus a
+/// result stack, so an over-deep schema consumes heap, never call-stack
+/// frames (review 4689524222). Centralizing the depth policy here keeps the
+/// adapters from
+/// restating the registry's rule and from deep-copying every tool before
+/// checking it.
+///
+/// ## Memoization
+///
+/// The registry deliberately skips its memoized `sanitize` for these tools
+/// (`tools/registry.rs`), so this function is the whole cost of a relaxed
+/// tool on every request — and it re-walked the declared schema from scratch
+/// each time. It is a pure function of the declared tool: it reads
+/// `tool.strict` and `tool.input_schema` (through
+/// `schema_within_structural_depth_limit`, `sanitize` and
+/// `canonicalize_schema`, all stateless walks over the value) and copies every
+/// other field verbatim. No global, no config, no clock, no request counter
+/// enters it, so the result for a given declared tool is invariant for the
+/// life of the process, and the cache below is sound.
+///
+/// The cache is bucketed by tool name and confirmed by full `Tool` equality,
+/// so it covers every field the result can depend on: two tools that differ
+/// anywhere — schema, description, `strict`, `cache_control`, even two
+/// same-named tools with different schemas — take different entries. The
+/// equality check is exact, so a hit can never return another tool's value.
+/// Nothing request-local is part of the key, so a memo hit and a recomputation
+/// return the identical tool and prompt-prefix determinism is untouched.
+pub(super) fn normalized_explicit_non_strict_tool(
+    tool: &crate::models::Tool,
+) -> Option<crate::models::Tool> {
+    if tool.strict != Some(false) {
+        return None;
+    }
+    let memo = RELAXED_TOOL_MEMO.get_or_init(|| StdMutex::new(RelaxedToolMemo::default()));
+    {
+        let memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = memo.lookup(tool) {
+            record_relaxed_tool_memo_event(tool, true);
+            return hit;
+        }
+    }
+    // Compute outside the lock: one large schema must not serialize every
+    // other request behind it.
+    let normalized = normalize_explicit_non_strict_tool_uncached(tool);
+    {
+        let mut memo = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.insert(tool, normalized.clone());
+    }
+    record_relaxed_tool_memo_event(tool, false);
+    normalized
+}
+
+/// The uncached body of `normalized_explicit_non_strict_tool`.
+fn normalize_explicit_non_strict_tool_uncached(
+    tool: &crate::models::Tool,
+) -> Option<crate::models::Tool> {
+    if !crate::tools::schema_sanitize::schema_within_structural_depth_limit(&tool.input_schema) {
+        return None;
+    }
+    let mut normalized = tool.clone();
+    crate::tools::schema_sanitize::sanitize(&mut normalized.input_schema);
+    crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized.input_schema);
+    Some(normalized)
+}
+
+/// Process-wide memo for `normalized_explicit_non_strict_tool`. See that
+/// function for why a process-wide rather than session-scoped cache is sound
+/// here: the mapping is pure.
+static RELAXED_TOOL_MEMO: OnceLock<StdMutex<RelaxedToolMemo>> = OnceLock::new();
+
+/// Retained-entry bound for `RELAXED_TOOL_MEMO`. The whole built-in plus MCP
+/// tool surface sits far below this; the cap only guards against unbounded
+/// growth from churning dynamic catalogs.
+const RELAXED_TOOL_MEMO_CAPACITY: usize = 512;
+
+/// Name-bucketed store of `(declared tool, normalized tool)` pairs. The bucket
+/// is only a cheap index; the stored declared tool is compared with full
+/// `Tool` equality before a hit is served, so a same-named tool with a
+/// different schema never reads another entry's value.
+#[derive(Default)]
+struct RelaxedToolMemo {
+    buckets: HashMap<String, Vec<(crate::models::Tool, Option<crate::models::Tool>)>>,
+    entries: usize,
+}
+
+impl RelaxedToolMemo {
+    fn lookup(&self, tool: &crate::models::Tool) -> Option<Option<crate::models::Tool>> {
+        self.buckets
+            .get(&tool.name)?
+            .iter()
+            .find_map(|(key, value)| (key == tool).then(|| value.clone()))
+    }
+
+    fn insert(&mut self, tool: &crate::models::Tool, value: Option<crate::models::Tool>) {
+        if self.entries >= RELAXED_TOOL_MEMO_CAPACITY {
+            // Dropping entries only costs a recomputation, never a different
+            // result.
+            self.buckets.clear();
+            self.entries = 0;
+        }
+        let bucket = self.buckets.entry(tool.name.clone()).or_default();
+        if let Some(slot) = bucket.iter_mut().find(|(key, _)| key == tool) {
+            slot.1 = value;
+            return;
+        }
+        bucket.push((tool.clone(), value));
+        self.entries += 1;
+    }
+}
+
+#[cfg(test)]
+static RELAXED_TOOL_MEMO_EVENTS: OnceLock<StdMutex<Vec<(crate::models::Tool, bool)>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn record_relaxed_tool_memo_event(tool: &crate::models::Tool, hit: bool) {
+    let events = RELAXED_TOOL_MEMO_EVENTS.get_or_init(|| StdMutex::new(Vec::new()));
+    let mut events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    events.push((tool.clone(), hit));
+}
+
+#[cfg(not(test))]
+fn record_relaxed_tool_memo_event(_tool: &crate::models::Tool, _hit: bool) {}
+
+/// `(hits, misses)` recorded for exactly this declared tool, compared with
+/// full `Tool` equality so the probe stays immune to concurrent libtest
+/// threads touching other tools.
+#[cfg(test)]
+fn relaxed_tool_memo_hits_and_misses(tool: &crate::models::Tool) -> (usize, usize) {
+    let events = RELAXED_TOOL_MEMO_EVENTS.get_or_init(|| StdMutex::new(Vec::new()));
+    let events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    events.iter().filter(|(recorded, _)| recorded == tool).fold(
+        (0, 0),
+        |(hits, misses), (_, hit)| {
+            if *hit {
+                (hits + 1, misses)
+            } else {
+                (hits, misses + 1)
+            }
+        },
+    )
 }
 
 // === Types ===
@@ -291,6 +508,12 @@ pub struct DeepSeekClient {
     /// resolution as the Codex bearer token.
     pub(super) codex_account_id: Option<String>,
     wire_format: WireFormat,
+    /// Frozen kill switch for the Moonshot relaxed tool lane
+    /// (`moonshot_strict_tool_elimination`): when true, explicit
+    /// `strict: false` tools are sanitized strictly and dropped per-tool
+    /// instead of shipping the relaxed verbatim schema. Route facts travel
+    /// frozen with the client like `route_limits`.
+    moonshot_strict_tool_elimination: bool,
     auth_disabled: bool,
     retry: RetryPolicy,
     /// Auxiliary inspection calls use the normal bounded retry schedule but
@@ -1020,6 +1243,7 @@ impl Clone for DeepSeekClient {
             route_limits: self.route_limits,
             codex_account_id: self.codex_account_id.clone(),
             wire_format: self.wire_format,
+            moonshot_strict_tool_elimination: self.moonshot_strict_tool_elimination,
             auth_disabled: self.auth_disabled,
             retry: self.retry.clone(),
             isolated_request_state: self.isolated_request_state,
@@ -2020,6 +2244,9 @@ impl DeepSeekClient {
             route_limits,
             codex_account_id,
             wire_format,
+            moonshot_strict_tool_elimination: config
+                .moonshot_strict_tool_elimination
+                .unwrap_or(false),
             auth_disabled,
             retry,
             isolated_request_state: false,
@@ -3002,11 +3229,22 @@ impl DeepSeekClient {
         let (request, request_route_limits) =
             self.bind_request_to_protocol(self.prepare_model_bound_request(request))?;
         let mut request = clamp_output_cap(request, request_route_limits);
-        if self.is_local_ds4_model(&request.model)
-            && let Some(tools) = request.tools.as_mut()
-        {
-            for tool in tools {
-                tool.strict = None;
+        if let Some(tools) = request.tools.as_mut() {
+            // Normalize explicit relaxed tools BEFORE the local-DS4 flag
+            // clear: the per-request normalization is keyed on
+            // `tool.strict == Some(false)`, and the DS4 dialect cannot
+            // receive the `strict` key — clearing first used to ship the raw
+            // declared schema on this lane where every other generic lane
+            // ships the normalized one (round-10 review).
+            if self.is_local_ds4_model(&request.model) {
+                for tool in tools.iter_mut() {
+                    if let Some(normalized) = normalized_explicit_non_strict_tool(tool) {
+                        *tool = normalized;
+                    }
+                }
+                for tool in tools.iter_mut() {
+                    tool.strict = None;
+                }
             }
         }
         let requested_effort = request.reasoning_effort.clone();
@@ -3019,11 +3257,12 @@ impl DeepSeekClient {
         match self.wire_format {
             WireFormat::ChatCompletions => {
                 let chat_shape_provider = self.chat_shape_provider(&request.model);
-                let wire = chat::build_chat_wire_body(
+                let wire = chat::build_chat_wire_body_with_policy(
                     &request,
                     chat_shape_provider,
                     &self.base_url,
                     stream,
+                    self.moonshot_strict_tool_elimination,
                 )?;
                 let url = chat_completions_url(
                     self.chat_transport_base_url(),
@@ -4823,6 +5062,26 @@ impl DeepSeekClient {
             ) == format!("{base_url}/chat/completions")
             && self.api_key == api_key
     }
+    /// The blocking path's once-per-request mirror of the streaming
+    /// [`crate::models::StreamEvent::ToolProjectionWarning`]:
+    /// `finish_prepared_stream` prepends the typed event so a transcript can
+    /// render it, but `perform_message` returns a bare `MessageResponse` with
+    /// no event channel, so the same per-tool drop receipt used to vanish
+    /// silently there. The identical bounded message text rides the verbose
+    /// log instead, keyed off the same `omitted_tool_names` seam (round-5
+    /// review C1-F2).
+    fn blocking_tool_projection_warning(prepared: &PreparedOutboundRequest) -> Option<String> {
+        (!prepared.omitted_tool_names.is_empty()).then(|| {
+            crate::core::events::tool_projection_warning_message(
+                &prepared.endpoint.provider_display,
+                &crate::core::events::bounded_tool_projection_warning_names(
+                    &prepared.omitted_tool_names,
+                ),
+                prepared.omitted_tool_names.len(),
+            )
+        })
+    }
+
     async fn perform_message(&self, request: MessageRequest) -> Result<MessageResponse> {
         let _inference = self.acquire_remote_control_inference_permit().await;
         let _permit = self.acquire_provider_request_permit().await;
@@ -4834,6 +5093,9 @@ impl DeepSeekClient {
         let cacheable = self.request_idempotency_header.is_none()
             && crate::llm_response_cache::request_is_cacheable(&request);
         let prepared = self.prepare_outbound_request(request, false)?;
+        if let Some(warning) = Self::blocking_tool_projection_warning(&prepared) {
+            logging::warn(warning);
+        }
         match prepared.dialect {
             WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
             WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
@@ -5918,6 +6180,10 @@ pub(crate) fn chat_messages_for_test(messages: &[crate::models::Message]) -> Vec
 }
 
 pub(crate) use chat::{CacheWarmupKey, PromptInspection};
+// Re-exported for the registry-side pins that drive the full Moonshot wire
+// from an assembled catalog (round-10 review).
+#[cfg(test)]
+pub(crate) use chat::build_chat_wire_body;
 pub(crate) use prepared::{
     CallerStreamMode, EndpointIdentity, PreparedOutboundRequest, RouteShape, WireBodyView,
     WireDialect, canonical_json,
@@ -5941,15 +6207,22 @@ pub(crate) fn build_cache_warmup_request(request: &MessageRequest) -> MessageReq
 pub(crate) use chat::CACHE_WARMUP_MAX_TOKENS;
 pub(crate) use chat::is_reasoning_replay_placeholder;
 
+/// Test-only bridge: the registry catalog oracle re-runs the production
+/// object-root proof on every `strict: false` built-in so a schema drift
+/// fails in CI instead of as a runtime wire drop (see
+/// `tools::registry::tests`).
+#[cfg(test)]
+pub(crate) use chat::moonshot_parameters_prove_object;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::chat::{
         ReasoningDetailsBuffer, build_chat_messages, build_chat_messages_for_request,
         build_chat_messages_for_request_and_provider,
-        build_chat_messages_for_request_and_provider_and_route, count_reasoning_replay_chars,
-        parse_chat_message, parse_sse_chunk, sanitize_thinking_mode_messages, tool_to_chat,
-        tool_to_chat_for_base_url,
+        build_chat_messages_for_request_and_provider_and_route, build_chat_wire_body,
+        count_reasoning_replay_chars, parse_chat_message, parse_sse_chunk,
+        sanitize_thinking_mode_messages, tool_to_chat, tool_to_chat_for_base_url,
     };
     use crate::client::responses::build_responses_body;
     use crate::config::{
@@ -6108,7 +6381,7 @@ mod tests {
             allowed_callers: None,
             defer_loading: Some(false),
             input_examples: None,
-            strict: None,
+            strict: spec.strict(),
             cache_control: None,
         }
     }
@@ -6243,6 +6516,38 @@ mod tests {
             ..Config::default()
         })
         .expect("Moonshot request-boundary client");
+        assert_eq!(client.base_url, route_base_url);
+        client.test_chat_transport_base_url = Some(transport_base_url);
+        client
+    }
+
+    /// Same real construction site as [`moonshot_request_boundary_client`],
+    /// with the `moonshot_strict_tool_elimination` kill switch supplied from
+    /// `Config` so the production hop (`Config` → `from_parts` → the frozen
+    /// client field → `prepare_outbound_request`) is exercised instead of the
+    /// `#[cfg(test)]` `build_chat_wire_body` wrapper, which hardcodes the
+    /// switch OFF.
+    fn moonshot_request_boundary_client_with_elimination(
+        route_base_url: &str,
+        model: &str,
+        transport_base_url: String,
+        moonshot_strict_tool_elimination: Option<bool>,
+    ) -> DeepSeekClient {
+        let mut client = DeepSeekClient::new(&Config {
+            provider: Some("moonshot".to_string()),
+            providers: Some(ProvidersConfig {
+                moonshot: ProviderConfig {
+                    api_key: Some("moonshot-request-boundary-key".to_string()),
+                    base_url: Some(route_base_url.to_string()),
+                    model: Some(model.to_string()),
+                    ..ProviderConfig::default()
+                },
+                ..ProvidersConfig::default()
+            }),
+            moonshot_strict_tool_elimination,
+            ..Config::default()
+        })
+        .expect("Moonshot request-boundary client with the kill switch set");
         assert_eq!(client.base_url, route_base_url);
         client.test_chat_transport_base_url = Some(transport_base_url);
         client
@@ -6967,6 +7272,7 @@ mod tests {
         crate::llm_response_cache::response_cache().put(
             cache_key,
             MessageResponse {
+                malformed_tool_arguments: None,
                 id: "cached-sentinel-must-survive".to_string(),
                 r#type: "message".to_string(),
                 role: "assistant".to_string(),
@@ -7601,7 +7907,12 @@ mod tests {
         }
 
         for (requested, expected) in [
-            ("off", Some(json!({"type": "enabled", "effort": "low"}))),
+            // Membership K3 honours an explicit off as GENUINELY disabled
+            // thinking: the vendor routes a disabled-thinking K3 request to
+            // K2.8 Preview without thinking. Only the K3.1 family rejects
+            // disabled thinking (HTTP 400) and keeps the defensive
+            // enabled/low mapping.
+            ("off", Some(json!({"type": "disabled"}))),
             ("max", Some(json!({"type": "enabled", "effort": "max"}))),
         ] {
             let membership = capture_moonshot_chat_request(
@@ -7707,8 +8018,8 @@ mod tests {
         .await;
         assert_eq!(
             body["thinking"],
-            json!({"type": "enabled", "effort": "low"}),
-            "raw Off must still normalize to K3's always-thinking low tier: {body}"
+            json!({"type": "disabled"}),
+            "raw Off must disable thinking on membership K3: {body}"
         );
         let assistant = body["messages"]
             .as_array()
@@ -7718,15 +8029,159 @@ mod tests {
                     .find(|message| message["role"] == "assistant")
             })
             .expect("captured assistant tool-call history");
-        assert_eq!(
-            assistant["reasoning_content"],
-            json!("Inspect the saved tool state"),
-            "exact membership K3 must replay reasoning even for a stale raw Off caller: {body}"
+        assert!(
+            assistant.get("reasoning_content").is_none(),
+            "a disabled-thinking membership K3 request must not replay reasoning: {body}"
         );
         assert!(assistant["tool_calls"].is_array(), "{assistant}");
     }
 
-    async fn assert_kimi_code_apply_patch_schema_is_mfjs_compatible(streaming: bool) {
+    #[tokio::test]
+    async fn legacy_off_replays_reasoning_with_effective_enabled_thinking() {
+        // The DIRECT fixed-thinking legacy ids have no off form: the route
+        // shaper sends `thinking: enabled` and replay follows that effective
+        // state. The membership highspeed id is not one of them — the Kimi
+        // Code table serves its disabled-thinking requests without thinking —
+        // so it sits in the disableable loop below (round-9 review P2-5).
+        for (base_url, model) in [
+            (
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+            ),
+            (
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+            ),
+        ] {
+            for streaming in [false, true] {
+                let mut request = k3_request_fixture(model, Some("off"), streaming);
+                request.messages = vec![
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![
+                            ContentBlock::Thinking {
+                                thinking: "Inspect the saved tool state".to_string(),
+                                signature: None,
+                                state: None,
+                                redacted_data: None,
+                                reasoning_details: None,
+                            },
+                            ContentBlock::ToolUse {
+                                id: "call-k3-replay".to_string(),
+                                name: "read_file".to_string(),
+                                input: json!({"path": "src/lib.rs"}),
+                                caller: None,
+                                thought_signature: None,
+                            },
+                        ],
+                    },
+                    Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::ToolResult {
+                            tool_use_id: "call-k3-replay".to_string(),
+                            content: "file contents".to_string(),
+                            is_error: None,
+                            content_blocks: None,
+                        }],
+                    },
+                ];
+
+                let body = capture_moonshot_chat_request_body(base_url, model, request).await;
+                assert_eq!(body["thinking"]["type"], json!("enabled"), "{model}");
+                let assistant = body["messages"]
+                    .as_array()
+                    .and_then(|messages| {
+                        messages
+                            .iter()
+                            .find(|message| message["role"] == "assistant")
+                    })
+                    .expect("assistant tool history");
+                assert_eq!(
+                    assistant["reasoning_content"],
+                    json!("Inspect the saved tool state"),
+                    "streaming={streaming} {base_url} {model}: effective enabled must preserve the original trace"
+                );
+            }
+        }
+
+        // The disableable legacy ids (direct kimi-k2.6; membership
+        // kimi-for-coding = K2.8 Preview and kimi-for-coding-highspeed = K2.7
+        // Code Highspeed) genuinely turn thinking off for an explicit off
+        // (review 4689524097; round-9 review P2-5 for the highspeed id), so
+        // the wire says `disabled` and the disabled-thinking replay gate
+        // strips the trace.
+        for (base_url, model) in [
+            (
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+            ),
+            (
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                crate::config::DEFAULT_KIMI_CODE_MODEL,
+            ),
+            (
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+            ),
+        ] {
+            for streaming in [false, true] {
+                let mut request = k3_request_fixture(model, Some("off"), streaming);
+                request.messages = vec![
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![
+                            ContentBlock::Thinking {
+                                thinking: "Inspect the saved tool state".to_string(),
+                                signature: None,
+                                state: None,
+                                redacted_data: None,
+                                reasoning_details: None,
+                            },
+                            ContentBlock::ToolUse {
+                                id: "call-k3-replay".to_string(),
+                                name: "read_file".to_string(),
+                                input: json!({"path": "src/lib.rs"}),
+                                caller: None,
+                                thought_signature: None,
+                            },
+                        ],
+                    },
+                    Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::ToolResult {
+                            tool_use_id: "call-k3-replay".to_string(),
+                            content: "file contents".to_string(),
+                            is_error: None,
+                            content_blocks: None,
+                        }],
+                    },
+                ];
+
+                let body = capture_moonshot_chat_request_body(base_url, model, request).await;
+                assert_eq!(
+                    body["thinking"]["type"],
+                    json!("disabled"),
+                    "streaming={streaming} {base_url} {model}: an explicit off must disable thinking"
+                );
+                let assistant = body["messages"]
+                    .as_array()
+                    .and_then(|messages| {
+                        messages
+                            .iter()
+                            .find(|message| message["role"] == "assistant")
+                    })
+                    .expect("assistant tool history");
+                assert!(
+                    assistant
+                        .get("reasoning_content")
+                        .is_none_or(Value::is_null),
+                    "streaming={streaming} {base_url} {model}: disabled thinking must not replay the trace"
+                );
+            }
+        }
+    }
+
+    async fn assert_kimi_code_apply_patch_schema_preserves_explicit_non_strict(streaming: bool) {
         let mut request =
             k3_request_fixture(crate::config::KIMI_CODE_K3_MODEL, Some("low"), streaming);
         request.tools = Some(vec![apply_patch_request_tool()]);
@@ -7738,21 +8193,10 @@ mod tests {
         )
         .await;
         let function = &body["tools"][0]["function"];
-        let parameters = &function["parameters"];
-        assert_eq!(parameters["type"], "object", "{parameters}");
-        assert!(parameters.get("oneOf").is_none(), "{parameters}");
-        assert!(parameters.get("anyOf").is_none(), "{parameters}");
-        assert!(parameters.get("allOf").is_none(), "{parameters}");
-        assert_eq!(parameters["properties"]["patch"]["type"], "string");
-        assert_eq!(parameters["properties"]["replace"]["type"], "array");
-        assert_eq!(parameters["properties"]["changes"]["type"], "array");
-        assert!(
-            function["description"]
-                .as_str()
-                .is_some_and(|description| description
-                    .contains("Exactly one of these parameter groups must be provided")),
-            "the relaxed wire schema must preserve the runtime constraint in its description: {function}"
-        );
+        let spec = ApplyPatchTool;
+        assert_eq!(function["strict"], json!(false));
+        assert_eq!(function["parameters"], spec.input_schema());
+        assert_eq!(function["description"], json!(spec.description()));
     }
 
     // Per-tool degradation regression: the old behavior failed the whole
@@ -7791,6 +8235,655 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn direct_moonshot_pattern_and_format_strict_true_never_reach_the_wire() {
+        for streaming in [false, true] {
+            let mut request = k3_request_fixture(
+                crate::config::MOONSHOT_KIMI_K3_MODEL,
+                Some("low"),
+                streaming,
+            );
+            let mut tool = test_tool("private_pattern_format_tool");
+            tool.strict = Some(true);
+            tool.input_schema = json!({
+                "type": "object",
+                "properties": {
+                    "private-field-9902": {
+                        "type": "string",
+                        "pattern": "^private-regex-9903$",
+                        "format": "private-format-9904"
+                    }
+                }
+            });
+            request.tools = Some(vec![tool]);
+
+            let body = capture_moonshot_chat_request_body(
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                crate::config::MOONSHOT_KIMI_K3_MODEL,
+                request,
+            )
+            .await;
+            assert!(body.get("tools").is_none(), "streaming={streaming}: {body}");
+            let wire = body.to_string();
+            assert!(!wire.contains("private-regex-9903"));
+            assert!(!wire.contains("private-format-9904"));
+        }
+    }
+
+    /// The relaxed-tool normalizer must not re-walk the declared schema on
+    /// every request: a repeated call with the same declared tool has to hit
+    /// the memo, and a tool that differs anywhere has to miss it. The probe is
+    /// keyed on the serialized tool, so unrelated concurrent tests cannot
+    /// perturb these counts.
+    #[test]
+    fn relaxed_tool_normalization_is_memoized_per_declared_tool() {
+        let mut tool = test_tool("relaxed_memo_probe");
+        tool.strict = Some(false);
+        tool.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "target": {"type": "string"}
+            },
+            "required": ["target", "query"]
+        });
+        // The fixture must actually normalize, or a memo of no-ops proves
+        // nothing.
+        let mut expected_schema = tool.input_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut expected_schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut expected_schema);
+        assert_ne!(expected_schema, tool.input_schema);
+
+        let before = super::relaxed_tool_memo_hits_and_misses(&tool);
+        let first = super::normalized_explicit_non_strict_tool(&tool);
+        let after_first = super::relaxed_tool_memo_hits_and_misses(&tool);
+        assert_eq!(after_first.1 - before.1, 1, "the first call must compute");
+        assert_eq!(after_first.0 - before.0, 0, "and cannot hit");
+
+        let second = super::normalized_explicit_non_strict_tool(&tool);
+        let after_second = super::relaxed_tool_memo_hits_and_misses(&tool);
+        assert_eq!(
+            after_second.1 - after_first.1,
+            0,
+            "an identical declared tool must not re-run the normalizer"
+        );
+        assert_eq!(after_second.0 - after_first.0, 1, "it must hit the memo");
+
+        // A memo hit must be indistinguishable from a recomputation.
+        let uncached = super::normalize_explicit_non_strict_tool_uncached(&tool);
+        assert_eq!(first, uncached);
+        assert_eq!(second, uncached);
+        let normalized = first.expect("an in-limit relaxed tool normalizes");
+        assert_eq!(normalized.input_schema, expected_schema);
+
+        // A different schema takes a different entry: it must miss, and it
+        // must produce its own normalized schema rather than the first one.
+        let mut other = tool.clone();
+        other.input_schema = json!({
+            "type": "object",
+            "properties": {"flag": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}},
+            "required": ["flag"]
+        });
+        let other_before = super::relaxed_tool_memo_hits_and_misses(&other);
+        let other_out = super::normalized_explicit_non_strict_tool(&other)
+            .expect("the second fixture normalizes too");
+        let other_after = super::relaxed_tool_memo_hits_and_misses(&other);
+        assert_eq!(other_after.1 - other_before.1, 1);
+        assert_eq!(other_after.0 - other_before.0, 0);
+        assert_ne!(other_out.input_schema, normalized.input_schema);
+        assert_eq!(
+            other_out,
+            super::normalize_explicit_non_strict_tool_uncached(&other)
+                .expect("uncached second fixture")
+        );
+
+        // So must a tool that differs only outside the schema: the key covers
+        // every field the result copies verbatim.
+        let mut renamed = tool.clone();
+        renamed.description = "a different description".to_string();
+        let renamed_before = super::relaxed_tool_memo_hits_and_misses(&renamed);
+        let renamed_out = super::normalized_explicit_non_strict_tool(&renamed)
+            .expect("the renamed fixture normalizes");
+        let renamed_after = super::relaxed_tool_memo_hits_and_misses(&renamed);
+        assert_eq!(renamed_after.1 - renamed_before.1, 1);
+        assert_eq!(renamed_out.description, "a different description");
+
+        // A tool that is not explicitly non-strict never reaches the memo.
+        let mut strict_tool = tool.clone();
+        strict_tool.strict = Some(true);
+        assert!(super::normalized_explicit_non_strict_tool(&strict_tool).is_none());
+    }
+
+    #[test]
+    fn apply_patch_strict_false_survives_registry_engine_and_chat_wire() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let mut registry =
+            crate::tools::ToolRegistry::new(ToolContext::new(workspace.path().to_path_buf()));
+        registry.register(std::sync::Arc::new(ApplyPatchTool));
+        let catalog = registry.to_api_tools();
+        let apply_patch = catalog
+            .iter()
+            .find(|tool| tool.name == "apply_patch")
+            .expect("apply_patch registry entry");
+        assert_eq!(apply_patch.strict, Some(false));
+        let original_schema = apply_patch.input_schema.clone();
+        let original_description = apply_patch.description.clone();
+
+        let active = crate::core::engine::tool_catalog::active_tools_for_request(
+            &catalog,
+            &std::collections::HashSet::from(["apply_patch".to_string()]),
+            true,
+            crate::config::ToolSchemaPolicy::Auto,
+        )
+        .expect("active apply_patch");
+        let request = MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "patch".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let wire = build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("strict:false registry-to-wire projection");
+        let function = &wire.body["tools"][0]["function"];
+        assert_eq!(function["strict"], json!(false));
+        assert_eq!(function["parameters"], original_schema);
+        assert_eq!(function["description"], json!(original_description));
+
+        let other = build_chat_wire_body(
+            &request,
+            ApiProvider::Openai,
+            "https://api.openai.com/v1",
+            false,
+        )
+        .expect("non-Moonshot Chat projection");
+        assert!(other.body["tools"][0]["function"].get("strict").is_none());
+        let mut normalized_schema = original_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut normalized_schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized_schema);
+        assert_eq!(
+            other.body["tools"][0]["function"]["parameters"],
+            normalized_schema
+        );
+        // No `assert_ne!` against `original_schema` here on purpose:
+        // `apply_patch` declares `strict: Some(false)`, the registry skips
+        // `sanitize` for relaxed tools, and `sanitize` + `canonicalize_schema`
+        // are a no-op on this particular schema — so the declared schema and
+        // the normalized schema are byte-identical and a difference assertion
+        // would be unsatisfiable. The equality above is the contract; the
+        // second fixture below supplies the regression teeth.
+
+        let deepseek = build_chat_wire_body(
+            &request,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            false,
+        )
+        .expect("DeepSeek Chat projection");
+        assert!(
+            deepseek.body["tools"][0]["function"]
+                .get("strict")
+                .is_none()
+        );
+        assert_eq!(
+            deepseek.body["tools"][0]["function"]["parameters"],
+            normalized_schema
+        );
+        let mut strict_tool = request.tools.as_ref().unwrap()[0].clone();
+        strict_tool.strict = Some(true);
+        let mut strict_request = request.clone();
+        strict_request.tools = Some(vec![strict_tool]);
+        let deepseek = build_chat_wire_body(
+            &strict_request,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            false,
+        )
+        .expect("DeepSeek strict:true projection");
+        assert_eq!(deepseek.body["tools"][0]["function"]["strict"], json!(true));
+
+        // Second fixture, with teeth: a relaxed tool whose schema normalization
+        // is NOT a no-op (an `anyOf` null-union collapses and `required` is
+        // re-sorted). The generic Chat lane must ship exactly
+        // `normalized_explicit_non_strict_tool(declared_schema)` and never the
+        // declared schema, so a regression that skips per-request
+        // normalization turns this red even though the `apply_patch` fixture
+        // above cannot detect it.
+        let declared_schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "target": {"type": "string"}
+            },
+            "required": ["target", "query"]
+        });
+        let mut normalized_declared_schema = declared_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut normalized_declared_schema);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized_declared_schema);
+        assert_ne!(
+            normalized_declared_schema, declared_schema,
+            "the fixture must actually exercise normalization, or it proves nothing"
+        );
+        let mut normalization_fixture = test_tool("normalization_is_not_a_no_op");
+        normalization_fixture.strict = Some(false);
+        normalization_fixture.input_schema = declared_schema.clone();
+        let mut normalization_request = request.clone();
+        normalization_request.tools = Some(vec![normalization_fixture]);
+        let other = build_chat_wire_body(
+            &normalization_request,
+            ApiProvider::Openai,
+            "https://api.openai.com/v1",
+            false,
+        )
+        .expect("non-Moonshot Chat projection for the normalizing fixture");
+        let function = &other.body["tools"][0]["function"];
+        assert!(
+            function.get("strict").is_none(),
+            "the generic Chat lane never sends the strict key: {function}"
+        );
+        assert_eq!(function["parameters"], normalized_declared_schema);
+        assert_ne!(
+            function["parameters"], declared_schema,
+            "the generic Chat lane must ship the normalized schema, not the declared one"
+        );
+    }
+
+    // Round-9 review: `strict: false` is a provider-independent opt-out from
+    // strict schema handling, not a Moonshot-only marker. Under
+    // `strict_tool_mode` a strict-ELIGIBLE relaxed tool (bounds and a nested
+    // union both pass the strict gate) must stay out of the strict pass on
+    // every lane: the engine keeps its schema verbatim behind the flag, the
+    // Moonshot lane transmits the flag, and every other Chat lane strips it
+    // and never sends `strict: true` for it — while an undeclared tool on
+    // the same request still goes strict.
+    #[test]
+    fn strict_false_opts_out_of_strict_mode_on_every_provider() {
+        let relaxed_schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 64},
+                "target": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+            },
+            "required": ["query"]
+        });
+        let plain_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        let mut relaxed = test_tool("relaxed_strict_eligible");
+        relaxed.strict = Some(false);
+        relaxed.input_schema = relaxed_schema.clone();
+        let mut plain = test_tool("plain_strict_eligible");
+        plain.input_schema = plain_schema.clone();
+        let catalog = vec![relaxed, plain];
+        let active = crate::core::engine::tool_catalog::active_tools_for_request(
+            &catalog,
+            &std::collections::HashSet::from([
+                "relaxed_strict_eligible".to_string(),
+                "plain_strict_eligible".to_string(),
+            ]),
+            true,
+            crate::config::ToolSchemaPolicy::Auto,
+        )
+        .expect("a non-empty catalog yields a request tool list");
+        let relaxed = active
+            .iter()
+            .find(|tool| tool.name == "relaxed_strict_eligible")
+            .expect("the relaxed tool stays on the request");
+        let plain = active
+            .iter()
+            .find(|tool| tool.name == "plain_strict_eligible")
+            .expect("the plain tool stays on the request");
+        // The engine stage is provider-agnostic.
+        assert_eq!(plain.strict, Some(true));
+        assert_eq!(plain.input_schema["additionalProperties"], json!(false));
+        assert_eq!(relaxed.strict, Some(false));
+        assert_eq!(relaxed.input_schema, relaxed_schema);
+
+        let request = MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K3_MODEL.to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "search".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let mut normalized = relaxed_schema.clone();
+        crate::tools::schema_sanitize::sanitize(&mut normalized);
+        crate::tools::schema_canonicalize::canonicalize_schema(&mut normalized);
+        let wire_function = |body: &Value, name: &str| {
+            body["tools"]
+                .as_array()
+                .and_then(|tools| {
+                    tools
+                        .iter()
+                        .find(|tool| tool["function"]["name"] == json!(name))
+                })
+                .map(|tool| tool["function"].clone())
+                .unwrap_or_else(|| panic!("{name} must be on the wire: {body}"))
+        };
+        for (provider, base_url, label) in [
+            (ApiProvider::Openai, "https://api.openai.com/v1", "OpenAI"),
+            (
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                "DeepSeek beta",
+            ),
+        ] {
+            let wire = build_chat_wire_body(&request, provider, base_url, false)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let relaxed = wire_function(&wire.body, "relaxed_strict_eligible");
+            assert!(relaxed.get("strict").is_none(), "{label}: {relaxed}");
+            assert_eq!(
+                relaxed["parameters"], normalized,
+                "{label}: the bounds survive"
+            );
+            let plain = wire_function(&wire.body, "plain_strict_eligible");
+            assert_eq!(plain["strict"], json!(true), "{label}");
+            assert_eq!(
+                plain["parameters"]["additionalProperties"],
+                json!(false),
+                "{label}"
+            );
+        }
+        let moonshot = build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("Moonshot relaxed-lane projection");
+        let relaxed = wire_function(&moonshot.body, "relaxed_strict_eligible");
+        assert_eq!(relaxed["strict"], json!(false));
+        assert_eq!(relaxed["parameters"], relaxed_schema);
+        let plain = wire_function(&moonshot.body, "plain_strict_eligible");
+        assert_eq!(plain["strict"], json!(true));
+    }
+
+    #[test]
+    fn relaxed_schema_policy_preserves_registry_catalog_on_moonshot_chat_wire() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let registry = ToolRegistryBuilder::new()
+            .with_dynamic_tools(&[
+                DynamicToolSpec {
+                    namespace: Some("capture".to_string()),
+                    name: "complex_lookup".to_string(),
+                    description: "Look up either kind of record".to_string(),
+                    input_schema: json!({
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": {"type": "string"},
+                                    "outline": {"type": "string"}
+                                },
+                                "required": ["kind", "outline"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": {"type": "string"},
+                                    "content": {"type": "string"}
+                                },
+                                "required": ["kind", "content"],
+                                "additionalProperties": false
+                            }
+                        ],
+                        "dependentSchemas": {"kind": {"required": ["outline"]}},
+                        "default": {"kind": "outline"}
+                    }),
+                    defer_loading: false,
+                },
+                DynamicToolSpec {
+                    namespace: Some("capture".to_string()),
+                    name: "simple_lookup".to_string(),
+                    description: "Look up a record by query".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }),
+                    defer_loading: false,
+                },
+            ])
+            .build(ToolContext::new(workspace.path().to_path_buf()));
+        let mut catalog = registry.to_api_tools();
+        crate::core::engine::tool_catalog::ensure_advanced_tooling(
+            &mut catalog,
+            crate::tui::app::AppMode::Agent,
+            &std::collections::HashSet::new(),
+        );
+        catalog.retain(|tool| {
+            matches!(
+                tool.name.as_str(),
+                "complex_lookup" | "simple_lookup" | "tool_search"
+            )
+        });
+        assert_eq!(catalog.len(), 3, "unexpected registry names: {catalog:?}");
+        catalog
+            .iter_mut()
+            .find(|tool| tool.name == "simple_lookup")
+            .expect("simple registry tool")
+            .strict = Some(true);
+        let active_names = catalog
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<std::collections::HashSet<_>>();
+
+        let selected = crate::core::engine::tool_catalog::active_tools_for_request(
+            &catalog,
+            &active_names,
+            true,
+            crate::config::ToolSchemaPolicy::Relaxed,
+        )
+        .expect("active registry catalog");
+        assert_eq!(selected.len(), catalog.len());
+        for tool in &selected {
+            let original = catalog
+                .iter()
+                .find(|candidate| candidate.name == tool.name)
+                .expect("original catalog tool");
+            assert_eq!(tool.strict, Some(false));
+            assert_eq!(tool.input_schema, original.input_schema);
+        }
+
+        let mut request = k3_request_fixture(crate::config::MOONSHOT_KIMI_K3_MODEL, None, false);
+        request.tools = Some(selected);
+        let wire = build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("relaxed Moonshot Chat projection");
+        assert!(wire.omitted_tool_names.is_empty());
+        assert_eq!(wire.body["tools"].as_array().map(Vec::len), Some(3));
+        for original in &catalog {
+            let function = captured_function(&wire.body, &original.name);
+            assert_eq!(function["strict"], json!(false));
+            assert_eq!(function["parameters"], original.input_schema);
+        }
+    }
+
+    #[test]
+    fn moonshot_strict_false_enforces_full_relaxed_resource_budgets() {
+        let schemas = [
+            json!({
+                "anyOf": (0..501)
+                    .map(|_| json!({"type": "object", "properties": {}}))
+                    .collect::<Vec<_>>()
+            }),
+            json!({
+                "type": "object",
+                "properties": (0..3001)
+                    .map(|index| (format!("property_{index}"), json!({"type": "string"})))
+                    .collect::<serde_json::Map<_, _>>()
+            }),
+        ];
+        for input_schema in schemas {
+            let mut tool = test_tool("over_relaxed_budget");
+            tool.strict = Some(false);
+            tool.input_schema = input_schema;
+            let mut request =
+                k3_request_fixture(crate::config::MOONSHOT_KIMI_K3_MODEL, None, false);
+            request.tools = Some(vec![tool]);
+            let wire = build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                false,
+            )
+            .expect("over-budget tools are dropped locally");
+            assert_eq!(wire.omitted_tool_names, ["over_relaxed_budget"]);
+            assert!(wire.body.get("tools").is_none(), "{}", wire.body);
+        }
+    }
+
+    /// End-to-end wiring for the `moonshot_strict_tool_elimination` kill
+    /// switch. Every other chat-wire test goes through the `#[cfg(test)]`
+    /// `build_chat_wire_body` wrapper, which hardcodes the switch OFF, so
+    /// neither production hop (`Config` → frozen client field, and the frozen
+    /// field → `build_chat_wire_body_with_policy`) had any coverage: severing
+    /// both left every suite green. This drives the real chain —
+    /// `DeepSeekClient::new` + `prepare_outbound_request`, the seam
+    /// production dispatch uses — so a dead switch turns it red.
+    #[test]
+    fn moonshot_strict_tool_elimination_is_wired_through_the_production_client() {
+        let route_base_url = crate::config::DEFAULT_MOONSHOT_BASE_URL;
+        let model = crate::config::MOONSHOT_KIMI_K3_MODEL;
+
+        // Survives the strict projection, but only after it rewrites the
+        // schema — so the two lanes are distinguishable on the wire.
+        let survivor_schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "const": "fast", "title": "Mode"},
+                "query": {"type": "string"}
+            },
+            "required": ["mode"]
+        });
+        // Legal on the relaxed lane, unrepresentable in the strict
+        // intersection: must drop per-tool under the kill switch.
+        let doomed_schema = json!({
+            "type": "object",
+            "properties": {
+                "patch": {"type": "string"},
+                "replace": {"type": "string"}
+            },
+            "oneOf": [
+                {"required": ["patch"]},
+                {"required": ["replace"]}
+            ]
+        });
+        let mut strict_projection = survivor_schema.clone();
+        crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_projection)
+            .expect("the survivor must survive the strict projection");
+        assert_ne!(
+            strict_projection, survivor_schema,
+            "the survivor fixture must distinguish the strict projection from the relaxed lane"
+        );
+
+        let build_request = || {
+            let mut request = k3_request_fixture(model, None, false);
+            let mut survivor = test_tool("relaxed_survivor");
+            survivor.strict = Some(false);
+            survivor.input_schema = survivor_schema.clone();
+            let mut doomed = test_tool("relaxed_doomed");
+            doomed.strict = Some(false);
+            doomed.input_schema = doomed_schema.clone();
+            request.tools = Some(vec![survivor, doomed]);
+            request
+        };
+
+        // Switch off (the default): both relaxed tools ship verbatim.
+        let relaxed_client = moonshot_request_boundary_client_with_elimination(
+            route_base_url,
+            model,
+            "http://127.0.0.1:9".to_string(),
+            None,
+        );
+        let prepared = relaxed_client
+            .prepare_outbound_request(build_request(), false)
+            .expect("the relaxed lane prepares");
+        assert!(
+            prepared.omitted_tool_names.is_empty(),
+            "nothing drops with the switch off: {:?}",
+            prepared.omitted_tool_names
+        );
+        let survivor = captured_function(&prepared.body, "relaxed_survivor");
+        assert_eq!(survivor["strict"], json!(false));
+        assert_eq!(survivor["parameters"], survivor_schema);
+        let doomed = captured_function(&prepared.body, "relaxed_doomed");
+        assert_eq!(doomed["strict"], json!(false));
+        assert_eq!(doomed["parameters"], doomed_schema);
+
+        // Switch on: the relaxed lane is gone for both tools.
+        let strict_client = moonshot_request_boundary_client_with_elimination(
+            route_base_url,
+            model,
+            "http://127.0.0.1:9".to_string(),
+            Some(true),
+        );
+        let prepared = strict_client
+            .prepare_outbound_request(build_request(), false)
+            .expect("the kill-switch lane prepares");
+        assert_eq!(
+            prepared.omitted_tool_names,
+            vec!["relaxed_doomed".to_string()],
+            "a tool the strict projection cannot represent drops per-tool"
+        );
+        let survivor = captured_function(&prepared.body, "relaxed_survivor");
+        assert_eq!(
+            survivor["parameters"], strict_projection,
+            "the survivor must ship through the strict projection, not the relaxed lane"
+        );
+        assert_ne!(survivor["parameters"], survivor_schema);
+        assert!(
+            !prepared.body.to_string().contains("\"oneOf\""),
+            "the dropped tool's root union must not reach the wire: {}",
+            prepared.body
+        );
+        let warning = DeepSeekClient::blocking_tool_projection_warning(&prepared)
+            .expect("the drop rides the standard omitted-tool receipt");
+        assert!(
+            warning.contains("relaxed_doomed"),
+            "the receipt names the dropped tool: {warning}"
+        );
+    }
+
     async fn assert_kimi_code_untyped_default_drops_only_that_tool(streaming: bool) {
         let mut request =
             k3_request_fixture(crate::config::KIMI_CODE_K3_MODEL, Some("low"), streaming);
@@ -7826,14 +8919,25 @@ mod tests {
     async fn assert_kimi_code_streams_mfjs_safe_deferred_dynamic_tool() {
         let tool = deferred_dynamic_request_tool();
         assert_eq!(tool.defer_loading, Some(true));
-        assert_eq!(
-            tool.input_schema["properties"]["query"]["nullable"], true,
-            "ToolRegistry must exercise the provider-neutral nullable collapse"
+        // Runtime dynamic tools declare the relaxed lane (`strict:
+        // Some(false)`), so the registry deliberately SKIPS `sanitize` for
+        // them and they ship verbatim — the same escape MCP adapters get.
+        // The declared null union therefore reaches the wire uncollapsed; what
+        // contains it is the relaxed lane's own budget, object-root and keyword
+        // gates, not the registry sanitizer.
+        assert!(
+            tool.input_schema["properties"]["query"]
+                .get("nullable")
+                .is_none(),
+            "a relaxed dynamic tool must not be rewritten by the registry sanitizer: {}",
+            tool.input_schema
         );
         assert!(
             tool.input_schema["properties"]["query"]
                 .get("anyOf")
-                .is_none()
+                .is_some(),
+            "the declared null union must survive verbatim: {}",
+            tool.input_schema
         );
         assert_eq!(tool.input_schema["properties"]["mode"]["const"], "fast");
 
@@ -7851,9 +8955,14 @@ mod tests {
             "this must exercise the SSE path: {body}"
         );
         let parameters = &captured_function(&body, "deferred_lookup")["parameters"];
-        assert_eq!(parameters["properties"]["mode"]["enum"], json!(["fast"]));
+        // The relaxed lane preserves the declared schema exactly: no
+        // `const` -> `enum` rewrite and no nullable collapse. `const` is in the
+        // reviewed keyword set the relaxed gate admits, so it rides the wire as
+        // declared — which is also why the strict MFJS whitelist validation
+        // that used to close this helper no longer applies to this tool.
+        assert_eq!(parameters["properties"]["mode"]["const"], "fast");
         assert!(
-            parameters["properties"]["mode"].get("const").is_none(),
+            parameters["properties"]["mode"].get("enum").is_none(),
             "{parameters}"
         );
         assert_eq!(
@@ -7864,7 +8973,6 @@ mod tests {
             parameters["properties"]["query"].get("nullable").is_none(),
             "{parameters}"
         );
-        crate::tools::schema_sanitize::validate_mfjs_parameters(parameters).unwrap();
     }
 
     async fn assert_kimi_code_captures_exact_general_child_catalog() {
@@ -7888,14 +8996,14 @@ mod tests {
             .collect();
         assert_eq!(source_names, expected_names);
 
-        // Name the offending first-party tool in test-only diagnostics while
-        // production errors remain fixed and non-secret.
-        for tool in &tools {
-            let mut parameters = tool.input_schema.clone();
-            crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut parameters)
-                .unwrap_or_else(|error| panic!("General child tool {}: {error}", tool.name));
-        }
-
+        assert_eq!(
+            tools
+                .iter()
+                .find(|tool| tool.name == "agent")
+                .and_then(|tool| tool.strict),
+            Some(false),
+            "the general child's AgentTool opt-out must survive its registry"
+        );
         let mut request = k3_request_fixture(crate::config::KIMI_CODE_K3_MODEL, Some("low"), false);
         request.tools = Some(tools);
         let body = capture_moonshot_chat_request_body(
@@ -7906,8 +9014,28 @@ mod tests {
         .await;
 
         let captured = body["tools"].as_array().expect("captured tool catalog");
-        assert_eq!(captured.len(), source_len);
-        for required in &source_names {
+        // tool_search is the always-active discovery path for deferred
+        // native/MCP/skill capabilities; its bounded schema sits outside the
+        // MFJS strict whitelist, so the synthetic definition opts into the
+        // explicit strict:false relaxed lane and must reach the wire
+        // (review 4689524086).
+        assert_eq!(
+            captured.len(),
+            source_len,
+            "tool_search rides the relaxed lane; every catalog tool reaches the wire"
+        );
+        let tool_search = captured_function(&body, "tool_search");
+        assert_eq!(tool_search["strict"], json!(false));
+        assert_eq!(
+            tool_search["parameters"]["properties"]["max_results"]["minimum"],
+            json!(1),
+            "the bounded schema is preserved verbatim on the relaxed lane"
+        );
+        assert_eq!(
+            tool_search["parameters"]["properties"]["max_results"]["maximum"],
+            json!(8)
+        );
+        for required in source_names.iter() {
             assert!(
                 captured_function(&body, required).is_object(),
                 "{required} must reach the Kimi Code wire"
@@ -7924,7 +9052,10 @@ mod tests {
                 .all(|tool| tool["function"]["name"] != "update_goal")
         );
 
-        for tool in captured {
+        for tool in captured
+            .iter()
+            .filter(|tool| tool["function"]["strict"] != false)
+        {
             let parameters = &tool["function"]["parameters"];
             for unsupported in ["const", "nullable", "oneOf", "allOf"] {
                 assert!(
@@ -8023,8 +9154,8 @@ mod tests {
         );
         assert_ne!(
             platform["model"],
-            json!(crate::config::DEFAULT_MOONSHOT_MODEL),
-            "an explicit selection is never replaced by the provider default: {platform}"
+            json!(crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL),
+            "an explicit selection is never replaced by the legacy K2.7 id: {platform}"
         );
         assert_ne!(
             platform["model"],
@@ -8053,7 +9184,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_message_scenario_2() {
-        // Scenario consolidation of: create_message_routes_only_strict_deepseek_tools_to_beta, create_message_stream_routes_only_strict_deepseek_tools_to_beta, create_message_request_replays_kimi_code_history_for_raw_off, create_message_stream_replays_kimi_code_history_for_raw_off, create_message_request_sends_mfjs_compatible_apply_patch_schema, create_message_stream_sends_mfjs_compatible_apply_patch_schema, create_message_request_drops_invalid_kimi_root_ref_tool, create_message_stream_drops_invalid_kimi_root_ref_tool
+        // Scenario consolidation of: create_message_routes_only_strict_deepseek_tools_to_beta, create_message_stream_routes_only_strict_deepseek_tools_to_beta, create_message_request_replays_kimi_code_history_for_raw_off, create_message_stream_replays_kimi_code_history_for_raw_off, create_message_request_preserves_explicit_non_strict_apply_patch_schema, create_message_stream_preserves_explicit_non_strict_apply_patch_schema, create_message_request_drops_invalid_kimi_root_ref_tool, create_message_stream_drops_invalid_kimi_root_ref_tool
         // from create_message_routes_only_strict_deepseek_tools_to_beta
         {
             assert_deepseek_strict_request_route_boundary(false).await;
@@ -8070,13 +9201,13 @@ mod tests {
         {
             assert_kimi_code_raw_off_replays_tool_history(true).await;
         }
-        // from create_message_request_sends_mfjs_compatible_apply_patch_schema
+        // from create_message_request_preserves_explicit_non_strict_apply_patch_schema
         {
-            assert_kimi_code_apply_patch_schema_is_mfjs_compatible(false).await;
+            assert_kimi_code_apply_patch_schema_preserves_explicit_non_strict(false).await;
         }
-        // from create_message_stream_sends_mfjs_compatible_apply_patch_schema
+        // from create_message_stream_preserves_explicit_non_strict_apply_patch_schema
         {
-            assert_kimi_code_apply_patch_schema_is_mfjs_compatible(true).await;
+            assert_kimi_code_apply_patch_schema_preserves_explicit_non_strict(true).await;
         }
         // from create_message_request_drops_invalid_kimi_root_ref_tool
         {
@@ -8090,7 +9221,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_message_scenario_3() {
-        // Scenario consolidation of: create_message_request_drops_untyped_kimi_default_tool, create_message_stream_drops_untyped_kimi_default_tool, create_message_stream_sends_mfjs_safe_deferred_dynamic_tool, create_message_captures_exact_mfjs_safe_general_child_catalog
+        // Scenario consolidation of: create_message_request_drops_untyped_kimi_default_tool, create_message_stream_drops_untyped_kimi_default_tool, create_message_stream_sends_mfjs_safe_deferred_dynamic_tool, create_message_captures_strict_and_explicit_non_strict_general_child_catalog
         // from create_message_request_drops_untyped_kimi_default_tool
         {
             assert_kimi_code_untyped_default_drops_only_that_tool(false).await;
@@ -8103,7 +9234,7 @@ mod tests {
         {
             assert_kimi_code_streams_mfjs_safe_deferred_dynamic_tool().await;
         }
-        // from create_message_captures_exact_mfjs_safe_general_child_catalog
+        // from create_message_captures_strict_and_explicit_non_strict_general_child_catalog
         {
             assert_kimi_code_captures_exact_general_child_catalog().await;
         }
@@ -8210,12 +9341,18 @@ mod tests {
         for streaming in [false, true] {
             let server = MockServer::start().await;
             let client = moonshot_request_boundary_client(
-                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
-                crate::config::KIMI_CODE_K3_MODEL,
+                crate::config::DEFAULT_MOONSHOT_BASE_URL,
+                crate::config::MOONSHOT_KIMI_K2_6_MODEL,
                 server.uri(),
             );
-            let mut request =
-                k3_request_fixture(crate::config::KIMI_CODE_K3_MODEL, Some("low"), streaming);
+            // An explicit off disables thinking on the disableable legacy
+            // route so the named choice reaches the offered-tool predicate
+            // this test exists to pin (review 4689524097).
+            let mut request = k3_request_fixture(
+                crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+                Some("off"),
+                streaming,
+            );
             let good = test_tool("compatible_lookup");
             let mut bad = test_tool("mcp_pattern_tool");
             // One MFJS whitelist serves every Moonshot route: any unlisted
@@ -8346,6 +9483,118 @@ mod tests {
             !body.to_string().contains("private-regex-9901"),
             "omitted schema values must not reach the wire: {body}"
         );
+    }
+
+    /// The blocking path mirrors the streaming side's once-per-request
+    /// projection warning: the same `omitted_tool_names` seam, the same
+    /// provider display and bounded name sample, the same message text. The
+    /// streaming path rides a typed stream event, but `perform_message`
+    /// returns a bare `MessageResponse` with no event channel, so its drop
+    /// receipt used to vanish silently (round-5 review C1-F2).
+    #[test]
+    fn moonshot_blocking_path_builds_the_projection_warning_off_the_same_seam() {
+        let client = moonshot_request_boundary_client(
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+            "http://127.0.0.1:9".to_string(),
+        );
+        let mut request =
+            k3_request_fixture(crate::config::MOONSHOT_KIMI_K2_6_MODEL, Some("off"), false);
+        let good = test_tool("compatible_lookup");
+        let mut bad = test_tool("mcp_pattern_tool");
+        bad.input_schema = json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "patternProperties": {"^private-regex-9902$": {"type": "string"}}
+        });
+        request.tools = Some(vec![good, bad]);
+        let prepared = client
+            .prepare_outbound_request(request, false)
+            .expect("a per-tool drop keeps the request sendable");
+        assert_eq!(prepared.omitted_tool_names, vec!["mcp_pattern_tool"]);
+        let warning = DeepSeekClient::blocking_tool_projection_warning(&prepared)
+            .expect("a dropped tool must produce the blocking projection warning");
+        assert!(
+            warning.starts_with("Warning: ")
+                && warning
+                    .contains("omitted incompatible tools for this request: mcp_pattern_tool"),
+            "the text is the streaming-side message verbatim: {warning}"
+        );
+        assert!(
+            warning.contains("Moonshot"),
+            "the provider display rides the same endpoint identity as the stream event: {warning}"
+        );
+        assert!(
+            warning.contains("mcp_pattern_tool"),
+            "the bounded name sample names the dropped tool: {warning}"
+        );
+        assert!(
+            !warning.contains("private-regex-9902"),
+            "schema values must not leak into the diagnostic: {warning}"
+        );
+        assert_eq!(
+            warning.matches("mcp_pattern_tool").count(),
+            1,
+            "one bounded sample entry, so one warn per request carries it"
+        );
+
+        // Nothing omitted -> no warning on the blocking path either.
+        let clean = k3_request_fixture(crate::config::MOONSHOT_KIMI_K2_6_MODEL, Some("off"), false);
+        let prepared = client
+            .prepare_outbound_request(clean, false)
+            .expect("clean request prepares");
+        assert!(prepared.omitted_tool_names.is_empty());
+        assert!(
+            DeepSeekClient::blocking_tool_projection_warning(&prepared).is_none(),
+            "a clean request must not warn"
+        );
+    }
+
+    #[tokio::test]
+    async fn moonshot_stream_closes_tool_blocks_exactly_once_for_each_terminal() {
+        for finish_reason in [None, Some("tool_calls")] {
+            let server = MockServer::start().await;
+            let finish = finish_reason.map_or_else(String::new, |reason| {
+                format!(
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n"
+                )
+            });
+            let sse = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call-once\",\"type\":\"function\",\"function\":{{\"name\":\"compatible_lookup\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n\n{finish}data: [DONE]\n\n"
+            );
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = moonshot_request_boundary_client(
+                crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+                crate::config::KIMI_CODE_K3_MODEL,
+                server.uri(),
+            );
+            let mut request =
+                k3_request_fixture(crate::config::KIMI_CODE_K3_MODEL, Some("low"), true);
+            request.tools = Some(vec![test_tool("compatible_lookup")]);
+            request.tool_choice = Some(json!("auto"));
+
+            let mut stream = client.create_message_stream(request).await.expect("stream");
+            let mut stops = 0;
+            let mut message_stops = 0;
+            while let Some(event) = stream.next().await {
+                match event.expect("valid stream") {
+                    StreamEvent::ContentBlockStop { index: 0 } => stops += 1,
+                    StreamEvent::MessageStop => message_stops += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(stops, 1, "finish_reason={finish_reason:?}");
+            assert_eq!(message_stops, 1, "finish_reason={finish_reason:?}");
+        }
     }
 
     fn concentrate_client(server: &MockServer, model: &str) -> DeepSeekClient {
@@ -9714,17 +10963,25 @@ mod tests {
             let decoded = from_api_tool_name(&encoded);
             assert_eq!(decoded, original);
         }
-        // from tool_name_decode_mangled_dot_prefix
+        // The canonical decoder stays strict for Moonshot ownership checks:
+        // non-canonical input is refused, never guessed into another
+        // registry identity.
         {
             let mangled = "multi_tool_use.x00002E-parallel";
-            let decoded = from_api_tool_name(mangled);
-            assert_eq!(decoded, "multi_tool_use..parallel");
+            assert!(try_from_api_tool_name(mangled).is_err());
         }
-        // from tool_name_decode_bare_hex_no_trailing_dash
+        // The generic decoder keeps the legacy recovery for model-mangled
+        // names: a bare `x00002E` (the model stripped or replaced the
+        // leading dash) still resolves to the encoded character (review
+        // 4689524212), byte-for-byte as the legacy decoder always did.
         {
-            let mangled = "foo_x00002Ebar";
-            let decoded = from_api_tool_name(mangled);
-            assert_eq!(decoded, "foo_.bar");
+            let mangled = "multi_tool_use.x00002E-parallel";
+            assert_eq!(from_api_tool_name(mangled), "multi_tool_use..parallel");
+            assert_eq!(from_api_tool_name("foo_x00002Ebar"), "foo_.bar");
+            assert_eq!(
+                try_from_api_tool_name("foo_x00002Ebar").unwrap(),
+                "foo_x00002Ebar"
+            );
         }
         // from tool_name_bare_hex_preserves_alnum
         {
@@ -11058,11 +12315,8 @@ mod tests {
             );
         }
 
-        // The spelling matcher is route-family-wide (documented: "all four
-        // spellings on both vendor routes"), so the cross-family pairings —
-        // the direct spelling on the membership endpoint and vice versa —
-        // replay too, even though config validation rejects those pairings
-        // before a request can be built.
+        // Cross-family pairings do not inherit the other product's replay
+        // contract; config validation also rejects them before transport.
         for (label, base_url, model) in [
             (
                 "direct spelling on the membership route",
@@ -11077,8 +12331,8 @@ mod tests {
         ] {
             assert_eq!(
                 tool_assistant_reasoning(label, ApiProvider::Moonshot, base_url, model, None),
-                Some("Need to call a tool".to_string()),
-                "{label}: the replay contract is spelling-family-wide on vendor routes"
+                None,
+                "{label}: cross-product replay must stay closed"
             );
         }
     }

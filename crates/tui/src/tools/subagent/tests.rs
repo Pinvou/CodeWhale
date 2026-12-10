@@ -2377,6 +2377,313 @@ async fn tool_free_subagent_omits_chat_tools_and_tool_choice() {
         "tool_choice must be omitted: {body}"
     );
 }
+
+/// A Moonshot-route chat client against an in-process fake whose first
+/// response carries a tool call with malformed arguments and whose second
+/// response is the final text. The blocking decoder mints the
+/// malformed-arguments sentinel for the malformed call (chat.rs), so the
+/// child loop receives exactly the payload the refusal gate must catch.
+async fn moonshot_sentinel_tool_call_client() -> (
+    DeepSeekClient,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/{*path}",
+        post({
+            let calls = Arc::clone(&calls);
+            let bodies = Arc::clone(&bodies);
+            move |Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls);
+                let bodies = Arc::clone(&bodies);
+                async move {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    bodies
+                        .lock()
+                        .expect("request body recorder mutex poisoned")
+                        .push(body);
+                    let message = if attempt == 1 {
+                        json!({
+                            "role": "assistant",
+                            "content": serde_json::Value::Null,
+                            "tool_calls": [{
+                                "id": "call_sentinel",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": "not-json{"
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "role": "assistant",
+                            "content": "done"
+                        })
+                    };
+                    Json(json!({
+                        "id": format!("chatcmpl-test-{attempt}"),
+                        "model": "kimi-k2.5",
+                        "choices": [{
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "total_tokens": 2
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake chat server");
+    let addr = listener.local_addr().expect("fake chat server addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let providers = crate::config::ProvidersConfig {
+        moonshot: crate::config::ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("http://{addr}/v1")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = crate::config::Config {
+        api_key: Some("test-key".to_string()),
+        provider: Some("moonshot".to_string()),
+        providers: Some(providers),
+        ..crate::config::Config::default()
+    };
+    let client = DeepSeekClient::new(&config).expect("fake Moonshot chat client");
+    (client, calls, bodies)
+}
+
+/// Same fake Moonshot transport, but step 1 carries a VALID single-key
+/// string call — `{"raw_arguments": "…"}` — wire-identical to the
+/// malformed-arguments sentinel. A third-party tool can declare exactly
+/// that schema; its legitimate calls must reach the handler like any other
+/// input (round-16 review: provenance, not shape, decides).
+async fn moonshot_legit_raw_arguments_shape_client() -> (
+    DeepSeekClient,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/{*path}",
+        post({
+            let calls = Arc::clone(&calls);
+            let bodies = Arc::clone(&bodies);
+            move |Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls);
+                let bodies = Arc::clone(&bodies);
+                async move {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    bodies
+                        .lock()
+                        .expect("request body recorder mutex poisoned")
+                        .push(body);
+                    let message = if attempt == 1 {
+                        json!({
+                            "role": "assistant",
+                            "content": serde_json::Value::Null,
+                            "tool_calls": [{
+                                "id": "call_legit_shape",
+                                "type": "function",
+                                "function": {
+                                    "name": "tool_search",
+                                    "arguments": "{\"raw_arguments\": \"list files\"}"
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "role": "assistant",
+                            "content": "done"
+                        })
+                    };
+                    Json(json!({
+                        "id": format!("chatcmpl-legit-{attempt}"),
+                        "model": "kimi-k2.5",
+                        "choices": [{
+                            "index": 0,
+                            "message": message,
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "total_tokens": 2
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake chat server");
+    let addr = listener.local_addr().expect("fake chat server addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let providers = crate::config::ProvidersConfig {
+        moonshot: crate::config::ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("http://{addr}/v1")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = crate::config::Config {
+        api_key: Some("test-key".to_string()),
+        provider: Some("moonshot".to_string()),
+        providers: Some(providers),
+        ..crate::config::Config::default()
+    };
+    let client = DeepSeekClient::new(&config).expect("fake Moonshot chat client");
+    (client, calls, bodies)
+}
+
+#[tokio::test]
+async fn blocking_child_loop_refuses_the_moonshot_malformed_arguments_sentinel() {
+    // The engine's object gate covers the parent turn loop; the blocking
+    // child loop executes tool_use blocks straight from the blocking
+    // decoder, which mints the structurally valid `{"raw_arguments": …}`
+    // object for a malformed Moonshot call. This pins the WIRING, not just
+    // the helper's classification: without the refusal in `run_subagent`,
+    // the sentinel reaches the handler and the transcript carries the
+    // tool's own error instead of the malformed receipt.
+    let tmp = tempdir().expect("tempdir");
+    let (client, calls, bodies) = moonshot_sentinel_tool_call_client().await;
+    let manager = Arc::new(RwLock::new(SubAgentManager::new(
+        tmp.path().to_path_buf(),
+        2,
+    )));
+    let mut runtime = stub_runtime();
+    runtime.client = client;
+    runtime.manager = manager;
+    runtime.context = ToolContext::new(tmp.path());
+    runtime.model = "kimi-k2.5".to_string();
+    runtime
+        .role_models
+        .insert("worker".to_string(), "kimi-k2.5".to_string());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let result = run_subagent(
+        &runtime,
+        "agent_moonshot_sentinel".to_string(),
+        FleetRole::Worker,
+        "Inspect the workspace and report findings.".to_string(),
+        make_assignment(),
+        Some(vec!["Bash".to_string()]),
+        false,
+        Instant::now(),
+        4,
+        None,
+        None,
+        input_rx,
+    )
+    .await
+    .expect("the child should complete after refusing the sentinel");
+
+    assert_eq!(result.status, SubAgentStatus::Completed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "step 1 refuses the sentinel, step 2 sends its receipt and finishes"
+    );
+    let bodies = bodies.lock().expect("recorder mutex poisoned");
+    assert_eq!(bodies.len(), 2, "one tool step plus the final step");
+    let follow_up = bodies[1].to_string();
+    assert!(
+        follow_up.contains("malformed tool arguments from model"),
+        "the sentinel refusal must reach the model as the tool result so it \
+         can recover, not the handler's output: {follow_up}"
+    );
+    assert!(
+        follow_up.contains("expected a JSON object"),
+        "the child loop's receipt must name the object-gate shape: {follow_up}"
+    );
+}
+
+#[tokio::test]
+async fn blocking_child_loop_executes_a_legitimate_raw_arguments_shaped_call() {
+    // A third-party MCP tool can declare exactly
+    // `{"properties":{"raw_arguments":{"type":"string"}},"required":["raw_arguments"]}`;
+    // its valid `{"raw_arguments": "…"}` call is wire-identical to the
+    // malformed-arguments sentinel, so the child loop must decide on the
+    // decoder's recorded provenance, never on the argument shape. Here the
+    // call IS the sentinel shape with a legitimate payload: the handler
+    // must run (tool_search then reports its own missing-`query` input
+    // error) instead of the malformed receipt the shape gate produced.
+    let tmp = tempdir().expect("tempdir");
+    let (client, calls, bodies) = moonshot_legit_raw_arguments_shape_client().await;
+    let manager = Arc::new(RwLock::new(SubAgentManager::new(
+        tmp.path().to_path_buf(),
+        2,
+    )));
+    let mut runtime = stub_runtime();
+    runtime.client = client;
+    runtime.manager = manager;
+    runtime.context = ToolContext::new(tmp.path());
+    runtime.model = "kimi-k2.5".to_string();
+    runtime
+        .role_models
+        .insert("worker".to_string(), "kimi-k2.5".to_string());
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+
+    let result = run_subagent(
+        &runtime,
+        "agent_moonshot_legit_shape".to_string(),
+        FleetRole::Worker,
+        "Inspect the workspace and report findings.".to_string(),
+        make_assignment(),
+        Some(vec!["tool_search".to_string()]),
+        false,
+        Instant::now(),
+        4,
+        None,
+        None,
+        input_rx,
+    )
+    .await
+    .expect("the child should complete after the tool's own input validation");
+
+    assert_eq!(result.status, SubAgentStatus::Completed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "step 1 executes the shaped call, step 2 sends its result and finishes"
+    );
+    let bodies = bodies.lock().expect("recorder mutex poisoned");
+    assert_eq!(bodies.len(), 2, "one tool step plus the final step");
+    let follow_up = bodies[1].to_string();
+    assert!(
+        !follow_up.contains("malformed tool arguments from model"),
+        "a legitimate sentinel-shaped call must reach the handler, not the \
+         malformed receipt: {follow_up}"
+    );
+    assert!(
+        follow_up.contains("missing required field 'query'"),
+        "the handler must see the call and report its own input validation: \
+         {follow_up}"
+    );
+}
+
 async fn transient_header_timeout_then_success_chat_client(
     response_text: &str,
 ) -> (DeepSeekClient, Arc<AtomicUsize>) {
@@ -5996,18 +6303,18 @@ fn provider_schema_sanitizers_preserve_the_closed_fleet_role_enum() {
         "responses/anthropic must drop their unsupported dependency keyword"
     );
 
-    // Moonshot/Kimi must retain the supported field vocabulary while dropping
-    // the one root dependency keyword MFJS cannot represent.
+    // Moonshot's strict pipeline rejects conditional requirements instead of
+    // erasing them into a wider tool contract. Rejection is transactional.
     let mut kimi = agent_schema.clone();
-    schema_sanitize::sanitize_for_kimi_parameters(&mut kimi)
-        .expect("agent schema must stay Kimi-compatible");
+    let original = kimi.clone();
+    assert_eq!(
+        schema_sanitize::sanitize_for_kimi_parameters(&mut kimi).unwrap_err(),
+        schema_sanitize::KimiParameterSchemaError::UnsupportedKeyword
+    );
+    assert_eq!(kimi, original);
     assert_eq!(
         kimi["properties"]["type"]["enum"], expected,
-        "kimi sanitize must not erase or widen the role enum"
-    );
-    assert!(
-        kimi.get("dependentSchemas").is_none(),
-        "Kimi MFJS must receive a schema without dependentSchemas"
+        "the rejected schema retains the original closed role enum"
     );
 }
 #[test]
@@ -6124,9 +6431,13 @@ fn agent_tool_schema_rejects_empty_input_across_provider_forms() {
     forms.push(("responses", responses));
 
     let mut kimi = agent_schema;
-    schema_sanitize::sanitize_for_kimi_parameters(&mut kimi)
-        .expect("agent schema must stay Kimi-compatible");
-    forms.push(("kimi", kimi));
+    let original = kimi.clone();
+    assert_eq!(
+        schema_sanitize::sanitize_for_kimi_parameters(&mut kimi).unwrap_err(),
+        schema_sanitize::KimiParameterSchemaError::UnsupportedKeyword,
+        "strict Moonshot handling rejects dependent requirements instead of flattening them"
+    );
+    assert_eq!(kimi, original);
 
     let empty = json!({});
     assert_eq!(
@@ -7456,9 +7767,9 @@ fn a_child_allowlist_cannot_widen_an_explicit_parent_tool_scope() {
     assert_eq!(
         intersect_explicit_tool_scope(
             &crate::worker_profile::ToolScope::Inherit,
-            Some(vec!["exec_shell".to_string()])
+            Some(vec!["Bash".to_string()])
         ),
-        Some(vec!["exec_shell".to_string()]),
+        Some(vec!["Bash".to_string()]),
     );
     assert_eq!(
         intersect_explicit_tool_scope(&crate::worker_profile::ToolScope::Inherit, None),
@@ -7563,7 +7874,11 @@ fn small_surface_legacy_rules_cover_lowercase_primitives_with_deny_wins() {
     }
 }
 fn model_request_tools(surface: &mut SubAgentToolSurface) -> Vec<Tool> {
-    surface.request_tools(surface.catalog.clone(), false)
+    surface.request_tools(
+        surface.catalog.clone(),
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
 }
 fn forked_child_request_fixture(
     registry: &SubAgentToolRegistry,
@@ -7613,7 +7928,11 @@ fn small_surface_starts_with_only_pi_head_and_search() {
         .map(str::to_string)
         .collect()
     );
-    let strict = surface.request_tools(surface.catalog.clone(), true);
+    let strict = surface.request_tools(
+        surface.catalog.clone(),
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    );
     assert_eq!(
         strict
             .iter()
@@ -7621,6 +7940,21 @@ fn small_surface_starts_with_only_pi_head_and_search() {
             .and_then(|tool| tool.strict),
         Some(true)
     );
+
+    let relaxed = surface.request_tools(
+        surface.catalog.clone(),
+        true,
+        crate::config::ToolSchemaPolicy::Relaxed,
+    );
+    for tool in relaxed {
+        let original = surface
+            .catalog
+            .iter()
+            .find(|candidate| candidate.name == tool.name)
+            .expect("original child catalog tool");
+        assert_eq!(tool.strict, Some(false));
+        assert_eq!(tool.input_schema, original.input_schema);
+    }
 }
 #[tokio::test]
 async fn small_surface_read_only_child_discovers_web_deferred() {
@@ -16191,6 +16525,7 @@ fn subagent_request_budget_inherits_the_resolved_route_allowance() {
 #[test]
 fn incomplete_response_failure_keeps_the_provider_stop_cause() {
     let response = MessageResponse {
+        malformed_tool_arguments: None,
         id: "response_incomplete".to_string(),
         r#type: "message".to_string(),
         role: "assistant".to_string(),
@@ -16822,6 +17157,7 @@ pub(crate) fn stub_runtime() -> SubAgentRuntime {
     SubAgentRuntime {
         client: stub_client(),
         api_config: Some(std::sync::Arc::new(stub_config)),
+        tool_schema_policy: crate::config::ToolSchemaPolicy::Auto,
         model: "deepseek-v4-flash".to_string(),
         locale_tag: "en".to_string(),
         auto_model: false,
@@ -21773,7 +22109,7 @@ async fn tracked_running_background_shell_keeps_its_owner_off_the_heartbeat_reap
         make_assignment(),
         "deepseek-v4-flash".to_string(),
         Some("Blue".to_string()),
-        Some(vec!["exec_shell".to_string()]),
+        Some(vec!["Bash".to_string()]),
         input_tx,
         PathBuf::from("."),
         "boot_test".to_string(),
@@ -28110,4 +28446,83 @@ fn coordination_lane_precedence_matches_the_isolation_seam() {
         CoordinationLane::Worktree(worktree_root.to_string_lossy().into_owned()),
         "the manifest leg covers a claim-less worktree child"
     );
+}
+
+#[test]
+fn malformed_arguments_receipt_names_the_tool_and_carries_the_recorded_message() {
+    // The refusal receipt follows the engine's `Invalid input for tool`
+    // convention and carries the decoder's recorded core message verbatim
+    // (the e2e pins assert only the chat.rs-sourced substrings, so a
+    // mutation dropping the prefix stays green without this pin — round-17
+    // review).
+    let receipt = malformed_arguments_receipt(
+        "bash",
+        "malformed tool arguments from model: expected a JSON object, got not-json{",
+    );
+    assert_eq!(
+        receipt,
+        "Error: Invalid input for tool 'bash': malformed tool arguments from \
+         model: expected a JSON object, got not-json{"
+    );
+}
+
+#[test]
+fn malformed_arguments_receipt_rebounds_a_foreign_oversized_value() {
+    // The field is plain serde input: a foreign or hand-built response can
+    // carry an arbitrarily large value. The consumer re-bounds on a char
+    // boundary so a hostile payload cannot inject megabytes into the child
+    // transcript (round-17 review).
+    let huge = format!("{}{}", "x".repeat(4096), "终点");
+    let receipt = malformed_arguments_receipt("bash", &huge);
+    assert!(
+        receipt.len() < 2048,
+        "the receipt is bounded, got {} bytes",
+        receipt.len()
+    );
+    assert!(receipt.starts_with("Error: Invalid input for tool 'bash': "));
+    assert!(receipt.ends_with('…'), "the truncation marks the cut");
+    assert!(
+        !receipt.contains("终点"),
+        "the cut lands before the multibyte tail: {receipt}"
+    );
+    // In-bound values pass through untouched.
+    let small = malformed_arguments_receipt("bash", "expected a JSON object");
+    assert!(small.ends_with("expected a JSON object"));
+}
+
+/// The evidence clip keeps head AND tail with an explicit elision marker.
+/// Evidence tails carry the outcome (final verdicts, last check results), so
+/// a revert to head-only clipping silently drops exactly the actionable
+/// part; this pins the audited split so that revert fails here.
+#[test]
+fn evidence_clip_keeps_head_and_tail_with_an_elision_marker() {
+    assert_eq!(SUBAGENT_EVIDENCE_HEAD_CHARS, 2_500, "the audited head");
+    assert_eq!(SUBAGENT_EVIDENCE_TAIL_CHARS, 1_500, "the audited tail");
+
+    let head_fill = "H".repeat(SUBAGENT_EVIDENCE_HEAD_CHARS);
+    let elided_middle = format!("{}\n", "x".repeat(80)).repeat(100);
+    let tail_fill = "T".repeat(SUBAGENT_EVIDENCE_TAIL_CHARS);
+    let block =
+        format!("{head_fill}\n{elided_middle}final verdict: ALL CHECKS PASSED\n{tail_fill}");
+
+    let (clipped, was_clipped) = clip_evidence_block(&block);
+    assert!(was_clipped, "an oversized block is clipped");
+    assert!(clipped.starts_with(&head_fill), "the head is kept verbatim");
+    assert!(clipped.ends_with(&tail_fill), "the tail is kept verbatim");
+    assert!(
+        clipped.contains("[Sub-agent evidence truncated: 2500 + 1500 of"),
+        "the elision marker names the audited split"
+    );
+    assert!(
+        !clipped.contains("ALL CHECKS PASSED"),
+        "the elided middle is genuinely omitted, not inlined"
+    );
+    assert!(
+        clipped.chars().count() < SUBAGENT_EVIDENCE_HEAD_CHARS + SUBAGENT_EVIDENCE_TAIL_CHARS + 300,
+        "the clipped form stays within budget plus the marker"
+    );
+
+    let (passthrough, unclipped) = clip_evidence_block("short evidence");
+    assert_eq!(passthrough, "short evidence");
+    assert!(!unclipped, "an in-budget block passes through untouched");
 }

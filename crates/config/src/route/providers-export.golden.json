@@ -612,6 +612,12 @@
         },
         {
           "id": "kimi-k3"
+        },
+        {
+          "id": "kimi-k3.1-pro"
+        },
+        {
+          "id": "kimi-k3.1-pro-highspeed"
         }
       ],
       "transport": "chat-completions"

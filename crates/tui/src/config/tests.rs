@@ -1230,6 +1230,41 @@ fn verifier_config_parses_and_merges_overrides() {
 }
 
 #[test]
+fn moonshot_strict_tool_elimination_loads_and_merges() {
+    // The kill switch is a safety key: a typo'd TOML key is silently
+    // ignored (the root Config has no deny_unknown_fields), so the
+    // load path and the merge precedence each need a direct pin — a user
+    // who believes the kill switch is on keeps the whole-request-400
+    // exposure otherwise (round-16 review).
+    let config: Config = toml::from_str(
+        r#"
+        moonshot_strict_tool_elimination = true
+        "#,
+    )
+    .expect("parse the kill switch key");
+    assert_eq!(config.moonshot_strict_tool_elimination, Some(true));
+
+    let omitted: Config = toml::from_str("").expect("empty config");
+    assert_eq!(omitted.moonshot_strict_tool_elimination, None);
+
+    let merged = merge_config(
+        Config {
+            moonshot_strict_tool_elimination: Some(true),
+            ..Config::default()
+        },
+        Config {
+            moonshot_strict_tool_elimination: Some(false),
+            ..Config::default()
+        },
+    );
+    assert_eq!(
+        merged.moonshot_strict_tool_elimination,
+        Some(false),
+        "the override layer wins over the base layer"
+    );
+}
+
+#[test]
 fn workflow_config_defaults_when_omitted_and_overrides_round_trip() {
     // #4128: omitted `[workflow]` resolves through the accessor to product
     // defaults; explicit overrides load and survive serialize → parse.
@@ -1320,6 +1355,25 @@ fn window_title_config_parses_and_overlays() {
         Config::default(),
     );
     assert_eq!(merged.title.as_deref(), Some("base-title"));
+}
+
+#[test]
+fn tool_schema_policy_config_parses_and_overlays() {
+    let omitted: Config = toml::from_str("").expect("empty config");
+    assert_eq!(omitted.tool_schema_policy, None);
+
+    let relaxed: Config =
+        toml::from_str(r#"tool_schema_policy = "relaxed""#).expect("parse relaxed schema policy");
+    assert_eq!(relaxed.tool_schema_policy, Some(ToolSchemaPolicy::Relaxed));
+    let automatic: Config =
+        toml::from_str(r#"tool_schema_policy = "auto""#).expect("parse automatic schema policy");
+    assert_eq!(automatic.tool_schema_policy, Some(ToolSchemaPolicy::Auto));
+    assert!(toml::from_str::<Config>(r#"tool_schema_policy = "strict""#).is_err());
+
+    let merged = merge_config(relaxed.clone(), automatic);
+    assert_eq!(merged.tool_schema_policy, Some(ToolSchemaPolicy::Auto));
+    let merged = merge_config(relaxed, Config::default());
+    assert_eq!(merged.tool_schema_policy, Some(ToolSchemaPolicy::Relaxed));
 }
 
 #[test]
@@ -6456,8 +6510,9 @@ fn normalize_model_scenario() {
     {
         for (alias, expected) in [
             ("kimi", DEFAULT_MOONSHOT_MODEL),
-            ("kimi-k2.7", DEFAULT_MOONSHOT_MODEL),
-            ("kimi-k2.7-code", DEFAULT_MOONSHOT_MODEL),
+            ("kimi-k2", DEFAULT_MOONSHOT_MODEL),
+            ("kimi-k2.7", MOONSHOT_KIMI_K2_7_CODE_MODEL),
+            ("kimi-k2.7-code", MOONSHOT_KIMI_K2_7_CODE_MODEL),
             ("kimi-code", DEFAULT_MOONSHOT_MODEL),
             ("kimi-k2.6", MOONSHOT_KIMI_K2_6_MODEL),
         ] {
@@ -7104,6 +7159,14 @@ fn model_completion_scenario_2() {
                 .validate()
                 .expect("every advertised Moonshot model must be valid on its default route");
         }
+        // No accidental duplicate entries — the picker comment promises this
+        // and the migration flip is exactly the change that could violate
+        // it (round-16 review; mirrors the Zai block's dedup pin).
+        let mut sorted = models.to_vec();
+        sorted.sort();
+        let mut deduped = sorted.clone();
+        deduped.dedup();
+        assert_eq!(sorted, deduped, "Moonshot picker list must be deduped");
     }
     // from model_completion_names_for_zai_lists_default_5_1_and_turbo
     {
@@ -10244,6 +10307,128 @@ model = "k3[1m]"
     Ok(())
 }
 
+#[test]
+fn moonshot_kimi_code_saved_claude_k31_1m_alias_fails_on_both_routes() -> Result<()> {
+    let _lock = lock_test_env();
+    let temp = tempfile::tempdir()?;
+    let _guard = EnvGuard::new(temp.path());
+    let config_path = temp.path().join(".deepseek").join("config.toml");
+    ensure_parent_dir(&config_path)?;
+    // Membership remediation names the membership id (plus the direct twin
+    // for orientation); the direct route must not walk the user into its own
+    // cross-pairing rejection by suggesting `k3.1-pro`, so its guidance
+    // names only the direct spelling (review 4689524239).
+    fs::write(
+        &config_path,
+        format!(
+            "provider = \"moonshot\"\n\n[providers.moonshot]\napi_key = \"kimi-code-key\"\nbase_url = \"{DEFAULT_KIMI_CODE_BASE_URL}\"\nmodel = \"k3.1-pro[1m]\"\n"
+        ),
+    )?;
+    let error = Config::load(None, None).expect_err("K3.1 Claude aliases are not API ids");
+    let message = error.to_string();
+    assert!(message.contains("model = \"k3.1-pro\""), "{message}");
+    assert!(message.contains("model = \"kimi-k3.1-pro\""), "{message}");
+
+    fs::write(
+        &config_path,
+        format!(
+            "provider = \"moonshot\"\n\n[providers.moonshot]\napi_key = \"moonshot-key\"\nbase_url = \"{DEFAULT_MOONSHOT_BASE_URL}\"\nmodel = \"k3.1-pro[1m]\"\n"
+        ),
+    )?;
+    let error = Config::load(None, None).expect_err("K3.1 Claude aliases are not API ids");
+    let message = error.to_string();
+    assert!(message.contains("model = \"kimi-k3.1-pro\""), "{message}");
+    assert!(
+        !message.contains("model = \"k3.1-pro\""),
+        "direct remediation must not suggest the membership id: {message}"
+    );
+    Ok(())
+}
+
+#[test]
+fn moonshot_bracketed_alias_remediation_is_endpoint_aware() -> Result<()> {
+    let _lock = lock_test_env();
+    let temp = tempfile::tempdir()?;
+    let _guard = EnvGuard::new(temp.path());
+    let config_path = temp.path().join(".deepseek").join("config.toml");
+    ensure_parent_dir(&config_path)?;
+
+    // Direct `k3[1m]` must recommend the direct-platform id: recommending
+    // the membership `k3` here would fail the very next pairing check
+    // (review 4689524239).
+    fs::write(
+        &config_path,
+        format!(
+            "provider = \"moonshot\"\n\n[providers.moonshot]\napi_key = \"moonshot-key\"\nbase_url = \"{DEFAULT_MOONSHOT_BASE_URL}\"\nmodel = \"k3[1m]\"\n"
+        ),
+    )?;
+    let error = Config::load(None, None).expect_err("k3[1m] is not an API id");
+    let message = error.to_string();
+    assert!(message.contains("model = \"kimi-k3\""), "{message}");
+    // Full-id negatives (round-13 review): the trailing-period anchor could
+    // only false-negative — a regression suggesting `k3` mid-sentence (or
+    // the K3.1 membership spellings) matched neither pattern and slipped
+    // through. Pin the whole membership id set instead.
+    for membership_id in ["k3", "k3-256k", "k3.1-pro", "k3.1-pro-highspeed"] {
+        assert!(
+            !message.contains(&format!("model = \"{membership_id}\"")),
+            "direct remediation must not suggest the membership id \
+             {membership_id}: {message}"
+        );
+    }
+
+    // A custom Moonshot-compatible gateway keeps the documented pass-through
+    // for the bracketed spellings: only the canonical product endpoints
+    // reject them.
+    fs::write(
+        &config_path,
+        r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "gateway-key"
+base_url = "https://gateway.example.internal/v1"
+model = "k3[1m]"
+"#,
+    )?;
+    let config = Config::load(None, None).expect("custom gateways pass through");
+    assert_eq!(config.default_model(), "k3[1m]");
+
+    // The same pass-through covers the K3.1 bracketed spelling the doc
+    // names, and the direct-route rejection covers the China-region host
+    // the gate accepts alongside api.moonshot.ai (round-16 review: the
+    // pins were k3-only and default-host-only).
+    fs::write(
+        &config_path,
+        r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "gateway-key"
+base_url = "https://gateway.example.internal/v1"
+model = "k3.1-pro[1m]"
+"#,
+    )?;
+    let config = Config::load(None, None).expect("gateway passes k3.1-pro[1m] through too");
+    assert_eq!(config.default_model(), "k3.1-pro[1m]");
+
+    fs::write(
+        &config_path,
+        r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "moonshot-key"
+base_url = "https://api.moonshot.cn/v1"
+model = "k3.1-pro[1m]"
+"#,
+    )?;
+    let error = Config::load(None, None).expect_err("k3.1-pro[1m] on the .cn direct host");
+    let message = error.to_string();
+    assert!(
+        message.contains("model = \"kimi-k3.1-pro\""),
+        "the .cn direct remediation names the direct id: {message}"
+    );
+    Ok(())
+}
+
 /// Env-var-only path: `CODEWHALE_BASE_URL=https://api.kimi.com/coding/v1`
 /// combined with `CODEWHALE_PROVIDER=moonshot` must trigger Kimi Code
 /// model selection even when the TOML has no `base_url`.
@@ -10408,7 +10593,7 @@ fn codewhale_provider_env_takes_precedence_over_deepseek_provider() -> Result<()
 /// model. This is the "I have a Moonshot Platform API key, not a
 /// Kimi Code plan key" path.
 #[test]
-fn moonshot_platform_defaults_to_kimi_k27_code() -> Result<()> {
+fn moonshot_platform_defaults_to_kimi_k2_7_code() -> Result<()> {
     let _lock = lock_test_env();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -10436,7 +10621,7 @@ api_key = "moonshot-platform-key"
     let config = Config::load(None, None)?;
     assert_eq!(config.api_provider(), ApiProvider::Moonshot);
     assert_eq!(config.deepseek_base_url(), DEFAULT_MOONSHOT_BASE_URL);
-    assert_eq!(config.default_model(), DEFAULT_MOONSHOT_MODEL);
+    assert_eq!(config.default_model(), "kimi-k2.7-code");
     assert_eq!(config.deepseek_api_key()?, "moonshot-platform-key");
     Ok(())
 }
@@ -11367,6 +11552,9 @@ fn provider_capability_scenario_3() {
     }
     // from provider_capability_moonshot_default_model_resolves_kimi_metadata
     {
+        // The built-in default stays kimi-k2.7-code (the kimi-k3 flip is
+        // the migration PR's change), with its own documented metadata;
+        // K3 keeps its 1M context explicitly.
         let cap = provider_capability(ApiProvider::Moonshot, DEFAULT_MOONSHOT_MODEL);
         assert_eq!(cap.context_window, 262_144);
         assert_eq!(cap.max_output, Some(32_768));
@@ -11376,6 +11564,10 @@ fn provider_capability_scenario_3() {
             cap.request_payload_mode,
             RequestPayloadMode::ChatCompletions
         );
+        let k3 = provider_capability(ApiProvider::Moonshot, "kimi-k3");
+        assert_eq!(k3.context_window, 1_048_576);
+        assert_eq!(k3.max_output, Some(131_072));
+        assert!(k3.thinking_supported);
     }
     // from provider_capability_minimax_anthropic_uses_messages_shape
     {
@@ -13749,8 +13941,6 @@ fn strict_pipeline_scope_is_official_deepseek_family_routes() {
             "https://api.deepseek.com/v1",
             "https://api.deepseek.com/beta",
             "https://api.deepseek.com/anthropic",
-            "https://api.deepseeki.com",
-            "https://api.deepseeki.com/beta",
             // Case-insensitive host matching is the documented gate behavior;
             // pin the unpadded uppercase form so the lowercase branch keeps a
             // positive case of its own (the padded negatives below exercise
@@ -13859,9 +14049,6 @@ fn official_host_gate_rejects_query_and_fragment_urls() {
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com/v1#x"
     ));
-    assert!(!url_is_official_deepseek_host(
-        "https://api.deepseeki.com/v1?debug"
-    ));
     assert!(!strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
@@ -13932,10 +14119,9 @@ fn official_host_gate_rejects_invisible_characters_and_dot_segments() {
     ));
     // Same-arm spellings the earlier pins did not cover (round 25): a
     // host-then-userinfo URL (only the user@host direction was pinned),
-    // an empty-port spelling (only an explicit port was pinned), a DEL
+    // an empty-port spelling (only an explicit port was pinned) and a DEL
     // byte (the 0x21..=0x7E printable band excludes 0x7F, but only
-    // lower control bytes were pinned), and the lookalike host on the
-    // second official host.
+    // lower control bytes were pinned).
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com@evil.example/beta"
     ));
@@ -13944,15 +14130,6 @@ fn official_host_gate_rejects_invisible_characters_and_dot_segments() {
     ));
     assert!(!url_is_official_deepseek_host(
         "https://api.deepseek.com/v1\u{7f}"
-    ));
-    assert!(!url_is_official_deepseek_host(
-        "https://api.deepseeki.com.evil.example/v1"
-    ));
-    assert!(!url_is_official_deepseek_host(
-        " https://api.deepseeki.com/beta"
-    ));
-    assert!(!url_is_official_deepseek_host(
-        "https://api.deepseeki.com/beta?x=1"
     ));
 }
 

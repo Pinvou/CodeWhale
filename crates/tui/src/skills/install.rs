@@ -82,6 +82,12 @@ pub const DEFAULT_REGISTRY_URL: &str =
 /// Default per-skill size cap (5 MiB). Honored at unpack time so a malicious
 /// gzip bomb can't blow up RAM.
 pub const DEFAULT_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+/// Receipt cap for the registry index document itself (`fetch_registry`): a
+/// catalog JSON, not a tarball, so it gets its own bound instead of the
+/// tarball's compression allowance. Enforced during receipt by the same
+/// [`read_body_capped`] helper the download sites use — a hostile registry
+/// endpoint can no longer stream an unbounded body into `.text()`.
+pub const REGISTRY_INDEX_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const SYNC_REGISTRY_CONCURRENCY: usize = 8;
 
 /// File written under each installed skill so [`update`] / [`uninstall`] can
@@ -533,17 +539,17 @@ pub async fn fetch_registry(
         Decision::Deny => return Ok(RegistryFetchResult::Denied(host)),
         Decision::Prompt => return Ok(RegistryFetchResult::NeedsApproval(host)),
     }
-    let body = reqwest_client()
+    let resp = reqwest_client()
         .get(registry_url)
         .send()
         .await
         .with_context(|| format!("failed to fetch registry {registry_url}"))?
         .error_for_status()
-        .with_context(|| format!("registry {registry_url} returned an error status"))?
-        .text()
+        .with_context(|| format!("registry {registry_url} returned an error status"))?;
+    let bytes = read_body_capped(resp, registry_url, REGISTRY_INDEX_MAX_BYTES)
         .await
         .with_context(|| format!("failed to read registry body from {registry_url}"))?;
-    let parsed: RegistryDocument = serde_json::from_str(&body)
+    let parsed: RegistryDocument = serde_json::from_slice(&bytes)
         .with_context(|| format!("failed to parse registry json from {registry_url}"))?;
     Ok(RegistryFetchResult::Loaded(parsed))
 }
@@ -747,24 +753,19 @@ async fn sync_one_skill(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
+        // Same receipt-bounded read as the install path: the cap must bound
+        // memory during receipt, not just the final buffer
+        // (review 5916462145).
         let compressed_cap = max_size.saturating_mul(4);
-        let bytes = match resp.bytes().await {
+        let bytes = match read_body_capped(resp, url, compressed_cap).await {
             Ok(b) => b,
             Err(err) => {
                 return SkillSyncOutcome::Failed {
                     name: name.to_string(),
-                    reason: format!("failed to read body from {url}: {err:#}"),
+                    reason: format!("download from {url} failed: {err:#}"),
                 };
             }
         };
-        if bytes.len() as u64 > compressed_cap {
-            return SkillSyncOutcome::Failed {
-                name: name.to_string(),
-                reason: format!(
-                    "download from {url} exceeds compressed size cap ({compressed_cap} bytes)"
-                ),
-            };
-        }
 
         // Compute SHA-256 of the downloaded bytes.
         let sha256 = sha256_hex(&bytes);
@@ -1120,14 +1121,43 @@ async fn download_first_success(
     );
 }
 
+#[derive(Debug)]
 enum DownloadAttempt {
     Bytes(Vec<u8>),
     NotFound(reqwest::StatusCode),
 }
 
-/// Stream a URL into memory with a size cap. Aborts on the first read that
-/// would push the buffer over `max_size * 4` (the *4 accounts for compression;
-/// the unpack step still enforces `max_size` on the *uncompressed* bytes).
+/// Read a response body into memory with a compressed-size cap ENFORCED
+/// DURING RECEIPT (review 5916462145): an oversized declared
+/// `Content-Length` is rejected before any body byte is buffered, and the
+/// body is read chunk-by-chunk with the cap checked BEFORE each chunk is
+/// appended — the cap bounds process memory, not just the final buffer.
+async fn read_body_capped(
+    resp: reqwest::Response,
+    url: &str,
+    compressed_cap: u64,
+) -> Result<Vec<u8>> {
+    if let Some(declared) = resp.content_length()
+        && declared > compressed_cap
+    {
+        bail!("{url} declares {declared} bytes, over the compressed cap of {compressed_cap}");
+    }
+    let mut stream = resp.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("failed to read body of {url}"))?;
+        if bytes.len() as u64 + chunk.len() as u64 > compressed_cap {
+            bail!("{url} exceeds compressed size cap of {compressed_cap} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Stream a URL into memory with a size cap ENFORCED DURING RECEIPT
+/// (review 5916462145) — see [`read_body_capped`]. (The *4 accounts for
+/// compression; the unpack step still enforces `max_size` on the
+/// *uncompressed* bytes.)
 async fn download_with_cap(url: &str, max_size: u64) -> Result<DownloadAttempt> {
     let resp = reqwest_client()
         .get(url)
@@ -1144,14 +1174,8 @@ async fn download_with_cap(url: &str, max_size: u64) -> Result<DownloadAttempt> 
     // Soft cap on the *compressed* download — well above max_size to allow
     // for highly compressible payloads but still bounded.
     let compressed_cap = max_size.saturating_mul(4);
-    let bytes = resp
-        .bytes()
-        .await
-        .with_context(|| format!("failed to read body of {url}"))?;
-    if (bytes.len() as u64) > compressed_cap {
-        bail!("download {url} exceeds compressed size cap of {compressed_cap} bytes");
-    }
-    Ok(DownloadAttempt::Bytes(bytes.to_vec()))
+    let bytes = read_body_capped(resp, url, compressed_cap).await?;
+    Ok(DownloadAttempt::Bytes(bytes))
 }
 
 struct StagedSkill {
@@ -1249,10 +1273,7 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
         // self-describing so this is reliable for non-malicious inputs and
         // catches the gzip-bomb case.
         if let Ok(size) = header.size() {
-            total_size = total_size.saturating_add(size);
-            if total_size > max_size {
-                return Err(InstallError::OversizedTarball { limit: max_size }.into());
-            }
+            total_size = add_entry_size(total_size, size, max_size)?;
         }
 
         // Detect prefix from the first entry. GitHub archives wrap everything
@@ -1276,7 +1297,7 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             }
         }
 
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type_is_link(entry_type) {
             link_paths.push(path_str);
             continue;
         }
@@ -1443,7 +1464,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
         if !is_safe_path(stripped_path) {
             return Err(InstallError::PathTraversal(stripped).into());
         }
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type_is_link(entry_type) {
             return Err(InstallError::SymlinkRejected.into());
         }
 
@@ -1473,10 +1494,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
             entry
                 .read_to_end(&mut buf)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            total_size = total_size.saturating_add(buf.len() as u64);
-            if total_size > max_size {
-                return Err(InstallError::OversizedTarball { limit: max_size }.into());
-            }
+            total_size = add_entry_size(total_size, buf.len() as u64, max_size)?;
             let mut out = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -1520,6 +1538,27 @@ pub(crate) fn is_safe_path(path: &Path) -> bool {
         }
     }
     true
+}
+
+/// Whether a tar entry is a symbolic or hard link.
+pub(crate) fn entry_type_is_link(entry_type: tar::EntryType) -> bool {
+    entry_type.is_symlink() || entry_type.is_hard_link()
+}
+
+/// Accumulate one entry's size, rejecting arithmetic overflow and totals above
+/// `max_size`. A total exactly equal to `max_size` is allowed.
+pub fn add_entry_size(
+    total: u64,
+    added: u64,
+    max_size: u64,
+) -> std::result::Result<u64, InstallError> {
+    let total = total
+        .checked_add(added)
+        .ok_or(InstallError::OversizedTarball { limit: max_size })?;
+    if total > max_size {
+        return Err(InstallError::OversizedTarball { limit: max_size });
+    }
+    Ok(total)
 }
 
 fn skill_target_path(name: &str, skills_dir: &Path) -> Result<PathBuf> {
@@ -1749,6 +1788,47 @@ mod tests {
     }
 
     #[test]
+    fn entry_type_is_link_accepts_only_link_entries() {
+        assert!(entry_type_is_link(tar::EntryType::Symlink));
+        assert!(entry_type_is_link(tar::EntryType::Link));
+        // The judgment is an exact match on the two link flavors; pin every
+        // other named variant so a future tar-crate reclassification cannot
+        // silently widen it. GNULongLink in particular is a metadata header
+        // ("long link name"), not a link entry.
+        for other in [
+            tar::EntryType::Regular,
+            tar::EntryType::Directory,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+            tar::EntryType::Fifo,
+            tar::EntryType::Continuous,
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::GNUSparse,
+            tar::EntryType::XHeader,
+            tar::EntryType::XGlobalHeader,
+        ] {
+            assert!(!entry_type_is_link(other), "{other:?} must not be a link");
+        }
+    }
+
+    #[test]
+    fn add_entry_size_rejects_entries_past_the_cap() {
+        assert_eq!(add_entry_size(0, 4, 5).unwrap(), 4);
+        // Exactly at the cap is still allowed (the check is `>`, not `>=`).
+        assert_eq!(add_entry_size(4, 1, 5).unwrap(), 5);
+        // One byte past the cap rejects with the oversized error.
+        let err = add_entry_size(5, 1, 5).unwrap_err();
+        assert!(matches!(err, InstallError::OversizedTarball { limit: 5 }));
+        // Overflow rejects even when saturation would otherwise stay at the cap.
+        let err = add_entry_size(u64::MAX, 1, u64::MAX).unwrap_err();
+        assert!(matches!(
+            err,
+            InstallError::OversizedTarball { limit: u64::MAX }
+        ));
+    }
+
+    #[test]
     fn parse_frontmatter_extracts_name() {
         let body = b"---\nname: hello\ndescription: greeter\n---\nbody\n";
         assert_eq!(parse_frontmatter_name(body).unwrap(), "hello");
@@ -1879,5 +1959,214 @@ mod tests {
             source_spec_string(&InstallSource::Registry("x".into())),
             "x"
         );
+    }
+
+    #[tokio::test]
+    async fn download_cap_bounds_receipt_not_just_the_final_buffer() {
+        // Review 5916462145: the cap must hold DURING receipt — an
+        // oversized body must abort mid-read instead of buffering whole.
+        // download_with_cap applies the *4 compression allowance itself;
+        // size the fixture against the compressed cap it will compare.
+        let max_size: u64 = 4096;
+        let compressed_cap: u64 = max_size * 4; // 16 KiB
+
+        // Listener serving two shapes. Shape 2 keeps streaming 16 KiB chunks
+        // until its write fails or a bound far above any kernel socket
+        // buffer is reached, and reports (write_failed, delivered). Under
+        // the bounded reader the client stops reading at the cap and drops
+        // the connection, so the server's writes fill the socket buffer and
+        // then fail on the reset — a mid-flight write failure with only a
+        // fraction delivered. A post-buffer reader (the pre-fix shape)
+        // consumes every byte, so the write never fails and the bound is
+        // reached. The 32 MiB bound exceeds every default loopback buffer
+        // ceiling (Linux tcp_rmem/wmem autotune maxes are a few MiB), so
+        // the outcome does not depend on platform buffer sizing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // Shape 1: declares an oversize Content-Length up front.
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let body = vec![b'a'; (compressed_cap + 1024) as usize]; // 17 KiB > cap
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+
+            // Shape 2: no Content-Length (streamed); keeps writing past the
+            // cap and tolerates the client hanging up mid-flight.
+            let (mut sock, _) = listener.accept().await.expect("accept 2");
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", "");
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = vec![b'b'; 16 * 1024];
+            let chunk_bound = 2048; // 32 MiB ≫ any loopback kernel buffer
+            let mut delivered = 0usize;
+            let mut write_failed = false;
+            for _ in 0..chunk_bound {
+                if sock.write_all(&chunk).await.is_err() {
+                    write_failed = true; // the client's cap aborted the read
+                    break;
+                }
+                delivered += 1;
+            }
+            (write_failed, delivered)
+        });
+
+        // Shape 1: the declared oversize is refused before any body byte.
+        let error = match download_with_cap(&format!("http://{addr}/declared"), max_size).await {
+            Err(error) => error,
+            Ok(attempt) => panic!("a declared oversize must be refused, got {attempt:?}"),
+        };
+        assert!(
+            error.to_string().contains("declares"),
+            "declared-size refusal: {error:#}"
+        );
+
+        // Shape 2: a streamed oversize aborts at the cap, not after — the
+        // client must stop reading and drop the connection while the server
+        // is still writing, which surfaces as the server's write failing
+        // with only a fraction of the bound delivered (a post-buffer revert
+        // consumes everything, so the write never fails).
+        let error = match download_with_cap(&format!("http://{addr}/streamed"), max_size).await {
+            Err(error) => error,
+            Ok(_) => panic!("a streamed oversize must abort at the cap"),
+        };
+        assert!(
+            error.to_string().contains("exceeds compressed size cap"),
+            "receipt-bound refusal: {error:#}"
+        );
+        let (write_failed, delivered) = server.await.expect("server task");
+        assert!(
+            write_failed,
+            "the client must abort the read and drop the connection at the cap; the server wrote \
+             all {delivered} bounded chunks without a write failure, which means the whole body \
+             was buffered"
+        );
+        assert!(
+            delivered < 2048,
+            "the write must fail before the 32 MiB bound; delivered {delivered}/2048 chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_index_read_is_capped_during_receipt() {
+        // The registry index rides the same during-receipt cap as the
+        // download sites. Shape 1 kills a revert that drops the routing
+        // entirely (the declared oversize must be refused before any body
+        // byte); shape 2 kills a fetch_registry-local buffer-then-post-check
+        // (the streamed oversize must abort the read mid-flight). A minimal
+        // under-cap document still parses, pinning the happy path.
+        assert_eq!(REGISTRY_INDEX_MAX_BYTES, 16 * 1024 * 1024);
+        let policy = NetworkPolicy {
+            default: Decision::Allow.into(),
+            allow: vec!["127.0.0.1".to_string()],
+            ..NetworkPolicy::default()
+        };
+
+        // Shape 1: declares an oversize Content-Length up front.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                REGISTRY_INDEX_MAX_BYTES + 1024
+            );
+            use tokio::io::AsyncWriteExt;
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&vec![b'a'; 1024]).await;
+        });
+        let url = format!("http://{addr}/declared.json");
+        let error = match fetch_registry(&policy, &url).await {
+            Err(error) => error,
+            Ok(result) => panic!("a declared oversize must be refused, got {result:?}"),
+        };
+        // `{:#}` renders the whole anyhow chain — the cap message is the
+        // source under the read context.
+        assert!(
+            format!("{error:#}").contains("declares"),
+            "declared-size refusal: {error:#}"
+        );
+        server.await.expect("server task");
+
+        // Shape 2: no Content-Length; keeps streaming past the cap and
+        // tolerates the client hanging up mid-flight (same kernel-buffer
+        // independence argument as the download receipt test).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 2");
+        let addr = listener.local_addr().expect("addr 2");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept 2");
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+            use tokio::io::AsyncWriteExt;
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = vec![b'b'; 16 * 1024];
+            let mut write_failed = false;
+            for _ in 0..3072 {
+                // 48 MiB ≫ the 16 MiB cap
+                if sock.write_all(&chunk).await.is_err() {
+                    write_failed = true; // the client's cap aborted the read
+                    break;
+                }
+            }
+            write_failed
+        });
+        let url = format!("http://{addr}/streamed.json");
+        let error = match fetch_registry(&policy, &url).await {
+            Err(error) => error,
+            Ok(_) => panic!("a streamed oversize must abort at the cap"),
+        };
+        assert!(
+            format!("{error:#}").contains("exceeds compressed size cap"),
+            "receipt-bound refusal: {error:#}"
+        );
+        assert!(
+            server.await.expect("server task 2"),
+            "the client must abort the read at the cap instead of buffering the whole body"
+        );
+
+        // Positive path: a small valid index parses through the same
+        // capped reader.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 3");
+        let addr = listener.local_addr().expect("addr 3");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept 3");
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let body = br#"{"skills": {}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        });
+        let url = format!("http://{addr}/small.json");
+        match fetch_registry(&policy, &url).await {
+            Ok(RegistryFetchResult::Loaded(doc)) => {
+                assert!(doc.skills.is_empty(), "minimal index parses to no skills");
+            }
+            Ok(other) => panic!("a small valid index must load, got {other:?}"),
+            Err(error) => panic!("a small valid index must parse: {error:#}"),
+        }
+        server.await.expect("server task 3");
     }
 }

@@ -2437,6 +2437,8 @@ pub struct SubAgentRuntime {
     ///
     /// `None` for legacy/test runtimes that never threaded a config.
     pub api_config: Option<std::sync::Arc<crate::config::Config>>,
+    /// Engine-resolved schema projection inherited by every descendant request.
+    pub tool_schema_policy: crate::config::ToolSchemaPolicy,
     pub model: String,
     /// Active UI/model locale used for generated human-facing worker names.
     /// Internal ids and session handles remain language-neutral.
@@ -2610,6 +2612,7 @@ impl SubAgentRuntime {
         Self {
             client,
             api_config: None,
+            tool_schema_policy: crate::config::ToolSchemaPolicy::Auto,
             model,
             locale_tag: "en".to_string(),
             auto_model: false,
@@ -2881,6 +2884,12 @@ impl SubAgentRuntime {
         self
     }
 
+    #[must_use]
+    pub fn with_tool_schema_policy(mut self, policy: crate::config::ToolSchemaPolicy) -> Self {
+        self.tool_schema_policy = policy;
+        self
+    }
+
     /// Preserve whether the parent session is using per-turn model routing.
     #[must_use]
     pub fn with_auto_model(mut self, auto_model: bool) -> Self {
@@ -2965,6 +2974,7 @@ impl SubAgentRuntime {
         Self {
             client: self.client.clone(),
             api_config: self.api_config.clone(),
+            tool_schema_policy: self.tool_schema_policy,
             model: self.model.clone(),
             locale_tag: self.locale_tag.clone(),
             auto_model: self.auto_model,
@@ -9872,6 +9882,10 @@ impl ToolSpec for AgentTool {
     /// knobs, deliberate/spawn-contract knobs, wait/status extras) stays
     /// parse-accepted unchanged for saved transcripts, ACP/MCP clients and
     /// Fleet configs, exactly like `token_budget`; see docs/SUBAGENTS.md.
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn input_schema(&self) -> Value {
         let target_required = json!([
             {
@@ -12154,14 +12168,40 @@ pub(crate) fn subagent_completion_from_result_with_ref_for_session(
 }
 
 const SUBAGENT_EVIDENCE_CHAR_BUDGET: usize = 4_000;
+/// Head/tail split for a clipped evidence block. Evidence tails carry the
+/// outcome (final verdicts, last check results), so a head-only clip dropped
+/// exactly the actionable part; mirror the summary stamper's head+tail split.
+const SUBAGENT_EVIDENCE_HEAD_CHARS: usize = 2_500;
+const SUBAGENT_EVIDENCE_TAIL_CHARS: usize = 1_500;
 
 fn clip_evidence_block(block: &str) -> (String, bool) {
     let total = block.chars().count();
     if total <= SUBAGENT_EVIDENCE_CHAR_BUDGET {
         return (block.to_string(), false);
     }
-    let clipped: String = block.chars().take(SUBAGENT_EVIDENCE_CHAR_BUDGET).collect();
-    (format!("{clipped}…"), true)
+    // Char-counting without materializing the block: `chars().collect()` on a
+    // multi-megabyte evidence section would transiently cost ~4 bytes per
+    // input byte. The scan is O(total) time with O(head + tail) space.
+    let head: String = block.chars().take(SUBAGENT_EVIDENCE_HEAD_CHARS).collect();
+    let tail_start = block
+        .char_indices()
+        .rev()
+        .nth(SUBAGENT_EVIDENCE_TAIL_CHARS - 1)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let tail: String = block[tail_start..].to_string();
+    let omitted = total
+        .saturating_sub(SUBAGENT_EVIDENCE_HEAD_CHARS)
+        .saturating_sub(SUBAGENT_EVIDENCE_TAIL_CHARS);
+    (
+        format!(
+            "{head}\n\n[Sub-agent evidence truncated: {SUBAGENT_EVIDENCE_HEAD_CHARS} + \
+             {SUBAGENT_EVIDENCE_TAIL_CHARS} of {total} chars shown; {omitted} chars omitted — \
+             the elided middle is not retrievable inline; re-open the child or read the changed \
+             files directly to verify material claims.]\n\n{tail}"
+        ),
+        true,
+    )
 }
 
 fn extract_evidence_block(text: &str) -> Option<String> {
@@ -13173,6 +13213,26 @@ async fn cancelled_subagent_result(
     }
 }
 
+/// Bound the malformed-arguments receipt at the consumer: the provenance
+/// field is plain serde input, so a foreign or hand-built response can carry
+/// an arbitrarily large recorded message and the child transcript must not
+/// absorb it (round-17 review). The cut lands on a char boundary and the
+/// ellipsis marks the truncation.
+fn malformed_arguments_receipt(tool_name: &str, core_message: &str) -> String {
+    const RECEIPT_BOUND_BYTES: usize = 1024;
+    if core_message.len() <= RECEIPT_BOUND_BYTES {
+        return format!("Error: Invalid input for tool '{tool_name}': {core_message}");
+    }
+    let mut cut = RECEIPT_BOUND_BYTES;
+    while !core_message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "Error: Invalid input for tool '{tool_name}': {}…",
+        &core_message[..cut]
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_subagent(
     runtime: &SubAgentRuntime,
@@ -13413,6 +13473,7 @@ async fn run_subagent(
                 .as_ref()
                 .and_then(|config| config.strict_tool_mode)
                 .unwrap_or(false),
+            runtime.tool_schema_policy,
         );
         let request_active_tool_names = tool_surface.active_names.clone();
         let has_tools = !tools.is_empty();
@@ -13911,6 +13972,43 @@ async fn run_subagent(
         );
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         for (tool_id, tool_name, tool_input) in tool_uses {
+            // The engine's object gate covers the parent turn loop, but this
+            // blocking child loop executes tool_use blocks straight from the
+            // blocking decoder. A Moonshot malformed/non-object argument
+            // payload arrives here as the malformed-arguments sentinel
+            // `{"raw_arguments": ...}` — a structurally valid JSON OBJECT,
+            // which a schema-permissive tool would otherwise accept where
+            // base's non-object fallback input was invalid for any object
+            // schema. Refusal is decided by the decoder's RECORDED
+            // provenance, never by the argument shape: a legitimate call
+            // whose arguments merely look like the sentinel (a third-party
+            // tool can declare exactly that schema) must reach its handler
+            // (round-14 review; round-16 review replaced the shape gate).
+            if let Some(core_message) = response
+                .malformed_tool_arguments
+                .as_ref()
+                .and_then(|receipts| receipts.get(&tool_id))
+            {
+                let receipt = malformed_arguments_receipt(&tool_name, core_message.as_str());
+                record_agent_progress(
+                    runtime,
+                    &agent_id,
+                    AgentProgressEventMeta::new(AgentWorkerStatus::RunningTool)
+                        .with_step(steps)
+                        .with_tool(tool_name.clone()),
+                    format!(
+                        "{}: tool '{tool_name}' received malformed arguments",
+                        format_step_counter(steps, max_steps)
+                    ),
+                );
+                tool_results.push(ContentBlock::ToolResult {
+                    tool_use_id: tool_id,
+                    content: ToolResult::error(receipt).content,
+                    is_error: None,
+                    content_blocks: None,
+                });
+                continue;
+            }
             let activity_tool_name = canonical_action_alias(&tool_name, &tool_input).to_string();
             let tool_display_name = subagent_progress_tool_display_name(&activity_tool_name);
             record_agent_progress(
@@ -16001,7 +16099,12 @@ impl SubAgentToolSurface {
         }
     }
 
-    fn request_tools(&mut self, catalog: Vec<Tool>, strict: bool) -> Vec<Tool> {
+    fn request_tools(
+        &mut self,
+        catalog: Vec<Tool>,
+        strict: bool,
+        schema_policy: crate::config::ToolSchemaPolicy,
+    ) -> Vec<Tool> {
         self.catalog = catalog;
         // A refresh that grew a cached schema past the collective bounds
         // evicts here, outside any result payload — park the note.
@@ -16010,7 +16113,8 @@ impl SubAgentToolSurface {
         let mut active_names = initial_active_tools(&self.catalog);
         active_names.extend(self.cache.names().map(str::to_string));
         self.active_names = active_names;
-        active_tools_for_request(&self.catalog, &self.active_names, strict).unwrap_or_default()
+        active_tools_for_request(&self.catalog, &self.active_names, strict, schema_policy)
+            .unwrap_or_default()
     }
 
     fn search(&mut self, name: &str, input: &Value) -> Result<String> {

@@ -582,11 +582,21 @@ pub fn migrates_legacy_ollama_cloud_route(kind: ProviderKind, base_url: &str) ->
 /// Direct K3 owns a different reasoning-control dialect from the Kimi Code
 /// membership endpoint. Keep this route guard exact so custom gateways and
 /// neighboring Moonshot paths do not inherit direct-K3 wire semantics.
+///
+/// The bare official hosts (`https://api.moonshot.ai`, `https://api.moonshot.cn`,
+/// no path) count as first-party too, mirroring the MiniMax arm: the client
+/// normalizes a version-less base URL by appending `/v1`, so a bare-host
+/// configuration dials the same documented endpoint as its `/v1` spelling and
+/// must not be classified as a gateway. Repeated trailing slashes count too,
+/// because the transport trims them all before appending `/v1`. Neighboring
+/// spellings — explicit ports, other paths, HTTP downgrades — stay fail-closed.
 #[must_use]
 pub fn is_exact_moonshot_platform_route(kind: ProviderKind, base_url: &str) -> bool {
     kind == ProviderKind::Moonshot
         && (is_exact_https_route(base_url, "api.moonshot.ai", "v1")
-            || is_exact_https_route(base_url, "api.moonshot.cn", "v1"))
+            || is_exact_https_route(base_url, "api.moonshot.cn", "v1")
+            || is_bare_https_authority(base_url, "api.moonshot.ai")
+            || is_bare_https_authority(base_url, "api.moonshot.cn"))
 }
 
 /// Whether a configured route is exactly xAI's first-party OpenAI-compatible
@@ -2388,6 +2398,25 @@ mod tests {
                 route
             ));
         }
+        // Round-19 coverage pin: the bare-authority arm
+        // (`is_bare_https_authority`) reclassifies version-less official hosts
+        // from gateway to first-party, which is what backs the direct-K3 wire
+        // dialect, `tool_choice` validation and native-search capability. It
+        // previously had no case in either arm of this test.
+        for bare_route in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            // Repeated trailing slashes: the transport trims them all before
+            // appending `/v1`, so this dials the same endpoint.
+            "https://api.moonshot.ai///",
+            "https://api.moonshot.cn",
+            "HTTPS://API.MOONSHOT.AI",
+        ] {
+            assert!(
+                is_exact_moonshot_platform_route(ProviderKind::Moonshot, bare_route),
+                "{bare_route} must count as the first-party Moonshot endpoint"
+            );
+        }
         for neighboring_route in [
             "https://api.moonshot.ai/V1",
             "http://api.moonshot.ai/v1",
@@ -2397,6 +2426,20 @@ mod tests {
             "https://api.moonshot.ai/v1/chat/completions",
             "https://api.moonshot.cn/v1/chat/completions",
             "https://api.kimi.com/coding/v1",
+            // Bare-authority neighbors must stay fail-closed: the arm matches
+            // the WHOLE authority, so a lookalike host, an explicit port, an
+            // HTTP downgrade, any path, a query string, or userinfo must not
+            // inherit direct Moonshot semantics.
+            "https://api.moonshot.ai.evil.com",
+            "https://api.moonshot.ai:443",
+            "http://api.moonshot.ai",
+            "https://api.moonshot.ai/v2",
+            "https://api.moonshot.ai?preview=1",
+            "https://user@api.moonshot.ai",
+            "https://api.moonshot.cn.evil.com",
+            "https://api.moonshot.cn:443",
+            "http://api.moonshot.cn",
+            "https://api.moonshot.cn/v2",
         ] {
             assert!(
                 !is_exact_moonshot_platform_route(ProviderKind::Moonshot, neighboring_route),

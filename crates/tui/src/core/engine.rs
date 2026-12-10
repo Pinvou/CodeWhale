@@ -491,8 +491,12 @@ pub struct EngineConfig {
     /// construction; the engine never touches disk for it.
     pub locale_tag: String,
     /// When true, force `tool_choice: "required"` and opt compatible function
-    /// schemas into DeepSeek beta strict mode.
+    /// schemas into strict mode. A tool that declares `strict: false` is
+    /// exempt on every provider: it keeps its declared schema and is never
+    /// sent as strict.
     pub strict_tool_mode: bool,
+    /// Provider-neutral tool schema projection, independent of `tool_choice`.
+    pub tool_schema_policy: crate::config::ToolSchemaPolicy,
     /// Workshop / large-tool-output routing (#548). `None` disables routing.
     pub workshop: Option<crate::tools::large_output_router::WorkshopConfig>,
     /// Which search backend `web_search` should use. Default: Firecrawl.
@@ -630,6 +634,7 @@ impl Default for EngineConfig {
             speech_output_dir: None,
             vision_config: None,
             strict_tool_mode: false,
+            tool_schema_policy: crate::config::ToolSchemaPolicy::Auto,
             goal_objective: None,
             goal_token_budget: None,
             goal_status: GoalStatus::Active,
@@ -4242,6 +4247,9 @@ impl Engine {
                             .await;
                         tracing::info!(target: "advisor", "advisor watcher {state}");
                     }
+                    Op::SetToolSchemaPolicy { policy } => {
+                        self.apply_tool_schema_policy(policy);
+                    }
                     Op::SetSearchProvider { provider } => {
                         self.config.search_provider = provider;
                     }
@@ -5527,6 +5535,7 @@ impl Engine {
                     &HashSet::new(),
                     &[],
                     false,
+                    self.config.tool_schema_policy,
                     Some(Vec::new()),
                     None,
                     Some(0),
@@ -5686,6 +5695,7 @@ impl Engine {
                 .with_locale_tag(route.locale_tag.clone())
                 .with_role_models(route.role_models.clone())
                 .with_api_config((*route.api_config).clone())
+                .with_tool_schema_policy(self.config.tool_schema_policy)
                 .with_auto_model(route.auto_model)
                 .with_reasoning_effort(route.reasoning_effort.clone(), route.reasoning_effort_auto)
                 .with_host_agent_profiles(Arc::clone(&self.config.fleet_roster))
@@ -5796,6 +5806,7 @@ impl Engine {
             &always_load,
             &input_policy.dynamic_active_tools,
             self.config.strict_tool_mode,
+            self.config.tool_schema_policy,
             allowed_tools,
             self.config.disallowed_tools.clone(),
             self.config.max_tool_calls,
@@ -7412,6 +7423,7 @@ impl Engine {
         .with_locale_tag(self.config.locale_tag.clone())
         .with_role_models(self.subagent_role_models())
         .with_api_config(self.api_config.clone())
+        .with_tool_schema_policy(self.config.tool_schema_policy)
         .with_auto_model(self.session.auto_model)
         .with_reasoning_effort(
             self.session.reasoning_effort.clone(),
@@ -7550,7 +7562,14 @@ impl Engine {
         .with_cancel_token(self.cancel_token.clone())
         .with_shell_policy(self.effective_turn_shell_policy(authority.shell_policy()))
         .with_trusted_external_paths(trusted_external_paths)
-        .with_follow_symlinks(self.config.workspace_follow_symlinks);
+        .with_follow_symlinks(self.config.workspace_follow_symlinks)
+        // The engine always owns an LSP manager (a disabled no-op when the
+        // feature is off), so the session LSP tools must receive it on the
+        // real registry path: leaving `lsp_manager` unset here made every
+        // production `lsp`/`read_lints` call — including the audited 1-64
+        // path batch — fail before reaching diagnostics (review 5926566445).
+        // A disabled manager answers with its own "LSP is disabled" error.
+        .with_lsp_manager(Arc::clone(&self.lsp_manager));
         ctx.persist_services_enabled = self.config.runtime_services.persist_services_enabled;
 
         // Hand the user-memory path to tools so the model-callable
@@ -8463,6 +8482,13 @@ impl Engine {
             }
         }
         catalog.extend(missing);
+    }
+
+    fn apply_tool_schema_policy(&mut self, policy: crate::config::ToolSchemaPolicy) {
+        if self.config.tool_schema_policy != policy {
+            self.config.tool_schema_policy = policy;
+            self.declare_prefix_change_if_unset("tool_surface");
+        }
     }
 
     /// First-set wins for the declared re-pin reason: an already-pending
@@ -9743,6 +9769,7 @@ mod idle_shutdown;
 mod run_completion;
 pub use run_completion::EngineRunCompletion;
 pub mod preview;
+pub(crate) use self::dispatch::bounded_raw_arguments_excerpt;
 pub(crate) use self::handle::ApprovalAckUnknownError;
 use crate::compaction::estimate_input_tokens_conservative;
 #[cfg(test)]
@@ -9789,12 +9816,16 @@ use self::approval::{ApprovalDecision, ApprovalResult, UserInputDecision};
 use self::dispatch::{
     ParallelToolResult, ParallelToolResultEntry, ToolApprovalStamp, ToolExecGuard, ToolExecOutcome,
     ToolExecutionBatch, ToolExecutionPlan, caller_allowed_for_tool, caller_type_for_tool_use,
-    final_tool_input, format_tool_error_with_schema, malformed_tool_arguments_error,
-    malformed_tool_arguments_input, mcp_tool_is_parallel_safe, parse_parallel_tool_calls,
-    parse_tool_input, plan_tool_execution_batches, stamp_tool_result_approval,
+    final_tool_input, format_tool_error_with_schema, malformed_tool_arguments_input,
+    mcp_tool_is_parallel_safe, parse_parallel_tool_calls, plan_tool_execution_batches,
+    stamp_tool_result_approval,
 };
+// The blocking response decoder represents one malformed Moonshot tool call
+// through the same per-tool sentinel instead of failing the whole response
+// (review 4689524205); aliased re-export beside the engine's private import.
+pub(crate) use self::dispatch::malformed_tool_arguments_input as malformed_tool_arguments_sentinel;
 #[cfg(test)]
-use self::dispatch::{format_tool_error, should_parallelize_tool_batch};
+use self::dispatch::{format_tool_error, parse_tool_input, should_parallelize_tool_batch};
 #[cfg(test)]
 use self::lsp_hooks::edited_paths_for_tool;
 #[cfg(test)]

@@ -338,7 +338,7 @@ fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -
         return TokenOutcome::keep_and_arm(CredentialArm::IfShaped);
     }
 
-    let lowered = token.to_ascii_lowercase();
+    let lowered = unwrap_token(token).to_ascii_lowercase();
     if SECRET_VALUE_PREFIXES
         .iter()
         .any(|prefix| lowered.starts_with(prefix))
@@ -359,8 +359,8 @@ fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -
 /// Strip the punctuation a token picks up from surrounding prose.
 fn unwrap_token(token: &str) -> &str {
     token
-        .trim_start_matches(['(', '[', '"', '\'', '<'])
-        .trim_end_matches([',', '.', ';', ':', ')', ']', '"', '\'', '>', '!', '?'])
+        .trim_start_matches(['(', '[', '"', '\'', '<', '`'])
+        .trim_end_matches([',', '.', ';', ':', ')', ']', '"', '\'', '>', '`', '!', '?'])
 }
 
 /// Whether a token is an HTTP authorization scheme keyword (and nothing else),
@@ -606,6 +606,20 @@ mod tests {
             redaction.text()
         );
         assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+    }
+
+    #[test]
+    fn wrapped_provider_tokens_are_replaced() {
+        for token in [
+            "\"sk-live-abc123\"",
+            "'sk-live-abc123'",
+            "`sk-live-abc123`",
+            "(sk-live-abc123)",
+        ] {
+            let redaction = redact_for_disclosure(token);
+            assert_eq!(redaction.text(), SECRET_PLACEHOLDER, "{token}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
     }
 
     /// The credential in an `Authorization` header is a *separate token* from

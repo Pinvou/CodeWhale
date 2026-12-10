@@ -1413,6 +1413,19 @@ pub trait ToolSpec: Send + Sync {
     /// Returns the JSON Schema for the tool's input parameters.
     fn input_schema(&self) -> Value;
 
+    /// Explicit strict-mode choice, honored on every provider. `None` keeps
+    /// the normal behavior (Moonshot applies its strict schema projection,
+    /// and a strict tool mode opts the schema in when it is eligible).
+    /// `Some(false)` is a provider-independent opt-out from strict schema
+    /// handling: the registry keeps the declared schema, no strict tool mode
+    /// rewrites it, and only a tool whose contract needs a schema outside the
+    /// strict subset (composition, bounds, dependent keywords) should return
+    /// it. On Moonshot Chat Completions that is the relaxed lane, which still
+    /// requires a provable object root.
+    fn strict(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns the capabilities this tool has.
     fn capabilities(&self) -> Vec<ToolCapability>;
 

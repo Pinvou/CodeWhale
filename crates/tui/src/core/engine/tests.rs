@@ -13,10 +13,11 @@ use super::context::COMPACTION_SUMMARY_MARKER;
 use super::dispatch::ToolExecOutcome;
 use super::streaming::{TOOL_CALL_END_MARKERS, TOOL_CALL_MARKER_PAIRS};
 use super::turn_loop::{
-    auto_review_block_tool_error, initial_stream_error_user_message,
-    preview_request_error_user_message, registered_tool_approval_required,
-    registered_tool_forces_prompt, replace_runtime_mcp_tools, repo_law_must_block_without_prompt,
-    requested_sandbox_escalation, sandbox_escalation_denial, workspace_write_carve_out_applies,
+    auto_review_block_tool_error, forced_tool_choice_downgrade_diagnostic,
+    initial_stream_error_user_message, preview_request_error_user_message,
+    registered_tool_approval_required, registered_tool_forces_prompt, replace_runtime_mcp_tools,
+    repo_law_must_block_without_prompt, requested_sandbox_escalation, sandbox_escalation_denial,
+    turn_tool_choice, workspace_write_carve_out_applies,
 };
 use crate::config::ApiProvider;
 use crate::models::{SystemBlock, Usage};
@@ -915,6 +916,89 @@ fn custom_route_config_reload_rebuilds_client_when_identity_is_unchanged() {
     assert_eq!(
         engine.api_config.deepseek_base_url(),
         "http://127.0.0.1:18182/v1"
+    );
+}
+
+#[test]
+fn set_tool_schema_policy_invalidates_only_on_change_and_preserves_first_reason() {
+    for (initial_reason, policy, expected_reason) in [
+        (None, crate::config::ToolSchemaPolicy::Auto, None),
+        (
+            None,
+            crate::config::ToolSchemaPolicy::Relaxed,
+            Some("tool_surface"),
+        ),
+        (
+            Some("resume"),
+            crate::config::ToolSchemaPolicy::Relaxed,
+            Some("resume"),
+        ),
+    ] {
+        let (mut engine, _handle) = Engine::new(EngineConfig::default(), &Config::default());
+        engine.session.pending_prefix_change_reason = initial_reason.map(str::to_string);
+
+        engine.apply_tool_schema_policy(policy);
+
+        assert_eq!(engine.config.tool_schema_policy, policy);
+        assert_eq!(
+            engine.session.pending_prefix_change_reason.as_deref(),
+            expected_reason
+        );
+    }
+}
+
+#[test]
+fn host_explicit_relaxed_policy_survives_validated_route_install() {
+    let config = goal_custom_route_config();
+    let (mut engine, _handle) = Engine::new(
+        EngineConfig {
+            tool_schema_policy: crate::config::ToolSchemaPolicy::Relaxed,
+            ..EngineConfig::default()
+        },
+        &config,
+    );
+    let mut route_config = config;
+    route_config.tool_schema_policy = Some(crate::config::ToolSchemaPolicy::Auto);
+    let route = resolve_runtime_route(&route_config, ApiProvider::Custom, Some("local-model"))
+        .expect("resolve route")
+        .validate()
+        .expect("preflight route");
+
+    engine.install_validated_runtime_route(route);
+
+    assert_eq!(
+        engine.config.tool_schema_policy,
+        crate::config::ToolSchemaPolicy::Relaxed
+    );
+}
+
+#[test]
+fn host_explicit_relaxed_policy_survives_injected_route_install() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let config = goal_custom_route_config();
+    let mock = Arc::new(MockLlmClient::new(vec![canned::simple_text_turn("unused")]));
+    let client: crate::core::model_client::SharedModelClient = mock;
+    let (mut engine, _handle) = Engine::new_with_model_client(
+        EngineConfig {
+            tool_schema_policy: crate::config::ToolSchemaPolicy::Relaxed,
+            ..EngineConfig::default()
+        },
+        &config,
+        client,
+    );
+    let mut route_config = config;
+    route_config.tool_schema_policy = Some(crate::config::ToolSchemaPolicy::Auto);
+    let route = resolve_runtime_route(&route_config, ApiProvider::Custom, Some("local-model"))
+        .expect("resolve route");
+
+    engine
+        .install_resolved_runtime_route(route)
+        .expect("install injected route");
+
+    assert_eq!(
+        engine.config.tool_schema_policy,
+        crate::config::ToolSchemaPolicy::Relaxed
     );
 }
 
@@ -5896,6 +5980,7 @@ fn policy_for_catalog(
         &HashSet::new(),
         &[],
         false,
+        crate::config::ToolSchemaPolicy::Auto,
         allowed_tools,
         disallowed_tools,
         None,
@@ -7634,6 +7719,7 @@ fn test_tool_surface(
         &engine.config.tools_always_load,
         &[],
         engine.config.strict_tool_mode,
+        engine.config.tool_schema_policy,
         engine.config.allowed_tools.clone(),
         engine.config.disallowed_tools.clone(),
         engine.config.max_tool_calls,
@@ -7704,6 +7790,7 @@ async fn normal_repl_kernel_persists_across_user_turns() {
         ),
     ]));
     mock.push_message_response(MessageResponse {
+        malformed_tool_arguments: None,
         id: "kernel-child".to_string(),
         r#type: "message".to_string(),
         role: "assistant".to_string(),
@@ -7840,6 +7927,61 @@ async fn snapshot_for_catalog(
         .expect("request snapshot")
 }
 
+#[test]
+fn tool_schema_policy_controls_strict_projection_without_changing_tool_choice() {
+    let mut catalog = vec![
+        catalog_tool("incoming_unset"),
+        catalog_tool("incoming_strict"),
+        catalog_tool("incoming_relaxed"),
+    ];
+    catalog[0].input_schema = json!({
+        "anyOf": [
+            {"type": "object", "properties": {"outline": {"type": "string"}}},
+            {"type": "object", "properties": {"content": {"type": "string"}}}
+        ],
+        "dependentSchemas": {"kind": {"required": ["outline"]}}
+    });
+    catalog[1].strict = Some(true);
+    catalog[1].input_schema = json!({
+        "type": "object",
+        "properties": {"mode": {"const": "fast"}, "query": {"type": "string"}}
+    });
+    catalog[2].strict = Some(false);
+    let active = catalog
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<HashSet<_>>();
+
+    let automatic = active_tools_for_request(
+        &catalog,
+        &active,
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("automatic tool selection");
+    for (selected, incoming) in automatic.iter().zip(&catalog) {
+        assert_eq!(selected.strict, incoming.strict);
+        assert_eq!(selected.input_schema, incoming.input_schema);
+    }
+
+    let relaxed = active_tools_for_request(
+        &catalog,
+        &active,
+        true,
+        crate::config::ToolSchemaPolicy::Relaxed,
+    )
+    .expect("relaxed tool selection");
+    for (selected, incoming) in relaxed.iter().zip(&catalog) {
+        assert_eq!(selected.strict, Some(false));
+        assert_eq!(selected.input_schema, incoming.input_schema);
+    }
+
+    // The strict/relaxed selection above is this PR's schema-policy
+    // propagation. The forced-choice selector the preview uses is the
+    // shared route-aware `turn_tool_choice` (round-19 review P2 on the
+    // strict-intersection split), whose pins live with the selector.
+}
+
 #[tokio::test]
 async fn request_selector_distinguishes_absent_tools_from_present_empty_tools() {
     let workspace = tempdir().expect("tempdir");
@@ -7855,7 +7997,12 @@ async fn request_selector_distinguishes_absent_tools_from_present_empty_tools() 
         strict: None,
         cache_control: None,
     };
-    let selected = active_tools_for_request(&[deferred_only], &HashSet::new(), false);
+    let selected = active_tools_for_request(
+        &[deferred_only],
+        &HashSet::new(),
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+    );
     let present_empty = crate::tool_inspection::ToolInspectionSnapshot::from_prepared_request(
         "turn",
         0,
@@ -9668,94 +9815,97 @@ async fn injected_chat_content_filter_never_becomes_a_completed_answer() {
 async fn injected_model_complete_tool_block_at_max_output_tokens_executes() {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
-    let workspace = tempdir().expect("tempdir");
-    fs::write(
-        workspace.path().join("truncated-tool-ran.txt"),
-        "truncated-tool-executed",
-    )
-    .expect("write fixture");
-    let usage = Usage {
-        input_tokens: 52,
-        output_tokens: 23,
-        ..Default::default()
-    };
-    let truncated_tool_turn = vec![
-        canned::message_start("mock_msg_truncated_tool"),
-        canned::tool_use_block_start(0, "call-truncated", "File"),
-        canned::tool_input_delta(0, r#"{"action":"read","path":"truncated-tool-ran.txt"}"#),
-        canned::block_stop(0),
-        canned::message_delta("max_output_tokens", Some(usage.clone())),
-        canned::message_stop(),
-    ];
-    let followup_turn = canned::simple_text_turn("Done.");
-    let mock = std::sync::Arc::new(MockLlmClient::new(vec![truncated_tool_turn, followup_turn]));
-    let client: crate::core::model_client::SharedModelClient = mock.clone();
-    let (engine, handle) = Engine::new_with_model_client(
-        deterministic_engine_config(workspace.path()),
-        &Config::default(),
-        client,
-    );
-    let task = tokio::spawn(engine.run());
-    handle
-        .send(external_user_message_op(
-            "Read the fixture file.",
-            AppMode::Agent,
+    for stop_reason in ["max_output_tokens", "length"] {
+        let workspace = tempdir().expect("tempdir");
+        fs::write(
+            workspace.path().join("truncated-tool-ran.txt"),
+            "truncated-tool-executed",
+        )
+        .expect("write fixture");
+        let usage = Usage {
+            input_tokens: 52,
+            output_tokens: 23,
+            ..Default::default()
+        };
+        let truncated_tool_turn = vec![
+            canned::message_start("mock_msg_truncated_tool"),
+            canned::tool_use_block_start(0, "call-truncated", "File"),
+            canned::tool_input_delta(0, r#"{"action":"read","path":"truncated-tool-ran.txt"}"#),
+            canned::block_stop(0),
+            canned::message_delta(stop_reason, Some(usage.clone())),
+            canned::message_stop(),
+        ];
+        let followup_turn = canned::simple_text_turn("Done.");
+        let mock =
+            std::sync::Arc::new(MockLlmClient::new(vec![truncated_tool_turn, followup_turn]));
+        let client: crate::core::model_client::SharedModelClient = mock.clone();
+        let (engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
             &Config::default(),
-        ))
-        .await
-        .expect("send truncated-tool trajectory");
+            client,
+        );
+        let task = tokio::spawn(engine.run());
+        handle
+            .send(external_user_message_op(
+                "Read the fixture file.",
+                AppMode::Agent,
+                &Config::default(),
+            ))
+            .await
+            .expect("send truncated-tool trajectory");
 
-    let mut saw_turn_usage = false;
-    let mut saw_tool_start = false;
-    let mut saw_tool_success = false;
-    let mut rx = handle.rx_event.write().await;
-    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
-        .await
-        .expect("timed out waiting for truncated-tool trajectory")
-    {
-        match event {
-            Event::TurnUsage { .. } => saw_turn_usage = true,
-            Event::ToolCallStarted { id, name, .. } => {
-                assert_eq!(id, "call-truncated");
-                assert_eq!(name, "File");
-                saw_tool_start = true;
+        let mut saw_turn_usage = false;
+        let mut saw_tool_start = false;
+        let mut saw_tool_success = false;
+        let mut rx = handle.rx_event.write().await;
+        while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+            .await
+            .expect("timed out waiting for truncated-tool trajectory")
+        {
+            match event {
+                Event::TurnUsage { .. } => saw_turn_usage = true,
+                Event::ToolCallStarted { id, name, .. } => {
+                    assert_eq!(id, "call-truncated");
+                    assert_eq!(name, "File");
+                    saw_tool_start = true;
+                }
+                Event::ToolCallComplete {
+                    id, name, result, ..
+                } => {
+                    assert_eq!(id, "call-truncated");
+                    assert_eq!(name, "File");
+                    let result = result.expect("complete tool call closes with a tool result");
+                    assert!(
+                        result.success,
+                        "complete tool call must be accepted and executed: {result:?}"
+                    );
+                    saw_tool_success = true;
+                }
+                Event::TurnComplete { status, error, .. } => {
+                    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                    assert!(error.is_none(), "no terminal error expected: {error:?}");
+                    break;
+                }
+                _ => {}
             }
-            Event::ToolCallComplete {
-                id, name, result, ..
-            } => {
-                assert_eq!(id, "call-truncated");
-                assert_eq!(name, "File");
-                let result = result.expect("complete tool call closes with a tool result");
-                assert!(
-                    result.success,
-                    "complete tool call must be accepted and executed: {result:?}"
-                );
-                saw_tool_success = true;
-            }
-            Event::TurnComplete { status, error, .. } => {
-                assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
-                assert!(error.is_none(), "no terminal error expected: {error:?}");
-                break;
-            }
-            _ => {}
         }
-    }
-    drop(rx);
+        drop(rx);
 
-    assert!(saw_turn_usage, "reported usage must be emitted");
-    assert!(saw_tool_start, "the streamed tool lifecycle must open");
-    assert!(
-        saw_tool_success,
-        "the complete tool call must be accepted and executed"
-    );
-    let requests = mock.captured_requests();
-    assert_eq!(
-        requests.len(),
-        2,
-        "the loop must continue with a follow-up request after the tool result"
-    );
-    handle.send(Op::Shutdown).await.expect("shutdown engine");
-    task.await.expect("engine task");
+        assert!(saw_turn_usage, "reported usage must be emitted");
+        assert!(saw_tool_start, "the streamed tool lifecycle must open");
+        assert!(
+            saw_tool_success,
+            "the complete tool call must be accepted and executed"
+        );
+        let requests = mock.captured_requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the loop must continue with a follow-up request after the tool result"
+        );
+        handle.send(Op::Shutdown).await.expect("shutdown engine");
+        task.await.expect("engine task");
+    }
 }
 
 #[tokio::test]
@@ -9809,7 +9959,12 @@ async fn injected_model_receives_malformed_tool_feedback_and_recovers() {
     }
     drop(rx);
     let feedback = validation_feedback.expect("validation feedback event");
-    assert!(feedback.to_ascii_lowercase().contains("path"), "{feedback}");
+    assert!(
+        feedback
+            .to_ascii_lowercase()
+            .contains("missing required field 'path'"),
+        "the feedback must name `path` as the missing required field, not          merely contain the substring: {feedback}"
+    );
     assert!(
         recovered,
         "model must get a follow-up turn after tool failure"
@@ -9817,6 +9972,1181 @@ async fn injected_model_receives_malformed_tool_feedback_and_recovers() {
     assert_eq!(mock.call_count(), 2);
     handle.send(Op::Shutdown).await.expect("shutdown engine");
     task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn moonshot_unclosed_tool_blocks_fail_closed_and_replay_raw_arguments() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    for arguments in ["", " ", "{"] {
+        let workspace = tempdir().expect("tempdir");
+        let malformed_turn = vec![
+            canned::message_start("moonshot-unclosed"),
+            canned::tool_use_block_start(0, "call-unclosed", "File"),
+            canned::tool_input_delta(0, arguments),
+            canned::message_delta("tool_use", None),
+            canned::message_stop(),
+        ];
+        let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+            malformed_turn,
+            canned::simple_text_turn("Recovered after malformed arguments."),
+        ]));
+        let client: crate::core::model_client::SharedModelClient = mock.clone();
+        let config = Config {
+            provider: Some("moonshot".to_string()),
+            default_text_model: Some("kimi-k3".to_string()),
+            ..Default::default()
+        };
+        let (engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &config,
+            client,
+        );
+        let task = tokio::spawn(engine.run());
+        handle
+            .send(external_user_message_op(
+                "Validate unclosed tool arguments.",
+                AppMode::Agent,
+                &config,
+            ))
+            .await
+            .expect("send unclosed trajectory");
+
+        let mut malformed_error = None;
+        let mut rx = handle.rx_event.write().await;
+        while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+            .await
+            .expect("timed out waiting for unclosed tool validation")
+        {
+            match event {
+                Event::ToolCallComplete { name, result, .. } if name == "File" => {
+                    malformed_error = Some(match result {
+                        Ok(result) => result.content,
+                        Err(error) => error.to_string(),
+                    });
+                }
+                Event::TurnComplete { status, error, .. } => {
+                    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(rx);
+        let error = malformed_error.expect("malformed tool result");
+        assert!(
+            error.contains("malformed tool arguments from model")
+                && (error.contains("expected valid JSON")
+                    || error.contains("expected a JSON object")),
+            "the receipt names the malformed-arguments gate, not any json mention: {error}"
+        );
+
+        let requests = mock.captured_requests();
+        assert_eq!(requests.len(), 2);
+        let replayed = requests[1]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                crate::models::ContentBlock::ToolUse { input, .. }
+                    if input.get("raw_arguments").is_some() =>
+                {
+                    Some(input)
+                }
+                _ => None,
+            })
+            .expect("raw_arguments object on the next replay");
+        // The sentinel must carry the ORIGINAL raw buffer verbatim so a
+        // follow-up turn can re-parse it; pin the exact payload, not just
+        // the key's presence.
+        assert_eq!(
+            replayed.get("raw_arguments"),
+            Some(&json!(arguments)),
+            "sentinel must replay the original raw buffer verbatim: {replayed}"
+        );
+        handle.send(Op::Shutdown).await.expect("shutdown engine");
+        task.await.expect("engine task");
+    }
+}
+
+#[tokio::test]
+async fn tool_started_is_emitted_exactly_once_for_normal_and_unclosed_stops() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    for unclosed in [false, true] {
+        let workspace = tempdir().expect("tempdir");
+        fs::write(workspace.path().join("lifecycle.txt"), "lifecycle").expect("fixture");
+        let mut turn = vec![
+            canned::message_start("moonshot-lifecycle"),
+            canned::tool_use_block_start(0, "call-lifecycle", "tool_search"),
+            canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        ];
+        if !unclosed {
+            turn.push(canned::block_stop(0));
+        }
+        turn.extend([
+            canned::message_delta("tool_use", None),
+            canned::message_stop(),
+        ]);
+        let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+            turn,
+            canned::simple_text_turn("Lifecycle complete."),
+        ]));
+        let client: crate::core::model_client::SharedModelClient = mock.clone();
+        let config = Config {
+            provider: Some("openai".to_string()),
+            default_text_model: Some("gpt-5.5".to_string()),
+            ..Default::default()
+        };
+        let (engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &config,
+            client,
+        );
+        let task = tokio::spawn(engine.run());
+        handle
+            .send(external_user_message_op(
+                "Read the lifecycle fixture.",
+                AppMode::Agent,
+                &config,
+            ))
+            .await
+            .expect("send lifecycle trajectory");
+
+        let mut starts = 0;
+        let mut completions = 0;
+        let mut lifecycle = Vec::new();
+        let mut rx = handle.rx_event.write().await;
+        while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+            .await
+            .expect("timed out waiting for lifecycle completion")
+        {
+            match event {
+                Event::ToolCallStarted { name, .. } if name == "tool_search" => {
+                    starts += 1;
+                    lifecycle.push("started");
+                }
+                Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                    completions += 1;
+                    lifecycle.push("completed");
+                    assert_tool_executed(result, "valid arguments must execute");
+                }
+                Event::TurnComplete { status, error, .. } => {
+                    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(rx);
+        assert_eq!(starts, 1, "unclosed={unclosed}");
+        assert_eq!(completions, 1, "unclosed={unclosed}");
+        assert_eq!(lifecycle, ["started", "completed"], "unclosed={unclosed}");
+        handle.send(Op::Shutdown).await.expect("shutdown engine");
+        task.await.expect("engine task");
+    }
+}
+
+#[tokio::test]
+async fn provider_error_and_length_never_execute_unclosed_valid_tool_arguments() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    for (label, text_fallback, terminal) in [
+        (
+            "provider error",
+            false,
+            StreamEvent::Error {
+                error: json!({"message": "provider interrupted the stream"}),
+            },
+        ),
+        ("length", false, canned::message_delta("length", None)),
+        (
+            "text fallback provider error",
+            true,
+            StreamEvent::Error {
+                error: json!({"message": "provider interrupted the stream"}),
+            },
+        ),
+    ] {
+        let workspace = tempdir().expect("tempdir");
+        let mut turn = vec![canned::message_start("incomplete-tool")];
+        if text_fallback {
+            turn.extend([
+                canned::text_block_start(0),
+                canned::text_delta(
+                    0,
+                    "<invoke name=\"tool_search\"><parameter name=\"query\">read</parameter></invoke>",
+                ),
+            ]);
+        } else {
+            turn.extend([
+                canned::tool_use_block_start(0, "call-incomplete", "tool_search"),
+                canned::tool_input_delta(0, r#"{"query":"read"}"#),
+            ]);
+        }
+        turn.push(terminal);
+        let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn]));
+        let client: crate::core::model_client::SharedModelClient = mock.clone();
+        let config = Config::default();
+        let (engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &config,
+            client,
+        );
+        let task = tokio::spawn(engine.run());
+        handle
+            .send(external_user_message_op(
+                "This valid-looking tool call must not execute.",
+                AppMode::Agent,
+                &config,
+            ))
+            .await
+            .expect("send incomplete stream");
+
+        let mut starts = 0;
+        let mut completions = 0;
+        let mut rx = handle.rx_event.write().await;
+        while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+            .await
+            .expect("timed out waiting for incomplete tool rejection")
+        {
+            match event {
+                Event::ToolCallStarted { name, .. } if name == "tool_search" => starts += 1,
+                Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                    completions += 1;
+                    let error = result.expect_err("incomplete arguments must not execute");
+                    assert!(
+                        error.to_string().contains("without normal completion"),
+                        "{label}: {error}"
+                    );
+                }
+                Event::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        drop(rx);
+        assert_eq!(starts, 0, "{label}");
+        assert_eq!(completions, 1, "{label}");
+        handle.send(Op::Shutdown).await.expect("shutdown engine");
+        task.await.expect("engine task");
+    }
+}
+
+#[tokio::test]
+async fn provider_error_after_a_closed_tool_block_does_not_execute_the_call() {
+    // Review 4689524046: ContentBlockStop finalizes the arguments and
+    // removes the tool from the open set, so a provider error frame AFTER
+    // the close used to leave the completed call fully executable before
+    // the saved turn error was ever consulted. The abnormal-termination
+    // invalidation must also cover already-closed blocks.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let turn = vec![
+        canned::message_start("closed-tool-error"),
+        canned::tool_use_block_start(0, "call-closed", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        StreamEvent::Error {
+            error: json!({"message": "provider interrupted after the tool block"}),
+        },
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "This closed tool call must not execute after the stream errored.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send closed-tool error stream");
+
+    let mut starts = 0;
+    let mut completions = 0;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the closed-tool rejection")
+    {
+        match event {
+            // The start event is emitted when the block CLOSES, before the
+            // error frame arrives — that is announcement, not execution.
+            // Non-execution is proven by the per-tool rejection receipt
+            // below.
+            Event::ToolCallStarted { name, .. } if name == "tool_search" => starts += 1,
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                completions += 1;
+                let error = result.expect_err("closed arguments must not execute");
+                assert!(
+                    error.to_string().contains("without normal completion"),
+                    "{error}"
+                );
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert_eq!(starts, 1, "exactly the block-close announcement");
+    assert_eq!(completions, 1, "the closed call is rejected per-tool");
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn length_stop_with_a_provider_error_fails_closed_instead_of_clean_length() {
+    // Review 4689524046: a `length` stop followed by an error frame is a
+    // billed incomplete response. The clean-length acceptance branch keyed
+    // on `stream_errors == 0`, which the error frame never incremented, so
+    // the turn silently took the accept-and-continue path.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let turn = vec![
+        canned::message_start("length-error"),
+        canned::tool_use_block_start(0, "call-length", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        canned::message_delta("length", None),
+        StreamEvent::Error {
+            error: json!({"message": "provider interrupted at the length stop"}),
+        },
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A length stop with an error frame must fail closed.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send length+error stream");
+
+    let mut starts = 0;
+    let mut completions = 0;
+    let mut turn_failed = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the failed turn")
+    {
+        match event {
+            Event::ToolCallStarted { name, .. } if name == "tool_search" => starts += 1,
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                completions += 1;
+                let receipt = result.expect("the ladder answers per-tool");
+                assert!(
+                    receipt.content.contains("Not executed"),
+                    "the receipt must not carry tool output: {receipt:?}"
+                );
+                assert_eq!(
+                    receipt
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("side_effect_status"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("not_started"),
+                    "the billed incomplete response must not reach the tool: {receipt:?}"
+                );
+            }
+            Event::TurnComplete { status, .. } => {
+                turn_failed = status == TurnOutcomeStatus::Failed;
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert_eq!(
+        starts, 1,
+        "only the block-close announcement; execution is proven absent by the receipt"
+    );
+    assert_eq!(completions, 1);
+    assert!(
+        turn_failed,
+        "the turn must fail closed on the billed incomplete response"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn clean_length_still_executes_a_closed_complete_tool_call() {
+    // The deliberately preserved shape: a `length` stop on an otherwise
+    // clean stream keeps an already-closed complete call executable, and
+    // the truncation is surfaced as a bounded observation instead.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let followup = vec![
+        canned::message_start("after-tool"),
+        canned::text_block_start(0),
+        canned::text_delta(0, "done"),
+        canned::block_stop(0),
+        canned::message_delta("stop", None),
+        canned::message_stop(),
+    ];
+    let turn = vec![
+        canned::message_start("length-clean"),
+        canned::tool_use_block_start(0, "call-clean-length", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        canned::message_delta("length", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn, followup]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A clean length stop accepts the complete call.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send clean-length stream");
+
+    let mut started = false;
+    let mut completed_ok = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the clean-length continuation")
+    {
+        match event {
+            Event::ToolCallStarted { name, .. } if name == "tool_search" => started = true,
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                assert_tool_executed(result, "the clean-length call");
+                completed_ok = true;
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(started);
+    assert!(completed_ok, "the clean-length closed call must execute");
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn clean_model_length_stop_still_executes_a_closed_complete_tool_call() {
+    // Review round 4: `model_length` must classify as an output-limit stop in
+    // the shared models predicate, exactly like `length`, so the acceptance
+    // ladder keeps an already-closed complete call executable. Before the
+    // unification the wide engine-local predicate knew the spelling but the
+    // narrow shared one did not, so a clean `model_length` stop invalidated
+    // the closed call (per-tool invalid_input) and skipped the ladder.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let followup = vec![
+        canned::message_start("after-tool"),
+        canned::text_block_start(0),
+        canned::text_delta(0, "done"),
+        canned::block_stop(0),
+        canned::message_delta("stop", None),
+        canned::message_stop(),
+    ];
+    let turn = vec![
+        canned::message_start("model-length-clean"),
+        canned::tool_use_block_start(0, "call-clean-model-length", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        canned::message_delta("model_length", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn, followup]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A clean model_length stop accepts the complete call.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send clean-model-length stream");
+
+    let mut started = false;
+    let mut completed_ok = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the clean-model-length continuation")
+    {
+        match event {
+            Event::ToolCallStarted { name, .. } if name == "tool_search" => started = true,
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                assert_tool_executed(result, "the clean model_length call");
+                completed_ok = true;
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(started);
+    assert!(
+        completed_ok,
+        "the clean model_length closed call must execute"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn model_length_stop_with_a_provider_error_fails_closed_instead_of_clean_model_length() {
+    // Review round 4: the model_length twin of
+    // `length_stop_with_a_provider_error_fails_closed_instead_of_clean_length`.
+    // A `model_length` stop followed by an error frame is a billed incomplete
+    // response: the acceptance ladder must not fire and the turn must fail
+    // closed instead of executing the closed call.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let turn = vec![
+        canned::message_start("model-length-error"),
+        canned::tool_use_block_start(0, "call-model-length", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        canned::message_delta("model_length", None),
+        StreamEvent::Error {
+            error: json!({"message": "provider interrupted at the model_length stop"}),
+        },
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A model_length stop with an error frame must fail closed.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send model_length+error stream");
+
+    let mut starts = 0;
+    let mut completions = 0;
+    let mut turn_failed = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the failed turn")
+    {
+        match event {
+            Event::ToolCallStarted { name, .. } if name == "tool_search" => starts += 1,
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                completions += 1;
+                let receipt = result.expect("the ladder answers per-tool");
+                assert!(
+                    receipt.content.contains("Not executed"),
+                    "the receipt must not carry tool output: {receipt:?}"
+                );
+                assert_eq!(
+                    receipt
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("side_effect_status"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("not_started"),
+                    "the billed incomplete response must not reach the tool: {receipt:?}"
+                );
+            }
+            Event::TurnComplete { status, .. } => {
+                turn_failed = status == TurnOutcomeStatus::Failed;
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert_eq!(
+        starts, 1,
+        "only the block-close announcement; execution is proven absent by the receipt"
+    );
+    assert_eq!(completions, 1);
+    assert!(
+        turn_failed,
+        "the turn must fail closed on the billed incomplete response"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn clean_output_limit_superset_stop_keeps_a_closed_call_executable() {
+    // Round-6 review: `stream_stop_reason_allows_tool_execution` (the allow
+    // predicate) and the closed-tool rescue used different spelling sets —
+    // a clean stop with the engine-local superset spellings
+    // (`output_limit`, `max_completion_tokens`) failed the allow predicate
+    // but was also invisible to the rescue, so a cleanly-closed complete
+    // call was invalidated with a false "stream ended without normal
+    // completion" receipt. The rescue now accepts the same superset under
+    // the same clean conditions, and a clean `output_limit` stop keeps the
+    // closed call executable exactly like a clean `length` stop.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let followup = vec![
+        canned::message_start("after-tool"),
+        canned::text_block_start(0),
+        canned::text_delta(0, "done"),
+        canned::block_stop(0),
+        canned::message_delta("stop", None),
+        canned::message_stop(),
+    ];
+    let turn = vec![
+        canned::message_start("output-limit-clean"),
+        canned::tool_use_block_start(0, "call-output-limit", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        canned::message_delta("output_limit", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn, followup]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A clean output_limit stop accepts the complete call.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send output_limit stream");
+
+    let mut completed_ok = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the output_limit continuation")
+    {
+        match event {
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                assert_tool_executed(result, "the clean output_limit call");
+                completed_ok = true;
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(
+        completed_ok,
+        "the clean output_limit closed call must execute"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn clean_max_completion_tokens_stop_keeps_unclosed_blocks_invalidated() {
+    // Round-7 review: the round-6 rescue-superset arm was pinned only
+    // through `output_limit`; the `max_completion_tokens` spelling shared
+    // the arm but nothing exercised it, so deleting the spelling flipped
+    // nothing. This pin uses an UNCLOSED tool block — the shape where the
+    // spelling is load-bearing: it makes `stream_completed` false, so the
+    // open block is invalidated instead of being finalized and executed as
+    // an unknown-stop-reason completion.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let turn = vec![
+        canned::message_start("mct-unclosed"),
+        canned::tool_use_block_start(0, "call-mct", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        // No block_stop: the tool block never closes.
+        canned::message_delta("max_completion_tokens", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A clean max_completion_tokens stop must not execute an unclosed block.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send unclosed mct stream");
+
+    let mut executed = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the unclosed mct turn")
+    {
+        match event {
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                let error = result.expect_err(
+                    "an unclosed block under a clean max_completion_tokens stop must not execute",
+                );
+                assert!(
+                    error.to_string().contains("without normal completion"),
+                    "the invalidated unclosed block must settle with the                      incomplete-stream receipt, not a different error class: {error}"
+                );
+                executed = true;
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(
+        executed,
+        "the unclosed block must be settled with an incomplete receipt, never executed"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn fallback_text_tool_call_survives_a_clean_output_limit_stop() {
+    // Round-7 review: the fallback text-marker parser keyed on bare
+    // `stream_completed`, which is false for every output-limit stop, so a
+    // provably complete `[TOOL_CALL]` pair was invalidated with a false
+    // "malformed ... stream ended without normal completion" receipt on
+    // exactly the clean stops the acceptance ladder deliberately accepts —
+    // while a native closed block in the same stream was rescued. The
+    // fallback site now keys on the same clean-shape predicate the rescue
+    // uses, and this pin fails without it.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let marker =
+        "[TOOL_CALL]\n{\"tool\":\"tool_search\",\"args\":{\"query\":\"read\"}}\n[/TOOL_CALL]";
+    let turn = vec![
+        canned::message_start("fallback-output-limit"),
+        canned::text_block_start(0),
+        canned::text_delta(0, marker),
+        canned::block_stop(0),
+        canned::message_delta("length", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![turn]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A clean length stop keeps a complete text-marker call alive.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send fallback marker stream");
+
+    let mut started = false;
+    let mut completed_ok = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the fallback-marker turn")
+    {
+        match event {
+            Event::ToolCallStarted { name, input, .. } if name == "tool_search" => {
+                assert_eq!(
+                    input,
+                    serde_json::json!({"query": "read"}),
+                    "the fallback call must carry its parsed arguments, not the malformed sentinel"
+                );
+                started = true;
+            }
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                assert_tool_executed(result, "the clean-length fallback call");
+                completed_ok = true;
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(started, "the fallback call must be announced as started");
+    assert!(completed_ok, "the clean-length fallback call must execute");
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn transparent_retry_does_not_inherit_the_dead_stream_stop_reason() {
+    // Round-6 review: `stop_reason` was declared outside the stream event
+    // loop and survived the transparent stream retry. A stop-reason-only
+    // prefix is not actionable content, so the retry fires, but a clean
+    // retry that never sends a fresh terminal delta cannot overwrite the
+    // dead stream's stale reason — a stale incomplete-class reason then
+    // failed the retried stream's valid, cleanly-closed tool calls. The
+    // retry now resets the stream-scoped terminal state, and the clean
+    // retried turn executes its tool call.
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    // Stream A: a terminal delta with no actionable content, then the
+    // transport dies — the transparent-retry shape.
+    let dead = vec![
+        canned::message_start("dead-prefix"),
+        canned::message_delta("content_filter", None),
+    ];
+    // Stream B: the clean retry — complete tool call, MessageStop, and no
+    // fresh terminal delta (the bare-[DONE] shape the chat lane pins), so
+    // the classification must come from stream A unless the retry reset it.
+    let retried = vec![
+        canned::message_start("clean-retry"),
+        canned::tool_use_block_start(0, "call-retry", "tool_search"),
+        canned::tool_input_delta(0, r#"{"query":"read"}"#),
+        canned::block_stop(0),
+        canned::message_stop(),
+    ];
+    let followup = vec![
+        canned::message_start("after-tool"),
+        canned::text_block_start(0),
+        canned::text_delta(0, "done"),
+        canned::block_stop(0),
+        canned::message_delta("stop", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![]));
+    mock.push_failing_stream(dead);
+    mock.push_turn(retried);
+    mock.push_turn(followup);
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "A transparent retry must not inherit the dead stream's stop reason.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send dead-prefix stream");
+
+    let mut completed_ok = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the retried turn")
+    {
+        match event {
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                assert_tool_executed(result, "the clean retried call");
+                completed_ok = true;
+            }
+            Event::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert_eq!(
+        mock.call_count(),
+        3,
+        "dead stream + transparent retry + the post-tool follow-up turn: the \
+         dead stream must be retried exactly once, transparently"
+    );
+    assert!(
+        completed_ok,
+        "the clean retried stream must execute its closed call"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+/// The receipt of a call that really ran: an `Ok` whose `ToolResult` is a
+/// success. A blocked call arrives as `Err`, and a tool that ran into its
+/// own failure arrives as `Ok` with `success: false` — a "must execute" pin
+/// has to rule the second shape out explicitly (round-9 review P2-8: the
+/// positive pins accepted any `Ok`).
+fn assert_tool_executed(result: Result<ToolResult, ToolError>, label: &str) {
+    let result = result.unwrap_or_else(|error| panic!("{label}: must execute, got {error}"));
+    assert!(
+        result.success,
+        "{label}: the tool must run to a successful result, got: {}",
+        result.content
+    );
+}
+
+// Round-9 review P2-3: the Chat end-of-stream drain closed tool blocks
+// before the trailing text block, while the engine routes a text stop
+// through one "current block kind" slot. A stream ending on `[DONE]`
+// without `finish_reason`, with text after a tool call, therefore
+// attributed the text completion to the tool's index and left the trailing
+// text block incomplete. Base routed it correctly.
+#[tokio::test]
+async fn chat_done_drain_closes_trailing_text_before_the_open_tool_block() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let workspace = tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    let tool_then_text_sse = concat!(
+        "data: {\"id\":\"chatcmpl-trailing-text\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_trailing_text\",",
+        "\"type\":\"function\",\"function\":{\"name\":\"tool_search\",",
+        "\"arguments\":\"{\\\"query\\\":\\\"read\\\"}\"}}]},",
+        "\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-trailing-text\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"content\":\"tail\"},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let followup_sse = concat!(
+        "data: {\"id\":\"chatcmpl-after-tool\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("tool_call_id"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(followup_sse),
+        )
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(tool_then_text_sse),
+        )
+        .expect(1)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let config = Config {
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("{}/v1", server.uri())),
+        ..Config::default()
+    };
+    let (engine, handle) = Engine::new(deterministic_engine_config(workspace.path()), &config);
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "Exercise a tool call followed by trailing text.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send trailing-text trajectory");
+
+    let mut completed_text_indices = Vec::new();
+    let mut tool_completions = 0;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for the trailing-text turn")
+    {
+        match event {
+            Event::MessageComplete { index } => completed_text_indices.push(index),
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                tool_completions += 1;
+                assert_tool_executed(result, "the drained trailing-text call");
+            }
+            Event::TurnComplete { status, error, .. } => {
+                assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(rx);
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+    assert_eq!(
+        tool_completions, 1,
+        "the drained tool block closes exactly once"
+    );
+    // Turn 1: the tool block is index 0 and the trailing text block index 1;
+    // turn 2: a plain text reply at index 0. With the tool stop emitted first
+    // the first completion was attributed to index 0 (the tool's).
+    assert_eq!(
+        completed_text_indices,
+        [1, 0],
+        "the trailing text block must complete under its own index"
+    );
+}
+
+#[tokio::test]
+async fn real_chat_tool_execution_requires_terminal_proof() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for (label, terminal, expect_execution) in [
+        ("bare EOF", "", false),
+        ("direct DONE", "data: [DONE]\n\n", true),
+    ] {
+        let workspace = tempdir().expect("tempdir");
+        let server = MockServer::start().await;
+        let tool_sse = format!(
+            concat!(
+                "data: {{\"id\":\"chatcmpl-terminal-proof\",\"choices\":[{{\"index\":0,",
+                "\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_terminal_proof\",",
+                "\"type\":\"function\",\"function\":{{\"name\":\"tool_search\",",
+                "\"arguments\":\"{{\\\"query\\\":\\\"read\\\"}}\"}}}}]}},",
+                "\"finish_reason\":null}}]}}\n\n",
+                "{}"
+            ),
+            terminal
+        );
+        let followup_sse = concat!(
+            "data: {\"id\":\"chatcmpl-after-tool\",\"choices\":[{\"index\":0,",
+            "\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("tool_call_id"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(followup_sse),
+            )
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(tool_sse),
+            )
+            .expect(1)
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let config = Config {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("{}/v1", server.uri())),
+            ..Config::default()
+        };
+        let (engine, handle) = Engine::new(deterministic_engine_config(workspace.path()), &config);
+        let task = tokio::spawn(engine.run());
+        handle
+            .send(external_user_message_op(
+                "Exercise terminal tool execution proof.",
+                AppMode::Agent,
+                &config,
+            ))
+            .await
+            .expect("send terminal-proof trajectory");
+
+        let mut starts = 0;
+        let mut completions = 0;
+        let mut rx = handle.rx_event.write().await;
+        while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label} terminal"))
+        {
+            match event {
+                Event::ToolCallStarted { name, .. } if name == "tool_search" => starts += 1,
+                Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                    completions += 1;
+                    if expect_execution {
+                        assert_tool_executed(result, label);
+                    } else {
+                        let error = result.expect_err("bare EOF must not execute");
+                        assert!(
+                            error.to_string().contains("without normal completion"),
+                            "{label}: {error}"
+                        );
+                    }
+                }
+                Event::TurnComplete { status, .. } => {
+                    if expect_execution {
+                        assert_eq!(status, TurnOutcomeStatus::Completed, "{label}");
+                    } else {
+                        assert_ne!(status, TurnOutcomeStatus::Completed, "{label}");
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(rx);
+        assert_eq!(
+            starts,
+            if expect_execution { 1 } else { 0 },
+            "{label}: bare EOF must leave the tool unstarted; DONE closes it exactly once"
+        );
+        assert_eq!(completions, 1, "{label}");
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("request receipts")
+                .len(),
+            2,
+            "{label}: tool feedback must allow one bounded recovery response"
+        );
+        handle.send(Op::Shutdown).await.expect("shutdown engine");
+        task.await.expect("engine task");
+    }
 }
 
 #[tokio::test]
@@ -10016,6 +11346,7 @@ async fn engine_cancellation_drops_active_injected_model_request() {
 
 fn guardian_fixture_response(text: &str) -> crate::models::MessageResponse {
     crate::models::MessageResponse {
+        malformed_tool_arguments: None,
         id: "guardian-fixture".to_string(),
         r#type: "message".to_string(),
         role: "assistant".to_string(),
@@ -13758,6 +15089,22 @@ async fn registry_discovery_and_start_handlers_exist_in_agent_and_plan_modes() {
             "missing in {mode:?}"
         );
         assert!(!registry.contains("registry_install_run_info"));
+    }
+}
+
+#[test]
+fn build_tool_context_attaches_the_session_lsp_manager() {
+    // Review 5926566445: the engine always owns an LSP manager (a disabled
+    // no-op when the feature is off), and the production context must carry
+    // it — otherwise every session LSP call, including the audited 1-64 path
+    // `read_lints` batch, fails before reaching diagnostics.
+    let (engine, _handle) = Engine::new(EngineConfig::default(), &Config::default());
+    for mode in [AppMode::Agent, AppMode::Plan] {
+        let ctx = engine.build_tool_context(mode, false);
+        assert!(
+            ctx.lsp_manager.is_some(),
+            "{mode:?} tool context must carry the session LSP manager"
+        );
     }
 }
 
@@ -23629,6 +24976,7 @@ fn forkguard_plan_retained_output_is_discoverable_and_session_bound() {
             &HashSet::new(),
             &[],
             false,
+            crate::config::ToolSchemaPolicy::Auto,
             Some(vec!["retrieve_tool_result".into(), "tool_search".into()]),
             None,
             None,
@@ -32218,6 +33566,7 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
         &HashSet::new(),
         &[REQUEST_USER_INPUT_NAME],
         engine.config.strict_tool_mode,
+        engine.config.tool_schema_policy,
         engine.config.allowed_tools.clone(),
         engine.config.disallowed_tools.clone(),
         engine.config.max_tool_calls,
@@ -34245,8 +35594,9 @@ async fn a_booting_turn_keeps_an_already_declared_surface_reason() {
 
 // === Toolbox eviction note channels ===
 //
-// The bounded conversation toolbox reports bounds-driven evictions to the
-// model through the recorded tool result. These tests pin each channel's
+// The conversation toolbox reports revalidation/serde-failure evictions to
+// the model through the recorded tool result (the fork's size bounds are
+// sentinel-disabled, so bounds-driven eviction cannot fire). These tests pin each channel's
 // wiring: the hydration note parked on the session must ride the batch's
 // first recorded result (or its error), and the retrieval/refresh evictions
 // must ride the triggering result. A regression that drops the take, skips
@@ -36887,4 +38237,1087 @@ fn run_completion_real_factories_observe_shutdown_and_direct_handles_do_not() {
             EngineRunCompletion::NormalReturn
         );
     });
+}
+
+// Review 6061318874: `strict: Some(false)` is an explicit relaxed-lane
+// declaration. The strict request build must swap such a tool's schema out
+// before the strict sanitizer runs and restore the ORIGINAL schema verbatim
+// behind `strict: false`, while `strict: None` tools keep the normal strict
+// decision — sanitize + `strict: true` when supported, `strict: None` when
+// the schema is unsupported. The pipeline never auto-relaxes an undeclared
+// tool to `strict: false`.
+#[test]
+fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
+    let relaxed_union = crate::models::Tool {
+        tool_type: Some("function".to_string()),
+        name: "relaxed_union".to_string(),
+        description: "Relaxed union fixture".to_string(),
+        input_schema: json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"]
+                },
+                {
+                    "type": "object",
+                    "properties": {"b": {"type": "integer"}},
+                    "required": ["b"]
+                }
+            ]
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: Some(false),
+        cache_control: None,
+    };
+    let plain_object = crate::models::Tool {
+        tool_type: Some("function".to_string()),
+        name: "plain_object".to_string(),
+        description: "Plain object fixture".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    };
+    let bounded_string = crate::models::Tool {
+        tool_type: Some("function".to_string()),
+        name: "bounded_string".to_string(),
+        description: "Bounded string fixture".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"query": {"type": "string", "maxLength": 64}},
+            "required": ["query"]
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    };
+    let nested_composition = crate::models::Tool {
+        tool_type: Some("function".to_string()),
+        name: "nested_composition".to_string(),
+        description: "Nested composition fixture".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "integer"}
+                    ]
+                }
+            }
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    };
+    let original_relaxed_schema = relaxed_union.input_schema.clone();
+    let catalog = vec![
+        relaxed_union,
+        plain_object,
+        bounded_string,
+        nested_composition,
+    ];
+    let active: HashSet<String> = catalog.iter().map(|tool| tool.name.clone()).collect();
+
+    let selected = active_tools_for_request(
+        &catalog,
+        &active,
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("a non-empty catalog yields a request tool list");
+
+    let relaxed = selected
+        .iter()
+        .find(|tool| tool.name == "relaxed_union")
+        .expect("the relaxed tool stays on the request");
+    assert_eq!(relaxed.strict, Some(false));
+    assert_eq!(
+        relaxed.input_schema, original_relaxed_schema,
+        "the relaxed lane must ship the original schema verbatim"
+    );
+
+    let plain = selected
+        .iter()
+        .find(|tool| tool.name == "plain_object")
+        .expect("the plain tool stays on the request");
+    assert_eq!(plain.strict, Some(true));
+    assert_eq!(plain.input_schema["additionalProperties"], json!(false));
+    assert_eq!(plain.input_schema["required"], json!(["path"]));
+
+    // Bounds are strict-ELIGIBLE on this lane: `sanitize_for_strict` strips
+    // them and the tool is marked `strict: true`. The pipeline only ever
+    // outputs `Some(true)` or `None` for a `strict: None` tool — it never
+    // auto-relaxes one to `Some(false)`.
+    let bounded = selected
+        .iter()
+        .find(|tool| tool.name == "bounded_string")
+        .expect("the bounded tool stays on the request");
+    assert_eq!(bounded.strict, Some(true));
+    assert!(
+        bounded.input_schema["properties"]["query"]
+            .get("maxLength")
+            .is_none(),
+        "strict sanitization strips unsupported bounds: {bounded:?}"
+    );
+
+    // A schema the strict pipeline cannot support keeps `strict: None` —
+    // the undeclared tool is never auto-relaxed to `Some(false)`.
+    let unsupported = selected
+        .iter()
+        .find(|tool| tool.name == "nested_composition")
+        .expect("the nested-composition tool stays on the request");
+    assert_eq!(
+        unsupported.strict, None,
+        "an unsupported schema stays strict:None — never auto-relaxed"
+    );
+    assert!(
+        unsupported.input_schema["properties"]["value"]
+            .get("oneOf")
+            .is_some(),
+        "an unsupported schema is passed through unmodified: {unsupported:?}"
+    );
+}
+
+// Review 6061318874: one Moonshot response can carry TWO parallel tool_calls
+// where only the first has malformed arguments JSON. Per-tool finalization
+// must keep the siblings independent: the malformed call surfaces its own
+// `input_parse_error` receipt while the valid sibling still executes, and
+// the turn itself completes instead of failing closed on the shared stream.
+#[tokio::test]
+async fn streaming_malformed_sibling_does_not_discard_the_valid_sibling() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let sibling_turn = vec![
+        canned::message_start("moonshot-siblings"),
+        canned::tool_use_block_start(0, "call-malformed", "File"),
+        canned::tool_input_delta(0, "{"),
+        canned::block_stop(0),
+        canned::tool_use_block_start(1, "call-valid", "tool_search"),
+        canned::tool_input_delta(1, r#"{"query":"read"}"#),
+        canned::block_stop(1),
+        canned::message_delta("tool_use", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+        sibling_turn,
+        canned::simple_text_turn("Recovered after malformed sibling."),
+    ]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config {
+        provider: Some("moonshot".to_string()),
+        default_text_model: Some("kimi-k3".to_string()),
+        ..Default::default()
+    };
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "Run the valid sibling despite the malformed sibling.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send sibling trajectory");
+
+    let mut malformed_error = None;
+    let mut valid_sibling_ran = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for sibling completion")
+    {
+        match event {
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                // The not-executed sweep also arrives as an `Ok` receipt, so
+                // `is_ok()` alone cannot tell execution from the degrade
+                // ladder — assert the successful-result shape explicitly
+                // (round-11 review; same teeth as round-9 P2-8's
+                // `assert_tool_executed`).
+                assert_tool_executed(result, "the valid sibling must execute");
+                valid_sibling_ran = true;
+            }
+            Event::ToolCallComplete { name, result, .. } if name == "File" => {
+                malformed_error = Some(match result {
+                    Ok(result) => result.content,
+                    Err(error) => error.to_string(),
+                });
+            }
+            Event::TurnComplete { status, error, .. } => {
+                assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(
+        valid_sibling_ran,
+        "the valid sibling must have executed alongside the malformed one"
+    );
+    let error = malformed_error.expect("the malformed sibling surfaces a per-tool error");
+    assert!(
+        error
+            .to_ascii_lowercase()
+            .contains("malformed tool arguments"),
+        "{error}"
+    );
+
+    // The next request replays BOTH outcomes: the malformed call through the
+    // `raw_arguments` sentinel and the valid sibling with its real result, so
+    // the model can recover without losing the successful call.
+    let requests = mock.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let replayed_blocks = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .collect::<Vec<_>>();
+    assert!(
+        replayed_blocks.iter().any(|block| matches!(
+            block,
+            crate::models::ContentBlock::ToolUse { input, .. }
+                if input.get("raw_arguments").is_some()
+        )),
+        "the malformed sibling must replay through the raw_arguments sentinel"
+    );
+    assert!(
+        replayed_blocks.iter().any(|block| matches!(
+            block,
+            crate::models::ContentBlock::ToolResult { tool_use_id, .. }
+                if tool_use_id == "call-valid"
+        )),
+        "the valid sibling's tool result must survive into the replay"
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+// Review round 4 P2-7: the headline degrade claim — an unowned Moonshot
+// RESPONSE tool NAME (a ghost name this request never offered) — needs a
+// full engine trajectory, not only the layer pins (client decode, resolve
+// unit, missing-tool gate). The malformed-ARGS sibling above pins the parse
+// half; this pins the name half: the ghost call surfaces the STANDARD
+// unknown-tool receipt (the same text any hallucinated name gets, never a
+// specialized or turn-aborting error), the valid sibling still executes,
+// and the model recovers within the same turn.
+#[tokio::test]
+async fn moonshot_ghost_tool_name_gets_standard_receipt_and_same_turn_recovery() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let ghost_turn = vec![
+        canned::message_start("moonshot-ghost-name"),
+        canned::tool_use_block_start(0, "call-ghost", "ghost_tool"),
+        canned::tool_input_delta(0, r#"{"path":"scene.glb"}"#),
+        canned::block_stop(0),
+        canned::tool_use_block_start(1, "call-valid", "tool_search"),
+        canned::tool_input_delta(1, r#"{"query":"read"}"#),
+        canned::block_stop(1),
+        canned::message_delta("tool_use", None),
+        canned::message_stop(),
+    ];
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+        ghost_turn,
+        canned::simple_text_turn("Recovered after the unknown tool."),
+    ]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let config = Config {
+        provider: Some("moonshot".to_string()),
+        default_text_model: Some("kimi-k3".to_string()),
+        ..Default::default()
+    };
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let task = tokio::spawn(engine.run());
+    handle
+        .send(external_user_message_op(
+            "Run the valid sibling despite the ghost tool name.",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("send ghost-name trajectory");
+
+    let mut ghost_error = None;
+    let mut valid_sibling_ran = false;
+    let mut rx = handle.rx_event.write().await;
+    while let Some(event) = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+        .await
+        .expect("timed out waiting for ghost-name completion")
+    {
+        match event {
+            Event::ToolCallComplete { name, result, .. } if name == "tool_search" => {
+                // The not-executed sweep also arrives as an `Ok` receipt, so
+                // `is_ok()` alone cannot tell execution from the degrade
+                // ladder — assert the successful-result shape explicitly
+                // (round-11 review; same teeth as round-9 P2-8's
+                // `assert_tool_executed`).
+                assert_tool_executed(result, "the valid sibling must execute");
+                valid_sibling_ran = true;
+            }
+            Event::ToolCallComplete { name, result, .. } if name == "ghost_tool" => {
+                ghost_error = Some(match result {
+                    Ok(receipt) => receipt.content,
+                    Err(error) => error.to_string(),
+                });
+            }
+            Event::TurnComplete { status, error, .. } => {
+                assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(rx);
+    assert!(
+        valid_sibling_ran,
+        "the valid sibling must have executed alongside the ghost call"
+    );
+    let error = ghost_error.expect("the ghost name surfaces a per-tool error receipt");
+    assert!(
+        error.contains("not available in the current tool catalog"),
+        "the ghost name must get the standard unknown-tool receipt: {error}"
+    );
+
+    // The model's same-turn retry must land: exactly one follow-up request
+    // after the ghost receipt.
+    let requests = mock.captured_requests();
+    assert_eq!(requests.len(), 2);
+    // Round-5 R-F1 pin: the standard receipt must actually reach request 2's
+    // replay history (r4 made the replay a bounded pass-through, so the
+    // receipt travels as a `tool_result` block keyed by the ghost call id).
+    // Without this pin the test only proves the receipt surfaced in events —
+    // a replay regression would still pass.
+    let ghost_replay = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if tool_use_id == "call-ghost" => Some((content, *is_error)),
+            _ => None,
+        })
+        .expect("request 2 must replay the ghost call's receipt as a tool_result");
+    assert_eq!(
+        ghost_replay.1,
+        Some(true),
+        "the ghost receipt must replay as an errored tool_result: {:?}",
+        ghost_replay.0
+    );
+    assert!(
+        ghost_replay
+            .0
+            .contains("Tool 'ghost_tool' is not available in the current tool catalog"),
+        "request 2's replay must carry the standard unknown-tool receipt: {:?}",
+        ghost_replay.0
+    );
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    task.await.expect("engine task");
+}
+
+// --- PR #176 review: `strict_tool_mode` must never emit a forced tool_choice
+// the resolved route refuses. The Moonshot validator refuses `required`/`any`
+// for the WHOLE request on the K2 rows, so emitting it unconditionally failed
+// every strict tool-bearing turn locally — including on the shipped default
+// `kimi-k2.7-code`. The engine now sends the unforced default there; K3/K3.1
+// and every non-Moonshot provider keep `required`.
+
+fn strict_tool_choice_probe_request(model: &str) -> crate::models::MessageRequest {
+    crate::models::MessageRequest {
+        model: model.to_string(),
+        messages: vec![crate::models::Message {
+            role: crate::models::Role::User,
+            content: vec![crate::models::ContentBlock::Text {
+                text: "probe tool choice".to_string(),
+                cache_control: None,
+            }],
+        }],
+        max_tokens: 64,
+        system: None,
+        tools: None,
+        tool_choice: None,
+        metadata: None,
+        thinking: None,
+        reasoning_effort: None,
+        stream: None,
+        temperature: None,
+        top_p: None,
+    }
+}
+
+fn strict_tool_choice_probe_tool() -> crate::models::Tool {
+    crate::models::Tool {
+        tool_type: None,
+        name: "probe".to_string(),
+        description: "probe".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    }
+}
+
+/// A strict turn whose forced `tool_choice` had to be dropped must say so.
+/// Before the route gate, this case failed the whole request locally, so the
+/// downgrade is a real behaviour change and must be observable.
+#[test]
+fn strict_tool_mode_downgrade_is_diagnosed_only_when_the_forced_choice_is_dropped() {
+    // Fires on every strict, tool-bearing turn whose route refuses `required`.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+        ),
+    ] {
+        let diagnostic = forced_tool_choice_downgrade_diagnostic(
+            true,
+            true,
+            ApiProvider::Moonshot,
+            base_url,
+            model,
+            None,
+        )
+        .unwrap_or_else(|| panic!("{model}: a dropped forced choice must be observable"));
+        // It must name the resolved provider / route / model so the user can
+        // tell WHY strict mode did not force a tool.
+        assert!(
+            diagnostic.contains("strict_tool_mode"),
+            "{model}: {diagnostic}"
+        );
+        assert!(diagnostic.contains("Moonshot"), "{model}: {diagnostic}");
+        assert!(diagnostic.contains(base_url), "{model}: {diagnostic}");
+        assert!(diagnostic.contains(model), "{model}: {diagnostic}");
+        // No credentials: only the route facts.
+        for secret in ["Bearer ", "sk-", "api_key", "Authorization"] {
+            assert!(
+                !diagnostic.contains(secret),
+                "{model}: diagnostic leaked `{secret}`: {diagnostic}"
+            );
+        }
+    }
+
+    // Never on a route that correctly KEEPS `required`.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+    ] {
+        assert_eq!(
+            forced_tool_choice_downgrade_diagnostic(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                None
+            ),
+            None,
+            "{model}: a route that keeps `required` must stay silent"
+        );
+    }
+
+    // Never for a non-Moonshot provider (all keep `required`).
+    for (provider, base_url, model) in [
+        (
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com",
+            "deepseek-chat",
+        ),
+        (ApiProvider::Openai, "https://api.openai.com/v1", "gpt-5.5"),
+        (ApiProvider::Zai, "https://api.z.ai/api/paas/v4", "glm-5.3"),
+    ] {
+        assert_eq!(
+            forced_tool_choice_downgrade_diagnostic(true, true, provider, base_url, model, None),
+            None,
+            "{provider:?}/{model}"
+        );
+    }
+
+    // Never on a non-strict turn, and never on a tool-less turn — even on the
+    // refusing route.
+    let refusing_url = crate::config::DEFAULT_MOONSHOT_BASE_URL;
+    let refusing_model = crate::config::MOONSHOT_KIMI_K2_6_MODEL;
+    assert_eq!(
+        forced_tool_choice_downgrade_diagnostic(
+            true,
+            false,
+            ApiProvider::Moonshot,
+            refusing_url,
+            refusing_model,
+            None
+        ),
+        None,
+        "a non-strict turn must stay silent"
+    );
+    assert_eq!(
+        forced_tool_choice_downgrade_diagnostic(
+            false,
+            true,
+            ApiProvider::Moonshot,
+            refusing_url,
+            refusing_model,
+            None
+        ),
+        None,
+        "a tool-less turn must stay silent"
+    );
+}
+
+#[test]
+fn strict_tool_mode_does_not_force_a_choice_a_moonshot_k2_route_refuses() {
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_HIGHSPEED_MODEL,
+        ),
+    ] {
+        let choice = turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, None);
+        assert_eq!(
+            choice,
+            Some(json!({ "type": "auto" })),
+            "{model}: a route that refuses required must get the unforced default"
+        );
+
+        // The turn must actually proceed: the emitted choice builds a request
+        // on this route instead of failing the whole request locally.
+        let mut request = strict_tool_choice_probe_request(model);
+        request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+        request.tool_choice = choice;
+        let body =
+            crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+                .unwrap_or_else(|error| panic!("{model}: strict turn must build: {error}"));
+        assert!(body.body.get("tools").is_some(), "{model}");
+
+        // The validator itself is NOT weakened: an explicitly forced choice on
+        // this route is still refused rather than degraded to auto.
+        request.tool_choice = Some(json!("required"));
+        let error =
+            crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+                .err()
+                .unwrap_or_else(|| panic!("{model}: explicit required must still be refused"));
+        assert!(
+            error.to_string().contains("will not be weakened"),
+            "{model}: {error}"
+        );
+    }
+}
+
+#[test]
+fn strict_tool_mode_still_forces_required_on_moonshot_k3_routes() {
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+        ),
+    ] {
+        let choice = turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, None);
+        assert_eq!(choice, Some(json!("required")), "{model}");
+
+        let mut request = strict_tool_choice_probe_request(model);
+        request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+        request.tool_choice = choice;
+        let body =
+            crate::client::build_chat_wire_body(&request, ApiProvider::Moonshot, base_url, false)
+                .unwrap_or_else(|error| panic!("{model}: K3 route must accept required: {error}"));
+        assert_eq!(body.body["tool_choice"], json!("required"), "{model}");
+    }
+}
+
+#[test]
+fn strict_tool_mode_still_forces_required_for_non_moonshot_providers() {
+    for (provider, base_url, model) in [
+        (
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com",
+            "deepseek-chat",
+        ),
+        (ApiProvider::Openai, "https://api.openai.com/v1", "gpt-5.5"),
+        (ApiProvider::Zai, "https://api.z.ai/api/paas/v4", "glm-5.3"),
+    ] {
+        assert_eq!(
+            turn_tool_choice(true, true, provider, base_url, model, None),
+            Some(json!("required")),
+            "{provider:?}/{model}"
+        );
+    }
+
+    // Tool-less turns and non-strict turns are unchanged.
+    assert_eq!(
+        turn_tool_choice(
+            false,
+            true,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        turn_tool_choice(
+            true,
+            false,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+            None
+        ),
+        Some(json!({ "type": "auto" }))
+    );
+}
+
+// --- PR #176 review (round 19): a membership K3 turn that explicitly disables
+// thinking is served by K2.8 Preview, not K3. The Kimi Code model table says
+// "The K3 series, K2.8 Preview, and K2.7 Code Highspeed are routed to K2.8
+// Preview without thinking when thinking is disabled"
+// (kimi.com/code/docs/en/kimi-code/models.html, "Before you switch -> Check
+// thinking behavior", fetched 2026-12-07), and
+// `apply_kimi_code_k3_reasoning_effort` emits the disabled payload for an
+// explicit off. K2.8 Preview is a K2 row, whose `tool_choice` contract has no
+// `required`/`any`, so `strict_tool_mode` emitting `required` there fails the
+// whole request. The route-only gate saw a K3 route and let it through.
+
+/// The effort spellings that EXPLICITLY disable thinking, mirroring the
+/// disabled arm of `apply_kimi_code_k3_reasoning_effort`: trimmed and
+/// ASCII-lowercased before comparison, so padding and case variants count.
+const K3_DISABLING_EFFORTS: [&str; 6] = ["off", "none", "disabled", "false", " OFF ", "None"];
+
+/// Efforts that leave thinking on (or that the shaper does not recognize and
+/// therefore leaves the wire body alone for). None of these may downgrade.
+const K3_NON_DISABLING_EFFORTS: [&str; 9] = [
+    "low", "medium", "high", "max", "xhigh", "minimum", "auto", "banana", "",
+];
+
+#[test]
+fn membership_k3_with_thinking_explicitly_disabled_sends_the_unforced_default() {
+    for model in [
+        crate::config::KIMI_CODE_K3_MODEL,
+        crate::config::KIMI_CODE_K3_256K_MODEL,
+    ] {
+        for effort in K3_DISABLING_EFFORTS {
+            let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+
+            let choice = turn_tool_choice(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                Some(effort),
+            );
+            assert_eq!(
+                choice,
+                Some(json!({ "type": "auto" })),
+                "{model}/{effort:?}: a K2.8-Preview-served turn must not emit required"
+            );
+
+            // The downgrade must be observable, not silent.
+            let diagnostic = forced_tool_choice_downgrade_diagnostic(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                Some(effort),
+            )
+            .unwrap_or_else(|| {
+                panic!("{model}/{effort:?}: a dropped forced choice must be observable")
+            });
+            assert!(diagnostic.contains("strict_tool_mode"), "{diagnostic}");
+            assert!(diagnostic.contains(model), "{diagnostic}");
+            assert!(diagnostic.contains(base_url), "{diagnostic}");
+
+            // The turn must actually proceed, and the wire body must really
+            // carry the disabled-thinking payload — the gate's premise is that
+            // THIS request is served without thinking.
+            let mut request = strict_tool_choice_probe_request(model);
+            request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+            request.tool_choice = choice;
+            request.reasoning_effort = Some(effort.to_string());
+            let body = crate::client::build_chat_wire_body(
+                &request,
+                ApiProvider::Moonshot,
+                base_url,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{model}/{effort:?}: strict turn must build: {error}"));
+            assert_eq!(
+                body.body["thinking"],
+                json!({ "type": "disabled" }),
+                "{model}/{effort:?}: the route must actually disable thinking"
+            );
+            // The wire mapper normalizes the unforced object default to the
+            // string form; what matters is that it is not `required`.
+            assert_eq!(
+                body.body["tool_choice"],
+                json!("auto"),
+                "{model}/{effort:?}"
+            );
+        }
+    }
+}
+
+/// Round-19 review P2 (request boundary) closed: the LOCAL validator now
+/// refuses the forced choice on a membership K3 route whose thinking is
+/// explicitly disabled — the engine's turn gate and the wire validator share
+/// one predicate (`config::moonshot_route_refuses_forced_tool_choice`), so a
+/// direct `MessageRequest` call can no longer bypass the K2.8-fallback
+/// protection that only the provider used to catch. This pin keeps that
+/// unification honest: a future split of the two consumers fails here
+/// before it can ship a route-only gate again.
+#[test]
+fn membership_k3_thinking_disabled_is_refused_locally_by_the_shared_route_gate() {
+    let model = crate::config::KIMI_CODE_K3_MODEL;
+    let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+    let mut request = strict_tool_choice_probe_request(model);
+    request.tools = Some(vec![strict_tool_choice_probe_tool()]);
+    request.tool_choice = Some(json!("required"));
+    request.reasoning_effort = Some("off".to_string());
+    let error = crate::client::build_chat_wire_body(
+        &request,
+        ApiProvider::Moonshot,
+        base_url,
+        false,
+    )
+    .err()
+    .expect(
+        "the local validator refuses the forced choice on a thinking-disabled membership K3 route",
+    );
+    assert!(
+        error.to_string().contains("will not be weakened"),
+        "{error}"
+    );
+}
+
+#[test]
+fn membership_k3_keeps_required_unless_thinking_is_explicitly_disabled() {
+    for model in [
+        crate::config::KIMI_CODE_K3_MODEL,
+        crate::config::KIMI_CODE_K3_256K_MODEL,
+    ] {
+        let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+
+        // An omitted effort leaves the vendor default (thinking on) in
+        // control: still a K3 route, still `required`, still silent.
+        assert_eq!(
+            turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, None),
+            Some(json!("required")),
+            "{model}: an omitted effort must keep required"
+        );
+        assert_eq!(
+            forced_tool_choice_downgrade_diagnostic(
+                true,
+                true,
+                ApiProvider::Moonshot,
+                base_url,
+                model,
+                None
+            ),
+            None,
+            "{model}: an omitted effort must stay silent"
+        );
+
+        for effort in K3_NON_DISABLING_EFFORTS {
+            assert_eq!(
+                turn_tool_choice(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                Some(json!("required")),
+                "{model}/{effort:?}: a thinking-enabling or unrecognized effort must keep required"
+            );
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None,
+                "{model}/{effort:?}: must stay silent"
+            );
+        }
+    }
+}
+
+#[test]
+fn disabled_thinking_does_not_widen_the_downgrade_beyond_membership_k3() {
+    // K3.1 rejects a disabled payload outright, so it is never served without
+    // thinking; and the direct platform's behavior for disabled thinking is
+    // not documented by the Kimi Code membership page, so it is not extended.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::KIMI_CODE_K31_PRO_HIGHSPEED_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K3_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
+        ),
+    ] {
+        for effort in K3_DISABLING_EFFORTS {
+            assert_eq!(
+                turn_tool_choice(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                Some(json!("required")),
+                "{model}/{effort:?}: must keep required"
+            );
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None,
+                "{model}/{effort:?}: must stay silent"
+            );
+        }
+    }
+
+    // Non-Moonshot providers are untouched by the effort.
+    for (provider, base_url, model) in [
+        (
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com",
+            "deepseek-chat",
+        ),
+        (ApiProvider::Openai, "https://api.openai.com/v1", "gpt-5.5"),
+        (ApiProvider::Zai, "https://api.z.ai/api/paas/v4", "glm-5.3"),
+    ] {
+        for effort in [None, Some("off"), Some("high")] {
+            assert_eq!(
+                turn_tool_choice(true, true, provider, base_url, model, effort),
+                Some(json!("required")),
+                "{provider:?}/{model}/{effort:?}"
+            );
+        }
+    }
+
+    // The K2 rows already refuse `required` for every effort; the new branch
+    // must not change them.
+    for (base_url, model) in [
+        (
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            crate::config::MOONSHOT_KIMI_K2_6_MODEL,
+        ),
+        (
+            crate::config::DEFAULT_KIMI_CODE_BASE_URL,
+            crate::config::DEFAULT_KIMI_CODE_MODEL,
+        ),
+    ] {
+        for effort in [None, Some("off"), Some("high")] {
+            assert_eq!(
+                turn_tool_choice(true, true, ApiProvider::Moonshot, base_url, model, effort),
+                Some(json!({ "type": "auto" })),
+                "{model}/{effort:?}"
+            );
+        }
+    }
+
+    // A membership K3 id on a non-membership host is not this route.
+    assert_eq!(
+        turn_tool_choice(
+            true,
+            true,
+            ApiProvider::Moonshot,
+            "https://gateway.example/v1",
+            crate::config::KIMI_CODE_K3_MODEL,
+            Some("off")
+        ),
+        Some(json!("required")),
+        "an unknown gateway keeps its own contract"
+    );
+}
+
+#[test]
+fn the_downgrade_diagnostic_fires_only_for_disabled_membership_k3() {
+    // Exactly the conjunction: strict + tool-bearing + membership K3 +
+    // explicitly disabled thinking. Everything else is silent.
+    for model in [
+        crate::config::KIMI_CODE_K3_MODEL,
+        crate::config::KIMI_CODE_K3_256K_MODEL,
+    ] {
+        let base_url = crate::config::DEFAULT_KIMI_CODE_BASE_URL;
+        for effort in K3_DISABLING_EFFORTS {
+            assert!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                )
+                .is_some(),
+                "{model}/{effort:?} must be diagnosed"
+            );
+            // Not strict, or no tools: silent even here.
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    false,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None
+            );
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    false,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    Some(effort)
+                ),
+                None
+            );
+        }
+        for effort in [None].into_iter().chain(
+            K3_NON_DISABLING_EFFORTS
+                .iter()
+                .copied()
+                .map(Some)
+                .collect::<Vec<_>>(),
+        ) {
+            assert_eq!(
+                forced_tool_choice_downgrade_diagnostic(
+                    true,
+                    true,
+                    ApiProvider::Moonshot,
+                    base_url,
+                    model,
+                    effort
+                ),
+                None,
+                "{model}/{effort:?} must stay silent"
+            );
+        }
+    }
 }

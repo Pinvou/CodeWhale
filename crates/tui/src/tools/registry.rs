@@ -301,7 +301,39 @@ impl ToolRegistry {
                 if evidence_only {
                     project_readonly_evidence_schema(tool.name(), &mut schema);
                 }
-                schema_sanitize::sanitize(&mut schema);
+                // The depth gate is measured on the RAW declared schema,
+                // matching the sanitizer's own entry guard. Note the
+                // boundary: a bare object at exactly the depth limit gains
+                // `properties` during sanitize, so the post-sanitize
+                // document can sit one level deeper and fail the
+                // request-time budgets on the Moonshot lane — a receipted
+                // per-tool drop, never a silent shape change (round-16
+                // review).
+                //
+                // The gate now covers `sanitize` ONLY: canonicalization
+                // walks an explicit work stack, so it is depth-safe and must
+                // still run for an over-depth schema. Skipping it shipped raw
+                // key/`required` order, which let an order-varying MCP
+                // server move the session-pinned tools prefix after a
+                // re-attach and bust the KV-cache prefix contract on every
+                // provider. Gating `sanitize` alone is behavior-preserving:
+                // it no-ops past this same limit on its own.
+                //
+                // The relaxed opt-out (`strict() == Some(false)`, which every
+                // MCP adapter now declares) gates `sanitize` too — the strict
+                // projection is exactly what those tools cannot survive — but
+                // NOT canonicalization, which is order-normalization for
+                // prefix stability rather than a strict-subset projection
+                // (round-18 review P1). Canonicalizing a relaxed schema is
+                // semantics-preserving: it sorts object keys and the
+                // `required`/`dependentRequired` SETS, and never descends
+                // into instance data (`enum`, `const`, `default`,
+                // `examples`).
+                if tool.strict() != Some(false)
+                    && crate::tools::schema_sanitize::schema_within_structural_depth_limit(&schema)
+                {
+                    schema_sanitize::sanitize(&mut schema);
+                }
                 schema_canonicalize::canonicalize_schema(&mut schema);
                 Tool {
                     tool_type: None,
@@ -311,7 +343,7 @@ impl ToolRegistry {
                     allowed_callers: Some(vec!["direct".to_string()]),
                     defer_loading: Some(tool.defer_loading()),
                     input_examples: None,
-                    strict: None,
+                    strict: tool.strict(),
                     cache_control: None,
                 }
             })
@@ -1506,6 +1538,22 @@ fn is_mcp_read_helper(name: &str) -> bool {
 
 #[async_trait::async_trait]
 impl ToolSpec for McpToolAdapter {
+    // MCP schemas are server-owned runtime data: nothing in this crate can
+    // guarantee they stay inside the MFJS strict subset, and bounds/advisory
+    // keywords (`minimum`, `maximum`, `minLength`, `maxLength`, `pattern`,
+    // `minItems`, `maxItems`, …) are routine in server manifests. The strict
+    // projection rejects those with `UnsupportedKeyword` and drops the WHOLE
+    // tool from every Moonshot request — the pre-PR base stripped the
+    // advisory keywords and shipped the tool. Opt into the
+    // provider-independent relaxed lane instead: on Moonshot the declared
+    // schema ships verbatim behind the local resource budgets and the
+    // object-root proof, and a schema that still cannot prove an object root
+    // degrades per-tool with the standard omitted-tool receipt (round-18
+    // review P1; same escape as apply_patch / create_goal).
+    fn strict(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -1642,12 +1690,17 @@ pub(crate) fn mcp_result_to_bounded_rich_tool_result(result: Value) -> RichToolR
 
 #[cfg(test)]
 pub(super) fn mcp_tool_adapter_for_test(name: &str) -> Arc<dyn ToolSpec> {
+    mcp_tool_adapter_with_schema_for_test(name, serde_json::json!({"type": "object"}))
+}
+
+#[cfg(test)]
+fn mcp_tool_adapter_with_schema_for_test(name: &str, input_schema: Value) -> Arc<dyn ToolSpec> {
     Arc::new(McpToolAdapter {
         name: name.to_string(),
         tool: crate::mcp::McpTool {
             name: name.to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema,
         },
         pool: Arc::new(tokio::sync::Mutex::new(crate::mcp::McpPool::new(
             crate::mcp::McpConfig::default(),
@@ -1659,3 +1712,358 @@ pub(super) fn mcp_tool_adapter_for_test(name: &str) -> Arc<dyn ToolSpec> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod raw_budget_tests {
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn relaxed_budget_gate_walks_a_property_named_enum() {
+        // Round-13 review: the relaxed gates' position-aware dispatch had
+        // no direct pin — the keyword-drift oracle walks with its own
+        // test-local dispatch, so a production dispatch regression (map
+        // values skipped when the property NAME collides with an
+        // instance-data keyword) would ship unpoliced. A violation only
+        // the walk can see — more `anyOf` branches than
+        // MFJS_MAX_ANY_OF_ITEMS, nested under a property literally named
+        // `enum`, so neither the entry byte/depth budgets nor a name-keyed
+        // skip can account for it — must still fail the gate.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "enum": {"anyOf": (0..501).map(|_| json!({})).collect::<Vec<_>>()}
+            }
+        });
+        let error = crate::tools::schema_sanitize::validate_kimi_relaxed_resource_budgets(
+            &schema,
+        )
+        .expect_err("the 501-branch union under properties.enum must be seen by the gate's map-value dispatch");
+        assert_eq!(
+            error,
+            crate::tools::schema_sanitize::KimiParameterSchemaError::ResourceLimitExceeded
+        );
+    }
+
+    #[test]
+    fn large_mcp_description_survives_the_relaxed_registry_lane() {
+        // Round-18 review P1: MCP adapters declare `strict: false`, so the
+        // registry no longer runs the strict projection's `sanitize` for
+        // them and the declared server schema is preserved verbatim. What
+        // this pin still guards is the hazard it was written for: a
+        // 130,000-character description inside the schema must neither fail
+        // the catalog build nor be rewritten by the preprocessing that DOES
+        // still run for relaxed tools (canonicalization), and the tool must
+        // stay model-visible.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "x".repeat(130_000)
+                },
+                "alpha": {"type": "string"}
+            },
+            "required": ["text", "alpha"]
+        });
+        let mut registry =
+            ToolRegistry::new(ToolContext::new(tempdir().unwrap().path().to_path_buf()));
+        registry.register(mcp_tool_adapter_with_schema_for_test("large", schema));
+
+        let tools = registry.to_api_tools();
+
+        assert_eq!(
+            tools.len(),
+            1,
+            "the large-description MCP tool must stay in the catalog"
+        );
+        assert_eq!(
+            tools[0].input_schema["properties"]["text"]["anyOf"],
+            json!([{"type": "string"}, {"type": "null"}]),
+            "the relaxed lane preserves the declared union: no registry-level sanitize"
+        );
+        assert!(
+            tools[0].input_schema["properties"]["text"]
+                .get("nullable")
+                .is_none(),
+            "a relaxed MCP schema must not get the registry-level nullable collapse"
+        );
+        assert_eq!(
+            tools[0].input_schema["properties"]["text"]["description"]
+                .as_str()
+                .map(str::len),
+            Some(130_000),
+            "the 130,000-character description survives verbatim"
+        );
+        assert_eq!(
+            tools[0].input_schema["required"],
+            json!(["alpha", "text"]),
+            "canonicalization still runs for relaxed tools: `required` is sorted"
+        );
+        assert_eq!(tools[0].strict, Some(false));
+    }
+
+    #[test]
+    fn over_budget_schema_still_canonicalizes_for_prefix_stability() {
+        // Round-7 review: the deep content must sit where preprocessing is
+        // OBSERVABLE — canonicalize_schema sorts `required` arrays but skips
+        // instance data, and sanitize no-ops past its own depth guard, so a
+        // fixture nested under `default` passed with or without the
+        // registry-level guard. Unsorted `required` arrays at every level
+        // make a canonicalizer run observable.
+        //
+        // The registry gate now covers `sanitize` ONLY: canonicalization
+        // walks an explicit work stack, so it is depth-safe and must still
+        // run here. Skipping it shipped raw key/`required` order, which let
+        // an order-varying MCP server move the session-pinned tools prefix
+        // after a re-attach and bust the KV-cache prefix contract on every
+        // provider.
+        let mut literal = json!({"type": "string"});
+        for _ in 0..=64 {
+            literal = json!({
+                "type": "object",
+                "properties": {"zz": literal.clone(), "aa": {"type": "string"}},
+                "required": ["zz", "aa"]
+            });
+        }
+        let schema = literal;
+        assert_ne!(
+            schema["required"][0], schema["required"][1],
+            "fixture precondition: the required array must be non-canonical"
+        );
+        let mut registry =
+            ToolRegistry::new(ToolContext::new(tempdir().unwrap().path().to_path_buf()));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "deep",
+            schema.clone(),
+        ));
+
+        let tools = registry.to_api_tools();
+
+        let mut node = &tools[0].input_schema;
+        for _ in 0..=64 {
+            assert_eq!(
+                node["required"],
+                json!(["aa", "zz"]),
+                "an over-budget schema must still canonicalize: every nested required array is sorted"
+            );
+            node = &node["properties"]["zz"];
+        }
+        assert_eq!(
+            node,
+            &json!({"type": "string"}),
+            "the walk reaches the declared innermost schema"
+        );
+    }
+
+    #[test]
+    fn hostile_mcp_schema_degrades_per_tool_on_the_moonshot_wire() {
+        // Round-10 review: the subagent MCP surface (`with_mcp_tools`) is
+        // runtime data the catalog oracle cannot statically walk, so this pin
+        // proves the ADAPTER path degrades per-tool. The failure class to
+        // guard is a whole-request build failure or a silently shrunk,
+        // receipt-less catalog.
+        //
+        // Round-18 review P1 changed WHICH schemas drop: MCP adapters now
+        // take the relaxed lane, so the round-10 fixture — a root `oneOf` of
+        // required groups that also declares `type: "object"` — proves an
+        // object root (`moonshot_parameters_prove_object` accepts the root
+        // `type` before it ever reads a composition) and now SHIPS verbatim
+        // with `strict: false`. The point of the fix is that fewer
+        // server-owned schemas get dropped; a tool that still cannot prove an
+        // object root must keep dropping per-tool with the standard receipt.
+        let root_union = json!({
+            "type": "object",
+            "oneOf": [
+                {"type": "object", "required": ["patch"]},
+                {"type": "object", "required": ["replace"]}
+            ]
+        });
+        // No root `type`, and one branch admits a non-object instance, so the
+        // anyOf/oneOf arm of the proof fails closed.
+        let unprovable = json!({
+            "oneOf": [
+                {"type": "object", "required": ["patch"]},
+                {"type": "string"}
+            ]
+        });
+        let healthy = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        });
+        let mut registry =
+            ToolRegistry::new(ToolContext::new(tempdir().unwrap().path().to_path_buf()));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "mcp__root_union",
+            root_union.clone(),
+        ));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "mcp__unprovable",
+            unprovable,
+        ));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "mcp__healthy",
+            healthy,
+        ));
+
+        let active = registry.to_api_tools();
+        let request = crate::models::MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
+            messages: vec![crate::models::Message {
+                role: crate::models::Role::User,
+                content: vec![crate::models::ContentBlock::Text {
+                    text: "probe".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let wire = crate::client::build_chat_wire_body(
+            &request,
+            crate::config::ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("one hostile MCP schema must not fail the whole request build");
+
+        let names: Vec<&str> = wire.body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["mcp__healthy", "mcp__root_union"],
+            "the object-proving root union now ships on the relaxed lane; only the \
+             unprovable root drops"
+        );
+        assert_eq!(
+            wire.omitted_tool_names,
+            vec!["mcp__unprovable".to_string()],
+            "the standard omitted-tool receipt names the one MCP tool that still drops"
+        );
+        let shipped = wire.body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["function"]["name"] == json!("mcp__root_union"))
+            .expect("the root-union MCP tool must ship");
+        assert_eq!(
+            shipped["function"]["strict"],
+            json!(false),
+            "the MCP tool reaches the Moonshot wire on the explicit relaxed lane"
+        );
+        assert_eq!(
+            shipped["function"]["parameters"], root_union,
+            "the relaxed lane preserves the declared root composition verbatim"
+        );
+    }
+
+    #[test]
+    fn mcp_bounds_schema_ships_on_the_moonshot_relaxed_lane() {
+        // Round-18 review P1 regression pin: a server-owned schema that uses
+        // bounds/advisory keywords the strict projection rejects
+        // (`UnsupportedKeyword` — `minimum`, `maxLength`, `pattern`, `minItems`,
+        // `maxItems` …) used to drop the WHOLE tool from the Moonshot request.
+        // MCP adapters now opt into the relaxed lane, so the tool must ship
+        // with its declared schema verbatim behind the local budgets and the
+        // object-root proof.
+        let bounds = json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z]+$"
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 5
+                }
+            },
+            "required": ["name"]
+        });
+
+        // Fixture precondition: this schema really is strict-hostile, so the
+        // pin cannot pass by the strict lane quietly gaining these keywords.
+        let mut strict_probe = bounds.clone();
+        assert!(
+            crate::tools::schema_sanitize::sanitize_for_kimi_parameters(&mut strict_probe).is_err(),
+            "the fixture must stay outside the MFJS strict subset"
+        );
+
+        let mut registry =
+            ToolRegistry::new(ToolContext::new(tempdir().unwrap().path().to_path_buf()));
+        registry.register(mcp_tool_adapter_with_schema_for_test(
+            "mcp__bounds",
+            bounds.clone(),
+        ));
+
+        let active = registry.to_api_tools();
+        let request = crate::models::MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
+            messages: vec![crate::models::Message {
+                role: crate::models::Role::User,
+                content: vec![crate::models::ContentBlock::Text {
+                    text: "probe".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let wire = crate::client::build_chat_wire_body(
+            &request,
+            crate::config::ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("a bounds-carrying MCP schema must not fail the whole request build");
+
+        assert!(
+            wire.omitted_tool_names.is_empty(),
+            "the bounds-carrying MCP tool must no longer drop: {:?}",
+            wire.omitted_tool_names
+        );
+        let tool = wire.body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["function"]["name"] == json!("mcp__bounds"))
+            .expect("the bounds-carrying MCP tool must ship on the Moonshot wire");
+        assert_eq!(
+            tool["function"]["strict"],
+            json!(false),
+            "it ships on the explicit relaxed lane"
+        );
+        assert_eq!(
+            tool["function"]["parameters"], bounds,
+            "the relaxed lane ships the declared schema verbatim, bounds included"
+        );
+    }
+}

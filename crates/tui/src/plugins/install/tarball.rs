@@ -15,7 +15,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 
-use crate::skills::install::is_safe_path;
+use crate::skills::install::{add_entry_size, entry_type_is_link, is_safe_path};
 
 use super::PluginInstallError;
 use super::stage::{StagedPlugin, fresh_staging_dir, validate_staged};
@@ -76,10 +76,8 @@ pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             return Err(PluginInstallError::PathTraversal(path_str).into());
         }
         if let Ok(size) = header.size() {
-            total_size = total_size.saturating_add(size);
-            if total_size > max_size {
-                return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
-            }
+            total_size = add_entry_size(total_size, size, max_size)
+                .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
         }
         if header.entry_type().is_file()
             && path.file_name().is_some_and(|name| {
@@ -155,7 +153,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
         if !is_safe_path(stripped_path) {
             return Err(PluginInstallError::PathTraversal(stripped).into());
         }
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type_is_link(entry_type) {
             return Err(PluginInstallError::SymlinkRejected.into());
         }
 
@@ -181,10 +179,8 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
             entry
                 .read_to_end(&mut buf)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            total_size = total_size.saturating_add(buf.len() as u64);
-            if total_size > max_size {
-                return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
-            }
+            total_size = add_entry_size(total_size, buf.len() as u64, max_size)
+                .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
             let mut out = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)

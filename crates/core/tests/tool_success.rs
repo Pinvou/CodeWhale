@@ -44,6 +44,10 @@ impl HookSink for RecordingSink {
             .push(event.clone());
         Ok(())
     }
+
+    fn name(&self) -> &'static str {
+        "recording"
+    }
 }
 
 async fn invoke_fixture(

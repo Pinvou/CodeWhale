@@ -4172,17 +4172,17 @@ fn normalize_model_for_provider(provider: ProviderKind, model: &str) -> String {
         (ProviderKind::Arcee, "arcee-trinity-large-preview") => {
             ARCEE_TRINITY_LARGE_PREVIEW_MODEL.to_string()
         }
+        (ProviderKind::Moonshot, "kimi" | "kimi-k2" | "kimi-code") => {
+            DEFAULT_MOONSHOT_MODEL.to_string()
+        }
         (
             ProviderKind::Moonshot,
-            "kimi"
-            | "kimi-k2"
-            | "kimi-k2.7"
+            "kimi-k2.7"
             | "kimi-k2-7"
             | "kimi-k2.7-code"
             | "kimi-k2-7-code"
-            | "kimi-code"
             | "moonshot-kimi-k2.7-code",
-        ) => DEFAULT_MOONSHOT_MODEL.to_string(),
+        ) => MOONSHOT_KIMI_K2_7_CODE_MODEL.to_string(),
         (ProviderKind::Moonshot, "kimi-k2.6" | "kimi-k2-6" | "moonshot-kimi-k2.6") => {
             MOONSHOT_KIMI_K2_6_MODEL.to_string()
         }
@@ -4866,13 +4866,8 @@ fn xiaomi_mimo_base_url_is_pay_as_you_go(base_url: &str) -> bool {
 /// resolves its URL (`responses_api_url` keys on the union) and where the
 /// doctor reports the beta verdict once the stack's doctor layer wires it.
 /// One constant so those consumers cannot drift; the TUI re-exports them.
-/// Membership here is about the wire, not about officialness: the legacy
-/// compat host ([`DEEPSEEK_LEGACY_COMPAT_HOSTS`]) is canonical in both
-/// lists and still non-official in [`provider_base_url_is_official`].
-pub const DEEPSEEK_CANONICAL_BETA_URLS: &[&str] = &[
-    "https://api.deepseek.com/beta",
-    "https://api.deepseeki.com/beta",
-];
+/// Membership here is the official family as well as the wire set.
+pub const DEEPSEEK_CANONICAL_BETA_URLS: &[&str] = &["https://api.deepseek.com/beta"];
 
 /// The canonical DeepSeek non-beta chat endpoints, lowercase with any
 /// trailing `/` trimmed: the chat wire strips `function.strict` here
@@ -4880,39 +4875,9 @@ pub const DEEPSEEK_CANONICAL_BETA_URLS: &[&str] = &[
 /// The strict host gate (`url_is_official_deepseek_host` in the TUI) is
 /// deliberately broader than both canonical lists — any path on the hosts
 /// it recognizes — and every URL in these lists is pinned to pass that
-/// gate in the TUI's `config` tests. As with the beta list, membership
-/// says nothing about officialness.
-pub const DEEPSEEK_CANONICAL_NON_BETA_URLS: &[&str] = &[
-    "https://api.deepseek.com",
-    "https://api.deepseek.com/v1",
-    "https://api.deepseeki.com",
-    "https://api.deepseeki.com/v1",
-];
-
-/// Canonical-list hosts that are NOT official DeepSeek endpoints
-/// (`docs/REBRAND.md`: "The legacy typo host `api.deepseeki.com` is not an
-/// official DeepSeek endpoint; it is only still accepted in URL heuristics
-/// for existing configs"). They stay in both canonical lists — the TUI's
-/// strict/beta routing, the rewrite rules and the doctor classifier key on
-/// those — but they must never classify as official in
-/// [`provider_base_url_is_official`], which scopes the model-id namespace,
-/// route resolution and credential resolution. Naming them in one place
-/// keeps "canonical" and "official" derivable from each other instead of
-/// two hand-maintained URL sets that can drift.
-const DEEPSEEK_LEGACY_COMPAT_HOSTS: &[&str] = &["https://api.deepseeki.com"];
-
-/// Whether a canonical DeepSeek URL sits on a legacy compat host: the host
-/// itself or any path under it. `normalized` must already be lowercase with
-/// any trailing `/` trimmed, exactly as [`provider_base_url_is_official`]
-/// normalizes it.
-fn deepseek_url_is_legacy_compat_host(normalized: &str) -> bool {
-    DEEPSEEK_LEGACY_COMPAT_HOSTS.iter().any(|host| {
-        normalized == *host
-            || normalized
-                .strip_prefix(host)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
-}
+/// gate in the TUI's `config` tests.
+pub const DEEPSEEK_CANONICAL_NON_BETA_URLS: &[&str] =
+    &["https://api.deepseek.com", "https://api.deepseek.com/v1"];
 
 /// Whether `base_url` is one of the canonical DeepSeek `/beta` endpoints —
 /// the routes whose wire keeps `function.strict`. Normalizes the way
@@ -4933,9 +4898,8 @@ pub fn deepseek_base_url_is_canonical_beta(base_url: &str) -> bool {
 /// Some providers publish multiple stable paths for the same credential and
 /// model namespace. Keep that family definition centralized so route
 /// canonicalization and credential scoping cannot disagree. The DeepSeek arm
-/// derives from the canonical lists minus [`DEEPSEEK_LEGACY_COMPAT_HOSTS`],
-/// so a list edit reaches officialness automatically while a legacy compat
-/// host can never be official.
+/// consumes the canonical lists directly, so a list edit reaches officialness
+/// automatically and cannot drift from the wire surfaces reading the same sets.
 #[must_use]
 pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> bool {
     // No `trim()` of leading/trailing whitespace: the TUI's strict route
@@ -4945,19 +4909,12 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
     let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
     match provider {
         ProviderKind::Deepseek => {
-            // Canonical membership minus the legacy compat hosts. The
-            // compat host (docs/REBRAND.md — NOT an official endpoint)
-            // stays in both canonical lists for the TUI's strict/beta
-            // routing, the rewrite rules and the doctor classifier, but it
-            // must not classify as official here: officialness scopes the
-            // model-id namespace, route resolution and credential
-            // resolution, and folding it in (CodeWhale#182) turned an
-            // existing Chat route on that host into the built-in Responses
-            // candidate, which the app-server's Chat-only ingress rejects
-            // with HTTP 400 before the upstream request.
-            (DEEPSEEK_CANONICAL_BETA_URLS.contains(&normalized.as_str())
-                || DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&normalized.as_str()))
-                && !deepseek_url_is_legacy_compat_host(&normalized)
+            // The canonical lists ARE the official family: they are the
+            // single source, so a list edit reaches officialness
+            // automatically and cannot drift from the wire surfaces
+            // that read the same sets.
+            DEEPSEEK_CANONICAL_BETA_URLS.contains(&normalized.as_str())
+                || DEEPSEEK_CANONICAL_NON_BETA_URLS.contains(&normalized.as_str())
         }
         ProviderKind::DeepseekAnthropic => matches!(
             normalized.as_str(),
