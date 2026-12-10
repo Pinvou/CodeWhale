@@ -877,6 +877,27 @@ fn prepared_route_config(
     model_selector: Option<&str>,
 ) -> Config {
     let mut route_config = config.clone();
+    prepare_route_config_in_place(&mut route_config, identity);
+    if let Some(model) = model_selector {
+        set_model_for_route(&mut route_config, identity.provider, model);
+    }
+    route_config
+}
+
+/// [`prepared_route_config`]'s scoping and endpoint rewrites, applied to a
+/// config the caller already owns, so a caller that holds an identity-scoped
+/// clone does not pay a second full-config clone to see the prepared view.
+/// Scoping runs here too so both entry points share one code path; on an
+/// already-scoped config it is a no-op (`scope_to_provider_identity` pins the
+/// same selector and re-applies an already-applied table retention).
+///
+/// Only the root `base_url` field is rewritten. A caller that still needs the
+/// configured view afterwards can save that one field and restore it — see
+/// [`dispatch_endpoint_owns_model_ids_on_scoped_config`].
+pub(crate) fn prepare_route_config_in_place(
+    route_config: &mut Config,
+    identity: &ProviderIdentity,
+) {
     route_config.scope_to_provider_identity(identity);
     let provider = identity.provider;
     if matches!(provider, ApiProvider::NvidiaNim)
@@ -897,10 +918,6 @@ fn prepared_route_config(
     {
         route_config.base_url = None;
     }
-    if let Some(model) = model_selector {
-        set_model_for_route(&mut route_config, provider, model);
-    }
-    route_config
 }
 
 fn configured_model_for_route(config: &Config, provider: ApiProvider) -> Option<&str> {
@@ -955,6 +972,31 @@ pub(crate) fn dispatch_base_url_for(config: &Config, provider: ApiProvider) -> S
 pub(crate) fn dispatch_endpoint_owns_model_ids(config: &Config, provider: ApiProvider) -> bool {
     let base_url = dispatch_base_url_for(config, provider);
     crate::config::endpoint_owns_model_ids(provider, &base_url)
+}
+
+/// [`dispatch_endpoint_owns_model_ids`] for a config the caller has already
+/// cloned and scoped to `identity` — fleet preflight's `scoped` config, whose
+/// single per-member clone would otherwise be cloned and re-scoped a second
+/// time inside [`dispatch_base_url_for`].
+///
+/// The prepared endpoint rewrites are applied to `scoped` in place, the
+/// verdict is read from that prepared view, and the configured root `base_url`
+/// is restored before returning, so callers that judge the configured
+/// endpoint afterwards (fleet's receipt endpoint and credential checks do)
+/// see the same config this helper was handed. Verdicts are identical to
+/// [`dispatch_endpoint_owns_model_ids`]: re-resolving the identity of a
+/// config scoped to it returns that same identity, so `prepared_route_config`
+/// would produce exactly the prepared view read here.
+pub(crate) fn dispatch_endpoint_owns_model_ids_on_scoped_config(
+    scoped: &mut Config,
+    identity: &ProviderIdentity,
+) -> bool {
+    let configured_root_base_url = scoped.base_url.clone();
+    prepare_route_config_in_place(scoped, identity);
+    let owns =
+        crate::config::endpoint_owns_model_ids(identity.provider, &scoped.deepseek_base_url());
+    scoped.base_url = configured_root_base_url;
+    owns
 }
 
 fn root_base_url_belongs_to_non_deepseek_provider(base_url: &str) -> bool {
