@@ -8827,9 +8827,9 @@ fn load_config_from_cli(cli: &Cli) -> Result<Config> {
 
 /// Explicit private diagnostic; ordinary doctor never enters this boundary.
 fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
-    let receipt = tracing::subscriber::with_default(
+    let located = tracing::subscriber::with_default(
         tracing::subscriber::NoSubscriber::default(),
-        || -> Result<String> {
+        || -> Result<(String, Option<String>)> {
             let mut config = load_config_from_cli(cli)?;
             let workspace = resolve_workspace(cli)?;
             // Interactive project overlays can select a different model/wire
@@ -8853,17 +8853,78 @@ fn doctor_recovery_report(cli: &Cli) -> serde_json::Value {
                 explicit_route,
                 false,
             )?;
-            crate::client::recovery_receipt_location(&config)?
-                .0
-                .into_os_string()
-                .into_string()
-                .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
+            let (receipt, legacy_receipt) = crate::client::recovery_receipt_location(&config)?;
+            let receipt = lossless_receipt_path(receipt)?;
+            let legacy_receipt = legacy_receipt.map(lossless_receipt_path).transpose()?;
+            Ok((receipt, legacy_receipt))
         },
     );
-    receipt.map_or_else(
-        |_| serde_json::json!({"status": "unavailable"}),
-        |receipt| serde_json::json!({"status": "located", "receipt": receipt}),
+    doctor_recovery_report_json(located)
+}
+
+/// A receipt path in the recovery JSON: the storage location can in
+/// principle carry bytes no JSON string can represent, and the repair
+/// workflow needs the path verbatim, so lossiness is an error rather than a
+/// silent replacement.
+fn lossless_receipt_path(path: std::path::PathBuf) -> Result<String> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow!("Recovery path cannot be represented losslessly in JSON"))
+}
+
+/// The recovery report's JSON shape, one helper so the shape and its tests
+/// cannot part ways: `receipt` is the selected route's account receipt, and
+/// `legacy_receipt` — when the legacy file exists on disk — the selected
+/// bearer's legacy receipt. Either file can be the one an operator needs to
+/// inspect or repair, so the located shape names both (the launch-scoping
+/// sweep once shrank this JSON to `receipt` alone without a disclosure;
+/// dropping the legacy field again must fail the pins below).
+fn doctor_recovery_report_json(located: Result<(String, Option<String>)>) -> serde_json::Value {
+    located.map_or_else(
+        |_| serde_json::json!({ "status": "unavailable" }),
+        |(receipt, legacy_receipt)| {
+            let mut report = serde_json::json!({ "status": "located", "receipt": receipt });
+            if let Some(legacy_receipt) = legacy_receipt {
+                report["legacy_receipt"] = serde_json::Value::String(legacy_receipt);
+            }
+            report
+        },
     )
+}
+
+#[cfg(test)]
+mod doctor_recovery_report_json_tests {
+    use super::doctor_recovery_report_json;
+
+    /// The located shape names both receipt files the repair workflow can
+    /// target: the selected route's account receipt always, and the
+    /// selected bearer's legacy receipt when its file exists on disk.
+    #[test]
+    fn located_report_carries_the_legacy_receipt_when_present() {
+        let report = doctor_recovery_report_json(Ok((
+            "/tmp/recovery/account.json".to_string(),
+            Some("/tmp/recovery/legacy.json".to_string()),
+        )));
+        assert_eq!(report["status"], "located");
+        assert_eq!(report["receipt"], "/tmp/recovery/account.json");
+        assert_eq!(report["legacy_receipt"], "/tmp/recovery/legacy.json");
+    }
+
+    #[test]
+    fn located_report_omits_the_legacy_key_when_the_file_is_absent() {
+        let report =
+            doctor_recovery_report_json(Ok(("/tmp/recovery/account.json".to_string(), None)));
+        assert_eq!(report["status"], "located");
+        assert_eq!(report["receipt"], "/tmp/recovery/account.json");
+        assert!(report.get("legacy_receipt").is_none());
+    }
+
+    #[test]
+    fn unavailable_report_stays_a_single_status_object() {
+        let report = doctor_recovery_report_json(Err(anyhow::anyhow!("no storage")));
+        assert_eq!(report["status"], "unavailable");
+        assert!(report.get("receipt").is_none());
+    }
 }
 
 /// Doctor is a structural report unless the user explicitly asks it to probe
