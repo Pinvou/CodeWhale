@@ -13,7 +13,12 @@
 //! Embedders own entries such as their own credential directories.
 //! `crates/tui/src/sandbox/read_guard.rs` keeps a deliberately broader
 //! sandbox-face inventory (macOS keychains, browser profiles, …) and delegates
-//! containment matching to [`contains`].
+//! containment matching to [`contains`]. That containment parser is a
+//! deliberate fork of `parse_path_for_matching` in `lib.rs` (the rule
+//! channel's matcher): that one is `&str`-only, folds every backslash to a
+//! separator, and treats an unmatched spelling as a plain non-match, while
+//! containment needs verbatim/UNC awareness, non-Unicode components, and a
+//! fail-closed `Err` on ambiguous spellings.
 //!
 //! ## The containment gap this module fills
 //!
@@ -154,6 +159,11 @@ pub const SENSITIVE_FILE_NAMES: &[&str] = &[
 /// `/srv/work/.ssh`, `/media/usb/.env`), independent of where the home is.
 /// Directories are carried at their bare name so a nested checkout is caught
 /// too. See [`has_sensitive_component`] for the check.
+///
+/// This list snapshots the ingest gate's component blocklist as of 2026-10;
+/// the live embedder gate has grown since. Reconcile against it before
+/// extending either face — treat this as a dated snapshot, not a live
+/// mirror.
 pub const SENSITIVE_COMPONENT_NAMES: &[&str] = &[
     // Bare directory names: the component faces of SENSITIVE_DIRECTORY_NAMES.
     ".ssh",
@@ -247,7 +257,11 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// spelling compare equal. Only backslashes separate verbatim components;
 /// forward slashes there are literal. What lexical comparison still cannot
 /// see: Win32 strips trailing dots and spaces and resolves 8.3 short names at
-/// the filesystem layer. Spell both sides from the same normalization
+/// the filesystem layer. Compatibility spellings that fold to ASCII only via
+/// full case folding (`ﬁ` to `fi`, `ß` to `ss`) also compare distinct here,
+/// though a case-insensitive volume may equate them — again, canonicalizing
+/// both sides covers it, since canonicalization returns the on-disk
+/// spelling. Spell both sides from the same normalization
 /// (canonicalize both) when this answer guards a deny. One residual over-block
 /// edge is deliberate: a `dir` that normalizes to no components (`.`) contains
 /// every candidate of the same rootedness. Valid text folds U+017F to `s`,
@@ -259,6 +273,15 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// roots and many candidates (a deny list, an ingest gate) should parse the
 /// roots once with [`parse_containment_path`] and compare with
 /// [`ParsedPath::contains`] instead of re-parsing both sides of every pair.
+///
+/// ```
+/// use codewhale_execpolicy::sensitive_paths::contains;
+/// use std::path::Path;
+///
+/// // Containment is at a component boundary, not a string prefix:
+/// assert!(contains(Path::new("/home/u"), Path::new("/home/u/notes")).unwrap());
+/// assert!(!contains(Path::new("/home/u"), Path::new("/home/user/notes")).unwrap());
+/// ```
 pub fn contains(dir: &Path, candidate: &Path) -> Result<bool> {
     contains_with_case(dir, candidate, platform_paths_are_case_insensitive())
 }
@@ -405,7 +428,12 @@ fn parse_windows_path(value: &str, case_insensitive: bool) -> Option<RealPathFor
             ".." => return None,
             component => {
                 let file = component.split(':').next().unwrap_or_default();
-                if file.is_empty() {
+                // An ADS suffix on a reserved name (`..:ads`, `.:ads`) must
+                // not fold to a literal `..`/`.` component the comparison
+                // cannot place — that yields a validated-but-dead rule.
+                // NTFS cannot open these spellings, so rejecting is
+                // fail-closed with no reachable loss.
+                if file.is_empty() || file == "." || file == ".." {
                     return None;
                 }
                 normalized.push(OsString::from(folded_string(file, case_insensitive)));
@@ -481,6 +509,9 @@ fn parse_non_unicode_windows_path(
                     return None;
                 }
                 let file = OsString::from_wide(&file);
+                if file.as_os_str() == OsStr::new(".") || file.as_os_str() == OsStr::new("..") {
+                    return None;
+                }
                 components.push(folded_os_string(&file, case_insensitive));
             }
         }
@@ -683,7 +714,8 @@ mod tests {
         assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/shadow"));
         assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/proc/"));
         assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/var/log/auth.log"));
-        // The component face is the ingest gate's component blocklist.
+        // The component face snapshots the ingest gate's component blocklist
+        // (2026-10; see the const doc for the dated-snapshot caveat).
         assert!(SENSITIVE_COMPONENT_NAMES.contains(&"id_rsa"));
         assert!(SENSITIVE_COMPONENT_NAMES.contains(&".password-store"));
         assert!(!SENSITIVE_DIRECTORY_NAMES.contains(&".dws"));
@@ -718,6 +750,9 @@ mod tests {
                 "C:/etc/ssh/x",
                 platform_paths_are_case_insensitive(),
             ),
+            // The drive-letter root folds on every host and under every flag:
+            // `c:` and `C:` name the same volume wherever drives exist.
+            ("C:/Users/u", "c:/Users/u/notes", true),
         ];
         for (dir, candidate, expected) in cases {
             assert_eq!(
@@ -745,6 +780,14 @@ mod tests {
         );
         assert!(
             !contains_with_case(Path::new("C:/etc/SSH"), Path::new("C:/etc/ssh/x"), false).unwrap()
+        );
+        // The drive fold is unconditional — pinned under both flags so a
+        // regression to flag-dependent folding cannot hide on either host.
+        assert!(
+            contains_with_case(Path::new("C:/Users/u"), Path::new("c:/Users/u/x"), true).unwrap()
+        );
+        assert!(
+            contains_with_case(Path::new("C:/Users/u"), Path::new("c:/Users/u/x"), false).unwrap()
         );
     }
 
@@ -798,6 +841,15 @@ mod tests {
             r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\secret",
             r"\\?\C:relative",
+            // An ADS suffix on a reserved name folds to a literal `..`/`.`
+            // component the comparison cannot place — rejected rather than
+            // installing a validated-but-dead rule.
+            r"C:\keys\..:ads",
+            r"C:\keys\.:ads",
+            // UNC server validation: `.` names the device namespace, `..` is
+            // not a server name; both spellings parse no further.
+            r"\\.\pipe\x",
+            r"\\..\share",
         ] {
             assert!(
                 contains(Path::new(path), Path::new(path)).is_err(),
@@ -996,6 +1048,12 @@ mod tests {
         // Every entry must yield its token faces, so a generator regression
         // (dropped `~/`, lost slash, missing glob face) cannot ship green.
         let denied = &builtin_safety_ruleset().denied_prefixes;
+        // Every face above must also survive dedup: the generator sorts and
+        // dedups its output, so a regression emitting duplicates shows here.
+        let mut sorted = denied.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), denied.len(), "ruleset output must be deduped");
         for prefix in SENSITIVE_ABSOLUTE_PREFIXES {
             let base = prefix.trim_end_matches('/');
             assert!(
