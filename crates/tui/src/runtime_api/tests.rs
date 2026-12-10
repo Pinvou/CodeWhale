@@ -82,6 +82,66 @@ fn thread_route_credential_error_is_bad_request_not_not_found() {
 }
 
 #[test]
+fn automation_route_distinguishes_missing_records_storage_failures_and_refusals() {
+    let root = tempfile::tempdir().expect("automation root");
+    let manager = AutomationManager::open(root.path().to_path_buf()).expect("manager");
+
+    let missing = map_automation_err(
+        manager
+            .get_automation("missing")
+            .expect_err("missing definition"),
+    );
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let now = chrono::Utc::now();
+    let newer_path = root.path().join("automations").join("newer.json");
+    fs::write(
+        newer_path,
+        serde_json::to_vec(&json!({
+            "schema_version": 999,
+            "id": "newer",
+            "name": "Newer schema",
+            "prompt": "prompt",
+            "rrule": "FREQ=HOURLY;INTERVAL=1",
+            "status": "active",
+            "created_at": now,
+            "updated_at": now
+        }))
+        .expect("serialize newer definition"),
+    )
+    .expect("write newer definition");
+    let newer = map_automation_err(
+        manager
+            .get_automation("newer")
+            .expect_err("newer schema must be rejected"),
+    );
+    assert_eq!(newer.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    fs::write(
+        root.path().join("automations").join("corrupt.json"),
+        "{not json",
+    )
+    .expect("write corrupt definition");
+    let corrupt = map_automation_err(
+        manager
+            .get_automation("corrupt")
+            .expect_err("corrupt definition"),
+    );
+    assert_eq!(corrupt.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let permission = map_automation_err(
+        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .context("Failed to read automation denied"),
+    );
+    assert_eq!(permission.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let refusal = map_automation_err(anyhow::anyhow!(
+        "Refusing to delete automation auto_1: run run_1 is still active"
+    ));
+    assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
+}
+
+#[test]
 fn web_launcher_failure_is_a_recoverable_manual_bootstrap_warning() {
     assert!(web_launcher_warning(Ok(())).is_none());
     let warning = web_launcher_warning(Err(anyhow::anyhow!("launcher unavailable")))
@@ -1899,7 +1959,11 @@ async fn thread_summary_includes_workspace_branch_metadata() -> Result<()> {
 
 #[tokio::test]
 async fn workspace_and_automation_endpoints_work() -> Result<()> {
-    let Some((addr, _runtime_threads, handle)) = spawn_test_server().await? else {
+    let root_guard = tempfile::tempdir().context("temporary root")?;
+    let root = root_guard.path().to_path_buf();
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_root(root.clone(), root.join("sessions")).await?
+    else {
         return Ok(());
     };
     let client = crate::tls::reqwest_client();
@@ -1998,24 +2062,202 @@ async fn workspace_and_automation_endpoints_work() -> Result<()> {
         .json()
         .await?;
     assert!(
-        runs.as_array().is_some_and(|items| !items.is_empty()),
-        "expected at least one run entry"
+        runs.as_array().is_some_and(|items| {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|run| matches!(run["status"].as_str(), Some("queued" | "running")))
+        }),
+        "the delete refusal requires a still-active persisted run"
     );
 
-    let _deleted: serde_json::Value = client
+    // The run created above is still active, so deletion is refused and
+    // leaves the automation and its runs untouched.
+    let refused = client
         .delete(format!("http://{addr}/v1/automations/{automation_id}"))
+        .send()
+        .await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        refused.text().await?.contains("Refusing to delete"),
+        "the refusal must name its reason"
+    );
+    let kept: serde_json::Value = client
+        .get(format!("http://{addr}/v1/automations/{automation_id}"))
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
+    assert_eq!(kept["id"], automation_id);
+    let kept_runs: serde_json::Value = client
+        .get(format!("http://{addr}/v1/automations/{automation_id}/runs"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        kept_runs.as_array().map(Vec::len),
+        Some(1),
+        "the refused delete must leave the active run in place"
+    );
+    // A live automation has no archive yet, so the archived listing is empty.
+    let not_archived: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/automations/{automation_id}/runs?archived=true"
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(not_archived.as_array().is_some_and(Vec::is_empty));
 
+    // An automation with no runs deletes, and its archived listing is served.
+    let second: serde_json::Value = client
+        .post(format!("http://{addr}/v1/automations"))
+        .json(&json!({
+            "name": "Smoke automation two",
+            "prompt": "automation smoke test two",
+            "rrule": "FREQ=HOURLY;INTERVAL=2",
+            "status": "active"
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let second_id = second["id"]
+        .as_str()
+        .context("missing automation id")?
+        .to_string();
+    let _second_deleted: serde_json::Value = client
+        .delete(format!("http://{addr}/v1/automations/{second_id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let missing_status = client
-        .get(format!("http://{addr}/v1/automations/{automation_id}"))
+        .get(format!("http://{addr}/v1/automations/{second_id}"))
         .send()
         .await?
         .status();
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    let archived_empty: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/automations/{second_id}/runs?archived=true"
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        archived_empty.as_array().is_some_and(Vec::is_empty),
+        "a run-free deleted automation keeps an empty archive"
+    );
+
+    // Seed archived records for the deleted automation and read them back
+    // through the endpoint; the live listing must stay empty. The file names
+    // deliberately reuse one fixed stamp regardless of created_at: archive
+    // ordering must come from the records, not the names.
+    let seed_dir = root.join("automations").join("archive").join(&second_id);
+    let seed_archive_record =
+        |run_id: String, ended_at: chrono::DateTime<chrono::Utc>| -> Result<()> {
+            let seed = serde_json::json!({
+                "id": run_id,
+                "automation_id": second_id,
+                "scheduled_for": ended_at,
+                "status": "completed",
+                "created_at": ended_at,
+                "started_at": ended_at,
+                "ended_at": ended_at,
+            });
+            fs::create_dir_all(&seed_dir)?;
+            fs::write(
+                seed_dir.join(format!("20260101T000000000Z-{run_id}.json")),
+                serde_json::to_string(&seed)?,
+            )?;
+            Ok(())
+        };
+    let newest_id = Uuid::new_v4().to_string();
+    let older_id = Uuid::new_v4().to_string();
+    seed_archive_record(
+        newest_id.clone(),
+        chrono::Utc::now() - chrono::Duration::hours(1),
+    )
+    .expect("seed newest archived record");
+    seed_archive_record(
+        older_id.clone(),
+        chrono::Utc::now() - chrono::Duration::hours(2),
+    )
+    .expect("seed older archived record");
+    let archived: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/automations/{second_id}/runs?archived=true"
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        archived.as_array().map(Vec::len),
+        Some(2),
+        "both seeded archived records must round-trip"
+    );
+    assert_eq!(archived[0]["id"], newest_id);
+    assert_eq!(archived[0]["status"], "completed");
+    assert_eq!(
+        archived[1]["id"], older_id,
+        "the archived listing is newest-ended first over HTTP"
+    );
+
+    let limited: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/automations/{second_id}/runs?archived=true&limit=1"
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        limited.as_array().map(Vec::len),
+        Some(1),
+        "limit must truncate the archived listing"
+    );
+    assert_eq!(
+        limited[0]["id"], newest_id,
+        "limit must keep the newest archived record"
+    );
+
+    let zero: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/v1/automations/{second_id}/runs?archived=true&limit=0"
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        zero.as_array().is_some_and(Vec::is_empty),
+        "limit=0 must produce an empty archived listing"
+    );
+    let live_after_seed: serde_json::Value = client
+        .get(format!("http://{addr}/v1/automations/{second_id}/runs"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        live_after_seed.as_array().is_some_and(Vec::is_empty),
+        "archived records must not re-enter the live listing"
+    );
 
     handle.abort();
     Ok(())
@@ -12452,4 +12694,47 @@ fn sanitize_belt_drop_receipts_are_surfaced_on_every_api_face() {
         surfaced - 1,
         "every sanitize_workspace_roots call site must surface its receipt"
     );
+}
+
+/// Serve mode's only retention executor is the periodic janitor: the HTTP
+/// session routes persist through `save_session_edit` (no retention side
+/// effect), and a `codewhale serve` process has no autosave actor, boot
+/// janitor, exec persist, or prune route. One tick must therefore enforce
+/// the non-archived cap exactly like the TUI janitor.
+#[tokio::test(flavor = "current_thread")]
+async fn serve_retention_tick_enforces_the_session_cap() {
+    let tmp = tempfile::tempdir().expect("temporary root");
+    let sessions_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    let manager = crate::session_manager::SessionManager::new(sessions_dir.clone())
+        .expect("open the session store");
+    let total = crate::session_manager::MAX_SESSIONS + 5;
+    for _ in 0..total {
+        let session =
+            crate::session_manager::create_saved_session(&[], "local-model", tmp.path(), 0, None);
+        manager
+            .save_session_edit(&session)
+            .expect("seed a session record");
+    }
+    retention_janitor_tick(&sessions_dir).await;
+    let remaining = manager.list_sessions().expect("list after tick");
+    assert_eq!(
+        remaining.len(),
+        crate::session_manager::MAX_SESSIONS,
+        "the serve-mode janitor must cut the non-archived set to the cap"
+    );
+}
+
+/// The janitor task must terminate on cancel instead of outliving the
+/// server shutdown.
+#[tokio::test(flavor = "current_thread")]
+async fn serve_retention_janitor_stops_on_cancel() {
+    let tmp = tempfile::tempdir().expect("temporary root");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_server_retention_janitor(tmp.path().to_path_buf(), cancel.clone());
+    cancel.cancel();
+    tokio::time::timeout(ci_scaled(Duration::from_secs(5)), handle)
+        .await
+        .expect("janitor task must exit after cancel")
+        .expect("janitor task must not panic");
 }

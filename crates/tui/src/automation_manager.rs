@@ -3,6 +3,15 @@
 //! Automations are local-first recurring jobs that enqueue standard background
 //! tasks. This module stores automation definitions and run history under
 //! `~/.codewhale/automations` (or `DEEPSEEK_AUTOMATIONS_DIR` override).
+//!
+//! Deleting an automation keeps its terminal run history: terminal runs
+//! (completed, failed, canceled) are moved under `<root>/archive/<id>/` before
+//! the live paths are removed. The archive is bounded per automation — it
+//! retains the most recent [`ARCHIVE_RETAINED_TERMINAL_RUNS`] terminal runs
+//! and deletes older ones — and lives outside the `automations/`, `runs/`, and
+//! `triggers/` trees, so live listings and scheduler scans never see it. The
+//! per-automation cap is the only bound: the archive root keeps one capped
+//! directory per deleted automation and is never compacted.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,7 +29,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::task_manager::{NewTaskRequest, SharedTaskManager, TaskStatus};
+use crate::task_manager::{NewTaskRequest, SharedTaskManager, TaskManager, TaskStatus};
 use crate::utils::spawn_supervised;
 
 /// Current automation record schema. `pub(crate)` so the Operate keepalive
@@ -35,6 +44,10 @@ const DEFAULT_AUTOMATION_ALLOW_SHELL: bool = false;
 const DEFAULT_AUTOMATION_TRUST_MODE: bool = false;
 const DEFAULT_AUTOMATION_AUTO_APPROVE: bool = false;
 const AUTOMATION_MISFIRE_GRACE_SECS: i64 = 60;
+/// Terminal runs retained in `<root>/archive/<automation_id>/` when an
+/// automation is deleted; older archived runs are removed (newest-first by
+/// `ended_at`, falling back to `created_at`).
+pub(crate) const ARCHIVE_RETAINED_TERMINAL_RUNS: usize = 50;
 const DEFAULT_AUTOMATION_DELIVERY_MODE: AutomationDeliveryMode = AutomationDeliveryMode::Task;
 pub const AUTOMATION_WATCHER_NO_REPORT_SENTINEL: &str = "NOTHING_TO_REPORT";
 const MAX_HOURLY_SEARCH_STEPS: usize = 24 * 21;
@@ -908,11 +921,18 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+type SchedulerWork = (
+    Vec<(AutomationRecord, AutomationRunRecord)>,
+    Vec<AutomationRunRecord>,
+);
+
 #[derive(Debug, Clone)]
 pub struct AutomationManager {
     automations_dir: PathBuf,
     runs_dir: PathBuf,
     triggers_dir: PathBuf,
+    archive_dir: PathBuf,
+    mutation_lock_path: PathBuf,
 }
 
 impl AutomationManager {
@@ -920,21 +940,60 @@ impl AutomationManager {
         let automations_dir = root.join("automations");
         let runs_dir = root.join("runs");
         let triggers_dir = root.join("triggers");
+        let archive_dir = root.join("archive");
         fs::create_dir_all(&automations_dir)
             .with_context(|| format!("Failed to create {}", automations_dir.display()))?;
         fs::create_dir_all(&runs_dir)
             .with_context(|| format!("Failed to create {}", runs_dir.display()))?;
         fs::create_dir_all(&triggers_dir)
             .with_context(|| format!("Failed to create {}", triggers_dir.display()))?;
+        fs::create_dir_all(&archive_dir)
+            .with_context(|| format!("Failed to create {}", archive_dir.display()))?;
         Ok(Self {
             automations_dir,
             runs_dir,
             triggers_dir,
+            archive_dir,
+            mutation_lock_path: root.join(".mutation.lock"),
         })
     }
 
     pub fn default_location() -> Result<Self> {
         Self::open(default_automations_dir())
+    }
+
+    fn mutation_lock(&self) -> Result<fd_lock::RwLock<fs::File>> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.mutation_lock_path)
+            .with_context(|| {
+                format!(
+                    "Failed to open automation mutation lock {}",
+                    self.mutation_lock_path.display()
+                )
+            })?;
+        Ok(fd_lock::RwLock::new(file))
+    }
+
+    fn acquire_mutation_lock<'a>(
+        &self,
+        lock: &'a mut fd_lock::RwLock<fs::File>,
+    ) -> Result<fd_lock::RwLockWriteGuard<'a, fs::File>> {
+        lock.write().with_context(|| {
+            format!(
+                "Failed to acquire automation mutation lock {}",
+                self.mutation_lock_path.display()
+            )
+        })
+    }
+
+    fn with_mutation_lock<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut lock = self.mutation_lock()?;
+        let _guard = self.acquire_mutation_lock(&mut lock)?;
+        operation()
     }
 
     fn automation_path(&self, id: &str) -> Result<PathBuf> {
@@ -971,6 +1030,24 @@ impl AutomationManager {
         Ok(self
             .runs_dir_for(automation_id)?
             .join(format!("{run_id}.json")))
+    }
+
+    /// Terminal-run archive for one automation. Lives beside — never inside —
+    /// the live `runs/` tree so `list_runs` and scheduler scans cannot see it.
+    fn archive_dir_for(&self, automation_id: &str) -> Result<PathBuf> {
+        ensure_safe_storage_id("automation id", automation_id)?;
+        Ok(self.archive_dir.join(automation_id))
+    }
+
+    /// Archived run file name: the same sortable `{stamp}-{run_id}.json` shape
+    /// as live runs, so legacy-named runs are normalized when archived.
+    fn archive_run_path(&self, run: &AutomationRunRecord) -> Result<PathBuf> {
+        ensure_safe_storage_id("run id", &run.id)?;
+        Ok(self.archive_dir_for(&run.automation_id)?.join(format!(
+            "{}-{}.json",
+            run_file_stamp(run.created_at),
+            run.id
+        )))
     }
 
     pub fn create_automation(&self, req: CreateAutomationRequest) -> Result<AutomationRecord> {
@@ -1074,75 +1151,84 @@ impl AutomationManager {
         id: &str,
         req: UpdateAutomationRequest,
     ) -> Result<AutomationRecord> {
-        let mut existing = self.get_automation(id)?;
-        let schedule_changed = req.rrule.is_some() || req.status.is_some();
+        // Serialize the whole read-modify-write on the same file transaction
+        // every other definition writer uses. The scheduler's run-now
+        // completion holds this lock across its enqueue await and then
+        // rewrites the whole record; pause/resume previously serialized only
+        // on the shared manager mutex, so a pause landing inside the
+        // completion's read-to-write window was acknowledged and then
+        // silently overwritten back to Active (review 6255017535, P2-2).
+        self.with_mutation_lock(|| {
+            let mut existing = self.get_automation(id)?;
+            let schedule_changed = req.rrule.is_some() || req.status.is_some();
 
-        if let Some(name) = req.name {
-            if name.trim().is_empty() {
-                bail!("Automation name cannot be empty");
+            if let Some(name) = req.name {
+                if name.trim().is_empty() {
+                    bail!("Automation name cannot be empty");
+                }
+                existing.name = name.trim().to_string();
             }
-            existing.name = name.trim().to_string();
-        }
-        if let Some(prompt) = req.prompt {
-            if prompt.trim().is_empty() {
-                bail!("Automation prompt cannot be empty");
+            if let Some(prompt) = req.prompt {
+                if prompt.trim().is_empty() {
+                    bail!("Automation prompt cannot be empty");
+                }
+                existing.prompt = prompt.trim().to_string();
             }
-            existing.prompt = prompt.trim().to_string();
-        }
-        if let Some(rrule) = req.rrule {
-            let normalized = rrule.trim().to_ascii_uppercase();
-            AutomationSchedule::parse_rrule(&normalized)?;
-            existing.rrule = normalized;
-        }
-        if let Some(cwds) = req.cwds {
-            existing.cwds = cwds;
-        }
-        if let Some(model) = req.model {
-            existing.model = normalize_optional_string(Some(model));
-        }
-        if let Some(provider) = req.model_provider {
-            existing.model_provider = normalize_optional_string(Some(provider));
-        }
-        if let Some(provider_id) = req.model_provider_id {
-            existing.model_provider_id = normalize_optional_string(Some(provider_id));
-        }
-        if let Some(mode) = req.mode {
-            existing.mode = normalize_optional_string(Some(mode));
-        }
-        if let Some(allow_shell) = req.allow_shell {
-            existing.allow_shell = Some(allow_shell);
-        }
-        if let Some(trust_mode) = req.trust_mode {
-            existing.trust_mode = Some(trust_mode);
-        }
-        if let Some(auto_approve) = req.auto_approve {
-            existing.auto_approve = Some(auto_approve);
-        }
-        if let Some(delivery_mode) = req.delivery_mode {
-            existing.delivery_mode = Some(delivery_mode);
-        }
-        if let Some(status) = req.status {
-            existing.status = status;
-        }
-        // Evaluate the final status once: editing a schedule and pausing it is
-        // one atomic update, and must not first schedule an active run.
-        if schedule_changed {
-            if matches!(existing.status, AutomationStatus::Paused) {
-                existing.next_run_at = None;
-            } else {
-                let schedule = AutomationSchedule::parse_rrule(&existing.rrule)?;
-                existing.next_run_at =
-                    Some(schedule.next_after_with_anchor(Utc::now(), existing.created_at)?);
+            if let Some(rrule) = req.rrule {
+                let normalized = rrule.trim().to_ascii_uppercase();
+                AutomationSchedule::parse_rrule(&normalized)?;
+                existing.rrule = normalized;
             }
-        }
+            if let Some(cwds) = req.cwds {
+                existing.cwds = cwds;
+            }
+            if let Some(model) = req.model {
+                existing.model = normalize_optional_string(Some(model));
+            }
+            if let Some(provider) = req.model_provider {
+                existing.model_provider = normalize_optional_string(Some(provider));
+            }
+            if let Some(provider_id) = req.model_provider_id {
+                existing.model_provider_id = normalize_optional_string(Some(provider_id));
+            }
+            if let Some(mode) = req.mode {
+                existing.mode = normalize_optional_string(Some(mode));
+            }
+            if let Some(allow_shell) = req.allow_shell {
+                existing.allow_shell = Some(allow_shell);
+            }
+            if let Some(trust_mode) = req.trust_mode {
+                existing.trust_mode = Some(trust_mode);
+            }
+            if let Some(auto_approve) = req.auto_approve {
+                existing.auto_approve = Some(auto_approve);
+            }
+            if let Some(delivery_mode) = req.delivery_mode {
+                existing.delivery_mode = Some(delivery_mode);
+            }
+            if let Some(status) = req.status {
+                existing.status = status;
+            }
+            // Evaluate the final status once: editing a schedule and pausing it is
+            // one atomic update, and must not first schedule an active run.
+            if schedule_changed {
+                if matches!(existing.status, AutomationStatus::Paused) {
+                    existing.next_run_at = None;
+                } else {
+                    let schedule = AutomationSchedule::parse_rrule(&existing.rrule)?;
+                    existing.next_run_at =
+                        Some(schedule.next_after_with_anchor(Utc::now(), existing.created_at)?);
+                }
+            }
 
-        if existing.model_provider.is_some() || existing.model_provider_id.is_some() {
-            existing.schema_version = CURRENT_AUTOMATION_SCHEMA_VERSION;
-        }
+            if existing.model_provider.is_some() || existing.model_provider_id.is_some() {
+                existing.schema_version = CURRENT_AUTOMATION_SCHEMA_VERSION;
+            }
 
-        existing.updated_at = Utc::now();
-        self.save_automation(&existing)?;
-        Ok(existing)
+            existing.updated_at = Utc::now();
+            self.save_automation(&existing)?;
+            Ok(existing)
+        })
     }
 
     pub fn pause_automation(&self, id: &str) -> Result<AutomationRecord> {
@@ -1165,30 +1251,196 @@ impl AutomationManager {
         )
     }
 
+    /// Delete an automation, keeping its terminal run history. Terminal runs
+    /// (completed, failed, canceled) are archived under
+    /// `<root>/archive/<id>/` — bounded to the most recent
+    /// [`ARCHIVE_RETAINED_TERMINAL_RUNS`] per automation — before the live
+    /// paths are removed. The archive root itself is never compacted: every
+    /// deleted automation keeps one capped directory.
+    ///
+    /// Deleting is refused while any run is queued or running, mirroring
+    /// [`Self::delete_terminal_run`]. Both manual and scheduled execution
+    /// persist the queued record before awaiting the task manager, so the
+    /// in-flight enqueue window is visible to this check.
+    ///
+    /// As with every read of run files, a corrupt or newer-schema file in the
+    /// live runs or the archive fails the delete until it is resolved
+    /// externally. Reconciliation settles queued/running records whose task is
+    /// absent so they no longer block deletion forever.
     pub fn delete_automation(&self, id: &str) -> Result<AutomationRecord> {
+        self.with_mutation_lock(|| self.delete_automation_locked(id))
+    }
+
+    fn delete_automation_locked(&self, id: &str) -> Result<AutomationRecord> {
         let existing = self.get_automation(id)?;
+        let runs = self.list_runs(id, None)?;
+        if let Some(active) = runs.iter().find(|run| {
+            matches!(
+                run.status,
+                AutomationRunStatus::Queued | AutomationRunStatus::Running
+            )
+        }) {
+            bail!(
+                "Refusing to delete automation {id}: run {} is still active",
+                active.id
+            );
+        }
+
+        // Archive before removing the live paths: `write_json_atomic` lands
+        // each record in the archive first (rename-atomic, not fsynced), so a
+        // process crash mid-delete leaves the history intact. The live tree
+        // is removed before the definition so a cleanup error remains
+        // retryable; if the process stops between those removals, archive
+        // reads recognize the missing live runs directory and remain available.
+        // Only the retained slice is written; the retention sweep below still
+        // bounds any leftovers from an interrupted earlier attempt.
+        let mut terminal: Vec<AutomationRunRecord> = runs
+            .into_iter()
+            .filter(|run| {
+                matches!(
+                    run.status,
+                    AutomationRunStatus::Completed
+                        | AutomationRunStatus::Failed
+                        | AutomationRunStatus::Canceled
+                )
+            })
+            .collect();
+        terminal.sort_by_key(|run| std::cmp::Reverse(run.ended_at.unwrap_or(run.created_at)));
+        for run in terminal.iter().take(ARCHIVE_RETAINED_TERMINAL_RUNS) {
+            write_json_atomic(&self.archive_run_path(run)?, run)?;
+        }
+        self.enforce_archive_retention(id)?;
+
+        let runs_dir = self.runs_dir_for(id)?;
+        match fs::remove_dir_all(&runs_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to delete automation runs {}", runs_dir.display())
+                });
+            }
+        }
+
         let path = self.automation_path(id)?;
         fs::remove_file(&path)
             .with_context(|| format!("Failed to delete automation {}", path.display()))?;
 
-        let runs_dir = self.runs_dir_for(id)?;
-        if runs_dir.exists() {
-            fs::remove_dir_all(&runs_dir).with_context(|| {
-                format!("Failed to delete automation runs {}", runs_dir.display())
-            })?;
-        }
-
         Ok(existing)
     }
 
+    /// Terminal runs archived for a deleted automation (see
+    /// [`Self::delete_automation`]), newest-first by `ended_at` (falling back
+    /// to `created_at`).
+    ///
+    /// An ordinary live automation reports an empty archive. Once deletion
+    /// has removed the live runs directory, however, the archive is served
+    /// even if removing the definition subsequently failed or the process
+    /// crashed; this makes both state reads and delete retries useful. The
+    /// mutation lock prevents readers from observing the intermediate archive
+    /// writes. Definition and runs-directory checks distinguish confirmed
+    /// absence from metadata failures instead of using [`Path::exists`].
+    pub fn list_archived_runs(&self, automation_id: &str) -> Result<Vec<AutomationRunRecord>> {
+        self.with_mutation_lock(|| {
+            match fs::metadata(self.automation_path(automation_id)?) {
+                Ok(_) => match fs::metadata(self.runs_dir_for(automation_id)?) {
+                    Ok(_) => return Ok(Vec::new()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed to check live runs for archive of automation {automation_id}"
+                            )
+                        });
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to check live definition for archive of automation {automation_id}"
+                        )
+                    });
+                }
+            }
+            Ok(self
+                .read_archive_entries(automation_id)?
+                .into_iter()
+                .map(|(_, run)| run)
+                .collect())
+        })
+    }
+
+    /// Archived runs paired with their file paths, newest-first by `ended_at`
+    /// (falling back to `created_at`). An archive that cannot be stat'ed
+    /// fails the read: an empty history is reported only for an empty
+    /// archive or one confirmed absent, never for one that may exist but is
+    /// unreadable.
+    fn read_archive_entries(
+        &self,
+        automation_id: &str,
+    ) -> Result<Vec<(PathBuf, AutomationRunRecord)>> {
+        let dir = self.archive_dir_for(automation_id)?;
+        match fs::metadata(&dir) {
+            // Present: read the entries below.
+            Ok(_) => {}
+            // Confirmed absent: there is no archive yet.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            // Indeterminate: refuse to report an empty history for an
+            // archive that may exist but cannot be stat'ed.
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to check archive at {}", dir.display()));
+            }
+        }
+        let mut entries = Vec::new();
+        for entry in
+            fs::read_dir(&dir).with_context(|| format!("Failed to read {}", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let run = read_run_file(&path)?;
+            entries.push((path, run));
+        }
+        entries.sort_by_key(|(_, run)| std::cmp::Reverse(run.ended_at.unwrap_or(run.created_at)));
+        Ok(entries)
+    }
+
+    /// Drop archived terminal runs beyond the per-automation retention budget,
+    /// keeping the most recent [`ARCHIVE_RETAINED_TERMINAL_RUNS`].
+    fn enforce_archive_retention(&self, automation_id: &str) -> Result<()> {
+        let entries = self.read_archive_entries(automation_id)?;
+        for (path, _) in entries.into_iter().skip(ARCHIVE_RETAINED_TERMINAL_RUNS) {
+            fs::remove_file(&path)
+                .with_context(|| format!("Failed to delete archived run {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Live run history for one automation, newest-first by `created_at`. A
+    /// runs directory that cannot be stat'ed fails the read: an empty
+    /// history is reported only for a confirmed-absent or genuinely empty
+    /// directory, so callers — notably [`Self::delete_automation`]'s active
+    /// run check and archive step — never proceed on a storage failure.
     pub fn list_runs(
         &self,
         automation_id: &str,
         limit: Option<usize>,
     ) -> Result<Vec<AutomationRunRecord>> {
         let dir = self.runs_dir_for(automation_id)?;
-        if !dir.exists() {
-            return Ok(Vec::new());
+        match fs::metadata(&dir) {
+            // Present: read the entries below.
+            Ok(_) => {}
+            // Confirmed absent: no run history yet.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            // Indeterminate: refuse to treat unreadable live history as
+            // empty.
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to check runs at {}", dir.display()));
+            }
         }
 
         // Split the listing into sortable-name files (newest-first by file
@@ -1351,6 +1603,42 @@ impl AutomationManager {
         Ok(())
     }
 
+    fn save_run_while_live(&self, run: &AutomationRunRecord) -> Result<bool> {
+        let definition = self.automation_path(&run.automation_id)?;
+        match fs::metadata(&definition) {
+            Ok(_) => {
+                self.save_run(run)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| {
+                format!("Failed to check live definition {}", definition.display())
+            }),
+        }
+    }
+
+    fn save_reconciled_run_locked(&self, run: &AutomationRunRecord) -> Result<()> {
+        if !self.save_run_while_live(run)? {
+            return Ok(());
+        }
+        if matches!(
+            run.status,
+            AutomationRunStatus::Completed
+                | AutomationRunStatus::Failed
+                | AutomationRunStatus::Canceled
+        ) && let Ok(mut automation) = self.get_automation(&run.automation_id)
+        {
+            automation.last_run_at = run.ended_at.or(Some(Utc::now()));
+            automation.updated_at = Utc::now();
+            self.save_automation(&automation)?;
+        }
+        Ok(())
+    }
+
+    fn save_reconciled_run(&self, run: &AutomationRunRecord) -> Result<()> {
+        self.with_mutation_lock(|| self.save_reconciled_run_locked(run))
+    }
+
     fn delete_run(&self, run: &AutomationRunRecord) -> Result<()> {
         let sortable = self.run_path(run)?;
         if sortable.exists() {
@@ -1369,13 +1657,47 @@ impl AutomationManager {
     /// bookkeeping and return the (automation, run) pairs that must be
     /// enqueued. `next_run_at` for returned pairs is only advanced after the
     /// run is persisted (see [`scheduler_tick_shared`]) so a crash mid-enqueue
-    /// retries the slot; the run-per-slot check keeps that idempotent.
-    fn collect_due_runs(
+    /// retries the slot; the run-per-slot check keeps that idempotent — with
+    /// one carve-out: a persisted reservation whose task never promoted does
+    /// NOT prove the slot was dispatched, so the same reservation is retried
+    /// instead of advancing past it (review 6255017535, P2-1). `task_manager`
+    /// supplies the durable-task check; unit-test callers pass `None` and
+    /// keep the legacy every-run-blocks semantics.
+    fn collect_due_runs_and_pending(
         &self,
         now: DateTime<Utc>,
-    ) -> Result<Vec<(AutomationRecord, AutomationRunRecord)>> {
+        task_manager: Option<&SharedTaskManager>,
+    ) -> Result<SchedulerWork> {
         let mut due = Vec::new();
+        let mut pending = Vec::new();
         for mut automation in self.list_automations()? {
+            let runs = match self.list_runs(&automation.id, None) {
+                Ok(runs) => runs,
+                Err(err) => {
+                    // Fail closed for THIS automation only: an unreadable or
+                    // newer-schema run file must neither look like "no active
+                    // runs" (which would enqueue a duplicate over a due slot)
+                    // nor abort the tick ahead of healthy due schedules —
+                    // its slot stays untouched and the automation is retried
+                    // on the next tick (review 6255017535, P2-3).
+                    tracing::warn!(
+                        automation = %automation.id,
+                        error = %err,
+                        "skipping automation whose run history is unreadable"
+                    );
+                    continue;
+                }
+            };
+            pending.extend(
+                runs.iter()
+                    .filter(|run| {
+                        matches!(
+                            run.status,
+                            AutomationRunStatus::Queued | AutomationRunStatus::Running
+                        )
+                    })
+                    .cloned(),
+            );
             if !matches!(automation.status, AutomationStatus::Active) {
                 continue;
             }
@@ -1402,13 +1724,14 @@ impl AutomationManager {
                 continue;
             }
 
-            let runs = self.list_runs(&automation.id, None)?;
-            let existing_for_slot = runs.iter().any(|run| run.scheduled_for == due_at);
+            let existing_for_slot = runs
+                .iter()
+                .any(|run| run.scheduled_for == due_at && run_proves_dispatch(run, task_manager));
             let has_active_run = runs.iter().any(|run| {
                 matches!(
                     run.status,
                     AutomationRunStatus::Queued | AutomationRunStatus::Running
-                )
+                ) && run_proves_dispatch(run, task_manager)
             });
             let missed_recurring_slot = !matches!(&schedule, AutomationSchedule::Once { .. })
                 && now.signed_duration_since(due_at)
@@ -1423,24 +1746,93 @@ impl AutomationManager {
                 continue;
             }
 
-            let run = new_run_record(&automation.id, due_at, now);
+            // A slot only reaching this point because its persisted
+            // reservation never promoted (crash between `save_run` and
+            // `enqueue_run_task`; startup reconciliation fails such runs)
+            // retries the SAME reservation — same run id, same preallocated
+            // task id — instead of minting a fresh one.
+            let run = runs
+                .iter()
+                .find(|run| {
+                    run.scheduled_for == due_at
+                        && matches!(run.status, AutomationRunStatus::Queued)
+                        && !run_proves_dispatch(run, task_manager)
+                })
+                .cloned()
+                .unwrap_or_else(|| new_run_record(&automation.id, due_at, now));
             due.push((automation, run));
         }
-        Ok(due)
+        Ok((due, pending))
     }
 
-    /// Persist a completed enqueue attempt and advance the schedule slot.
-    /// The run record is saved unconditionally: `enqueue_run_task` already
-    /// created a real task before this is called, so even when the automation
-    /// was deleted while the enqueue await ran outside the lock, the run must
-    /// be persisted (not orphaned) — only the schedule advance is skipped.
-    fn finish_scheduled_run(&self, run: &AutomationRunRecord, now: DateTime<Utc>) -> Result<()> {
+    #[cfg(test)]
+    fn collect_due_runs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(AutomationRecord, AutomationRunRecord)>> {
+        self.collect_due_runs_and_pending(now, None)
+            .map(|(due, _)| due)
+    }
+
+    fn prepare_scheduled_run_locked(
+        &self,
+        automation: &AutomationRecord,
+        run: &AutomationRunRecord,
+        now: DateTime<Utc>,
+        task_manager: Option<&SharedTaskManager>,
+    ) -> Result<Option<AutomationRecord>> {
+        let Ok(mut current) = self.get_automation(&automation.id) else {
+            return Ok(None);
+        };
+        if !matches!(current.status, AutomationStatus::Active)
+            || current.next_run_at != Some(run.scheduled_for)
+        {
+            return Ok(None);
+        }
+        let schedule = AutomationSchedule::parse_rrule(&current.rrule)?;
+        let runs = self.list_runs(&automation.id, None)?;
+        let existing_for_slot = runs.iter().any(|candidate| {
+            candidate.scheduled_for == run.scheduled_for
+                && run_proves_dispatch(candidate, task_manager)
+        });
+        let has_active_run = runs.iter().any(|candidate| {
+            matches!(
+                candidate.status,
+                AutomationRunStatus::Queued | AutomationRunStatus::Running
+            ) && run_proves_dispatch(candidate, task_manager)
+        });
+        let missed_recurring_slot = !matches!(&schedule, AutomationSchedule::Once { .. })
+            && now.signed_duration_since(run.scheduled_for)
+                > Duration::seconds(AUTOMATION_MISFIRE_GRACE_SECS);
+        if existing_for_slot || has_active_run || missed_recurring_slot {
+            self.advance_automation_after_slot(&mut current, &schedule, run.scheduled_for, now)?;
+            return Ok(None);
+        }
         self.save_run(run)?;
+        Ok(Some(current))
+    }
+
+    /// Persist a completed enqueue attempt and advance the schedule slot while
+    /// the definition remains live. A deletion that won the mutation race must
+    /// not have its removed live history recreated by the enqueue completion.
+    fn finish_scheduled_run_locked(
+        &self,
+        run: &AutomationRunRecord,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if !self.save_run_while_live(run)? {
+            return Ok(());
+        }
         let Ok(mut automation) = self.get_automation(&run.automation_id) else {
             return Ok(());
         };
         let schedule = AutomationSchedule::parse_rrule(&automation.rrule)?;
         self.advance_automation_after_slot(&mut automation, &schedule, run.scheduled_for, now)
+    }
+
+    #[cfg(test)]
+    fn finish_scheduled_run(&self, run: &AutomationRunRecord, now: DateTime<Utc>) -> Result<()> {
+        self.with_mutation_lock(|| self.finish_scheduled_run_locked(run, now))
     }
 
     fn advance_automation_after_slot(
@@ -1458,17 +1850,32 @@ impl AutomationManager {
         self.save_automation(automation)
     }
 
-    /// Snapshot runs still waiting on task-manager state, for reconciliation
-    /// outside the lock.
+    /// Snapshot every active run for reconciliation outside the lock. Taskless
+    /// legacy records and preallocated IDs are included so crash recovery can
+    /// settle them instead of leaving scheduling and deletion blocked forever.
+    /// An automation whose history is unreadable or newer-schema is skipped
+    /// with a warn — same fail-closed-per-automation isolation as the tick
+    /// scan (review 6255017535, P2-3): its runs stay untouched for the next
+    /// reconcile instead of aborting the pass ahead of healthy automations.
     fn collect_pending_runs(&self) -> Result<Vec<AutomationRunRecord>> {
         let mut pending = Vec::new();
         for automation in self.list_automations()? {
-            for run in self.list_runs(&automation.id, Some(100))? {
+            let runs = match self.list_runs(&automation.id, None) {
+                Ok(runs) => runs,
+                Err(err) => {
+                    tracing::warn!(
+                        automation = %automation.id,
+                        error = %err,
+                        "skipping automation whose run history is unreadable"
+                    );
+                    continue;
+                }
+            };
+            for run in runs {
                 if matches!(
                     run.status,
                     AutomationRunStatus::Queued | AutomationRunStatus::Running
-                ) && run.task_id.is_some()
-                {
+                ) {
                     pending.push(run);
                 }
             }
@@ -1647,10 +2054,36 @@ fn new_run_record(
         created_at,
         started_at: None,
         ended_at: None,
-        task_id: None,
+        task_id: Some(TaskManager::new_task_id()),
         thread_id: None,
         turn_id: None,
         error: None,
+    }
+}
+
+/// Whether a persisted run proves its slot was dispatched. Only a durable
+/// task record does: the scheduler persists the reservation (Queued,
+/// preallocated id) *before* promoting the task, so a crash between those
+/// writes leaves a run whose task never existed — startup reconciliation
+/// fails it, and counting it as dispatch proof would let the first tick
+/// advance a one-shot past its only slot (review 6255017535, P2-1). A
+/// taskless legacy record was never dispatched either. Without a task
+/// manager (unit-test harnesses) every run counts as dispatched — including
+/// taskless legacy fixtures — keeping the legacy any-run-blocks semantics;
+/// a task-existence check that itself errors is treated as dispatched
+/// rather than retrying blind.
+fn run_proves_dispatch(
+    run: &AutomationRunRecord,
+    task_manager: Option<&SharedTaskManager>,
+) -> bool {
+    match task_manager {
+        None => true,
+        Some(task_manager) => {
+            let Some(task_id) = run.task_id.as_deref() else {
+                return false;
+            };
+            task_manager.durable_task_exists(task_id).unwrap_or(true)
+        }
     }
 }
 
@@ -1677,8 +2110,12 @@ async fn enqueue_run_task(
         owner_session_id: None,
     };
 
+    let task_id = run
+        .task_id
+        .get_or_insert_with(TaskManager::new_task_id)
+        .clone();
     match task_manager
-        .add_task_with_conversation_key(new_task, Some(automation.id.clone()))
+        .add_task_with_id_and_conversation_key(new_task, task_id, Some(automation.id.clone()))
         .await
     {
         Ok(task) => {
@@ -1697,9 +2134,9 @@ async fn enqueue_run_task(
     }
 }
 
-/// Run an automation immediately. The shared manager mutex is held only for
-/// the read and persist phases, never across the task-manager await, so
-/// listing/pausing/resuming stay responsive behind a slow enqueue.
+/// Run an automation immediately. The shared manager mutex is never held
+/// across the task-manager await, so listing/pausing/resuming stay responsive;
+/// an independent manager holds only the fd transaction guard through enqueue.
 pub async fn run_now_shared(
     automations: &SharedAutomationManager,
     automation_id: &str,
@@ -1718,7 +2155,8 @@ pub async fn run_now_shared(
 }
 
 /// Lock-phased core of [`run_now_shared`], generic over the enqueue await so
-/// tests can stub task-manager latency.
+/// tests can stub task-manager latency. The independent manager owns the file
+/// transaction without retaining the shared Tokio mutex across the await.
 async fn run_now_with<F, Fut>(
     automations: &SharedAutomationManager,
     automation_id: &str,
@@ -1728,22 +2166,23 @@ where
     F: FnOnce(AutomationRecord, AutomationRunRecord) -> Fut,
     Fut: Future<Output = AutomationRunRecord>,
 {
-    // Phase 1: read state under the lock.
-    let automation = {
+    let (manager, mut mutation_lock) = {
         let manager = automations.lock().await;
-        manager.get_automation(automation_id)?
+        let mutation_lock = manager.mutation_lock()?;
+        (manager.clone(), mutation_lock)
     };
+    let _mutation_guard = manager.acquire_mutation_lock(&mut mutation_lock)?;
+
+    let automation = manager.get_automation(automation_id)?;
     let now = Utc::now();
     let run = new_run_record(&automation.id, now, now);
+    manager.save_run(&run)?;
 
-    // Phase 2: await the task manager without the lock.
     let run = enqueue(automation, run).await;
 
-    // Phase 3: reacquire to persist the final run state.
-    let manager = automations.lock().await;
-    manager.save_run(&run)?;
-    // Re-read: the record may have changed (or been deleted) while unlocked.
-    if let Ok(mut automation) = manager.get_automation(automation_id) {
+    if manager.save_run_while_live(&run)?
+        && let Ok(mut automation) = manager.get_automation(automation_id)
+    {
         automation.updated_at = Utc::now();
         if matches!(
             run.status,
@@ -1762,24 +2201,32 @@ where
 async fn scheduler_tick_shared(
     automations: &SharedAutomationManager,
     task_manager: &SharedTaskManager,
-) -> Result<()> {
+) -> Result<Vec<AutomationRunRecord>> {
     let now = Utc::now();
-    // Phase 1: compute due runs and schedule bookkeeping under the lock.
-    let due_runs = {
+    let (due_runs, pending) = {
         let manager = automations.lock().await;
-        manager.collect_due_runs(now)?
+        manager
+            .with_mutation_lock(|| manager.collect_due_runs_and_pending(now, Some(task_manager)))?
     };
 
     for (automation, mut run) in due_runs {
-        // Phase 2: enqueue without the lock.
-        enqueue_run_task(&automation, &mut run, task_manager).await;
+        let (manager, mut mutation_lock) = {
+            let manager = automations.lock().await;
+            let mutation_lock = manager.mutation_lock()?;
+            (manager.clone(), mutation_lock)
+        };
+        let _mutation_guard = manager.acquire_mutation_lock(&mut mutation_lock)?;
+        let Some(automation) =
+            manager.prepare_scheduled_run_locked(&automation, &run, now, Some(task_manager))?
+        else {
+            continue;
+        };
 
-        // Phase 3: reacquire to persist the run and advance the slot.
-        let manager = automations.lock().await;
-        manager.finish_scheduled_run(&run, now)?;
+        enqueue_run_task(&automation, &mut run, task_manager).await;
+        manager.finish_scheduled_run_locked(&run, now)?;
     }
 
-    Ok(())
+    Ok(pending)
 }
 
 /// Enqueue a fired delayed trigger as a durable task and persist the updated
@@ -1891,24 +2338,95 @@ pub async fn reconcile_run_statuses_shared(
     automations: &SharedAutomationManager,
     task_manager: &SharedTaskManager,
 ) -> Result<()> {
-    // Phase 1: snapshot pending runs under the lock.
     let pending = {
         let manager = automations.lock().await;
         manager.collect_pending_runs()?
     };
+    reconcile_pending_runs_shared(automations, task_manager, pending).await
+}
 
+async fn reconcile_absent_run_shared(
+    automations: &SharedAutomationManager,
+    task_manager: &SharedTaskManager,
+    snapshot: &AutomationRunRecord,
+) -> Result<()> {
+    let (manager, mut mutation_lock) = {
+        let manager = automations.lock().await;
+        let mutation_lock = manager.mutation_lock()?;
+        (manager.clone(), mutation_lock)
+    };
+    let _mutation_guard = manager.acquire_mutation_lock(&mut mutation_lock)?;
+    let wanted = [snapshot.id.clone()].into_iter().collect();
+    let Some(mut run) = manager
+        .get_runs_by_ids(&snapshot.automation_id, &wanted)?
+        .into_iter()
+        .find(|run| run.id == snapshot.id)
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        run.status,
+        AutomationRunStatus::Queued | AutomationRunStatus::Running
+    ) {
+        return Ok(());
+    }
+
+    // A taskless record can only be legacy: current writers persist a
+    // preallocated ID and hold this guard through task promotion. Failing it
+    // after this fresh re-read is therefore best-effort legacy cleanup, not a
+    // timeout or a judgment about an in-flight current writer.
+    let task = match run.task_id.clone() {
+        Some(task_id) => match task_manager.get_task(&task_id).await {
+            Ok(task) => Some(task),
+            Err(err) => {
+                if task_manager.durable_task_exists(&task_id)? {
+                    return Ok(());
+                }
+                run.status = AutomationRunStatus::Failed;
+                run.ended_at = Some(Utc::now());
+                run.error = Some(format!("Task record {task_id} is durably absent: {err}"));
+                None
+            }
+        },
+        None => {
+            run.status = AutomationRunStatus::Failed;
+            run.ended_at = Some(Utc::now());
+            run.error = Some("Legacy active run has no task id".to_string());
+            None
+        }
+    };
+    if let Some(task) = task {
+        if apply_task_status(&mut run, &task) {
+            manager.save_reconciled_run_locked(&run)?;
+        }
+    } else {
+        manager.save_reconciled_run_locked(&run)?;
+    }
+    Ok(())
+}
+
+async fn reconcile_pending_runs_shared(
+    automations: &SharedAutomationManager,
+    task_manager: &SharedTaskManager,
+    pending: Vec<AutomationRunRecord>,
+) -> Result<()> {
     for mut run in pending {
-        let Some(task_id) = run.task_id.clone() else {
-            continue;
-        };
-        // Phase 2: task lookups happen without the lock.
-        let task = match task_manager.get_task(&task_id).await {
-            Ok(task) => task,
-            Err(_) => continue,
+        let task = match run.task_id.clone() {
+            Some(task_id) => match task_manager.get_task(&task_id).await {
+                Ok(task) => task,
+                Err(_) => {
+                    reconcile_absent_run_shared(automations, task_manager, &run).await?;
+                    continue;
+                }
+            },
+            None => {
+                reconcile_absent_run_shared(automations, task_manager, &run).await?;
+                continue;
+            }
         };
 
-        let watcher_noop = {
-            let manager = automations.lock().await;
+        let manager = { automations.lock().await.clone() };
+        let watcher_noop =
             manager
                 .get_automation(&run.automation_id)
                 .ok()
@@ -1918,31 +2436,14 @@ pub async fn reconcile_run_statuses_shared(
                         && task.result_summary.as_deref().is_some_and(|summary| {
                             summary.trim() == AUTOMATION_WATCHER_NO_REPORT_SENTINEL
                         })
-                })
-        };
+                });
         if watcher_noop {
-            let manager = automations.lock().await;
-            manager.delete_run(&run)?;
+            manager.with_mutation_lock(|| manager.delete_run(&run))?;
             continue;
         }
 
-        if !apply_task_status(&mut run, &task) {
-            continue;
-        }
-
-        // Phase 3: reacquire to persist the reconciled state.
-        let manager = automations.lock().await;
-        manager.save_run(&run)?;
-        if matches!(
-            run.status,
-            AutomationRunStatus::Completed
-                | AutomationRunStatus::Failed
-                | AutomationRunStatus::Canceled
-        ) && let Ok(mut updated_automation) = manager.get_automation(&run.automation_id)
-        {
-            updated_automation.last_run_at = run.ended_at.or(Some(Utc::now()));
-            updated_automation.updated_at = Utc::now();
-            manager.save_automation(&updated_automation)?;
+        if apply_task_status(&mut run, &task) {
+            manager.save_reconciled_run(&run)?;
         }
     }
 
@@ -2100,10 +2601,20 @@ pub fn spawn_scheduler(
                 // Lock scope lives inside the shared helpers: the manager
                 // mutex is dropped across every task-manager await so API and
                 // tool callers are never queued behind enqueue/status latency.
-                if let Err(err) = scheduler_tick_shared(&automations, &task_manager).await {
-                    tracing::warn!("automation scheduler tick failed: {err}");
-                }
-                if let Err(err) = reconcile_run_statuses_shared(&automations, &task_manager).await {
+                let pending = match scheduler_tick_shared(&automations, &task_manager).await {
+                    Ok(pending) => Some(pending),
+                    Err(err) => {
+                        tracing::warn!("automation scheduler tick failed: {err}");
+                        None
+                    }
+                };
+                let reconciled = match pending {
+                    Some(pending) => {
+                        reconcile_pending_runs_shared(&automations, &task_manager, pending).await
+                    }
+                    None => reconcile_run_statuses_shared(&automations, &task_manager).await,
+                };
+                if let Err(err) = reconciled {
                     tracing::warn!("automation reconcile failed: {err}");
                 }
                 if let Err(err) = fire_due_triggers_shared(&automations, &task_manager).await {
@@ -2702,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn deletes_automation_and_runs() {
+    fn delete_archives_terminal_runs_and_drops_live_paths() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
 
@@ -2724,21 +3235,32 @@ mod tests {
             })
             .expect("create");
 
-        let run = AutomationRunRecord {
-            schema_version: CURRENT_RUN_SCHEMA_VERSION,
-            id: Uuid::new_v4().to_string(),
-            automation_id: created.id.clone(),
-            scheduled_for: Utc::now(),
-            status: AutomationRunStatus::Queued,
-            created_at: Utc::now(),
-            started_at: None,
-            ended_at: None,
-            task_id: None,
-            thread_id: None,
-            turn_id: None,
-            error: None,
-        };
-        manager.save_run(&run).expect("save run");
+        let base = Utc::now();
+        // Created earliest of the fixture but ended latest, so the archived
+        // order can only be explained by the `ended_at` recency key.
+        let mut canceled = run_created_at(&created, base - Duration::minutes(3));
+        canceled.status = AutomationRunStatus::Canceled;
+        canceled.ended_at = Some(base);
+        manager.save_run(&canceled).expect("save run");
+        let mut completed = run_created_at(&created, base - Duration::minutes(2));
+        completed.status = AutomationRunStatus::Completed;
+        completed.ended_at = Some(base - Duration::minutes(1));
+        manager.save_run(&completed).expect("save run");
+        let mut failed = run_created_at(&created, base - Duration::minutes(1));
+        failed.status = AutomationRunStatus::Failed;
+        failed.error = Some("boom".to_string());
+        failed.ended_at = Some(base - Duration::seconds(30));
+        manager.save_run(&failed).expect("save run");
+        // A legacy-named live file must normalize to the sortable name. Its
+        // created_at is a fixed instant so the expected name below pins the
+        // `run_file_stamp` format itself, not just the helper's own output.
+        let legacy_created = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("fixed instant")
+            .with_timezone(&Utc);
+        let mut legacy = run_created_at(&created, legacy_created);
+        legacy.status = AutomationRunStatus::Completed;
+        legacy.ended_at = Some(base - Duration::minutes(2));
+        write_legacy_run_file(&manager, &legacy);
         assert!(
             manager
                 .runs_dir_for(&created.id)
@@ -2756,6 +3278,558 @@ mod tests {
                 .runs_dir_for(&created.id)
                 .expect("runs dir")
                 .exists()
+        );
+        assert!(
+            manager
+                .list_runs(&created.id, None)
+                .expect("list runs")
+                .is_empty()
+        );
+
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                canceled.id.as_str(),
+                failed.id.as_str(),
+                completed.id.as_str(),
+                legacy.id.as_str(),
+            ],
+            "archive keeps every terminal run, newest-ended first"
+        );
+        assert_eq!(archived[0].status, AutomationRunStatus::Canceled);
+        assert_eq!(archived[1].status, AutomationRunStatus::Failed);
+        assert_eq!(archived[1].error.as_deref(), Some("boom"));
+        assert_eq!(archived[2].status, AutomationRunStatus::Completed);
+        assert_eq!(archived[3].status, AutomationRunStatus::Completed);
+        let archive_dir = tempdir.path().join("archive").join(&created.id);
+        let archived_names: std::collections::BTreeSet<String> = fs::read_dir(&archive_dir)
+            .expect("archive dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        let expected_names: std::collections::BTreeSet<String> = [
+            format!(
+                "{}-{}.json",
+                run_file_stamp(canceled.created_at),
+                canceled.id
+            ),
+            format!("{}-{}.json", run_file_stamp(failed.created_at), failed.id),
+            format!(
+                "{}-{}.json",
+                run_file_stamp(completed.created_at),
+                completed.id
+            ),
+            // Hardcoded for the fixed-instant legacy fixture: this pins the
+            // stamp format itself, not the helper's own output.
+            format!("20260101T000000000Z-{}.json", legacy.id),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            archived_names, expected_names,
+            "one sortable archive file per terminal run, stamped by created_at (legacy names normalized)"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_delete_keeps_archive_readable_and_retryable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+
+        let created = manager
+            .create_automation(CreateAutomationRequest {
+                name: "Survive a failed delete".to_string(),
+                prompt: "prompt".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=1".to_string(),
+                cwds: Vec::new(),
+                model: None,
+                model_provider: None,
+                model_provider_id: None,
+                mode: None,
+                allow_shell: None,
+                trust_mode: None,
+                auto_approve: None,
+                delivery_mode: None,
+                status: Some(AutomationStatus::Active),
+            })
+            .expect("create");
+        let now = Utc::now();
+        let mut completed = run_created_at(&created, now);
+        completed.status = AutomationRunStatus::Completed;
+        completed.ended_at = Some(now);
+        manager.save_run(&completed).expect("save run");
+
+        // Force the live-definition removal to fail after the archive write:
+        // dropping the write bit on the automations dir makes remove_file
+        // fail with EACCES while every earlier step of the delete flow (the
+        // definition read, the run listing and the archive writes, which
+        // live outside that dir) still succeeds. Removing a directory entry
+        // needs write permission on the containing dir on unix, so this is
+        // the exact failure window; forcing the same failure on Windows uses
+        // a different mechanism (a read-only file), so the window itself is
+        // only pinned here. The gate under test is platform-independent.
+        let automations_dir = tempdir.path().join("automations");
+        let mut perms = fs::metadata(&automations_dir)
+            .expect("automations dir metadata")
+            .permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&automations_dir, perms.clone()).expect("drop write bit");
+
+        let err = manager
+            .delete_automation(&created.id)
+            .expect_err("removal must fail while the automations dir is unwritable");
+        assert!(
+            err.to_string().contains("Failed to delete automation"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            manager.get_automation(&created.id).is_ok(),
+            "the definition must still be live after the failed delete"
+        );
+        assert_eq!(
+            manager
+                .list_archived_runs(&created.id)
+                .expect("archived runs")
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "once live runs are removed, the archive survives a failed definition removal"
+        );
+
+        // Dropping the search bit entirely (mode 0o600 keeps read+write but
+        // no execute) makes the definition merely unstat-able rather than
+        // confirmed-absent: path resolution needs search permission on the
+        // parent, so metadata() now fails with a non-NotFound error and the
+        // gate has to fail the read on that indeterminate state instead of
+        // treating it as "the automation is gone" and serving the history.
+        perms.set_mode(0o600);
+        fs::set_permissions(&automations_dir, perms.clone()).expect("drop search bit");
+        let err = manager
+            .list_archived_runs(&created.id)
+            .expect_err("an indeterminate definition check must fail the read");
+        assert!(
+            err.to_string().contains("Failed to check live definition"),
+            "unexpected error: {err}"
+        );
+
+        perms.set_mode(0o755);
+        fs::set_permissions(&automations_dir, perms).expect("restore write bit");
+        manager
+            .delete_automation(&created.id)
+            .expect("retry after the failure is resolved");
+        assert!(manager.get_automation(&created.id).is_err());
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "the gate hides nothing once the live definition is actually gone"
+        );
+
+        // The archive lookup itself must not conflate an unreadable archive
+        // with a confirmed-absent one: dropping the search bit on the
+        // archive root makes the per-automation archive directory
+        // unstat-able while the definition is confirmed gone, so the read
+        // has to fail instead of reporting an empty history.
+        let archive_root = tempdir.path().join("archive");
+        let mut archive_perms = fs::metadata(&archive_root)
+            .expect("archive root metadata")
+            .permissions();
+        archive_perms.set_mode(0o600);
+        fs::set_permissions(&archive_root, archive_perms.clone()).expect("drop search bit");
+        let err = manager
+            .list_archived_runs(&created.id)
+            .expect_err("an indeterminate archive check must fail the read");
+        assert!(
+            err.to_string().contains("Failed to check archive at"),
+            "unexpected error: {err}"
+        );
+        archive_perms.set_mode(0o755);
+        fs::set_permissions(&archive_root, archive_perms).expect("restore archive permissions");
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs after restore");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "the history is served again once the archive is readable"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn delete_fails_when_live_history_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+
+        let created = manager
+            .create_automation(CreateAutomationRequest {
+                name: "Deletion needs its history".to_string(),
+                prompt: "prompt".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=1".to_string(),
+                cwds: Vec::new(),
+                model: None,
+                model_provider: None,
+                model_provider_id: None,
+                mode: None,
+                allow_shell: None,
+                trust_mode: None,
+                auto_approve: None,
+                delivery_mode: None,
+                status: Some(AutomationStatus::Active),
+            })
+            .expect("create");
+        let now = Utc::now();
+        let mut completed = run_created_at(&created, now);
+        completed.status = AutomationRunStatus::Completed;
+        completed.ended_at = Some(now);
+        manager.save_run(&completed).expect("save run");
+
+        // Dropping the search bit on the shared runs root makes the
+        // per-automation runs directory unstat-able while the definition
+        // stays readable: deletion must refuse instead of reporting success
+        // with nothing archived.
+        let runs_root = tempdir.path().join("runs");
+        let mut perms = fs::metadata(&runs_root)
+            .expect("runs root metadata")
+            .permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&runs_root, perms.clone()).expect("drop search bit");
+
+        let err = manager
+            .delete_automation(&created.id)
+            .expect_err("an unreadable live history must fail the delete");
+        assert!(
+            err.to_string().contains("Failed to check runs at"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            manager.get_automation(&created.id).is_ok(),
+            "the definition must survive the failed delete"
+        );
+        assert!(
+            !tempdir.path().join("archive").join(&created.id).exists(),
+            "the failed delete must not have archived anything"
+        );
+
+        perms.set_mode(0o755);
+        fs::set_permissions(&runs_root, perms).expect("restore permissions");
+        manager
+            .delete_automation(&created.id)
+            .expect("retry after the failure is resolved");
+        assert!(manager.get_automation(&created.id).is_err());
+        let archived = manager
+            .list_archived_runs(&created.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec![completed.id.as_str()],
+            "the terminal run is archived on the successful retry"
+        );
+    }
+
+    #[test]
+    fn ordinary_live_automation_does_not_expose_archive_records() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation).expect("save");
+        let mut live = run_created_at(&automation, Utc::now());
+        live.status = AutomationRunStatus::Completed;
+        live.ended_at = Some(live.created_at);
+        manager.save_run(&live).expect("save live run");
+
+        let mut archived = run_created_at(&automation, Utc::now() - Duration::hours(1));
+        archived.status = AutomationRunStatus::Completed;
+        archived.ended_at = Some(archived.created_at);
+        write_json_atomic(
+            &manager.archive_run_path(&archived).expect("archive path"),
+            &archived,
+        )
+        .expect("seed archive");
+
+        assert!(
+            manager
+                .list_archived_runs(&automation.id)
+                .expect("archive read")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_refuses_automation_with_active_run() {
+        for status in [AutomationRunStatus::Queued, AutomationRunStatus::Running] {
+            let tempdir = tempfile::tempdir().expect("tempdir");
+            let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+            let automation = automation_record_with_settings(None, None, None, None);
+            manager.save_automation(&automation).expect("save");
+            let mut run = queued_run_for(&automation);
+            run.status = status;
+            manager.save_run(&run).expect("save active run");
+
+            let err = manager
+                .delete_automation(&automation.id)
+                .expect_err("delete must refuse while a run is active");
+            assert!(err.to_string().contains("Refusing to delete"));
+
+            assert!(manager.get_automation(&automation.id).is_ok());
+            assert!(
+                manager
+                    .list_runs(&automation.id, None)
+                    .expect("live runs")
+                    .iter()
+                    .any(|candidate| candidate.id == run.id && candidate.status == status),
+                "the refused delete must leave the active run untouched"
+            );
+            assert!(
+                manager
+                    .list_archived_runs(&automation.id)
+                    .expect("archive")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn delete_caps_archived_terminal_runs_at_retention_limit() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation).expect("save");
+
+        let base = Utc::now();
+        let total = ARCHIVE_RETAINED_TERMINAL_RUNS + 5;
+        let mut saved_ids = Vec::new();
+        for i in 0..total {
+            let mut run = run_created_at(&automation, base - Duration::minutes(i as i64));
+            run.status = AutomationRunStatus::Completed;
+            run.ended_at = Some(base - Duration::minutes(i as i64));
+            manager.save_run(&run).expect("save run");
+            saved_ids.push(run.id);
+        }
+
+        manager.delete_automation(&automation.id).expect("delete");
+
+        let archived = manager
+            .list_archived_runs(&automation.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.len(),
+            ARCHIVE_RETAINED_TERMINAL_RUNS,
+            "archive keeps only the retention budget"
+        );
+        let retained: std::collections::BTreeSet<&str> =
+            archived.iter().map(|r| r.id.as_str()).collect();
+        // `saved_ids` is newest-first (i counts minutes into the past); the
+        // `total - budget` oldest, at the tail, were dropped.
+        for dropped in &saved_ids[ARCHIVE_RETAINED_TERMINAL_RUNS..] {
+            assert!(!retained.contains(dropped.as_str()), "oldest run survived");
+        }
+        for kept in &saved_ids[..ARCHIVE_RETAINED_TERMINAL_RUNS] {
+            assert!(retained.contains(kept.as_str()), "newer run was dropped");
+        }
+    }
+
+    #[test]
+    fn delete_bounds_archive_leftovers_beyond_the_retention_limit() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation).expect("save");
+
+        // Leftovers of an interrupted earlier attempt: more than the budget
+        // already in the archive, all older than anything about to be
+        // archived from the live tree.
+        let old = DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .expect("fixed instant")
+            .with_timezone(&Utc);
+        let mut leftover_ids = Vec::new();
+        for i in 0..ARCHIVE_RETAINED_TERMINAL_RUNS + 2 {
+            let mut run = run_created_at(&automation, old + Duration::minutes(i as i64));
+            run.status = AutomationRunStatus::Completed;
+            run.ended_at = Some(run.created_at);
+            write_json_atomic(&manager.archive_run_path(&run).expect("archive path"), &run)
+                .expect("seed archive leftover");
+            leftover_ids.push(run.id);
+        }
+
+        // A live history newer than every leftover: oldest first, so the
+        // retained set is exactly the last `ARCHIVE_RETAINED_TERMINAL_RUNS`
+        // created.
+        let base = Utc::now();
+        let total = ARCHIVE_RETAINED_TERMINAL_RUNS + 5;
+        let mut saved_ids = Vec::new();
+        for i in 0..total {
+            let mut run = run_created_at(&automation, base - Duration::minutes((total - i) as i64));
+            run.status = AutomationRunStatus::Completed;
+            run.ended_at = Some(run.created_at);
+            manager.save_run(&run).expect("save run");
+            saved_ids.push(run.id);
+        }
+
+        manager.delete_automation(&automation.id).expect("delete");
+
+        let archived = manager
+            .list_archived_runs(&automation.id)
+            .expect("archived runs");
+        assert_eq!(
+            archived.len(),
+            ARCHIVE_RETAINED_TERMINAL_RUNS,
+            "the sweep must bound the archive back to the budget"
+        );
+        let archive_dir = tempdir.path().join("archive").join(&automation.id);
+        assert_eq!(
+            fs::read_dir(&archive_dir)
+                .expect("archive dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count(),
+            ARCHIVE_RETAINED_TERMINAL_RUNS,
+            "no leftover record may remain on disk either"
+        );
+        let retained: std::collections::BTreeSet<&str> =
+            archived.iter().map(|r| r.id.as_str()).collect();
+        for leftover in &leftover_ids {
+            assert!(
+                !retained.contains(leftover.as_str()),
+                "an interrupted attempt's leftovers must be swept"
+            );
+        }
+        let expected: std::collections::BTreeSet<&str> = saved_ids
+            [total - ARCHIVE_RETAINED_TERMINAL_RUNS..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            retained, expected,
+            "exactly the newest live terminal runs survive the sweep"
+        );
+    }
+
+    #[test]
+    fn delete_fails_closed_on_unreadable_run_files() {
+        // A corrupt live run file fails the delete and changes nothing.
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation).expect("save");
+        let mut run = run_created_at(&automation, Utc::now());
+        run.status = AutomationRunStatus::Completed;
+        run.ended_at = Some(run.created_at);
+        manager.save_run(&run).expect("save run");
+        let runs_dir = manager.runs_dir_for(&automation.id).expect("runs dir");
+        fs::write(runs_dir.join("broken.json"), "{not json").expect("write corrupt file");
+
+        let err = manager
+            .delete_automation(&automation.id)
+            .expect_err("a corrupt live run file must fail the delete");
+        assert!(
+            err.to_string().contains("broken.json"),
+            "the error must name the offending file: {err}"
+        );
+        assert!(manager.get_automation(&automation.id).is_ok());
+        assert!(runs_dir.exists());
+        assert!(runs_dir.join("broken.json").exists());
+
+        // A newer-schema archive file fails the delete the same way: the
+        // archive is read with the same fail-closed contract as live runs.
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation).expect("save");
+        let mut run = run_created_at(&automation, Utc::now());
+        run.status = AutomationRunStatus::Completed;
+        run.ended_at = Some(run.created_at);
+        manager.save_run(&run).expect("save run");
+        let mut seeded = run_created_at(&automation, Utc::now() - Duration::hours(1));
+        seeded.status = AutomationRunStatus::Completed;
+        seeded.ended_at = Some(seeded.created_at);
+        let seed_path = manager.archive_run_path(&seeded).expect("archive path");
+        let mut value = serde_json::to_value(&seeded).expect("serialize seeded record");
+        value["schema_version"] = serde_json::json!(CURRENT_RUN_SCHEMA_VERSION + 1);
+        fs::create_dir_all(seed_path.parent().expect("archive parent")).expect("archive dir");
+        fs::write(
+            &seed_path,
+            serde_json::to_string(&value).expect("serialize schema bump"),
+        )
+        .expect("write newer-schema archive file");
+
+        let err = manager
+            .delete_automation(&automation.id)
+            .expect_err("a newer-schema archive file must fail the delete");
+        assert!(
+            err.to_string().contains("newer than supported"),
+            "the error must name the schema conflict: {err}"
+        );
+        assert!(manager.get_automation(&automation.id).is_ok());
+        assert!(
+            manager
+                .runs_dir_for(&automation.id)
+                .expect("runs dir")
+                .exists()
+        );
+        assert!(seed_path.exists());
+    }
+
+    #[test]
+    fn scheduler_scan_ignores_archived_runs_after_delete() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let mut automation = automation_record_with_settings(None, None, None, None);
+        // Due, but inside the recurring misfire grace so the slot is
+        // deliverable rather than skipped.
+        automation.next_run_at = Some(Utc::now() - Duration::seconds(10));
+        manager.save_automation(&automation).expect("save");
+        let mut run = run_created_at(&automation, Utc::now());
+        run.status = AutomationRunStatus::Completed;
+        run.ended_at = Some(Utc::now());
+        manager.save_run(&run).expect("save run");
+
+        // The due definition is collected before deletion and must not come
+        // back from the archive afterwards.
+        let due_before = manager
+            .collect_due_runs(Utc::now())
+            .expect("scheduler scan");
+        assert!(
+            due_before
+                .iter()
+                .any(|(record, _)| record.id == automation.id),
+            "the fixture automation is due before deletion"
+        );
+
+        manager.delete_automation(&automation.id).expect("delete");
+        assert!(tempdir.path().join("archive").join(&automation.id).exists());
+
+        let due = manager
+            .collect_due_runs(Utc::now())
+            .expect("scheduler scan");
+        assert!(
+            due.iter().all(|(record, _)| record.id != automation.id),
+            "the deleted automation must not come back due"
+        );
+        assert!(
+            manager
+                .list_runs(&automation.id, None)
+                .expect("live runs")
+                .is_empty(),
+            "archived runs must not re-enter the live runs tree"
+        );
+        assert_eq!(
+            manager
+                .list_archived_runs(&automation.id)
+                .expect("archived runs")
+                .len(),
+            1
         );
     }
 
@@ -2835,10 +3909,17 @@ mod tests {
 
         let default_automation = automation_record_with_settings(None, None, None, None);
         let mut default_run = queued_run_for(&default_automation);
+        default_run.task_id = Some(TaskManager::new_task_id());
+        let preallocated_id = default_run.task_id.clone().expect("preallocated id");
         enqueue_run_task(&default_automation, &mut default_run, &task_manager).await;
+        assert_eq!(
+            default_run.task_id.as_deref(),
+            Some(preallocated_id.as_str())
+        );
         let default_task = task_manager
             .get_task(default_run.task_id.as_deref().expect("task id"))
             .await?;
+        assert_eq!(default_task.id, preallocated_id);
         assert_eq!(default_task.model, "deepseek-v4-flash");
         assert_eq!(default_task.mode, "agent");
         assert!(!default_task.allow_shell);
@@ -2920,6 +4001,131 @@ mod tests {
                 .next_run_at
                 .is_some_and(|next| next > now)
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_settles_all_orphaned_active_runs_and_preserves_recovered_tasks() -> Result<()>
+    {
+        let tempdir = tempfile::tempdir()?;
+        let task_manager = TaskManager::start_with_executor(
+            automation_task_config(tempdir.path().join("tasks")),
+            std::sync::Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let manager = AutomationManager::open(tempdir.path().join("automations"))?;
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation)?;
+        let shared: SharedAutomationManager = Arc::new(Mutex::new(manager));
+        let base = Utc::now();
+
+        let legacy = run_created_at(&automation, base - Duration::minutes(300));
+        let mut preallocated = run_created_at(&automation, base - Duration::minutes(299));
+        preallocated.status = AutomationRunStatus::Running;
+        preallocated.task_id = Some(TaskManager::new_task_id());
+        let recovered_task = task_manager
+            .add_task(NewTaskRequest::from_prompt("recovered automation task"))
+            .await?;
+        let mut recovered = run_created_at(&automation, base - Duration::minutes(298));
+        recovered.status = AutomationRunStatus::Running;
+        recovered.task_id = Some(recovered_task.id.clone());
+        {
+            let manager = shared.lock().await;
+            manager.save_run(&legacy)?;
+            manager.save_run(&preallocated)?;
+            manager.save_run(&recovered)?;
+            for index in 0..101 {
+                let mut terminal = run_created_at(
+                    &automation,
+                    base - Duration::minutes(200) + Duration::minutes(index),
+                );
+                terminal.status = AutomationRunStatus::Completed;
+                terminal.ended_at = Some(terminal.created_at);
+                manager.save_run(&terminal)?;
+            }
+        }
+
+        for _ in 0..100 {
+            if matches!(
+                task_manager.get_task(&recovered_task.id).await?.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Canceled
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        reconcile_run_statuses_shared(&shared, &task_manager).await?;
+
+        let manager = shared.lock().await;
+        let runs = manager.list_runs(&automation.id, None)?;
+        for orphan in [&legacy, &preallocated] {
+            let settled = runs
+                .iter()
+                .find(|run| run.id == orphan.id)
+                .expect("orphaned run remains in history");
+            assert_eq!(settled.status, AutomationRunStatus::Failed);
+            assert!(settled.ended_at.is_some());
+            assert!(
+                settled
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| !error.is_empty())
+            );
+        }
+        let recovered = runs
+            .iter()
+            .find(|run| run.id == recovered.id)
+            .expect("recovered run remains in history");
+        assert_eq!(recovered.status, AutomationRunStatus::Completed);
+        assert_eq!(
+            recovered.task_id.as_deref(),
+            Some(recovered_task.id.as_str())
+        );
+        manager.delete_automation(&automation.id)?;
+        drop(manager);
+        task_manager.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_durable_task_not_loaded_by_this_process() -> Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let task_root = tempdir.path().join("tasks");
+        let task_manager = TaskManager::start_with_executor(
+            automation_task_config(task_root.clone()),
+            std::sync::Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let other_process = TaskManager::start_with_executor(
+            automation_task_config(task_root),
+            std::sync::Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let external_task = other_process
+            .add_task(NewTaskRequest::from_prompt("externally enqueued task"))
+            .await?;
+        assert!(task_manager.get_task(&external_task.id).await.is_err());
+        assert!(task_manager.durable_task_exists(&external_task.id)?);
+
+        let manager = AutomationManager::open(tempdir.path().join("automations"))?;
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation)?;
+        let mut run = queued_run_for(&automation);
+        run.status = AutomationRunStatus::Running;
+        run.task_id = Some(external_task.id.clone());
+        manager.save_run(&run)?;
+        let shared: SharedAutomationManager = Arc::new(Mutex::new(manager));
+
+        reconcile_run_statuses_shared(&shared, &task_manager).await?;
+
+        let manager = shared.lock().await;
+        let runs = manager.list_runs(&automation.id, None)?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AutomationRunStatus::Running);
+        assert_eq!(runs[0].error, None);
+        drop(manager);
+        task_manager.shutdown();
+        other_process.shutdown();
+        Ok(())
     }
 
     #[tokio::test]
@@ -3166,27 +4372,24 @@ model = "private-model"
     }
 
     #[test]
-    fn finish_scheduled_run_persists_run_when_automation_deleted_mid_enqueue() {
+    fn finish_scheduled_run_does_not_recreate_history_after_delete() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
         let automation = automation_record_with_settings(None, None, None, None);
         manager.save_automation(&automation).expect("save");
         let run = queued_run_for(&automation);
 
-        // Simulate the automation being deleted while the enqueue await ran
-        // outside the lock. The task already exists in the task manager at
-        // this point, so the run record must still be persisted — an early
-        // return here orphans a real running task.
+        // A completion from an earlier enqueue must not recreate live history
+        // after deletion removed the definition.
         manager.delete_automation(&automation.id).expect("delete");
         manager
             .finish_scheduled_run(&run, Utc::now())
             .expect("finish");
 
         let runs = manager.list_runs(&automation.id, None).expect("list runs");
-        assert_eq!(
-            runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec![run.id.as_str()],
-            "run must be persisted even though its automation was deleted"
+        assert!(
+            runs.is_empty(),
+            "final persistence must not resurrect deleted live history"
         );
         assert!(
             manager.get_automation(&automation.id).is_err(),
@@ -3222,7 +4425,7 @@ model = "private-model"
             .expect("save automation");
         let shared: SharedAutomationManager = Arc::new(Mutex::new(manager));
 
-        scheduler_tick_shared(&shared, &task_manager).await?;
+        let _ = scheduler_tick_shared(&shared, &task_manager).await?;
 
         let task_id = {
             let manager = shared.lock().await;
@@ -3240,7 +4443,7 @@ model = "private-model"
         };
         assert_eq!(task_manager.get_task(&task_id).await?.id, task_id);
 
-        scheduler_tick_shared(&shared, &task_manager).await?;
+        let _ = scheduler_tick_shared(&shared, &task_manager).await?;
         assert_eq!(
             shared.lock().await.list_runs(&automation.id, None)?.len(),
             1,
@@ -3249,6 +4452,48 @@ model = "private-model"
 
         task_manager.shutdown();
         Ok(())
+    }
+
+    #[test]
+    fn scheduled_slot_revalidation_rejects_duplicate_stale_snapshot() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let now = Utc::now();
+        let mut automation = automation_record_with_settings(None, None, None, None);
+        automation.next_run_at = Some(now - Duration::seconds(10));
+        manager.save_automation(&automation).expect("save");
+        let first = manager
+            .collect_due_runs(now)
+            .expect("first snapshot")
+            .into_iter()
+            .next()
+            .expect("first due run");
+        let second = manager
+            .collect_due_runs(now)
+            .expect("second stale snapshot")
+            .into_iter()
+            .next()
+            .expect("second due run");
+        let mut lock = manager.mutation_lock().expect("mutation lock");
+        let _guard = manager.acquire_mutation_lock(&mut lock).expect("lock");
+
+        assert!(
+            manager
+                .prepare_scheduled_run_locked(&first.0, &first.1, now, None)
+                .expect("first preparation")
+                .is_some()
+        );
+        assert!(
+            manager
+                .prepare_scheduled_run_locked(&second.0, &second.1, now, None)
+                .expect("second preparation")
+                .is_none(),
+            "the second snapshot must observe the first queued run before enqueue"
+        );
+        assert_eq!(
+            manager.list_runs(&automation.id, None).expect("runs").len(),
+            1
+        );
     }
 
     #[test]
@@ -3389,8 +4634,149 @@ model = "private-model"
         assert!(manager.list_runs(&automation.id, None).is_err());
     }
 
-    #[tokio::test]
-    async fn list_automations_completes_during_slow_enqueue() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enqueue_waits_for_shared_mutation_lock_and_uses_preallocated_task_id() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let root = tempdir.path().join("automations");
+        let manager = AutomationManager::open(root.clone()).expect("manager");
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation).expect("save");
+        let shared: SharedAutomationManager = Arc::new(Mutex::new(manager));
+        let other_process = AutomationManager::open(root).expect("second manager");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            other_process
+                .with_mutation_lock(|| {
+                    held_tx.send(()).expect("report held lock");
+                    release_rx.recv().expect("release lock");
+                    Ok(())
+                })
+                .expect("hold mutation lock");
+        });
+        held_rx.recv().expect("lock held");
+
+        let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel::<String>();
+        let run_task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let automation_id = automation.id.clone();
+            async move {
+                run_now_with(&shared, &automation_id, move |_, mut run| async move {
+                    entered_tx
+                        .send(run.task_id.clone().expect("preallocated task id"))
+                        .expect("report queued task id");
+                    run.status = AutomationRunStatus::Failed;
+                    run.ended_at = Some(Utc::now());
+                    run.error = Some("stubbed enqueue".to_string());
+                    run
+                })
+                .await
+            }
+        });
+
+        let entered_early =
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut entered_rx)
+                .await
+                .is_ok();
+        release_tx.send(()).expect("release mutation lock");
+        holder.join().expect("lock holder");
+        let queued_task_id = entered_rx.await.expect("enqueue entered");
+        assert!(
+            !entered_early,
+            "definition-check and queued-save must wait for the shared mutation lock"
+        );
+        let run = run_task.await.expect("join").expect("run now");
+        assert_eq!(run.task_id.as_deref(), Some(queued_task_id.as_str()));
+        let persisted = shared
+            .lock()
+            .await
+            .list_runs(&automation.id, None)
+            .expect("runs");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(
+            persisted[0].task_id.as_deref(),
+            Some(queued_task_id.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_cannot_false_fail_fresh_enqueue_before_task_promotion() -> Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let task_manager = TaskManager::start_with_executor(
+            automation_task_config(tempdir.path().join("tasks")),
+            std::sync::Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let manager = AutomationManager::open(tempdir.path().join("automations"))?;
+        let automation = automation_record_with_settings(None, None, None, None);
+        manager.save_automation(&automation)?;
+        let shared: SharedAutomationManager = Arc::new(Mutex::new(manager));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<String>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let run_task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let task_manager = Arc::clone(&task_manager);
+            let automation_id = automation.id.clone();
+            async move {
+                run_now_with(
+                    &shared,
+                    &automation_id,
+                    move |automation, mut run| async move {
+                        entered_tx
+                            .send(run.task_id.clone().expect("preallocated task id"))
+                            .expect("report queued run");
+                        let _ = release_rx.await;
+                        enqueue_run_task(&automation, &mut run, &task_manager).await;
+                        run
+                    },
+                )
+                .await
+            }
+        });
+        let task_id = entered_rx.await.expect("queued run entered");
+        let reconcile_task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let task_manager = Arc::clone(&task_manager);
+            async move { reconcile_run_statuses_shared(&shared, &task_manager).await }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let status = shared
+            .lock()
+            .await
+            .list_runs(&automation.id, None)?
+            .into_iter()
+            .next()
+            .expect("fresh run")
+            .status;
+        assert_eq!(
+            status,
+            AutomationRunStatus::Queued,
+            "reconciliation must wait for the complete enqueue transaction"
+        );
+
+        release_tx.send(()).expect("release enqueue");
+        let run = run_task.await.expect("join run")?;
+        reconcile_task.await.expect("join reconcile")?;
+        assert_eq!(run.task_id.as_deref(), Some(task_id.as_str()));
+        assert_ne!(run.status, AutomationRunStatus::Failed);
+        assert!(task_manager.get_task(&task_id).await.is_ok());
+        let persisted = shared
+            .lock()
+            .await
+            .list_runs(&automation.id, None)?
+            .into_iter()
+            .next()
+            .expect("persisted run");
+        assert_ne!(persisted.status, AutomationRunStatus::Failed);
+        assert_eq!(persisted.error, None);
+        task_manager.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_enqueue_stays_listable_and_delete_waits_then_refuses_active() -> Result<()> {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
         let created = manager
@@ -3424,9 +4810,8 @@ model = "private-model"
                     // the test has proven the manager mutex is free.
                     let _ = entered_tx.send(());
                     let _ = release_rx.await;
-                    run.status = AutomationRunStatus::Failed;
-                    run.ended_at = Some(Utc::now());
-                    run.error = Some("stubbed enqueue".to_string());
+                    run.status = AutomationRunStatus::Running;
+                    run.started_at = Some(Utc::now());
                     run
                 })
                 .await
@@ -3443,18 +4828,39 @@ model = "private-model"
         .expect("list automations");
         assert_eq!(listed.len(), 1);
 
+        let (delete_tx, delete_rx) = std::sync::mpsc::channel();
+        let delete_manager = AutomationManager::open(tempdir.path().to_path_buf())?;
+        let delete_id = created.id.clone();
+        let delete_task = std::thread::spawn(move || {
+            delete_tx
+                .send(delete_manager.delete_automation(&delete_id))
+                .expect("delete result");
+        });
+        assert!(
+            delete_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "delete serializes behind the complete enqueue transaction"
+        );
+
         release_tx.send(()).expect("release stub");
         let run = run_task.await.expect("join").expect("run now");
-        assert!(matches!(run.status, AutomationRunStatus::Failed));
+        assert!(matches!(run.status, AutomationRunStatus::Running));
+        let delete_error = delete_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("delete completed")
+            .expect_err("a running run must refuse deletion after the transaction");
+        assert!(delete_error.to_string().contains("Refusing to delete"));
+        delete_task.join().expect("delete thread");
 
-        // The final run state was persisted after the lock was reacquired.
         let manager = shared.lock().await;
         let runs = manager.list_runs(&created.id, None).expect("list runs");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id, run.id);
-        assert!(matches!(runs[0].status, AutomationRunStatus::Failed));
+        assert!(matches!(runs[0].status, AutomationRunStatus::Running));
         let automation = manager.get_automation(&created.id).expect("automation");
-        assert!(automation.last_run_at.is_some());
+        assert_eq!(automation.last_run_at, None);
+        Ok(())
     }
 
     #[tokio::test]
@@ -3474,7 +4880,7 @@ model = "private-model"
             .expect("save automation");
         let shared: SharedAutomationManager = Arc::new(Mutex::new(manager));
 
-        scheduler_tick_shared(&shared, &task_manager).await?;
+        let _ = scheduler_tick_shared(&shared, &task_manager).await?;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         reconcile_run_statuses_shared(&shared, &task_manager).await?;
 
@@ -3531,5 +4937,182 @@ model = "private-model"
             std::env::remove_var("DEEPSEEK_AUTOMATIONS_DIR");
             std::env::remove_var("CODEWHALE_HOME");
         }
+    }
+
+    /// The crash window between `save_run` (reservation persisted) and
+    /// `enqueue_run_task` (task promoted) must not consume the slot (review
+    /// 6255017535, P2-1): startup reconciliation fails the unpromoted
+    /// reservation's task as durably absent, and counting that run as
+    /// dispatch proof let the first tick advance a one-shot past its only
+    /// slot. The tick must retry the SAME reservation (same run id, same
+    /// preallocated task id) while the task is absent; once the task is
+    /// durably promoted the legacy semantics hold — the run proves dispatch
+    /// and the slot advances (a one-shot pauses, having run).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unpromoted_reservation_retries_its_slot_a_promoted_one_advances() -> Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let task_manager = TaskManager::start_with_executor(
+            automation_task_config(tempdir.path().join("tasks")),
+            std::sync::Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let manager = AutomationManager::open(tempdir.path().join("automations"))?;
+
+        let now = Utc::now();
+        let due = now - chrono::Duration::seconds(30);
+        let mut automation = automation_record_with_settings(None, None, None, None);
+        automation.rrule = format!("FREQ=ONCE;AT={}", due.to_rfc3339());
+        automation.next_run_at = Some(due);
+        manager.save_automation(&automation)?;
+
+        // The crash-window shape: the reservation is persisted, the task
+        // was never promoted.
+        let reservation = new_run_record(&automation.id, due, now);
+        let task_id = reservation.task_id.clone().expect("preallocated id");
+        manager.save_run(&reservation)?;
+        assert!(
+            !task_manager.durable_task_exists(&task_id)?,
+            "fixture precondition: the preallocated task is not durably present"
+        );
+
+        let (mut due_runs, _) = manager.collect_due_runs_and_pending(now, Some(&task_manager))?;
+        assert_eq!(
+            due_runs.len(),
+            1,
+            "the slot must stay deliverable despite the persisted reservation"
+        );
+        assert_eq!(
+            due_runs[0].1.id, reservation.id,
+            "the SAME reservation is retried, not a fresh run"
+        );
+        assert_eq!(due_runs[0].1.task_id, Some(task_id.clone()));
+        let reloaded = manager.get_automation(&automation.id)?;
+        assert_eq!(
+            reloaded.next_run_at,
+            Some(due),
+            "the slot is preserved, not advanced past the one-shot's only run"
+        );
+
+        // Contrast: once the task is durably promoted (crash after
+        // promotion, before the finishing save), the run proves dispatch and
+        // the slot advances — for a one-shot that means paused-with-run.
+        let (automation_snapshot, mut promoted) = due_runs.remove(0);
+        enqueue_run_task(&automation_snapshot, &mut promoted, &task_manager).await;
+        assert_eq!(promoted.status, AutomationRunStatus::Running);
+        assert!(task_manager.durable_task_exists(&task_id)?);
+        manager.save_run(&promoted)?;
+
+        let (due_runs, _) = manager.collect_due_runs_and_pending(now, Some(&task_manager))?;
+        assert!(
+            due_runs.is_empty(),
+            "a promoted run proves dispatch; the slot advances"
+        );
+        let reloaded = manager.get_automation(&automation.id)?;
+        assert_eq!(reloaded.next_run_at, None);
+        assert_eq!(reloaded.status, AutomationStatus::Paused);
+        task_manager.shutdown();
+        Ok(())
+    }
+
+    /// `update_automation` (pause/resume/edit) must serialize on the same
+    /// file transaction every other definition writer uses (review
+    /// 6255017535, P2-2): run-now's completion holds the transaction across
+    /// its enqueue await and then rewrites the whole record, so a pause
+    /// serializing only on the shared manager mutex could land inside the
+    /// read-to-write window and be silently overwritten back to Active.
+    /// Pinned with an externally held transaction: the pause must block
+    /// until it releases, then land.
+    #[test]
+    fn update_automation_serializes_on_the_file_transaction() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let manager = AutomationManager::open(tempdir.path().to_path_buf()).expect("manager");
+        let created = manager
+            .create_automation(CreateAutomationRequest {
+                name: "Pause serialization".to_string(),
+                prompt: "prompt".to_string(),
+                rrule: "FREQ=HOURLY;INTERVAL=1".to_string(),
+                cwds: Vec::new(),
+                model: None,
+                model_provider: None,
+                model_provider_id: None,
+                mode: None,
+                allow_shell: None,
+                trust_mode: None,
+                auto_approve: None,
+                delivery_mode: None,
+                status: Some(AutomationStatus::Active),
+            })
+            .expect("create");
+
+        let mut lock = manager.mutation_lock().expect("mutation lock");
+        let guard = manager
+            .acquire_mutation_lock(&mut lock)
+            .expect("hold the transaction");
+
+        let other = AutomationManager::open(tempdir.path().to_path_buf()).expect("second handle");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let id = created.id.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = done_tx.send(other.pause_automation(&id));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "pause must block while the file transaction is externally held — \
+             without that it lands inside run-now's completion window and is \
+             overwritten back to Active"
+        );
+        drop(guard);
+        let paused = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pause completes once the transaction releases")
+            .expect("pause succeeds");
+        assert_eq!(paused.status, AutomationStatus::Paused);
+        handle.join().expect("pause thread joins");
+        let reloaded = manager.get_automation(&created.id).expect("reload");
+        assert_eq!(
+            reloaded.status, paused.status,
+            "the acknowledged pause is the final state"
+        );
+    }
+
+    /// An automation whose run history is unreadable or newer-schema must
+    /// neither abort the tick ahead of healthy due schedules nor look like
+    /// "no active runs" — its slot stays untouched (fail closed for THAT
+    /// automation) while healthy automations enqueue (review 6255017535,
+    /// P2-3).
+    #[test]
+    fn unreadable_history_skips_that_automation_and_keeps_healthy_ticks() -> Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let manager = AutomationManager::open(tempdir.path().join("automations"))?;
+
+        let now = Utc::now();
+        let due = now - chrono::Duration::seconds(30);
+        let mut healthy = automation_record_with_settings(None, None, None, None);
+        healthy.next_run_at = Some(due);
+        manager.save_automation(&healthy)?;
+        let mut poisoned = automation_record_with_settings(None, None, None, None);
+        poisoned.next_run_at = Some(due);
+        manager.save_automation(&poisoned)?;
+
+        let runs_dir = manager.runs_dir_for(&poisoned.id)?;
+        fs::create_dir_all(&runs_dir)?;
+        fs::write(runs_dir.join("corrupt.json"), "not json at all")?;
+
+        let (due_runs, _pending) = manager.collect_due_runs_and_pending(now, None)?;
+        assert_eq!(
+            due_runs.len(),
+            1,
+            "the healthy automation still enqueues past a poisoned sibling"
+        );
+        assert_eq!(due_runs[0].0.id, healthy.id);
+        let reloaded = manager.get_automation(&poisoned.id)?;
+        assert_eq!(
+            reloaded.next_run_at,
+            Some(due),
+            "the poisoned automation's slot is neither advanced nor duplicated — \
+             retried on the next tick"
+        );
+        Ok(())
     }
 }
