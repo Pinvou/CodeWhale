@@ -2669,6 +2669,40 @@ fn readonly_operand_gate_refuses_tilde_git_c_operands() {
         .expect("a tilde-free `-C` operand stays admitted");
 }
 
+/// bash and /bin/sh expand a tilde after an unquoted `=` or `:` in the
+/// assignment-shaped `-C` word (`git -C a=b:~/repo status` chdirs to
+/// `a=b:$HOME/repo` — probe-pinned), and the stage resolver sees the
+/// value before the ordinary operand wall ever runs (the pipeline and
+/// sequence lanes strip the git preamble first), so the wall must live
+/// in the resolver itself: a planted literal `a=b:~/repo` directory
+/// would otherwise satisfy the gate while git reads the expanded
+/// outside one.
+#[test]
+fn readonly_operand_gate_refuses_assignment_tilde_git_c_operands() {
+    let workspace = tempdir().expect("workspace");
+    std::fs::create_dir_all(workspace.path().join("a=b:~").join("repo")).expect("planted literal");
+    std::fs::create_dir(workspace.path().join("A")).expect("chain dir");
+    std::fs::create_dir(workspace.path().join("sub")).expect("inside dir");
+    let roots = [workspace.path().to_path_buf()];
+    // The pipeline shape drives the compound lane, where the git preamble
+    // (and its `-C` value) is stripped before the ordinary operand wall —
+    // the resolver's own admission is the only judge this value gets. The
+    // single-command direct-argv lane has no shell to expand with, so a
+    // bare `git -C a=b:~/repo status -s` is judged literally and stays
+    // safe there.
+    for command in [
+        "git -C a=b:~/repo status -s | cat",
+        "git -C A -C a=b:~/repo status -s | cat",
+    ] {
+        let error = enforce_readonly_workspace_operands(command, &roots, workspace.path())
+            .expect_err("an assignment-shaped tilde `-C` operand must refuse at the resolver")
+            .to_string();
+        assert!(error.contains("expands into"), "{command}: {error}");
+    }
+    enforce_readonly_workspace_operands("git -C sub status -s", &roots, workspace.path())
+        .expect("a literal `-C` operand stays admitted");
+}
+
 /// A FIFO at a discovered config path reports size 0 to `stat`, so a
 /// size-checked read never sees it coming — and `open` blocks until a
 /// writer appears, inside the pre-spawn discovery where no watchdog bounds
