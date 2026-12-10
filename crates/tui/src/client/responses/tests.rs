@@ -3402,21 +3402,25 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
     let preamble = json!({
         "id": "msg_fixture", "type": "message", "role": "assistant", "phase": "commentary",
         "content": [
-            {"type": "output_text", "text": "Checking ", "annotations": []},
-            {"type": "output_text", "text": "the request.", "annotations": []},
+            {"type": "output_text", "text": "Checking ", "annotations": [], "logprobs": []},
+            {"type": "output_text", "text": "the request.", "annotations": [], "logprobs": []},
         ],
     });
     let tool = json!({
         "id": "fc_fixture", "type": "function_call", "call_id": "call_fixture",
         "name": "fixture_tool", "status": "completed", "arguments": "{\"value\":42}",
     });
+    let mut finalized_preamble = preamble.clone();
+    let first_part = finalized_preamble["content"][0].as_object_mut().unwrap();
+    first_part.remove("annotations");
+    first_part.remove("logprobs");
     let events = [
         json!({"type": "response.output_item.added", "item": {"type": "reasoning", "id": "rs_fixture"}}),
         json!({"type": "response.output_item.done", "item": reasoning}),
         json!({"type": "response.output_item.added", "item": {"type": "message", "id": "msg_fixture", "role": "assistant"}}),
         json!({"type": "response.output_text.delta", "delta": "Checking "}),
         json!({"type": "response.output_text.delta", "delta": "the request."}),
-        json!({"type": "response.output_item.done", "item": preamble}),
+        json!({"type": "response.output_item.done", "item": finalized_preamble}),
         json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "fixture_tool"}}),
         json!({"type": "response.output_item.done", "item": tool}),
         json!({"type": "response.completed", "response": {"status": "completed", "output": [reasoning, preamble, tool]}}),
@@ -3576,16 +3580,38 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
         assert_eq!(input.last().unwrap()["content"][0]["text"], text);
     }
 
-    for (item_type, index, field, value) in [
-        ("message", 1usize, "/phase", json!(false)),
-        ("message", 1, "/content/0/annotations", json!([false])),
-        ("reasoning", 0, "/summary/0/text", json!(false)),
+    for (item_type, index, field, value, terminal_only) in [
+        ("message", 1usize, "/phase", json!(false), false),
+        (
+            "message",
+            1,
+            "/content/1/annotations",
+            json!([false]),
+            false,
+        ),
+        (
+            "message",
+            1,
+            "/content/1/logprobs",
+            json!([{"token": "Checking", "logprob": -0.25}]),
+            false,
+        ),
+        ("reasoning", 0, "/summary/0/text", json!(false), false),
+        (
+            "function_call",
+            2,
+            "/arguments",
+            json!("{\"value\":43}"),
+            true,
+        ),
+        ("message", 1, "/phase", json!("final_answer"), true),
     ] {
         server.verify().await;
         server.reset().await;
         let mut malformed = events.clone();
         for event in &mut malformed {
-            let item = if event["type"] == "response.output_item.done"
+            let item = if !terminal_only
+                && event["type"] == "response.output_item.done"
                 && event["item"]["type"] == item_type
             {
                 &mut event["item"]

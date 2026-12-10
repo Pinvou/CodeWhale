@@ -373,6 +373,7 @@ impl DeepSeekClient {
             let mut tool_order_is_replayable = true;
             let mut verified_tool_response = false;
             let mut finalized_items = Vec::new();
+            let mut terminal_output_disagrees = false;
             let mut streamed_assistant_text = Some(String::new());
             let mut captured_reasoning = None;
             let mut mixed_replay_state = None;
@@ -814,12 +815,15 @@ impl DeepSeekClient {
                                 saw_unopened_tool_call |= !saw_tool_call && output.is_some_and(|items| {
                                     items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
                                 });
-                                verified_tool_response = event_type == "response.completed"
-                                    && event.pointer("/response/status").and_then(Value::as_str) == Some("completed")
-                                    && output.is_some_and(|items| {
+                                let completed = event_type == "response.completed"
+                                    && event.pointer("/response/status").and_then(Value::as_str) == Some("completed");
+                                if verify_tool_batches && completed {
+                                    verified_tool_response = output.is_some_and(|items| {
                                         items.iter().map(completed_item_fingerprint)
                                             .eq(finalized_items.iter().cloned())
                                     });
+                                    terminal_output_disagrees = !verified_tool_response;
+                                }
                                 if verified_tool_response
                                     && saw_text_item
                                     && saw_tool_call
@@ -910,6 +914,11 @@ impl DeepSeekClient {
                     || !tool_order_is_replayable
                     || (requires_reasoning && (reasoning_items != 1 || verified_reasoning_items != 1))
                 {
+                    if terminal_output_disagrees {
+                        tracing::warn!(
+                            "Responses completed output is missing or disagrees with finalized output items; native tools were skipped"
+                        );
+                    }
                     yield Err(tool_continuation_unverified());
                     return;
                 }
@@ -1197,6 +1206,28 @@ fn completed_tool_arguments<'a>(
 
 fn completed_item_fingerprint(item: &Value) -> String {
     let mut canonical = item.clone();
+    // Empty text metadata carries no replay content. Only the comparison
+    // is normalized. The proof still seals the original terminal output.
+    if canonical["type"] == "message"
+        && canonical["role"] == "assistant"
+        && let Some(parts) = canonical.get_mut("content").and_then(Value::as_array_mut)
+    {
+        for part in parts
+            .iter_mut()
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(Value::as_object_mut)
+        {
+            for field in ["annotations", "logprobs"] {
+                if part
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    part.remove(field);
+                }
+            }
+        }
+    }
     canonical.sort_all_objects();
     crate::hashing::sha256_hex(canonical.to_string())
 }
