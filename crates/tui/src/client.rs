@@ -478,6 +478,7 @@ pub struct DeepSeekClient {
     operation_route_identity: String,
     // The HMAC context is large and clients travel inline with resolved routes.
     reasoning_scope: Option<Box<reasoning_scope::ReplayScope>>,
+    reasoning_scope_setup_failed: bool,
     reasoning_http_clients: Option<(reqwest::Client, reqwest::Client)>,
     api_key: String,
     /// Exact configured credential values removed from model-bound tool
@@ -1231,6 +1232,7 @@ impl Clone for DeepSeekClient {
             operation_recovery: self.operation_recovery.clone(),
             operation_route_identity: self.operation_route_identity.clone(),
             reasoning_scope: self.reasoning_scope.clone(),
+            reasoning_scope_setup_failed: self.reasoning_scope_setup_failed,
             reasoning_http_clients: self.reasoning_http_clients.clone(),
             api_key: self.api_key.clone(),
             model_bound_secret_values: Arc::clone(&self.model_bound_secret_values),
@@ -2157,23 +2159,25 @@ impl DeepSeekClient {
                     .filter(|proof| !proof.is_empty())
                     .map(Some),
             };
-            host_scope.and_then(|proof| {
-                match reasoning_scope::for_route(
+            host_scope.map(|proof| {
+                reasoning_scope::for_route(
                     &base_url,
                     &effective_headers,
                     codex_account_id.as_deref(),
                     proof.as_deref(),
-                ) {
-                    Ok(scope) => Some(scope),
-                    Err(_) => {
-                        tracing::warn!("Responses replay unavailable because its private local key could not be established");
-                        None
-                    }
-                }
+                )
             })
         } else {
             None
         };
+        let reasoning_scope_setup_failed = matches!(reasoning_scope, Some(Err(_)));
+        if reasoning_scope_setup_failed {
+            tracing::warn!(
+                key_file = reasoning_scope::KEY_FILE,
+                "Responses replay scope setup failed; check access to the private local replay key"
+            );
+        }
+        let reasoning_scope = reasoning_scope.and_then(Result::ok);
         let account_scoped = legacy_quota_key.is_some();
         let storage = if account_scoped {
             recovery_directory()
@@ -2274,6 +2278,7 @@ impl DeepSeekClient {
             operation_recovery: Arc::new(std::sync::Mutex::new(HashMap::new())),
             operation_route_identity,
             reasoning_scope: reasoning_scope.map(Box::new),
+            reasoning_scope_setup_failed,
             reasoning_http_clients,
             api_key,
             model_bound_secret_values,

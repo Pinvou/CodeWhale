@@ -11,7 +11,7 @@ use ring::{hmac, rand::SecureRandom};
 use crate::models::{ContentBlock, Message, MessageRequest, OpaqueReasoningState};
 
 const KEY_BYTES: usize = 32;
-const KEY_FILE: &str = "responses-replay-key";
+pub(super) const KEY_FILE: &str = "responses-replay-key";
 const MIXED_PROOF_PREFIX: &str = "mixed-v1:";
 pub(super) const MAX_MIXED_REPLAY_BYTES: usize = 1024 * 1024;
 

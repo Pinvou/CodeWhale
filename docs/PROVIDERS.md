@@ -280,16 +280,18 @@ provider table, wire model, authenticated HTTPS endpoint and authorization
 context. Changing the tenant, credentials, or effective headers prevents
 replay of old opaque state. The scope uses effective header values, so a new
 client using a refreshed bearer token can lose replay access even under the
-same account. With OpenCode Zen, its default per-process session header changes
-when the process restarts. Sessions created before this binding was added
-remain readable.
+same account. OpenCode Zen's default session header changes on process restart.
+OpenCode Go uses the same process-local default on its Chat Completions route.
+Sessions created before this binding was added remain readable.
 An earlier tool turn that depended on opaque reasoning may need to be started
 again. By default the terminal UI records the count and a generic explanation
-when preparing a request that omits tool chains. Run `codewhale doctor` to find
-the runtime log directory.
-On Responses routes that request encrypted reasoning, native tools require a
-replay scope and any required reasoning must verify before dispatch. Plain text
-replies can still complete. The session stores a keyed proof for each captured
+when preparing a request that omits tool chains or orphaned reasoning. Run
+`codewhale doctor` to find the runtime log directory.
+On Responses routes that request encrypted reasoning, native tools require an
+authenticated HTTPS replay scope and any required reasoning must verify before
+dispatch. A model that returns no verifiable reasoning when the request asks
+for it cannot use native tools on these routes. Plain text replies can still
+complete. The session stores a keyed proof for each captured
 reasoning item. For supported mixed batches, the proof also carries the
 original provider output so the assistant message and native calls can replay
 in order. Public `/share` transcripts omit the mixed replay payload. See

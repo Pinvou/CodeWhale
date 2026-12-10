@@ -64,9 +64,10 @@ existing client keeps the context it was built with.
 
 The route scope binds the endpoint, effective headers, configured account, and
 host proof. The private local HMAC key authenticates each captured item's scope,
-provider and model identity, item ID, and opaque bytes. A transcript can be
-edited or copied independently of the key. On replay, the current runtime
-requires a valid proof for the exact item under its current scope and key.
+provider and model identity, item ID, and opaque bytes. Someone who can copy or
+edit a transcript cannot use that access alone to bind the captured state to a
+different route. On replay, the current runtime requires a valid proof for the
+exact item under its current scope and key.
 The trust boundary relies on keeping the local key private and on the host
 proof accurately describing any effective credential or tenant overrides.
 
@@ -87,9 +88,13 @@ preserves the assistant item ID, phase and
 content parts. Replay also checks that the saved text and calls still match
 that output. The Codex route also preserves its `partial_answer` phase. Saved
 mixed batches without a matching proof contribute their
-visible text, with the unreplayable tool chain omitted. Without a replay scope,
-this route refuses native tools before dispatch, including after a redirect, and reports that
-the replay scope is missing. Hosts can check the effective endpoint and the
-policy's `responses_replay_scope` implementation. The runtime
+visible text, with the unreplayable tool chain omitted. These routes refuse
+native tools on plain HTTP or when the host policy supplies no replay scope.
+Hosts can check the effective endpoint and the policy's
+`responses_replay_scope` implementation. A local scope setup failure or a
+redirect fallback can also prevent tool continuation. The TUI runtime log
+records those reasons when logging is available. Run `codewhale doctor` to
+locate the log directory. If CodeWhale cannot write to its runtime home,
+check access to that directory for both the key and the log. The runtime
 does not execute text tool markers or inline REPL blocks on these routes. Plain
 text replies can still complete.

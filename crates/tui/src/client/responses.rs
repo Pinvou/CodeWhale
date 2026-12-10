@@ -312,10 +312,10 @@ impl DeepSeekClient {
             })
         };
         let direct_response = open_response(true).await?;
-        let (response, reasoning_origin) = if direct_response.status().is_redirection()
+        let redirected_without_replay = direct_response.status().is_redirection()
             && reasoning_origin.is_some()
-            && !has_replayed_reasoning
-        {
+            && !has_replayed_reasoning;
+        let (response, reasoning_origin) = if redirected_without_replay {
             // Text-only requests can still use the legacy redirect policy.
             // A request allowed to redirect cannot create replay provenance.
             (open_response(false).await?, None)
@@ -326,6 +326,7 @@ impl DeepSeekClient {
         // survive the next request. Keep buffering on the redirect fallback
         // as well, so a tool cannot run before this check.
         let verify_tool_batches = route_includes_reasoning;
+        let reasoning_scope_setup_failed = self.reasoning_scope_setup_failed;
 
         let status = response.status();
         crate::client::record_provider_response(self.api_provider, status.as_u16());
@@ -898,8 +899,18 @@ impl DeepSeekClient {
 
             if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
                 if reasoning_origin.is_none() {
-                    yield Err(tool_continuation_unverified()
-                        .context(crate::error_taxonomy::ResponsesReplayScopeMissing));
+                    if redirected_without_replay {
+                        tracing::warn!(
+                            "Responses redirect fallback cannot establish replay provenance; native tools were skipped"
+                        );
+                    }
+                    let error = tool_continuation_unverified();
+                    let error = if redirected_without_replay || reasoning_scope_setup_failed {
+                        error
+                    } else {
+                        error.context(crate::error_taxonomy::ResponsesReplayScopeMissing)
+                    };
+                    yield Err(error);
                     return;
                 }
                 let requires_reasoning = requested_reasoning || reasoning_capable_model
@@ -1764,9 +1775,16 @@ fn scoped_responses_input(
             }
         }
         if dropped_orphans > 0 {
-            logging::warn(format!(
-                "Responses replay dropped {dropped_orphans} orphaned reasoning item(s) with no following output item"
-            ));
+            if logging::is_verbose() {
+                logging::warn(format!(
+                    "Responses replay dropped {dropped_orphans} orphaned reasoning item(s) with no following output item"
+                ));
+            } else {
+                tracing::warn!(
+                    dropped_orphans,
+                    "Responses replay omitted orphaned reasoning items with no following output item"
+                );
+            }
         }
         items = paired;
     }

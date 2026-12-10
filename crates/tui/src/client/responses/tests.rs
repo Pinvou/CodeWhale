@@ -3104,7 +3104,7 @@ fn responses_finalized_tool_arguments_reject_noncanonical_names() {
 /// `localhost` has no replay scope even in test builds. A finalized native
 /// batch with matching output still cannot continue without a verified origin.
 #[tokio::test]
-async fn responses_scopeless_route_refuses_reasoning_tools_before_dispatch() {
+async fn responses_refuses_unverified_tools_with_the_right_scope_diagnostic() {
     let server = MockServer::start().await;
     let sse = concat!(
         "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_fixture\"}}\n\n",
@@ -3123,56 +3123,93 @@ async fn responses_scopeless_route_refuses_reasoning_tools_before_dispatch() {
                 .insert_header("Content-Type", "text/event-stream")
                 .set_body_string(sse),
         )
-        .expect(1)
+        .expect(3)
         .mount(&server)
         .await;
+    let redirect = format!("{}/v1/responses", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/redirect/v1/responses"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", redirect))
+        .expect(2)
+        .mount(&server)
+        .await;
+
     let _env_lock = crate::test_support::lock_test_env();
-    let config = crate::test_support::custom_named_table_config(
-        "tool_continuation_unscoped",
-        Some("responses"),
-        &format!("http://localhost:{}/v1", server.address().port()),
-        "fixture-key",
-        "gpt-5.5",
-    );
-    let route =
-        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
-            .unwrap();
-    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
-    assert!(
-        client.reasoning_endpoint_fingerprint().is_none(),
-        "the localhost fixture route must carry no replay scope"
-    );
-    let mut request = minimal_responses_request();
-    request.model = "gpt-5.5".to_owned();
-    let request = client.prepare_outbound_request(request, true).unwrap();
-    let mut stream = client.handle_responses_stream(&request).await.unwrap();
-    let mut reported_usage = false;
-    let error = loop {
-        let next = stream.next().await.expect("terminal tool refusal");
-        match next {
-            Err(error) => break error,
-            Ok(StreamEvent::ContentBlockStart {
-                content_block: ContentBlockStart::ToolUse { .. },
-                ..
-            }) => panic!("tool became visible before its continuation was verified"),
-            Ok(StreamEvent::MessageDelta { delta, usage }) => {
-                assert!(delta.stop_reason.is_none());
-                let usage = usage.expect("usage without tool commitment");
-                assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
-                reported_usage = true;
-            }
-            Ok(_) => {}
+    let key_path = crate::test_support::unsealed_test_state_root()
+        .join(super::super::reasoning_scope::KEY_FILE);
+    for (base_url, key_unavailable, initial_scope) in [
+        (format!("{}/v1", server.uri()), true, false),
+        (
+            format!("http://localhost:{}/v1", server.address().port()),
+            false,
+            false,
+        ),
+        (format!("{}/redirect/v1", server.uri()), false, true),
+    ] {
+        let config = crate::test_support::custom_named_table_config(
+            "tool_continuation_refusal",
+            Some("responses"),
+            &base_url,
+            "fixture-key",
+            "gpt-5.5",
+        );
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::Custom,
+            Some("gpt-5.5"),
+        )
+        .unwrap();
+        if key_unavailable {
+            // A directory at the test-only key path cannot be used as a replay key.
+            std::fs::create_dir(&key_path).unwrap();
         }
-    };
-    assert!(error.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>());
-    let displayed = error.to_string();
-    assert!(displayed.starts_with("[error] responses_tool_continuation_unverified: "));
-    assert!(displayed.contains("no replay scope"));
-    let error = error.downcast_ref::<ErrorEnvelope>().unwrap();
-    assert_eq!(error.code, "responses_tool_continuation_unverified");
-    assert!(!error.recoverable);
-    assert!(reported_usage);
-    assert!(stream.next().await.is_none());
+        let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+        if key_unavailable {
+            std::fs::remove_dir(&key_path).unwrap();
+        }
+        assert_eq!(client.reasoning_scope_setup_failed, key_unavailable);
+        assert_eq!(
+            client.reasoning_endpoint_fingerprint().is_some(),
+            initial_scope
+        );
+
+        let mut request = minimal_responses_request();
+        request.model = "gpt-5.5".to_owned();
+        let request = client.prepare_outbound_request(request, true).unwrap();
+        let mut stream = client
+            .handle_responses_stream(&request)
+            .await
+            .unwrap_or_else(|error| panic!("opening fixture {base_url}: {error:#}"));
+        let mut reported_usage = false;
+        let error = loop {
+            let next = stream.next().await.expect("terminal tool refusal");
+            match next {
+                Err(error) => break error,
+                Ok(StreamEvent::ContentBlockStart {
+                    content_block: ContentBlockStart::ToolUse { .. },
+                    ..
+                }) => panic!("tool became visible before its continuation was verified"),
+                Ok(StreamEvent::MessageDelta { delta, usage }) => {
+                    assert!(delta.stop_reason.is_none());
+                    let usage = usage.expect("usage without tool commitment");
+                    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+                    reported_usage = true;
+                }
+                Ok(_) => {}
+            }
+        };
+        assert_eq!(
+            error.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>(),
+            !key_unavailable && !initial_scope,
+            "incorrect scope diagnostic for {base_url}"
+        );
+        let error = error.downcast_ref::<ErrorEnvelope>().unwrap();
+        assert_eq!(error.code, "responses_tool_continuation_unverified");
+        assert!(!error.recoverable);
+        assert!(reported_usage);
+        assert!(stream.next().await.is_none());
+    }
+    server.verify().await;
 }
 
 /// A scoped route whose gateway redirects a request without replayed items
