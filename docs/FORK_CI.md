@@ -5,14 +5,15 @@ The `pinvou3-clean` branch uses `.github/workflows/fork-ci.yml`. Upstream
 checks. Fork validation runs on every PR update without path filters, against
 GitHub's proposed merge tree, and on pushes to the fork base branch.
 
-Branch protection requires these GitHub Actions checks:
+These jobs provide the fork checks. Branch protection receives the aggregate result through the gate.
 
 | Check | Producer and acceptance condition |
 | --- | --- |
 | `Check Signed-off-by` | Existing `dco.yml` contributor sign-off workflow (currently advisory internally). |
 | `check` | Rust formatting, workspace Clippy, all-feature workspace tests using the existing nextest CI profile, doctests, and lockfile drift check. |
 | `Gitleaks` | Checksum-verified Gitleaks CLI scans the complete checked-out tree and introduced commit history with redacted output. Manual runs scan all reachable history. |
-| `gate` | Requires both `check` and `Gitleaks` to succeed; failures, cancellations and skipped jobs do not pass. |
+| `Windows credentials` | Locked `codewhale-config` library tests on Windows, including the credential directory ACL regressions. |
+| `gate` | Requires `check`, `msrv (1.89)`, `Gitleaks`, and `Windows credentials` to succeed. |
 
 `Contribution intake` is the separate contributor welcome/admission workflow,
 not the quality gate. DCO remains separately required by branch protection;

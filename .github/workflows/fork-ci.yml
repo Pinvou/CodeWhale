@@ -126,10 +126,30 @@ jobs:
           fi
           "$RUNNER_TEMP/gitleaks" git . --log-opts="$range" --redact --no-banner
 
+  windows_credentials:
+    name: Windows credentials
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Test credential storage on Windows
+        run: cargo test -p codewhale-config --locked --lib
+
   gate:
     name: gate
     if: always()
-    needs: [check, msrv, gitleaks]
+    needs: [check, msrv, gitleaks, windows_credentials]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -138,7 +158,9 @@ jobs:
           CHECK_RESULT: ${{ needs.check.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
           GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
+          WINDOWS_CREDENTIALS_RESULT: ${{ needs.windows_credentials.result }}
         run: |
           test "$CHECK_RESULT" = success
           test "$MSRV_RESULT" = success
           test "$GITLEAKS_RESULT" = success
+          test "$WINDOWS_CREDENTIALS_RESULT" = success
