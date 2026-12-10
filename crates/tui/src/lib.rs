@@ -7468,9 +7468,12 @@ fn doctor_route_report_for(config: &Config, surface: &DoctorLaunchSurface) -> se
     let target = doctor_api_target_for_surface(config, &surface.identity, &surface.model);
     let provider = identity.provider;
     let redacted_base_url = crate::doctor::structural_url_authority(&target.base_url);
-    let route_error = target
-        .context_window
-        .is_none()
+    // Keyed on the resolution enum, not the context-window `None` it
+    // currently coincides with: a future fallback population in the Err
+    // arm would otherwise silently stop firing this marker while the
+    // capability section's route_error (keyed on the route result) kept
+    // working — the two sections would disagree.
+    let route_error = (target.resolution != DoctorModelResolution::Resolved)
         .then_some("route_resolution_failed_details_omitted");
     let context_window = target.context_window.clone().unwrap_or_else(|| {
         json!({
@@ -7808,10 +7811,8 @@ struct DoctorApiTarget {
     /// The resolver's endpoint key for the resolved route (`Some` only when
     /// `resolution` is `Resolved`). The Responses-dialect answer —
     /// `strict: false` beside `tool_choice: "auto"` — is a wire fact keyed
-    /// on this, not on the URL. The Anthropic-forwarding answer keys on
-    /// provider typing instead (a `DeepseekAnthropic` route can never
-    /// resolve the Responses endpoint, so the two mechanisms never
-    /// disagree on a verdict).
+    /// on this, not on the URL: the static composition can still answer
+    /// Chat Completions while the resolved candidate dispatches Responses.
     endpoint_key: Option<String>,
     /// The dialect the resolved route's candidate dispatches (`Some` only
     /// when `resolution` is `Resolved`), from the same `candidate.protocol()`
