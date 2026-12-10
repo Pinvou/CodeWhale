@@ -7141,9 +7141,26 @@ fn model_completion_scenario_2() {
         let models = model_completion_names_for_provider(ApiProvider::Moonshot);
 
         assert_eq!(models.first().copied(), Some(DEFAULT_MOONSHOT_MODEL));
-        // `kimi-k3` is served by this provider's default (direct platform) route
-        // and must be offerable — a dogfood user on v0.9.1 could not find it.
-        assert!(models.contains(&MOONSHOT_KIMI_K3_MODEL), "{models:?}");
+        // The default id's own offerability is pinned by the first-entry assert
+        // above (the default resolves to `kimi-k3`, pinned literally in the
+        // routing test); every non-default sibling must stay offerable on its
+        // own — this roster is hand-maintained and the migration flip is
+        // exactly the edit that could silently drop a legacy id from it
+        // (round-16 review; mirrors the Zai block's per-sibling pins).
+        assert!(models.contains(&MOONSHOT_KIMI_K31_PRO_MODEL), "{models:?}");
+        assert!(
+            models.contains(&MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL),
+            "{models:?}"
+        );
+        assert!(models.contains(&MOONSHOT_KIMI_K2_6_MODEL), "{models:?}");
+        assert!(
+            models.contains(&MOONSHOT_KIMI_K2_7_CODE_MODEL),
+            "{models:?}"
+        );
+        assert!(
+            models.contains(&MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL),
+            "{models:?}"
+        );
         // The Kimi Code coding-plan ids belong to api.kimi.com/coding/v1, which
         // this base-URL-less list cannot express. Offering them here would
         // advertise a pairing `validate_kimi_code_api_model_id` rejects.
@@ -10593,7 +10610,7 @@ fn codewhale_provider_env_takes_precedence_over_deepseek_provider() -> Result<()
 /// model. This is the "I have a Moonshot Platform API key, not a
 /// Kimi Code plan key" path.
 #[test]
-fn moonshot_platform_defaults_to_kimi_k2_7_code() -> Result<()> {
+fn moonshot_platform_defaults_to_kimi_k3() -> Result<()> {
     let _lock = lock_test_env();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -10621,7 +10638,7 @@ api_key = "moonshot-platform-key"
     let config = Config::load(None, None)?;
     assert_eq!(config.api_provider(), ApiProvider::Moonshot);
     assert_eq!(config.deepseek_base_url(), DEFAULT_MOONSHOT_BASE_URL);
-    assert_eq!(config.default_model(), "kimi-k2.7-code");
+    assert_eq!(config.default_model(), "kimi-k3");
     assert_eq!(config.deepseek_api_key()?, "moonshot-platform-key");
     Ok(())
 }
@@ -11552,22 +11569,15 @@ fn provider_capability_scenario_3() {
     }
     // from provider_capability_moonshot_default_model_resolves_kimi_metadata
     {
-        // The built-in default stays kimi-k2.7-code (the kimi-k3 flip is
-        // the migration PR's change), with its own documented metadata;
-        // K3 keeps its 1M context explicitly.
         let cap = provider_capability(ApiProvider::Moonshot, DEFAULT_MOONSHOT_MODEL);
-        assert_eq!(cap.context_window, 262_144);
-        assert_eq!(cap.max_output, Some(32_768));
+        assert_eq!(cap.context_window, 1_048_576);
+        assert_eq!(cap.max_output, Some(131_072));
         assert!(cap.thinking_supported);
         assert!(!cap.cache_telemetry_supported);
         assert_eq!(
             cap.request_payload_mode,
             RequestPayloadMode::ChatCompletions
         );
-        let k3 = provider_capability(ApiProvider::Moonshot, "kimi-k3");
-        assert_eq!(k3.context_window, 1_048_576);
-        assert_eq!(k3.max_output, Some(131_072));
-        assert!(k3.thinking_supported);
     }
     // from provider_capability_minimax_anthropic_uses_messages_shape
     {
