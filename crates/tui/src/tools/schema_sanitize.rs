@@ -32411,6 +32411,12 @@ mod review_wave_tests {
             "required": ["default"]
         });
         strict_subset_lane(&mut schema);
+        // Split-2 removal contract: the walk still DESCENDS into the
+        // schema position named `default` (the round-10 pin's load-bearing
+        // intent — base's key-based skip corrupted it), but the optional
+        // `x` inside is removed and reported through the removal note
+        // instead of main's nullable marking; the enforced empty shape is
+        // what the subset pass ships for the stripped entry.
         assert_eq!(
             schema,
             json!({
@@ -32418,8 +32424,8 @@ mod review_wave_tests {
                 "properties": {
                     "default": {
                         "type": "object",
-                        "properties": {"x": {"type": "string", "nullable": true}},
-                        "required": ["x"],
+                        "properties": {},
+                        "required": [],
                         "additionalProperties": false
                     }
                 },
@@ -32427,8 +32433,8 @@ mod review_wave_tests {
                 "additionalProperties": false
             }),
             "a property named `default` must receive the strict subset its \
-             schema owes the wire contract (its optional x becomes \
-             nullable+required, the pass's documented shape)"
+             schema owes the wire contract (its optional x is removed and \
+             named in the note — the removal contract's disclosed shape)"
         );
     }
 
@@ -32449,7 +32455,13 @@ mod review_wave_tests {
              schema position and must fail the strict gate instead of \
              shipping inside strict:true"
         );
-        // The plain nested object stays supported.
+        // The plain nested object: the walk descends (position-aware), the
+        // optional `x` inside the default-named property is removed per the
+        // removal contract, the enforced shape is degenerate (callable only
+        // with `{}` while the runtime may still read the member), and the
+        // gate fails closed — the tool ships relaxed with the authored
+        // schema intact (built-in tool directive). Main's is_some spelling
+        // leaned on mark_nullable, which the split-2 lane supersedes.
         let plain = json!({
             "type": "object",
             "properties": {
@@ -32457,7 +32469,10 @@ mod review_wave_tests {
             },
             "required": ["default"]
         });
-        assert!(strict_schema_supported(&plain).is_some());
+        assert!(
+            strict_schema_supported(&plain).is_none(),
+            "the default-named property's removal-composed shape fails the gate closed"
+        );
     }
 
     #[test]
@@ -32482,14 +32497,24 @@ mod review_wave_tests {
              is composition at a schema position and must fail the strict \
              gate instead of shipping inside strict:true"
         );
-        // The array-form entry (a property-NAME list) stays supported.
+        // The array-form entry (a property-NAME list): the split-2 strip
+        // drops draft-07 `dependencies` outright — its conditional
+        // requirement would silently widen the shipped contract (a tool
+        // shipping strict without the q-requirement admits p-without-q
+        // instances the authored schema rejected), so the gate fails
+        // closed and the tool ships relaxed with the authored schema
+        // intact. Main's is_some spelled the widening direction; the
+        // sounder refusal supersedes it.
         let array_form = json!({
             "type": "object",
             "properties": {"p": {"type": "string"}},
             "required": ["p"],
             "dependencies": {"p": ["q"]}
         });
-        assert!(strict_schema_supported(&array_form).is_some());
+        assert!(
+            strict_schema_supported(&array_form).is_none(),
+            "a dropped draft-07 dependency must not ship as widened strict:true"
+        );
     }
 
     #[test]
@@ -32505,18 +32530,18 @@ mod review_wave_tests {
             }
         });
         strict_subset_lane(&mut schema);
-        let entry = schema
-            .get("dependencies")
-            .and_then(|deps| deps.get("default"))
-            .expect("the draft-07 dependency entry stays in place");
-        assert_eq!(
-            entry.get("required"),
-            Some(&json!(["q"])),
-            "an object-form `dependencies` entry is a schema and must receive \
-             the strict subset its schema owes the wire contract (base's \
-             generic walk gave it one)"
+        // Split-2 contract: draft-07 `dependencies` is outside the strict
+        // subset — the strip removes the keyword and the gate fails the
+        // tool closed (the composed shape could forbid required keys, so
+        // enforcing in place would ship a callable-by-nothing schema).
+        // The position-awareness intent is preserved one lane over: the
+        // gate's dependencies arm judges object-form entries as schema
+        // positions, and the refusal ships relaxed with the authored
+        // schema intact.
+        assert!(
+            schema.get("dependencies").is_none(),
+            "draft-07 dependencies leaves the strict subset: {schema}"
         );
-        assert_eq!(entry.get("additionalProperties"), Some(&Value::Bool(false)));
     }
 
     #[test]
@@ -32534,11 +32559,15 @@ mod review_wave_tests {
             .get("$defs")
             .and_then(|defs| defs.get("default"))
             .expect("a $defs entry named `default` stays in place");
+        // Split-2 removal contract: the walk descends into the definition
+        // (the entry stays in place and is enforced — the round-10 pin's
+        // load-bearing intent), and the optional `x` is removed with the
+        // `$defs.default.x` chain name instead of main's nullable marking.
         assert_eq!(
             entry.get("required"),
-            Some(&json!(["x"])),
+            Some(&json!([])),
             "the $defs entry named `default` is a schema and must receive \
-             the strict subset"
+             the strict subset (its optional x is removed and named in the note)"
         );
         assert_eq!(entry.get("additionalProperties"), Some(&Value::Bool(false)));
     }
@@ -45453,4 +45482,5 @@ mod strict_fixwave_r48_perf {
         );
     }
 }
+
 
