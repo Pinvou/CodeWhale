@@ -75,11 +75,17 @@
 //!   case-insensitive — comparison is case-folded, so `~/.SSH/ID_RSA` is denied.
 //!   On Linux comparison is exact, matching the filesystem's own semantics.
 //! - **Boundaries are component-wise.** `~/.awsome/notes.md` is not under
-//!   `~/.aws`; a plain string `starts_with` would have said it was.
+//!   `~/.aws`; a plain string `starts_with` would have said it was. Containment
+//!   uses the shared exec-policy parser: an invalid deny comparison refuses the
+//!   read — as its own refusal, not blamed on whichever rule happened to be
+//!   consulted first — while an invalid exemption comparison does not subtract
+//!   a rule.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
+
+use codewhale_execpolicy::sensitive_paths::{ParsedPath, parse_containment_path};
 
 /// Why a read was refused, so callers can render one clear message.
 ///
@@ -110,6 +116,19 @@ impl ReadDenial {
         } else {
             ""
         };
+        if matches!(self.rule, DenyRule::Unverifiable) {
+            // The comparison could not be made at all. No configured rule
+            // matched, so the exempt advice below would send the user to
+            // relax a rule that never fired; the honest answer is to re-spell
+            // the path in its ordinary form.
+            return format!(
+                "{tool} refused to read {}{via}: the path spelling is ambiguous or \
+                 unsupported on this platform, and the sandbox read deny-list \
+                 treats a comparison it cannot represent as a denial rather \
+                 than guess. Read the path in its ordinary absolute form.",
+                self.requested.display(),
+            );
+        }
         format!(
             "{tool} refused to read {}{via}: the sandbox read deny-list blocks {}. \
              This path is treated as a credential store. If it is genuinely needed, \
@@ -131,8 +150,29 @@ pub enum DenyRule {
         /// `path` with symlinks resolved, kept only when it differs. A read is
         /// matched against both spellings: the literal one catches
         /// `/etc/sudoers` as written, this one catches `/private/etc/sudoers`
-        /// — the same file, reached by the name the OS actually uses.
+        /// — the same file, reached by the name the OS actually uses. Kept
+        /// only when the comparison can represent it (see `parsed_resolved`).
         resolved: Option<PathBuf>,
+        /// The parsed literal spelling, cached at build time. `check` compares
+        /// parsed forms instead of re-parsing both sides of every
+        /// (candidate × rule × spelling) pair — with the default rule set that
+        /// loop re-parsed paths ~90 times per read. The parse is pure, so a
+        /// spelling that parses here parses identically later. Boxed to keep
+        /// `ReadDenial` (which embeds a rule) under clippy's
+        /// `result_large_err` threshold; the Box is allocated once at build
+        /// and comparisons stay allocation-free. `None` is a belt for callers
+        /// that skipped config-time validation and keeps the fail-closed
+        /// direction: an unrepresentable rule denies whatever it is consulted
+        /// against.
+        parsed: Option<Box<ParsedPath>>,
+        /// The parsed `resolved` spelling, when kept. Dropped — instead of
+        /// installed unrepresentable — when the filesystem changed between
+        /// config-time validation and this build such that canonicalization
+        /// now yields a spelling the comparison cannot represent (e.g. a
+        /// volume remounted without a drive letter): a dropped spelling only
+        /// narrows this one rule, while an installed one would fail closed
+        /// into a process-wide deny.
+        parsed_resolved: Option<Box<ParsedPath>>,
         /// Human label, e.g. "SSH keys (~/.ssh)".
         label: &'static str,
     },
@@ -142,30 +182,56 @@ pub enum DenyRule {
         /// Human label.
         label: &'static str,
     },
+    /// The requested path could not be compared at all — its spelling is
+    /// ambiguous or unsupported on this platform (a Windows device namespace,
+    /// a drive-relative form). No configured rule matched; the read is
+    /// refused because an unrepresentable comparison must not be read as a
+    /// safe non-match. Carries no label: it is no rule's doing.
+    Unverifiable,
 }
 
 impl DenyRule {
     /// A subtree rule that also remembers where its path really leads.
     fn subtree(path: PathBuf, label: &'static str) -> Self {
+        let parsed = parse_containment_path(&path).ok().map(Box::new);
         let resolved = canonicalize_best_effort(&path);
+        let resolved =
+            (resolved != path && parse_containment_path(&resolved).is_ok()).then_some(resolved);
+        let parsed_resolved = resolved
+            .as_ref()
+            .and_then(|r| parse_containment_path(r).ok().map(Box::new));
         DenyRule::Subtree {
-            resolved: (resolved != path).then_some(resolved),
+            resolved,
+            parsed,
+            parsed_resolved,
             path,
             label,
         }
     }
 
     /// True when this rule, under either spelling, lies at or below one of
-    /// `roots`. Exemptions subtract whole rules, so both spellings count.
+    /// `roots`. Exemptions subtract whole rules, so both spellings count; an
+    /// exemption the comparison cannot represent subtracts nothing (the deny
+    /// stays armed — fail closed).
     fn is_within_any(&self, roots: &[PathBuf]) -> bool {
-        let DenyRule::Subtree { path, resolved, .. } = self else {
+        let DenyRule::Subtree {
+            parsed,
+            parsed_resolved,
+            ..
+        } = self
+        else {
             return false;
         };
         roots.iter().any(|root| {
-            path_is_within(path, root)
-                || resolved
+            let Ok(root_parsed) = parse_containment_path(root) else {
+                return false;
+            };
+            parsed
+                .as_deref()
+                .is_some_and(|rule| root_parsed.contains(rule))
+                || parsed_resolved
                     .as_deref()
-                    .is_some_and(|real| path_is_within(real, root))
+                    .is_some_and(|real| root_parsed.contains(real))
         })
     }
 
@@ -174,6 +240,9 @@ impl DenyRule {
         match self {
             DenyRule::Subtree { label, .. } => (*label).to_string(),
             DenyRule::FileName { label } => (*label).to_string(),
+            DenyRule::Unverifiable => {
+                "an ambiguous path spelling the sandbox cannot compare".to_string()
+            }
         }
     }
 }
@@ -242,14 +311,12 @@ impl ReadDenylist {
         // User-listed denies are appended last and are NOT filtered by the
         // exempt list: deny wins over allow, without exception.
         for raw in extra {
-            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
-            if path.as_os_str().is_empty() {
-                continue;
+            if let Some(path) = configured_deny_root(raw) {
+                subtrees.push(DenyRule::subtree(
+                    path,
+                    "a path in `sandbox_denied_read_paths`",
+                ));
             }
-            subtrees.push(DenyRule::subtree(
-                path,
-                "a path in `sandbox_denied_read_paths`",
-            ));
         }
 
         Self {
@@ -276,7 +343,7 @@ impl ReadDenylist {
             .iter()
             .filter_map(|rule| match rule {
                 DenyRule::Subtree { path, .. } => Some(path.clone()),
-                DenyRule::FileName { .. } => None,
+                DenyRule::FileName { .. } | DenyRule::Unverifiable => None,
             })
             .collect()
     }
@@ -294,8 +361,15 @@ impl ReadDenylist {
         let literal = absolutize(requested);
         let resolved = canonicalize_best_effort(requested);
         let via_symlink = resolved != literal;
+        // Parse each candidate once; the rules' parsed forms are cached at
+        // build time, so the loop below compares parsed components instead of
+        // re-parsing both sides of every (candidate × rule × spelling) pair.
+        let literal_parsed = parse_containment_path(&literal).ok();
+        let resolved_parsed = parse_containment_path(&resolved).ok();
 
-        for candidate in [&literal, &resolved] {
+        for (candidate, candidate_parsed) in
+            [(&literal, &literal_parsed), (&resolved, &resolved_parsed)]
+        {
             if self.deny_env_files && is_env_file(candidate) {
                 return Err(ReadDenial {
                     requested: requested.to_path_buf(),
@@ -307,23 +381,42 @@ impl ReadDenylist {
             }
             for rule in &self.subtrees {
                 let DenyRule::Subtree {
-                    path,
-                    resolved: rule_resolved,
+                    parsed: rule_parsed,
+                    parsed_resolved,
                     ..
                 } = rule
                 else {
                     continue;
                 };
-                let hit = path_is_within(candidate, path)
-                    || rule_resolved
-                        .as_deref()
-                        .is_some_and(|real| path_is_within(candidate, real));
-                if hit {
-                    return Err(ReadDenial {
-                        requested: requested.to_path_buf(),
-                        rule: rule.clone(),
-                        via_symlink: via_symlink && candidate == &resolved,
-                    });
+                let hit = match (candidate_parsed.as_ref(), rule_parsed.as_deref()) {
+                    (Some(candidate), Some(rule)) => Some(
+                        rule.contains(candidate)
+                            || parsed_resolved
+                                .as_deref()
+                                .is_some_and(|real| real.contains(candidate)),
+                    ),
+                    // Fail closed, as before: a candidate or rule spelling the
+                    // comparison cannot represent counts as a hit, never as a
+                    // safe non-match. But the failure is not this rule's doing,
+                    // so the denial does not blame it.
+                    _ => None,
+                };
+                match hit {
+                    Some(true) => {
+                        return Err(ReadDenial {
+                            requested: requested.to_path_buf(),
+                            rule: rule.clone(),
+                            via_symlink: via_symlink && candidate == &resolved,
+                        });
+                    }
+                    Some(false) => {}
+                    None => {
+                        return Err(ReadDenial {
+                            requested: requested.to_path_buf(),
+                            rule: DenyRule::Unverifiable,
+                            via_symlink: via_symlink && candidate == &resolved,
+                        });
+                    }
                 }
             }
         }
@@ -535,8 +628,17 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
     out
 }
 
+// One function per target instead of cfg-gated `extend`/`push` arms: with the
+// arms compiled out, a shared `let mut` binding ends up mutated nowhere and
+// `unused_mut` (denied workspace-wide) breaks the build — on Windows for the
+// whole list, and on Linux for a macOS-only push. The lists themselves are
+// per-host on purpose: on Windows the POSIX spellings below are
+// current-drive-rooted, which the shared containment comparison rejects — and
+// a rejected comparison fails closed, so one such rule would deny every read
+// process-wide.
+#[cfg(target_os = "macos")]
 fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
-    let mut out: Vec<(PathBuf, &'static str)> = vec![
+    vec![
         (
             PathBuf::from("/etc/shadow"),
             "system password hashes (/etc/shadow)",
@@ -546,14 +648,31 @@ fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
             "sudoers policy (/etc/sudoers)",
         ),
         (PathBuf::from("/etc/ssh"), "system SSH host keys (/etc/ssh)"),
-    ];
-    if cfg!(target_os = "macos") {
-        out.push((
+        (
             PathBuf::from("/Library/Keychains"),
             "system keychain (/Library/Keychains)",
-        ));
-    }
-    out
+        ),
+    ]
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    vec![
+        (
+            PathBuf::from("/etc/shadow"),
+            "system password hashes (/etc/shadow)",
+        ),
+        (
+            PathBuf::from("/etc/sudoers"),
+            "sudoers policy (/etc/sudoers)",
+        ),
+        (PathBuf::from("/etc/ssh"), "system SSH host keys (/etc/ssh)"),
+    ]
+}
+
+#[cfg(windows)]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -685,33 +804,85 @@ fn fold_case_str(text: &str) -> String {
     }
 }
 
-fn fold_component(component: &std::ffi::OsStr) -> OsString {
-    match component.to_str() {
-        Some(text) => OsString::from(fold_case_str(text)),
-        None => component.to_os_string(),
-    }
+/// Validate user-configured deny roots before the policy installs
+/// (review 6254878069). A configured root the path comparison cannot
+/// represent — a Windows device-namespace path such as
+/// `\\?\Volume{…}\secret` or `\\.\PhysicalDrive0` — parses no further than
+/// the comparison layer, and `check`'s fail-closed comparison turns every
+/// such error into a matching denial: one unsupported entry would refuse
+/// otherwise-permitted reads and omit unrelated search results for the whole
+/// process. Reject the entry at configuration time instead, and spell the
+/// offending value in the error. The same comparison stays fail-closed for a
+/// *requested* path the runtime encounters — candidates are the model's input
+/// and ambiguity there must not widen access; the configured list is the
+/// operator's input and gets a loud refusal instead.
+///
+/// The transform mirrors [`ReadDenylist::build`]'s extra-list loop exactly
+/// (`~` expansion, lexical normalization, empty entries skipped), so what
+/// this validates is exactly what would be installed.
+/// The literal spelling a configured deny-root entry installs as: `~`
+/// expanded, lexically normalized, empty entries skipped. `build`'s extra
+/// loop and [`validate_configured_deny_roots`] both consume this, so what
+/// gets validated is by construction what gets installed — the two loops
+/// used to hold that in sync by doc-comment contract alone.
+fn configured_deny_root(raw: &Path) -> Option<PathBuf> {
+    let path = normalize_lexically(&expand_home_prefix(raw.to_path_buf()));
+    (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// True when `candidate` is `root` itself or lives beneath it.
-///
-/// Compared component by component, not by string prefix: `~/.awsome` must not
-/// match the `~/.aws` rule, and `starts_with` on the raw strings says it does.
-/// (`Path::starts_with` is already component-wise; the case folding is what
-/// forces the manual walk.)
-fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    let mut root_components = root.components().map(|c| fold_component(c.as_os_str()));
-    let mut candidate_components = candidate
-        .components()
-        .map(|c| fold_component(c.as_os_str()));
+/// Both spellings an installed rule (or exemption) will be compared as: the
+/// literal install form and the best-effort resolved form, kept only when it
+/// differs — the same condition [`DenyRule::subtree`] uses.
+fn install_spellings(installed: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![installed.to_path_buf()];
+    let resolved = canonicalize_best_effort(installed);
+    if resolved != installed {
+        spellings.push(resolved);
+    }
+    spellings
+}
 
-    loop {
-        match (root_components.next(), candidate_components.next()) {
-            (None, _) => return true,
-            (Some(_), None) => return false,
-            (Some(r), Some(c)) if r == c => {}
-            (Some(_), Some(_)) => return false,
+fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(), String> {
+    if parse_containment_path(spelling).is_err() {
+        return Err(format!(
+            "path cannot be used as a {kind} (unsupported or ambiguous form): {}",
+            spelling.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<(), String> {
+    for raw in extra {
+        let Some(path) = configured_deny_root(raw) else {
+            continue;
+        };
+        // A spelling is representable exactly when the containment parse
+        // succeeds, and the parse needs no candidate to exist on disk.
+        for spelling in install_spellings(&path) {
+            require_representable(&spelling, "deny root")?;
         }
     }
+    Ok(())
+}
+
+/// Validate user-configured exempt entries before the policy installs. The
+/// deny list gets the loud error because an unrepresentable root denies
+/// everything; an unrepresentable *exemption* is quieter — it silently fails
+/// to subtract its rule, so a user exemption can quietly do nothing while
+/// every read it meant to allow stays denied. Same posture, same transform
+/// as [`ReadDenylist::build`]'s exempt loop (`~` expansion, lexical
+/// normalization — that loop has no empty-skip, and an empty entry
+/// normalizes to the current directory, which is representable), so the
+/// operator hears about it at configuration time instead.
+pub fn validate_configured_denylist_exempt(exempt: &[PathBuf]) -> std::result::Result<(), String> {
+    for raw in exempt {
+        let path = normalize_lexically(&expand_home_prefix(raw.clone()));
+        for spelling in install_spellings(&path) {
+            require_representable(&spelling, "exempt entry")?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -731,6 +902,158 @@ mod tests {
         CWD_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn invalid_containment_fails_closed_without_applying_an_exemption() {
+        let unsupported = Path::new(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret");
+        // The comparison cannot represent this spelling on any host: the
+        // string routes to the Windows parser everywhere, and a device
+        // namespace parses no further than the comparison layer.
+        assert!(parse_containment_path(unsupported).is_err());
+
+        let rule = DenyRule::Subtree {
+            path: PathBuf::from(r"C:\credential-store"),
+            resolved: None,
+            parsed: None,
+            parsed_resolved: None,
+            label: "test credential store",
+        };
+        assert!(!rule.is_within_any(&[unsupported.to_path_buf()]));
+    }
+
+    // The end-to-end face of the fail-closed comparison above: a requested
+    // path the comparison cannot represent is denied through check() itself,
+    // and the denial is honest about the cause instead of blaming whichever
+    // rule was consulted first. Windows-only by reachability: the spelling is
+    // verbatim-absolute only where the platform sees it as absolute — on a
+    // POSIX host it cwd-joins into a representable relative path (see the
+    // unix counterpart of the configured-root pin). The fork's PR CI is
+    // Linux-only today, so this pin currently executes only where a Windows
+    // test job runs; the portable parser-level arm lives in
+    // `invalid_containment_fails_closed_without_applying_an_exemption`.
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_requested_path_is_denied_without_blaming_a_rule() {
+        let list = ReadDenylist::build(true, &[], &[]);
+        let denial = list
+            .check(Path::new(
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+            ))
+            .expect_err("an unrepresentable requested path must fail closed");
+        assert!(
+            matches!(denial.rule, DenyRule::Unverifiable),
+            "the denial must not blame an unrelated rule: {:?}",
+            denial.rule
+        );
+        let message = denial.message("read_file");
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(
+            !message.contains("SSH keys"),
+            "no default rule may be named for a comparison error: {message}"
+        );
+    }
+
+    // The install-time counterpart of the fail-closed comparison above: on
+    // Windows, a configured root the comparison cannot represent must be
+    // refused at configuration time with the offending value named, because
+    // once installed every ordinary read's comparison would err into a
+    // matching denial (review 6254878069). The hazard is Windows-native: the
+    // spelling stays verbatim only where the platform sees it as absolute.
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_configured_deny_roots_are_rejected_with_the_value_named() {
+        for unsupported in [
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+            r"\\.\PhysicalDrive0",
+        ] {
+            let error = validate_configured_deny_roots(&[PathBuf::from(unsupported)])
+                .expect_err("an unrepresentable deny root must be rejected");
+            assert!(
+                error.contains("deny root"),
+                "the error must name the field: {error}"
+            );
+            assert!(
+                error.contains("Volume{12345678") || error.contains("PhysicalDrive0"),
+                "the error must name the offending value: {error}"
+            );
+        }
+        // A mixed list fails as a whole, naming the bad entry rather than a
+        // sibling.
+        let error = validate_configured_deny_roots(&[
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from(r"\\?\Volume{abcdefgh-1234-1234-1234-123456789abc}\secret"),
+        ])
+        .expect_err("the bad entry must reject the list");
+        assert!(
+            error.contains(r"\\?\Volume{abcdefgh"),
+            "the error must name the bad entry: {error}"
+        );
+        assert!(!error.contains("/etc/ssh"), "the good sibling is not named");
+    }
+
+    // The same Windows-namespace spellings on a Unix host normalize into a
+    // literal-named relative path (Unix sees none of those separators as
+    // absolute markers), which installs as a harmless single-component rule.
+    // Validation validates what installs, so it passes here — pinned so the
+    // probe can never grow a host-blind rejection that would brick Unix
+    // configs carrying such a value.
+    #[cfg(unix)]
+    #[test]
+    fn windows_namespace_spellings_install_as_representable_forms_on_unix() {
+        validate_configured_deny_roots(&[PathBuf::from(
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+        )])
+        .expect("on Unix the normalized install form is representable");
+    }
+
+    #[test]
+    fn representable_configured_deny_roots_pass_validation() {
+        let roots = vec![
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("~/sensitive-notes"),
+            PathBuf::from("some/relative/path"),
+            PathBuf::from(r"C:\credential-store"),
+            PathBuf::from(""), // empty entries are skipped at install time
+        ];
+        validate_configured_deny_roots(&roots).expect("every representable root must pass");
+    }
+
+    // The exempt list validates the same transform, so an entry the
+    // comparison cannot represent fails configuration instead of silently
+    // doing nothing. Portable positive arm here; the Windows-native negative
+    // mirrors the deny-root rejection test above.
+    #[test]
+    fn representable_configured_exempt_entries_pass_validation() {
+        let exempt = vec![
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("~/notes"),
+            PathBuf::from("some/relative/path"),
+            PathBuf::from(r"C:\credential-store"),
+            // Unlike the deny list, the exempt loop has no empty-skip: an
+            // empty entry normalizes to the current directory, which is
+            // representable — mirrored from build, not invented here.
+            PathBuf::from(""),
+        ];
+        validate_configured_denylist_exempt(&exempt)
+            .expect("every representable exempt entry must pass");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_configured_exempt_entries_are_rejected_with_the_value_named() {
+        let error = validate_configured_denylist_exempt(&[PathBuf::from(
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+        )])
+        .expect_err("an unrepresentable exempt entry must be rejected");
+        assert!(
+            error.contains("exempt entry"),
+            "the error must name the kind: {error}"
+        );
+        assert!(
+            error.contains("Volume{12345678"),
+            "the error must name the offending value: {error}"
+        );
     }
 
     #[test]
@@ -1038,6 +1361,22 @@ mod tests {
                 "{ordinary} must stay readable — a coding agent has to read the source tree"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_defaults_do_not_deny_unrelated_drive_paths() {
+        let list = ReadDenylist::build(true, &[], &[]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for ordinary in ["main.rs", "Cargo.toml", "README.md"] {
+            let path = tmp.path().join(ordinary);
+            assert!(
+                list.check(&path).is_ok(),
+                "Windows defaults must not deny every ordinary path: {}",
+                path.display()
+            );
+        }
+        assert!(machine_wide_denied_subtrees().is_empty());
     }
 
     #[test]
