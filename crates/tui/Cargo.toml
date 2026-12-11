@@ -122,7 +122,9 @@ codewhale-build-support = { path = "../build-support", version = "0.9.12" }
 
 [dev-dependencies]
 # Generate ephemeral loopback TLS fixtures without checking private keys into Git.
-rcgen = "0.14"
+# aws_lc_rs provider: keeps rcgen off the ring crate entirely, matching the
+# workspace rustls provider switch.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio = { workspace = true, features = ["test-util"] }
 cucumber = "0.23.0"
 jsonschema.workspace = true

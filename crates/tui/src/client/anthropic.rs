@@ -1173,7 +1173,7 @@ mod tests {
     }
 
     fn anthropic_test_client(base_url: Option<&str>) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             provider: Some("anthropic".to_string()),
             providers: Some(crate::config::ProvidersConfig {
@@ -1194,7 +1194,7 @@ mod tests {
     }
 
     fn minimax_test_client_for(base_url: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             provider: Some("minimax-anthropic".to_string()),
             providers: Some(crate::config::ProvidersConfig {
@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     fn deepseek_test_client(base_url: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             provider: Some("deepseek-anthropic".to_string()),
             providers: Some(crate::config::ProvidersConfig {
@@ -1228,7 +1228,7 @@ mod tests {
     }
 
     fn modelstudio_test_client(base_url: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             provider: Some("modelstudio-token-plan-anthropic".to_string()),
             providers: Some(crate::config::ProvidersConfig {
@@ -1247,7 +1247,7 @@ mod tests {
     }
 
     fn openmodel_test_client() -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             provider: Some("openmodel".to_string()),
             providers: Some(crate::config::ProvidersConfig {
@@ -1960,7 +1960,7 @@ mod tests {
     }
 
     fn custom_wire_test_client(name: &str, base_url: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut providers = crate::config::ProvidersConfig::default();
         providers.custom.insert(
             name.to_string(),

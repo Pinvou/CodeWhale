@@ -2163,7 +2163,7 @@ fn reserve_runtime_port() -> Result<u16> {
 }
 
 fn install_rustls_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn extract_runtime_thread_id(record: &Value) -> Result<&str> {
@@ -2837,7 +2837,7 @@ async fn persist_config(state: &AppState, config: codewhale_config::ConfigToml) 
 pub(crate) fn install_test_crypto_provider() {
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 

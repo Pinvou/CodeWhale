@@ -6,7 +6,7 @@
 /// Install the rustls `ring` crypto provider if no provider is installed yet.
 /// Idempotent; a second call is a no-op.
 pub fn ensure_rustls_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// A ready platform HTTP client (provider installed, platform verifier).
