@@ -189,7 +189,7 @@ fn extract_html(url: &str, html: &str) -> Result<ExtractedDocument, ToolError> {
     let original_title = html_title(html);
 
     // Readability-based extraction was removed to consolidate the HTML
-    // pipeline onto a single stack (htmd 0.5 + html5ever 0.38). The
+    // pipeline onto a single stack (htmd 0.7 + html5ever 0.40). The
     // previous dual-stack (readability 0.3 / html5ever 0.26 + htmd / 0.38)
     // compiled two incompatible html5ever/markup5ever trees. The fallback
     // main-content regex retains the meaningful-content signal used by the
