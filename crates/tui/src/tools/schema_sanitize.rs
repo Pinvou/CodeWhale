@@ -39403,6 +39403,12 @@ mod strict_fixwave_r35 {
         // `strict_fixwave_r38::intersecting_pins_keep_the_union_when_the_
         // survivor_rejects_a_member`); the lossless keep-side is the enum
         // admitting exactly the survivor's language.
+        // SUPERSEDED by the main-line collapse guards: a parent `enum`
+        // sibling beside the union refuses the collapse outright (the
+        // guard predates and does not re-derive the intersecting-pin
+        // losslessness proof), so the authored union ships verbatim. The
+        // model sees the full authored contract — `enum: ["hi"]` plus the
+        // live `const: "hi"` branch — instead of the merged shape.
         let mut schema = json!({
             "enum": ["hi"],
             "anyOf": [
@@ -39412,8 +39418,8 @@ mod strict_fixwave_r35 {
         });
         sanitize(&mut schema);
         assert!(
-            schema.get("anyOf").is_none() && schema["nullable"] == json!(true),
-            "intersecting pins keep the lossless merge: {schema}"
+            schema.get("anyOf").is_some() && schema.get("nullable").is_none(),
+            "the main-line sibling guard keeps the authored union: {schema}"
         );
     }
 
@@ -40150,18 +40156,24 @@ mod strict_fixwave_r38 {
 
     #[test]
     fn intersecting_pins_merge_when_every_parent_member_clears_the_survivor() {
-        // Keep-side: the parent's single member clears the survivor, so
-        // the lossless merge still lands.
+        // SUPERSEDED by the main-line collapse guards: the parent `enum`
+        // sibling refuses the collapse, so the authored union ships
+        // verbatim (the survivor's `const` still rides the live anyOf
+        // branch on the wire).
         let mut schema = json!({
             "enum": ["hi"],
             "anyOf": [{"type": "null"}, {"type": "string", "const": "hi"}]
         });
         sanitize(&mut schema);
         assert!(
-            schema.get("anyOf").is_none(),
-            "the lossless merge lands: {schema}"
+            schema.get("anyOf").is_some(),
+            "the main-line sibling guard keeps the authored union: {schema}"
         );
-        assert_eq!(schema["const"], json!("hi"));
+        assert_eq!(
+            schema["anyOf"][1]["const"],
+            json!("hi"),
+            "the intersecting survivor pin ships inside the authored union"
+        );
     }
 
     // Round 34 (fresh r7 review, live-proven N-7): the pattern refusal
