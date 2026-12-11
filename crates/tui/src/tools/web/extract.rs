@@ -230,30 +230,28 @@ fn html_to_markdown_with_base_url(
     htmd::HtmlToMarkdown::builder()
         .add_handler(
             vec!["a"],
-            move |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element<'_>| {
-                let href = element.attrs.iter().find_map(|attr| {
-                    (attr.name.local.as_ref() == "href").then(|| attr.value.to_string())
-                });
+            move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
+                let href = element.node.attr("href").map(|value| value.to_string());
                 let Some(destination) = href
                     .as_deref()
                     .and_then(|href| resolve_relative_http_href(&base_url, href))
                 else {
                     return handlers.fallback(element);
                 };
-                let content = handlers.walk_children(element.node).content;
+                let content = handlers
+                    .walk_children(element.node, element.context)
+                    .content;
                 let trailing = &content[content.trim_end().len()..];
                 let destination = destination.replace('(', "\\(").replace(')', "\\)");
                 let title = element
-                    .attrs
-                    .iter()
-                    .find_map(|attr| {
-                        (attr.name.local.as_ref() == "title").then(|| {
-                            attr.value
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .replace('"', "\\\"")
-                        })
+                    .node
+                    .attr("title")
+                    .map(|title| {
+                        title
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .replace('"', "\\\"")
                     })
                     .map_or_else(String::new, |title| format!(" \"{title}\""));
                 Some(format!("[{}]({destination}{title}){trailing}", content.trim()).into())
