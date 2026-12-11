@@ -1222,6 +1222,7 @@ pub struct Engine {
     /// transient `ToolContext` (#4475).
     file_read_tracker: SharedFileReadTracker,
     mcp_pool: Option<Arc<AsyncMutex<McpPool>>>,
+    mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
     /// Last connection diagnosis for each configured MCP server.
     ///
     /// Failed transports are intentionally absent from `McpPool::connections`,
@@ -1239,6 +1240,7 @@ pub struct Engine {
     /// cleanup is conditional on this exact value so an older pass can never
     /// clear a newer receiver.
     mcp_boot_generation: Option<u64>,
+    mcp_boot_pool: Option<(std::sync::Weak<AsyncMutex<McpPool>>, u64)>,
     /// Monotonic generation for engine-authored MCP session snapshots. Boot
     /// task updates retain their spawn generation so later passes can reject
     /// only genuinely stale work.
@@ -2528,11 +2530,13 @@ impl Engine {
             shell_manager,
             file_read_tracker,
             mcp_pool: None,
+            mcp_tool_policy: None,
             mcp_connection_errors: HashMap::new(),
             mcp_boot_in_flight: false,
             mcp_boot_rx: None,
             mcp_boot_done: None,
             mcp_boot_generation: None,
+            mcp_boot_pool: None,
             mcp_event_generation: 0,
             mcp_boot_briefing_generation: None,
             mcp_boot_briefing_servers: Vec::new(),
@@ -7747,6 +7751,9 @@ impl Engine {
         if let Some(decider) = self.config.network_policy.as_ref() {
             pool = pool.with_network_policy(decider.clone());
         }
+        if let Some(policy) = &self.mcp_tool_policy {
+            pool = pool.with_tool_policy(policy.clone());
+        }
         // The self-serve login tool honors the same pre-registered redirect
         // overrides `/mcp login` uses, or providers with pinned callback
         // URIs reject its ephemeral loopback.
@@ -7868,6 +7875,7 @@ impl Engine {
             return false;
         }
         self.mcp_boot_generation = None;
+        self.mcp_boot_pool = None;
         self.mcp_boot_in_flight = false;
         self.mcp_boot_rx = None;
         self.mcp_boot_done = None;
@@ -7887,6 +7895,7 @@ impl Engine {
     /// new history never saw.
     fn invalidate_mcp_boot_for_workspace_change(&mut self) {
         self.mcp_boot_generation = None;
+        self.mcp_boot_pool = None;
         self.mcp_boot_in_flight = false;
         self.mcp_boot_rx = None;
         self.mcp_boot_done = None;
@@ -7912,9 +7921,9 @@ impl Engine {
     /// append-only history growth, so the KV-cache prefix only extends. Every
     /// boot-finish seam that calls this runs while the engine is idle, so the
     /// briefing is never appended mid-tool-loop.
-    async fn maybe_inject_mcp_boot_briefing(&mut self, generation: u64) {
+    fn record_mcp_boot_briefing(&mut self, generation: u64) -> bool {
         if self.api_config.runtime_chat_isolated || self.mcp_connection_errors.is_empty() {
-            return;
+            return false;
         }
         if self.mcp_boot_briefing_generation == Some(generation) {
             // This boot pass already briefed. Skip only while the briefing
@@ -7922,7 +7931,7 @@ impl Engine {
             // from history mid-boot, or narrowed by later recoveries) must
             // be re-announced so the delta is not silently unbriefed.
             if self.briefing_covers_current_failures(&self.mcp_boot_briefing_servers) {
-                return;
+                return false;
             }
         }
         self.mcp_boot_briefing_generation = Some(generation);
@@ -7930,10 +7939,17 @@ impl Engine {
             self.mcp_connection_errors.clone().into_iter().collect();
         failures.sort_by(|left, right| left.0.cmp(&right.0));
         self.mcp_boot_briefing_servers = failures.iter().map(|(name, _)| name.clone()).collect();
-        self.add_session_message(crate::runtime_handoff::mcp_boot_failure_briefing_message(
-            &failures,
-        ))
-        .await;
+        self.session
+            .add_message(crate::runtime_handoff::mcp_boot_failure_briefing_message(
+                &failures,
+            ));
+        true
+    }
+
+    async fn maybe_inject_mcp_boot_briefing(&mut self, generation: u64) {
+        if self.record_mcp_boot_briefing(generation) {
+            self.emit_session_updated().await;
+        }
     }
 
     /// Append the corrective notice for briefed servers that reconnected, so a
@@ -8065,50 +8081,90 @@ impl Engine {
         });
     }
 
+    fn mcp_boot_uses_current_config(&self, locked_pool: Option<&McpPool>) -> bool {
+        let Some((boot_pool, revision)) = &self.mcp_boot_pool else {
+            return true;
+        };
+        let Some(pool) = &self.mcp_pool else {
+            return false;
+        };
+        std::ptr::eq(boot_pool.as_ptr(), Arc::as_ptr(pool))
+            && locked_pool.is_some_and(|locked| locked.connection_revision() == *revision)
+    }
+
     async fn apply_mcp_boot_update(&mut self, update: McpBootUpdate) {
-        match update {
+        self.consume_mcp_boot_update(update, true).await;
+    }
+
+    async fn consume_mcp_boot_update(&mut self, update: McpBootUpdate, notify: bool) {
+        let (generation, authority_errors, connection_errors, connecting) = match update {
             McpBootUpdate::Progress {
                 generation,
                 authority_errors,
                 connection_errors,
                 connecting,
-            } => {
-                if self.mcp_boot_generation != Some(generation) {
-                    return;
-                }
-                if generation < self.mcp_event_generation {
-                    return;
-                }
-                self.mcp_event_generation = generation;
-                self.replace_mcp_boot_errors(&authority_errors, connection_errors);
-                if let Ok(snapshot) = self.mcp_session_snapshot().await {
-                    let _ = self.tx_event.try_send(Event::McpSessionBoot {
-                        generation,
-                        snapshot,
-                        connecting,
-                        finished: false,
-                    });
-                }
-            }
+            } => (
+                generation,
+                authority_errors,
+                connection_errors,
+                Some(connecting),
+            ),
             McpBootUpdate::Finished {
                 generation,
                 authority_errors,
                 connection_errors,
-            } => {
-                if self.mcp_boot_generation != Some(generation) {
-                    return;
-                }
-                if generation < self.mcp_event_generation {
-                    self.finish_mcp_boot_generation(generation);
-                    return;
-                }
-                self.mcp_event_generation = generation;
-                self.replace_mcp_boot_errors(&authority_errors, connection_errors);
+            } => (generation, authority_errors, connection_errors, None),
+        };
+        let finished = connecting.is_none();
+        if self.mcp_boot_generation != Some(generation) {
+            return;
+        }
+        if generation < self.mcp_event_generation {
+            if finished {
                 self.finish_mcp_boot_generation(generation);
-                self.declare_prefix_change_if_unset("mcp-session-boot");
-                self.emit_mcp_session_boot(generation, true).await;
-                self.maybe_inject_mcp_boot_briefing(generation).await;
             }
+            return;
+        }
+        // Capture the manager view and commit any briefing against the same
+        // configuration revision. Do not await event delivery with this lock.
+        let pool = match self.mcp_pool.clone() {
+            Some(pool) => Some(pool.lock_owned().await),
+            None => None,
+        };
+        let current = self.mcp_boot_uses_current_config(pool.as_deref());
+        if current {
+            self.mcp_event_generation = generation;
+            self.replace_mcp_boot_errors(&authority_errors, connection_errors);
+        } else if finished {
+            self.mcp_connection_errors.clear();
+        } else {
+            return;
+        }
+        let recorded = if finished {
+            self.finish_mcp_boot_generation(generation);
+            self.declare_prefix_change_if_unset("mcp-session-boot");
+            current && self.record_mcp_boot_briefing(generation)
+        } else {
+            false
+        };
+        if notify && let Some(pool) = pool.as_ref() {
+            let snapshot = pool.manager_snapshot(
+                &self.session.mcp_config_path,
+                false,
+                &self.mcp_connection_errors,
+            );
+            if !finished || !snapshot.servers.is_empty() {
+                let _ = self.tx_event.try_send(Event::McpSessionBoot {
+                    generation,
+                    snapshot,
+                    connecting: connecting.unwrap_or_default(),
+                    finished,
+                });
+            }
+        }
+        drop(pool);
+        if recorded {
+            self.emit_session_updated().await;
         }
     }
 
@@ -8118,43 +8174,10 @@ impl Engine {
             return;
         };
         while let Ok(update) = rx.try_recv() {
-            // Apply without emitting until the last queued update so the UI
-            // sees one settled receipt rather than a burst.
-            match update {
-                McpBootUpdate::Progress {
-                    generation,
-                    authority_errors,
-                    connection_errors,
-                    connecting: _,
-                } => {
-                    if self.mcp_boot_generation != Some(generation) {
-                        continue;
-                    }
-                    if generation < self.mcp_event_generation {
-                        continue;
-                    }
-                    self.mcp_event_generation = generation;
-                    self.replace_mcp_boot_errors(&authority_errors, connection_errors);
-                }
-                McpBootUpdate::Finished {
-                    generation,
-                    authority_errors,
-                    connection_errors,
-                } => {
-                    if self.mcp_boot_generation != Some(generation) {
-                        continue;
-                    }
-                    if generation < self.mcp_event_generation {
-                        self.finish_mcp_boot_generation(generation);
-                        break;
-                    }
-                    self.mcp_event_generation = generation;
-                    self.replace_mcp_boot_errors(&authority_errors, connection_errors);
-                    self.finish_mcp_boot_generation(generation);
-                    self.declare_prefix_change_if_unset("mcp-session-boot");
-                    self.maybe_inject_mcp_boot_briefing(generation).await;
-                    break;
-                }
+            // The caller reports its settled snapshot after the drain.
+            self.consume_mcp_boot_update(update, false).await;
+            if self.mcp_boot_generation != receiver_generation {
+                break;
             }
         }
         if self.mcp_boot_in_flight && self.mcp_boot_generation == receiver_generation {
@@ -8192,7 +8215,7 @@ impl Engine {
             }
         };
 
-        let (pending, auth_errors, timeouts, network_policy, catalog_generation) = {
+        let (pending, auth_errors, timeouts, network_policy, catalog_generation, revision) = {
             let mut pool = pool.lock().await;
             if let Err(error) = pool.reload_if_config_changed().await {
                 tracing::debug!(
@@ -8207,6 +8230,7 @@ impl Engine {
                 pool.connect_timeouts(),
                 pool.cloned_network_policy(),
                 pool.current_catalog_generation(),
+                pool.connection_revision(),
             )
         };
 
@@ -8221,6 +8245,7 @@ impl Engine {
         if pending.is_empty() {
             self.mcp_boot_in_flight = false;
             self.mcp_boot_generation = None;
+            self.mcp_boot_pool = None;
             self.emit_mcp_session_boot(generation, true).await;
             self.maybe_inject_mcp_boot_briefing(generation).await;
             return;
@@ -8228,6 +8253,7 @@ impl Engine {
 
         self.mcp_boot_in_flight = true;
         self.mcp_boot_generation = Some(generation);
+        self.mcp_boot_pool = Some((Arc::downgrade(&pool), revision));
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         self.mcp_boot_rx = Some(progress_rx);
@@ -8264,13 +8290,13 @@ impl Engine {
                     remaining.retain(|pending_name| pending_name != &name);
                     {
                         let mut pool = pool_for_task.lock().await;
-                        match result {
-                            Ok(connection) => pool.store_ready_connection(name, connection),
-                            Err(error) => {
-                                pool.note_connect_failure(&name, &error);
+                        match pool.apply_boot_connection(revision, &name, result) {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
                                 connection_errors
                                     .insert(name, crate::mcp::format_mcp_error_for_display(&error));
                             }
+                            None => break,
                         }
                     }
                     let _ = progress_tx.send(McpBootUpdate::Progress {
@@ -8281,10 +8307,14 @@ impl Engine {
                     });
                 }
                 let mut required = Vec::new();
-                {
+                let still_current = {
                     let pool = pool_for_task.lock().await;
-                    pool.push_required_server_errors(&mut required);
-                }
+                    let current = pool.connection_revision() == revision;
+                    if current {
+                        pool.push_required_server_errors(&mut required);
+                    }
+                    current
+                };
                 for (name, error) in required {
                     connection_errors
                         .entry(name)
@@ -8292,8 +8322,16 @@ impl Engine {
                 }
                 let _ = progress_tx.send(McpBootUpdate::Finished {
                     generation,
-                    authority_errors,
-                    connection_errors,
+                    authority_errors: if still_current {
+                        authority_errors
+                    } else {
+                        Arc::default()
+                    },
+                    connection_errors: if still_current {
+                        connection_errors
+                    } else {
+                        HashMap::new()
+                    },
                 });
                 let _ = done_tx.send(true);
             },
@@ -9256,7 +9294,25 @@ fn apply_patch_permission_paths(input: &Value) -> Vec<String> {
 
 /// Spawn the engine in a background task
 pub fn spawn_engine(config: EngineConfig, api_config: &Config) -> EngineHandle {
-    let (engine, mut handle) = Engine::new(config, api_config);
+    spawn_engine_with_policy(config, api_config, None)
+}
+
+/// Spawn an embedded engine with host-enforced denials for its MCP tools.
+pub fn spawn_engine_with_mcp_tool_policy(
+    config: EngineConfig,
+    api_config: &Config,
+    policy: crate::mcp::McpToolPolicy,
+) -> EngineHandle {
+    spawn_engine_with_policy(config, api_config, Some(policy))
+}
+
+fn spawn_engine_with_policy(
+    config: EngineConfig,
+    api_config: &Config,
+    mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
+) -> EngineHandle {
+    let (mut engine, mut handle) = Engine::new(config, api_config);
+    engine.mcp_tool_policy = mcp_tool_policy;
 
     // Keep the large run future boxed before entering the supervisor.
     let (run, completion) = run_completion::observe(Box::pin(engine.run()));

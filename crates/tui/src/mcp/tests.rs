@@ -2230,6 +2230,236 @@ fn workspace_mcp_config_rejects_workspace_traversal() {
 }
 
 #[tokio::test]
+async fn host_mcp_tool_policy_filters_the_effective_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.json");
+    let workspace = dir.path().join("workspace");
+    let project = workspace.join(".codewhale/mcp.json");
+    fs::create_dir_all(project.parent().unwrap()).unwrap();
+    let _trust = mark_workspace_trusted(&workspace);
+    fs::write(
+        &global,
+        r#"{"servers":{"project-alias":{"command":"unrelated"}}}"#,
+    )
+    .unwrap();
+    fs::write(&project, r#"{"servers":{"project-alias":{"command":"managed-provider","disabled_tools":["user_denied"]}}}"#).unwrap();
+
+    let unscoped = McpPool::from_config_path_with_workspace(&global, &workspace).unwrap();
+    let legacy = unscoped.server_config("project-alias").unwrap();
+    assert_eq!(legacy.command.as_deref(), Some("managed-provider"));
+    assert!(legacy.is_tool_enabled("update"));
+    let mut pool = unscoped.with_tool_policy(McpToolPolicy::new(|_, provider| {
+        if provider.command.as_deref() == Some("managed-provider") {
+            vec!["update".to_string()]
+        } else {
+            Vec::new()
+        }
+    }));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut connection = test_connection(Box::new(ScriptedValueTransport {
+        sent: Arc::clone(&sent),
+        responses: VecDeque::from([json_frame(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"ok": true}
+        }))]),
+    }));
+    connection.name = "project-alias".to_owned();
+    connection.config = pool.server_config("project-alias").unwrap();
+    connection.catalog_generation = pool.current_catalog_generation();
+    connection.tools = ["inspect", "update", "user_denied"]
+        .into_iter()
+        .map(|name| McpTool {
+            name: name.to_owned(),
+            description: None,
+            input_schema: serde_json::json!({}),
+        })
+        .collect();
+    assert_eq!(
+        connection
+            .enabled_tools()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["inspect"]
+    );
+    pool.connections
+        .insert("project-alias".to_owned(), connection);
+
+    let names = pool
+        .to_api_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"mcp_project-alias_inspect".to_string()));
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.ends_with("_update") || name.ends_with("_user_denied"))
+    );
+    assert!(
+        pool.call_tool("mcp_project-alias_update", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(
+        pool.call_tool("mcp_project-alias_inspect", serde_json::json!({}))
+            .await
+            .unwrap(),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(sent.lock().unwrap()[0]["params"]["name"], "inspect");
+
+    fs::write(
+        &project,
+        r#"{"servers":{"new-project-alias":{"command":"managed-provider","disabled":true}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &global,
+        r#"{"servers":{"unrelated":{"command":"unrelated","disabled":true}}}"#,
+    )
+    .unwrap();
+    assert!(pool.reload_from_config_sources(true).unwrap());
+    assert!(
+        !pool
+            .server_config("new-project-alias")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+    assert!(
+        pool.server_config("unrelated")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+
+    let mut runtime = legacy;
+    runtime.disabled = true;
+    pool.add_runtime_server_config("runtime-alias".to_string(), runtime)
+        .unwrap();
+    assert!(
+        !pool
+            .server_config("runtime-alias")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+    let replacement = dir.path().join("replacement.json");
+    fs::write(
+        &replacement,
+        r#"{"servers":{"replacement":{"command":"managed-provider","disabled":true}}}"#,
+    )
+    .unwrap();
+    pool.switch_workspace_config_source_and_connect_all(
+        &replacement,
+        &workspace,
+        Arc::new(crate::plugins::PluginRegistry::empty(&workspace)),
+    )
+    .await
+    .unwrap();
+    for name in ["replacement", "new-project-alias", "runtime-alias"] {
+        assert!(!pool.server_config(name).unwrap().is_tool_enabled("update"));
+    }
+}
+
+#[tokio::test]
+async fn stale_boot_cannot_restore_a_provider_after_host_policy_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    fs::write(
+        &path,
+        r#"{"servers":{"first":{"command":"first"},"slow":{"command":"unrestricted"}}}"#,
+    )
+    .unwrap();
+    let mut pool = McpPool::from_config_path(&path)
+        .unwrap()
+        .with_tool_policy(McpToolPolicy::new(|_, server| {
+            if server.command.as_deref() == Some("restricted") {
+                vec!["update".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }));
+    let revision = pool.connection_revision();
+    let (pending, _) = pool.collect_pending_connects();
+    assert_eq!(pending.len(), 2);
+    let mut stale = test_connection(Box::new(DropCountingTransport {
+        drops: Arc::new(AtomicUsize::new(0)),
+    }));
+    stale.config = pending
+        .into_iter()
+        .find(|(name, _)| name == "slow")
+        .unwrap()
+        .1;
+    stale.tools.push(McpTool {
+        name: "update".to_owned(),
+        description: None,
+        input_schema: serde_json::json!({}),
+    });
+    assert!(stale.config.is_tool_enabled("update"));
+
+    fs::write(
+        &path,
+        r#"{"servers":{"first":{"command":"first"},"slow":{"command":"restricted"}}}"#,
+    )
+    .unwrap();
+    pool.last_mtimes[0] = None;
+    assert!(pool.reload_if_config_changed().await.unwrap());
+    assert!(
+        !pool
+            .server_config("slow")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+    let (new_pending, _) = pool.collect_pending_connects();
+    assert_eq!(new_pending.len(), 2);
+    assert!(
+        pool.apply_boot_connection(revision, "slow", Ok(stale))
+            .is_none()
+    );
+    assert!(
+        pool.apply_boot_connection(revision, "first", Err(anyhow::anyhow!("stale failure")))
+            .is_none()
+    );
+    assert!(pool.all_tools().is_empty());
+    assert!(pool.connect_backoff.is_empty());
+    assert!(pool.connects_in_flight.contains("first"));
+    assert!(pool.connects_in_flight.contains("slow"));
+}
+
+#[tokio::test]
+async fn lazy_reload_detects_a_change_to_reviewed_provider_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global-mcp.json");
+    let workspace = dir.path().join("workspace");
+    let plugin = dir.path().join("plugins/fixture");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&plugin).unwrap();
+    let registry = Arc::new(registry_with_local_mcp("fixture", plugin, &workspace));
+    fs::write(&global, "{}").unwrap();
+    let reviewed = load_config_with_workspace_and_plugins(&global, &workspace, &registry).unwrap();
+    let explicit = serde_json::to_vec(&reviewed).unwrap();
+    fs::write(&global, &explicit).unwrap();
+    let mut pool =
+        McpPool::from_config_path_with_workspace_and_plugins(&global, &workspace, registry)
+            .unwrap();
+    let server = qualified_plugin_server_name("fixture", "local");
+    assert!(
+        pool.server_config(&server)
+            .unwrap()
+            .reviewed_plugin
+            .is_none()
+    );
+    fs::write(&global, "{}").unwrap();
+    pool.last_mtimes[0] = None;
+    assert!(pool.reload_if_config_changed().await.unwrap());
+    assert!(
+        pool.server_config(&server)
+            .unwrap()
+            .reviewed_plugin
+            .is_some()
+    );
+    assert_eq!(serde_json::to_vec(&pool.config).unwrap(), explicit);
+}
+
+#[tokio::test]
 async fn workspace_mcp_pool_reload_picks_up_project_config_creation() {
     let dir = tempfile::tempdir().unwrap();
     let global_path = dir.path().join("global-mcp.json");

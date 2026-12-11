@@ -31917,6 +31917,81 @@ async fn forkguard_shutdown_waits_for_pending_mcp_boot_without_emitting_events()
 }
 
 #[tokio::test]
+async fn mcp_boot_discards_queued_diagnostics_after_pool_change() {
+    let tmp = tempdir().unwrap();
+    let config_path = tmp.path().join("mcp.json");
+    std::fs::write(&config_path, "{}").unwrap();
+    for (drain, replace_pool) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut engine, _handle) = Engine::new(
+            EngineConfig {
+                workspace: tmp.path().to_path_buf(),
+                mcp_config_path: config_path.clone(),
+                ..Default::default()
+            },
+            &Config::default(),
+        );
+        let pool = Arc::new(AsyncMutex::new(
+            McpPool::from_config_path(&config_path).unwrap(),
+        ));
+        let revision = pool.lock().await.connection_revision();
+        engine.mcp_event_generation = 1;
+        engine.mcp_boot_generation = Some(1);
+        engine.mcp_boot_pool = Some((Arc::downgrade(&pool), revision));
+        engine.mcp_boot_in_flight = true;
+        engine.session.pending_prefix_change_reason = None;
+        let authority_errors = Arc::new(HashMap::from([(
+            String::from("old-provider"),
+            String::from("old failure"),
+        )]));
+        let progress = McpBootUpdate::Progress {
+            generation: 1,
+            authority_errors: Arc::clone(&authority_errors),
+            connection_errors: HashMap::new(),
+            connecting: Vec::new(),
+        };
+        let finished = McpBootUpdate::Finished {
+            generation: 1,
+            authority_errors,
+            connection_errors: HashMap::new(),
+        };
+        engine.mcp_pool = Some(if replace_pool {
+            let replacement = McpPool::from_config_path(&config_path).unwrap();
+            assert_eq!(replacement.connection_revision(), revision);
+            Arc::new(AsyncMutex::new(replacement))
+        } else {
+            assert!(
+                pool.lock()
+                    .await
+                    .reload_and_connect_all()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            Arc::clone(&pool)
+        });
+        let prior_messages = engine.session.messages.len();
+        if drain {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            sender.send(progress).unwrap();
+            sender.send(finished).unwrap();
+            engine.mcp_boot_rx = Some(receiver);
+            engine.drain_mcp_boot_updates().await;
+        } else {
+            engine.apply_mcp_boot_update(progress).await;
+            assert!(engine.mcp_connection_errors.is_empty());
+            engine.apply_mcp_boot_update(finished).await;
+        }
+        assert!(engine.mcp_connection_errors.is_empty());
+        assert!(!engine.mcp_boot_in_flight);
+        assert_eq!(engine.session.messages.len(), prior_messages);
+        assert_eq!(
+            engine.session.pending_prefix_change_reason.as_deref(),
+            Some("mcp-session-boot")
+        );
+    }
+}
+
+#[tokio::test]
 async fn mcp_boot_updates_preserve_authority_errors_and_replace_ordinary_errors() {
     let tmp = tempdir().expect("tempdir");
     let engine_config = EngineConfig {
