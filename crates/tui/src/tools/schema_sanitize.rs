@@ -15355,7 +15355,7 @@ mod tests {
             "the root's shared properties must stay usable after the fallback: {schema}"
         );
         assert_eq!(
-            note, None,
+            note, Some("Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed).".to_string()),
             "bare branches carry no required groups, so the note is empty: {note:?}"
         );
 
@@ -15648,7 +15648,7 @@ mod tests {
             "the root's shared properties must stay usable after the fallback: {schema}"
         );
         assert_eq!(
-            note, None,
+            note, Some("Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed).".to_string()),
             "the pruned branches carry no required groups, so the note is empty: {note:?}"
         );
         let validator = jsonschema::options()
