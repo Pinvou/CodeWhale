@@ -33536,6 +33536,579 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
     );
 }
 
+struct VerifiedResponsesFixture {
+    model: Arc<crate::llm_client::mock::MockLlmClient>,
+    first_stream_error: std::sync::Mutex<Option<&'static str>>,
+    extra_mixed_replay_tokens: usize,
+}
+
+impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
+    fn provider_name(&self) -> &'static str {
+        crate::llm_client::LlmClient::provider_name(self.model.as_ref())
+    }
+
+    fn model(&self) -> &str {
+        crate::llm_client::LlmClient::model(self.model.as_ref())
+    }
+
+    fn prepare_stream_call(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::llm_client::PreparedStreamCall> {
+        let mut prepared = crate::llm_client::PreparedStreamCall::plain(request);
+        prepared.requires_native_tool_calls = true;
+        prepared.extra_mixed_replay_tokens = self.extra_mixed_replay_tokens;
+        Ok(prepared)
+    }
+
+    async fn create_message(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::models::MessageResponse> {
+        crate::llm_client::LlmClient::create_message(self.model.as_ref(), request).await
+    }
+
+    async fn create_message_stream(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::llm_client::StreamEventBox> {
+        use futures_util::StreamExt;
+
+        let stream =
+            crate::llm_client::LlmClient::create_message_stream(self.model.as_ref(), request)
+                .await?;
+        let Some(message) = self.first_stream_error.lock().unwrap().take() else {
+            return Ok(stream);
+        };
+        let prefix = stream.take_while(|event| {
+            std::future::ready(!matches!(
+                event,
+                Ok(StreamEvent::MessageDelta { .. } | StreamEvent::MessageStop)
+            ))
+        });
+        Ok(Box::pin(prefix.chain(futures_util::stream::once(
+            async move { Err(crate::llm_client::LlmError::ModelError(message.to_owned()).into()) },
+        ))))
+    }
+}
+
+#[tokio::test]
+async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_available() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    for (with_block_stop, with_terminal_tool_delta) in [(true, false), (false, true)] {
+        let workspace = tempdir().expect("tempdir");
+        let mut response = canned::tool_call_turn("partial|fc_partial", "read_file", "{}");
+        response.retain(|event| match event {
+            StreamEvent::ContentBlockStop { .. } => with_block_stop,
+            StreamEvent::MessageDelta { .. } => with_terminal_tool_delta,
+            _ => true,
+        });
+        response.splice(
+            1..1,
+            [
+                StreamEvent::ContentBlockStart {
+                    index: 1,
+                    content_block: ContentBlockStart::Thinking {
+                        thinking: String::new(),
+                    },
+                },
+                StreamEvent::ContentBlockDelta {
+                    index: 1,
+                    delta: Delta::ReasoningStateDelta {
+                        state: OpaqueReasoningState {
+                            provider: "fixture".to_owned(),
+                            api: "openai-responses".to_owned(),
+                            model: "fixture".to_owned(),
+                            id: Some("rs_fixture".to_owned()),
+                            encrypted_content: "opaque-rejected-state".to_owned(),
+                            endpoint: Some("fixture-proof".to_owned()),
+                        },
+                    },
+                },
+                canned::block_stop(1),
+                canned::text_block_start(2),
+                canned::text_delta(2, "Visible prefix from the refused batch."),
+                canned::block_stop(2),
+            ],
+        );
+        let model = std::sync::Arc::new(MockLlmClient::new(vec![
+            response,
+            canned::simple_text_turn("Plain text still works."),
+        ]));
+        let client: crate::core::model_client::SharedModelClient =
+            Arc::new(VerifiedResponsesFixture {
+                model: model.clone(),
+                first_stream_error: std::sync::Mutex::new(None),
+                extra_mixed_replay_tokens: 0,
+            });
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            client,
+        );
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+        let (status, _) = engine.run_turn(&mut turn, surface, None, None).await;
+        assert_eq!(status, TurnOutcomeStatus::Failed);
+        assert_eq!(model.call_count(), 1);
+        assert!(
+            !engine
+                .session
+                .messages
+                .iter()
+                .any(|message| message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolUse { .. }
+                            | ContentBlock::ToolResult { .. }
+                            | ContentBlock::Thinking { state: Some(_), .. }
+                    )
+                }))
+        );
+        assert!(engine.session.messages.iter().flat_map(|message| &message.content).any(|block| {
+            matches!(block, ContentBlock::Text { text, .. } if text == "Visible prefix from the refused batch.")
+        }));
+        let mut counts = (0, 0);
+        let mut events = handle.rx_event.write().await;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::ToolCallStarted { id, .. } if id == "partial|fc_partial" => counts.0 += 1,
+                Event::ToolCallComplete {
+                    id, result: Err(_), ..
+                } if id == "partial|fc_partial" => counts.1 += 1,
+                _ => {}
+            }
+        }
+        let expected = usize::from(with_block_stop);
+        assert_eq!(counts, (expected, expected));
+        drop(events);
+
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+        let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+        assert_eq!(
+            status,
+            TurnOutcomeStatus::Completed,
+            "plain text: {error:?}"
+        );
+        assert_eq!(model.call_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    const FIRST_ERROR: &str = "fixture provider failed after visible text";
+    const STEER: &str = "Read the fixture file before answering.";
+    const TOOL_ID: &str = "verified_read|fc_verified_read";
+    const FILE_TEXT: &str = "verified read result";
+    const PREAMBLE: &str = "I will read the fixture first.";
+    let workspace = tempdir().expect("workspace");
+    fs::write(workspace.path().join("fixture.txt"), FILE_TEXT).unwrap();
+    let model = Arc::new(MockLlmClient::new(Vec::new()));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(FIRST_ERROR)),
+        extra_mixed_replay_tokens: 0,
+    });
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client,
+    );
+    let target = engine.begin_steer_turn();
+    let tx_steer = handle.tx_steer.clone();
+    let steer_control = Arc::clone(&handle.steer_control);
+    model.push_factory(move |_| {
+        let id = "responses-after-error".to_owned();
+        steer_control
+            .lock()
+            .unwrap()
+            .register(id.clone(), target)
+            .unwrap();
+        tx_steer
+            .try_send(SteerMessage {
+                id,
+                target,
+                content: STEER.to_owned(),
+            })
+            .unwrap();
+        canned::simple_text_turn("Visible prefix from the failed response.")
+    });
+    let mut response = canned::tool_call_turn(TOOL_ID, "read", r#"{"path":"fixture.txt"}"#);
+    let reasoning = OpaqueReasoningState {
+        provider: "fixture".to_owned(),
+        api: "openai-responses".to_owned(),
+        model: "fixture".to_owned(),
+        id: Some("rs_verified_read".to_owned()),
+        encrypted_content: "opaque-verified-read".to_owned(),
+        endpoint: Some("fixture-proof".to_owned()),
+    };
+    response.splice(
+        1..1,
+        [
+            StreamEvent::ContentBlockStart {
+                index: 1,
+                content_block: ContentBlockStart::Thinking {
+                    thinking: String::new(),
+                },
+            },
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: Delta::ReasoningStateDelta {
+                    state: reasoning.clone(),
+                },
+            },
+            canned::block_stop(1),
+            canned::text_block_start(2),
+            canned::text_delta(2, PREAMBLE),
+            canned::block_stop(2),
+            // The completed batch seals the same reasoning item after the
+            // preamble is already visible and before any tool is dispatched.
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: Delta::ReasoningStateDelta {
+                    state: OpaqueReasoningState {
+                        endpoint: Some("sealed-mixed-fixture-proof".to_owned()),
+                        ..reasoning
+                    },
+                },
+            },
+        ],
+    );
+    model.push_turn(response);
+    model.push_turn(canned::simple_text_turn("The read completed."));
+    let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+        workspace.path().to_owned(),
+    ));
+    registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+    let tools = registry.to_api_tools_with_cache(true);
+    let surface = test_tool_surface(&engine, registry, Some(tools), AppMode::Agent);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    engine.finish_steer_turn(target);
+
+    let requests = model.captured_requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "a previous failed stream must not refuse the clean tool response"
+    );
+    assert!(
+        requests[1]
+            .tools
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool.name == "read")),
+        "the continued request must advertise the real read tool"
+    );
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .flat_map(|msg| &msg.content)
+            .any(|block| { matches!(block, ContentBlock::Text { text, .. } if text == STEER) })
+    );
+    let continuation = requests[2].messages.iter().flat_map(|msg| &msg.content);
+    let (content, is_error) = continuation
+        .clone()
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if tool_use_id == TOOL_ID => Some((content, is_error)),
+            _ => None,
+        })
+        .expect("the verified tool result must reach the next request");
+    assert!(
+        !is_error.unwrap_or(false) && content.contains(FILE_TEXT),
+        "{content}"
+    );
+    assert!(requests[2].messages.iter().any(|msg| matches!(
+        msg.content.as_slice(),
+        [
+            ContentBlock::Thinking { state: Some(state), .. },
+            ContentBlock::Text { text, .. },
+            ContentBlock::ToolUse { id, .. },
+        ] if state.encrypted_content == "opaque-verified-read"
+            && state.endpoint.as_deref() == Some("sealed-mixed-fixture-proof")
+            && text == PREAMBLE
+            && id == TOOL_ID
+    )));
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some_and(|message| message.contains(FIRST_ERROR)));
+}
+
+#[tokio::test]
+async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PREFIX: &str = "I can describe the fixture.";
+    const NEXT_REPLY: &str = "The next turn completed.";
+    const REASONING: &str = "opaque-fixture-for-this-turn";
+    let _env_lock = lock_test_env();
+    let _no_proxy = EnvVarGuard::set("NO_PROXY", "127.0.0.1");
+    let _cli_key = EnvVarGuard::remove(codewhale_config::CLI_API_KEY_ENV);
+    let _extra_ca = EnvVarGuard::remove("SSL_CERT_FILE");
+    // Use the normal Engine prompt builder with only fixture instructions.
+    let fixture_root = tempdir().expect("fixture home");
+    let _fixture_home = EnvVarGuard::set("HOME", fixture_root.path());
+    let _fixture_profile = EnvVarGuard::set("USERPROFILE", fixture_root.path());
+    let _fixture_runtime =
+        EnvVarGuard::set("CODEWHALE_HOME", fixture_root.path().join(".codewhale"));
+    let _fixture_config = EnvVarGuard::set(
+        "CODEWHALE_CONFIG_PATH",
+        fixture_root.path().join("config.toml"),
+    );
+    let workspace = tempfile::tempdir_in(fixture_root.path()).expect("workspace");
+    // Stop repository instruction discovery at this fixture.
+    let git_metadata = workspace.path().join(".git");
+    fs::create_dir_all(git_metadata.join("objects")).unwrap();
+    fs::create_dir(git_metadata.join("refs")).unwrap();
+    fs::write(git_metadata.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(workspace.path().join("fixture.txt"), "read fixture").unwrap();
+    let server = MockServer::start().await;
+    let sse = |events: &[Value]| {
+        ResponseTemplate::new(200)
+            .insert_header("Content-Type", "text/event-stream")
+            .set_body_string(
+                events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>(),
+            )
+    };
+    let reasoning =
+        json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":REASONING});
+    let message = json!({"type":"message","id":"msg_fixture","role":"assistant",
+        "content":[{"type":"output_text","text":PREFIX}]});
+    let tool = json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture",
+        "name":"read","status":"completed","arguments":r#"{"path":"fixture.txt"}"#});
+    let mut different_terminal_tool = tool.clone();
+    different_terminal_tool["arguments"] = json!(r#"{"path":"different.txt"}"#);
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(sse(&[
+            json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_fixture"}}),
+            json!({"type":"response.output_item.done","item":reasoning}),
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_fixture","role":"assistant"}}),
+            json!({"type":"response.output_text.delta","delta":PREFIX}),
+            json!({"type":"response.output_item.done","item":message}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_fixture","call_id":"call_fixture","name":"read"}}),
+            json!({"type":"response.output_item.done","item":tool}),
+            json!({"type":"response.completed","response":{"status":"completed",
+                "output":[reasoning,message,different_terminal_tool]}}),
+        ]))
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let api_config = crate::test_support::custom_named_table_config(
+        "responses_engine_refusal",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let engine_config = EngineConfig {
+        model: "gpt-5.5".to_owned(),
+        locale_tag: "ja".to_owned(),
+        max_steps: 3,
+        ..deterministic_engine_config(workspace.path())
+    };
+    let (mut engine, handle) = Engine::new(engine_config, &api_config);
+    assert!(
+        engine
+            .deepseek_client
+            .as_ref()
+            .and_then(DeepSeekClient::reasoning_endpoint_fingerprint)
+            .is_some(),
+        "the real route must have a replay scope before the terminal mismatch"
+    );
+    let tool_surface = |engine: &Engine| {
+        let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+        let tools = registry.to_api_tools_with_cache(true);
+        test_tool_surface(engine, registry, Some(tools), AppMode::Agent)
+    };
+    engine.session.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Describe the fixture.".to_owned(),
+            cache_control: None,
+        }],
+    });
+    let surface = tool_surface(&engine);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+
+    assert_eq!(status, TurnOutcomeStatus::Failed, "{error:?}");
+    let mut refusal = None;
+    let mut events = handle.rx_event.write().await;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::Error { envelope, .. }
+                if envelope.code
+                    == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED =>
+            {
+                assert!(refusal.replace(envelope).is_none());
+            }
+            Event::ToolCallStarted { .. } | Event::ToolCallComplete { .. } => {
+                panic!("a refused adapter batch reached the tool dispatcher");
+            }
+            _ => {}
+        }
+    }
+    let refusal = refusal.expect("Engine must publish the original typed refusal");
+    assert!(!refusal.recoverable);
+    let expected_message = crate::localization::tr(
+        crate::localization::resolve_locale(&engine.config.locale_tag),
+        crate::localization::MessageId::ResponsesToolContinuationUnverified,
+    );
+    assert_eq!(refusal.message.as_str(), expected_message.as_ref());
+    assert_eq!(error.as_deref(), Some(refusal.message.as_str()));
+    drop(events);
+
+    let mut saved = engine
+        .session
+        .messages
+        .iter()
+        .flat_map(|message| &message.content);
+    assert!(engine.session.messages.iter().any(|message| {
+        message.role == Role::Assistant
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == PREFIX))
+    }));
+    assert!(!saved.any(|block| matches!(
+        block,
+        ContentBlock::Thinking { state: Some(_), .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. }
+    )));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1, "the refused turn must not retry");
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["type"] == "function" && tool["name"] == "read" })
+    );
+    assert!(
+        request["include"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reasoning.encrypted_content"))
+    );
+    server.verify().await;
+
+    server.reset().await;
+    let next_message = json!({"type":"message","id":"msg_next","role":"assistant",
+        "content":[{"type":"output_text","text":NEXT_REPLY}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(sse(&[
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_next","role":"assistant"}}),
+            json!({"type":"response.output_text.delta","delta":NEXT_REPLY}),
+            json!({"type":"response.output_item.done","item":next_message}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[next_message]}}),
+        ]))
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    engine.session.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Continue with text.".to_owned(),
+            cache_control: None,
+        }],
+    });
+    let surface = tool_surface(&engine);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    assert!(
+        engine
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == NEXT_REPLY))
+    );
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests.len(),
+        1,
+        "one response should complete the next turn"
+    );
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let input = request["input"].as_array().expect("Responses input");
+    assert!(input.iter().any(|item| {
+        item["role"] == "assistant"
+            && item["content"][0]["type"] == "output_text"
+            && item["content"][0]["text"] == PREFIX
+    }));
+    assert!(!input.iter().any(|item| matches!(
+        item["type"].as_str(),
+        Some("reasoning" | "function_call" | "function_call_output")
+    )));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn responses_engine_does_not_send_prepared_replay_after_budget_recovery_fails() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().unwrap();
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
+            "summary",
+        )])),
+        first_stream_error: std::sync::Mutex::new(Some("outbound stream was dispatched")),
+        extra_mixed_replay_tokens: 1_000_000,
+    });
+    let (mut engine, _handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client.clone(),
+    );
+    let surface = test_tool_surface(
+        &engine,
+        crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        )),
+        None,
+        AppMode::Agent,
+    );
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some_and(|message| message.contains("including Responses replay")));
+    assert!(client.first_stream_error.lock().unwrap().is_some());
+}
+
 /// R1: a turn that keeps calling tools past its model-step ceiling ends as a
 /// reported failure naming the limit — never as a silent completion.
 #[tokio::test]

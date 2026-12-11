@@ -1172,6 +1172,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rio-vt",
  "rmcp",
  "rusqlite",

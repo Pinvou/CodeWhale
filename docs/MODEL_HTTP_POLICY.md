@@ -43,11 +43,58 @@ cannot install one. Vision request authentication is still applied at request ti
 Speech synthesis uses the model client and is covered. Voice transcription,
 prompt suggestions, credential probes, MCP servers and separate Fleet worker
 processes are outside this in-process hook. Constructing a primary client
-invokes its hook twice (normal and HTTP/1 fallback); each vision client invokes
-its selected hook once. Policies should configure builders without assuming
+invokes its hook for normal and HTTP/1 fallback transports. Verified Responses
+replay uses a separate pair with the same host configuration. Each vision
+client invokes its selected hook once. Policies should configure builders without assuming
 one callback per logical request. Callback and host-modified builder failures
 expose only a safe setup stage; a host needing private diagnostics should
 record them inside its callback. They require host configuration correction,
 not credential recovery or automatic provider fallback.
-This capability changes transport only;
-it does not add prompt/session data or alter the KV-cache prefix.
+Replay on eligible HTTPS Responses routes requires the local replay key. If no
+host policy is installed, the client derives the replay scope from its effective
+route and credentials. An installed policy must also return a nonempty, stable
+proof through `ModelHttpPolicy::responses_replay_scope` to enable encrypted
+reasoning capture and replay. The proof must cover the route's effective
+credentials and tenant, including host overrides. Return `None` when the
+context is unknown or can change during the client's lifetime.
+
+Both HTTPS transports must authenticate the intended endpoint and use this
+context. A changed proof takes effect when constructing a new client. An
+existing client keeps the context it was built with.
+
+The route scope binds the endpoint, effective headers, configured account, and
+host proof. The private local HMAC key authenticates each captured item's scope,
+provider and model identity, item ID, and opaque bytes. Someone who can copy or
+edit a transcript cannot use that access alone to bind the captured state to a
+different route. On replay, the current runtime requires a valid proof for the
+exact item under its current scope and key.
+The trust boundary relies on keeping the local key private and on the host
+proof accurately describing any effective credential or tenant overrides.
+
+Requests that replay opaque reasoning use the bound endpoint directly. Requests
+without replayed items may follow the normal redirect policy, but a redirected
+response cannot establish a replay proof. The verified replay pair always sends
+directly and overrides any redirect configuration the policy applies through
+`configure`.
+
+On routes that include encrypted reasoning, CodeWhale waits for the complete
+native tool output before dispatch. It rejects a tool batch when the required
+reasoning cannot be verified or when its layout cannot be preserved on the next
+request. A completed batch with one verified encrypted reasoning item, one
+nonempty assistant text item, and subsequent native calls can replay in its
+original order. Rich text annotations and token log probabilities are outside
+this tool replay contract and cause refusal before dispatch. The stored proof
+preserves the assistant item ID, phase and
+content parts. Replay also checks that the saved text and calls still match
+that output. The Codex route also preserves its `partial_answer` phase. Saved
+mixed batches without a matching proof contribute their
+visible text, with the unreplayable tool chain omitted. These routes refuse
+native tools on plain HTTP or when the host policy supplies no replay scope.
+Hosts can check the effective endpoint and the policy's
+`responses_replay_scope` implementation. A local scope setup failure or a
+redirect fallback can also prevent tool continuation. The TUI runtime log
+records those reasons when logging is available. Run `codewhale doctor` to
+locate the log directory. If CodeWhale cannot write to its runtime home,
+check access to that directory for both the key and the log. The runtime
+does not execute text tool markers or inline REPL blocks on these routes. Plain
+text replies can still complete.
