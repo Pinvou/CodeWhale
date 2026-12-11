@@ -3044,8 +3044,49 @@ fn compound_values_provably_disjoint(a: &Value, b: &Value) -> bool {
 /// Boolean consumers retain their conservative unknown-as-not-equal behavior.
 /// Schema intersection must instead use [`schema_value_comparison`] directly
 /// so an unknown comparison aborts the merge rather than deleting literals.
+///
+/// Round 43 (fresh r12 review): this is the module's ONE pin-value equality.
+/// The PR had added a second implementation — `pinned_values_equal`, a
+/// depth-8 guarded copy — and both answered `enum`/`const` membership in
+/// the same file, so a nine-level-nested pinned value read as "not
+/// contained" in the strict lane (a const dropped plus a widening note)
+/// while this function called it equal. The copy is gone: every pin-value
+/// call site routes through this unbounded function, the recursion is
+/// bounded by serde_json's 128-level parse limit, and the old depth guard
+/// bought no real work bound — it capped DEPTH, not WIDTH, so a hostile
+/// 4 MB pinned value was walked in full by every comparison either way.
+/// What it did buy was a false negative, and the containment checks this
+/// feeds fail closed on it (a needless tool rejection). Numbers compare
+/// exact-first through [`bounds_number`] — integer spellings AND the mixed
+/// integral spellings the f64 projection collapses at and above 2^53
+/// (`9007199254740992.0` beside `9007199254740993` must not read as one
+/// pin, and equal integral spellings beside it must not read as unequal) —
+/// falling back to [`schema_value_comparison`] for the pairs exactness
+/// cannot reach, whose unknown-as-not-equal fallback stays the honest
+/// reading there.
 fn schema_value_equal(left: &Value, right: &Value) -> bool {
-    schema_value_comparison(left, right).unwrap_or(false)
+    match (left, right) {
+        (Value::Number(_), Value::Number(_)) => {
+            match (bounds_number(left), bounds_number(right)) {
+                (Some(x), Some(y)) => x == y,
+                _ => schema_value_comparison(left, right).unwrap_or(false),
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| schema_value_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| schema_value_equal(value, other))
+                })
+        }
+        _ => left == right,
+    }
 }
 
 /// Three-state JSON Schema equality: `Some(true)` is proven equal,
@@ -3679,9 +3720,17 @@ fn oneof_node_defect(
             let Some(right_set) = right_props.get(name.as_str()).and_then(pinned_value_set) else {
                 return false;
             };
-            left_set
-                .iter()
-                .all(|candidate| !right_set.contains(candidate))
+            // Round 43 (fresh r12 review): the disjointness proof read the
+            // DERIVED `Vec::contains`, so `{"const":1}` beside
+            // `{"const":1.0}` proved a discriminator between two
+            // semantically equal pins — exactly the hazard
+            // `schema_value_equal`'s own doc names. The module's one
+            // pin-value equality decides it now.
+            left_set.iter().all(|candidate| {
+                !right_set
+                    .iter()
+                    .any(|other| schema_value_equal(candidate, other))
+            })
         })
     };
     // Round 32: the pin-exemption filter pays `pin_discriminated` per
@@ -5620,11 +5669,9 @@ fn pinned_value_sets_disjoint(
         return false;
     };
     match (pins(parent), pins(survivor)) {
-        (Some(parent_pins), Some(survivor_pins)) => !parent_pins.iter().any(|p| {
-            survivor_pins
-                .iter()
-                .any(|s| pinned_values_equal_depth(p, s, 8))
-        }),
+        (Some(parent_pins), Some(survivor_pins)) => !parent_pins
+            .iter()
+            .any(|p| survivor_pins.iter().any(|s| schema_value_equal(p, s))),
         _ => false,
     }
 }
@@ -7621,7 +7668,7 @@ fn branch_shape_unrepresentable(branch: &Value) -> bool {
 /// Canonical byte encoding of one pinned value, exact under the
 /// JSON-Schema number rule: integral values (either storage spelling)
 /// render as their exact i128, so `2` and `2.0` hash identically the way
-/// [`pinned_values_equal`] compares them; genuinely fractional numbers —
+/// [`schema_value_equal`] compares them; genuinely fractional numbers —
 /// and integral floats past the 2^127 `bounds_number` bound (round 25) —
 /// render as their f64 bits, which stay pairwise-distinct there. Object
 /// members hash in sorted key order: serde runs `preserve_order`, so
@@ -7633,7 +7680,7 @@ fn branch_shape_unrepresentable(branch: &Value) -> bool {
 /// same stream (`{"x": false, "y": 5}` ≡ `{"x\u0000by": 5}`) and read
 /// genuinely disjoint pins as sharing a member — while a length prefix
 /// self-delimits every string, so the encoding is injective w.r.t.
-/// [`pinned_values_equal`], which is what makes the hash-set membership
+/// [`schema_value_equal`], which is what makes the hash-set membership
 /// oracle below sound.
 fn pinned_canonical_bytes(value: &Value, out: &mut Vec<u8>) {
     match value {
@@ -7712,7 +7759,7 @@ fn pinned_canonical_bytes(value: &Value, out: &mut Vec<u8>) {
 /// its own cap.
 fn value_satisfies_target_value_pins(value: &Value, obj: &Map<String, Value>) -> bool {
     if let Some(const_value) = obj.get("const")
-        && !pinned_values_equal(value, const_value)
+        && !schema_value_equal(value, const_value)
     {
         return false;
     }
@@ -7722,75 +7769,12 @@ fn value_satisfies_target_value_pins(value: &Value, obj: &Map<String, Value>) ->
         }
         if !members
             .iter()
-            .any(|member| pinned_values_equal(value, member))
+            .any(|member| schema_value_equal(value, member))
         {
             return false;
         }
     }
     true
-}
-
-fn pinned_values_equal(a: &Value, b: &Value) -> bool {
-    pinned_values_equal_depth(a, b, 8)
-}
-
-/// The recursive body of [`pinned_values_equal`]: the JSON-Schema number
-/// equality at the leaves (`2` and `2.0` are one value), carried through
-/// arrays and objects so a nested pinned value (`{"k": 2}` beside
-/// `enum: [{"k": 2.0}]`, `[[2]]` beside `[[2.0]]`) reads as contained the
-/// way the top-level spellings have since the round-19/20 fixes. The depth
-/// bound reads containers past eight levels as uncontained (derived
-/// equality is never consulted at depth): the containment checks this
-/// feeds only miss a containment (a needless yield or an overclosure)
-/// at that depth, never invent one, and a hostile 4 MB pinned value
-/// stops paying a full structural walk per comparison at the bound.
-fn pinned_values_equal_depth(a: &Value, b: &Value, depth: usize) -> bool {
-    // Integer-typed numbers compare EXACTLY: serde stores clean integers
-    // as u64/i64, and the f64 projection collapses distinct integers at
-    // and above 2^53 onto one value — `9007199254740992` and
-    // `9007199254740993` would read as one pin and ship an impossible
-    // const+enum pair strict. Float spellings keep the JSON-Schema numeric
-    // equality (`2` and `2.0` are one value), which the f64 projection
-    // decides.
-    if a.is_number() && b.is_number() {
-        if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
-            return x == y;
-        }
-        if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-            return x == y;
-        }
-        // Mixed spellings of integral values compare exactly too: the f64
-        // projection collapses distinct integers at and above 2^53, so
-        // `9007199254740992.0` beside `9007199254740993` must not read as
-        // one pin. The round-22 override covered only the
-        // both-integral-stored spellings; the mixed-spelling twins escaped
-        // it through this very fallback (round 23).
-        if let (Some(x), Some(y)) = (bounds_number(a), bounds_number(b)) {
-            return x == y;
-        }
-    }
-    if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
-        return x == y;
-    }
-    match (a, b) {
-        (Value::Array(xs), Value::Array(ys)) => {
-            depth > 0
-                && xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| pinned_values_equal_depth(x, y, depth - 1))
-        }
-        (Value::Object(xs), Value::Object(ys)) => {
-            depth > 0
-                && xs.len() == ys.len()
-                && xs.iter().all(|(key, x)| {
-                    ys.get(key)
-                        .is_some_and(|y| pinned_values_equal_depth(x, y, depth - 1))
-                })
-        }
-        _ => a == b,
-    }
 }
 
 fn value_clears_bounds_with(
@@ -8088,9 +8072,38 @@ fn window_admits_all_wire_multiples(lower: i128, upper: i128, multiples: &[f64])
     Some(false)
 }
 
+/// The exact `i128` value of an integral `f64`, or `None` when the value
+/// is fractional, non-finite, or past the `i128` range — the same
+/// normalization `bounds_number` applies to a `Value`, so the `multipleOf`
+/// model and the bounds model agree on what "exactly representable" means.
+fn integral_f64_exact(value: f64) -> Option<i128> {
+    (value.is_finite() && value.fract() == 0.0 && value.abs() < i128::MAX as f64)
+        .then_some(value as i128)
+}
+
 fn fractional_multiple_verdict(integral: i128, member: f64, multiple: f64) -> Option<bool> {
     if !multiple.is_finite() || multiple <= 0.0 {
         return Some(false);
+    }
+    // Round 43 (fresh r12 review, live-proven): an INTEGRAL `multipleOf`
+    // beside an exact integral point is decided EXACTLY in i128, so the
+    // bounds model (exact i128) and the `multipleOf` model can no longer
+    // disagree above 2^53. Every `Some` return below used to be
+    // `Some(float)` — the f64 remainder of the point's PROJECTION — which
+    // is wrong in both directions under an exact-integer wire:
+    // `[9007199254740993, 9007199254740993] x 3` read unsatisfiable though
+    // 9007199254740993 = 3 x 3002399751580331 (a tool rejection), and its
+    // `multipleOf: 9007199254740992` twin read satisfiable though
+    // 9007199254740993 % 9007199254740992 == 1 (strict shipped on a
+    // callable-by-nothing window).
+    //
+    // This path serves the EXACT-INTEGER wire assumption (the same one the
+    // exact i128 bounds arms already serve). The f64 path below stays for
+    // every shape exactness cannot reach: a genuinely fractional multiple
+    // (the round-28/29 representation machinery), and an integral multiple
+    // at or past 2^127 where `integral_f64_exact` declines.
+    if let Some(exact_multiple) = integral_f64_exact(multiple) {
+        return Some(integral.checked_rem(exact_multiple)? == 0);
     }
     let bits = multiple.to_bits();
     let raw_exponent = ((bits >> 52) & 0x7ff) as i64;
@@ -8844,11 +8857,22 @@ fn pinned_object_value_compatible_with(
         {
             return false;
         }
-        // Round 43 (fresh review, live-proven): the closure binds here too.
-        // A properties-less side carrying `additionalProperties: false`
-        // admits no key at all, so a member carrying one cleared nothing --
-        // the sibling key-set arm at the pair level already draws this line.
-        if other.get("additionalProperties") == Some(&Value::Bool(false)) && !member_obj.is_empty()
+        // Round 43 (fresh r12 review, live-proven): the closure model the
+        // pair judge's OWN cross-side key-set arm states — with no declared
+        // properties at all, `additionalProperties: false` bans EVERY key,
+        // so an object-valued pin carrying any key admits no instance. The
+        // value-side arm stopped at required-coverage and certified the
+        // pair: `schema_pair_satisfiable({"enum":[{"a":1}]},
+        // {"type":"object","additionalProperties":false})` returned true
+        // and shipped `strict: true` on a node the closure empties.
+        // Reachable because `inject_properties_on_bare_objects` skips the
+        // injection whenever `additionalProperties` is present, so this arm
+        // is exactly where that shape lands. `patternProperties` could
+        // admit the name, so its presence abstains — the same guard the
+        // pair-judge arm draws.
+        if other.get("additionalProperties") == Some(&Value::Bool(false))
+            && other.get("patternProperties").is_none()
+            && !member_obj.is_empty()
         {
             return false;
         }
@@ -8896,7 +8920,7 @@ fn pinned_object_value_compatible_with(
                 // judgment abstains compatible — the same hostile-input
                 // line the enum arms draw.
                 if let Some(const_value) = property_schema.get("const")
-                    && !pinned_values_equal(member_value, const_value)
+                    && !schema_value_equal(member_value, const_value)
                 {
                     return false;
                 }
@@ -8904,7 +8928,7 @@ fn pinned_object_value_compatible_with(
                     && enum_members_within_judge_cap(members)
                     && !members
                         .iter()
-                        .any(|candidate| pinned_values_equal(candidate, member_value))
+                        .any(|candidate| schema_value_equal(candidate, member_value))
                 {
                     return false;
                 }
@@ -9088,6 +9112,34 @@ fn wrapper_witness(
             .iter()
             .any(|child| side_carries_unprovable_domain(child, depth - 1))
     }
+    // Exact numeric unions are the one domain family the N-way judge below
+    // can compose. Keep every other shape on the fail-closed screen above;
+    // fractional edges and nested property/item domains in particular must
+    // not let the exact-edge joint scan certify a witness outside a side.
+    fn side_is_exact_numeric_composition(side: &Value, depth: usize) -> bool {
+        let Some(obj) = side.as_object() else {
+            return false;
+        };
+        obj.iter().all(|(key, value)| match key.as_str() {
+            "type" => true,
+            "minimum" | "exclusiveMinimum" | "maximum" | "exclusiveMaximum" => {
+                bounds_number(value).is_some()
+            }
+            "multipleOf" => value
+                .as_f64()
+                .is_some_and(|multiple| multiple.is_finite() && multiple > 0.0),
+            "anyOf" | "oneOf" => {
+                depth > 0
+                    && value.as_array().is_some_and(|branches| {
+                        !branches.is_empty()
+                            && branches
+                                .iter()
+                                .all(|branch| side_is_exact_numeric_composition(branch, depth - 1))
+                    })
+            }
+            _ => false,
+        })
+    }
     // Round 33 (fresh r6 review): a side's own compiled pattern and its
     // property-pattern map are built ONCE per side — they depend only on
     // the side, not on the member — instead of an O(properties) BTreeMap
@@ -9197,7 +9249,11 @@ fn wrapper_witness(
             DOMAIN_SCAN_DEPTH,
         )) + usize::from(sibling_unprovable)
             + usize::from(other_unprovable);
-        if unprovable_domains >= 2 {
+        let exact_numeric_composition = [Some(alternative), sibling, Some(other)]
+            .into_iter()
+            .flatten()
+            .all(|side| side_is_exact_numeric_composition(side, DOMAIN_SCAN_DEPTH));
+        if unprovable_domains >= 2 && !exact_numeric_composition {
             return false;
         }
         // Round 48 (fresh review, live-proven): ONE lattice side beside TWO
@@ -9653,7 +9709,7 @@ fn schema_pair_satisfiable(
         // other side's own pin exactly.
         if let Some(const_value) = pinned.get("const") {
             if let Some(other_const) = other.get("const")
-                && !pinned_values_equal(const_value, other_const)
+                && !schema_value_equal(const_value, other_const)
             {
                 return false;
             }
@@ -9661,7 +9717,7 @@ fn schema_pair_satisfiable(
                 if enum_pair_chaseable {
                     if !other_members
                         .iter()
-                        .any(|member| pinned_values_equal(member, const_value))
+                        .any(|member| schema_value_equal(member, const_value))
                     {
                         return false;
                     }
@@ -10766,6 +10822,107 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
     walk(schema)
 }
 
+/// One side's combined numeric window edge, as the crossing tests read it:
+/// the exact `i128` value when the BINDING spelling is exactly
+/// representable, the f64 projection every caller can compare, and whether
+/// the value must merely reach the edge or clear it.
+#[derive(Clone, Copy)]
+struct WindowEdge {
+    exact: Option<i128>,
+    projected: f64,
+    inclusive: bool,
+}
+
+/// One side's combined lower or upper edge, from BOTH documented spellings
+/// (`minimum` beside `exclusiveMinimum`, `maximum` beside
+/// `exclusiveMaximum`): the window's true boundary is the stricter of the
+/// two, and at a tie the exclusive spelling is the stricter one — the value
+/// must clear it, not merely reach it.
+fn window_edge(
+    obj: &Map<String, Value>,
+    inclusive_key: &str,
+    exclusive_key: &str,
+    stricter_exact: fn(i128, i128) -> i128,
+    stricter: fn(f64, f64) -> f64,
+) -> Option<WindowEdge> {
+    let inclusive_exact = obj.get(inclusive_key).and_then(bounds_number);
+    let exclusive_exact = obj.get(exclusive_key).and_then(bounds_number);
+    let inclusive = obj.get(inclusive_key).and_then(Value::as_f64);
+    let exclusive = obj.get(exclusive_key).and_then(Value::as_f64);
+    match (inclusive, exclusive) {
+        (Some(inclusive_value), Some(exclusive_value)) => {
+            match (inclusive_exact, exclusive_exact) {
+                (Some(inclusive_int), Some(exclusive_int)) => {
+                    let exact = stricter_exact(inclusive_int, exclusive_int);
+                    // Both spellings carry exact integers, so the tie
+                    // rule reads from the exact comparison: the f64
+                    // projection can tie spellings whose true values
+                    // differ by less than one ulp and pick the weaker
+                    // one's inclusivity.
+                    let from_inclusive = exact == inclusive_int && inclusive_int != exclusive_int;
+                    Some(WindowEdge {
+                        exact: Some(exact),
+                        projected: stricter(inclusive_value, exclusive_value),
+                        inclusive: from_inclusive,
+                    })
+                }
+                _ => {
+                    let projected = stricter(inclusive_value, exclusive_value);
+                    let from_inclusive =
+                        projected == inclusive_value && inclusive_value != exclusive_value;
+                    // Round 43 (fresh r12 review, live-proven): the
+                    // fallback discarded BOTH exact values whenever
+                    // EITHER spelling was non-exact, so an edge whose
+                    // BINDING spelling carried an exact integer lost it
+                    // and the conservative tie rule in the crossing arms
+                    // then read a boundary-touching satisfiable pair as
+                    // crossed: `{"minimum":10}` beside
+                    // `{"maximum":10,"exclusiveMaximum":10.5}`
+                    // (`b_upper` = inclusive 10 / exclusive 10.5, only
+                    // the inclusive spelling exact) returned crossed
+                    // though the intersection is exactly `{10}`, and
+                    // the pair judge failed the tool closed — probing
+                    // both argument orders did not rescue it, because
+                    // the same edge collapses in both directions.
+                    //
+                    // The binding spelling is the one the projection
+                    // picked: the inclusive one when `from_inclusive`,
+                    // otherwise the exclusive one (at a projected tie
+                    // `projected == exclusive_value` too, and the
+                    // exclusive spelling is the stricter one there).
+                    // Carrying ITS exact value is sound because
+                    // `bounds_number` normalizes an integral f64
+                    // losslessly, so the exact value projects back onto
+                    // the very `projected` this edge carries; a
+                    // non-exact binding spelling still yields `None`
+                    // and keeps the conservative tie rule.
+                    let exact = if from_inclusive {
+                        inclusive_exact
+                    } else {
+                        exclusive_exact
+                    };
+                    Some(WindowEdge {
+                        exact,
+                        projected,
+                        inclusive: from_inclusive,
+                    })
+                }
+            }
+        }
+        (Some(inclusive_value), None) => Some(WindowEdge {
+            exact: inclusive_exact,
+            projected: inclusive_value,
+            inclusive: true,
+        }),
+        (None, Some(exclusive_value)) => Some(WindowEdge {
+            exact: exclusive_exact,
+            projected: exclusive_value,
+            inclusive: false,
+        }),
+        (None, None) => None,
+    }
+}
+
 /// Whether the documented numeric bounds of the two sides admit no common
 /// number: the lower edges and upper edges combine per side — the stricter
 /// of the two spellings when a node carries both forms — and the windows
@@ -10802,65 +10959,7 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
     // normalizes through `bounds_number` anyway, so the residual ambiguity
     // needs a genuinely fractional edge — where the f64 comparison is
     // exact.)
-    #[derive(Clone, Copy)]
-    struct WindowEdge {
-        exact: Option<i128>,
-        projected: f64,
-        inclusive: bool,
-    }
-    let edge = |obj: &Map<String, Value>,
-                inclusive_key: &str,
-                exclusive_key: &str,
-                stricter_exact: fn(i128, i128) -> i128,
-                stricter: fn(f64, f64) -> f64|
-     -> Option<WindowEdge> {
-        let inclusive_exact = obj.get(inclusive_key).and_then(bounds_number);
-        let exclusive_exact = obj.get(exclusive_key).and_then(bounds_number);
-        let inclusive = obj.get(inclusive_key).and_then(Value::as_f64);
-        let exclusive = obj.get(exclusive_key).and_then(Value::as_f64);
-        match (inclusive, exclusive) {
-            (Some(inclusive_value), Some(exclusive_value)) => {
-                match (inclusive_exact, exclusive_exact) {
-                    (Some(inclusive_int), Some(exclusive_int)) => {
-                        let exact = stricter_exact(inclusive_int, exclusive_int);
-                        // Both spellings carry exact integers, so the tie
-                        // rule reads from the exact comparison: the f64
-                        // projection can tie spellings whose true values
-                        // differ by less than one ulp and pick the weaker
-                        // one's inclusivity.
-                        let from_inclusive =
-                            exact == inclusive_int && inclusive_int != exclusive_int;
-                        Some(WindowEdge {
-                            exact: Some(exact),
-                            projected: stricter(inclusive_value, exclusive_value),
-                            inclusive: from_inclusive,
-                        })
-                    }
-                    _ => {
-                        let projected = stricter(inclusive_value, exclusive_value);
-                        let from_inclusive =
-                            projected == inclusive_value && inclusive_value != exclusive_value;
-                        Some(WindowEdge {
-                            exact: None,
-                            projected,
-                            inclusive: from_inclusive,
-                        })
-                    }
-                }
-            }
-            (Some(inclusive_value), None) => Some(WindowEdge {
-                exact: inclusive_exact,
-                projected: inclusive_value,
-                inclusive: true,
-            }),
-            (None, Some(exclusive_value)) => Some(WindowEdge {
-                exact: exclusive_exact,
-                projected: exclusive_value,
-                inclusive: false,
-            }),
-            (None, None) => None,
-        }
-    };
+    let edge = window_edge;
     // Round 35 (fresh r8 review, live-proven): the crossing test read
     // bounds only, so a `multipleOf` composed with the joint window into
     // callable-by-nothing: `anyOf:[{type:number,multipleOf:1e300},
@@ -12144,7 +12243,7 @@ fn strip_unsupported_strict_keywords(obj: &mut Map<String, Value>) -> usize {
                     // that does not exist.
                     !members
                         .iter()
-                        .any(|member| pinned_values_equal(member, &const_value))
+                        .any(|member| schema_value_equal(member, &const_value))
                 });
             if !disjoint {
                 obj.insert("const".into(), const_value);
@@ -12159,7 +12258,7 @@ fn strip_unsupported_strict_keywords(obj: &mut Map<String, Value>) -> usize {
             .is_some_and(|members| {
                 members
                     .iter()
-                    .any(|member| pinned_values_equal(member, &const_value))
+                    .any(|member| schema_value_equal(member, &const_value))
             })
         {
             // The enum CONTAINS the const: the authored contract is the
@@ -35924,7 +36023,7 @@ mod strict_fixwave_r26 {
         // Round 26 M2: the raw-bytes-plus-`0`-separator encoding let a NUL
         // inside one key collide with a two-entry spelling of the same
         // byte stream — the probe printed identical canonical bytes for
-        // these two values while `pinned_values_equal` is false, violating
+        // these two values while `schema_value_equal` is false, violating
         // the injectivity doc claim. Length prefixes make the stream
         // self-delimiting.
         let two_entries = json!({"x": false, "y": 5});
@@ -35939,7 +36038,7 @@ mod strict_fixwave_r26 {
              (NUL-key forgery)"
         );
         assert!(
-            !pinned_values_equal(&two_entries, &forged_key),
+            !schema_value_equal(&two_entries, &forged_key),
             "the values are genuinely unequal; only the encoding was"
         );
         // And the original collision family: an array versus a single
@@ -37008,11 +37107,23 @@ mod strict_fixwave_r29 {
 
     #[test]
     fn integral_multiple_disagreement_is_decisive_above_two_pow_53() {
-        // Round 29 (E1): `2^53+1` divides by 3 in i128, but its parsed
-        // double is `2^53` — and the wire parses every instance the same
-        // way. For an exactly-representable integral multiple the IEEE
-        // reading IS the wire reading, so disagreement is decisive, not
-        // a representation zone.
+        // Round 43 (fresh r12 review) REVERSES the round-29 (E1) reading
+        // this pin used to freeze. Round 29 decided an integral-multiple
+        // disagreement in favour of the f64 remainder of the member's
+        // PROJECTION (`2^53+1` divides by 3 in i128, its parsed double
+        // `2^53` does not), on the premise that the wire parses every
+        // instance the same way. Lane L20 recorded that premise as
+        // UNVERIFIED — it holds for an f64-parsing wire such as ajv and
+        // fails for an exact-integer wire — and the same hybrid made the
+        // judge wrong in BOTH directions: a satisfiable window was
+        // rejected and an unsatisfiable one shipped `strict: true`. The
+        // bounds model is exact i128; the `multipleOf` model now matches
+        // it whenever both the point and the multiple are integral.
+        //
+        // The f64 path still serves every shape exactness cannot reach —
+        // a genuinely fractional multiple, or an integral one at or past
+        // 2^127 — pinned by `fractional_multiple_of_judges_integral_members`
+        // and `the_fractional_multiple_path_keeps_its_own_reading`.
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"n": {"type": "number",
@@ -37020,10 +37131,10 @@ mod strict_fixwave_r29 {
             "required": ["n"]
         }));
         assert!(
-            !all,
-            "the wire rejects every rounded instance of the member"
+            all,
+            "9007199254740993 = 3 x 3002399751580331 under the exact-integer wire"
         );
-        assert_eq!(strict, Some(false));
+        assert_eq!(strict, Some(true));
         // Control: a member both readings accept keeps shipping.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -45476,3 +45587,288 @@ mod strict_fixwave_r48_perf {
     }
 }
 
+
+/// Round-43 fix-wave pins (fresh r12 review, judge-soundness split): each
+/// pins one predicate that answered the satisfiability/overlap question
+/// wrongly — a false "crossed"/"disjoint" rejects a tool that would have
+/// worked, a false "satisfiable" ships `strict: true` callable by nothing.
+#[cfg(test)]
+mod strict_fixwave_judge_soundness {
+    use super::*;
+    use serde_json::json;
+
+    fn verdict(schema: Value) -> (bool, Option<bool>) {
+        let mut tools = vec![Tool {
+            tool_type: None,
+            name: "probe".to_string(),
+            description: "probe".to_string(),
+            input_schema: schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }];
+        let all = prepare_tools_for_strict_mode(&mut tools);
+        (all, tools[0].strict)
+    }
+
+    fn obj(value: Value) -> Map<String, Value> {
+        value.as_object().expect("map").clone()
+    }
+
+    fn windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+        numeric_windows_cross(a, b) || numeric_windows_cross(b, a)
+    }
+
+    // --- Fix 1: the dual-spelling fallback discarded BOTH exact values ---
+    #[test]
+    fn a_dual_spelling_edge_keeps_its_exact_binding_bound() {
+        // `b`'s upper edge carries `maximum: 10` (exact) beside
+        // `exclusiveMaximum: 10.5` (fractional, so `bounds_number`
+        // declines it). The INCLUSIVE spelling is the binding one
+        // (10 < 10.5), and its exact value used to be thrown away with the
+        // non-exact one — the conservative tie rule then read the
+        // boundary-touching pair as crossed and failed the tool closed.
+        // The intersection is exactly `{10}`.
+        let a = obj(json!({"type": "integer", "minimum": 10}));
+        let b = obj(json!({"type": "integer", "maximum": 10, "exclusiveMaximum": 10.5}));
+        assert!(
+            !numeric_windows_cross(&a, &b),
+            "the intersection is exactly {{10}}"
+        );
+        assert!(
+            !numeric_windows_cross(&b, &a),
+            "and the reverse probe agrees"
+        );
+        // The 1e300 twin the finding names.
+        let b = obj(json!({"type": "integer", "maximum": 10, "exclusiveMaximum": 1e300}));
+        assert!(!numeric_windows_cross(&a, &b));
+        assert!(!numeric_windows_cross(&b, &a));
+    }
+
+    #[test]
+    fn a_dual_spelling_edge_keeps_the_open_boundary_cases_closed() {
+        // Control 1: the EXCLUSIVE spelling binds and is exact — an
+        // exclusive edge at the touching point still crosses.
+        let a = obj(json!({"type": "integer", "minimum": 10}));
+        let b = obj(json!({"type": "integer", "exclusiveMaximum": 10}));
+        assert!(windows_cross(&a, &b));
+        assert!(windows_cross(&b, &a));
+        // Control 2: the exclusive spelling binds and is NOT exact — the
+        // edge keeps no exact value and the projected crossing arms decide.
+        let a2 = obj(json!({"type": "integer", "minimum": 11}));
+        let b2 = obj(json!({"type": "integer", "maximum": 20, "exclusiveMaximum": 10.5}));
+        assert!(windows_cross(&a2, &b2));
+        assert!(windows_cross(&b2, &a2));
+        // Control 2b: the same non-exact binding edge, but the windows
+        // still overlap as reals — no crossing.
+        let b3 = obj(json!({"type": "integer", "maximum": 20, "exclusiveMaximum": 10.5}));
+        assert!(!windows_cross(&a, &b3));
+        assert!(!windows_cross(&b3, &a));
+        // Control 3: both spellings exact and the window genuinely empty.
+        let a = obj(json!({"type": "integer", "minimum": 0, "exclusiveMinimum": 10}));
+        let b = obj(json!({"type": "integer", "maximum": 5}));
+        assert!(windows_cross(&a, &b));
+        assert!(windows_cross(&b, &a));
+        // Control 4: a single-spelling edge still decides exactly.
+        let a = obj(json!({"type": "integer", "minimum": 10}));
+        let b = obj(json!({"type": "integer", "maximum": 10}));
+        assert!(!windows_cross(&a, &b));
+        assert!(!windows_cross(&b, &a));
+    }
+
+    // --- Fix 2: integral `multipleOf` judged in f64 while bounds are i128 ---
+    #[test]
+    fn an_integral_multiple_of_is_judged_exactly_above_two_pow_53() {
+        // 9007199254740993 = 3 x 3002399751580331: satisfiable under an
+        // exact-integer wire. The f64 remainder of the point's PROJECTION
+        // (9007199254740992.0 % 3.0 == 2.0) called the window empty and the
+        // tool was rejected.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 9007199254740993i64,
+                "maximum": 9007199254740993i64,
+                "multipleOf": 3
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(all, "9007199254740993 IS a multiple of 3");
+        assert_eq!(strict, Some(true));
+        // Twin: 9007199254740993 % 9007199254740992 == 1 — unsatisfiable.
+        // The f64 remainder (9007199254740992.0 % 9007199254740992.0 == 0.0)
+        // called it satisfiable and shipped `strict: true` on a window the
+        // wire admits nothing of.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 9007199254740993i64,
+                "maximum": 9007199254740993i64,
+                "multipleOf": 9007199254740992i64
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(
+            !all,
+            "9007199254740993 is NOT a multiple of 9007199254740992"
+        );
+        assert_eq!(strict, Some(false));
+    }
+
+    #[test]
+    fn the_fractional_multiple_path_keeps_its_own_reading() {
+        // The exact path serves integral multiples only; a genuinely
+        // fractional multiple keeps the round-28/29 f64 machinery.
+        assert_eq!(
+            fractional_multiple_verdict(3, 3.0, 0.7),
+            Some(false),
+            "3 / 0.7 is not an integer under either reading"
+        );
+        assert_eq!(fractional_multiple_verdict(3, 3.0, 0.5), Some(true));
+        // An integral multiple past 2^127 keeps the f64 path too, and the
+        // shift bound there abstains (`window_admits_all_wire_multiples`
+        // decides the huge-multiple shapes on its own magnitude shortcut).
+        assert_eq!(fractional_multiple_verdict(1, 1.0, 1e300), None);
+        // And the integral path is exact.
+        assert_eq!(
+            fractional_multiple_verdict(9007199254740993, 9007199254740992.0, 3.0),
+            Some(true)
+        );
+        assert_eq!(
+            fractional_multiple_verdict(9007199254740993, 9007199254740992.0, 9007199254740992.0),
+            Some(false)
+        );
+    }
+
+    // --- Fix 3: the pin-free wrapper fallback judged the trio pairwise ---
+    #[test]
+    fn a_wrapper_trio_is_judged_jointly_on_the_lcm_dimension() {
+        // Every PAIR admits a point (10 for 5-vs-3's window, 6 for 3-vs-2,
+        // 15 for 5-vs-2) so the pairwise fallback certified the trio; the
+        // joint domain needs lcm(5, 3, 2) = 30 > 20.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer", "minimum": 1, "maximum": 20, "multipleOf": 5,
+                "anyOf": [{
+                    "type": "integer", "minimum": 1, "maximum": 20, "multipleOf": 3,
+                    "anyOf": [
+                        {"type": "integer", "multipleOf": 2},
+                        {"type": "integer", "multipleOf": 4}
+                    ]
+                }]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(
+            !all,
+            "lcm(5, 3, 2) = 30 > 20: no instance satisfies the trio"
+        );
+        assert_eq!(strict, Some(false));
+    }
+
+    #[test]
+    fn a_jointly_satisfiable_trio_still_ships() {
+        // Keep-side: the same trio in a window that holds lcm(5, 3, 2) = 30.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer", "minimum": 1, "maximum": 60, "multipleOf": 5,
+                "anyOf": [{
+                    "type": "integer", "minimum": 1, "maximum": 60, "multipleOf": 3,
+                    "anyOf": [
+                        {"type": "integer", "multipleOf": 2},
+                        {"type": "integer", "multipleOf": 4}
+                    ]
+                }]
+            }},
+            "required": ["n"],
+            "additionalProperties": false
+        }));
+        assert!(all, "30 clears every side");
+        assert_eq!(strict, Some(true));
+    }
+
+    // --- Fix 4: the value-side closure arm ignored `additionalProperties` ---
+    #[test]
+    fn a_closure_without_properties_bans_every_pinned_key() {
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(
+            !schema_pair_satisfiable(
+                &json!({"enum": [{"a": 1}]}),
+                &json!({"type": "object", "additionalProperties": false}),
+                &Value::Null,
+                0,
+                &mut budget
+            ),
+            "the closure bans every key, so the only member admits no instance"
+        );
+        // Keep-side: an empty object clears it.
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(schema_pair_satisfiable(
+            &json!({"enum": [{}]}),
+            &json!({"type": "object", "additionalProperties": false}),
+            &Value::Null,
+            0,
+            &mut budget
+        ));
+        // Keep-side: `patternProperties` could admit the name, so the arm
+        // abstains exactly as the pair judge's own key-set arm does.
+        let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+        assert!(schema_pair_satisfiable(
+            &json!({"enum": [{"a": 1}]}),
+            &json!({
+                "type": "object",
+                "additionalProperties": false,
+                "patternProperties": {"^a$": {"type": "integer"}}
+            }),
+            &Value::Null,
+            0,
+            &mut budget
+        ));
+    }
+
+    // --- Fix 5: two pin-value equality implementations disagreed ---
+    #[test]
+    fn one_pin_equality_serves_every_call_site() {
+        // Nine levels: past the depth-8 guard `pinned_values_equal` used
+        // to fail closed on, so the same value pair read as "not contained"
+        // in the strict lane and "equal" in the XAI lane.
+        let mut deep = json!(1);
+        let mut twin = json!(1.0);
+        for _ in 0..9 {
+            deep = json!({"k": deep});
+            twin = json!({"k": twin});
+        }
+        assert!(
+            schema_value_equal(&deep, &twin),
+            "one implementation, unbounded and exact"
+        );
+        // The strict lane's containment check routes through it too.
+        let target = json!({"enum": [twin.clone()]});
+        assert!(value_satisfies_target_value_pins(
+            &deep,
+            target.as_object().expect("map")
+        ));
+        // Mixed integral spellings decide exactly, not through f64.
+        assert!(schema_value_equal(
+            &json!(1152921504606846976i64),
+            &json!(1152921504606846976.0)
+        ));
+        assert!(!schema_value_equal(
+            &json!(9007199254740992.0),
+            &json!(9007199254740993i64)
+        ));
+        // The `pin_discriminated` hazard `schema_value_equal`'s own doc
+        // names: `{"const":1}` and `{"const":1.0}` are ONE pin.
+        assert!(schema_value_equal(&json!(1), &json!(1.0)));
+        // Genuinely different values still differ.
+        assert!(!schema_value_equal(&deep, &json!({"k": 2})));
+    }
+}
