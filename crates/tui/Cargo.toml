@@ -47,7 +47,7 @@ codewhale-workflow = { path = "../workflow", version = "0.9.12" }
 codewhale-workflow-js = { path = "../workflow-js", version = "0.9.12" }
 async-stream = "0.3.6"
 async-trait.workspace = true
-base64 = "0.22.1"
+base64 = "0.23"
 axum.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
@@ -72,9 +72,9 @@ reqwest = { workspace = true, features = ["blocking", "stream", "form", "http2"]
 rusqlite.workspace = true
 rmcp = { version = "3.13", default-features = false, features = ["auth", "client"] }
 rustls.workspace = true
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 similar = { version = "3", features = ["unicode"] }
-ansi-to-tui = { version = "8.0.1", default-features = false }
+ansi-to-tui = { version = "9", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
