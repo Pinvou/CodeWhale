@@ -7622,12 +7622,12 @@ enum DeepSeekBaseUrlKind {
 }
 
 fn known_deepseek_base_url_kind(base_url: &str) -> Option<DeepSeekBaseUrlKind> {
-    let normalized = base_url.trim_end_matches('/');
-    if normalized.eq_ignore_ascii_case("https://api.deepseek.com/beta") {
+    // Derived from the config crate's canonical predicates — the same ones the
+    // chat strip and the beta routing read — so the doctor's classifier cannot
+    // drift from the wire surfaces that report on it.
+    if crate::config::deepseek_base_url_is_canonical_beta(base_url) {
         Some(DeepSeekBaseUrlKind::Beta)
-    } else if normalized.eq_ignore_ascii_case("https://api.deepseek.com")
-        || normalized.eq_ignore_ascii_case("https://api.deepseek.com/v1")
-    {
+    } else if crate::config::deepseek_base_url_is_canonical_non_beta(base_url) {
         Some(DeepSeekBaseUrlKind::NonBeta)
     } else {
         None
