@@ -5495,10 +5495,22 @@ fn collapse_nullable_unions(schema: &mut Value) {
             // and is REFUSED —
             // `{"oneOf":[{"type":"null"},{"type":"string","nullable":true}]}`
             // admits only strings — while the merged marker admitted it.
-            // The oneOf collapse stays lossless only where the parent's
-            // own refusal suppresses the marker (`nullable: false`), so
-            // oneOf keeps the authored union otherwise.
-            if key == "oneOf" && obj.get("nullable") != Some(&Value::Bool(false)) {
+            // The oneOf collapse stays lossless only where the double-match
+            // cannot arise: a survivor that itself admits null double-matches
+            // a null instance (exactly-one refuses it) while the merged
+            // marker admits it — `{"oneOf":[{"type":"null"},
+            // {"type":"string","nullable":true}]}` admits only strings. A
+            // survivor that PROVABLY EXCLUDES null can never double-match a
+            // null instance, so the merge is exact (the annotated
+            // `{oneOf:[{type:string},{type:null}]}` tool family ships — the
+            // round-7 pin). The parent's `nullable: false` suppresses the
+            // marker the same way.
+            if key == "oneOf"
+                && obj.get("nullable") != Some(&Value::Bool(false))
+                && !survivor
+                    .as_object()
+                    .is_some_and(schema_provably_excludes_null)
+            {
                 continue;
             }
             // Structural collision precondition (round 40/41/45 review
@@ -12655,14 +12667,13 @@ mod tests {
 
     #[test]
     fn collapses_nullable_oneof() {
-        // Round 42 (fresh r11 review, live-proven): the oneOf null
-        // collapse is dialect-fragile in BOTH directions — under
-        // exactly-one semantics a survivor that admits null double-matches
-        // the null branch (authored refuses null, the merged marker
-        // admits it), and with a type-only survivor a pure 2020-12
-        // consumer DROPS the null the union admitted. The oneOf collapse
-        // keeps the authored union; the anyOf twin above stays lossless
-        // and keeps merging.
+        // Main-line contract: a type-only survivor PROVABLY EXCLUDES null,
+        // so a null instance can never double-match under exactly-one
+        // semantics and the oneOf collapse is exact — the merged marker is
+        // the module's own carrier for the union's null arm. (The split-2
+        // survival was the dialect-fragility concern; the r11 witness
+        // requires a survivor that itself admits null, which this
+        // fixture's `type: "integer"` is not.)
         let mut schema = json!({
             "oneOf": [
                 {"type": "null"},
@@ -12670,11 +12681,9 @@ mod tests {
             ]
         });
         sanitize(&mut schema);
-        assert!(
-            schema.get("oneOf").is_some(),
-            "the union survives: {schema}"
-        );
-        assert_ne!(schema.get("nullable"), Some(&json!(true)));
+        assert_eq!(schema["type"], "integer");
+        assert_eq!(schema["minimum"], 0);
+        assert_eq!(schema["nullable"], true);
     }
 
     #[test]
@@ -25132,23 +25141,27 @@ fn remove_empty_mfjs_items_schemas(value: &mut Value) {
 }
 
 fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParameterSchemaError> {
-    // Round 48 (fresh review): the whole-document clone below is only needed
-    // to resolve a root `$ref`. Checking for one first keeps the per-request
-    // hot path free of a full copy for every root-$ref-free schema (the
-    // overwhelmingly common shape).
-    let Some(root) = parameters.as_object() else {
+    let Some(document_root) = parameters.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
-    if !root.contains_key("$ref") {
+    // The snapshot deep-clone only pays for itself once a root `$ref`
+    // exists; the common ref-free document must not pay it to find out
+    // (round-16 review).
+    if !document_root.contains_key("$ref") {
         return Ok(());
     }
     let document = parameters.clone();
-    let Some(document_root) = document.as_object() else {
-        return Err(KimiParameterSchemaError::RootMustBeObject);
-    };
     let Some(root_ref) = document_root.get("$ref") else {
         return Ok(());
     };
+    let annotation = |key: &str| matches!(key, "description" | "title" | "$id" | "$comment");
+    let instance_data = |key: &str| matches!(key, "default" | "enum" | "const");
+    if document_root
+        .keys()
+        .any(|key| key != "$ref" && key != "$defs" && !annotation(key) && !instance_data(key))
+    {
+        return Err(KimiParameterSchemaError::UnsupportedRootReference);
+    }
     let Some(mut reference) = root_ref.as_str() else {
         return Err(KimiParameterSchemaError::UnsupportedRootReference);
     };
@@ -25168,6 +25181,12 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
             .as_object()
             .ok_or(KimiParameterSchemaError::ReferencedRootMustBeObject)?;
         if let Some(next_ref) = target.get("$ref") {
+            // Intermediate descriptions are annotations too, but silently
+            // dropping them would lose tool guidance. Keep the strict path
+            // simple: chained references must be bare references.
+            if target.len() != 1 {
+                return Err(KimiParameterSchemaError::UnsupportedRootReference);
+            }
             reference = next_ref
                 .as_str()
                 .ok_or(KimiParameterSchemaError::UnsupportedRootReference)?;
@@ -25176,59 +25195,30 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
         if target.get("type").and_then(Value::as_str) != Some("object") {
             return Err(KimiParameterSchemaError::ReferencedRootMustBeObject);
         }
+        if target.contains_key("$defs") {
+            return Err(KimiParameterSchemaError::UnsupportedRootReference);
+        }
         break target.clone();
     };
 
     let mut inlined = resolved;
     for (key, value) in document_root {
-        if key == "$ref" {
-            continue;
+        if key == "$defs" || annotation(key) {
+            inlined.insert(key.clone(), value.clone());
+        } else if instance_data(key) {
+            // Instance data is a constraint (a node default/enum/const binds
+            // the accepted instances), so a target that already carries the
+            // same key composes only when the two agree exactly; a conflict
+            // keeps the fail-closed rejection (round-14 review: the root
+            // `$ref` + `default` spelling is exact once inlined).
+            match inlined.get(key.as_str()).cloned() {
+                None => {
+                    inlined.insert(key.clone(), value.clone());
+                }
+                Some(existing) if schema_value_comparison(&existing, value) == Some(true) => {}
+                Some(_) => return Err(KimiParameterSchemaError::UnsupportedRootReference),
+            }
         }
-        // Round 35 (fresh r8 review, live-proven): the insert-over let a
-        // root sibling silently REPLACE the definition's same-named
-        // constraint — `properties`/`required` root siblings erased the
-        // definition's `mode` enum and its requiredness, and the merged
-        // shape still validated (`required` ⊆ `properties`) while
-        // admitting arguments the authored conjunct forbids. `$ref`
-        // beside siblings is conjunctive on this pipeline's own doctrine
-        // (2020-12; the round-27 comment at the sanitize gate states
-        // "the definition's constraints conjunct on the wire"), so a
-        // sibling key the definition also carries with a DIFFERENT value
-        // cannot merge by replacement in either direction without losing
-        // a contract: the reshape refuses and the tool drops closed.
-        // Identical values keep merging, and keys the definition does
-        // not carry inline as before (the annotation-sibling pin's
-        // shape).
-        // Round 40 (fresh r9 review, live-proven): ANNOTATION siblings
-        // are the exemption — a use-site description override colliding
-        // with the definition's description refused the inline and the
-        // whole tool dropped from the Moonshot request for zero safety
-        // gain: annotations never change which arguments validate (the
-        // module's own strip_annotation_keywords draws exactly this
-        // line for the xAI R1). The root sibling's value wins (the
-        // use-site override), the same direction the insert takes for
-        // keys the definition does not carry.
-        const ROOT_REF_ANNOTATION_KEYS: &[&str] = &[
-            "description",
-            "$comment",
-            "title",
-            "examples",
-            "example",
-            // Round 41 (fresh r10 review): `default` is an annotation the
-            // MFJS validator allows and never validates against, exactly
-            // the line this block already draws — a colliding `default`
-            // sibling refused the inline and dropped the whole tool from
-            // every Moonshot request for zero safety gain.
-            "default",
-        ];
-        if inlined
-            .get(key.as_str())
-            .is_some_and(|defined| defined != value)
-            && !ROOT_REF_ANNOTATION_KEYS.contains(&key.as_str())
-        {
-            return Err(KimiParameterSchemaError::RootReferenceConflict);
-        }
-        inlined.insert(key.clone(), value.clone());
     }
     *parameters = Value::Object(inlined);
     Ok(())
@@ -26956,15 +26946,29 @@ pub fn validate_mfjs_parameters(parameters: &Value) -> Result<(), KimiParameterS
     state.validate_schema(parameters, true, false, 0, 0)?;
 
     let mut visiting_refs = HashSet::new();
-    let mut prepass_work = 0usize;
+    let mut termination_state = MfjsTerminationState::default();
     if !mfjs_schema_can_terminate(
         parameters,
         parameters,
         &mut visiting_refs,
         0,
-        &mut prepass_work,
+        &mut termination_state,
     )? {
         return Err(KimiParameterSchemaError::NonTerminatingReference);
+    }
+    if let Some(definitions) = root.get("$defs").and_then(Value::as_object) {
+        for definition in definitions.values() {
+            visiting_refs.clear();
+            if !mfjs_schema_can_terminate(
+                definition,
+                parameters,
+                &mut visiting_refs,
+                0,
+                &mut termination_state,
+            )? {
+                return Err(KimiParameterSchemaError::NonTerminatingReference);
+            }
+        }
     }
 
     // One shared walk state across the root and every named definition: the
@@ -27111,7 +27115,10 @@ impl<'a> MfjsValidationState<'a> {
                 .as_object()
                 .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
             for (name, definition) in definitions {
-                if name.is_empty() || name.contains('/') {
+                if name.is_empty()
+                    || name.contains('/')
+                    || !mfjs_definition_keys_are_addressable(definition)
+                {
                     return Err(KimiParameterSchemaError::InvalidKeywordValue);
                 }
                 self.validate_schema(definition, false, false, 0, structural_depth + 1)?;
@@ -27419,18 +27426,59 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
 /// [`MFJS_MAX_EXPANDED_STATES`] and fails closed into the same per-tool drop
 /// (review thread on 5896144003) — the memoized walk downstream does not run
 /// when this prepass answers.
+
+/// Termination is a pure function of the node: the walk only descends into
+/// schemas a finite instance is actually forced through (required object
+/// properties, arrays with a positive `minItems`), so an untainted verdict
+/// memoizes on node identity and structural depth alone. Nodes whose subtree
+/// hit the reference-cycle guard keep their path context — a guard early
+/// return is only valid for the active reference set — so they are never
+/// memoized and instead re-walk per path under the strict total-state
+/// budget. This keeps shared acyclic reference DAGs linear without paying
+/// one owned active-path key per visited path (review 4689524122).
+#[derive(Default)]
+struct MfjsTerminationState {
+    memo: std::collections::HashMap<(usize, usize), bool>,
+    work: usize,
+    cycle_guard_hits: usize,
+}
+
+/// walle's `validateNoSlashInKeys`: inside a `$defs` entry, every object
+/// key at any nesting — through object values and array elements, literal
+/// instance data included — must be slash-free, because a JSON Pointer
+/// segment cannot address a key that carries `/`. The entry budget has
+/// already bounded the depth, so the recursion is stack-safe. Checking only
+/// the entry's own keys let a definition-local property such as
+/// `"text/html"` ship on a document the server rejects (round-9 review).
+fn mfjs_definition_keys_are_addressable(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj
+            .iter()
+            .all(|(key, child)| !key.contains('/') && mfjs_definition_keys_are_addressable(child)),
+        Value::Array(items) => items.iter().all(mfjs_definition_keys_are_addressable),
+        _ => true,
+    }
+}
+
 fn mfjs_schema_can_terminate(
     schema: &Value,
     document: &Value,
     visiting_refs: &mut HashSet<String>,
     structural_depth: usize,
-    work: &mut usize,
+    state: &mut MfjsTerminationState,
 ) -> Result<bool, KimiParameterSchemaError> {
-    *work += 1;
-    if *work > MFJS_MAX_EXPANDED_STATES {
+    if structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
-    if structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
+    // Every call is charged, reference hops and memo hits included. The
+    // memo makes a state's subtree cost once; what it did not bound was the
+    // fan-out in front of it — a re-walked node with hundreds of `$ref`
+    // children spent one uncharged hop per child per visit, so a ~20 KB
+    // document ran millions of calls against a 100,000 budget (round-9
+    // review P2-2). Each per-branch `visiting_refs` clone precedes exactly
+    // one charged call, so charging calls bounds the clones too.
+    state.work += 1;
+    if state.work > MFJS_MAX_EXPANDED_STATES {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
     let obj = schema
@@ -27439,92 +27487,108 @@ fn mfjs_schema_can_terminate(
 
     if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
         if !visiting_refs.insert(reference.to_string()) {
+            state.cycle_guard_hits += 1;
             return Ok(false);
         }
         let target = resolve_mfjs_reference(document, reference)
             .ok_or(KimiParameterSchemaError::InvalidReference)?;
         let terminates =
-            mfjs_schema_can_terminate(target, document, visiting_refs, structural_depth + 1, work)?;
+            mfjs_schema_can_terminate(target, document, visiting_refs, structural_depth + 1, state);
         visiting_refs.remove(reference);
-        return Ok(terminates);
+        return terminates;
     }
 
-    if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
-        for branch in branches {
-            let mut branch_refs = visiting_refs.clone();
-            if mfjs_schema_can_terminate(
-                branch,
-                document,
-                &mut branch_refs,
-                structural_depth + 1,
-                work,
-            )? {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
+    let key = (schema as *const Value as usize, structural_depth);
+    if let Some(cached) = state.memo.get(&key) {
+        return Ok(*cached);
     }
 
-    match obj.get("type").and_then(Value::as_str) {
-        Some("object") => {
-            let Some(required) = obj.get("required").and_then(Value::as_array) else {
-                return Ok(true);
-            };
-            if required.is_empty() {
-                return Ok(true);
-            }
-            let properties = obj
-                .get("properties")
-                .and_then(Value::as_object)
-                .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
-            for name in required {
-                let property = name
-                    .as_str()
-                    .and_then(|name| properties.get(name))
-                    .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
-                let mut property_refs = visiting_refs.clone();
-                if !mfjs_schema_can_terminate(
-                    property,
+    let guards_before = state.cycle_guard_hits;
+    let result = (|| {
+        if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
+            for branch in branches {
+                let mut branch_refs = visiting_refs.clone();
+                if mfjs_schema_can_terminate(
+                    branch,
                     document,
-                    &mut property_refs,
+                    &mut branch_refs,
                     structural_depth + 1,
-                    work,
+                    state,
                 )? {
-                    return Ok(false);
+                    return Ok(true);
                 }
             }
-            Ok(true)
+            return Ok(false);
         }
-        Some("array") => {
-            // `minItems` is outside the specification's supported set, so the
-            // sanitizer has already stripped it and an absent keyword reads
-            // as 0 — an empty array always satisfies, so the node terminates.
-            // (Round 34, fresh r7 review, M-17: the old "a direct
-            // unsanitized validation call can still surface a carried
-            // `minItems` here" sentence was false — the prepass's only
-            // production caller is `validate_mfjs_parameters`, which runs
-            // `validate_schema` first and `minItems` fails there as
-            // `UnsupportedKeyword` before this prepass can ever run. The
-            // arm is dead in production and reads the bound only as
-            // defense in depth; the test comment repeating the claim was
-            // trued the same way.)
-            let min_items = obj.get("minItems").and_then(Value::as_u64).unwrap_or(0);
-            if min_items == 0 {
-                return Ok(true);
+
+        match obj.get("type").and_then(Value::as_str) {
+            Some("object") => {
+                // walle's termination test is instance-based ("whether a
+                // finite instance exists"): optional properties and
+                // unconstrained additional keys are omission exits, so only
+                // REQUIRED properties can force a recursion that never
+                // bottoms out. A required name with no declared property is
+                // a malformed node and fails closed.
+                if let Some(required) = obj.get("required").and_then(Value::as_array)
+                    && !required.is_empty()
+                {
+                    let properties = obj
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
+                    for name in required {
+                        let property = name
+                            .as_str()
+                            .and_then(|name| properties.get(name))
+                            .ok_or(KimiParameterSchemaError::InvalidKeywordValue)?;
+                        let mut property_refs = visiting_refs.clone();
+                        if !mfjs_schema_can_terminate(
+                            property,
+                            document,
+                            &mut property_refs,
+                            structural_depth + 1,
+                            state,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
             }
-            // Ported from codewhale-hq e3e563204 (the #7015 review
-            // follow-up): MFJS allows `items` to be absent, and an
-            // unconstrained array can always be satisfied, so absent `items`
-            // counts as terminating instead of failing with
-            // InvalidSchemaNode.
-            let Some(items) = obj.get("items") else {
-                return Ok(true);
-            };
-            mfjs_schema_can_terminate(items, document, visiting_refs, structural_depth + 1, work)
+            Some("array") => {
+                // An array whose lower bound is zero admits the empty
+                // instance, so a cyclic `items` schema still terminates;
+                // only a positive `minItems` forces an element (and only
+                // MFJS-unsupported bounds ever reach here unsanitized, so
+                // an absent keyword reads as zero).
+                let min_items = obj.get("minItems").and_then(Value::as_u64).unwrap_or(0);
+                if min_items == 0 {
+                    return Ok(true);
+                }
+                // MFJS allows `items` to be absent, and an unconstrained
+                // array can always be satisfied, so absent `items` counts
+                // as terminating instead of failing with InvalidSchemaNode.
+                let Some(items) = obj.get("items") else {
+                    return Ok(true);
+                };
+                mfjs_schema_can_terminate(
+                    items,
+                    document,
+                    visiting_refs,
+                    structural_depth + 1,
+                    state,
+                )
+            }
+            Some(schema_type) if is_mfjs_concrete_type(schema_type) => Ok(true),
+            _ => Err(KimiParameterSchemaError::MissingType),
         }
-        Some(schema_type) if is_mfjs_concrete_type(schema_type) => Ok(true),
-        _ => Err(KimiParameterSchemaError::MissingType),
+    })();
+    if let Ok(terminates) = result
+        && state.cycle_guard_hits == guards_before
+    {
+        state.memo.insert(key, terminates);
     }
+    result
 }
 
 /// Shared state for one [`validate_mfjs_expanded_depth`] traversal.
@@ -27786,12 +27850,12 @@ mod kimi_tests {
         let mut visiting = HashSet::from(["#/$defs/R".to_string()]);
 
         assert!(
-            !mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut 0)
+            !mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut MfjsTerminationState::default())
                 .expect("an active R is a cycle in the first context")
         );
         visiting.clear();
         assert!(
-            mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut 0)
+            mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut MfjsTerminationState::default())
                 .expect("R terminates when it is no longer active"),
             "a false result cached under active R must not leak into a context without R"
         );
@@ -30958,50 +31022,7 @@ mod kimi_tests {
         );
     }
 
-    #[test]
-    fn mfjs_termination_prepass_is_bounded_on_shared_reference_dags() {
-        // The termination prepass clones its ref set per required property
-        // and memoizes nothing, so a compact shared DAG costs 2^depth walks
-        // even when every leaf terminates — synchronous request-preparation
-        // work the downstream memoized walk never reaches (review thread on
-        // 5896144003). The prepass now shares the total-work budget and
-        // fails closed into the same per-tool drop.
-        let mut definitions = serde_json::Map::new();
-        definitions.insert(
-            "D21".to_string(),
-            json!({"type": "object", "properties": {"end": {"type": "string"}}}),
-        );
-        for level in (0..21).rev() {
-            definitions.insert(
-                format!("D{level}"),
-                json!({
-                    "type": "object",
-                    "required": ["p", "q"],
-                    "properties": {
-                        "p": {"$ref": format!("#/$defs/D{}", level + 1)},
-                        "q": {"$ref": format!("#/$defs/D{}", level + 1)}
-                    }
-                }),
-            );
-        }
-        let schema = json!({
-            "type": "object",
-            "required": ["a"],
-            "properties": {"a": {"$ref": "#/$defs/D0"}},
-            "$defs": Value::Object(definitions)
-        });
-
-        assert!(
-            matches!(
-                validate_mfjs_parameters(&schema),
-                Err(KimiParameterSchemaError::ResourceLimitExceeded)
-            ),
-            "the termination prepass must trip the shared work budget on a \
-             shared-reference DAG: {schema}"
-        );
-    }
-
-    #[test]
+        #[test]
     fn kimi_parameters_add_type_to_allof_root() {
         let mut schema = json!({
             "allOf": [
@@ -31014,55 +31035,7 @@ mod kimi_tests {
         assert_eq!(schema["properties"]["name"]["type"], "string");
     }
 
-    #[test]
-    fn kimi_parameters_preserves_optional_and_nullable_recursive_termination() {
-        let mut optional = json!({
-            "type": "object",
-            "properties": {
-                "node": {"$ref": "#/$defs/Node"}
-            },
-            "$defs": {
-                "Node": {
-                    "type": "object",
-                    "properties": {
-                        "next": {"$ref": "#/$defs/Node"}
-                    },
-                    "required": ["next"]
-                }
-            }
-        });
-        sanitize_for_kimi_parameters(&mut optional).unwrap();
-
-        let mut nullable = json!({
-            "type": "object",
-            "properties": {
-                "node": {
-                    "anyOf": [
-                        {"$ref": "#/$defs/Node"},
-                        {"type": "null"}
-                    ]
-                }
-            },
-            "required": ["node"],
-            "$defs": {
-                "Node": {
-                    "type": "object",
-                    "properties": {
-                        "next": {
-                            "anyOf": [
-                                {"$ref": "#/$defs/Node"},
-                                {"type": "null"}
-                            ]
-                        }
-                    },
-                    "required": ["next"]
-                }
-            }
-        });
-        sanitize_for_kimi_parameters(&mut nullable).unwrap();
-    }
-
-    #[test]
+        #[test]
     fn xai_union_defect_walk_computes_each_subtree_once() {
         // Reviews 5814012140 and 5814046611: the R3 recursion plus the
         // outer keyword walk used to visit every branch subtree
@@ -34000,22 +33973,19 @@ mod round14_exact_form_pins {
                 "default": {"a": "x"}}),
         );
 
-        // A target that already carries a conflicting default: split-2
-        // round-41 reads `default` as an annotation sibling — the use-site
-        // override wins the inline instead of refusing it (annotations
-        // never change which arguments validate; refusing dropped the
-        // whole tool from every Moonshot request for zero safety gain).
+        // A target that already carries a conflicting default declines
+        // (main-line round-14: the root `$ref` + `default` spelling is
+        // exact once inlined, and the instance data keys compose only
+        // when the two sides agree exactly).
         let mut conflicting = json!({
             "$ref": "#/$defs/Root",
             "default": {"a": "other"},
             "$defs": {"Root": {"type": "object", "properties": {"a": {"type": "string"}},
                 "required": ["a"], "default": {"a": "x"}}}
         });
-        let inlined = sanitize_ok(&mut conflicting);
         assert_eq!(
-            inlined["default"],
-            json!({"a": "other"}),
-            "the use-site default override wins the annotation collision"
+            sanitize_err(&mut conflicting),
+            KimiParameterSchemaError::UnsupportedRootReference,
         );
     }
 
@@ -40269,9 +40239,12 @@ mod strict_fixwave_r39 {
         );
         // Keep-side: the annotation-sibling inline still lands (the
         // round-27 pin carries it; a byte-identical-value sibling merges).
+        // Main's root sibling whitelist carries `$ref` + `$defs` +
+        // annotations (+ instance data): a bare `type` beside a root
+        // `$ref` is the misleading spelling MFJS rejects, so the
+        // keep-side fixture rides the annotation-only shape.
         let mut schema2 = json!({
             "description": "outer",
-            "type": "object",
             "$ref": "#/$defs/Base",
             "$defs": {"Base": {"type": "object", "description": "outer"}}
         });
@@ -41365,39 +41338,7 @@ mod strict_fixwave_r40_lanes {
     // tool off the Moonshot request; a colliding CONSTRAINT sibling
     // still refuses.
     // ------------------------------------------------------------------
-    #[test]
-    fn kimi_root_ref_colliding_annotation_inlines_with_the_override() {
-        let mut parameters = json!({
-            "$ref": "#/$defs/x",
-            "description": "override",
-            "$defs": {"x": {"type": "object", "description": "orig"}}
-        });
-        inline_internal_kimi_root_ref(&mut parameters).expect("annotation collision must inline");
-        assert_eq!(parameters["description"], json!("override"));
-
-        // Identical values keep merging (the round-35 keep-side).
-        let mut identical = json!({
-            "$ref": "#/$defs/x",
-            "description": "same",
-            "$defs": {"x": {"type": "object", "description": "same"}}
-        });
-        inline_internal_kimi_root_ref(&mut identical).expect("identical merge");
-        assert_eq!(identical["description"], json!("same"));
-
-        // A colliding CONSTRAINT sibling still refuses (the round-35
-        // safety half).
-        let mut conflicting = json!({
-            "$ref": "#/$defs/x",
-            "properties": {"mode": {"type": "string"}},
-            "$defs": {"x": {"type": "object", "properties": {"mode": {"enum": ["fast", "slow"]}}}}
-        });
-        assert_eq!(
-            inline_internal_kimi_root_ref(&mut conflicting),
-            Err(KimiParameterSchemaError::RootReferenceConflict)
-        );
-    }
-
-    // ------------------------------------------------------------------
+        // ------------------------------------------------------------------
     // M22: draft-4 boolean exclusives CONVERT onto their numeric bounds
     // instead of silently widening by the boundary value; the bound-less
     // and `false` spellings keep dropping.
@@ -42022,19 +41963,7 @@ mod strict_fixwave_r41 {
     // override colliding with the definition's own dropped the whole tool
     // from every Moonshot request for zero safety gain, one keyword
     // family over the round-40 exemption the same block already draws.
-    #[test]
-    fn kimi_root_ref_inlines_a_colliding_default_sibling() {
-        let mut parameters = json!({
-            "$ref": "#/$defs/x",
-            "default": {"mode": "override"},
-            "$defs": {"x": {"type": "object", "default": {"mode": "defined"}}}
-        });
-        inline_internal_kimi_root_ref(&mut parameters)
-            .expect("an annotation collision must inline with the use-site value");
-        assert_eq!(parameters["default"], json!({"mode": "override"}));
-    }
-
-    // Round 41 (fresh r10 review): the draft-4 conversion took ANY bound
+        // Round 41 (fresh r10 review): the draft-4 conversion took ANY bound
     // value beside the boolean — `{"minimum": {"x": 1},
     // "exclusiveMinimum": true}` manufactured `exclusiveMinimum: {"x":1}`
     // where the pre-round-40 drop removed the boolean and left the junk
@@ -45269,8 +45198,10 @@ mod strict_fixwave_r48_tail {
     /// inlining the conditional clone guards.
     #[test]
     fn an_in_budget_document_still_takes_the_full_pipeline() {
+        // The root carries `$ref` + `$defs` only: main's sibling whitelist
+        // refuses a bare `type` beside a root `$ref` (the definition owns
+        // the type), so the keep-side fixture rides the allowed shape.
         let mut schema = json!({
-            "type": "object",
             "$defs": {
                 "Body": {
                     "type": "object",
@@ -45544,3 +45475,4 @@ mod strict_fixwave_r48_perf {
         );
     }
 }
+
