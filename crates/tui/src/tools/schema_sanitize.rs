@@ -5411,7 +5411,17 @@ fn collapse_nullable_unions(schema: &mut Value) {
                     (false, true) => Some((b, a)),
                     _ => None,
                 };
-                pair.and_then(|(_, survivor)| {
+                pair.and_then(|(null_branch, survivor)| {
+                    // Only a bare null branch has an obvious nullable
+                    // spelling; extra constraints on that branch would
+                    // need their own intersection (main-line round-13
+                    // review).
+                    if null_branch
+                        .as_object()
+                        .is_none_or(|branch| branch.len() != 1)
+                    {
+                        return None;
+                    }
                     // `nullable` is only meaningful when it annotates a
                     // concrete schema type. Collapsing `$ref | null` or
                     // another untyped branch would manufacture an
@@ -5432,6 +5442,32 @@ fn collapse_nullable_unions(schema: &mut Value) {
             _ => None,
         };
         if let Some(survivor) = collapse {
+            // Main-line sibling guard: these siblings constrain null or are
+            // forbidden union siblings in the strict pipeline. Do not
+            // smuggle them into one branch through an OpenAPI-style
+            // nullable marker. The pinned-value siblings (`enum`/`const`)
+            // stay in the list: their merges carry separate lossless proofs
+            // that this guard deliberately does not re-derive.
+            if obj.keys().any(|k| {
+                k != key
+                    && matches!(
+                        k.as_str(),
+                        "default"
+                            | "enum"
+                            | "const"
+                            | "$ref"
+                            | "anyOf"
+                            | "oneOf"
+                            | "allOf"
+                            | "not"
+                            | "if"
+                            | "then"
+                            | "else"
+                            | "dependentSchemas"
+                    )
+            }) {
+                continue;
+            }
             // Round 33 (fresh r6 review): a DEAD survivor branch is not
             // harmless dead weight under this merge — `{"enum":[null],
             // "anyOf":[null-branch, {"const":"hi"}]}` admits exactly null
