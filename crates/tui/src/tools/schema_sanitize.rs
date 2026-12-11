@@ -26277,6 +26277,25 @@ fn merge_schema_intersection_bounded(
                 }
                 merged.insert(key.clone(), Value::Object(properties));
             }
+            "contains" => {
+                // An inert parent `contains: {}` (no counts beside it)
+                // asserts nothing beyond the >=1-element floor every
+                // contains spelling carries, so the conjunction is exactly
+                // the survivor's element language — the r6 doctrine. The
+                // constraining spelling ({} beside counts) is refused
+                // upstream by the collision check; anything else declines
+                // like the unhandled arms do.
+                let Value::Object(outer_contains) = &outer_value else {
+                    return None;
+                };
+                if !outer_contains.is_empty()
+                    || merged.contains_key("minContains")
+                    || merged.contains_key("maxContains")
+                {
+                    return None;
+                }
+                merged.insert(key.clone(), inner_value.clone());
+            }
             "$defs" => {
                 let outer_definitions = outer_value.as_object()?;
                 let inner_definitions = inner_value.as_object()?;
