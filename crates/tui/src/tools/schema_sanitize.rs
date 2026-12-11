@@ -24658,6 +24658,10 @@ fn sanitize_kimi_parameters_candidate(
     // 4689524141).
     normalize_kimi_compatibility(parameters, true, false)?;
     sanitize_for_kimi(parameters)?;
+    // Branch-line addition: the definition-type-threaded push pass keeps an
+    // optional recursive `$ref` shipping instead of dropping it (round-48
+    // tail pin); main's own passes do not carry that threading.
+    sanitize_for_kimi_compat(parameters);
     remove_empty_mfjs_items_schemas(parameters);
 
     let Some(root) = parameters.as_object_mut() else {
