@@ -291,11 +291,55 @@ impl UnicodeWidthStr for str {
 
 /// Like [`UnicodeWidthStr::width`] but for iterators over [`char`].
 pub fn char_iter_width<S: DoubleEndedIterator<Item = char>>(s: S) -> usize {
-    lookup::str_width(s)
+    // Patched (#4479): mirror `UnicodeWidthStr::width` — the enclosed
+    // alphanumerics gain their extra column here too, so the iterator API
+    // cannot bypass the override via the raw lookup path.
+    let mut overridden = 0usize;
+    let width = lookup::str_width(s.map(|c| {
+        if matches!(c,
+            '\u{2460}'..='\u{24FF}'
+            | '\u{2776}'..='\u{2793}'
+            | '\u{3248}'..='\u{324F}')
+        {
+            overridden += 1;
+        }
+        c
+    }));
+    width + overridden
 }
 
 /// Like [`UnicodeWidthStr::width_cjk`] but for iterators over [`char`].
 #[cfg(feature = "cjk")]
 pub fn char_iter_width_cjk<S: DoubleEndedIterator<Item = char>>(s: S) -> usize {
     lookup::str_width_cjk(s)
+}
+
+#[cfg(test)]
+mod override_tests {
+    use crate::{char_iter_width, UnicodeWidthStr};
+
+    #[test]
+    fn char_iter_width_matches_the_overridden_str_width() {
+        // Overridden ranges: the override adds one column to the lookup's 1.
+        for (ch, expected) in [
+            ('\u{2460}', 2),
+            ('\u{24B0}', 2),
+            ('\u{24FF}', 2),
+            ('\u{2776}', 2),
+            ('\u{2780}', 2),
+            ('\u{2793}', 2),
+            ('\u{3248}', 2),
+            ('\u{324F}', 2),
+        ] {
+            assert_eq!(
+                char_iter_width([ch].into_iter()),
+                expected,
+                "overridden character width must be {expected}",
+            );
+        }
+        // Non-overridden characters pass through untouched, and the iterator
+        // API agrees with the patched `str::width` on a mixed string.
+        assert_eq!(char_iter_width("a\u{2018}b".chars()), 3);
+        assert_eq!(char_iter_width("a\u{2780}b".chars()), "a\u{2780}b".width());
+    }
 }

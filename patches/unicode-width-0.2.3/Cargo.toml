@@ -27,7 +27,6 @@ include = [
     "CARGO.toml",
     "src/**/*.rs",
     "benches/**/*.rs",
-    "tests/**/*.rs",
 ]
 autolib = false
 autobins = false
