@@ -296,6 +296,13 @@ reasoning item. For supported mixed batches, the proof also carries the
 original provider output so the assistant message and native calls can replay
 in order. Public `/share` transcripts omit the mixed replay payload. See
 [Model HTTP policy](MODEL_HTTP_POLICY.md) for the local replay trust boundary.
+On the built-in Codex HTTPS route with official OAuth, a completed stream can
+supply the output when the terminal response omits it. The client requires a
+continuous event sequence, matching response and item identities, and each
+output item to finish in index order. An explicit nonempty terminal output
+still has to match the finished items. The same echo remains required when
+custom trust roots or transport policy are configured. Interrupted or
+unverifiable tool batches are refused.
 The scope binding does not store request credentials, raw headers, or query values. The
 `responses-replay-key` file in the CodeWhale home is private to the local
 account. If the key cannot be read, or a session is restored without that

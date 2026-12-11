@@ -480,6 +480,7 @@ pub struct DeepSeekClient {
     reasoning_scope: Option<Box<reasoning_scope::ReplayScope>>,
     reasoning_scope_setup_failed: bool,
     reasoning_http_clients: Option<(reqwest::Client, reqwest::Client)>,
+    official_codex_stream_output: bool,
     api_key: String,
     /// Exact configured credential values removed from model-bound tool
     /// results. Structural redaction handles config/JSON assignments, while
@@ -1234,6 +1235,7 @@ impl Clone for DeepSeekClient {
             reasoning_scope: self.reasoning_scope.clone(),
             reasoning_scope_setup_failed: self.reasoning_scope_setup_failed,
             reasoning_http_clients: self.reasoning_http_clients.clone(),
+            official_codex_stream_output: self.official_codex_stream_output,
             api_key: self.api_key.clone(),
             model_bound_secret_values: Arc::clone(&self.model_bound_secret_values),
             base_url: self.base_url.clone(),
@@ -2280,6 +2282,11 @@ impl DeepSeekClient {
             reasoning_scope: reasoning_scope.map(Box::new),
             reasoning_scope_setup_failed,
             reasoning_http_clients,
+            // The account scope requires the built-in endpoint and trusted OAuth.
+            official_codex_stream_output: account_scoped
+                && !insecure_skip_tls_verify
+                && http_headers.is_empty()
+                && std::env::var_os("SSL_CERT_FILE").is_none_or(|path| path.is_empty()),
             api_key,
             model_bound_secret_values,
             base_url,

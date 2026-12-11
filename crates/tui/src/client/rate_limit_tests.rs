@@ -107,6 +107,7 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     let _access = crate::test_support::EnvVarGuard::remove("OPENAI_CODEX_ACCESS_TOKEN");
     let _legacy_access = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
     let account = uuid::Uuid::new_v4().to_string();
+    let _extra_ca = crate::test_support::EnvVarGuard::remove("SSL_CERT_FILE");
     let write_credentials = |token_label: &str, account_id: &str| {
         std::fs::write(
             &auth_path,
@@ -139,6 +140,12 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
         ..Default::default()
     };
     let first = DeepSeekClient::new(&config).unwrap();
+    let official = reqwest::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+    let other = reqwest::Url::parse("https://chatgpt.example/backend-api/codex/responses").unwrap();
+    assert!(first.allows_codex_stream_output(&official, true, first.reasoning_scope.is_some()));
+    assert!(!first.allows_codex_stream_output(&other, true, true));
+    assert!(!first.allows_codex_stream_output(&official, false, true));
+    assert!(!first.allows_codex_stream_output(&official, true, false));
     let key = first.shared_quota.key.clone();
     let legacy_for = |token: &str| {
         let headers = build_default_headers(

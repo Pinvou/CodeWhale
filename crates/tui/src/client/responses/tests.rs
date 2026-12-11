@@ -3765,18 +3765,47 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
             "name": "fixture_tool", "arguments": "{}", "status": "completed"}),
     ];
     assert!(!mixed_output_matches_text(&items, PREAMBLE, false));
-
-    let mut events = Vec::new();
-    for item in &items {
-        events.push(json!({"type": "response.output_item.added", "item": item}));
-        if item["type"] == "message" {
-            events.push(json!({"type": "response.output_text.delta", "delta": PREAMBLE}));
-        }
-        events.push(json!({"type": "response.output_item.done", "item": item}));
-    }
-    events.push(
-        json!({"type": "response.completed", "response": {"status": "completed", "output": items}}),
+    let mut terminal_items = items.clone();
+    terminal_items[1]["encrypted_content"] = Value::Null;
+    terminal_items[1]["internal_chat_message_metadata_passthrough"] = Value::Null;
+    assert_eq!(
+        completed_item_fingerprint(&items[1], true),
+        completed_item_fingerprint(&terminal_items[1], true)
     );
+    assert_ne!(
+        completed_item_fingerprint(&items[1], false),
+        completed_item_fingerprint(&terminal_items[1], false)
+    );
+
+    let mut events = vec![json!({"type": "response.created", "response": {"id": "resp_fixture"}})];
+    for (index, item) in items.iter().enumerate() {
+        events.push(
+            json!({"type": "response.output_item.added", "output_index": index, "item": item}),
+        );
+        if item["type"] == "message" {
+            events.push(
+                json!({"type": "response.output_text.delta", "output_index": index,
+                "item_id": item["id"], "delta": PREAMBLE}),
+            );
+            events.push(
+                json!({"type": "response.output_text.done", "output_index": index,
+                "item_id": item["id"], "content_index": 0, "text": PREAMBLE}),
+            );
+            events.push(
+                json!({"type": "response.content_part.done", "output_index": index,
+                "item_id": item["id"], "content_index": 0, "part": item["content"][0]}),
+            );
+        }
+        events.push(
+            json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+        );
+    }
+    events.push(json!({"type": "response.completed", "response": {
+        "id": "resp_fixture", "status": "completed", "output": terminal_items
+    }}));
+    for (sequence, event) in events.iter_mut().enumerate() {
+        event["sequence_number"] = json!(sequence);
+    }
     let sse = events
         .iter()
         .map(|event| format!("data: {event}\n\n"))
@@ -3797,6 +3826,7 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
         crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-token");
     let _legacy_codex_token = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
     let client = DeepSeekClient::new(&test_codex_config(&server)).unwrap();
+    assert!(!client.official_codex_stream_output);
     let mut request = minimal_responses_request();
     let first = client
         .prepare_outbound_request(request.clone(), true)
@@ -3814,13 +3844,267 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
     let resumed = client.prepare_outbound_request(request, true).unwrap();
     let input = resumed.body["input"].as_array().unwrap();
     let replay = &input[input.len() - 4..];
-    assert_eq!(&replay[..3], &items);
+    assert_eq!(&replay[..3], &terminal_items);
     assert_eq!(
         replay[3],
         json!({
             "type": "function_call_output", "call_id": "call_fixture", "output": "done"
         })
     );
+    for (field, value) in [
+        ("encrypted_content", json!("opaque")),
+        ("internal_chat_message_metadata_passthrough", json!({})),
+    ] {
+        let mut different = terminal_items.clone();
+        different[1][field] = value;
+        assert_ne!(
+            completed_item_fingerprint(&items[1], true),
+            completed_item_fingerprint(&different[1], true)
+        );
+        assert!(!mixed_output_matches_text(&different, PREAMBLE, true));
+    }
+
+    events.last_mut().unwrap()["response"]["output"] = json!([]);
+    let encode = |events: &[Value]| {
+        events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect::<String>()
+    };
+    let sse = encode(&events);
+    let mut wrong_text = events.clone();
+    wrong_text
+        .iter_mut()
+        .find(|event| event["type"] == "response.output_text.done")
+        .unwrap()["text"] = json!("Conflicting final text");
+    let mut wrong_part = events.clone();
+    wrong_part
+        .iter_mut()
+        .find(|event| event["type"] == "response.content_part.done")
+        .unwrap()["part"]["text"] = json!("Conflicting final part");
+    let wrong_event = sse.replace("event: response.completed", "event: response.failed");
+    let multiline = format!("{}\ndata: {{}}\n\n", sse.strip_suffix("\n\n").unwrap());
+    let white_space_line = format!("{}\n \ndata: {{}}\n\n", sse.strip_suffix("\n\n").unwrap());
+    let prefixed_data = sse.replacen("data:", " data:", 1);
+    let no_delimiter = sse.strip_suffix('\n').unwrap().to_owned();
+    let scope = client.reasoning_scope.as_ref().unwrap();
+    for (allow_stream_output, accepts, body) in [
+        (true, true, sse.clone()),
+        (false, false, sse),
+        (true, false, encode(&wrong_text)),
+        (true, false, encode(&wrong_part)),
+        (true, false, wrong_event),
+        (true, false, multiline),
+        (true, false, white_space_line),
+        (true, false, prefixed_data),
+        (true, false, no_delimiter),
+    ] {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .header("Content-Type", "text/event-stream")
+                .body(reqwest::Body::from(body))
+                .unwrap(),
+        );
+        // Exercise the real decoder and release path with an injected body.
+        // The transport's route decision remains outside this fixture.
+        let stream = client.read_responses_stream(
+            response,
+            ResponsesStreamContext {
+                wire_model: first.wire_model.clone(),
+                reasoning_origin: Some((
+                    client.reasoning_provider_tag(),
+                    scope.clone(),
+                    first.wire_model.clone(),
+                )),
+                requested_reasoning: true,
+                is_codex: true,
+                verify_tool_batches: true,
+                redirected_without_replay: false,
+                allow_stream_output,
+            },
+        );
+        let mut saw_verified_mixed_output = false;
+        let mut dispatched = 0;
+        let mut refusal = None;
+        let trace = stream.collect::<Vec<_>>().await;
+        for event in &trace {
+            match event {
+                Ok(StreamEvent::ContentBlockDelta {
+                    delta: Delta::ReasoningStateDelta { state },
+                    ..
+                }) => {
+                    if let Some((verified, _)) = scope.verified_mixed_output(state) {
+                        assert_eq!(verified.as_slice(), &items);
+                        saw_verified_mixed_output = true;
+                    }
+                }
+                Ok(StreamEvent::ContentBlockStart {
+                    content_block: ContentBlockStart::ToolUse { .. },
+                    ..
+                }) => {
+                    assert!(saw_verified_mixed_output);
+                    dispatched += 1;
+                }
+                Err(error) => {
+                    refusal = Some(error.downcast_ref::<ErrorEnvelope>().unwrap().code.as_str())
+                }
+                Ok(_) => {}
+            }
+        }
+        assert_eq!(saw_verified_mixed_output, accepts);
+        assert_eq!(dispatched, usize::from(accepts));
+        assert_eq!(
+            refusal,
+            (!accepts).then_some("responses_tool_continuation_unverified")
+        );
+        if accepts {
+            let message = DeepSeekClient::collect_responses_message(
+                Box::pin(futures_util::stream::iter(trace)),
+                first.wire_model.clone(),
+            )
+            .await
+            .unwrap();
+            let mut request = minimal_responses_request();
+            request.messages.push(Message {
+                role: Role::Assistant,
+                content: message.content,
+            });
+            request.messages.push(serde_json::from_value(json!({
+                "role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_fixture|fc_fixture", "content": "done"},
+                ],
+            })).unwrap());
+            let resumed = client.prepare_outbound_request(request, true).unwrap();
+            let input = resumed.body["input"].as_array().unwrap();
+            assert_eq!(&input[input.len() - 4..input.len() - 1], &items);
+            assert_eq!(input.last().unwrap()["call_id"], "call_fixture");
+        }
+    }
+}
+
+#[test]
+fn codex_omitted_terminal_output_requires_a_complete_indexed_stream() {
+    let events = [
+        json!({"type": "response.created", "sequence_number": 0, "response": {"id": "resp_fixture"}}),
+        json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0,
+            "item": {"id": "fc_one", "type": "function_call", "call_id": "call_one", "name": "lookup"}}),
+        json!({"type": "response.function_call_arguments.done", "sequence_number": 2,
+            "output_index": 0, "item_id": "fc_one", "arguments": "{\"value\":1}"}),
+        json!({"type": "response.output_item.done", "sequence_number": 3, "output_index": 0,
+            "item": {"id": "fc_one", "type": "function_call", "call_id": "call_one",
+                "name": "lookup", "status": "completed", "arguments": "{\"value\":1}"}}),
+        json!({"type": "response.output_item.added", "sequence_number": 4, "output_index": 1,
+            "item": {"id": "fc_two", "type": "function_call", "call_id": "call_two", "name": "lookup"}}),
+        json!({"type": "response.output_item.done", "sequence_number": 5, "output_index": 1,
+            "item": {"id": "fc_two", "type": "function_call", "call_id": "call_two",
+                "name": "lookup", "status": "completed", "arguments": "{\"value\":2}"}}),
+        json!({"type": "response.completed", "sequence_number": 6,
+            "response": {"id": "resp_fixture", "status": "completed", "output": []}}),
+    ];
+    let collect = |events: &[Value]| {
+        let mut witness = CodexStreamOutput::default();
+        for event in events {
+            witness.observe(event["type"].as_str()?, event, event.to_string().len())?;
+        }
+        Some(witness)
+    };
+    let witness = collect(&events).unwrap();
+    let items = [events[3]["item"].clone(), events[5]["item"].clone()];
+    let fingerprints = items.map(|item| completed_item_fingerprint(&item, true));
+    for terminal in [None, Some(json!(null)), Some(json!([]))] {
+        assert_eq!(
+            verified_completed_output(terminal.as_ref(), &fingerprints, true, Some(&witness)),
+            Some([events[3]["item"].clone(), events[5]["item"].clone()].as_slice())
+        );
+        assert!(
+            verified_completed_output(terminal.as_ref(), &fingerprints, false, Some(&witness))
+                .is_none()
+        );
+        assert!(verified_completed_output(terminal.as_ref(), &fingerprints, true, None).is_none());
+    }
+    for wrong in [
+        json!({}),
+        json!([events[5]["item"], events[3]["item"]]),
+        json!([events[3]["item"]]),
+    ] {
+        assert!(
+            verified_completed_output(Some(&wrong), &fingerprints, true, Some(&witness)).is_none()
+        );
+    }
+    assert!(collect(&events[1..]).is_none());
+    assert!(collect(&[events[..2].to_vec(), events[3..].to_vec()].concat()).is_none());
+    for (index, field, value) in [
+        (2, "/item_id", json!("fc_two")),
+        (2, "/arguments", json!("{\"value\":99}")),
+        (4, "/output_index", json!(0)),
+        (5, "/item/status", json!("in_progress")),
+        (5, "/item/id", json!("fc_one")),
+        (6, "/response/id", json!("resp_other")),
+        (6, "/response/status", json!("incomplete")),
+    ] {
+        let mut invalid = events.clone();
+        *invalid[index].pointer_mut(field).unwrap() = value;
+        assert!(collect(&invalid).is_none(), "{field}");
+    }
+    let mut unfinished = events[..5].to_vec();
+    let mut completed = events[6].clone();
+    completed["sequence_number"] = json!(5);
+    unfinished.push(completed);
+    assert!(collect(&unfinished).is_none());
+    let no_terminal = collect(&events[..6]).unwrap();
+    assert!(verified_completed_output(None, &fingerprints, true, Some(&no_terminal)).is_none());
+    let mut over_limit = collect(&events[..3]).unwrap();
+    assert!(
+        over_limit
+            .observe(
+                "response.output_item.done",
+                &events[3],
+                MAX_MIXED_REPLAY_BYTES + 1
+            )
+            .is_none()
+    );
+    let mut annotated = vec![
+        json!({"type": "codex.rate_limits", "plan_type": "plus", "rate_limits": {"allowed": true}}),
+        json!({"type": "codex.response.metadata", "headers": {"x-models-etag": "fixture"}}),
+    ];
+    annotated.extend_from_slice(&events[..6]);
+    annotated.push(json!({"type": "keepalive"}));
+    annotated.push(json!({
+        "type": "response.metadata", "sequence_number": 6, "response_id": "resp_fixture",
+        "metadata": {"openai_chatgpt_moderation_metadata": {"prompt": {}}}
+    }));
+    let mut terminal = events[6].clone();
+    terminal["sequence_number"] = json!(7);
+    annotated.push(terminal);
+    let annotated_witness = collect(&annotated).unwrap();
+    assert!(
+        verified_completed_output(None, &fingerprints, true, Some(&annotated_witness)).is_some()
+    );
+    for (index, field, value) in [
+        (0, "sequence_number", json!(0)),
+        (1, "output", json!([])),
+        (8, "item", json!({})),
+        (9, "sequence_number", json!(5)),
+        (9, "response_id", json!("resp_other")),
+        (9, "metadata", json!({"type": "safety_buffering"})),
+        (
+            9,
+            "metadata",
+            json!({"openai_chatgpt_moderation_metadata": {
+                "prompt": {"omnimod": {"outputs": [{"is_blocked": true}]}}
+            }}),
+        ),
+        (4, "safety_buffering", json!({"use_cases": ["fixture"]})),
+    ] {
+        let mut invalid = annotated.clone();
+        invalid[index][field] = value;
+        assert!(collect(&invalid).is_none(), "{field}");
+    }
 }
 
 /// Both scoped and scope-less reasoning routes must use the verified native

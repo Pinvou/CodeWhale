@@ -24,7 +24,7 @@ use crate::tools::schema_sanitize;
 use super::prepared::WireDialect;
 use super::reasoning_scope::{MAX_MIXED_REPLAY_BYTES, ReplayScope};
 use super::role_placement::{RolePlacement, role_placement};
-use super::wire::{extract_sse_data_value, next_sse_line};
+use super::wire::{extract_sse_data_value, next_raw_sse_line};
 use super::{
     DeepSeekClient, ERROR_BODY_MAX_BYTES, bounded_error_text, decode_delimited_tool_name,
     from_api_tool_name, system_to_instructions, to_api_tool_name,
@@ -204,6 +204,16 @@ pub(super) fn build_scoped_responses_body(
     (body, extra_mixed_replay_tokens)
 }
 
+struct ResponsesStreamContext {
+    wire_model: String,
+    reasoning_origin: Option<(String, Box<ReplayScope>, String)>,
+    requested_reasoning: bool,
+    is_codex: bool,
+    verify_tool_batches: bool,
+    redirected_without_replay: bool,
+    allow_stream_output: bool,
+}
+
 impl DeepSeekClient {
     /// Handle a streaming Responses API request for the OpenAI Codex provider.
     pub(super) async fn handle_responses_stream(
@@ -223,7 +233,6 @@ impl DeepSeekClient {
         let wire_model = prepared.wire_model.clone();
         let route_includes_reasoning =
             responses_route_sends_encrypted_reasoning_include(self.api_provider);
-        let reasoning_capable_model = crate::models::model_supports_reasoning(&wire_model);
         let requested_reasoning = body
             .pointer("/reasoning/effort")
             .and_then(Value::as_str)
@@ -326,7 +335,6 @@ impl DeepSeekClient {
         // survive the next request. Keep buffering on the redirect fallback
         // as well, so a tool cannot run before this check.
         let verify_tool_batches = route_includes_reasoning;
-        let reasoning_scope_setup_failed = self.reasoning_scope_setup_failed;
 
         let status = response.status();
         crate::client::record_provider_response(self.api_provider, status.as_u16());
@@ -338,6 +346,50 @@ impl DeepSeekClient {
             anyhow::bail!("Responses API error (HTTP {status}): {raw}");
         }
 
+        let allow_stream_output =
+            self.allows_codex_stream_output(response.url(), is_codex, reasoning_origin.is_some());
+        Ok(self.read_responses_stream(
+            response,
+            ResponsesStreamContext {
+                wire_model,
+                reasoning_origin,
+                requested_reasoning,
+                is_codex,
+                verify_tool_batches,
+                redirected_without_replay,
+                allow_stream_output,
+            },
+        ))
+    }
+
+    pub(super) fn allows_codex_stream_output(
+        &self,
+        url: &reqwest::Url,
+        is_codex: bool,
+        has_scope: bool,
+    ) -> bool {
+        is_codex
+            && has_scope
+            && self.official_codex_stream_output
+            && url.as_str() == "https://chatgpt.com/backend-api/codex/responses"
+    }
+
+    fn read_responses_stream(
+        &self,
+        response: reqwest::Response,
+        context: ResponsesStreamContext,
+    ) -> StreamEventBox {
+        let ResponsesStreamContext {
+            wire_model,
+            reasoning_origin,
+            requested_reasoning,
+            is_codex,
+            verify_tool_batches,
+            redirected_without_replay,
+            allow_stream_output,
+        } = context;
+        let reasoning_capable_model = crate::models::model_supports_reasoning(&wire_model);
+        let reasoning_scope_setup_failed = self.reasoning_scope_setup_failed;
         let stream_idle_timeout = self.stream_idle_timeout;
         let byte_stream = response.bytes_stream();
 
@@ -375,6 +427,10 @@ impl DeepSeekClient {
             let mut verified_tool_response = false;
             let mut finalized_items = Vec::new();
             let mut terminal_output_disagrees = false;
+            let mut codex_output = allow_stream_output.then(CodexStreamOutput::default);
+            let mut awaiting_terminal_frame_end = false;
+            let mut frame_event = None;
+            let mut frame_has_data = false;
             let mut streamed_assistant_text = Some(String::new());
             let mut captured_reasoning = None;
             let mut mixed_replay_state = None;
@@ -434,7 +490,7 @@ impl DeepSeekClient {
 
                 // Process complete SSE lines, and the unterminated tail at stream end.
                 loop {
-                    let line = match next_sse_line(&mut buffer, ended) {
+                    let raw_line = match next_raw_sse_line(&mut buffer, ended) {
                         Ok(Some(line)) => line,
                         Ok(None) => break,
                         Err(err) => {
@@ -443,11 +499,42 @@ impl DeepSeekClient {
                         }
                     };
 
-                    if line.is_empty() || line.starts_with(':') {
+                    if raw_line.is_empty() {
+                        if awaiting_terminal_frame_end {
+                            done = true;
+                            break;
+                        }
+                        frame_event = None;
+                        frame_has_data = false;
+                        continue;
+                    }
+                    if raw_line.starts_with(':') {
+                        continue;
+                    }
+                    if awaiting_terminal_frame_end {
+                        // Only a blank delimiter can close the single-data
+                        // terminal frame. No earlier line can release tools.
+                        verified_tool_response = false;
+                        terminal_output_disagrees = true;
+                        done = true;
+                        break;
+                    }
+                    if codex_output.is_some()
+                        && let Some(label) = raw_line.strip_prefix("event:")
+                    {
+                        if frame_has_data || frame_event.is_some() {
+                            codex_output = None;
+                        } else {
+                            frame_event = Some(label.strip_prefix(' ').unwrap_or(label).to_owned());
+                        }
                         continue;
                     }
 
-                    if let Some(data) = extract_sse_data_value(&line) {
+                    let line = raw_line.trim();
+                    if raw_line.len() != raw_line.trim_start().len() {
+                        codex_output = None;
+                    }
+                    if let Some(data) = extract_sse_data_value(line) {
                         if data == "[DONE]" {
                             done = true;
                             break;
@@ -456,6 +543,7 @@ impl DeepSeekClient {
                         let event: Value = match serde_json::from_str(data) {
                             Ok(v) => v,
                             Err(e) => {
+                                codex_output = None;
                                 logging::warn(format!(
                                     "Failed to parse Responses SSE event: {e}"
                                 ));
@@ -465,6 +553,17 @@ impl DeepSeekClient {
 
                         let event_type =
                             event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if frame_has_data
+                            || frame_event.as_deref().is_some_and(|name| name != event_type)
+                        {
+                            codex_output = None;
+                        }
+                        frame_has_data = true;
+                        if let Some(output) = codex_output.as_mut()
+                            && output.observe(event_type, &event, data.len()).is_none()
+                        {
+                            codex_output = None;
+                        }
 
                         match event_type {
                             "response.output_item.added" => {
@@ -731,7 +830,7 @@ impl DeepSeekClient {
                                 opened_output_item = None;
                                 if verify_tool_batches {
                                     if let Some(item) = matching_item {
-                                        finalized_items.push(completed_item_fingerprint(item));
+                                        finalized_items.push(completed_item_fingerprint(item, is_codex));
                                     } else {
                                         tool_order_is_replayable = false;
                                     }
@@ -812,23 +911,27 @@ impl DeepSeekClient {
                                 }
                             }
                             "response.completed" | "response.incomplete" => {
-                                let output = event.pointer("/response/output").and_then(Value::as_array);
+                                let terminal = event.pointer("/response/output");
+                                let output = terminal.and_then(Value::as_array);
                                 saw_unopened_tool_call |= !saw_tool_call && output.is_some_and(|items| {
                                     items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
                                 });
                                 let completed = event_type == "response.completed"
                                     && event.pointer("/response/status").and_then(Value::as_str) == Some("completed");
-                                if verify_tool_batches && completed {
-                                    verified_tool_response = output.is_some_and(|items| {
-                                        items.iter().map(completed_item_fingerprint)
-                                            .eq(finalized_items.iter().cloned())
-                                    });
+                                let verified_output = if verify_tool_batches && completed {
+                                    let output = verified_completed_output(
+                                        terminal, &finalized_items, is_codex, codex_output.as_ref(),
+                                    );
+                                    verified_tool_response = output.is_some();
                                     terminal_output_disagrees = !verified_tool_response;
-                                }
+                                    output
+                                } else {
+                                    None
+                                };
                                 if verified_tool_response
                                     && saw_text_item
                                     && saw_tool_call
-                                    && let Some(output) = output
+                                    && let Some(output) = verified_output
                                     && let Some(text) = streamed_assistant_text.as_deref()
                                     && mixed_output_matches_text(output, text, is_codex)
                                     && let Some((index, mut state)) = captured_reasoning.take()
@@ -871,6 +974,12 @@ impl DeepSeekClient {
                                     ) {
                                         yield Ok(event);
                                     }
+                                }
+                                if saw_tool_call && verified_tool_response
+                                    && output.is_none_or(Vec::is_empty)
+                                {
+                                    awaiting_terminal_frame_end = true;
+                                    continue;
                                 }
                                 // DeepSeek terminates semantic Responses
                                 // streams with this event and deliberately does
@@ -961,7 +1070,7 @@ impl DeepSeekClient {
             yield Ok(StreamEvent::MessageStop);
         };
 
-        Ok(Box::pin(stream))
+        Box::pin(stream)
     }
 
     /// Non-streaming Responses request: drive the streaming handler and fold
@@ -975,11 +1084,16 @@ impl DeepSeekClient {
         &self,
         prepared: &super::PreparedOutboundRequest,
     ) -> Result<MessageResponse> {
-        use futures_util::StreamExt;
-
         let model = prepared.wire_model.clone();
-        let mut stream = self.handle_responses_stream(prepared).await?;
+        let stream = self.handle_responses_stream(prepared).await?;
+        Self::collect_responses_message(stream, model).await
+    }
 
+    async fn collect_responses_message(
+        mut stream: StreamEventBox,
+        model: String,
+    ) -> Result<MessageResponse> {
+        use futures_util::StreamExt;
         let mut response = MessageResponse {
             malformed_tool_arguments: None,
             id: String::new(),
@@ -1215,26 +1329,298 @@ fn completed_tool_arguments<'a>(
         .then_some(arguments)
 }
 
-fn completed_item_fingerprint(item: &Value) -> String {
+/// Witness for a directly authenticated Codex response that omits the output echo.
+/// Any gap, unexpected event, unmatched item, or over-budget capture disables it.
+#[derive(Default)]
+struct CodexStreamOutput {
+    next_sequence: u64,
+    response_id: Option<String>,
+    open_item_id: Option<String>,
+    finished_tool_arguments: Option<Value>,
+    finished_text: Vec<(usize, String)>,
+    items: Vec<Value>,
+    captured_bytes: usize,
+    completed: bool,
+}
+
+impl CodexStreamOutput {
+    fn observe(&mut self, kind: &str, event: &Value, frame_bytes: usize) -> Option<()> {
+        if self.completed {
+            return None;
+        }
+        if event
+            .get("safety_buffering")
+            .is_some_and(|value| value != false)
+        {
+            return None;
+        }
+        if event.get("sequence_number").is_none() && self.is_out_of_band(kind, event) {
+            return Some(());
+        }
+        if event["sequence_number"].as_u64()? != self.next_sequence {
+            return None;
+        }
+        self.next_sequence = self.next_sequence.checked_add(1)?;
+        if self.next_sequence == 1 {
+            let id = event.pointer("/response/id")?.as_str()?;
+            if kind != "response.created"
+                || id.is_empty()
+                || event
+                    .get("response_id")
+                    .is_some_and(|value| value.as_str() != Some(id))
+            {
+                return None;
+            }
+            self.response_id = Some(id.to_owned());
+            return Some(());
+        }
+
+        let response_id = self.response_id.as_deref()?;
+        if event
+            .get("response_id")
+            .is_some_and(|id| id.as_str() != Some(response_id))
+        {
+            return None;
+        }
+        match kind {
+            "response.metadata" => {
+                if event["response_id"].as_str() != Some(response_id)
+                    || !only_item_fields(
+                        event,
+                        &["type", "sequence_number", "response_id", "metadata"],
+                    )
+                    || !only_item_fields(
+                        &event["metadata"],
+                        &["openai_chatgpt_moderation_metadata"],
+                    )
+                {
+                    return None;
+                }
+                let moderation = &event["metadata"]["openai_chatgpt_moderation_metadata"];
+                if !only_item_fields(moderation, &["prompt"])
+                    || !moderation["prompt"].as_object().is_some_and(|layers| {
+                        layers.values().all(|layer| {
+                            layer.get("outputs").is_none_or(|outputs| {
+                                outputs.as_array().is_some_and(|outputs| {
+                                    outputs.iter().all(|entry| entry["is_blocked"] == false)
+                                })
+                            })
+                        })
+                    })
+                {
+                    return None;
+                }
+            }
+            "response.in_progress" | "response.completed" => {
+                if event.pointer("/response/id")?.as_str()? != response_id
+                    || self.open_item_id.is_some()
+                {
+                    return None;
+                }
+                if kind == "response.completed" {
+                    if event.pointer("/response/status").and_then(Value::as_str)
+                        != Some("completed")
+                    {
+                        return None;
+                    }
+                    self.completed = true;
+                }
+            }
+            "response.output_item.added" => {
+                if self.open_item_id.is_some() || !self.is_next_item(event) {
+                    return None;
+                }
+                let id = event.pointer("/item/id")?.as_str()?;
+                self.open_item_id = Some(id.to_owned());
+            }
+            "response.output_item.done" => {
+                let item = event.get("item")?;
+                if !self.is_next_item(event)
+                    || item.get("id")?.as_str()? != self.open_item_id.as_deref()?
+                    || !completed_item_status(item)
+                {
+                    return None;
+                }
+                self.reserve(frame_bytes)?;
+                if let Some(arguments) = self.finished_tool_arguments.take()
+                    && (item["type"] != "function_call"
+                        || serde_json::from_str::<Value>(item["arguments"].as_str()?).ok()?
+                            != arguments)
+                {
+                    return None;
+                }
+                for (index, text) in self.finished_text.drain(..) {
+                    let part = item["content"].get(index)?;
+                    if item["type"] != "message"
+                        || part["type"] != "output_text"
+                        || part["text"].as_str()? != text
+                    {
+                        return None;
+                    }
+                }
+                self.open_item_id = None;
+                self.items.push(item.clone());
+            }
+            "response.function_call_arguments.done" => {
+                if !self.is_next_item(event)
+                    || event["item_id"].as_str()? != self.open_item_id.as_deref()?
+                    || self.finished_tool_arguments.is_some()
+                {
+                    return None;
+                }
+                self.reserve(frame_bytes)?;
+                let arguments: Value = serde_json::from_str(event["arguments"].as_str()?).ok()?;
+                if !arguments.is_object() {
+                    return None;
+                }
+                self.finished_tool_arguments = Some(arguments);
+            }
+            "response.output_text.done" | "response.content_part.done" => {
+                if !self.matches_open_item(event) {
+                    return None;
+                }
+                let index = usize::try_from(event["content_index"].as_u64()?).ok()?;
+                let text = if kind == "response.output_text.done" {
+                    if !empty_text_metadata(event) {
+                        return None;
+                    }
+                    event["text"].as_str()?
+                } else {
+                    let part = &event["part"];
+                    if part["type"] != "output_text"
+                        || !only_item_fields(part, &["type", "text", "annotations", "logprobs"])
+                        || !empty_text_metadata(part)
+                    {
+                        return None;
+                    }
+                    part["text"].as_str()?
+                };
+                self.reserve(frame_bytes)?;
+                self.finished_text.push((index, text.to_owned()));
+            }
+            "response.content_part.added"
+            | "response.output_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done" => {
+                if !self.matches_open_item(event)
+                    || (kind == "response.function_call_arguments.delta"
+                        && self.finished_tool_arguments.is_some())
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn reserve(&mut self, frame_bytes: usize) -> Option<()> {
+        self.captured_bytes = self.captured_bytes.checked_add(frame_bytes)?;
+        (self.captured_bytes <= MAX_MIXED_REPLAY_BYTES).then_some(())
+    }
+
+    fn matches_open_item(&self, event: &Value) -> bool {
+        self.is_next_item(event)
+            && self
+                .open_item_id
+                .as_deref()
+                .is_some_and(|id| event["item_id"].as_str() == Some(id))
+    }
+
+    fn is_next_item(&self, event: &Value) -> bool {
+        event["output_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            == Some(self.items.len())
+    }
+
+    fn is_out_of_band(&self, kind: &str, event: &Value) -> bool {
+        // The official transport may send these notifications outside the
+        // numbered response. Accept only their non-output envelope shapes.
+        match kind {
+            "keepalive" => only_item_fields(event, &["type"]),
+            "codex.rate_limits" if self.next_sequence == 0 => {
+                only_item_fields(
+                    event,
+                    &[
+                        "type",
+                        "plan_type",
+                        "rate_limits",
+                        "additional_rate_limits",
+                        "credits",
+                        "rate_limit_id",
+                        "limit_name",
+                    ],
+                ) && event["rate_limits"].is_object()
+            }
+            "codex.response.metadata" if self.next_sequence == 0 => {
+                only_item_fields(event, &["type", "headers"])
+                    && event["headers"].as_object().is_some_and(|headers| {
+                        headers.iter().all(|(name, value)| {
+                            ["x-models-etag", "x-codex-turn-state", "openai-model"]
+                                .iter()
+                                .any(|header| header.eq_ignore_ascii_case(name))
+                                && value.is_string()
+                        })
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+fn verified_completed_output<'a>(
+    terminal: Option<&'a Value>,
+    finalized_items: &[String],
+    is_codex: bool,
+    codex_output: Option<&'a CodexStreamOutput>,
+) -> Option<&'a [Value]> {
+    if let Some(items) = terminal.and_then(Value::as_array)
+        && !items.is_empty()
+    {
+        return items
+            .iter()
+            .map(|item| completed_item_fingerprint(item, is_codex))
+            .eq(finalized_items.iter().cloned())
+            .then_some(items.as_slice());
+    }
+    let stream = codex_output?;
+    (is_codex
+        && stream.completed
+        && stream.items.len() == finalized_items.len()
+        && !stream.items.is_empty()
+        && terminal
+            .is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty)))
+    .then_some(stream.items.as_slice())
+}
+
+fn completed_item_fingerprint(item: &Value, is_codex: bool) -> String {
     let mut canonical = item.clone();
     // Empty text metadata carries no replay content. Only the comparison
     // is normalized. The proof still seals the original terminal output.
-    if canonical["type"] == "message"
-        && canonical["role"] == "assistant"
-        && let Some(parts) = canonical.get_mut("content").and_then(Value::as_array_mut)
-    {
-        for part in parts
-            .iter_mut()
-            .filter(|part| part["type"] == "output_text")
-            .filter_map(Value::as_object_mut)
-        {
-            for field in ["annotations", "logprobs"] {
-                if part
-                    .get(field)
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
-                {
-                    part.remove(field);
+    if canonical["type"] == "message" && canonical["role"] == "assistant" {
+        if is_codex && let Some(message) = canonical.as_object_mut() {
+            message.retain(|field, value| !is_null_codex_assistant_metadata(field, value));
+        }
+        if let Some(parts) = canonical.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts
+                .iter_mut()
+                .filter(|part| part["type"] == "output_text")
+                .filter_map(Value::as_object_mut)
+            {
+                for field in ["annotations", "logprobs"] {
+                    if part
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                    {
+                        part.remove(field);
+                    }
                 }
             }
         }
@@ -1275,10 +1661,14 @@ fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bo
         })
         || message["type"] != "message"
         || message["role"] != "assistant"
-        || !only_item_fields(
-            message,
-            &["type", "id", "role", "content", "phase", "status"],
-        )
+        || !message.as_object().is_some_and(|fields| {
+            fields.iter().all(|(field, value)| {
+                matches!(
+                    field.as_str(),
+                    "type" | "id" | "role" | "content" | "phase" | "status"
+                ) || (is_codex && is_null_codex_assistant_metadata(field, value))
+            })
+        })
         || !completed_item_status(message)
         || !message.get("phase").is_none_or(|phase| {
             phase.is_null()
@@ -1301,10 +1691,7 @@ fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bo
         parts.iter().try_fold(text, |rest, part| {
             if part["type"] != "output_text"
                 || !only_item_fields(part, &["type", "text", "annotations", "logprobs"])
-                || ["annotations", "logprobs"].into_iter().any(|field| {
-                    part.get(field)
-                        .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-                })
+                || !empty_text_metadata(part)
             {
                 return None;
             }
@@ -1313,9 +1700,24 @@ fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bo
     })
 }
 
+fn empty_text_metadata(part: &Value) -> bool {
+    ["annotations", "logprobs"].into_iter().all(|field| {
+        part.get(field)
+            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    })
+}
+
 fn only_item_fields(item: &Value, allowed: &[&str]) -> bool {
     item.as_object()
         .is_some_and(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn is_null_codex_assistant_metadata(field: &str, value: &Value) -> bool {
+    value.is_null()
+        && matches!(
+            field,
+            "encrypted_content" | "internal_chat_message_metadata_passthrough"
+        )
 }
 
 fn completed_item_status(item: &Value) -> bool {
