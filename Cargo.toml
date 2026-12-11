@@ -123,4 +123,4 @@ codegen-units = 1
 # these ranges at width 1, so Ratatui (which calls width() internally)
 # under-measures them on CJK terminals and cell offsets drift. (#4479)
 [patch.crates-io]
-unicode-width = { path = "patches/unicode-width-0.2.2" }
+unicode-width = { path = "patches/unicode-width-0.2.3" }
