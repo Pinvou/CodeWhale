@@ -344,7 +344,11 @@ async fn run_in_vm(
 
     let result = context
         .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, cancel).await)
-        .await;
+        .await
+        // rquickjs 0.15 wraps async_with in its own Result: a failed
+        // pending-job pump surfaces here as JobError and folds into the same
+        // VM-init bucket as the other runtime setup failures.
+        .map_err(|err| WorkflowJsError::VmInit(err.to_string()))?;
     drop(context);
     runtime.run_gc().await;
     result
