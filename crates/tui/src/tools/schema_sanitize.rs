@@ -39580,8 +39580,9 @@ mod strict_fixwave_r37 {
             "the name-excluded tool fails closed even on a warm memo"
         );
         assert_eq!(
-            real[0].strict, None,
-            "the name wall keeps the tool non-strict"
+            real[0].strict,
+            Some(false),
+            "the name wall keeps the tool non-strict — directive-relaxed, authored schema verbatim"
         );
         assert!(
             real[0].input_schema["properties"].get("evidence").is_some(),
@@ -39960,7 +39961,9 @@ mod strict_fixwave_r38 {
             "required": ["n"]
         }));
         assert!(!all, "a narrow window without any multiple fails closed");
-        assert_eq!(strict, None);
+        // The refusal marks the tool directive-relaxed (authored schema
+        // verbatim), never the silent strict: None.
+        assert_eq!(strict, Some(false));
         // Beyond-i128 steps keep the order-only refusal, with and without
         // zero in the window.
         let (all, strict) = verdict(json!({
@@ -39989,7 +39992,7 @@ mod strict_fixwave_r38 {
             "required": ["n"]
         }));
         assert!(!all, "a negative window under a beyond-i128 step is empty");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     // Round 34 (fresh r7 review, live-proven M-10): literal-keyed

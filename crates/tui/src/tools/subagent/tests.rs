@@ -28305,7 +28305,7 @@ fn strict_mode_fails_the_agent_tool_closed() {
         !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
         "agent must fail closed, not ship strict callable with `action` alone"
     );
-    assert_eq!(tools[0].strict, None, "agent must ship non-strict");
+    assert_eq!(tools[0].strict, Some(false), "agent must ship non-strict");
     assert_eq!(
         &tools[0].input_schema, &original_schema,
         "agent keeps its schema"

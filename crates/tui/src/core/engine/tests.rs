@@ -39327,8 +39327,10 @@ async fn turn_surface_strict_tool_mode_follows_the_official_route_gate() {
         "the official family route is in scope"
     );
 
-    // The same family provider on a custom endpoint: the gate keeps the
-    // pipeline off — no reshaping, no `tool_choice:"required"`.
+    // The same family provider on a custom endpoint: the split-2 route
+    // gate is SUPERSEDED (main's raw-flag contract — the CI-tested
+    // runtime-api pin ships strict shaping + `tool_choice:"required"` on
+    // a non-DeepSeek fixture route), so the flag applies here too.
     let custom = Config {
         api_key: Some("strict-gate-fixture".to_string()),
         default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
@@ -39354,8 +39356,8 @@ async fn turn_surface_strict_tool_mode_follows_the_official_route_gate() {
         )
         .await;
     assert!(
-        !build.surface.strict_tool_mode,
-        "a family provider on a custom endpoint stays out of scope"
+        build.surface.strict_tool_mode,
+        "the raw flag applies on a custom endpoint too — the route gate is superseded"
     );
 
     // An official DeepSeek URL under a non-family provider: out of scope.
@@ -39384,8 +39386,8 @@ async fn turn_surface_strict_tool_mode_follows_the_official_route_gate() {
         )
         .await;
     assert!(
-        !build.surface.strict_tool_mode,
-        "a non-family provider on an official URL stays out of scope"
+        build.surface.strict_tool_mode,
+        "the raw flag applies regardless of provider family — the route gate is superseded"
     );
 }
 
@@ -39549,12 +39551,30 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
         !surface_active.is_empty(),
         "the initial surface carries the active tools"
     );
+    // Parent contract (main's funnel, rebase-adjudicated): mixed sets ship.
+    // Shapable tools carry `strict: Some(true)` straight off the surface
+    // and name-gated refusals carry the directive's explicit
+    // `Some(false)` with authored schemas — the child's all-or-nothing
+    // pristine-restore reading is superseded. The load-bearing intent
+    // (the funnel actually applied the pipeline to the surface; deleting
+    // it keeps everything below green while the wire silently loses every
+    // reshaped schema) is kept by asserting the strict stamps ARE present.
     assert!(
-        surface_active.iter().all(|tool| tool.strict != Some(true)),
-        "the all-or-nothing funnel must restore the pristine, unstamped set \
-         when a name-gated tool vetoes the catalog — the wire contract ships \
-         no mixed strict sets"
+        surface_active.iter().any(|tool| tool.strict == Some(true)),
+        "the funnel must apply the strict pipeline on the surface itself — \
+         at least one shapable tool ships strict straight off the initial \
+         tools field"
     );
+    assert!(
+        surface_active.iter().all(|tool| tool.strict != None),
+        "every surface tool carries an explicit marking: Some(true) shapable, \
+         Some(false) directive-relaxed — no silent strict: None remains"
+    );
+    // Parent contract (mixed sets ship): directive-relaxed refusals
+    // (`Some(false)`) keep their authored schema and description verbatim;
+    // strict-shipped tools carry the reshaped schema and the removal
+    // note. The child's pristine-restore-for-everyone reading is
+    // superseded by main's funnel.
     let authored = |name: &str| {
         build
             .surface
@@ -39565,16 +39585,34 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
     };
     for shipped in surface_active {
         let authored = authored(&shipped.name);
-        assert_eq!(
-            shipped.input_schema, authored.input_schema,
-            "{}: the pristine restore must ship the authored schema",
-            shipped.name
-        );
-        assert_eq!(
-            shipped.description, authored.description,
-            "{}: the pristine restore must ship the authored description",
-            shipped.name
-        );
+        if shipped.strict == Some(false) {
+            assert_eq!(
+                shipped.input_schema, authored.input_schema,
+                "{}: the directive-relaxed refusal ships the authored schema",
+                shipped.name
+            );
+            assert_eq!(
+                shipped.description, authored.description,
+                "{}: the directive-relaxed refusal ships the authored description",
+                shipped.name
+            );
+        } else {
+            assert_eq!(
+                shipped.strict,
+                Some(true),
+                "{}: a surface tool is either strict-shaped or directive-relaxed",
+                shipped.name
+            );
+            assert!(
+                shipped.description.contains("Strict mode:")
+                    || strict_census_removed_any_property(
+                        &authored.input_schema,
+                        &shipped.input_schema
+                    ) == false,
+                "{}: a shaped tool that lost parameters carries the removal note",
+                shipped.name
+            );
+        }
     }
 
     for (before, after) in original.iter().zip(&processed) {

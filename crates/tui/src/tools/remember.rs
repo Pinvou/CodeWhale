@@ -541,6 +541,7 @@ mod tests {
         let hits = store.search("Deploys", 10).expect("search");
         assert_eq!(hits.len(), 1, "the stored note must be untouched");
         assert_eq!(hits[0].text, "Deploys run on Fridays");
+    }
 
     #[test]
     fn remember_fails_strict_shaping_and_keeps_the_full_declaration() {
@@ -572,7 +573,12 @@ mod tests {
             !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
             "remember must fail strict shaping on the name wall"
         );
-        assert_eq!(tools[0].strict, None, "remember never ships strict");
+        assert_eq!(
+            tools[0].strict,
+            Some(false),
+            "remember never ships strict — the directive marks the name-gated \
+             refusal relaxed with the authored schema verbatim"
+        );
         assert_eq!(
             tools[0].input_schema, schema,
             "the full authored declaration ships unchanged"
