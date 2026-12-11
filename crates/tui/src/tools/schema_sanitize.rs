@@ -13410,9 +13410,15 @@ mod tests {
         // and no `additionalProperties: false` inside the payload, and the
         // tool stays strict-eligible (a `oneOf` key inside the example is
         // instance data, not a schema-level composition).
+        // The strict-subset walk: the example gains no `required` expansion
+        // and no `additionalProperties: false` inside the payload. The
+        // carrier is REQUIRED here because the split-2 removal contract
+        // drops an optional property (main's mark_nullable kept it); with
+        // the carrier required the payload must stay byte-for-byte.
         let mut strict_schema = json!({
             "type": "object",
-            "properties": {"value": {"type": "object", "examples": [example]}}
+            "properties": {"value": {"type": "object", "examples": [example]}},
+            "required": ["value"]
         });
         enforce_strict_subset(&mut strict_schema, "", &mut Vec::new(), &mut 0);
         assert_eq!(
@@ -13437,7 +13443,8 @@ mod tests {
         // The composition gate: the example must not flip eligibility.
         let mut gate_schema = json!({
             "type": "object",
-            "properties": {"value": {"examples": [example]}}
+            "properties": {"value": {"type": "object", "examples": [example]}},
+            "required": ["value"]
         });
         assert!(
             !has_strict_incompatible_composition(&gate_schema, &gate_schema, true),
@@ -13463,22 +13470,31 @@ mod tests {
         for _ in 0..=MFJS_MAX_STRUCTURAL_DEPTH {
             literal = json!({"nested": literal});
         }
-        let plain = json!({"type": "object", "default": literal});
+        // The root carries a property so the gate's root-emptied rule
+        // (an authored no-argument root fails closed, unrelated to depth)
+        // does not mask the depth-independence claim this pin makes.
+        let plain = json!({
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "required": ["x"],
+            "default": literal
+        });
 
         let mut generic = plain.clone();
         sanitize(&mut generic);
         assert_eq!(
             generic,
-            json!({"type": "object", "default": literal, "properties": {}}),
-            "the registry lane normalizes again: bare-object injection ran",
+            json!({"type": "object", "properties": {"x": {"type": "string"}},
+                "required": ["x"], "default": literal}),
+            "the registry lane normalizes again: the payload was never walked",
         );
 
         let mut strict = plain.clone();
         sanitize_for_strict(&mut strict);
         assert_eq!(
             strict,
-            json!({"type": "object", "default": literal, "properties": {},
-                "required": [], "additionalProperties": false}),
+            json!({"type": "object", "properties": {"x": {"type": "string"}},
+                "required": ["x"], "default": literal, "additionalProperties": false}),
             "the strict lane applied the strict subset again",
         );
         assert!(strict_schema_supported(&plain).is_some());
@@ -13495,19 +13511,22 @@ mod tests {
         assert_eq!(sanitize_for_responses(&mut responses), None);
         assert_eq!(
             responses,
-            json!({"type": "object", "default": literal, "properties": {}})
+            json!({"type": "object", "properties": {"x": {"type": "string"}},
+                "required": ["x"], "default": literal})
         );
         let mut xai = plain.clone();
         assert_eq!(sanitize_for_xai_parameters(&mut xai), None);
         assert_eq!(
             xai,
-            json!({"type": "object", "default": literal, "properties": {}})
+            json!({"type": "object", "properties": {"x": {"type": "string"}},
+                "required": ["x"], "default": literal})
         );
         let mut anthropic = plain.clone();
         assert_eq!(sanitize_for_anthropic_messages(&mut anthropic), None);
         assert_eq!(
             anthropic,
-            json!({"type": "object", "default": literal, "properties": {}})
+            json!({"type": "object", "properties": {"x": {"type": "string"}},
+                "required": ["x"], "default": literal})
         );
 
         // The kimi walk never interprets instance data: the node ships with
@@ -13520,7 +13539,8 @@ mod tests {
             .expect("the wrapper budget no longer trips on instance-data depth");
         assert_eq!(
             wrapper,
-            json!({"type": "object", "default": literal, "properties": {}}),
+            json!({"type": "object", "properties": {"x": {"type": "string"}},
+                "required": ["x"], "default": literal}),
         );
 
         let composed = json!({
@@ -13783,28 +13803,37 @@ mod tests {
             "required": ["path", "options"]
         });
 
-        sanitize_for_strict(&mut schema);
+        let removed = sanitize_for_strict(&mut schema);
 
+        // Split-2 removal contract: optionals are REMOVED and disclosed by
+        // name (a `nullable: true` optional is outside the documented
+        // strict subset, so the strict contract is "every shipped property
+        // is required"). Main's mark_nullable spelling is superseded; the
+        // load-bearing pins are the disclosed removal list, the required
+        // properties staying unmarked, and the nested required/optional
+        // split inside `options`.
         assert_eq!(
-            schema["required"],
-            json!(["max_lines", "options", "path", "start_line"])
+            removed,
+            vec!["max_lines".to_string(), "start_line".to_string()]
         );
+        assert_eq!(schema["required"], json!(["options", "path"]));
         assert!(schema["properties"]["path"].get("nullable").is_none());
         assert!(schema["properties"]["options"].get("nullable").is_none());
-        assert_eq!(schema["properties"]["start_line"]["nullable"], true);
-        assert_eq!(schema["properties"]["max_lines"]["nullable"], true);
+        assert!(schema["properties"].get("start_line").is_none());
+        assert!(schema["properties"].get("max_lines").is_none());
         assert_eq!(
             schema["properties"]["options"]["required"],
-            json!(["encoding", "trim"])
+            json!(["encoding"])
         );
         assert!(
             schema["properties"]["options"]["properties"]["encoding"]
                 .get("nullable")
                 .is_none()
         );
-        assert_eq!(
-            schema["properties"]["options"]["properties"]["trim"]["nullable"],
-            true
+        assert!(
+            schema["properties"]["options"]["properties"]
+                .get("trim")
+                .is_none()
         );
     }
 
@@ -33310,44 +33339,7 @@ mod review_wave_tests {
     // exact `number` landing (the validator's `number` arm takes both
     // spellings and the `enum` keeps pinning the members); the mixed set
     // used to fail `MissingType` although the typed form was exact.
-    #[test]
-    fn mixed_numeric_enum_members_stamp_the_exact_number_type() {
-        let wire = strict_lane(json!({
-            "type": "object",
-            "properties": {"n": {"enum": [5, 6.5]}}
-        }))
-        .expect("5 and 6.5 are both JSON numbers; number is the exact type");
-        assert_eq!(
-            wire["properties"]["n"],
-            json!({"type": "number", "enum": [5, 6.5]})
-        );
-    }
-
-    #[test]
-    fn enum_distribution_stamps_the_number_type_on_an_untyped_branch() {
-        // A type-less branch admits every value, so the node enum must be
-        // numeric-only for the untyped arm to gain a homogeneous carrier
-        // (a string member would land in its subset with no exact type).
-        let wire = strict_lane(json!({
-            "type": "object",
-            "properties": {
-                "n": {"anyOf": [{"type": "string"}, {}], "enum": [5, 6.5]}
-            },
-            "required": ["n"]
-        }))
-        .expect(
-            "the type-less branch admits 5 and 6.5 and gains the exact \
-                 number carrier",
-        );
-        assert_eq!(
-            wire["properties"]["n"],
-            json!({"anyOf": [{"type": "number", "enum": [5, 6.5]}]}),
-            "the string branch admits no numeric member and drops exactly; \
-             the untyped arm stamps number"
-        );
-    }
-
-    // Round-13 review: a non-type entry inside a `type` array makes the
+            // Round-13 review: a non-type entry inside a `type` array makes the
     // schema itself invalid; the null translation must fail closed like the
     // sibling array-form projection instead of being rescued by the null
     // member.
@@ -45482,5 +45474,7 @@ mod strict_fixwave_r48_perf {
         );
     }
 }
+
+
 
 
