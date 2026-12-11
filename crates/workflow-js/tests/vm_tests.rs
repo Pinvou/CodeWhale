@@ -2396,3 +2396,60 @@ async fn the_dropped_slot_breadcrumb_names_the_kind_and_the_slot() {
         driver.events()
     );
 }
+
+#[tokio::test]
+async fn a_thrown_queued_job_surfaces_as_a_script_error_carrying_the_exception() {
+    let driver = Arc::new(FakeDriver::new());
+    // The `await null` keeps the run's closure pending across the job pump,
+    // so the queued throw fails a pump the VM is driving (a post-return
+    // microtask would simply never run).
+    let result = run(
+        &driver,
+        "queueMicrotask(() => { throw new Error('job boom'); });\nawait null;\nreturn 'unreachable';",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("job boom"),
+        "the queued job's exception text must reach the operator: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_job_that_fails_while_the_run_awaits_the_driver_is_attributed_to_the_job() {
+    let driver = Arc::new(FakeDriver::new());
+    // Queued after resumption and thrown while the closure is parked on the
+    // driver reply: this is the `async_with` JobError surface itself.
+    let result = run(
+        &driver,
+        "await null;\nqueueMicrotask(() => { throw new Error('pump boom'); });\nreturn await task({});",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("pump boom"),
+        "the queued job's exception text must reach the operator: {message}"
+    );
+    assert!(
+        message.contains("queued job"),
+        "the failure must be attributed to the queued job, not VM init: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_string_thrown_from_a_queued_job_is_reported_verbatim() {
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        "queueMicrotask(() => { throw 'plain boom'; });\nawait null;\nreturn 'unreachable';",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("plain boom"),
+        "the string throwable must reach the operator: {message}"
+    );
+}
