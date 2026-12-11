@@ -57,7 +57,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
-clap_complete = "4.5"
+clap_complete = "4.6"
 dirs = "7"
 encoding_rs = "0.8"
 # Sole production user is crates/workflow-js (schemaui is gone; the tui
