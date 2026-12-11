@@ -67,10 +67,6 @@ rustc-dep-of-std = [
 name = "unicode_width"
 path = "src/lib.rs"
 
-[[test]]
-name = "tests"
-path = "tests/tests.rs"
-
 [[bench]]
 name = "benches"
 path = "benches/benches.rs"
