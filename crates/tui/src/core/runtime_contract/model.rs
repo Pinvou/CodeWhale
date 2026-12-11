@@ -60,6 +60,18 @@ pub trait ModelClient: Send + Sync {
     ) -> Result<MessageResponse> {
         self.create_message(request).await
     }
+    async fn create_message_without_response_cache(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        self.create_message(request).await
+    }
+    async fn create_message_uncached_shared_scheduling(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        self.create_message_without_response_cache(request).await
+    }
     async fn create_message_stream_for_operation(
         &self,
         request: MessageRequest,
@@ -147,6 +159,20 @@ where
         operation_id: uuid::Uuid,
     ) -> Result<MessageResponse> {
         LlmClient::create_message_for_operation(self, request, operation_id).await
+    }
+
+    async fn create_message_without_response_cache(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        LlmClient::create_message_without_response_cache(self, request).await
+    }
+
+    async fn create_message_uncached_shared_scheduling(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        LlmClient::create_message_uncached_shared_scheduling(self, request).await
     }
 
     async fn create_message_stream_for_operation(
