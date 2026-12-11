@@ -6351,15 +6351,44 @@ fn provider_schema_sanitizers_preserve_the_closed_fleet_role_enum() {
         "chat completions sanitize must not erase or widen the role enum"
     );
 
-    // Strict-mode structured outputs pass.
-    let mut strict = agent_schema.clone();
-    schema_sanitize::sanitize(&mut strict);
-    eprintln!("DBG after sanitize: {}", &strict["properties"]["type"]);
-    schema_sanitize::sanitize_for_strict(&mut strict);
-    eprintln!("DBG after sanitize_for_strict: {}", &strict["properties"]["type"]);
+    // Strict-mode structured outputs pass. Built-in tool directive: the
+    // strict rewrite removes the OPTIONAL `type` parameter (DeepSeek's
+    // documented subset has no `nullable`), so the tool ships RELAXED —
+    // authored schema verbatim with an explicit `strict: false` — and the
+    // closed role enum survives byte-for-byte instead of being stripped
+    // from the wire contract.
+    let mut strict_tools = vec![Tool {
+        tool_type: Some("function".to_string()),
+        name: "agent".to_string(),
+        description: String::new(),
+        input_schema: agent_schema.clone(),
+        allowed_callers: None,
+        defer_loading: None,
+        input_examples: None,
+        strict: None,
+        cache_control: None,
+    }];
+    // The gate refuses the schema outright (`dependentSchemas` is in the
+    // fail-closed family), so the built-in tool directive marks it RELAXED:
+    // the authored schema — and the closed role enum — ships verbatim with
+    // an explicit `strict: false`, never a stripped shape.
+    assert!(
+        !schema_sanitize::prepare_tools_for_strict_mode(&mut strict_tools),
+        "the gate refuses dependentSchemas; the directive marks the tool relaxed"
+    );
     assert_eq!(
-        strict["properties"]["type"]["enum"], expected,
-        "strict-mode sanitize must not erase or widen the role enum"
+        strict_tools[0].strict,
+        Some(false),
+        "strict unavailable -> explicit relaxed marking, not silent degradation"
+    );
+    assert_eq!(
+        strict_tools[0].input_schema["properties"]["type"]["enum"], expected,
+        "the authored role enum ships byte-for-byte in relaxed mode"
+    );
+    assert_eq!(
+        strict_tools[0].input_schema["dependentSchemas"]["action"]["anyOf"][0]["required"],
+        json!(["prompt"]),
+        "the authored action requirements ship untouched in relaxed mode"
     );
 
     // Anthropic Messages and OpenAI Responses (and xAI, an alias of the
