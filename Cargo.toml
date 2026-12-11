@@ -63,7 +63,7 @@ encoding_rs = "0.8"
 # Sole production user is crates/workflow-js (schemaui is gone; the tui
 # exercises it under dev-dependencies); keep the graph on one
 # jsonschema/jsonschema-regex/referencing/fancy-regex stack.
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.61", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
 # NOT "parallel": the Workflow VM stays single-threaded and bridges to the
 # multi-thread engine over channels (see crates/workflow-js).
