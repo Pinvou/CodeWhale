@@ -37,6 +37,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key either (that opt-in is the `deepseek-anthropic` identity — a
   key-driven flip stranded DeepSeek's forced chat endpoint key on the
   Messages-only host).
+- Keyless Bing search hardened against two silent failure modes: mainland
+  cn-edge result collapse for multi-token CJK queries (detected and retried
+  at most once with `ensearch=1` on the international index, recorded
+  in the receipt — including a retry that fired but did not improve the
+  answer; the retry's answer is adopted when non-empty, without a
+  relevance re-check) and HTTP-200 bot-challenge interstitials (now an
+  actionable error instead of a silent "no results" on the direct Bing
+  lane; behind a provider-native chain they report through the
+  backends-unavailable guidance). The `format=rss` channel is
+  tried first and falls back to the unchanged HTML channel; a non-RSS
+  answer is parsed as that HTML channel instead of being challenge-checked
+  unparsed, a blank RSS answer still falls through to the HTML channel
+  instead of surfacing as a silent empty result, the challenge scrubber
+  removes percent-encoded, plus-joined, and HTML-escaped query echoes
+  case-insensitively, `percent_decode` no longer panics on malformed
+  escapes before multibyte characters, whitespace-only RSS links are
+  dropped, and a hung `ensearch` retry is cut at the attempt deadline so
+  an answered search stays an answer. Scope: unsegmented CJK strings
+  ("三体刘慈欣") and single-token queries have no collapse signal to
+  detect and are not retried — the tool schema advises spacing CJK
+  keywords.
 - API-backed `[search]` providers now visibly degrade directly to the
   keyless Bing tail instead of routing through DuckDuckGo when
   unavailable: DuckDuckGo is unreachable from mainland-China networks

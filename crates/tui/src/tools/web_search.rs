@@ -25,8 +25,9 @@ use super::web::contract::{
     SearchQuery, SearchReceipt, SearchResponse, SearchResult,
 };
 use super::web::scrape::{
-    BROWSER_USER_AGENT as USER_AGENT, ScrapedSearchResult, is_duckduckgo_challenge,
-    parse_bing_results as scrape_bing_results,
+    BROWSER_USER_AGENT as USER_AGENT, ScrapedSearchResult, is_bing_challenge,
+    is_duckduckgo_challenge, looks_like_bing_rss, parse_bing_results as scrape_bing_results,
+    parse_bing_rss_results as scrape_bing_rss_results,
     parse_duckduckgo_results as scrape_duckduckgo_results,
 };
 
@@ -47,6 +48,10 @@ const BAIDU_ENDPOINT: &str = "https://qianfan.baidubce.com/v2/ai_search/web_sear
 const VOLCENGINE_RESPONSES_ENDPOINT: &str = "https://ark.cn-beijing.volces.com/api/v3/responses";
 const SOFYA_ENDPOINT: &str = "https://sofya.co/v1/search";
 const ERROR_BODY_PREVIEW_BYTES: usize = 512;
+/// Schema guidance repeated across the query aliases: an unsegmented CJK
+/// string gives the degeneracy detector no whitespace signal to work with,
+/// so multi-keyword CJK queries must be space-separated up front.
+const CJK_KEYWORD_SPLIT_HINT: &str = "For Chinese or Japanese searches with multiple keywords, separate them with spaces; unsegmented CJK strings can collapse into irrelevant single-character results.";
 const PROVIDER_NATIVE_MIN_TIMEOUT_MS: u64 = 45_000;
 const KIMI_K3_FORMULA_MIN_TIMEOUT_MS: u64 = 180_000;
 const VOLCENGINE_MIN_TIMEOUT_MS: u64 = 90_000;
@@ -193,11 +198,11 @@ impl ToolSpec for WebSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query. Compatibility aliases: q, or search_query[0].q."
+                    "description": format!("Search query. Compatibility aliases: q, or search_query[0].q. {CJK_KEYWORD_SPLIT_HINT}")
                 },
                 "q": {
                     "type": "string",
-                    "description": "Search query."
+                    "description": format!("Search query. {CJK_KEYWORD_SPLIT_HINT}")
                 },
                 "search_query": {
                     "type": "array",
@@ -205,8 +210,14 @@ impl ToolSpec for WebSearchTool {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "q": { "type": "string" },
-                            "query": { "type": "string" },
+                            "q": {
+                                "type": "string",
+                                "description": format!("Search query. {CJK_KEYWORD_SPLIT_HINT}")
+                            },
+                            "query": {
+                                "type": "string",
+                                "description": format!("Search query. {CJK_KEYWORD_SPLIT_HINT}")
+                            },
                             "max_results": { "type": "integer" },
                             "recency": {
                                 "oneOf": [
@@ -215,7 +226,10 @@ impl ToolSpec for WebSearchTool {
                                 ]
                             },
                             "domains": { "type": "array", "items": { "type": "string" } },
-                            "locale": { "type": "string" }
+                            "locale": {
+                                "type": "string",
+                                "description": "BCP 47-style result locale such as zh-CN or ja-JP; malformed values are ignored. Bing honors it via mkt/setlang; DuckDuckGo maps a fixed region list."
+                            }
                         }
                     }
                 },
@@ -1345,7 +1359,7 @@ pub(crate) async fn run_backend_search(
             ))
         }
         SearchProvider::Bing | SearchProvider::DuckDuckGo => {
-            run_scrape_search(provider, query, timeout_ms, context).await
+            run_scrape_search(provider, query, deadline, context).await
         }
     }
 }
@@ -1368,7 +1382,7 @@ impl Default for ScrapeEndpoints<'static> {
 async fn run_scrape_search(
     provider: SearchProvider,
     query: &SearchQuery,
-    timeout_ms: u64,
+    deadline: Instant,
     context: &ToolContext,
 ) -> Result<BackendSearch, ToolError> {
     let fallback_context = (provider == SearchProvider::DuckDuckGo
@@ -1382,7 +1396,7 @@ async fn run_scrape_search(
     run_scrape_search_with_endpoints(
         provider,
         query,
-        timeout_ms,
+        deadline,
         context,
         ScrapeEndpoints::default(),
     )
@@ -1392,11 +1406,21 @@ async fn run_scrape_search(
 async fn run_scrape_search_with_endpoints(
     provider: SearchProvider,
     query: &SearchQuery,
-    timeout_ms: u64,
+    deadline: Instant,
     context: &ToolContext,
     endpoints: ScrapeEndpoints<'_>,
 ) -> Result<BackendSearch, ToolError> {
     let decider = context.network_policy.as_ref();
+    // Per-request client cap: the budget still remaining when the lane is
+    // entered. The total is bound by the backend chain's attempt wrapper,
+    // which wraps this whole call in the attempt deadline.
+    let timeout_ms = u64::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1),
+    )
+    .unwrap_or(u64::MAX);
     let client = crate::tls::reqwest_client_builder()
         .timeout(Duration::from_millis(timeout_ms))
         .user_agent(USER_AGENT)
@@ -1414,19 +1438,39 @@ async fn run_scrape_search_with_endpoints(
                 knob: QueryKnob::Locale,
             });
         }
-        let results = run_bing_search(
+        let outcome = run_bing_search(
             &client,
             &query.query,
             query.locale.as_deref(),
             max_results,
             endpoints.bing,
+            deadline,
+            &query.domains,
         )
         .await?;
+        if outcome.challenge {
+            return Err(ToolError::execution_failed(
+                "Bing returned a bot challenge; check the network egress or try again later",
+            ));
+        }
+        match outcome.relevance_retry {
+            RelevanceRetryOutcome::Replaced => {
+                degraded.push(DegradedReason::RelevanceRetry {
+                    backend: BackendId::Bing,
+                });
+            }
+            RelevanceRetryOutcome::Failed => {
+                degraded.push(DegradedReason::RelevanceRetryFailed {
+                    backend: BackendId::Bing,
+                });
+            }
+            RelevanceRetryOutcome::NotAttempted => {}
+        }
         return Ok(BackendSearch {
             backend: BackendId::Bing,
             source: "bing".to_string(),
             backend_detail: None,
-            results: normalize_entries(results),
+            results: normalize_entries(outcome.entries),
             degraded,
             note: None,
         });
@@ -1508,16 +1552,38 @@ async fn run_scrape_search_with_endpoints(
     }
 
     check_policy(decider, BING_HOST)?;
+    // The Bing leg runs against the same attempt deadline as this whole
+    // fallback, and its retry gate and cut compute against that deadline
+    // rather than against stale elapsed arithmetic. The leg's first-request
+    // client caps are still anchored at this lane's entry (they do not
+    // shrink after the DDG leg has consumed time); the chain wrapper bounds
+    // the attempt either way, so nothing answered is ever lost to a hung
+    // request.
     match run_bing_search(
         &client,
         &query.query,
         query.locale.as_deref(),
         max_results,
         endpoints.bing,
+        deadline,
+        &query.domains,
     )
     .await
     {
-        Ok(results) if !results.is_empty() => {
+        Ok(outcome) if !outcome.entries.is_empty() => {
+            match outcome.relevance_retry {
+                RelevanceRetryOutcome::Replaced => {
+                    degraded.push(DegradedReason::RelevanceRetry {
+                        backend: BackendId::Bing,
+                    });
+                }
+                RelevanceRetryOutcome::Failed => {
+                    degraded.push(DegradedReason::RelevanceRetryFailed {
+                        backend: BackendId::Bing,
+                    });
+                }
+                RelevanceRetryOutcome::NotAttempted => {}
+            }
             degraded.push(DegradedReason::ScrapeFallback {
                 from: BackendId::DuckDuckGo,
                 to: BackendId::Bing,
@@ -1527,7 +1593,7 @@ async fn run_scrape_search_with_endpoints(
                 backend: BackendId::Bing,
                 source: "bing".to_string(),
                 backend_detail: None,
-                results: normalize_entries(results),
+                results: normalize_entries(outcome.entries),
                 degraded,
                 note: Some(if blocked {
                     "DuckDuckGo returned a bot challenge; used Bing fallback".to_string()
@@ -1536,6 +1602,12 @@ async fn run_scrape_search_with_endpoints(
                 }),
             })
         }
+        // When Bing itself met a challenge, say so before the generic
+        // "DDG blocked + empty fallback" wording: the specific cause (and its
+        // remedy — egress, not the DDG endpoint) must win the message.
+        Ok(outcome) if outcome.challenge => Err(ToolError::execution_failed(
+            "Bing fallback returned a bot challenge; check the network egress or try again later",
+        )),
         Ok(_) if blocked => Err(ToolError::execution_failed(
             "DuckDuckGo returned a bot challenge and Bing fallback returned no results",
         )),
@@ -2120,15 +2192,18 @@ fn query_contains_han(query: &str) -> bool {
 /// queries almost always contain kana alongside kanji, so a Han-bearing
 /// query with any kana or hangul must keep the no-market request instead of
 /// being pushed onto the zh-CN market (the inverse of the drift the
-/// fallback exists to fix). Only a purely Han-script query — rare for
-/// search and indistinguishable from Chinese — still takes the fallback,
-/// alongside unmarked Traditional Chinese (the accepted cost).
+/// fallback exists to fix). Halfwidth katakana counts too: legacy IMEs and
+/// some terminals still emit it, and treating it as Chinese would misroute
+/// the query onto the zh-CN market. Only a purely Han-script query — rare
+/// for search and indistinguishable from Chinese — still takes the
+/// fallback, alongside unmarked Traditional Chinese (the accepted cost).
 fn query_contains_kana_or_hangul(query: &str) -> bool {
     query.chars().any(|c| {
         matches!(
             c,
             '\u{3040}'..='\u{30FF}' // hiragana + katakana
                 | '\u{31F0}'..='\u{31FF}' // katakana phonetic extensions
+                | '\u{FF65}'..='\u{FF9F}' // halfwidth katakana
                 | '\u{AC00}'..='\u{D7AF}' // hangul syllables
                 | '\u{1100}'..='\u{11FF}' // hangul jamo
                 | '\u{3130}'..='\u{318F}' // hangul compatibility jamo
@@ -2305,23 +2380,272 @@ fn ddg_locale_was_ignored(locale: Option<&str>, market: Option<&str>) -> bool {
     })
 }
 
+/// Terminal state of the Bing scrape across its channels (RSS first, then
+/// the HTML SERP). `challenge` means a bot-challenge interstitial was met
+/// with zero parseable results; `relevance_retry` records how the
+/// degenerate-results `ensearch=1` retry ended.
+struct BingSearchOutcome {
+    entries: Vec<WebSearchEntry>,
+    challenge: bool,
+    relevance_retry: RelevanceRetryOutcome,
+}
+
+/// How the degenerate-results `ensearch=1` retry ended. `Replaced` earns
+/// the `RelevanceRetry` receipt; `Failed` earns `RelevanceRetryFailed`. The
+/// split is shape-only: any retry that returned parseable results counts as
+/// `Replaced` — the retry's entries are not re-checked against the query, so
+/// a non-empty but still-degenerate answer is adopted as `Replaced` — while
+/// `Failed` covers "fired but returned nothing usable" (hung and cut,
+/// non-2xx, wrong shape, or empty). `NotAttempted` covers "no retry was
+/// possible" (results looked fine, or the budget gate closed); it and
+/// `Failed` return the first answer, and only `NotAttempted` carries no
+/// receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelevanceRetryOutcome {
+    NotAttempted,
+    Replaced,
+    Failed,
+}
+
 async fn run_bing_search(
     client: &reqwest::Client,
     query: &str,
     locale: Option<&str>,
     max_results: usize,
     endpoint: &str,
-) -> Result<Vec<WebSearchEntry>, ToolError> {
+    deadline: Instant,
+    domains: &[String],
+) -> Result<BingSearchOutcome, ToolError> {
+    let started = Instant::now();
+    // The relevance-retry gate is lane-relative and conservative; the
+    // retry's cut point is deadline-anchored instead (see
+    // [`bing_relevance_retry_budget`]).
+    let timeout_ms = u64::try_from(
+        deadline
+            .saturating_duration_since(started)
+            .as_millis()
+            .max(1),
+    )
+    .unwrap_or(u64::MAX);
+    let (extra_params, accept_language) = scrape_locale_params(locale, query);
+
+    // Channel 1: the `format=rss` endpoint. The RSS channel answers with a
+    // small direct-link feed instead of the ~100KB HTML SERP, and — the
+    // decisive property observed on the mainland cn edge — it is the only
+    // channel where `ensearch=1` reliably reaches the international index
+    // for collapsed Chinese queries. Transport or status failures fall
+    // through to the HTML channel without erroring: RSS is an optimization,
+    // not a requirement. The probe itself is capped at half the lane's
+    // remaining time ([`bing_probe_budget`]): a stalled probe must not
+    // consume the whole attempt — the HTML channel keeps its reserved half.
+    let rss_url = bing_search_url(endpoint, query, &extra_params, Some(("format", "rss")))?;
+    let mut html_body: Option<String> = None;
+    // Whether `html_body` was carried from the `format=rss` probe rather
+    // than fetched from the plain SERP URL: a carried body that parses to
+    // zero entries without a challenge fingerprint gets one plain-SERP
+    // request before an empty verdict stands (see channel 2 below).
+    let mut probe_carried = false;
+    if let Ok(Ok((status, body))) = tokio::time::timeout(
+        bing_probe_budget(deadline),
+        bing_get(client, rss_url, &accept_language),
+    )
+    .await
+        && (200..300).contains(&status)
+    {
+        if looks_like_bing_rss(&body) {
+            let entries = parse_bing_rss(&body, max_results);
+            // Domain constraint before acceptance: the caller filters after
+            // the backend returns, so an all-out-of-domain batch accepted
+            // here would end the search with zero usable results while the
+            // untried HTML channel may still hold in-domain ones. An empty
+            // usable set falls through like any other empty batch.
+            if !entries.is_empty() && bing_batch_has_usable(&entries, domains) {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if bing_results_look_degenerate(query, &entries)
+                    && bing_relevance_retry_budget_allows(elapsed_ms, timeout_ms)
+                    && let Some(retry_budget) = bing_relevance_retry_budget(deadline)
+                {
+                    let mut retry_params = extra_params.clone();
+                    retry_params.push(("ensearch".to_string(), "1".to_string()));
+                    let retry_url =
+                        bing_search_url(endpoint, query, &retry_params, Some(("format", "rss")))?;
+                    // Reserve the attempt deadline for the retry itself: a
+                    // hung retry is cut here and the already-parsed entries
+                    // stand, instead of the whole attempt being cancelled
+                    // into a Timeout by the backend chain's wrapper.
+                    if let Ok(Ok((retry_status, retry_body))) = tokio::time::timeout(
+                        retry_budget,
+                        bing_get(client, retry_url, &accept_language),
+                    )
+                    .await
+                        && (200..300).contains(&retry_status)
+                        && looks_like_bing_rss(&retry_body)
+                    {
+                        let retried = parse_bing_rss(&retry_body, max_results);
+                        // Same constraint on the replacement: the retry may
+                        // take over only when it keeps at least one in-domain
+                        // entry — swapping a usable standing batch for one
+                        // without any would discard an allowed hit.
+                        if !retried.is_empty() && bing_batch_has_usable(&retried, domains) {
+                            return Ok(BingSearchOutcome {
+                                entries: retried,
+                                challenge: false,
+                                relevance_retry: RelevanceRetryOutcome::Replaced,
+                            });
+                        }
+                    }
+                    // The retry fired and did not improve the answer
+                    // (hung-and-cut, non-2xx, wrong shape, empty, or no
+                    // in-domain entry): the collapsed entries stand, and the
+                    // receipt must say so.
+                    return Ok(BingSearchOutcome {
+                        entries,
+                        challenge: false,
+                        relevance_retry: RelevanceRetryOutcome::Failed,
+                    });
+                }
+                return Ok(BingSearchOutcome {
+                    entries,
+                    challenge: false,
+                    relevance_retry: RelevanceRetryOutcome::NotAttempted,
+                });
+            }
+            // RSS-shaped but zero items, or a batch with no in-domain entry:
+            // fall through to the HTML channel.
+        } else if !body.trim().is_empty() {
+            // Not RSS-shaped: Bing answered the `format=rss` probe with an
+            // HTML body (only expected once the channel stops honoring the
+            // parameter). Carry the body into channel 2 instead of
+            // refetching the same URL, so a results-bearing SERP keeps its
+            // results and `is_bing_challenge` stays gated on zero parsed
+            // results — its documented contract — instead of judging an
+            // unparsed page. A challenge interstitial parses as zero
+            // entries and is reported by that same gate below, so a
+            // blocked fingerprint still costs no second request.
+            probe_carried = true;
+            html_body = Some(body);
+        }
+        // An empty body (200, content-length: 0 — observed live on the cn
+        // edge) is carried nowhere: carrying it would skip the HTML refetch
+        // and answer a silently empty, cached "no results" where the HTML
+        // channel still works.
+    }
+
+    // Channel 2: the classic HTML SERP, request shape unchanged. A body
+    // carried over from a non-RSS answer skips the refetch.
+    let (status, mut body) = if let Some(body) = html_body {
+        (200, body)
+    } else {
+        let html_url = bing_search_url(endpoint, query, &extra_params, None)?;
+        bing_get(client, html_url, &accept_language).await?
+    };
+    if !(200..300).contains(&status) {
+        return Err(ToolError::execution_failed(format!(
+            "Bing search failed: HTTP {}",
+            status
+        )));
+    }
+    let mut entries = parse_bing_results(&body, max_results);
+    // A carried answer may parse to results that are all outside the
+    // caller's domain constraint: a nonempty batch suppresses neither the
+    // emptiness check nor the domain check, or the plain SERP never runs
+    // while the caller's final filter drops every carried hit (review P2).
+    // A recognized challenge fingerprint keeps its single-request contract,
+    // judged — per its documented gate — only on a zero-parse page.
+    let carried_unusable = entries.is_empty() || !bing_batch_has_usable(&entries, domains);
+    let carried_challenge = entries.is_empty() && is_bing_challenge(&body, query);
+    if probe_carried && carried_unusable && !carried_challenge {
+        // The carried probe answer is not evidence that the query has no
+        // usable results — it parsed empty (this endpoint shape answered
+        // oddly) or holds no in-domain entry. Spend the reserved plain-SERP
+        // request before an empty or all-out-of-domain verdict is reported;
+        // a failed refetch keeps the carried answer's own verdict.
+        let html_url = bing_search_url(endpoint, query, &extra_params, None)?;
+        let (fetched_status, fetched_body) = bing_get(client, html_url, &accept_language).await?;
+        if (200..300).contains(&fetched_status) {
+            body = fetched_body;
+            entries = parse_bing_results(&body, max_results);
+        }
+    }
+    if entries.is_empty() {
+        return Ok(BingSearchOutcome {
+            entries: Vec::new(),
+            challenge: is_bing_challenge(&body, query),
+            relevance_retry: RelevanceRetryOutcome::NotAttempted,
+        });
+    }
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if bing_results_look_degenerate(query, &entries)
+        && bing_relevance_retry_budget_allows(elapsed_ms, timeout_ms)
+        && let Some(retry_budget) = bing_relevance_retry_budget(deadline)
+    {
+        let mut retry_params = extra_params.clone();
+        retry_params.push(("ensearch".to_string(), "1".to_string()));
+        let retry_url = bing_search_url(endpoint, query, &retry_params, None)?;
+        // Same reservation as the RSS retry: cut the hung retry at the
+        // attempt deadline (minus the wrapper yield margin) and keep the
+        // answered entries.
+        if let Ok(Ok((retry_status, retry_body))) =
+            tokio::time::timeout(retry_budget, bing_get(client, retry_url, &accept_language)).await
+            && (200..300).contains(&retry_status)
+        {
+            let retried = parse_bing_results(&retry_body, max_results);
+            // Same replacement constraint as the RSS leg: the retry takes
+            // over only when it keeps at least one in-domain entry.
+            if !retried.is_empty() && bing_batch_has_usable(&retried, domains) {
+                return Ok(BingSearchOutcome {
+                    entries: retried,
+                    challenge: false,
+                    relevance_retry: RelevanceRetryOutcome::Replaced,
+                });
+            }
+        }
+        // Same failed-retry receipt as the RSS leg: the retry fired and
+        // the collapsed answer stands.
+        return Ok(BingSearchOutcome {
+            entries,
+            challenge: false,
+            relevance_retry: RelevanceRetryOutcome::Failed,
+        });
+    }
+    Ok(BingSearchOutcome {
+        entries,
+        challenge: false,
+        relevance_retry: RelevanceRetryOutcome::NotAttempted,
+    })
+}
+
+/// Build a Bing SERP request URL: the endpoint plus `q`, the resolved
+/// `mkt`/`setlang` market parameters, and an optional fixed channel
+/// parameter (`format=rss`).
+fn bing_search_url(
+    endpoint: &str,
+    query: &str,
+    extra_params: &[(String, String)],
+    fixed_param: Option<(&str, &str)>,
+) -> Result<reqwest::Url, ToolError> {
     let mut url = reqwest::Url::parse(endpoint)
         .map_err(|error| ToolError::invalid_input(format!("Invalid Bing endpoint: {error}")))?;
-    let (extra_params, accept_language) = scrape_locale_params(locale, query);
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("q", query);
-        for (key, value) in &extra_params {
+        for (key, value) in extra_params {
+            pairs.append_pair(key, value);
+        }
+        if let Some((key, value)) = fixed_param {
             pairs.append_pair(key, value);
         }
     }
+    Ok(url)
+}
+
+/// One Bing request with the scrape headers (Accept + Accept-Language; the
+/// client UA is set at client build time). Returns the status code and body.
+async fn bing_get(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    accept_language: &str,
+) -> Result<(u16, String), ToolError> {
     let resp = client
         .get(url)
         .header(
@@ -2332,20 +2656,134 @@ async fn run_bing_search(
         .send()
         .await
         .map_err(|e| ToolError::execution_failed(format!("Bing search request failed: {e}")))?;
-
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let body = resp.text().await.map_err(|e| {
         ToolError::execution_failed(format!("Failed to read Bing search response: {e}"))
     })?;
+    Ok((status, body))
+}
 
-    if !status.is_success() {
-        return Err(ToolError::execution_failed(format!(
-            "Bing search failed: HTTP {}",
-            status.as_u16()
-        )));
+/// Yield margin the Bing lane gives back to the backend chain's attempt
+/// wrapper. The wrapper cuts the whole attempt at the same attempt deadline
+/// this lane reserves against, so reserving `remaining - RETRY_YIELD_MARGIN`
+/// guarantees the retry's inner cut fires strictly before the wrapper's
+/// timer. Without the margin both timers target the same instant, and which
+/// one fires first rests on timing coincidence (tick boundaries, poll
+/// order) rather than on structure — a tie the wrapper, which cancels the
+/// entire attempt and turns an already-answered search into a Timeout,
+/// must not be allowed to win. The margin keeps the lane's cut in a
+/// strictly earlier window regardless of timer granularity.
+const RETRY_YIELD_MARGIN: Duration = Duration::from_millis(50);
+
+/// Cut point for the `ensearch` retry, anchored at the attempt deadline this
+/// lane runs under (passed down from the backend chain) rather than at the
+/// lane's own start: the lane is entered after the client build and the
+/// policy checks, so anchoring at the start would fire the cut after the
+/// wrapper's timer and lose the answered entries. `None` means the attempt
+/// deadline is effectively here already — skip the retry entirely and let
+/// the entries stand without a receipt, since the retry request never went
+/// out.
+fn bing_relevance_retry_budget(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let budget = remaining.saturating_sub(RETRY_YIELD_MARGIN);
+    (!budget.is_zero()).then_some(budget)
+}
+
+/// Cut point for the first `format=rss` probe: at most half of the lane's
+/// remaining time. The probe is an optimization, not a requirement — a
+/// stalled probe must leave the HTML channel its reserved half instead of
+/// letting the whole attempt die as a Timeout with no second request fired.
+fn bing_probe_budget(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now()) / 2
+}
+
+/// Whether a parsed batch keeps at least one entry satisfying the caller's
+/// domain constraint (always true when unconstrained). The Bing lane applies
+/// this before accepting a batch as the answer and before letting a retry
+/// replace standing entries: the caller filters only after the backend
+/// returns, so an unfiltered accept could end the search with zero usable
+/// results while an untried channel still held in-domain ones, and an
+/// unfiltered replacement could swap an allowed hit for none.
+fn bing_batch_has_usable(entries: &[WebSearchEntry], domains: &[String]) -> bool {
+    domains.is_empty()
+        || entries
+            .iter()
+            .any(|entry| domain_matches(&entry.url, domains))
+}
+
+/// Time budget gate for the Bing relevance retry: only fire the follow-up
+/// `ensearch=1` request when more than half of the lane's remaining timeout
+/// is still left (strictly `elapsed * 2 < timeout`). The retry itself is cut
+/// by [`bing_relevance_retry_budget`], anchored at the attempt deadline and
+/// yielding [`RETRY_YIELD_MARGIN`] back to the backend chain's wrapper, so a
+/// hung retry cannot turn an answered search into a Timeout. The first RSS
+/// probe additionally reserves half the lane ([`bing_probe_budget`]) so a
+/// stalled probe cannot eat the HTML channel's shot. Request ceiling for one
+/// Bing lane: the RSS probe, the HTML channel (including the plain-SERP
+/// refetch a carried empty probe answer spends), and one retry can all
+/// combine (an empty RSS answer falls through to the HTML channel, whose
+/// degenerate results may still retry), so a direct search costs at most 3
+/// requests and a DDG-fallback search at most 4.
+fn bing_relevance_retry_budget_allows(elapsed_ms: u64, timeout_ms: u64) -> bool {
+    elapsed_ms.saturating_mul(2) < timeout_ms
+}
+
+/// Whether Bing's Han-script results collapsed into single-character
+/// dictionary filler. The mainland cn edge segments a multi-word Chinese
+/// query at its first word and can serve dictionary entries for the first
+/// character alone ("三体 刘慈欣" → pages about the glyph 三), which parses
+/// "successfully" into results that have nothing to do with the query.
+/// Detection is deliberately conservative:
+/// - non-Han queries never qualify (the observed collapse is Han-only), and
+///   neither do kana/hangul-bearing queries: Japanese and Korean belong on
+///   their home edge, for the same reason [`scrape_market`] refuses to force
+///   them onto the zh-CN market;
+/// - queries that yield fewer than two whitespace-separated tokens never
+///   qualify: a no-space Chinese query ("三体刘慈欣") is one whole-string
+///   token that no relevant result title can contain, so requiring it would
+///   misclassify every correct answer as collapsed;
+/// - single-character tokens are ignored (they match almost anything);
+/// - results qualify only when EVERY token is missing from the first five
+///   titles/snippets/URLs — a single hit keeps the response.
+///
+/// The repair is detect-then-retry rather than sending `ensearch=1`
+/// upfront on every Han query: upfront would reroute the queries the cn
+/// edge already answers correctly through the international index
+/// (re-ranking mainland content unpredictably) and would leave no working
+/// answer when the international lane is degraded. Detect-then-retry
+/// keeps the good path byte-identical and keeps the first answer whenever
+/// the retry fails or is cut.
+fn bing_results_look_degenerate(query: &str, results: &[WebSearchEntry]) -> bool {
+    if !query_contains_han(query) || query_contains_kana_or_hangul(query) {
+        return false;
     }
-
-    Ok(parse_bing_results(&body, max_results))
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .filter(|token| token.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+    let haystacks: Vec<String> = results
+        .iter()
+        .take(5)
+        .map(|entry| {
+            let mut combined = entry.title.to_lowercase();
+            combined.push(' ');
+            combined.push_str(&entry.url.to_lowercase());
+            if let Some(snippet) = &entry.snippet {
+                combined.push(' ');
+                combined.push_str(&snippet.to_lowercase());
+            }
+            combined
+        })
+        .collect();
+    tokens.iter().all(|token| {
+        haystacks
+            .iter()
+            .all(|haystack| !haystack.contains(token.as_str()))
+    })
 }
 
 fn parse_duckduckgo_results(html: &str, max_results: usize) -> Vec<WebSearchEntry> {
@@ -2357,6 +2795,13 @@ fn parse_duckduckgo_results(html: &str, max_results: usize) -> Vec<WebSearchEntr
 
 fn parse_bing_results(html: &str, max_results: usize) -> Vec<WebSearchEntry> {
     scrape_bing_results(html, max_results)
+        .into_iter()
+        .map(web_search_entry_from_scraped)
+        .collect()
+}
+
+fn parse_bing_rss(body: &str, max_results: usize) -> Vec<WebSearchEntry> {
+    scrape_bing_rss_results(body, max_results)
         .into_iter()
         .map(web_search_entry_from_scraped)
         .collect()
@@ -2460,13 +2905,14 @@ fn duckduckgo_allows_bing_fallback(base_url: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ERROR_BODY_PREVIEW_BYTES, KIMI_K3_FORMULA_MIN_TIMEOUT_MS, ScrapeEndpoints,
-        SearchProbeTargetError, WebSearchTool, acquire_model_backed_search_inference_participant,
-        baidu_search_payload, bocha_error_message, domain_matches, duckduckgo_search_url,
-        extract_search_query, finalize_search_response, optional_search_max_results,
-        parse_baidu_results, parse_bocha_results, parse_metaso_results, parse_searxng_results,
-        parse_sofya_results, parse_tavily_results, parse_volcengine_results,
-        register_search_citations, rerank, run_scrape_search_with_endpoints, sanitize_error_body,
+        ERROR_BODY_PREVIEW_BYTES, KIMI_K3_FORMULA_MIN_TIMEOUT_MS, RelevanceRetryOutcome,
+        ScrapeEndpoints, SearchProbeTargetError, WebSearchTool,
+        acquire_model_backed_search_inference_participant, baidu_search_payload,
+        bocha_error_message, domain_matches, duckduckgo_search_url, extract_search_query,
+        finalize_search_response, optional_search_max_results, parse_baidu_results,
+        parse_bocha_results, parse_metaso_results, parse_searxng_results, parse_sofya_results,
+        parse_tavily_results, parse_volcengine_results, register_search_citations, rerank,
+        run_bing_search, run_scrape_search_with_endpoints, sanitize_error_body,
         search_probe_target, search_timeout_budgets, searxng_search_url, truncate_error_body,
         volcengine_extract_text,
     };
@@ -2477,6 +2923,12 @@ mod tests {
     };
     use serde_json::json;
     use std::time::{Duration, Instant};
+
+    /// Attempt deadline for the scrape-lane tests: a plain budget in
+    /// milliseconds, anchored now.
+    fn deadline_ms(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
 
     #[test]
     fn provider_native_receives_dedicated_budget_without_extending_fallback() {
@@ -3397,6 +3849,162 @@ mod tests {
         assert!(!super::query_contains_han("러스트 programming")); // Hangul
     }
 
+    fn degeneracy_entry(title: &str, url: &str, snippet: Option<&str>) -> super::WebSearchEntry {
+        super::WebSearchEntry {
+            title: title.to_string(),
+            url: url.to_string(),
+            snippet: snippet.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_flags_full_dictionary_collapse() {
+        // The observed cn-edge failure: "三体 刘慈欣" collapses into pages
+        // about the single glyph 三 — every token is missing from the top
+        // results, so the response must be flagged for the ensearch retry.
+        let junk = vec![
+            degeneracy_entry(
+                "三_汉字字典_在线查字",
+                "https://zidian.example.com/san",
+                Some("三字的笔顺、组词与释义。"),
+            ),
+            degeneracy_entry(
+                "三的笔画顺序_基本解释",
+                "https://zidian.example.com/bihua",
+                Some("三：数名，二加一。"),
+            ),
+        ];
+        assert!(super::bing_results_look_degenerate("三体 刘慈欣", &junk));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_never_flags_single_token_queries() {
+        // A no-space Chinese query is ONE whole-string token; a relevant
+        // result contains "三体" but never the full joined string, so the
+        // old all-tokens-miss rule misclassified every correct answer as
+        // collapsed and burned a pointless ensearch retry.
+        let relevant = vec![degeneracy_entry(
+            "三体（刘慈欣创作的系列小说）_百度百科",
+            "https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303",
+            Some("《三体》是刘慈欣创作的系列长篇科幻小说。"),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体刘慈欣",
+            &relevant
+        ));
+        // Even a full miss stays silent for a single-token query: with no
+        // second token there is no cross-token collapse evidence.
+        let unrelated = vec![degeneracy_entry(
+            "Example Domain",
+            "https://example.com/",
+            Some("This domain is for use in examples."),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体刘慈欣",
+            &unrelated
+        ));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_passes_relevant_results() {
+        let relevant = vec![degeneracy_entry(
+            "三体（刘慈欣创作的系列小说）_百度百科",
+            "https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303",
+            Some("《三体》是刘慈欣创作的系列长篇科幻小说。"),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体 刘慈欣",
+            &relevant
+        ));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_ignores_non_han_queries() {
+        // The collapse is a Han-script edge behavior; non-Han queries are
+        // never retried even when results look unrelated.
+        let unrelated = vec![degeneracy_entry(
+            "Example Domain",
+            "https://example.com/",
+            Some("This domain is for use in examples."),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "rust async",
+            &unrelated
+        ));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_partial_hit_is_conservative() {
+        // Only one of the two tokens is present, but a single hit must keep
+        // the response — the retry is for total misses only.
+        let partial = vec![degeneracy_entry(
+            "刘慈欣科幻作品文集",
+            "https://books.example.com/liu",
+            Some("收录短篇科幻小说。"),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体 刘慈欣",
+            &partial
+        ));
+        // A hit inside a snippet counts just like a title hit.
+        let snippet_hit = vec![degeneracy_entry(
+            "在线查字典",
+            "https://zidian.example.com/san",
+            Some("查询“三体”等词语的释义。"),
+        )];
+        assert!(!super::bing_results_look_degenerate(
+            "三体 刘慈欣",
+            &snippet_hit
+        ));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_ignores_single_character_tokens() {
+        // Every whitespace-delimited segment is a single character, so there
+        // is nothing multi-character to miss: no retry signal.
+        let unrelated = vec![degeneracy_entry(
+            "汉字字典",
+            "https://zidian.example.com/",
+            Some("笔画查询。"),
+        )];
+        assert!(!super::bing_results_look_degenerate("三 体 论", &unrelated));
+        // No tokens at all (whitespace-only) also stays false.
+        assert!(!super::bing_results_look_degenerate("  ", &unrelated));
+    }
+
+    #[test]
+    fn bing_degeneracy_detector_checks_only_first_five_results() {
+        let mut results = (0..5)
+            .map(|index| {
+                degeneracy_entry(
+                    &format!("三的字典释义第{index}页"),
+                    &format!("https://zidian.example.com/san/{index}"),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        results.push(degeneracy_entry(
+            "三体全集",
+            "https://books.example.com/santi",
+            None,
+        ));
+        // The token appears only in position 6, outside the inspected window:
+        // still a collapse signal.
+        assert!(super::bing_results_look_degenerate("三体 刘慈欣", &results));
+    }
+
+    #[test]
+    fn bing_relevance_retry_budget_gate_requires_half_timeout_remaining() {
+        // Plenty of budget left → retry allowed.
+        assert!(super::bing_relevance_retry_budget_allows(100, 15_000));
+        // At exactly half the timeout (500*2 == 1000) the gate closes: the
+        // follow-up request would not have enough headroom.
+        assert!(!super::bing_relevance_retry_budget_allows(500, 1_000));
+        assert!(!super::bing_relevance_retry_budget_allows(600, 1_000));
+        // No timeout budget → never retried.
+        assert!(!super::bing_relevance_retry_budget_allows(0, 0));
+    }
+
     #[test]
     fn duckduckgo_url_adds_kl_for_resolved_market() {
         let (url, _) =
@@ -3538,6 +4146,9 @@ mod tests {
         // exists to fix, so it keeps the no-market request.
         assert_eq!(super::scrape_market(None, "東京の天気"), None);
         assert_eq!(super::scrape_market(None, "日本の地図"), None);
+        // Halfwidth katakana is still kana: legacy IMEs and some terminals
+        // emit it, and it must veto the zh-CN fallback the same way.
+        assert_eq!(super::scrape_market(None, "東京 ｱﾆﾒ"), None);
         // Hangul-bearing queries likewise never take the fallback.
         assert_eq!(super::scrape_market(None, "러스트 프로그래밍"), None);
         // Purely Han queries (indistinguishable from Chinese) and an
@@ -4267,7 +4878,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
-            5_000,
+            deadline_ms(5_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -4281,8 +4892,15 @@ mod tests {
         assert_eq!(raw.backend, BackendId::Bing);
         assert!(raw.results.is_empty());
         assert!(raw.degraded.is_empty());
-        assert_eq!(requests.len(), 1);
+        // The Bing scrape tries the `format=rss` channel first; a non-RSS
+        // answer is carried into the HTML-channel parse, but an ordinary
+        // carried body with zero parseable results and no challenge
+        // fingerprint must not take the place of the plain SERP request —
+        // the refetch fires before the empty verdict stands. Both requests
+        // stay on the Bing lane, and no DuckDuckGo request may appear.
+        assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].url.path(), "/bing");
+        assert_eq!(requests[1].url.path(), "/bing");
     }
 
     #[tokio::test]
@@ -4360,7 +4978,7 @@ mod tests {
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::DuckDuckGo,
             &query,
-            5_000,
+            deadline_ms(5_000),
             &context,
             ScrapeEndpoints {
                 bing: &format!("{}/bing", server.uri()),
@@ -4390,6 +5008,1676 @@ mod tests {
                 .warning()
                 .expect("warning")
                 .contains("used bing fallback")
+        );
+    }
+
+    // Real Bing `format=rss` responses, trimmed to two items. Captured from
+    // a 2026-12-03 mainland-egress probe: the RSS channel ships fixed-size
+    // items with direct links, and `ensearch=1` switches the feed to the
+    // international index. The "junk" fixture models the observed collapse:
+    // a multi-word Han query segmented down to single-character dictionary
+    // pages.
+    const BING_RSS_SANTI_RELEVANT: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: 三体 刘慈欣</title><link>http://www.bing.com:80/search?q=%e4%b8%89%e4%bd%93</link><description>Search results</description><item><title>三体（刘慈欣创作的系列小说）_百度百科</title><link>https://baike.baidu.com/item/%E4%B8%89%E4%BD%93/5739303</link><description>《三体》是刘慈欣创作的系列长篇科幻小说。</description></item><item><title>三体全集（全三册） - 刘慈欣 - 微信读书</title><link>https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a</link><description>每个人的书架上都该有套《三体》！</description></item></channel></rss>"#;
+    const BING_RSS_SANTI_DICTIONARY_JUNK: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: 三体 刘慈欣</title><link>http://www.bing.com:80/search</link><description>Search results</description><item><title>三_汉字字典_在线查字</title><link>https://zidian.example.com/san</link><description>三字的笔顺、组词与释义。</description></item><item><title>三的笔画顺序_基本解释</title><link>https://zidian.example.com/bihua</link><description>三：数名，二加一。</description></item></channel></rss>"#;
+    const BING_RSS_SANTI_INTERNATIONAL_JUNK: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing international: 三体 刘慈欣</title><link>http://www.bing.com/search</link><description>Search results</description><item><title>三 strokes and radicals reference</title><link>https://global.example.com/san-strokes</link><description>How to write the character 三.</description></item><item><title>三 pronunciation dictionary entry</title><link>https://global.example.com/san-pronunciation</link><description>The character 三 read aloud.</description></item></channel></rss>"#;
+    const BING_RSS_EMPTY: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: rust async</title><link>http://www.bing.com:80/search</link><description>Search results</description></channel></rss>"#;
+    const BING_HTML_ONE_RESULT: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://example.com/html-channel">Html fallback result</a></h2><div class="b_caption"><p>From the html channel.</p></div></li></ol></body></html>"#;
+    const BING_CHALLENGE_PAGE: &str = r#"<html><head><title>Verify</title></head><body><div>Please verify you are human: enter the captcha. 请完成验证</div></body></html>"#;
+
+    #[tokio::test]
+    async fn forkguard_bing_rss_channel_is_tried_first() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Equal-priority mocks are matched in mount order, so the RSS mock is
+        // mounted first: anything that is not the RSS request fails loudly,
+        // proving the HTML channel is not needed for this query.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("rss channel should answer");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 2);
+        assert_eq!(
+            raw.results[0].title,
+            "三体（刘慈欣创作的系列小说）_百度百科"
+        );
+        assert!(raw.degraded.is_empty(), "relevant results need no retry");
+        assert_eq!(requests.len(), 1, "only the rss request may be sent");
+        let first_pairs: Vec<(String, String)> =
+            requests[0].url.query_pairs().into_owned().collect();
+        assert!(
+            first_pairs
+                .iter()
+                .any(|(key, value)| key == "format" && value == "rss"),
+            "first request must carry format=rss"
+        );
+    }
+
+    #[tokio::test]
+    async fn rss_empty_falls_back_to_html() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Equal-priority mocks are matched in mount order: the RSS mock wins
+        // for format=rss requests; the HTML mock serves everything else.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_EMPTY))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("empty rss falls through to the html channel");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 1);
+        assert_eq!(raw.results[0].title, "Html fallback result");
+        assert_eq!(requests.len(), 2, "rss first, then html");
+        let rss_pairs: Vec<(String, String)> = requests[0].url.query_pairs().into_owned().collect();
+        assert!(
+            rss_pairs
+                .iter()
+                .any(|(key, value)| key == "format" && value == "rss")
+        );
+        let html_pairs: Vec<(String, String)> =
+            requests[1].url.query_pairs().into_owned().collect();
+        assert!(
+            html_pairs.iter().all(|(key, _)| key != "format"),
+            "html attempt must not carry format=rss"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_relevance_retry_records_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use std::time::Instant;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The `ensearch=1` international index answers with relevant items;
+        // equal-priority mount order puts it ahead of the catch-all that
+        // models the cn edge's default: single-character dictionary junk.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let started = Instant::now();
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("collapsed results must trigger the ensearch retry");
+        let response =
+            finalize_search_response(query, QueryCapabilities::count_only(), raw, started);
+        let value = serde_json::to_value(&response).expect("response serializes");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "initial rss request, then ensearch=1");
+        let first_pairs: Vec<(String, String)> =
+            requests[0].url.query_pairs().into_owned().collect();
+        assert!(first_pairs.iter().all(|(key, _)| key != "ensearch"));
+        let retry_pairs: Vec<(String, String)> =
+            requests[1].url.query_pairs().into_owned().collect();
+        assert!(
+            retry_pairs
+                .iter()
+                .any(|(key, value)| key == "ensearch" && value == "1")
+                && retry_pairs
+                    .iter()
+                    .any(|(key, value)| key == "format" && value == "rss")
+        );
+
+        // The visible results must come from the retry, not the junk feed.
+        assert_eq!(response.count, 2);
+        assert_eq!(
+            response.results[0].title,
+            "三体（刘慈欣创作的系列小说）_百度百科"
+        );
+        assert_eq!(
+            value["receipt"]["degraded"][0],
+            json!({"kind": "relevance_retry", "backend": "bing"})
+        );
+        let warning = response.receipt.warning().expect("warning");
+        assert!(
+            warning.contains("retried with international"),
+            "warning must describe the international retry: {warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relevance_retry_is_skipped_for_relevant_results_and_non_han_queries() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Case 1: a Han query answered with relevant items needs no retry.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("relevant rss results");
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 1, "relevant results must not be retried");
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. }))
+        );
+
+        // Case 2: a non-Han query is never flagged degenerate, even when the
+        // titles do not share tokens with the query.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust programming".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("non-han query answers from the first channel");
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 1, "non-han queries must not be retried");
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn relevance_retry_budget_gate_closes_after_a_slow_first_channel() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The probe budget reserves half the lane for the HTML channel, so a
+        // first-channel answer that only lands after the midpoint now arrives
+        // on the HTML channel: the rss probe returns empty promptly, and the
+        // delayed HTML results land after ~1200ms of a 2000ms budget. The
+        // relevance-retry gate must then close (elapsed*2 >= timeout): the
+        // ensearch retry must not fire, the HTML answer is returned as-is,
+        // exactly two channel requests leave the process, and neither
+        // carries `ensearch=1`.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_EMPTY))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(BING_HTML_ONE_RESULT)
+                    .set_delay(Duration::from_millis(1200)),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(2_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a slow first channel must still answer");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the empty probe falls through, the delayed HTML answer stands"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.query_pairs().all(|(key, _)| key != "ensearch")),
+            "the exhausted budget must not retry: {requests:?}"
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "no retry, no receipt: {:?}",
+            raw.degraded
+        );
+        assert_eq!(raw.results.len(), 1, "the delayed HTML answer is kept");
+        assert_eq!(raw.results[0].title, "Html fallback result");
+    }
+
+    #[tokio::test]
+    async fn rss_empty_body_falls_through_to_the_html_channel() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Observed live on the cn edge (2026-12-04): the `format=rss` probe
+        // answers 200 with content-length: 0. An empty body must be carried
+        // nowhere — carrying it skips the HTML refetch and turns an
+        // answerable search into a silently empty, cached "no results".
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("an empty rss body must fall through to the html channel");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 1, "the html channel answers");
+        assert_eq!(raw.results[0].title, "Html fallback result");
+        assert_eq!(
+            requests.len(),
+            2,
+            "empty rss probe, then the html refetch — never a silent empty answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn rss_url_html_serp_keeps_results_and_skips_refetch() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Bing stops honoring `format=rss` and answers the RSS probe with a
+        // results-bearing HTML SERP whose snippet quotes a challenge marker
+        // word. The body must be parsed, not challenge-checked unparsed:
+        // the results stand, the marker in the snippet does not fabricate a
+        // challenge, and the carried body serves as channel 2 so no second
+        // request is issued.
+        let html_serp = r#"<html><body><ol><li class="b_algo"><h2><a href="https://example.com/captcha-errors">Fixing unusual traffic errors</a></h2><div class="b_caption"><p>How to resolve unusual traffic blocks.</p></div></li><li class="b_algo"><h2><a href="https://example.com/other">Other guide</a></h2><div class="b_caption"><p>Another page.</p></div></li></ol></body></html>"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(html_serp))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new(
+            "unusual traffic errors".to_string(),
+            5,
+            None,
+            Vec::new(),
+            None,
+        );
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a results-bearing html answer must not read as a challenge");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 2);
+        assert_eq!(raw.results[0].title, "Fixing unusual traffic errors");
+        assert!(raw.degraded.is_empty());
+        assert_eq!(
+            requests.len(),
+            1,
+            "the non-rss body must be reused, not refetched"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_relevance_retry_records_the_unimproved_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The collapsed-junk rss feed answers, but the `ensearch=1` retry
+        // fails (intermediary 500): the collapsed entries stand, and the
+        // receipt must say the retry fired without improving them — not a
+        // clean success, not a replaced answer.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a failed retry must not fail the answered search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "initial rss request, then the retry");
+        assert_eq!(raw.results.len(), 2, "the first (junky) answer is kept");
+        assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetryFailed { .. })),
+            "the unimproved retry must be receipted: {:?}",
+            raw.degraded
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "a failed retry must not claim the results were replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_html_channel_failed_retry_records_the_unimproved_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The HTML leg mirrors the rss leg's failed-retry receipt: an rss
+        // 500 falls through, the html SERP answers degenerate, and the
+        // `ensearch=1` html retry itself fails with a 500 — the collapsed
+        // html answer stands, and the receipt must say the retry fired
+        // without improving it.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<html><body><ol><li class="b_algo"><h2><a href="https://zidian.example.com/san">三_汉字字典_在线查字</a></h2><div class="b_caption"><p>三字的笔顺、组词与释义。</p></div></li></ol></body></html>"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a failed html retry must not fail the answered search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            3,
+            "rss 500, degenerate html, then the failed ensearch retry"
+        );
+        assert_eq!(raw.results.len(), 1, "the first (junky) answer is kept");
+        assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetryFailed { .. })),
+            "the html leg's unimproved retry must be receipted: {:?}",
+            raw.degraded
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "a failed retry must not claim the results were replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_still_degenerate_retry_replaces_under_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Adoption is shape-only: the retry's answer is adopted when it is
+        // non-empty, without a relevance re-check. The collapsed rss answer
+        // is junk and the `ensearch=1` retry answers with a different
+        // still-degenerate junk feed — the retry's entries replace the
+        // first answer under the success-flavored RelevanceRetry receipt.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_INTERNATIONAL_JUNK),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a still-degenerate retry answer must not fail the search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "initial rss request, then the retry");
+        assert_eq!(
+            raw.results.len(),
+            2,
+            "the retry's entries replace the first answer"
+        );
+        assert_eq!(raw.results[0].title, "三 strokes and radicals reference");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "an adopted retry records the relevance_retry receipt: {:?}",
+            raw.degraded
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetryFailed { .. })),
+            "a replaced answer must not carry the failed-retry receipt"
+        );
+    }
+
+    #[tokio::test]
+    async fn relevance_retry_hang_keeps_the_answered_entries() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Degenerate rss answer, then the ensearch retry hangs past the
+        // remaining budget (2500ms delay against a 1000ms budget): the
+        // retry is cut at the reserved budget and the already-parsed
+        // entries stand, instead of the whole attempt being cancelled into
+        // a Timeout. The client timeout is deliberately far larger than
+        // the budget — production builds the client once with the full
+        // budget — so only the retry reservation can cut the hang.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(BING_RSS_SANTI_RELEVANT)
+                    .set_delay(Duration::from_millis(2500)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "三体 刘慈欣",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(1_000),
+            &[],
+        )
+        .await
+        .expect("a hung retry must not fail the answered search");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "the retry is attempted, then cut");
+        assert_eq!(outcome.entries.len(), 2, "the first answer is kept");
+        assert_eq!(outcome.entries[0].title, "三_汉字字典_在线查字");
+        // The cut retry is no longer a clean success: it is recorded as
+        // failed, which is distinct from both Replaced and NotAttempted.
+        assert_eq!(
+            outcome.relevance_retry,
+            RelevanceRetryOutcome::Failed,
+            "a cut retry is recorded as failed, not replaced"
+        );
+        assert!(!outcome.challenge);
+    }
+
+    #[tokio::test]
+    async fn stalled_rss_probe_keeps_the_reserved_html_time() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The `format=rss` probe stalls past its reserved half of the lane's
+        // budget (2500ms delay against a 500ms probe cut on a 1000ms
+        // deadline): the probe is cut and the plain HTML SERP still gets its
+        // request and its answer, instead of the whole attempt dying as a
+        // Timeout with the HTML channel unfired. Removing the probe
+        // reservation turns this pin red (the client timeout is far larger,
+        // so only the probe budget can cut the stall).
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(BING_RSS_SANTI_RELEVANT)
+                    .set_delay(Duration::from_millis(2500)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(1_000),
+            &[],
+        )
+        .await
+        .expect("a stalled probe must not fail the attempt");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the stalled probe is cut, then the HTML channel fires"
+        );
+        assert_eq!(outcome.entries.len(), 1, "the HTML answer is adopted");
+        assert_eq!(outcome.entries[0].title, "Html fallback result");
+        assert!(!outcome.challenge);
+    }
+
+    #[tokio::test]
+    async fn carried_probe_answer_without_results_refetches_the_plain_serp() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A 2xx non-RSS-shaped answer with ordinary text and zero parseable
+        // results is carried from the probe, but must not take the place of
+        // the plain SERP request: the refetch fires and its results stand.
+        // Without the carried-empty refetch this pin reds (the carried body
+        // answers a false "no results" after a single request).
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<html><body>maintenance page</body></html>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &[],
+        )
+        .await
+        .expect("the carried empty answer must fall through to the SERP");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "probe, then the plain SERP request");
+        assert_eq!(outcome.entries.len(), 1, "the SERP answer is adopted");
+        assert_eq!(outcome.entries[0].title, "Html fallback result");
+        assert!(!outcome.challenge);
+    }
+
+    #[tokio::test]
+    async fn carried_challenge_still_costs_no_second_request() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A challenge interstitial carried from the probe keeps its
+        // documented single-request contract: it is reported as a challenge
+        // by the zero-results gate without refetching the plain SERP.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_CHALLENGE_PAGE))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &[],
+        )
+        .await
+        .expect("a carried challenge is a verdict, not an error");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 1, "a carried challenge costs one request");
+        assert!(outcome.entries.is_empty());
+        assert!(outcome.challenge, "the challenge verdict must stand");
+    }
+
+    #[tokio::test]
+    async fn carried_out_of_domain_answer_refetches_the_plain_serp() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A carried probe answer can parse to a nonempty batch that is all
+        // outside the caller's domain constraint: it must not suppress the
+        // plain SERP request, or the caller's final filter drops every hit
+        // and the search answers empty with a working channel untried.
+        const BING_HTML_OUT_OF_DOMAIN: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://example.com/off-domain">Off-domain probe answer</a></h2><div class="b_caption"><p>From the carried probe body.</p></div></li></ol></body></html>"#;
+        const BING_HTML_IN_DOMAIN: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a">In-domain serp answer</a></h2><div class="b_caption"><p>From the plain serp.</p></div></li></ol></body></html>"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_OUT_OF_DOMAIN))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_IN_DOMAIN))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["weread.qq.com".to_string()],
+        )
+        .await
+        .expect("an out-of-domain carried answer must fall through");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the unusable carried batch is rejected, then the plain SERP fires"
+        );
+        assert_eq!(outcome.entries.len(), 1, "the SERP answer is adopted");
+        assert_eq!(outcome.entries[0].title, "In-domain serp answer");
+    }
+
+    #[tokio::test]
+    async fn carried_usable_answer_stands_without_refetch() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The optimization survives the domain gate: a carried probe answer
+        // holding at least one in-domain entry stands as the answer and the
+        // plain SERP request is not spent.
+        const BING_HTML_IN_DOMAIN: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a">In-domain carried answer</a></h2><div class="b_caption"><p>From the carried probe body.</p></div></li><li class="b_algo"><h2><a href="https://example.com/off-domain">Off-domain companion</a></h2><div class="b_caption"><p>Also carried.</p></div></li></ol></body></html>"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_IN_DOMAIN))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["weread.qq.com".to_string()],
+        )
+        .await
+        .expect("a usable carried answer stands");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "a carried batch with an in-domain entry costs one request"
+        );
+        assert_eq!(outcome.entries.len(), 2, "the carried batch is adopted");
+        assert_eq!(outcome.entries[0].title, "In-domain carried answer");
+    }
+
+    #[tokio::test]
+    async fn out_of_domain_rss_batch_falls_through_to_html() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // With the caller constrained to weread.qq.com, an RSS batch served
+        // entirely from global.example.com has no usable entry: accepting it
+        // would end the search before the HTML channel ran (the caller only
+        // post-filters after the backend returns). The batch must fall
+        // through and the plain SERP answer stand.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_INTERNATIONAL_JUNK),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["weread.qq.com".to_string()],
+        )
+        .await
+        .expect("an out-of-domain batch must fall through, not fail");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the unusable RSS batch is rejected, then the HTML channel fires"
+        );
+        assert_eq!(outcome.entries.len(), 1, "the HTML answer is adopted");
+        assert_eq!(outcome.entries[0].title, "Html fallback result");
+    }
+
+    #[tokio::test]
+    async fn rss_retry_never_replaces_a_usable_batch_with_none() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Standing entries degenerate but in-domain (zidian.example.com is
+        // the caller's constraint), retry answer out-of-domain
+        // (global.example.com): the retry must NOT take over — replacing the
+        // standing batch would discard its allowed hits. The receipt stays
+        // Failed and the standing entries stand.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_INTERNATIONAL_JUNK),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "三体 刘慈欣",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["zidian.example.com".to_string()],
+        )
+        .await
+        .expect("the degenerate in-domain answer must stand");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2, "the retry fires, then is rejected");
+        assert_eq!(
+            outcome.entries[0].title, "三_汉字字典_在线查字",
+            "the standing in-domain batch is kept"
+        );
+        assert_eq!(
+            outcome.relevance_retry,
+            RelevanceRetryOutcome::Failed,
+            "an out-of-domain retry answer is recorded as failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_domain_retry_answer_still_replaces() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The constraint gates replacement, not the retry itself: when the
+        // retry answer keeps an in-domain entry under the same constraint,
+        // it takes over exactly as in the unconstrained case.
+        const BING_RSS_SANTI_IN_DOMAIN: &str = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: 三体 刘慈欣</title><link>http://www.bing.com:80/search</link><description>Search results</description><item><title>三体 allusions reference</title><link>https://zidian.example.com/santi</link><description>The allusions of 三体.</description></item></channel></rss>"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_IN_DOMAIN))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "三体 刘慈欣",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["zidian.example.com".to_string()],
+        )
+        .await
+        .expect("an in-domain retry answer replaces as before");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            outcome.entries[0].title, "三体 allusions reference",
+            "the in-domain retry answer takes over"
+        );
+        assert_eq!(
+            outcome.relevance_retry,
+            RelevanceRetryOutcome::Replaced,
+            "a usable retry answer records the replaced receipt"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_retry_hang_stands_before_the_chain_wrapper() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use crate::tools::web::backend::{SearchBackend, run_backend_chain};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The reservation guarantee is only visible behind the real chain
+        // wrapper: the wrapper cuts the whole attempt at the attempt
+        // deadline, and the lane's retry reservation must yield enough
+        // margin that the lane's cut fires first. Reserving against the
+        // lane's own start (the pre-fix shape) makes both timers elapse at
+        // the same instant — a coin flip the wrapper, which cancels the
+        // entire attempt, cannot be allowed to lose — and removing the
+        // reservation outright turns this pin red (verified by mutation:
+        // a +5s lane cut fails here with the wrapper's Timeout).
+        struct ChainBingBackend {
+            endpoint: String,
+            context: ToolContext,
+        }
+
+        #[async_trait::async_trait]
+        impl SearchBackend for ChainBingBackend {
+            fn id(&self) -> BackendId {
+                BackendId::Bing
+            }
+
+            fn capabilities(&self) -> QueryCapabilities {
+                let mut capabilities = QueryCapabilities::count_only();
+                capabilities.locale = CapabilityState::Supported;
+                capabilities
+            }
+
+            async fn search(
+                &self,
+                query: &SearchQuery,
+                deadline: Instant,
+            ) -> Result<BackendSearch, crate::tools::spec::ToolError> {
+                run_scrape_search_with_endpoints(
+                    SearchProvider::Bing,
+                    query,
+                    deadline,
+                    &self.context,
+                    ScrapeEndpoints {
+                        bing: &self.endpoint,
+                        allow_bing_fallback: None,
+                    },
+                )
+                .await
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(BING_RSS_SANTI_RELEVANT)
+                    .set_delay(Duration::from_millis(2500)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let backend = ChainBingBackend {
+            endpoint: format!("{}/bing", server.uri()),
+            context,
+        };
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let response = run_backend_chain(
+            &[&backend],
+            &query,
+            deadline_ms(1_000),
+            Some(Duration::from_millis(1_000)),
+            None,
+        )
+        .await
+        .expect("a hung retry must not cancel an answered search behind the chain wrapper");
+
+        assert_eq!(response.raw.backend, BackendId::Bing);
+        assert_eq!(response.raw.results.len(), 2, "the first answer is kept");
+        assert!(
+            response.raw.degraded.iter().any(|reason| matches!(
+                reason,
+                DegradedReason::RelevanceRetryFailed {
+                    backend: BackendId::Bing
+                }
+            )),
+            "the cut retry is receipted as failed: {:?}",
+            response.raw.degraded
+        );
+    }
+
+    #[tokio::test]
+    async fn rss_http_error_status_falls_back_to_html() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The rss channel fails at the status level (intermediary 500); the
+        // HTML channel answers. RSS is an optimization, not a requirement:
+        // the status failure must fall through without erroring. (The
+        // connect-level transport failure shares the same `if let Ok` guard
+        // but cannot be pointed at a distinct live endpoint from here —
+        // both channels live on one mock server.)
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("a failing rss channel must fall through to html");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(raw.backend, BackendId::Bing);
+        assert_eq!(raw.results.len(), 1);
+        assert_eq!(raw.results[0].title, "Html fallback result");
+        assert_eq!(requests.len(), 2, "rss first (500), then html");
+        let rss_pairs: Vec<(String, String)> = requests[0].url.query_pairs().into_owned().collect();
+        assert!(
+            rss_pairs
+                .iter()
+                .any(|(key, value)| key == "format" && value == "rss")
+        );
+        let html_pairs: Vec<(String, String)> =
+            requests[1].url.query_pairs().into_owned().collect();
+        assert!(
+            html_pairs.iter().all(|(key, _)| key != "format"),
+            "html attempt must not carry format=rss"
+        );
+    }
+
+    #[tokio::test]
+    async fn kana_queries_stay_off_the_international_retry() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // A kanji-bearing Japanese query ("三体 アニメ") is Han-script by the
+        // detector's raw test, but Japanese belongs on its home edge — the
+        // same rationale that keeps scrape_market from forcing kana queries
+        // onto zh-CN. The ensearch mock makes a (regressed) retry
+        // deterministic: the pre-fix lane records 2 requests, the fixed
+        // lane stays at 1.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 アニメ".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("kana-bearing queries must not be flagged degenerate");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "a kana-bearing query must not trigger the ensearch retry"
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn halfwidth_kana_queries_stay_off_the_international_retry() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Halfwidth katakana ("ｱﾆﾒ") is still kana: legacy IMEs and some
+        // terminals emit it, and a Han+halfwidth-kana query must keep the
+        // no-market lane and its retry exclusion, not be treated as
+        // Chinese. The ensearch mock makes a (regressed) retry
+        // deterministic: the pre-fix lane records 2 requests, the fixed
+        // lane stays at 1.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_RELEVANT))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 ｱﾆﾒ".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("halfwidth-kana-bearing queries must not be flagged degenerate");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "a halfwidth-kana-bearing query must not trigger the ensearch retry"
+        );
+        assert!(
+            !raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_html_channel_relevance_retry_records_receipt() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The HTML channel has its own ensearch retry: an rss 500 falls
+        // through, the HTML SERP comes back degenerate, and the `ensearch=1`
+        // HTML retry answers with relevant results. Mount order gives the
+        // retry mock priority over the catch-all.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("ensearch", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_ONE_RESULT))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<html><body><ol><li class="b_algo"><h2><a href="https://zidian.example.com/san">三_汉字字典_在线查字</a></h2><div class="b_caption"><p>三字的笔顺、组词与释义。</p></div></li></ol></body></html>"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let raw = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect("degenerate html results must trigger the ensearch retry");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            3,
+            "rss 500, degenerate html, then the ensearch html retry"
+        );
+        let retry_pairs: Vec<(String, String)> =
+            requests[2].url.query_pairs().into_owned().collect();
+        assert!(
+            retry_pairs
+                .iter()
+                .any(|(key, value)| key == "ensearch" && value == "1")
+                && retry_pairs.iter().all(|(key, _)| key != "format"),
+            "the html retry drops format=rss and carries ensearch=1"
+        );
+        assert_eq!(raw.results.len(), 1);
+        assert_eq!(raw.results[0].title, "Html fallback result");
+        assert!(
+            raw.degraded
+                .iter()
+                .any(|reason| matches!(reason, DegradedReason::RelevanceRetry { .. })),
+            "the html retry records the relevance_retry receipt"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_bing_challenge_is_actionable_not_silent() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // The rss request gets the challenge page; the 500 catch-all proves
+        // the challenge short-circuits the channel chain — if the code went
+        // on to the HTML attempt it would hit this 500 instead.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_CHALLENGE_PAGE))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::Bing;
+        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let error = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect_err("a challenge must surface, not come back as no results");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        let msg = error.to_string();
+        assert!(
+            msg.contains("bot challenge"),
+            "error must be actionable: {msg}"
+        );
+        assert_eq!(
+            requests.len(),
+            1,
+            "after a challenge the html channel must not be hammered"
+        );
+    }
+
+    #[tokio::test]
+    async fn bing_fallback_challenge_surfaces_when_ddg_clean() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // DuckDuckGo answers cleanly but with zero parseable results.
+        Mock::given(method("GET"))
+            .and(path("/html/"))
+            .and(query_param("q", "santi query"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html><body></body></html>"))
+            .mount(&server)
+            .await;
+        // The Bing fallback meets a challenge on the rss channel; the 500
+        // catch-all would swallow any post-challenge HTML attempt.
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_CHALLENGE_PAGE))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::DuckDuckGo;
+        context.search_base_url = Some(format!("{}/html/", server.uri()));
+        let query = SearchQuery::new("santi query".to_string(), 5, None, Vec::new(), None);
+        let error = run_scrape_search_with_endpoints(
+            SearchProvider::DuckDuckGo,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect_err("ddg-clean bing-challenge must surface its own error");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        let msg = error.to_string();
+        assert!(
+            msg.contains("Bing fallback returned a bot challenge"),
+            "got `{msg}`"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/bing")
+                .count(),
+            1,
+            "the challenged bing fallback must not try the html channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn double_challenge_reports_the_bing_challenge_specifically() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Both legs are challenged: DuckDuckGo serves its anomaly modal and
+        // the Bing rss channel serves the interstitial (the 500 catch-all
+        // proves the challenge short-circuits the channel chain).
+        Mock::given(method("GET"))
+            .and(path("/html/"))
+            .and(query_param("q", "double challenge"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<html><body><div class="anomaly-modal">Unfortunately, bots use DuckDuckGo too</div></body></html>"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_CHALLENGE_PAGE))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(tmp.path().to_path_buf());
+        context.search_provider = SearchProvider::DuckDuckGo;
+        context.search_base_url = Some(format!("{}/html/", server.uri()));
+        let query = SearchQuery::new("double challenge".to_string(), 5, None, Vec::new(), None);
+        let error = run_scrape_search_with_endpoints(
+            SearchProvider::DuckDuckGo,
+            &query,
+            deadline_ms(15_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await
+        .expect_err("a challenged bing fallback must surface, not collapse into the ddg message");
+
+        let msg = error.to_string();
+        // The Bing-specific wording must win over the generic "DDG blocked
+        // and the fallback returned no results" sentence.
+        assert!(
+            msg.contains("Bing fallback returned a bot challenge"),
+            "got `{msg}`"
+        );
+        assert!(
+            !msg.contains("Bing fallback returned no results"),
+            "got `{msg}`"
         );
     }
 

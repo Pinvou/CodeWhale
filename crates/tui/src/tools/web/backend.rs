@@ -183,7 +183,10 @@ const fn provider_native_is_available(capability_supported: bool, client_present
     capability_supported && client_present
 }
 
-async fn run_backend_chain(
+// `pub(crate)` so the web_search tests can pin the retry reservation
+// against the real chain wrapper (the wrapper's timer is one half of that
+// guarantee; a lane-only test cannot see it).
+pub(crate) async fn run_backend_chain(
     backends: &[&dyn SearchBackend],
     query: &SearchQuery,
     mut deadline: Instant,
