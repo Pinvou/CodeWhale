@@ -8111,12 +8111,30 @@ fn small_surface_starts_with_only_pi_head_and_search() {
         true,
         crate::config::ToolSchemaPolicy::Auto,
     );
+    // Split-2 contract: the read tool's optional pagination pair makes it
+    // strict-INELIGIBLE, so the built-in tool directive marks it RELAXED
+    // (explicit `strict: false`, authored schema verbatim) instead of
+    // main's nullable-marking that kept it `strict: true` outside the
+    // documented subset.
     assert_eq!(
         strict
             .iter()
             .find(|tool| tool.name == "read")
             .and_then(|tool| tool.strict),
-        Some(true)
+        Some(false)
+    );
+    let shipped_read = strict
+        .iter()
+        .find(|tool| tool.name == "read")
+        .expect("the read tool stays on the strict request");
+    let authored_read = surface
+        .catalog
+        .iter()
+        .find(|tool| tool.name == "read")
+        .expect("the read tool stays in the child catalog");
+    assert_eq!(
+        shipped_read.input_schema, authored_read.input_schema,
+        "the relaxed read tool keeps its authored schema verbatim"
     );
 
     let relaxed = surface.request_tools(
