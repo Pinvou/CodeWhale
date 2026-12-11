@@ -26874,6 +26874,13 @@ pub(crate) fn mfjs_keyword_is_supported(keyword: &str) -> bool {
 /// conflicting documents the specification text governs, so the narrower set
 /// wins and the advisory keywords are stripped upstream in the sanitizer.
 pub fn validate_mfjs_parameters(parameters: &Value) -> Result<(), KimiParameterSchemaError> {
+    // Main-line local budgets gate here as well: the candidate pass mutates
+    // the document between the entry guard and this validator, so the
+    // post-mutation shape is re-checked on the authority that judges the
+    // shape that would actually ship.
+    if !schema_within_mfjs_local_budgets(parameters) {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     let root = parameters
         .as_object()
         .ok_or(KimiParameterSchemaError::RootMustBeObject)?;
@@ -26954,7 +26961,6 @@ const MFJS_MAX_TOTAL_ENUM_VALUES: usize = 1_000;
 // caps the whole serialized document first, so no member count can push
 // the measured cost past that byte cap, and dropping the threshold would
 // newly refuse documents that ship today. Disclosed instead of changed.
-const MFJS_ENUM_LENGTH_CHECK_THRESHOLD: usize = 250;
 
 const MFJS_MAX_ENUM_STRING_LENGTH: usize = 75_000;
 
@@ -27317,17 +27323,19 @@ fn validate_mfjs_enum(
         return Err(KimiParameterSchemaError::InvalidKeywordValue);
     }
 
-    if values.len() > MFJS_ENUM_LENGTH_CHECK_THRESHOLD {
-        let encoded_length = values.iter().try_fold(0usize, |total, value| {
-            let literal_length = value
-                .as_str()
-                .map(str::len)
-                .unwrap_or_else(|| value.to_string().len());
-            total.checked_add(literal_length)
-        });
-        if encoded_length.is_none_or(|length| length > MFJS_MAX_ENUM_STRING_LENGTH) {
-            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
-        }
+    // The per-string length budget arms at any entry count: gating it on a
+    // minimum enum size would let a small enum carry one oversized string
+    // the wire rejects (round-4 review; main's fix supersedes the split-2
+    // threshold gate).
+    let encoded_length = values.iter().try_fold(0usize, |total, value| {
+        let literal_length = value
+            .as_str()
+            .map(str::len)
+            .unwrap_or_else(|| value.to_string().len());
+        total.checked_add(literal_length)
+    });
+    if encoded_length.is_none_or(|length| length > MFJS_MAX_ENUM_STRING_LENGTH) {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
     Ok(())
 }
@@ -30159,11 +30167,12 @@ mod kimi_tests {
 
     #[test]
     fn kimi_parameters_structural_depth_boundary_is_engine_local() {
-        // MFJS_MAX_STRUCTURAL_DEPTH=64 counts every node descent (items
-        // chains included) and is an engine-only recursion guard — walle has
-        // no counterpart budget. 63 wrapped item levels reach exactly 64
-        // structural entries from the root and ship; one more level exceeds
-        // the guard.
+        // The raw-input guard counts JSON containers as well as schema nodes,
+        // including the root properties map and the scalar type value. With
+        // 61 wrapped item levels the leaf sits at JSON depth 64; one more
+        // level exceeds the local guard. (Main's entry-gate numbers: the
+        // split-2 variant measured only the walker's descent and passed the
+        // gate's absence.)
         let nested_items = |levels: usize| {
             let mut node = json!({"type": "string"});
             for _ in 0..levels {
@@ -30175,10 +30184,11 @@ mod kimi_tests {
                 "required": ["tree"]
             })
         };
-        let mut at_guard = nested_items(63);
+        let mut at_guard = nested_items(61);
+        assert!(schema_within_mfjs_local_budgets(&at_guard));
         sanitize_for_kimi_parameters(&mut at_guard)
-            .expect("64 structural levels reach the engine guard exactly and ship");
-        let mut over = nested_items(64);
+            .expect("a leaf at raw JSON depth 64 reaches the engine guard exactly and ships");
+        let mut over = nested_items(62);
         assert_eq!(
             sanitize_for_kimi_parameters(&mut over).unwrap_err(),
             KimiParameterSchemaError::ResourceLimitExceeded
