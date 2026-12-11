@@ -5274,6 +5274,30 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                         return true;
                     }
                 }
+                // Draft-07 `dependencies` entries are keyed by PROPERTY
+                // names, so an object-form entry is a schema position
+                // (composition inside it must fail the gate — round-35
+                // wave), while an array-form entry is a property-NAME list
+                // (instance data: it ships as data and never gates). The
+                // name-map arm above covers only the four map containers;
+                // `dependencies` needs its own object/array split.
+                key if key == "dependencies" => {
+                    let Some(deps) = value.as_object() else {
+                        // A non-map `dependencies` container is a form the
+                        // strict documents never describe.
+                        return true;
+                    };
+                    for dep_body in deps.values() {
+                        if dep_body.is_array() {
+                            continue;
+                        }
+                        if !dep_body.is_object()
+                            || has_strict_incompatible_composition(dep_body, root, false)
+                        {
+                            return true;
+                        }
+                    }
+                }
                 key if STRICT_LITERAL_KEYS.contains(&key) => {}
                 // A union is satisfiable through SOME branch: judging the
                 // branch array jointly instead of descending per branch
@@ -14909,7 +14933,7 @@ mod tests {
         // silent below the two-group gate.
         assert_eq!(
             note.as_deref(),
-            Some("At least one of these parameter groups must be provided: `kind`.")
+            Some("At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies.")
         );
     }
 
@@ -15443,7 +15467,7 @@ mod tests {
             schema["properties"].get("a").is_some() && schema["properties"].get("b").is_some(),
             "the root's shared properties must stay usable after the fallback: {schema}"
         );
-        assert_eq!(note, None);
+        assert_eq!(note, Some("Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed).".to_string()));
         let validator = jsonschema::options()
             .with_draft(jsonschema::Draft::Draft202012)
             .build(&schema)
@@ -15813,7 +15837,7 @@ mod tests {
         });
         let reason = oneof_semantic_defect(&r2).expect("R2 must fire");
         assert!(
-            reason.starts_with("R2 2 non-discriminating branches at root"),
+            reason.starts_with("R2 non-discriminating branches (early exit at 2) at root"),
             "unexpected R2 reason: {reason}"
         );
 
@@ -15825,7 +15849,7 @@ mod tests {
         // the floors — required-free shapes flatten regardless of floor.
         let reason = oneof_semantic_defect(&r2).expect("R2 must fire");
         assert!(
-            reason.starts_with("R2 2 non-discriminating branches at root"),
+            reason.starts_with("R2 non-discriminating branches (early exit at 2) at root"),
             "unexpected R2 reason: {reason}"
         );
         for floor in [0, 1, 2] {
@@ -16150,7 +16174,7 @@ mod tests {
                 schema["properties"].get("a").is_some() && schema["properties"].get("b").is_some(),
                 "the root's shared properties must survive: {schema}"
             );
-            assert_eq!(note, None);
+            assert_eq!(note, Some("Exactly one of the original argument alternatives must be provided (top-level `oneOf` is not supported by this API and was removed).".to_string()));
             let validator = jsonschema::options()
                 .with_draft(jsonschema::Draft::Draft202012)
                 .build(&schema)
