@@ -1031,9 +1031,10 @@ fn probe_release_source(
 fn ensure_supported_release_target(os: &str, arch: &str) -> Result<()> {
     if os == "linux" && arch == "riscv64" {
         bail!(
-            "Linux riscv64 release assets are temporarily unavailable because \
-             rquickjs-sys 0.12.0 does not ship riscv64gc-unknown-linux-gnu bindings. \
-             See docs/INSTALL.md for the current platform matrix."
+            "Linux riscv64 release assets are not published: the release \
+             pipeline builds no riscv64 target (rquickjs-sys 0.15 has shipped \
+             riscv64gc bindings since 0.15.0, so the engine is no longer the \
+             blocker). See docs/INSTALL.md for the current platform matrix."
         );
     }
     Ok(())
@@ -2068,8 +2069,8 @@ mod tests {
         let err = ensure_supported_release_target("linux", "riscv64")
             .expect_err("linux riscv64 should not claim a release asset");
         let message = err.to_string();
-        assert!(message.contains("Linux riscv64 release assets are temporarily unavailable"));
-        assert!(message.contains("rquickjs-sys 0.12.0"));
+        assert!(message.contains("Linux riscv64 release assets are not published"));
+        assert!(message.contains("the release pipeline builds no riscv64 target"));
         ensure_supported_release_target("linux", "aarch64").unwrap();
         ensure_supported_release_target("macos", "aarch64").unwrap();
     }

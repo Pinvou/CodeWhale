@@ -52,37 +52,37 @@ repository = "https://github.com/Hmbown/CodeWhale"
 warnings = "deny"
 
 [workspace.dependencies]
-anyhow = "1.0.100"
-async-trait = "0.1.89"
-axum = { version = "0.8.5", features = ["json"] }
-chrono = { version = "0.4.43", features = ["serde"] }
-clap = { version = "4.5.54", features = ["derive"] }
-clap_complete = "4.5"
-dirs = "7.0.0"
-encoding_rs = "0.8.35"
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
+dirs = "7"
+encoding_rs = "0.8"
 # Sole production user is crates/workflow-js (schemaui is gone; the tui
 # exercises it under dev-dependencies); keep the graph on one
 # jsonschema/jsonschema-regex/referencing/fancy-regex stack.
-jsonschema = { version = "0.46", default-features = false }
-reqwest = { version = "0.13.1", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
+jsonschema = { version = "0.61", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
 # NOT "parallel": the Workflow VM stays single-threaded and bridges to the
 # multi-thread engine over channels (see crates/workflow-js).
-rquickjs = { version = "0.12", features = ["futures"] }
-rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-semver = "1.0.28"
+rquickjs = { version = "0.15", features = ["futures"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+semver = "1.0"
 thiserror = "2.0"
 tempfile = "3.27"
-tokio = { version = "1.50.0", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-toml = "1.0.6"
-toml_edit = "0.25.12"
+tokio = { version = "1.54", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.2"
+toml_edit = "0.25"
 sha2 = "0.11"
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-uuid = { version = "1.11", features = ["v4"] }
+uuid = { version = "1.29", features = ["v4"] }
 mimalloc = { version = "0.1", default-features = false }
 
 # The everyday `--release` gate (AGENTS.md pre-push build): optimized but
@@ -123,4 +123,10 @@ codegen-units = 1
 # these ranges at width 1, so Ratatui (which calls width() internally)
 # under-measures them on CJK terminals and cell offsets drift. (#4479)
 [patch.crates-io]
-unicode-width = { path = "patches/unicode-width-0.2.2" }
+# The vendored directory carries pristine 0.2.3 plus the #4479 override at
+# its three call points (`UnicodeWidthChar::width`, `UnicodeWidthStr::width`
+# and `char_iter_width`); its manifest additionally drops pristine's
+# `[[test]]` target — the upstream suite asserts the unpatched widths of the
+# overridden ranges (and one case needs `tests/emoji-test.txt`, which the
+# 0.2.3 tarball does not ship), so it fails by design under the override.
+unicode-width = { path = "patches/unicode-width-0.2.3" }

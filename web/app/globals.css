@@ -1,8 +1,7 @@
 @import "./tokens.css";
+@import "tailwindcss";
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@config "../tailwind.config.ts";
 
 /* ---------- root tokens — Tidal Folio ---------- */
 /*
@@ -227,23 +226,32 @@ html[lang="ko"] .dotline {
   letter-spacing: 0;
 }
 
-h1, h2 {
-  font-family: var(--font-serif), "Newsreader", Georgia, "Times New Roman", serif;
-  font-weight: 500;
-  letter-spacing: -0.022em;
-  color: var(--ink);
-  text-wrap: balance;
-}
-h3, h4 {
-  font-family: var(--font-display), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--ink);
-}
+/* Tailwind 4 emits utilities inside `@layer utilities`, and unlayered author
+   CSS beats any layered utility regardless of specificity — so the bare
+   element defaults must live in `@layer base` for the utilities a page pins
+   onto a heading (text-3xl, text-ink-soft, tracking-crisp, …) to keep
+   beating them the way they did under v3's specificity resolution. */
+@layer base {
+  h1, h2 {
+    font-family: var(--font-serif), "Newsreader", Georgia, "Times New Roman", serif;
+    font-weight: 500;
+    letter-spacing: -0.022em;
+    color: var(--ink);
+    text-wrap: balance;
+  }
+  h3, h4 {
+    font-family: var(--font-display), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
 
-h1 { font-size: clamp(2.5rem, 5.6vw, 5rem); line-height: 1.02; word-break: keep-all; overflow-wrap: anywhere; }
-h2 { font-size: clamp(1.6rem, 2.9vw, 2.6rem); line-height: 1.1; word-break: keep-all; overflow-wrap: anywhere; }
-h3, h4 { font-size: 1.12rem; line-height: 1.25; font-weight: 600; }
+  h1 { font-size: clamp(2.5rem, 5.6vw, 5rem); line-height: 1.02; word-break: keep-all; overflow-wrap: anywhere; }
+  h2 { font-size: clamp(1.6rem, 2.9vw, 2.6rem); line-height: 1.1; word-break: keep-all; overflow-wrap: anywhere; }
+  h3, h4 { font-size: 1.12rem; line-height: 1.25; font-weight: 600; }
+}
+/* Class-scoped heading tweaks stay unlayered on purpose: at (0,1,1)+ they
+   also beat bare utilities under v3, and layering them would flip that. */
 h1.font-display, h2.font-display { font-weight: 500; }
 /* Han has no serif/sans distinction to spend; the CJK stack already leads
    with a serif. */
@@ -283,12 +291,18 @@ html[lang="ko"] h3 {
 
 /* ---------- structural primitives ---------- */
 /* One hairline everywhere: action blue at low alpha, visible on the deep
-   field without ever becoming a border wall. */
-.hairline { border-color: var(--hairline); }
-.hairline-t { border-top: 1px solid var(--hairline); }
-.hairline-b { border-bottom: 1px solid var(--hairline); }
-.hairline-l { border-left: 1px solid var(--hairline); }
-.hairline-r { border-right: 1px solid var(--hairline); }
+   field without ever becoming a border wall. Tailwind 4 emits utilities
+   inside `@layer utilities`, and unlayered author CSS beats any layered
+   utility regardless of specificity — unlayered, these rules silently
+   defeated `focus:border-indigo` and `last:border-b-0`. The components
+   layer restores the v3 precedence, where utilities win. */
+@layer components {
+  .hairline { border-color: var(--hairline); }
+  .hairline-t { border-top: 1px solid var(--hairline); }
+  .hairline-b { border-bottom: 1px solid var(--hairline); }
+  .hairline-l { border-left: 1px solid var(--hairline); }
+  .hairline-r { border-right: 1px solid var(--hairline); }
+}
 
 /* The single site container: width + auto margins so every page's gutters
    line up with the nav. */
@@ -1001,10 +1015,18 @@ main:has(.ocean-column) + .site-footer .site-footer-main { border-top-color: tra
 
 /* ---------- focus + selection ---------- */
 ::selection { background: var(--indigo); color: var(--paper); }
-:focus-visible { outline: 2px solid var(--indigo); outline-offset: 2px; }
+/* Base-layer default ring, so `focus:outline-none` (a utility) still wins
+   over it the way it did under v3's unlayered resolution. */
+@layer base {
+  :focus-visible { outline: 2px solid var(--indigo); outline-offset: 2px; }
+}
 
 /* ---------- link reset ---------- */
-a { color: inherit; text-decoration: none; }
+/* In `@layer base` so text-paper / text-indigo / hover:underline on anchors
+   keep beating the reset the way they did under v3's specificity resolution. */
+@layer base {
+  a { color: inherit; text-decoration: none; }
+}
 a.body-link {
   color: var(--ink);
   background-image: linear-gradient(var(--indigo), var(--indigo));
@@ -1037,8 +1059,11 @@ a.body-link:hover { background-size: 100% 6px; color: var(--ink); }
   .site-wordmark { font-size: 1.05rem; }
 }
 
-/* Anchor fallback; page-level scroll-mt utilities should be able to override it. */
-:where([id]) { scroll-margin-top: 5rem; }
+/* Anchor fallback; page-level scroll-mt utilities override it — the rule sits
+   in `@layer base`, so the utilities keep winning the way they did under v3. */
+@layer base {
+  :where([id]) { scroll-margin-top: 5rem; }
+}
 
 /* ------------------------------------------------------------------ */
 /*  Documentation-led public home                                    */
@@ -2697,8 +2722,12 @@ pre.gs-step-commands {
   padding-left: 2.6rem;
 }
 
-.product-composer button {
-  color: var(--ink);
+/* In `@layer components` so hover:text-paper on the composer copy button
+   keeps beating it the way it did under v3's specificity resolution. */
+@layer components {
+  .product-composer button {
+    color: var(--ink);
+  }
 }
 
 .product-composer-prompt {

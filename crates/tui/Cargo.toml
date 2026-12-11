@@ -28,7 +28,7 @@ name = "codewhale-tui"
 path = "src/main.rs"
 
 [dependencies]
-http = "1.5"
+http = "1"
 ahash = "0.8"
 anyhow.workspace = true
 codewhale-config = { path = "../config", version = "0.9.12" }
@@ -47,17 +47,17 @@ codewhale-workflow = { path = "../workflow", version = "0.9.12" }
 codewhale-workflow-js = { path = "../workflow-js", version = "0.9.12" }
 async-stream = "0.3.6"
 async-trait.workspace = true
-base64 = "0.22.1"
+base64 = "0.23"
 axum.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-colored = "3.0.0"
+colored = "3.1"
 crossterm = "0.29"
 dotenvy = "0.15.7"
 encoding_rs.workspace = true
 fd-lock = "4.0.4"
 dirs.workspace = true
-futures-util = "0.3.31"
+futures-util = "0.3"
 # default-features = false drops oauth2's bundled reqwest 0.12 client: the tui
 # only uses the TokenResponse trait (src/mcp/oauth.rs + mcp tests) and performs
 # all HTTP through its own reqwest 0.13 client, so reqwest converges on 0.13.
@@ -66,16 +66,16 @@ oauth2 = { version = "5", default-features = false }
 # from tracked state (ratatui#2640's recommended workaround), so the CPR query
 # inside `Terminal::clear()` no longer races the input loop. See
 # `tui/color_compat.rs`.
-ratatui = { version = "=0.30.2", features = ["unstable-rendered-line-info"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
 regex = "1.11"
 reqwest = { workspace = true, features = ["blocking", "stream", "form", "http2"] }
 rusqlite.workspace = true
-rmcp = { version = "3.7.0", default-features = false, features = ["auth", "client"] }
+rmcp = { version = "3.13", default-features = false, features = ["auth", "client"] }
 rustls.workspace = true
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 similar = { version = "3", features = ["unicode"] }
-ansi-to-tui = { version = "8.0.1", default-features = false }
-syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+ansi-to-tui = { version = "9", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 shellexpand = "3"
@@ -84,9 +84,9 @@ toml_edit.workspace = true
 tokio.workspace = true
 # Only CancellationToken (sync module, ungated) is used; the `io` feature is
 # an empty alias in tokio-util 0.7 and pulls nothing, so it is not declared.
-tokio-util = "0.7.16"
+tokio-util = "0.7"
 unicode-width = "0.2"
-unicode-segmentation = "1.12"
+unicode-segmentation = "1.14"
 unicode-normalization = "0.1"
 urlencoding = "2.1"
 uuid.workspace = true
@@ -102,7 +102,7 @@ shlex = "2"
 globset = "0.4"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-htmd = "0.5.4"
+htmd = "0.7"
 # lru >= 0.18.2 fixes RUSTSEC-2026-0253 (panic-unsafe `pop()`).
 lru = "0.18"
 parking_lot = "0.12"
@@ -114,7 +114,7 @@ flate2 = "1.1"
 liblzma = { version = "0.4", features = ["static"] }
 sha2.workspace = true
 semver.workspace = true
-rust-i18n = "4.1.0"
+rust-i18n = "4.1"
 mimalloc.workspace = true
 
 [build-dependencies]
@@ -122,13 +122,15 @@ codewhale-build-support = { path = "../build-support", version = "0.9.12" }
 
 [dev-dependencies]
 # Generate ephemeral loopback TLS fixtures without checking private keys into Git.
-rcgen = "0.14.9"
+# aws_lc_rs provider: keeps rcgen off the ring crate entirely, matching the
+# workspace rustls provider switch.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio = { workspace = true, features = ["test-util"] }
 cucumber = "0.23.0"
 jsonschema.workspace = true
 wiremock = "0.6"
 tiny_http = "0.12"
-rio-vt = "0.5.1"
+rio-vt = "0.5.32"
 
 # rio-vt is imported only by the long-running-tests PTY harness
 # (tests/cucumber/main.rs -> qa_harness/frame.rs) and the files below are

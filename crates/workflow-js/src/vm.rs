@@ -20,7 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rquickjs::function::{Async, Func};
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Promise, Value};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, JobError, Promise,
+    Value,
+};
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
@@ -342,9 +345,32 @@ async fn run_in_vm(
         .await
         .map_err(|err| WorkflowJsError::VmInit(err.to_string()))?;
 
-    let result = context
-        .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, cancel).await)
-        .await;
+    let result = match context
+        .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, cancel.clone()).await)
+        .await
+    {
+        Ok(result) => result,
+        // rquickjs 0.15 wraps `async_with` in its own Result: a failed
+        // pending-job pump surfaces here as `JobError`. A queued job's throw
+        // is script-visible, so it is reported as a script error carrying the
+        // real exception — never as a VM-init failure.
+        Err(job_err) => {
+            // Cancellation wins over any job failure, mirroring
+            // `script_error`: the interrupt handler fires mid-cancel and
+            // aborts the pending pump, so a cancelled run usually fails its
+            // last queued job on the way out.
+            if cancel.is_cancelled() {
+                return Err(WorkflowJsError::Cancelled);
+            }
+            let message = context
+                .async_with(async |ctx| job_exception_message(&ctx, job_err))
+                .await
+                .unwrap_or_else(|_| JOB_ERROR_FALLBACK.to_string());
+            return Err(WorkflowJsError::Script(format!(
+                "unhandled exception in a queued job: {message}"
+            )));
+        }
+    };
     drop(context);
     runtime.run_gc().await;
     result
@@ -500,6 +526,38 @@ fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError 
     } else {
         WorkflowJsError::Script(err.to_string())
     }
+}
+
+/// rquickjs 0.15's `JobError` Display is this exact constant string; the
+/// retained exception is the real payload and [`job_exception_message`]
+/// recovers it. Used verbatim only when the exception is unavailable.
+const JOB_ERROR_FALLBACK: &str = "a queued job threw an exception";
+
+/// Recover the thrown exception behind a failed pending job while the
+/// context is still alive. Error objects render as `message` plus their
+/// stack, plain strings verbatim; anything else (and any recovery failure)
+/// keeps the neutral fallback text.
+fn job_exception_message(ctx: &Ctx<'_>, job_err: JobError) -> String {
+    let Ok(value) = job_err.into_value(ctx) else {
+        return JOB_ERROR_FALLBACK.to_string();
+    };
+    if value.is_object() {
+        // Error objects: lead with the message, keep the stack when present.
+        if let Some(exception) = value.into_object().and_then(Exception::from_object) {
+            let message = exception.message().unwrap_or_else(|| "Error".to_string());
+            return match exception.stack() {
+                Some(stack) if !stack.is_empty() => format!("{message}\n{stack}"),
+                _ => message,
+            };
+        }
+        return JOB_ERROR_FALLBACK.to_string();
+    }
+    if let Some(text) = value.into_string()
+        && let Ok(text) = text.to_string()
+    {
+        return text;
+    }
+    JOB_ERROR_FALLBACK.to_string()
 }
 
 fn js_value_to_json<'js>(

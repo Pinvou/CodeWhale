@@ -189,7 +189,7 @@ fn extract_html(url: &str, html: &str) -> Result<ExtractedDocument, ToolError> {
     let original_title = html_title(html);
 
     // Readability-based extraction was removed to consolidate the HTML
-    // pipeline onto a single stack (htmd 0.5 + html5ever 0.38). The
+    // pipeline onto a single stack (htmd 0.7 + html5ever 0.40). The
     // previous dual-stack (readability 0.3 / html5ever 0.26 + htmd / 0.38)
     // compiled two incompatible html5ever/markup5ever trees. The fallback
     // main-content regex retains the meaningful-content signal used by the
@@ -230,30 +230,28 @@ fn html_to_markdown_with_base_url(
     htmd::HtmlToMarkdown::builder()
         .add_handler(
             vec!["a"],
-            move |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element<'_>| {
-                let href = element.attrs.iter().find_map(|attr| {
-                    (attr.name.local.as_ref() == "href").then(|| attr.value.to_string())
-                });
+            move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
+                let href = element.node.attr("href").map(|value| value.to_string());
                 let Some(destination) = href
                     .as_deref()
                     .and_then(|href| resolve_relative_http_href(&base_url, href))
                 else {
                     return handlers.fallback(element);
                 };
-                let content = handlers.walk_children(element.node).content;
+                let content = handlers
+                    .walk_children(element.node, element.context)
+                    .content;
                 let trailing = &content[content.trim_end().len()..];
                 let destination = destination.replace('(', "\\(").replace(')', "\\)");
                 let title = element
-                    .attrs
-                    .iter()
-                    .find_map(|attr| {
-                        (attr.name.local.as_ref() == "title").then(|| {
-                            attr.value
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .replace('"', "\\\"")
-                        })
+                    .node
+                    .attr("title")
+                    .map(|title| {
+                        title
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .replace('"', "\\\"")
                     })
                     .map_or_else(String::new, |title| format!(" \"{title}\""));
                 Some(format!("[{}]({destination}{title}){trailing}", content.trim()).into())

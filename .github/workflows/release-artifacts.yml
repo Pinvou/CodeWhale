@@ -53,9 +53,14 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     timeout-minutes: 90
-    # FreeBSD is a source-build target validated via `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked`
-    # (see packaging/freebsd/README.md and docs/INSTALL.md#freebsd). The 7×1 prebuilt matrix stays 7 targets;
-    # FreeBSD has no prebuilt asset, no npm binary, and no matrix bloat — it builds from source.
+    # FreeBSD is a source-build target with no CI leg: no workflow runs the
+    # `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked`
+    # probe, and since the aws-lc-rs TLS provider a FreeBSD source build also
+    # needs CMake (aws-lc-sys's CMake fallback; its pregenerated cc bindings
+    # do not cover freebsd). See packaging/freebsd/README.md and
+    # docs/INSTALL.md#freebsd. The 7×1 prebuilt matrix stays 7 targets;
+    # FreeBSD has no prebuilt asset, no npm binary, and no matrix bloat — it
+    # builds from source.
     strategy:
       fail-fast: false
       matrix:

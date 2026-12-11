@@ -5,8 +5,10 @@
 #
 # 1. The zbus 5 family, which arrived with keyring 4's Secret Service store
 #    (secret-service 5 -> zbus 5). The standalone crates are unmaintained —
-#    merged into zbus 6 as modules — and there is no safe upgrade until
-#    secret-service adopts zbus 6. Tracked identically in deny.toml.
+#    merged into zbus 6 as modules. secret-service 6.0.0 (on zbus 6) shipped
+#    2026-11-22; the remaining blocker is keyring's
+#    zbus-secret-service-keyring-store 1.0.1, which still pins
+#    secret-service ^5. Tracked identically in deny.toml.
 #
 # 2. Pulled in transitively only by the `syntect` 5.x family, tracked
 #    identically in deny.toml.
@@ -24,9 +26,9 @@
 # advisories; none is exploitable here.
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0370", # zvariant unmaintained — via secret-service 5 -> zbus 5; clears with zbus 6
-    "RUSTSEC-2026-0371", # zbus_names unmaintained — via secret-service 5 -> zbus 5; clears with zbus 6
-    "RUSTSEC-2026-0372", # zvariant_derive unmaintained — via secret-service 5 -> zbus 5; clears with zbus 6
+    "RUSTSEC-2026-0370", # zvariant unmaintained — via secret-service 5 -> zbus 5; clears when keyring's zbus store wrapper bumps to secret-service 6
+    "RUSTSEC-2026-0371", # zbus_names unmaintained — via secret-service 5 -> zbus 5; clears when keyring's zbus store wrapper bumps to secret-service 6
+    "RUSTSEC-2026-0372", # zvariant_derive unmaintained — via secret-service 5 -> zbus 5; clears when keyring's zbus store wrapper bumps to secret-service 6
     "RUSTSEC-2025-0141", # bincode unmaintained — transitive via syntect, no safe upgrade
     "RUSTSEC-2024-0320", # yaml-rust unmaintained — transitive via syntect, no safe upgrade
     # humantime unmaintained - transitive via cucumber (dev-only), no safe
