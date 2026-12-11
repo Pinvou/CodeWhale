@@ -68,7 +68,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # NOT "parallel": the Workflow VM stays single-threaded and bridges to the
 # multi-thread engine over channels (see crates/workflow-js).
 rquickjs = { version = "0.15", features = ["futures"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -123,7 +123,10 @@ codegen-units = 1
 # these ranges at width 1, so Ratatui (which calls width() internally)
 # under-measures them on CJK terminals and cell offsets drift. (#4479)
 [patch.crates-io]
-# The vendored directory carries pristine 0.2.3 plus the two #4479 override
-# hunks above; its manifest additionally drops pristine's `[[test]]` target,
-# whose `tests/` file the 0.2.3 crate tarball no longer ships.
+# The vendored directory carries pristine 0.2.3 plus the #4479 override at
+# its three call points (`UnicodeWidthChar::width`, `UnicodeWidthStr::width`
+# and `char_iter_width`); its manifest additionally drops pristine's
+# `[[test]]` target — the upstream suite asserts the unpatched widths of the
+# overridden ranges (and one case needs `tests/emoji-test.txt`, which the
+# 0.2.3 tarball does not ship), so it fails by design under the override.
 unicode-width = { path = "patches/unicode-width-0.2.3" }
