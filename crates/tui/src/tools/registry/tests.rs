@@ -729,6 +729,68 @@ fn readonly_verifier_context(workspace: &std::path::Path) -> ToolContext {
         .expect("bounded verifier authority")
 }
 
+/// A worker whose envelope grants no shell authority refuses every bash call
+/// at dispatch (`enforce_tool_authority` demands `ToolShellAuthority::ReadOnly`
+/// for bash/Bash), so the evidence catalog must not advertise the lane it can
+/// never use — while a worker whose envelope DOES grant read-only shell keeps
+/// the classifier-bounded probe lane.
+#[test]
+fn machine_catalog_omits_bash_without_shell_authority() {
+    let tmp = tempdir().expect("tempdir");
+    let shell_less = ToolRegistryBuilder::new()
+        .with_read_only_shell_tool()
+        .build(readonly_verifier_context(tmp.path()));
+    let shell_less_tools = shell_less.to_api_tools();
+    let names: Vec<&str> = shell_less_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(
+        !names.contains(&"bash") && !names.contains(&"Bash"),
+        "a shell-less verifier catalog must not list the bash lane: {names:?}"
+    );
+    // The twin: a read-only-shell envelope keeps the lane.
+    let scoped = ToolRegistryBuilder::new()
+        .with_read_only_shell_tool()
+        .build(readonly_scout_context(tmp.path(), true));
+    let scoped_tools = scoped.to_api_tools();
+    let names: Vec<&str> = scoped_tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(
+        names.contains(&"bash"),
+        "a read-only-shell scout catalog keeps the classified probe lane: {names:?}"
+    );
+}
+
+/// Every enveloped worker whose envelope is not the bounded verifier's
+/// refuses `Run` at dispatch (`enforce_tool_authority` admits it only under
+/// `ReadOnly` + `Bounded`), so a write-capable fleet worker's catalog — which
+/// the read-only evidence filter never touches — must not list a surface it
+/// can never use. The bounded verifier's own catalog keeps it
+/// (`machine_verifier_catalog_and_dispatch_add_only_bounded_run`).
+#[test]
+fn machine_catalog_omits_run_without_bounded_verification() {
+    let tmp = tempdir().expect("tempdir");
+    let writer = ToolRegistryBuilder::new()
+        .with_test_runner_tool()
+        .build(scoped_context(tmp.path()));
+    assert!(writer.contains("Run"), "the runner stays registered");
+    let writer_tools = writer.to_api_tools();
+    let names: Vec<&str> = writer_tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(
+        !names.contains(&"Run"),
+        "a write-capable worker's catalog must not list a Run it can never dispatch: {names:?}"
+    );
+    // An unenveloped registry is untouched: the session's own catalog keeps
+    // the runner it can actually run.
+    let session = ToolRegistryBuilder::new()
+        .with_test_runner_tool()
+        .build(ToolContext::new(tmp.path().to_path_buf()));
+    assert!(
+        session.to_api_tools().iter().any(|tool| tool.name == "Run"),
+        "an unenveloped catalog keeps Run"
+    );
+}
+
 #[test]
 fn machine_verifier_catalog_and_dispatch_add_only_bounded_run() {
     let tmp = tempdir().expect("tempdir");
@@ -935,6 +997,30 @@ fn fleet_authority_intersects_readonly_github_bash_with_network_ceiling() {
         .expect_err("network denial must win")
         .to_string();
     assert!(error.contains("does not grant network access"), "{error}");
+    // The envelope admits Bash through the parallel classifier, which refuses
+    // compounds and globs outright, so a gh read inside one fails closed
+    // before the per-stage network predicate is consulted — with or without
+    // a network grant. Compound probes are an in-session `agent` capability,
+    // not a fleet one.
+    for command in [
+        "pwd; gh repo view",
+        "gh pr list --search '*'",
+        "gh repo view | head -n 3",
+    ] {
+        let compound = json!({"action": "run", "command": command});
+        for context in [&offline, &networked] {
+            let error = enforce_tool_authority("Bash", &compound, &shell, context)
+                .expect_err("a compound gh read fails closed under the fleet envelope")
+                .to_string();
+            // The wall that fires is the parallel classifier's (compounds
+            // are never parallel-admitted), not the network ceiling: name it
+            // so a refusal from any other wall cannot green this leg.
+            assert!(
+                error.contains("outside its machine-readable authority envelope"),
+                "{command}: {error}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2995,7 +3081,7 @@ fn agent_relaxed_wire_parameters() -> Value {
                     "advisor",
                     "custom"
                 ]),
-                "description": "Fleet role for this delegated worker. general: full tool access for multi-step tasks; write-capable, so it claims the parent workspace unless write_roots narrows it — parallel generals without disjoint write_roots contend, so prefer a read-only role for research fan-outs. explore: fast read-only exploration. planner: grounded strategy with read-only probes. reviewer: reads and grades code. implement: lands focused code changes; write-capable under the same workspace-claim rules as general, so parallel implements need disjoint write_roots or worktree=true. test: runs tests/validation gates and reports evidence. advisor: read-only high-reasoning counsel for judgement calls and design critique. custom: the tools listed in allowed_tools on the parent's posture; without an explicit write authority it starts read-only and never contends. Legacy aliases remain accepted at deserialization boundaries."
+                "description": "Fleet role for this delegated worker. general: full tool access for multi-step tasks; write-capable, so it claims the parent workspace unless write_roots narrows it — parallel generals without disjoint write_roots contend, so prefer a read-only role for research fan-outs. explore: fast read-only exploration. planner: grounded strategy with read-only probes. reviewer: reads and grades code. implement: lands focused code changes; write-capable under the same workspace-claim rules as general, so parallel implements need disjoint write_roots or worktree=true. test: runs the built-in verification gates and reports evidence, with a bounded read-only shell — for in-session delegations — for gathering it; a read-only-shell parent clamps the gates (probes remain), a shell-less parent leaves neither, and custom commands are refused. advisor: read-only high-reasoning counsel for judgement calls and design critique. custom: the tools listed in allowed_tools on the parent's posture; without an explicit write authority it starts read-only and never contends. Legacy aliases remain accepted at deserialization boundaries."
             }),
             "profile": json!({
                 "type": "string",
