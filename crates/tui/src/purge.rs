@@ -1106,3 +1106,18 @@ mod tests {
         assert!(err.ends_with('…'), "truncation is marked");
     }
 }
+
+#[test]
+fn purge_tool_ships_strict_representable_on_every_provider() {
+    let tool = build_purge_tool();
+    // The census commit flipped the builder to `strict: Some(true)`: the
+    // purge schema is a plain typed object inside the documented strict
+    // subset, so the mixed-set funnel ships it strict beside the
+    // directive-relaxed refusals (the old `strict: None` reading predates
+    // the funnel contract this cascade adopted).
+    assert_eq!(
+        tool.strict,
+        Some(true),
+        "the purge schema ships strict-representable on every provider"
+    );
+}

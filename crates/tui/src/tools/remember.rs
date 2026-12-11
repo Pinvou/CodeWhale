@@ -90,7 +90,13 @@ impl ToolSpec for RememberTool {
                     "description": "Native backend scope; defaults to global. workspace requires a git repository with an origin."
                 }
             },
-            "required": []
+            // `note` is required at runtime for append and revise (`execute`
+            // rejects its absence there; `retire` ignores the value), so the
+            // schema says so — and the field stays required for retire too,
+            // or an all-optional schema would leave strict mode nothing to
+            // keep: DeepSeek's strict contract removes optional properties,
+            // which would leave this tool callable only with an empty object.
+            "required": ["note"]
         })
     }
 
@@ -455,6 +461,7 @@ mod tests {
         assert!(err.to_string().to_lowercase().contains("note"), "{err}");
     }
 
+
     /// The store refuses sensitive-looking notes fail-closed; the tool surfaces
     /// that as invalid input carrying the stable refusal reason, not as a
     /// generic execution failure, and writes nothing.
@@ -534,5 +541,51 @@ mod tests {
         let hits = store.search("Deploys", 10).expect("search");
         assert_eq!(hits.len(), 1, "the stored note must be untouched");
         assert_eq!(hits[0].text, "Deploys run on Fridays");
+    }
+
+    #[test]
+    fn remember_fails_strict_shaping_and_keeps_the_full_declaration() {
+        // The tool is on the STRICT_UNUSABLE_TOOLS name wall (review
+        // 6292180260): the strict-optional removal would ship it able only
+        // to append — `revise`/`retire` need `replaces`/`evidence` and the
+        // workspace `scope` is dropped, yet the runtime still executes all
+        // three and the tool's own description demands the maintenance
+        // loop. So the tool fails closed by name: it ships non-strict with
+        // its full authored declaration, and the catalog's all-or-nothing
+        // fallback keeps that declaration available on strict-gated routes
+        // too. Removing `remember` from the wall must fail here.
+        let tool = RememberTool;
+        let schema = tool.input_schema();
+        let description = tool.description().to_string();
+        let mut tools = vec![crate::models::Tool {
+            tool_type: None,
+            name: tool.name().to_string(),
+            description: description.clone(),
+            input_schema: schema.clone(),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }];
+
+        assert!(
+            !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
+            "remember must fail strict shaping on the name wall"
+        );
+        assert_eq!(
+            tools[0].strict,
+            Some(false),
+            "remember never ships strict — the directive marks the name-gated \
+             refusal relaxed with the authored schema verbatim"
+        );
+        assert_eq!(
+            tools[0].input_schema, schema,
+            "the full authored declaration ships unchanged"
+        );
+        assert_eq!(
+            tools[0].description, description,
+            "no removal or context note may render on the failure path"
+        );
     }
 }

@@ -856,6 +856,14 @@ const STRICT_UNUSABLE_TOOLS: &[&str] = &[
     "agents/followup",
     "agent",
     "Web",
+    // The memory tool executes `revise`/`retire` and the workspace `scope`
+    // — its own description demands the maintenance loop — but the
+    // strict-optional removal ships it able only to append (review
+    // 6292180260): the note-only strict shape strands operations the
+    // runtime still performs, so the tool fails closed by name and the
+    // catalog's all-or-nothing fallback keeps the full authored
+    // declaration available on every route.
+    "remember",
 ];
 
 /// Tools that stay strict but lose specific capabilities to the
@@ -893,23 +901,10 @@ pub(crate) const STRICT_REMOVAL_CONTEXT_NOTES: &[(&str, &str)] = &[
          `output_path`. Text targets still convert and return inline.",
     ),
     (
-        "remember",
-        "In strict mode only `append` is available: `revise` and `retire` \
-         require `replaces`/`evidence`, and the workspace `scope` is dropped \
-         so capture is global-only — the strict schema no longer accepts them.",
-    ),
-    (
         "bash",
         "In strict mode the sandbox-escalation retry is unavailable: \
          `sandbox_permissions` and `justification` are no longer accepted, \
          so a sandbox-denied command cannot be escalated.",
-    ),
-    (
-        "retrieve_tool_result",
-        "In strict mode retrieval is summary-only: `mode`, `query`, and the \
-         line/byte selectors are no longer accepted, so the `metadata`, \
-         `head`, `tail`, `lines`, `query`, and offset `bytes` modes are \
-         unreachable.",
     ),
     (
         "Run",
@@ -20403,7 +20398,8 @@ mod tests {
                 "agents/message",
                 "agents/followup",
                 "agent",
-                "Web"
+                "Web",
+                "remember"
             ]
         );
     }
@@ -39543,6 +39539,57 @@ mod strict_fixwave_r37 {
         assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[1].strict, Some(false));
     }
+
+    /// The memo is keyed on schema bytes, so a neutral-named tool carrying
+    /// a name-excluded tool's schema seeds a strict verdict that the real
+    /// tool would hit on the next lookup — skipping the
+    /// `STRICT_UNUSABLE_TOOLS` wall and dropping the runtime-required
+    /// optionals (Jensen's round-34 integration review on #184). The
+    /// name-exclusion wall must therefore run before the memo: the seeded
+    /// entry stays cold for the real tool, which ships unchanged and
+    /// non-strict. Reverting the wall's position (memo first) turns this
+    /// red.
+    #[test]
+    fn memo_never_bypasses_the_name_exclusion_wall() {
+        let cloned_unusable_schema = json!({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["complete", "not_achieved"]},
+                "evidence": {"type": "string"},
+                "verification": {"type": "string"}
+            },
+            "required": ["status"]
+        });
+
+        // Seed: the neutral-named clone passes the gate and caches its
+        // strict projection (the optionals are removed inside the verdict).
+        let mut seed = vec![probe_tool("neutral-clone", cloned_unusable_schema.clone())];
+        assert!(
+            prepare_tools_for_strict_mode(&mut seed),
+            "the clone's schema is strict-representable"
+        );
+        assert_eq!(seed[0].strict, Some(true));
+        assert!(seed[0].input_schema["properties"].get("evidence").is_none());
+
+        // The REAL name-excluded tool arrives with a byte-identical schema:
+        // the memo must not hand it the strict verdict; the name wall
+        // ships it unchanged and non-strict with its optionals intact.
+        let mut real = vec![probe_tool("update_goal", cloned_unusable_schema)];
+        assert!(
+            !prepare_tools_for_strict_mode(&mut real),
+            "the name-excluded tool fails closed even on a warm memo"
+        );
+        assert_eq!(
+            real[0].strict,
+            Some(false),
+            "the name wall keeps the tool non-strict — directive-relaxed, authored schema verbatim"
+        );
+        assert!(
+            real[0].input_schema["properties"].get("evidence").is_some(),
+            "the runtime-required optionals must survive untouched: {}",
+            real[0].input_schema
+        );
+    }
 }
 
 #[cfg(test)]
@@ -39846,6 +39893,105 @@ mod strict_fixwave_r38 {
             "required": ["n"]
         }));
         assert!(!all, "the huge-multiple window is provably empty");
+        assert_eq!(strict, Some(false));
+    }
+
+    // Review P2 on the merged round-34 tree: a window narrower than the
+    // step can still hold a nonzero multiple — the width bounds how many
+    // multiples fit, never which values are multiples. The exact split
+    // keys on step magnitude; these controls pin both sides of it.
+    #[test]
+    fn narrow_windows_judge_nonzero_multiples_exactly() {
+        // [5, 5] with multipleOf 5: the single point is a legal multiple
+        // (the old width shortcut called this window empty).
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 5,
+                "multipleOf": 5
+            }},
+            "required": ["n"]
+        }));
+        assert!(all, "a degenerate window on its own multiple stays strict");
+        assert_eq!(strict, Some(true));
+        // [10, 11] with multipleOf 5: 10 lies inside.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 11,
+                "multipleOf": 5
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all,
+            "a narrow window holding a nonzero multiple stays strict"
+        );
+        assert_eq!(strict, Some(true));
+        // [1e20, 1e20] with multipleOf 1e20: the magnitude-range huge
+        // step has an in-window nonzero multiple the width shortcut also
+        // misread as empty.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 1e20,
+                "maximum": 1e20,
+                "multipleOf": 1e20
+            }},
+            "required": ["n"]
+        }));
+        assert!(all, "a magnitude-range huge multiple stays strict");
+        assert_eq!(strict, Some(true));
+        // [8, 10] with multipleOf 7: narrower than the step and holding
+        // no multiple of it — the bounded scan decides this empty, so the
+        // corrected split must not over-accept.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 8,
+                "maximum": 10,
+                "multipleOf": 7
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "a narrow window without any multiple fails closed");
+        // The refusal marks the tool directive-relaxed (authored schema
+        // verbatim), never the silent strict: None.
+        assert_eq!(strict, Some(false));
+        // Beyond-i128 steps keep the order-only refusal, with and without
+        // zero in the window.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5,
+                "multipleOf": 1e300
+            }},
+            "required": ["n"]
+        }));
+        assert!(
+            all,
+            "zero is a multiple of everything, so [0, 5] stays strict"
+        );
+        assert_eq!(strict, Some(true));
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "integer",
+                "minimum": -5,
+                "maximum": -1,
+                "multipleOf": 1e300
+            }},
+            "required": ["n"]
+        }));
+        assert!(!all, "a negative window under a beyond-i128 step is empty");
         assert_eq!(strict, Some(false));
     }
 

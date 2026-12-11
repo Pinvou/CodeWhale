@@ -649,7 +649,9 @@ fn build_summary_payload(
         "signal_lines": signal_lines,
         "head": head,
         "tail": tail,
-        "hint": "Use mode=head, tail, lines, or query to retrieve a narrower slice."
+        "hint": "This is the summary slice; call again with this ref to retrieve more. The \
+                 available modes on this session are listed in this tool's description \
+                 (unrestricted sessions also offer mode=head, tail, lines, or query)."
     }))
 }
 
@@ -1693,5 +1695,63 @@ mod tests {
     }
     fn scopeguard_for_test(prior: Option<PathBuf>) -> ArtifactRootGuard {
         ArtifactRootGuard { prior }
+    }
+
+    /// The real schema through the real pipeline: the continuation guard
+    /// (schema_sanitize.rs, review 6256631068) detects that strict shaping
+    /// would remove `offset` — a `STRICT_CONTINUATION_PARAMETERS` leaf the
+    /// runtime needs for follow-up reads — and fails the tool closed. The
+    /// tool therefore ships non-strict with its full authored declaration:
+    /// every mode-selecting parameter stays reachable, no removal or
+    /// context note renders (the failure path never renders one, so the
+    /// former summary-only `STRICT_REMOVAL_CONTEXT_NOTES` entry is gone and
+    /// the census manifest no longer lists the tool — review 6292180260).
+    /// This pin keeps that fallback contract honest: deleting the guard, or
+    /// reintroducing a strict-shaped summary-only schema here, turns red.
+    #[test]
+    fn retrieval_fails_strict_shaping_and_keeps_its_continuation_selectors() {
+        let tool = RetrieveToolResultTool;
+        let schema = tool.input_schema();
+        assert_eq!(schema["required"], json!(["ref"]));
+        assert!(schema["properties"]["mode"].is_object());
+        assert!(schema["properties"]["query"].is_object());
+        assert!(schema["properties"]["lines"].is_object());
+        assert!(
+            schema["properties"]["offset"].is_object(),
+            "the authored continuation selector must exist for the guard to fire"
+        );
+
+        let mut tools = vec![crate::models::Tool {
+            tool_type: None,
+            name: tool.name().to_string(),
+            description: tool.description().to_string(),
+            input_schema: schema.clone(),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }];
+
+        assert!(
+            !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
+            "the continuation guard fails the tool: removing `offset` would \
+             strand follow-up reads"
+        );
+        let shipped = &tools[0];
+        assert_eq!(
+            shipped.strict, None,
+            "retrieve_tool_result never ships strict"
+        );
+        assert_eq!(
+            shipped.input_schema, schema,
+            "the full authored declaration ships unchanged — mode selectors \
+             and the `offset` continuation read stay callable"
+        );
+        assert_eq!(
+            shipped.description,
+            tool.description(),
+            "no removal or context note may render on the failure path"
+        );
     }
 }
