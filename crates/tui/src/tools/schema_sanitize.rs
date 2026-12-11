@@ -11916,6 +11916,18 @@ fn collapse_single_element_unions(schema: &mut Value) {
         let Some(inner) = single.as_object() else {
             continue;
         };
+        // The collision test is the lossless-merge precondition (round-40/41/
+        // 45 review waves): closure escapes, `required`-rescope, and the
+        // position/conditional/pairing families all re-scope semantics that
+        // the exact-intersection merge — which inserts a one-side key
+        // verbatim — cannot see. An over-collision keeps the authored union
+        // (availability only, never widening).
+        if inner
+            .iter()
+            .any(|(branch_key, branch_value)| parent_keyword_collides(obj, branch_key, branch_value))
+        {
+            continue;
+        }
         let mut outer = obj.clone();
         outer.remove(key);
         // An outer with no remaining keywords contributes nothing, so the
@@ -38473,7 +38485,7 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            !all && strict.is_none(),
+            !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
             "round 43: the screened pattern beside a pinned member fails closed"
         );
     }
@@ -38517,7 +38529,7 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            !all && strict.is_none(),
+            !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
             "round 43: the unjudgeable pattern beside a pinned member fails closed"
         );
     }
@@ -38566,7 +38578,7 @@ mod strict_fixwave_r33 {
             "additionalProperties": false
         }));
         assert!(
-            !all && strict.is_none(),
+            !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
             "round 43: the screened pattern beside a pinned member fails closed"
         );
     }
@@ -39340,7 +39352,7 @@ mod strict_fixwave_r37 {
             "dependencies": {"a": {"required": ["b"]}}
         }));
         assert!(
-            !all && strict.is_none(),
+            !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
             "the schema form stays fail-closed"
         );
     }
@@ -43222,7 +43234,7 @@ mod strict_fixwave_r44 {
         ] {
             let (all, strict) = verdict(free_leaf(pattern));
             assert!(
-                !all && strict.is_none(),
+                !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
                 "the screened pin-free pattern must fail closed: {pattern}"
             );
         }
@@ -43264,7 +43276,7 @@ mod strict_fixwave_r44 {
                 "additionalProperties": false
             }));
             assert!(
-                !all && strict.is_none(),
+                !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
                 "pattern beside documented format {format} must fail closed: {pattern}"
             );
         }
@@ -43485,7 +43497,7 @@ mod strict_fixwave_r44_defs {
         )];
         let all = prepare_tools_for_strict_mode(&mut tools);
         assert!(!all, "a conflicting alias pair must fail closed");
-        assert!(tools[0].strict.is_none());
+        assert_eq!(tools[0].strict, Some(false), "gate refusal marks relaxed, not None");
     }
 }
 
@@ -43571,7 +43583,7 @@ mod strict_fixwave_r45_multiples {
         for (node_p, branch_p) in empty_cases {
             let (all, strict) = verdict(joint_pair(node_p.clone(), branch_p.clone()));
             assert!(
-                !all && strict.is_none(),
+                !all && strict == Some(false), // gate refusal marks relaxed (built-in tool directive), not None
                 "an empty fractional-multipleOf pair must fail closed: node={node_p} branch={branch_p}"
             );
         }
@@ -45190,9 +45202,19 @@ mod strict_fixwave_r48_tail {
         });
         sanitize_for_kimi_parameters(&mut schema)
             .expect("a definition whose recursive link is optional terminates and ships");
+        // Main-line exact-inline change: the split-2 candidate never ran the
+        // nested-ref inliner, so the link stayed a bare `$ref`; main's lane
+        // expands it two bounded levels and leaves the innermost as the wire
+        // `$ref`. The load-bearing pin is the SHIP verdict — an optional
+        // recursion terminates either way, so the byte-level expectation
+        // adapts to the expansion while keeping termination bounded.
         assert_eq!(
-            schema["$defs"]["Node"]["properties"]["next"]["$ref"], "#/$defs/Node",
-            "the optional recursive reference survives the pipeline"
+            schema["$defs"]["Node"]["properties"]["next"]["type"], "object",
+            "the optional recursive link ships (expanded per main's bounded inliner)"
+        );
+        assert!(
+            schema.to_string().len() < 4_000,
+            "the recursive expansion stays bounded, never unrolled forever"
         );
     }
 }
@@ -45410,3 +45432,4 @@ mod strict_fixwave_r48_perf {
         );
     }
 }
+
