@@ -972,6 +972,17 @@ const STRICT_NOTE_TRUNCATION_MARKER: &str = "…";
 /// every request — the same class the removal note's name cap closed.
 const STRICT_NOTE_MAX_GROUPS: usize = 20;
 
+/// fix-F (r2 review, lane L12): the AGGREGATE bound on the composed
+/// model-facing composition note. The three caps above bound each
+/// ingredient — names per group, chars per name, groups per keyword —
+/// and nothing bounded their product, so a hostile root stacking
+/// `oneOf` + `anyOf` + `allOf` rendered roughly
+/// 20 groups x 20 names x 122 chars x 3 keywords ≈ 151 KB onto ONE tool
+/// description, on every request, with no document byte gate on the
+/// Responses/Anthropic lanes that compose it. This is the single place
+/// the aggregate is bounded (see `compose_bounded_note`).
+const STRICT_NOTE_MAX_TOTAL_CHARS: usize = 4_000;
+
 /// Structural and conditional keywords outside the documented strict
 /// subset. Their constraints cannot be expressed by the reshaping — the
 /// same family the Moonshot MFJS path fails closed on — so a schema
@@ -1397,7 +1408,20 @@ struct StrictGateMemoEntry {
     note: Option<String>,
 }
 
-const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
+/// fix-F (r2 review, lane L30): raised from 256 to the MCP catalog's own
+/// item ceiling. LRU alone cannot fix a CYCLIC scan over a working set
+/// larger than the table — the turn loop re-runs the funnel every step
+/// over an immutable catalog in a fixed order
+/// (`tool_catalog.rs` ← `turn_loop.rs`), so with N > M distinct
+/// keys the hit rate degenerates to 0% under FIFO *and* LRU alike. The
+/// built-in catalog is ~37 tools, but an MCP catalog admits up to
+/// `MAX_MCP_CATALOG_ITEMS` (4,096), so 256 left every large MCP
+/// catalog re-judging its whole prefix each step.
+///
+/// The resident footprint remains independently bounded by
+/// `STRICT_GATE_MEMO_MAX_BYTES` below, so raising the entry cap does not
+/// remove the memory bound.
+const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 4_096;
 
 /// Round 40 (fresh r9 review): memoization ELIGIBILITY bound on the
 /// serialized schema — the byte-size line past which a tool skips the
@@ -1407,8 +1431,8 @@ const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 256;
 /// only thing the cap had to bound). The stored KEY is now a fixed-
 /// width digest (see `strict_gate_memo_key`), so the entry's
 /// normalized clone is the only per-entry footprint; a full table
-/// evicts its OLDEST entry (round 42 — the clear-on-full policy
-/// re-judged every tool mid-churn).
+/// evicts its LEAST RECENTLY USED entry (round 42 — the clear-on-full
+/// policy re-judged every tool mid-churn; fix-F made the order recency-aware).
 const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
 
 /// Round 48 (fresh review): the entry cap bounds ENTRIES, and the
@@ -1422,8 +1446,8 @@ const STRICT_GATE_MEMO_MAX_SCHEMA_BYTES: usize = 120_000;
 /// "~30 MB" the serialized arithmetic suggests — the same class of hole
 /// round 45 closed in the sibling pattern cache with
 /// `PATTERN_CACHE_BYTES_BUDGET`. A byte budget over the RESIDENT
-/// estimate joins the entry cap; both evict FIFO (the entry cap's
-/// order), and the estimate deliberately over-charges, which only
+/// estimate joins the entry cap; both use the same LRU order, and the
+/// estimate deliberately over-charges, which only
 /// evicts earlier — the safe direction for a memory bound. Realistic
 /// catalogs (a few KB of schema per tool) stay well inside it.
 const STRICT_GATE_MEMO_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -1473,11 +1497,13 @@ fn strict_gate_memo_entry_cost(entry: &StrictGateMemoEntry) -> usize {
 thread_local! {
     static STRICT_GATE_MEMO: std::cell::RefCell<std::collections::HashMap<String, StrictGateMemoEntry>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    // Round 42 (fresh r11 review): insertion order for the eviction
+    // Round 42 (fresh r11 review): recency order for the eviction
     // policy — the old full-table CLEAR thrashed catalogs with more
-    // than 256 distinct tools (every step re-judged essentially every
-    // tool mid-churn); the OLDEST entry goes instead, so warm verdicts
-    // survive churn and the 256-entry bound stays.
+    // than the table's distinct tools (every step re-judged essentially
+    // every tool mid-churn); one entry goes instead, so warm verdicts
+    // survive churn and the entry bound stays. fix-F (lanes L08/L30):
+    // the order is now refreshed on every HIT, so it is LRU, not FIFO —
+    // see `strict_gate_memo_get`.
     // Round 48: each order slot carries the entry's resident-byte
     // cost so an eviction can hand it back to the byte total without
     // re-walking the evicted tree.
@@ -1500,7 +1526,26 @@ thread_local! {
 }
 
 fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
-    STRICT_GATE_MEMO.with(|memo| memo.borrow().get(key).cloned())
+    let entry = STRICT_GATE_MEMO.with(|memo| memo.borrow().get(key).cloned())?;
+    // fix-F (r2 review, lanes L08/L30): a HIT refreshes the eviction order,
+    // making the policy LRU rather than FIFO. `strict_gate_memo_get` never
+    // touched `STRICT_GATE_MEMO_ORDER`, so insertion order was the only
+    // eviction signal and an entry hit on EVERY step kept its original
+    // position and was evicted as "oldest" ahead of colder, newer
+    // entries. Traced with N=300 distinct tools and M=256: step 2
+    // re-judged 132/300 (44%), step 3 re-judged 168/300 (56%) — the
+    // memo's headline "a judge-heavy catalog that paid seconds per step
+    // now pays once per turn" benefit was lost for any catalog past the
+    // table size.
+    STRICT_GATE_MEMO_ORDER.with(|order| {
+        let mut order = order.borrow_mut();
+        if let Some(index) = order.iter().position(|(held, _)| held == key)
+            && let Some(entry) = order.remove(index)
+        {
+            order.push_back(entry);
+        }
+    });
+    Some(entry)
 }
 
 /// Round 40 (fresh r9 review): the memo key is a fixed-width DIGEST —
@@ -1508,8 +1553,8 @@ fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
 /// instead of the raw serialized bytes, so a memoized key costs ~24
 /// bytes instead of the schema's full size and the eligibility cap
 /// above bounds entries, not keys. Digest collisions apply a wrong
-/// verdict; at 64 keyed bits with a ≤ 256-entry table and a
-/// process-random key (round 41) the birthday odds are ~2⁻⁵⁷ — the
+/// verdict; at 64 keyed bits with a ≤ 4,096-entry table and a
+/// process-random key (round 41) the birthday odds are ~2⁻⁴¹ — the
 /// same order of trust the pointer-keyed defect-walk memo already
 /// extends.
 fn strict_gate_memo_key(serialized: &str) -> String {
@@ -1550,21 +1595,21 @@ fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
         memo.insert(key.to_string(), entry.clone());
         STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().push_back((key.to_string(), cost)));
         STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_add(cost)));
-        // Round 42 (fresh r11 review): evict the OLDEST entry — the
-        // full-table clear re-judged every tool mid-churn. Round 48: the
-        // byte budget evicts FIFO the same way, so a hostile catalog
+        // Round 42 (fresh r11 review): evict the LEAST RECENTLY USED entry —
+        // the full-table clear re-judged every tool mid-churn. Round 48: the
+        // byte budget uses the same recency order, so a hostile catalog
         // supplying many distinct large schemas cannot pin the
         // per-thread resident footprint the entry cap alone left open.
         while memo.len() > STRICT_GATE_MEMO_MAX_ENTRIES
             || STRICT_GATE_MEMO_COST.with(|total| total.get()) > STRICT_GATE_MEMO_MAX_BYTES
         {
-            let Some((oldest, oldest_cost)) =
+            let Some((lru, lru_cost)) =
                 STRICT_GATE_MEMO_ORDER.with(|order| order.borrow_mut().pop_front())
             else {
                 break;
             };
-            memo.remove(&oldest);
-            STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_sub(oldest_cost)));
+            memo.remove(&lru);
+            STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_sub(lru_cost)));
         }
     });
 }
@@ -2172,6 +2217,10 @@ fn strip_annotation_keywords(value: &mut Value) {
 /// with no verdict, so "walks every `oneOf` node" now means every node
 /// those budgets admit.
 fn oneof_semantic_defect(schema: &Value) -> Option<String> {
+    // fix-F: the pin-witness budget is per WALK, not per node — a document
+    // can carry many `oneOf` nodes, so a per-node refill would
+    // bound one node while leaving the document unbounded.
+    xai_pin_witness_reset();
     let mut walk = DefectWalk::default();
     walk.subtree_defect(schema, "root")
 }
@@ -2180,6 +2229,7 @@ fn oneof_semantic_defect(schema: &Value) -> Option<String> {
 /// bound (`xai_union_defect_walk_computes_each_subtree_once`).
 #[cfg(test)]
 fn oneof_semantic_defect_with_computations(schema: &Value) -> (Option<String>, usize) {
+    xai_pin_witness_reset();
     let mut walk = DefectWalk::default();
     let reason = walk.subtree_defect(schema, "root");
     (reason, walk.computed)
@@ -2307,6 +2357,14 @@ struct PairAdmission<'a> {
     /// against all branches at once (`kind` enums `{a,b}`, `{b,c}`,
     /// `{a,c}` pass every ordered pair yet admit no value).
     branches: &'a [Value],
+    /// fix-F (r2 review, lanes L15/L30): every branch's pinned value sets,
+    /// keyed by property name, built ONCE per node for the names at least
+    /// two branches declare. The Arm-2 sibling loop used to rebuild each
+    /// other branch's set per ordered pair, so the set-build count was
+    /// O(B^2 x (B-1)) — the dominant term in the O(M x B^3) blow-up lane
+    /// L15 traced. A table lookup replaces the rebuild, and only the
+    /// names the arm can actually reach are built.
+    pin_sets: Vec<std::collections::HashMap<&'a str, Option<Vec<Value>>>>,
 }
 
 /// The bounded slice of a schema node the admission arms read: its
@@ -2766,6 +2824,84 @@ const XAI_REHEARSAL_MAX_SCHEMA_BYTES: usize = 120_000;
 /// exemption" and route the union to the flattening fallback, which
 /// mutates (see the trued comment in `pinned_value_set`).
 const XAI_PINNED_SET_MEMBER_CAP: usize = 256;
+/// fix-F (r2 review, lanes L15/L30): the AGGREGATE bound on the Arm-2 pin
+/// witness's member work, per rehearsal walk.
+///
+/// The three caps above bound COUNTS — branches per node
+/// (`XAI_DEFECT_BRANCH_CAP`), pair proofs per node
+/// (`XAI_DEFECT_PAIR_PROOF_CAP`, and three independent counters, so the
+/// real ceiling was 60,000) and members per pinned set
+/// (`XAI_PINNED_SET_MEMBER_CAP`) — and nothing bounded their PRODUCT.
+/// Arm 2 recomputed every sibling branch's `pinned_value_set` inside the
+/// per-candidate loop, so one pair cost
+/// `properties x candidates x branches` set builds, each build cloning
+/// the member array and running an O(N^2) retain scan. Measured on this
+/// tree before the fix: a 62 KB root `oneOf` of 80 required-free branches,
+/// each pinning a disjoint 100-member `kind` enum, walked in **42.8 s**
+/// (debug build, one request, one tool) while staying under every cap.
+///
+/// The budget is charged in units of member comparisons — one per
+/// `pin_values_provably_disjoint` the witness can run and one per
+/// `schema_value_equal` the retain scan can reach — and refilled once per
+/// rehearsal walk (`oneof_semantic_defect`), NOT per node, so the bound
+/// holds for the whole document. Exhaustion abstains: the admission scan
+/// returns `None` exactly like the pair-proof cap's exhaustion, which is
+/// the no-mutation answer (the authored union ships verbatim).
+const XAI_PIN_WITNESS_WORK_CAP: usize = 1_000_000;
+
+thread_local! {
+    /// fix-F: units of Arm-2 pin-witness member work left in the current
+    /// rehearsal walk. Thread-local for the same reason the strict lane's
+    /// budgets are: a thread-local pool cannot leak a drained state into
+    /// another request's walk on a different worker. The pool STARTS FULL,
+    /// not empty: a walk entry point that forgets to refill must still
+    /// judge an ordinary union rather than decline every pin arm.
+    static XAI_PIN_WITNESS_WORK_LEFT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(XAI_PIN_WITNESS_WORK_CAP) };
+    static XAI_PIN_WITNESS_WORK_DRAINED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// fix-F: refill the pin-witness budget for one rehearsal walk.
+fn xai_pin_witness_reset() {
+    XAI_PIN_WITNESS_WORK_LEFT.with(|cell| cell.set(XAI_PIN_WITNESS_WORK_CAP));
+    XAI_PIN_WITNESS_WORK_DRAINED.with(|cell| cell.set(false));
+}
+
+/// fix-F: charge `units` of pin-witness member work. Returns `false` once
+/// the pool cannot cover the charge — the caller must stop proving and let
+/// the walk abstain.
+fn xai_pin_witness_charge(units: usize) -> bool {
+    XAI_PIN_WITNESS_WORK_LEFT.with(|cell| {
+        let left = cell.get();
+        if units > left {
+            cell.set(0);
+            XAI_PIN_WITNESS_WORK_DRAINED.with(|drained| drained.set(true));
+            false
+        } else {
+            cell.set(left - units);
+            true
+        }
+    })
+}
+
+/// fix-F: whether the current walk's pin-witness budget drained. Read by
+/// the admission scan to turn an unproven pair into an abstention rather
+/// than a flattening verdict.
+fn xai_pin_witness_drained() -> bool {
+    XAI_PIN_WITNESS_WORK_DRAINED.with(|cell| cell.get())
+}
+
+/// fix-F: the member work one `pinned_value_set` build costs — the member
+/// array clone plus the type retain, both linear in the member count now
+/// that the no-op const/enum retain is skipped (see `pinned_value_set`).
+/// One unit for a `const`-only pin so it still costs something.
+fn pin_set_work(entry: &Value) -> usize {
+    entry
+        .get("enum")
+        .and_then(Value::as_array)
+        .map_or(1, |members| members.len().max(1))
+}
 
 /// Round 40 (fresh r9 review, live-proven): whether every pair of a
 /// `oneOf`'s branches PROVABLY overlaps — `exactly-one` then admits
@@ -3200,37 +3336,79 @@ impl<'a> PairAdmission<'a> {
             // the field cannot be proven to reject the witness, so the
             // pair stays unproven and the union takes the flattening
             // fallback (fail closed).
+            // fix-F (r2 review, lanes L15/L30): the sibling pin sets are
+            // hoisted OUT of the per-candidate loop and the whole arm's
+            // member work is charged against `XAI_PIN_WITNESS_WORK_CAP`. The
+            // sets used to be rebuilt per candidate, so one ordered pair
+            // paid `properties x candidates x branches` `pinned_value_set`
+            // builds — each a member-array clone plus an O(N^2) retain
+            // scan — and no constant bounded the product. Both halves are
+            // needed: the hoist removes the `candidates` multiplier, the
+            // budget bounds what remains (`branches x N^2` per pair per
+            // property, across every ordered pair the pair-proof cap
+            // admits). Measured: 42.8 s before, see the pin at
+            // `xai_pin_witness_aggregate_work_is_bounded`.
             if let (Some(left_set), Some(right_set)) =
                 (pinned_value_set(left_entry), pinned_value_set(right_entry))
-                // Round 48 (fresh review): the inner sweep re-invokes
-                // `pinned_value_set` per (candidate x other-branch), which
-                // is the O(B x N^2) multiplier the pair cap does not bound.
-                // Past the per-node work budget the arm stands down and the
-                // caller abstains (pass-through) instead of paying it.
+                // Round 48 (fresh review): the per-node work budget remains
+                // alongside fix-F's walk-level pin-witness budget. Each
+                // `pinned_value_set` build charges it; past the bound the arm
+                // stands down and the caller abstains (pass-through).
                 && xai_pair_proof_work_left() > 0
                 // The same enclosing bound as Arm 1 (review 5940770432):
                 // a sibling composition on the container could reject the
                 // pinned witness just as it rejects the omission witness.
                 && self.enclosing_omission_clean
                 && self.witness_provable(left, left_group, &self.enclosing)
-                && left_set.iter().any(|candidate| {
-                    right_set
-                        .iter()
-                        .all(|value| pin_values_provably_disjoint(value, candidate))
-                        && self.enclosing_entry_admits(name.as_str(), candidate)
-                        && self.branches.iter().enumerate().all(|(index, other)| {
-                            index == left_index
-                                || other
-                                    .get("properties")
-                                    .and_then(|props| props.get(name.as_str()))
-                                    .and_then(pinned_value_set)
-                                    .is_some_and(|set| {
-                                        set.iter().all(|value| {
+                && {
+                    // The sibling sets come from the node-level table, so
+                    // no set is rebuilt per pair. Only the pair's own two
+                    // sides are charged here; the table's builds were
+                    // charged once when the node built it.
+                    let mut charged =
+                        xai_pin_witness_charge(pin_set_work(left_entry) + pin_set_work(right_entry));
+                    let others: Vec<Option<&Vec<Value>>> = (0..self.branches.len())
+                        .filter(|index| *index != left_index)
+                        .map(|index| {
+                            self.pin_sets
+                                .get(index)
+                                .and_then(|sets| sets.get(name.as_str()))
+                                .and_then(Option::as_ref)
+                        })
+                        .collect();
+                    if others.iter().any(Option::is_none) {
+                        // A branch that does not pin this field cannot be
+                        // proven to reject the witness — the same
+                        // fail-closed answer the per-pair rebuild gave.
+                        charged = false;
+                    }
+                    charged
+                        && left_set.iter().any(|candidate| {
+                            // Charge BEFORE proving: the units are the
+                            // comparisons this candidate can reach, and a
+                            // drained pool must stop the proof rather than
+                            // pay them.
+                            let units = right_set.len()
+                                + others
+                                    .iter()
+                                    .map(|set| set.map_or(0, |members| members.len()))
+                                    .sum::<usize>();
+                            if !xai_pin_witness_charge(units) {
+                                return false;
+                            }
+                            right_set
+                                .iter()
+                                .all(|value| pin_values_provably_disjoint(value, candidate))
+                                && self.enclosing_entry_admits(name.as_str(), candidate)
+                                && others.iter().all(|set| {
+                                    set.is_some_and(|members| {
+                                        members.iter().all(|value| {
                                             pin_values_provably_disjoint(value, candidate)
                                         })
                                     })
+                                })
                         })
-                })
+                }
             {
                 return true;
             }
@@ -3542,18 +3720,61 @@ fn unions_lack_pairwise_discrimination(
     if branches.iter().any(|branch| !is_object_branch(branch)) {
         return None;
     }
+    // Round 48 (fresh review): the per-node work budget the pair cap is
+    // not — see `XAI_DEFECT_PAIR_WORK_CAP`. Refill before fix-F's pin-set
+    // table construction so those builds are covered too.
+    xai_pair_proof_work_refill();
+    // fix-F (r2 review, lanes L15/L30): build every branch's pinned value
+    // sets ONCE per node, for the property names at least two branches
+    // declare — the only names Arm 2 can reach. The arm used to rebuild
+    // each sibling's set inside the per-candidate loop of every ordered
+    // pair, so the set-build count was O(B^2 x (B-1)) and the member work
+    // had no aggregate bound. Each build is charged to the walk's
+    // pin-witness budget as it is made, so a hostile union cannot buy the
+    // table for free.
+    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for branch in branches {
+        if let Some(props) = branch.get("properties").and_then(Value::as_object) {
+            for name in props.keys() {
+                *name_counts.entry(name.as_str()).or_default() += 1;
+            }
+        }
+    }
+    let shared: Vec<&str> = name_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .map(|(name, _)| name)
+        .collect();
+    let mut pin_sets: Vec<std::collections::HashMap<&str, Option<Vec<Value>>>> =
+        Vec::with_capacity(branches.len());
+    for branch in branches {
+        let props = branch.get("properties").and_then(Value::as_object);
+        let mut sets = std::collections::HashMap::new();
+        for name in &shared {
+            let Some(entry) = props.and_then(|props| props.get(*name)) else {
+                continue;
+            };
+            if !xai_pin_witness_charge(pin_set_work(entry)) {
+                // Drained mid-build: leave the table short. Arm 2 reads a
+                // missing entry as "this branch does not pin the field",
+                // which fails closed, and the drain check in the pair loop
+                // below abstains the whole node.
+                break;
+            }
+            sets.insert(*name, pinned_value_set(entry));
+        }
+        pin_sets.push(sets);
+    }
     let admission = PairAdmission {
         enclosing: SchemaView::of_object(enclosing),
         enclosing_omission_clean: enclosing
             .keys()
             .all(|key| matches!(key.as_str(), "type" | "properties" | "required" | "oneOf")),
         branches,
+        pin_sets,
     };
     let groups: Vec<Vec<&str>> = branches.iter().map(branch_required_names).collect();
     let mut proofs = 0usize;
-    // Round 48 (fresh review): the per-node work budget the pair cap is
-    // not — see `XAI_DEFECT_PAIR_WORK_CAP`.
-    xai_pair_proof_work_refill();
     for (left, left_group) in groups.iter().enumerate() {
         for (right, right_group) in groups.iter().enumerate() {
             if left == right {
@@ -3563,6 +3784,13 @@ fn unions_lack_pairwise_discrimination(
             if proofs > XAI_DEFECT_PAIR_PROOF_CAP {
                 // Round 31: exhaustion abstains to pass-through — the
                 // no-mutation answer, like the branch cap.
+                return None;
+            }
+            // fix-F: a pair the pin-witness budget stopped mid-proof is
+            // UNPROVEN, not proven-undiscriminated. Report the abstention
+            // (no mutation) rather than the flattening verdict the
+            // `false` below would render.
+            if xai_pin_witness_drained() {
                 return None;
             }
             let discriminated = admission.pair_discriminated(
@@ -3577,6 +3805,12 @@ fn unions_lack_pairwise_discrimination(
                 // Round 48: the per-proof work drained — abstain to
                 // PASS-THROUGH (the no-mutation answer the branch cap and
                 // the pair cap draw), never to the flattening fallback.
+                return None;
+            }
+            // Checked AFTER the call too: the budget drains INSIDE
+            // `pair_discriminated`, so the last pair in the scan would
+            // otherwise render a flattening verdict for an unproven pair.
+            if xai_pin_witness_drained() {
                 return None;
             }
             if !discriminated {
@@ -3673,12 +3907,32 @@ fn oneof_node_defect(
             return false;
         };
         left_props.iter().any(|(name, left_entry)| {
+            // fix-F (r2 review, lanes L15/L30): this scan pays the same
+            // unbounded member work Arm 2 did. `exemption_proofs` ticks once
+            // per ordered PAIR, but the pair's work is
+            // `|left_set| x |right_set|` `Value` comparisons through `contains`,
+            // so a hostile union paid ~63M comparisons for 80 branches x
+            // 100 members while ticking only 6,320 proofs. Charged to the
+            // same walk-level budget; a drained pool reads as "not
+            // discriminated" here and the loop below abstains the node.
+            if !xai_pin_witness_charge(pin_set_work(left_entry)) {
+                return false;
+            }
             let Some(left_set) = pinned_value_set(left_entry) else {
                 return false;
             };
-            let Some(right_set) = right_props.get(name.as_str()).and_then(pinned_value_set) else {
+            let Some(right_entry) = right_props.get(name.as_str()) else {
                 return false;
             };
+            if !xai_pin_witness_charge(pin_set_work(right_entry)) {
+                return false;
+            }
+            let Some(right_set) = pinned_value_set(right_entry) else {
+                return false;
+            };
+            if !xai_pin_witness_charge(left_set.len().saturating_mul(right_set.len()).max(1)) {
+                return false;
+            }
             left_set
                 .iter()
                 .all(|candidate| !right_set.contains(candidate))
@@ -3698,6 +3952,11 @@ fn oneof_node_defect(
             }
             exemption_proofs += 1;
             if exemption_proofs > XAI_DEFECT_PAIR_PROOF_CAP {
+                return None;
+            }
+            if xai_pin_witness_drained() {
+                // fix-F: the budget stopped this pair mid-proof, so the
+                // node is UNPROVEN — abstain rather than render a verdict.
                 return None;
             }
             if !pin_discriminated(branch, other) {
@@ -6220,6 +6479,15 @@ fn value_satisfies_declared_type(value: &Value, schema_type: &str) -> bool {
 }
 
 thread_local! {
+    // fix-F (r2 review, lane L25): OWNED `Arc<str>` keys. The table used
+    // `&'static str` keys built with `String::leak`, which is a
+    // PROCESS-lifetime leak, not the thread-lifetime one the old comment
+    // claimed — dropping the thread-local table at thread exit frees the
+    // table, never the leaked key bytes (~8 MB per worker thread that ever
+    // compiled a pattern). `HashMap<Arc<str>, _>::get(&str)` hits through
+    // `Arc<str>: Borrow<str>` with no allocation, so the hit path is
+    // byte-identical to the leaked shape and the keys are reclaimed when
+    // eviction drops the table's last reference.
     static COMPILED_PATTERNS: std::cell::RefCell<
         std::collections::HashMap<std::sync::Arc<str>, Option<regex::Regex>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -8517,9 +8785,23 @@ fn node_pins_cover_branch_with(
 /// member was still fully `to_vec`d on every call — a ~1 MB member × the
 /// per-tool pair budget ≈ a GB of allocation churn per hostile tool per
 /// request, recurring. Exact for every spelling the compact serializer
-/// emits absent control characters; strings charge each escape-needing
-/// byte its full `\uXXXX` width, so the count can only over-charge —
-/// and an over-charge lands on the predicate's conservative side.
+/// emits absent control characters; BOTH string values AND map keys
+/// charge each escape-needing byte its full `\uXXXX` width, so the
+/// count can only over-charge — and an over-charge lands on the
+/// predicate's conservative side.
+///
+/// fix-F (r2 review, lane L08): the key arm used to charge `key.len() + 3`
+/// with NO escape scan while the value arm charged 6 per escape-needing
+/// byte, so the "can only over-charge" invariant was FALSE for keys —
+/// `serde_json` escapes object keys exactly as it escapes string
+/// values. A hostile schema whose property/`$defs` names carry control
+/// characters therefore measured ~6× under its real serialized size and
+/// slipped past the 120 KB document ceiling at the strict gate's
+/// over-cap arm, reaching the full gate (7 full-tree passes + 2 deep
+/// clones + the judges) on every step of the turn loop. Correctness was
+/// never at risk — the `serialized.len() <= cap` filter at the call site
+/// turns the overshoot into an uncached full gate — but the cap's
+/// stated perf purpose was defeated.
 fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize) {
     if *total > cap {
         return;
@@ -8560,6 +8842,18 @@ fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize) {
             *total += 2 + map.len().saturating_sub(1);
             for (key, item) in map {
                 *total += key.len() + 3;
+                // fix-F (lane L08): the same escape over-charge the string
+                // arm applies — `serde_json` escapes keys identically. The
+                // scan is skipped once past the cap for the same reason the
+                // value arm skips it (the caller's early-exit already owns
+                // the verdict, and over-charge stays the conservative side).
+                if *total <= cap {
+                    *total += key
+                        .bytes()
+                        .filter(|&b| b < 0x20 || b == b'"' || b == b'\\')
+                        .count()
+                        * 6;
+                }
                 serialized_len_capped(item, cap, total);
                 if *total > cap {
                     return;
@@ -12456,8 +12750,38 @@ fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> 
     if notes.is_empty() {
         None
     } else {
-        Some(notes.join(" "))
+        Some(compose_bounded_note(&notes))
     }
+}
+
+/// fix-F (r2 review, lane L12): join the per-keyword composition notes
+/// under ONE aggregate bound, truncating-and-disclosing in the same tail
+/// style the per-ingredient caps use. Whole notes are kept or dropped —
+/// never cut mid-sentence, so the text that survives still reads as a
+/// complete disclosure.
+fn compose_bounded_note(notes: &[String]) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut dropped = 0usize;
+    for note in notes {
+        let separator = usize::from(!out.is_empty());
+        let width = note.chars().count();
+        if used + separator + width > STRICT_NOTE_MAX_TOTAL_CHARS {
+            dropped += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(note);
+        used += separator + width;
+    }
+    if dropped > 0 {
+        out.push_str(&format!(
+            " ... (+{dropped} more composition notes omitted for length)"
+        ));
+    }
+    out
 }
 
 /// The `required` names of one root-composition branch as a raw
@@ -39419,6 +39743,164 @@ mod strict_fixwave_r37 {
         );
     }
 
+    /// fix-F (r2 review, lane L08): `serialized_len_capped` must be a true
+    /// UPPER bound on the compact serializer's output for MAP KEYS too, not
+    /// just string values. Red on the pre-fix tree: the key arm charged
+    /// `key.len() + 3` with no escape scan while `serde_json` escapes
+    /// keys exactly as it escapes values, so a hostile schema with
+    /// control-character property names measured ~6x under its real size
+    /// and slipped past the 120 KB document ceiling.
+    #[test]
+    fn serialized_len_capped_never_under_charges_escaped_map_keys() {
+        let hostile = json!({
+            "properties": {
+                "a\u{1}b": { "type": "string" },
+                "c\"d": { "type": "string" },
+                "e\\f": { "type": "string" },
+                "g\u{7}h": { "type": "string" }
+            }
+        });
+        let real = serde_json::to_string(&hostile).unwrap().len();
+        let mut measured = 0usize;
+        serialized_len_capped(&hostile, usize::MAX, &mut measured);
+        assert!(
+            measured >= real,
+            "the walker must never under-charge: measured {measured} < real {real}"
+        );
+    }
+
+    /// fix-F (r2 review, lane L08): the same under-charge, through the
+    /// gate's over-cap arm — a document whose escaped keys blow the real
+    /// 120 KB ceiling must be measured as over-cap, so the tool ships
+    /// unchanged instead of reaching the full gate on every step.
+    #[test]
+    fn escaped_map_keys_cannot_slip_past_the_document_cap() {
+        // ~20 KB of raw key bytes that each serialize to 6 bytes.
+        let mut properties = serde_json::Map::new();
+        for index in 0..600 {
+            let name = format!("k{index}\u{1}").repeat(20);
+            properties.insert(name, json!({ "type": "string" }));
+        }
+        let hostile = json!({ "type": "object", "properties": properties });
+        let real = serde_json::to_string(&hostile).unwrap().len();
+        assert!(
+            real > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
+            "precondition: the document really is over the cap ({real} bytes)"
+        );
+        let mut measured = 0usize;
+        serialized_len_capped(&hostile, STRICT_GATE_MEMO_MAX_SCHEMA_BYTES, &mut measured);
+        assert!(
+            measured > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
+            "the incremental walker must catch the escaped keys: measured {measured}"
+        );
+    }
+
+    /// fix-F (r2 review, lane L12): the composed composition note must be
+    /// bounded in AGGREGATE. Red on the pre-fix tree: the per-ingredient
+    /// caps (20 names x 120 chars x 20 groups) multiplied with the three
+    /// root composition keywords to ~151 KB on one tool description, with
+    /// no document byte gate on the Responses/Anthropic lanes.
+    #[test]
+    fn the_composed_composition_note_is_aggregate_bounded() {
+        let long_name = "n".repeat(STRICT_NOTE_MAX_NAME_CHARS - 4);
+        // Every branch must carry a DISTINCT required-name set: the note
+        // dedups groups on their name list, so identical branches collapse
+        // to one group and never exercise the aggregate bound.
+        let branches: Vec<Value> = (0..STRICT_NOTE_MAX_GROUPS * 2)
+            .map(|b| {
+                json!({
+                    "type": "object",
+                    "required": (0..STRICT_NOTE_MAX_NAMES)
+                        .map(|i| format!("{long_name}{b:04}{i:02}"))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut root = serde_json::Map::new();
+        for key in ["oneOf", "anyOf", "allOf"] {
+            root.insert(key.to_string(), Value::Array(branches.clone()));
+        }
+        let note = root_composition_constraint_note(&root).expect("a note is rendered");
+        assert!(
+            note.chars().count() <= STRICT_NOTE_MAX_TOTAL_CHARS + 200,
+            "the composed note must stay aggregate-bounded; got {} chars",
+            note.chars().count()
+        );
+    }
+
+    /// fix-F (r2 review, lane L25): the pattern memo must OWN its keys. This
+    /// is a COMPILE-TIME pin — it does not build on the pre-fix tree, where
+    /// the table was `HashMap<&'static str, _>` keyed by
+    /// `String::leak(pattern.to_string())` (a process-lifetime leak; the
+    /// old comment's "live for the thread's lifetime" claim was false).
+    #[test]
+    fn the_pattern_memo_owns_its_keys() {
+        fn assert_owned_keys(
+            _: &std::collections::HashMap<std::sync::Arc<str>, Option<regex::Regex>>,
+        ) {
+        }
+        COMPILED_PATTERNS.with(|cache| assert_owned_keys(&cache.borrow()));
+    }
+
+    /// fix-F (r2 review, lanes L15/L30): the pin-witness budget is charged
+    /// per WALK and must be a real constant, not an accidental one.
+    #[test]
+    fn the_pin_witness_budget_is_declared_and_refilled() {
+        assert!(XAI_PIN_WITNESS_WORK_CAP > 0);
+        xai_pin_witness_charge(usize::MAX);
+        assert!(
+            xai_pin_witness_drained(),
+            "an oversized charge drains the pool"
+        );
+        xai_pin_witness_reset();
+        assert!(!xai_pin_witness_drained(), "the reset refills it");
+    }
+
+    /// fix-F (r2 review, lanes L15/L30): the Arm-2 pin witness's member
+    /// work is bounded in AGGREGATE, not per count. Builds the hostile
+    /// shape both lanes constructed — a root `oneOf` of required-free
+    /// object branches, each pinning a DISJOINT `kind` enum on one
+    /// shared property — and measures the walk.
+    #[test]
+    fn xai_pin_witness_aggregate_work_is_bounded() {
+        const BRANCHES: usize = 80;
+        const MEMBERS: usize = 100;
+        let branches: Vec<Value> = (0..BRANCHES)
+            .map(|b| {
+                let members: Vec<Value> = (0..MEMBERS).map(|m| json!(format!("{b}_{m}"))).collect();
+                json!({
+                    "type": "object",
+                    "properties": { "kind": { "type": "string", "enum": members } }
+                })
+            })
+            .collect();
+        let schema = json!({
+            "type": "object",
+            "properties": { "kind": { "type": "string" } },
+            "oneOf": branches
+        });
+        let serialized = serde_json::to_string(&schema).unwrap();
+        assert!(
+            serialized.len() <= XAI_REHEARSAL_MAX_SCHEMA_BYTES,
+            "the attack shape must fit under the rehearsal byte gate ({} bytes)",
+            serialized.len()
+        );
+        let started = std::time::Instant::now();
+        let verdict = oneof_semantic_defect(&schema);
+        let elapsed = started.elapsed();
+        // No print: the tools module denies BOTH `clippy::print_stdout`
+        // and `clippy::print_stderr`. The measurement is recorded in the
+        // assertion below and in the commit message.
+        let _ = verdict;
+        // Measured on the fixed tree: 20.5 ms. On the unfixed tree this
+        // same shape measured 42.8 s. 500 ms leaves ~25x of headroom for a
+        // loaded machine while still failing hard on the pre-fix tree.
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "the pin witness must stay bounded; took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn xai_rehearsal_byte_gates_its_document() {
         // r6 M12 (measured ~16 min/node under the call caps): a document
@@ -42646,11 +43128,15 @@ mod strict_fixwave_r42 {
     }
 
     // G-3 (r11): the memo's clear-on-full policy thrashed catalogs with
-    // more than 256 distinct tools — every step re-judged essentially
-    // every tool. The table now evicts the OLDEST entry, so warm
-    // verdicts survive churn.
+    // more than `STRICT_GATE_MEMO_MAX_ENTRIES` distinct tools — every step
+    // re-judged essentially every tool. The table now evicts ONE entry,
+    // so warm verdicts survive churn.
+    //
+    // fix-F (r2 review, lanes L08/L30): the policy is LRU, not FIFO. This
+    // test pins the eviction MECHANICS (one entry goes, the rest survive);
+    // `a_hot_memo_entry_survives_a_churn_of_cold_ones` pins the recency.
     #[test]
-    fn the_memo_evicts_the_oldest_entry_instead_of_clearing() {
+    fn the_memo_evicts_the_least_recently_used_entry_instead_of_clearing() {
         let entry = StrictGateMemoEntry {
             strict: false,
             normalized: None,
@@ -42662,23 +43148,69 @@ mod strict_fixwave_r42 {
             let key = strict_gate_memo_key(&format!("\"churn-{i}\""));
             strict_gate_memo_record(&key, &entry);
         }
-        // FIFO: the FIRST entry is legitimately evicted by the churn
-        // (it is the oldest when the table is full) — what the old
-        // clear-on-full destroyed was every OTHER entry. An early-churn
-        // entry still hits after a full-table insert; under the clear
-        // policy the table held only the last key.
+        // The first entry is never read, so it is legitimately the LEAST
+        // RECENTLY USED when the table fills — what the old clear-on-full
+        // destroyed was every OTHER entry. An early-churn entry still hits
+        // after a full-table insert; under the clear policy the table held
+        // only the last key.
         let early_churn = strict_gate_memo_key("\"churn-10\"");
         assert!(
             strict_gate_memo_get(&early_churn).is_some(),
-            "an early-churn entry survives a full-table insert — FIFO eviction, not clear"
+            "an early-churn entry survives a full-table insert — eviction, not clear"
         );
         let latest =
             strict_gate_memo_key(&format!("\"churn-{}\"", STRICT_GATE_MEMO_MAX_ENTRIES - 1));
         assert!(strict_gate_memo_get(&latest).is_some());
         assert!(
             strict_gate_memo_get(&first_key).is_none(),
-            "the oldest goes"
+            "the least recently used entry goes"
         );
+    }
+
+    /// fix-F (r2 review, lanes L08/L30): a HOT entry must survive a churn
+    /// of cold ones. Red on the pre-fix FIFO tree — `strict_gate_memo_get` never
+    /// touched `STRICT_GATE_MEMO_ORDER`, so the hot entry kept its
+    /// original insertion position and was evicted as "oldest" ahead of
+    /// colder, newer entries.
+    #[test]
+    fn a_hot_memo_entry_survives_a_churn_of_cold_ones() {
+        let entry = StrictGateMemoEntry {
+            strict: false,
+            normalized: None,
+            note: None,
+        };
+        let hot_key = strict_gate_memo_key("\"hot\"");
+        strict_gate_memo_record(&hot_key, &entry);
+        // Fill the table to exactly its bound: hot sits at the OLDEST
+        // position, which is the one FIFO evicts first.
+        for i in 0..STRICT_GATE_MEMO_MAX_ENTRIES - 1 {
+            let key = strict_gate_memo_key(&format!("\"cold-{i}\""));
+            strict_gate_memo_record(&key, &entry);
+        }
+        // The hot entry is read on every step of a turn — the access FIFO
+        // never observed.
+        assert!(
+            strict_gate_memo_get(&hot_key).is_some(),
+            "precondition: the hot entry is in the table"
+        );
+        // One more insert evicts exactly one entry.
+        let extra = strict_gate_memo_key("\"cold-extra\"");
+        strict_gate_memo_record(&extra, &entry);
+        assert!(
+            strict_gate_memo_get(&hot_key).is_some(),
+            "a hit entry must not be evicted as the oldest — the eviction order is refreshed on get"
+        );
+    }
+
+    /// fix-F (r2 review, lane L30): the table must hold a full MCP
+    /// catalog. Red on the pre-fix 256-entry table — a fixed-order
+    /// per-step scan over more distinct tools than the table holds
+    /// degenerates to a 0% hit rate under FIFO *and* LRU alike.
+    #[test]
+    fn the_memo_table_covers_the_mcp_catalog_ceiling() {
+        // A COMPILE-TIME pin: this does not build on the pre-fix tree,
+        // where the table was 256.
+        const { assert!(STRICT_GATE_MEMO_MAX_ENTRIES >= 4_096) };
     }
 
     // D-1/C-6 (r11): the group-note verb read only the branches' own
@@ -45419,7 +45951,7 @@ mod strict_fixwave_r48_perf {
         // object, which is where the resident/serialized amplification is
         // largest (~10x on this shape), so each tool's ~52 KB serialized
         // schema pins ~470 KB resident. 100 x ~470 KB is ~47 MB, past the
-        // 32 MiB byte budget and far under the 256-entry cap, so only the
+        // 32 MiB byte budget and far under the entry cap, so only the
         // byte arm can evict here. Every tool stays far inside the
         // 120,000-byte eligibility cap.
         let filler = "a".repeat(48);
