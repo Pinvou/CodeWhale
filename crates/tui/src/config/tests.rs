@@ -227,6 +227,65 @@ fn sandbox_denied_read_paths_validate_wiring_and_representable_lists() {
         .expect("representable deny roots and exempt entries must validate");
 }
 
+// The exempt validator is gated on the built-in defaults switch (review
+// 6291923072): the runtime consumes the exempt list only to subtract from
+// the built-in defaults, so with `sandbox_read_denylist_defaults = false`
+// the list is inert in the selected profile — a profile can disable the
+// defaults and inherit a base exemption list it never applies. Rejecting
+// such an inactive entry would refuse to load an existing configuration
+// after an upgrade even though the exemption had no effect. Active lists
+// keep the loud error; the Windows-only reachability mirrors the deny-root
+// pin above (the device-namespace spelling stays verbatim-absolute only
+// where the platform sees it as absolute), so both behavioral arms are
+// Windows-gated and the gate itself is pinned platform-neutral by the
+// source assertion, which fails against the old unconditional call.
+#[test]
+fn inactive_exempt_list_skips_validation_and_stays_loadable() {
+    let unsupported = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret";
+    let inactive = Config {
+        sandbox_read_denylist_defaults: Some(false),
+        sandbox_read_denylist_exempt: vec![std::path::PathBuf::from(unsupported)],
+        ..Config::default()
+    };
+    inactive
+        .validate()
+        .expect("an inert exempt list must not block configuration load");
+    #[cfg(windows)]
+    {
+        let active = Config {
+            sandbox_read_denylist_exempt: vec![std::path::PathBuf::from(unsupported)],
+            ..Config::default()
+        };
+        let error = active
+            .validate()
+            .expect_err("an active unrepresentable exempt entry must still fail validate")
+            .to_string();
+        assert!(
+            error.contains("sandbox_read_denylist_exempt"),
+            "the error must name the field: {error}"
+        );
+        assert!(
+            error.contains("Volume{12345678"),
+            "the value must be named: {error}"
+        );
+    }
+    // Platform-neutral gate pin (executes on the Linux CI where the
+    // behavioral arms above cannot reach rejection): the validator call must
+    // sit behind the defaults switch, not run unconditionally. Whitespace
+    // collapsed like the wiring needles above so a rustfmt reflow cannot
+    // break the pin while the gate and its conjuncts stay adjacent.
+    let src = include_str!("../config.rs")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        src.contains(
+            "if self.sandbox_read_denylist_defaults.unwrap_or(true) && !self.sandbox_read_denylist_exempt.is_empty() {"
+        ),
+        "the exempt validator must be gated on the built-in defaults switch"
+    );
+}
+
 #[test]
 fn retired_antigravity_is_not_selectable_but_has_an_actionable_tombstone() {
     for identity in ["antigravity", "agy"] {

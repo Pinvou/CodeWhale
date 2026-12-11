@@ -5330,12 +5330,20 @@ impl Config {
                 anyhow::anyhow!("Invalid sandbox_denied_read_paths entry: {reason}")
             })?;
         }
-        // Same posture for the exempt list: an entry the comparison cannot
-        // represent silently fails to subtract its rule, so a user exemption
-        // could quietly do nothing while every read it meant to allow stays
-        // denied. The exempt list is the operator's input and gets the same
-        // loud configuration error, validating exactly what `build` installs.
-        if !self.sandbox_read_denylist_exempt.is_empty() {
+        // Same posture for the exempt list — but only while the list is
+        // active. The runtime consumes the exempt list exclusively inside the
+        // built-in-defaults branch of `ReadDenyList::build`, so with
+        // `sandbox_read_denylist_defaults = false` an entry has no effect in
+        // the selected profile: a profile can disable the defaults and
+        // inherit an exemption list it never applies (review 6291923072), and
+        // rejecting such an inactive, unsupported entry here would refuse to
+        // load an existing configuration after an upgrade. The loud error
+        // stays for lists that can actually bite. The deny-root validation
+        // above is deliberately unconditional — `build` appends those roots
+        // regardless of the switch.
+        if self.sandbox_read_denylist_defaults.unwrap_or(true)
+            && !self.sandbox_read_denylist_exempt.is_empty()
+        {
             crate::sandbox::read_guard::validate_configured_denylist_exempt(
                 &self.sandbox_read_denylist_exempt,
             )
