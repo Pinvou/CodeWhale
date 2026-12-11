@@ -9,13 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The doctor's strict-mode verdict retires the `official_route` value: the
-  strict route gate admits only Chat Completions wires, so the verdict's
-  Anthropic-Messages arm was unreachable and carried a claim (per-tool
-  `strict` forwarding on the Messages wire) the gate categorically refuses.
-  A DeepSeek-Anthropic route now answers `route_not_eligible` like every
-  other gate-refused family route; code keying on the literal
-  `official_route` value must switch.
+- The doctor's strict-mode verdict now answers from the run's launch
+  surface (the shared launch-chain derivation), so the verdict describes
+  the route a fresh session actually serves; its verdict facts are the
+  wire contract itself: `ready` on the canonical `/beta` endpoint, the
+  strip disclosure on the canonical non-beta endpoints, and the flag
+  shipped as set on every other endpoint.
 - `codewhale doctor --recovery-json` restores the `legacy_receipt` field
   on the located shape: the locator names both receipt files the repair
   workflow can target (the selected route's account receipt, and the
@@ -57,9 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself (the human scope line and a new `route_scope_boundary` JSON key
   name the two channels a real launch layers on top of what the doctor
   reads: a selected Fleet's operator route and project config overlays).
-- The strict-doctor Anthropic Messages verdict discloses the fail-closed
-  outcome the chat verdicts already disclose: per-tool schemas that
-  cannot conform ship unchanged and non-strict.
 - Docs: the CONFIGURATION.md `wire` row no longer claims MiniMax and
   Model Studio tables are key-inert for dispatch and diagnostics (the
   client-side pin states the opposite — Fixed-family dispatch honors the
@@ -71,16 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends it); CACHE.md
   labels the strict-shaping budgets per tool (they stopped being
   per-request in round 28/29).
-- Doctor and docs prose trued to the wire per refused base-URL class
-  (round 34): the refused-spellings verdict and the URL gate's comment no
-  longer claim surrounding whitespace is stripped by URL normalization
-  or that only in-host whitespace fails to parse — leading whitespace
-  fails the client's own `https://` prefix check before any request is
-  built, trailing whitespace becomes interior once the path is appended,
-  and a tab or newline inside the host is silently removed by the URL
-  parser (that request still dials the official host); the `wire` row's
-  DeepSeek tail names the real gate (the canonical official URL set's
-  custom-endpoint rule, not the strict route gate); the unresolved-route
+- Docs prose trued to the wire: the `wire` row's
+  DeepSeek tail names the real endpoint rule (the canonical official URL
+  set's custom-endpoint rule); the unresolved-route
   pointer names `route_error` as the unresolved-route marker instead of
   promising the resolver's reason; CACHE.md scopes the declared-reason
   guarantee to deliberate changes (undeclared byte differences log

@@ -38,23 +38,19 @@ base_url = "https://api.deepseek.com/beta"
 # Authorization and Content-Type are managed by the client and cannot be overridden here.
 # http_headers = { "X-Model-Provider-Id" = "your-model-provider" }
 
-# DeepSeek beta strict tool schema mode (default: false). Only effective on
-# provider-typed deepseek / deepseek-cn canonical /beta Chat Completions
-# routes on api.deepseek.com or the legacy api.deepseeki.com alias (a
-# configured `path_suffix` re-routing the request off the beta path takes
-# the route out of scope); there it
-# sets `tool_choice: "required"`, omitted on thinking-enabled DeepSeek chat
-# requests where the wire rejects the forced combination, while on routes
-# whose model resolves to the Responses endpoint the strict pipeline does
-# not act at all (that wire itself hardcodes `strict: false` per tool and
-# `tool_choice: "auto"`); and it reshapes tool schemas to the
-# strict contract (optional parameters are removed and reported in the
-# tool description; tools that lose per-action parameters keep working with a
-# note naming what stopped — `todo_write` statuses and the Registry launcher's
-# launch arguments without defaults among them). Strict mode is
-# all-or-nothing per request: if any active tool's schema cannot be
-# represented faithfully, the whole request keeps every authored schema and
-# ships non-strict. Three
+# Strict tool schema mode (default: false). When enabled, every tool-bearing
+# request sets `tool_choice: "required"` (omitted on thinking-enabled DeepSeek
+# chat requests where the wire rejects the forced combination) and reshapes
+# tool schemas to the strict contract (optional parameters are removed and
+# reported in the tool description; a tool that cannot ship the contract is
+# directive-relaxed — it keeps its authored schema and ships `strict: false`
+# — and a tool that loses per-action parameters keeps working with a note
+# naming what stopped — `todo_write` statuses and the Registry launcher's
+# launch arguments without defaults among them). One wire-level exception: on
+# the canonical non-beta DeepSeek endpoints (api.deepseek.com,
+# api.deepseek.com/v1) the chat wire strips the per-tool flag; the canonical
+# /beta endpoint (the default below) keeps it, and every other host ships
+# the flag as set. Three
 # schema fixes apply on every route, strict on or off: the shared sanitizer
 # never rewrites literal values (enum members, const, default, examples); a
 # colliding single-element anyOf/oneOf/allOf — and a nullable union whose

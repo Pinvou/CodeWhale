@@ -8058,26 +8058,6 @@ fn doctor_api_target_for_surface(
     }
 }
 
-/// The `ready` verdict's disclosure tail: the thinking suppression applies
-/// to the parent's `required` and to the child sub-agents' `auto` alike, and
-/// per-tool schemas that cannot conform ship unchanged and non-strict. One
-/// const so a wording fix is single-point and the `contains()` pins stay
-/// single-sourced (round 30). The opening parenthetical mirrors
-/// [`CHAT_THINKING_OMISSION_PARENTHETICAL`] verbatim; const concat cannot
-/// compose them, so the pins guard the pair.
-const FAMILY_CHAT_VERDICT_TAIL: &str = "(omitted on thinking-enabled requests, \
-     where the chat dialect suppresses it); per-tool schemas that cannot conform \
-     ship unchanged and non-strict; child sub-agents request `tool_choice: auto` \
-     (the chat dialect omits it on thinking-enabled requests, the same \
-     suppression the parent's `required` faces)";
-
-/// The thinking-suppression parenthetical the family-chat verdicts embed at
-/// the head of [`FAMILY_CHAT_VERDICT_TAIL`] and the `custom_endpoint` arm's
-/// chat-shaped clause appends standalone — one spelling so the wording fix
-/// is single-point there too (round 31).
-const CHAT_THINKING_OMISSION_PARENTHETICAL: &str = "(omitted on thinking-enabled \
-     requests, where the chat dialect suppresses it)";
-
 /// The launch-fidelity boundary the doctor's route scope discloses beside
 /// its prediction (round 32): the doctor loads structural config only, and
 /// a selected Fleet's operator route and a project config overlay — the
@@ -8120,7 +8100,7 @@ fn doctor_strict_tool_mode_status_for(
         };
     }
 
-    let target = doctor_api_target(config);
+    let target = doctor_api_target_for_surface(config, &surface.identity, &surface.model);
     match known_deepseek_base_url_kind(&target.base_url) {
         Some(DeepSeekBaseUrlKind::Beta) => DoctorStrictToolModeStatus {
             enabled: true,
@@ -15073,20 +15053,6 @@ mod doctor_endpoint_tests {
         // binary, so a surface dropping the interpolation fails there.
     }
 
-    #[test]
-    fn family_chat_verdict_tail_opens_with_the_thinking_omission_parenthetical() {
-        // Round 33: the tail const's doc says the opening parenthetical
-        // mirrors [`CHAT_THINKING_OMISSION_PARENTHETICAL`] verbatim and
-        // that "the pins guard the pair" — no pin asserted the prefix
-        // relationship, so rewording one const while keeping its verdict
-        // substrings would silently diverge the pair. This is that pin.
-        assert!(
-            FAMILY_CHAT_VERDICT_TAIL.starts_with(CHAT_THINKING_OMISSION_PARENTHETICAL),
-            "the family-chat tail must mirror the thinking-omission \
-             parenthetical verbatim:\n  tail:     {FAMILY_CHAT_VERDICT_TAIL}\n  \
-             head: {CHAT_THINKING_OMISSION_PARENTHETICAL}"
-        );
-    }
 
     #[test]
     fn strict_tool_mode_doctor_reports_disabled_by_default() {
@@ -15131,15 +15097,6 @@ mod doctor_endpoint_tests {
         assert_eq!(status.status, "ready");
         assert!(status.function_strict_sent);
         assert!(status.message.contains("beta endpoint"));
-        // The arm is family-chat by construction, so the thinking-enabled
-        // `tool_choice` omission is unconditional here — the message must
-        // carry the same disclosure the sibling `fallback_non_beta` /
-        // `custom_endpoint` arms carry.
-        assert!(
-            status
-                .message
-                .contains("omitted on thinking-enabled requests")
-        );
         assert!(status.recommended_base_url.is_none());
     }
 
@@ -21429,10 +21386,13 @@ mod strict_doctor_fixwave_r22 {
         let status = doctor_strict_tool_mode_status(config);
         assert_eq!(
             status.status, "custom_endpoint",
-            "the DS4-local launch route is out of scope on its host, not a provider mismatch: {}",
+            "the verdict keys on the DS4-local launch route, not a provider mismatch: {}",
             status.message
         );
-        assert!(!status.function_strict_sent);
+        // The raw-flag contract applies on any route: nothing strips the
+        // flag on a custom endpoint, so the launch-scoped verdict reports
+        // it as sent.
+        assert!(status.function_strict_sent);
     }
 
     #[test]
@@ -21706,13 +21666,6 @@ mod strict_doctor_fixwave_r22 {
             "the wire key is inert end to end for a ModelAware kind"
         );
         assert!(
-            status.message.contains("omitted on"),
-            "the chat dialect suppresses tool_choice on thinking-enabled \
-             requests — the parenthetical the round-22 pin rejected for a \
-             dialect no live client spoke: {}",
-            status.message
-        );
-        assert!(
             !status.message.contains("Anthropic wire forwards"),
             "no Messages-dialect claim: the resolver honors the override \
              for Custom tables only: {}",
@@ -21895,8 +21848,9 @@ mod strict_doctor_fixwave_r22 {
         // Round 23: the route report's wire line reports the dialect
         // dispatch resolves (the Custom table's Responses override), not
         // the static metadata policy's chat default.
-        let (_tmp, config, _home, _env_lock) = responses_repoint_fixture();
-        let report = doctor_route_report(&config);
+        let fixture = responses_repoint_fixture();
+        let config = &fixture.config;
+        let report = doctor_route_report(config);
         assert_eq!(
             report["wire_protocol"], "responses",
             "the served route speaks the ds4 table's wire override: {}",

@@ -744,13 +744,9 @@ instead of failing startup.
 strict_tool_mode = true
 ```
 
-Off by default. When enabled, requests routed to a **canonical DeepSeek beta
-Chat Completions route** (provider-typed `deepseek` or legacy `deepseek-cn` on
-`https://api.deepseek.com/beta` or the legacy `api.deepseeki.com/beta` alias,
-and no configured `path_suffix` re-routing the request off the beta path —
-that takes the route out of scope)
-also set `tool_choice: "required"` and reshape every active tool schema to DeepSeek's
-strict contract: optional parameters are removed from the schema (each
+Off by default. When enabled, every tool-bearing request sets
+`tool_choice: "required"` (on routes that accept a forced choice) and reshapes
+every active tool schema to DeepSeek's strict contract: optional parameters are removed from the schema (each
 removal is reported in the tool description — up to 20 names individually,
 the remainder counted), every object node has its declared properties
 forced `required` and `additionalProperties` forced `false` (an
@@ -794,48 +790,47 @@ forced choices beside thinking; and on the DeepSeek Anthropic-Messages
 dialect the whole `tool_choice` key is omitted whenever thinking is on the
 wire, for every value (the drop is logged at the request site) — non-DeepSeek
 traffic on that wire keeps `tool_choice`. On routes whose model resolves to
-the Responses endpoint the strict pipeline does not act at all (the gate
-reads the resolved wire), and the wire itself hardcodes `strict: false` per
-tool and sends `tool_choice: "auto"` (the doctor's `responses_dialect`
-verdict reports this). `required` applies to every other request on the
-route — including a request whose catalog failed the all-or-nothing verdict
-below, where the route gate still holds. URL spellings the URL standard would normalize —
-a trailing-dot host, percent-escaped host bytes, and the Unicode dot
-separators (a confusable-script IDN homoglyph host is NOT normalized — it
-dials the homoglyph), an explicit `:443` — and spellings the gate refuses
-outright — whitespace around or inside the URL, query or fragment strings,
-and any non-https scheme — degrade out of scope (the doctor's
-`custom_endpoint` verdict names the whitespace and query/fragment classes
-and separates the refused spellings by wire fate: which ones still dial
-the official endpoint, which never build a request (leading whitespace),
-and which fail URL parsing (a space in the host); the scheme refusal
-behaves the same without being named there):
-point the setting at the canonical spelling to get the reshaping.
+the Responses endpoint the reshaping still runs, but that wire itself
+hardcodes `strict: false` per tool and sends `tool_choice: "auto"`, so no
+strict enforcement reaches the endpoint. `required` applies to every other
+request on the route — including a request whose catalog carries
+directive-relaxed refusals (below), where the flag setting still holds. One
+route class carries a wire-level exception: on the canonical **non-beta**
+DeepSeek chat endpoints (`https://api.deepseek.com`,
+`https://api.deepseek.com/v1`) the chat wire strips the per-tool
+`function.strict` flag (those endpoints do not document strict mode), so the
+flag itself ships on the canonical `/beta` endpoints and on every other
+host; reshaping and `tool_choice` are unaffected there. URL spellings the
+URL standard would normalize — a trailing-dot host, percent-escaped host
+bytes, the Unicode dot separators, an explicit `:443` — and malformed
+spellings (whitespace, query or fragment strings) are transport details,
+not scope: the flag follows the setting regardless of which spelling dials
+which host.
 
-Strict mode is all-or-nothing per request. If any active tool cannot ship
-the strict contract — root alternatives, required nullables, tools whose
-runtime demands schema-optional parameters (`update_goal`, `send_later`,
-`agent`, `agents/message`, `agents/followup`, `Web`), or a schema carrying
-any keyword above that fails closed — the whole request ships the pristine,
-un-reshaped schemas with no `strict` flag on any tool (a realistic MCP
-catalog almost always contains at least one such tool, so the veto is the
-common case, not the rare one; every tool stays callable, on its authored
-schema, non-strict). `agent` (the model-facing sub-agent surface) carries
-its per-action requirements in a `dependentSchemas` table the strict
-contract cannot express: the strict gate fails the tool closed on the
-keyword itself (the strict path never strips it; the runtime-truth
-sentence describes what would break without that arm — under strict
-every targeted call would be rejected, with only `roster`, a scope-less
-`status`, and the vacuous `wait` answering), so a catalog containing
-`agent` ships non-strict wholesale. `agents/message` and
-`agents/followup` are model-hidden (never offered to the model), so their
-entries are defense-in-depth. `send_later`'s read-only `list` action would
-have stayed usable and is dropped with the tool — one honest omission
-priced over a half-usable strict entry. `tool_choice` follows the route
-gate, not the funnel outcome: it stays
-`required` on an in-scope route even when the all-or-nothing verdict ships
-no strict flags. The child sub-agent surface requests with `auto`
-regardless.
+The funnel grades per tool and mixed sets ship. A tool that cannot ship the
+strict contract — root alternatives, required nullables, a schema carrying
+any keyword above that fails closed, or a runtime that demands
+schema-optional parameters — is directive-relaxed: it ships `strict: false`
+with its authored schema and description verbatim, while the shapable tools
+in the same request carry `strict: true` with their reshaped schemas. No
+active tool ships silently unmarked. Six tools are refused by name on their
+keyword or runtime shape: `update_goal` and `send_later` (their runtimes
+demand schema-optional parameters), `agent`, `agents/message`,
+`agents/followup`, and `Web`. `agent` (the model-facing sub-agent surface)
+carries its per-action requirements in a `dependentSchemas` table the
+strict contract cannot express: the gate refuses the tool on the keyword
+itself (the strict path never strips it; the runtime-truth sentence
+describes what would break without that arm — under strict every targeted
+call would be rejected, with only `roster`, a scope-less `status`, and the
+vacuous `wait` answering), and it ships non-strict with its authored schema
+beside its strict catalog-mates. `agents/message` and `agents/followup`
+are model-hidden (never offered to the model), so their entries are
+defense-in-depth. `send_later`'s read-only `list` action would have stayed
+usable and is refused with the tool — one honest omission priced over a
+half-usable strict entry. `tool_choice` follows the flag, not the funnel
+outcome: it stays `required` on routes that accept a forced choice even
+when the catalog carries directive-relaxed refusals. The child sub-agent
+surface requests with `auto` regardless.
 
 Tools that stay strict but lose per-action parameters carry a note naming
 what stopped working. Eleven tools carry such a note:
@@ -857,10 +852,12 @@ automatic delivery), `retrieve_tool_result` keeps only the summary mode,
 loses region cropping and the detail preference. The sentence in each
 tool's note is authoritative for that tool.
 
-The setting is inert on every other route (third-party gateways, OpenAI
-wires, non-official hosts): their schemas ship essentially unchanged,
-because the reshaping follows DeepSeek's documents and would strip keywords
-other providers document. Three provider-agnostic schema fixes apply on
+The setting applies on every route (third-party gateways, OpenAI wires,
+non-official hosts included): the flag follows the setting, and the
+reshaping follows DeepSeek's documents — a schema keyword another provider
+documents (e.g. `minItems`/`maxItems` on OpenAI) is still stripped, which is
+why the refusals above ship `strict: false` instead of a narrowed contract
+under a strict flag. Three provider-agnostic schema fixes apply on
 every route (including strict-off ones) because the strict contract needs
 them: the shared schema sanitizer no longer corrupts literal values or
 keyword-named properties; a colliding single-element `anyOf`/`oneOf`/
@@ -873,30 +870,19 @@ rejects a missing `note` for append and revise; `retire` ignores the field
 but the schema now demands it — the over-require is deliberate, one
 honest schema over a per-action split the strict subset cannot express,
 and an all-optional schema
-would leave strict mode nothing to keep). `purge_context` builds its request outside the gated funnel and ships
-`strict: None` on every provider (its hardcoded ungated flag predates the
-gate and would have reached non-DeepSeek providers while its optional
-refinement parameters violate the strict subset on official routes).
-The `codewhale doctor` strict-mode verdict grades the current route:
-`disabled` (setting off), `ready` (an admitted route: provider-typed
-`deepseek` or `deepseek-cn` on the canonical `https://api.deepseek.com/beta`
-or `api.deepseeki.com/beta` endpoint, Chat Completions wire, no configured
-`path_suffix`, and a model that does not resolve to the Responses endpoint),
-`fallback_non_beta` (a DeepSeek or `deepseek-cn` provider on one of the
-canonical non-beta endpoints, where the chat wire strips the flag and no
-`tool_choice` is forced), `route_not_eligible` (a DeepSeek-family route the
-gate refuses for any other reason: the `deepseek-anthropic` Messages
-identity on any official-host URL, an official-host path outside both
-canonical lists, or a canonical-beta base URL re-pointed by a configured
-`path_suffix`), `responses_dialect` (an otherwise admitted route whose model
-resolves to the Responses endpoint — the gate reads the resolved wire, so no
-reshaping runs there), `provider_mismatch` (a recognized DeepSeek endpoint
-URL under a non-DeepSeek-family provider), or `custom_endpoint` (every
-other refused route: a foreign host, or a spelling the gate refuses —
-whitespace, query or fragment, percent escapes). The `official_route`
-verdict of earlier revisions no longer occurs: the gate admits only Chat
-Completions routes, so its Anthropic-Messages arm was unreachable and has
-been removed.
+would leave strict mode nothing to keep). `purge_context` builds its
+request outside the catalog funnel and carries `strict: Some(true)` on
+every provider (the census's per-tool schema honesty: its schema ships
+shaped like any other strict tool, and its optional refinement parameters
+are removal-contract material).
+The `codewhale doctor` strict-mode verdict grades the current route by its
+URL: `disabled` (setting off), `schema_relaxed` (`tool_schema_policy =
+"relaxed"` — `required` tool choice stays on, but no strict-schema
+preparation runs and engine `Tool.strict` is `Some(false)`), `ready` (the
+route's base URL is the canonical `https://api.deepseek.com/beta` endpoint,
+where the wire keeps the flag), `fallback_non_beta` (one of the canonical
+non-beta endpoints, where the chat wire strips the flag), or
+`custom_endpoint` (any other base URL, where the flag ships).
 
 ## Workshop output budgets
 
