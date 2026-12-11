@@ -1697,25 +1697,29 @@ mod tests {
         ArtifactRootGuard { prior }
     }
 
-    /// The real schema through the real pipeline: every parameter except
-    /// `ref` is optional, so the strict pass removes all of them and the
-    /// tool ships `strict: true` able only to summarize — six of seven
-    /// modes (`metadata`, `head`, `tail`, `lines`, `query`, and offset
-    /// `bytes`) become unreachable while the generic removal note tells
-    /// the model never to send exactly the parameters that select and
-    /// feed them. The per-tool contract is the
-    /// `STRICT_REMOVAL_CONTEXT_NOTES` entry (schema_sanitize.rs): this
-    /// pin keeps the schema shape and the note sentence honest, and the
-    /// census manifest pin (core/engine/tests.rs) keeps the entry
-    /// itself from being deleted.
+    /// The real schema through the real pipeline: the continuation guard
+    /// (schema_sanitize.rs, review 6256631068) detects that strict shaping
+    /// would remove `offset` — a `STRICT_CONTINUATION_PARAMETERS` leaf the
+    /// runtime needs for follow-up reads — and fails the tool closed. The
+    /// tool therefore ships non-strict with its full authored declaration:
+    /// every mode-selecting parameter stays reachable, no removal or
+    /// context note renders (the failure path never renders one, so the
+    /// former summary-only `STRICT_REMOVAL_CONTEXT_NOTES` entry is gone and
+    /// the census manifest no longer lists the tool — review 6292180260).
+    /// This pin keeps that fallback contract honest: deleting the guard, or
+    /// reintroducing a strict-shaped summary-only schema here, turns red.
     #[test]
-    fn strict_mode_keeps_retrieval_strict_with_its_summary_only_note() {
+    fn retrieval_fails_strict_shaping_and_keeps_its_continuation_selectors() {
         let tool = RetrieveToolResultTool;
         let schema = tool.input_schema();
         assert_eq!(schema["required"], json!(["ref"]));
         assert!(schema["properties"]["mode"].is_object());
         assert!(schema["properties"]["query"].is_object());
         assert!(schema["properties"]["lines"].is_object());
+        assert!(
+            schema["properties"]["offset"].is_object(),
+            "the authored continuation selector must exist for the guard to fire"
+        );
 
         let mut tools = vec![crate::models::Tool {
             tool_type: None,
@@ -1730,38 +1734,24 @@ mod tests {
         }];
 
         assert!(
-            crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
-            "retrieve_tool_result keeps strict mode: the `ref`+summary path stays fully functional"
+            !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
+            "the continuation guard fails the tool: removing `offset` would \
+             strand follow-up reads"
         );
         let shipped = &tools[0];
-        assert_eq!(shipped.strict, Some(true));
-        let shipped_properties = shipped
-            .input_schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("the shipped schema carries a properties map");
         assert_eq!(
-            shipped_properties.keys().collect::<Vec<_>>(),
-            vec!["ref"],
-            "strict ships `ref` alone; every mode-selecting parameter is removed"
+            shipped.strict, None,
+            "retrieve_tool_result never ships strict"
         );
-        let (_, note) = crate::tools::schema_sanitize::STRICT_REMOVAL_CONTEXT_NOTES
-            .iter()
-            .find(|(name, _)| *name == "retrieve_tool_result")
-            .expect("the context-note entry must exist — a deletion turns the census manifest and this expect red together");
-        assert!(
-            shipped.description.contains(note),
-            "the context note must render verbatim; got: {}",
-            shipped.description
+        assert_eq!(
+            shipped.input_schema, schema,
+            "the full authored declaration ships unchanged — mode selectors \
+             and the `offset` continuation read stay callable"
         );
-        // The generic removal note names every removed optional, so the
-        // description must disclose `mode` as a removed parameter — the
-        // capability loss itself is what the context note above names.
-        assert!(
-            shipped.description.contains("must not be sent:")
-                && shipped.description.contains("`mode`"),
-            "the generic removal note must render and disclose `mode` as removed; got: {}",
-            shipped.description
+        assert_eq!(
+            shipped.description,
+            tool.description(),
+            "no removal or context note may render on the failure path"
         );
     }
 }

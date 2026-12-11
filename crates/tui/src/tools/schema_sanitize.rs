@@ -856,6 +856,14 @@ const STRICT_UNUSABLE_TOOLS: &[&str] = &[
     "agents/followup",
     "agent",
     "Web",
+    // The memory tool executes `revise`/`retire` and the workspace `scope`
+    // — its own description demands the maintenance loop — but the
+    // strict-optional removal ships it able only to append (review
+    // 6292180260): the note-only strict shape strands operations the
+    // runtime still performs, so the tool fails closed by name and the
+    // catalog's all-or-nothing fallback keeps the full authored
+    // declaration available on every route.
+    "remember",
 ];
 
 /// Tools that stay strict but lose specific capabilities to the
@@ -893,23 +901,10 @@ pub(crate) const STRICT_REMOVAL_CONTEXT_NOTES: &[(&str, &str)] = &[
          `output_path`. Text targets still convert and return inline.",
     ),
     (
-        "remember",
-        "In strict mode only `append` is available: `revise` and `retire` \
-         require `replaces`/`evidence`, and the workspace `scope` is dropped \
-         so capture is global-only — the strict schema no longer accepts them.",
-    ),
-    (
         "bash",
         "In strict mode the sandbox-escalation retry is unavailable: \
          `sandbox_permissions` and `justification` are no longer accepted, \
          so a sandbox-denied command cannot be escalated.",
-    ),
-    (
-        "retrieve_tool_result",
-        "In strict mode retrieval is summary-only: `mode`, `query`, and the \
-         line/byte selectors are no longer accepted, so the `metadata`, \
-         `head`, `tail`, `lines`, `query`, and offset `bytes` modes are \
-         unreachable.",
     ),
     (
         "Run",
@@ -20403,7 +20398,8 @@ mod tests {
                 "agents/message",
                 "agents/followup",
                 "agent",
-                "Web"
+                "Web",
+                "remember"
             ]
         );
     }

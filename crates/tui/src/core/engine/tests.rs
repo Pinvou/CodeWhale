@@ -39504,8 +39504,9 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
     let mut processed = original.clone();
     // This assert is a direction tripwire, not a invariant of the contract:
     // it holds because `update_goal`/`send_later`/`agent`/`Web` are on the
-    // catalog and fail closed by name (`update_goal` alone holds it —
-    // goal_state always registers). The `agents/message`/`agents/followup`
+    // catalog and fail closed by name (`update_goal` and `remember` hold it
+    // — goal_state always registers and this fixture opts into the memory
+    // feature). The `agents/message`/`agents/followup`
     // list entries are defensive: those tools are model-hidden and never
     // reach `to_api_tools`, so their names match nothing here; their
     // contracts are pinned in subagent/coord.rs and the set pin in
@@ -39518,9 +39519,8 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
          by name (the census ran on the full surface)"
     );
     // Wholesale gate failure must not pass by making every check below
-    // vacuous: at minimum the context-note tools (git, lsp, bash, remember,
-    // retrieve_tool_result — plus pandoc where the binary exists) ship
-    // strict.
+    // vacuous: at minimum the context-note tools (git, lsp, bash — plus
+    // pandoc where the binary exists) ship strict.
     let strict_count = processed
         .iter()
         .filter(|tool| tool.strict == Some(true))
@@ -39638,9 +39638,7 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
             "Git",
             "lsp",
             "pandoc_convert",
-            "remember",
             "bash",
-            "retrieve_tool_result",
             "Run",
             "task_shell_wait",
             "read_media",
