@@ -66,11 +66,12 @@ ignore = [
 # - thiserror 1 vs 2 — blocked on portable-pty 0.9 via filedescriptor 0.8 (v1) vs workspace v2
 # - toml 0.8 vs 1.x + toml_edit 0.22 vs 0.25 + winnow 0.7 vs 1.0 — blocked on rust-i18n 4.2 (0.8 stack) vs workspace toml 1.x
 # - fancy-regex 0.16 vs 0.20 — blocked on syntect (0.16) vs jsonschema 0.61 (0.20)
-# - windows-sys 0.59 vs 0.101 — 0.59.0 survives via fd-lock and teletypewriter
-#   0.5.32 (both cfg(windows)); 0.101.0 arrived with clap 4.6's anstyle chain
-#   and the async-process/async-signal/polling family. The workspace's
-#   0.61.2 line stays out of duplicate detection because the portable-pty
-#   and rust-i18n skip-tree roots below reach an instance of it.
+# - windows-sys 0.59 vs 0.101 — 0.59.0 survives via fd-lock 4 (in-graph) and
+#   teletypewriter 0.5.32 (dev-only, via the rio-vt long-running-test
+#   harness), both cfg(windows); 0.101.0 arrived with clap 4.6's anstyle
+#   chain, the async-process/async-signal/polling family and dirs-sys. The
+#   workspace's 0.61.2 line stays out of duplicate detection because the
+#   portable-pty and rust-i18n skip-tree roots below reach an instance of it.
 # The graph is the union of shipped targets ([graph]), so it is
 # host-independent: every target-gated lock duplicate that the union reaches
 # is visible on every host and gets a versioned skip below (a skip for a
