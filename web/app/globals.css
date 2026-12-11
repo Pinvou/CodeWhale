@@ -1,8 +1,7 @@
 @import "./tokens.css";
+@import "tailwindcss";
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@config "../tailwind.config.ts";
 
 /* ---------- root tokens — Tidal Folio ---------- */
 /*
