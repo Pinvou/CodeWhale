@@ -1317,7 +1317,9 @@ fn xai_sanitize_flattens_object_union_with_root_enum_and_not_siblings() {
     // silent below the two-group gate.
     assert_eq!(
         note.as_deref(),
-        Some("At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies.")
+        Some(
+            "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies."
+        )
     );
 }
 
