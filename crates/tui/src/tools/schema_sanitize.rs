@@ -856,6 +856,7 @@ const STRICT_UNUSABLE_TOOLS: &[&str] = &[
     "agents/followup",
     "agent",
     "Web",
+    "purge_context",
 ];
 
 /// Tools that stay strict but lose specific capabilities to the
@@ -1022,7 +1023,24 @@ const STRICT_UNREPRESENTABLE_KEYWORDS: &[&str] = &[
     "$dynamicAnchor",
     "$recursiveAnchor",
     "$vocabulary",
+    // Split C (fresh review of PR #183): `additionalItems` shipped
+    // verbatim under a strict flag while its own companion
+    // `prefixItems` fails closed — the numeric-window walk declared the
+    // position dead and skipped it while the composition gate descended
+    // into it as a live schema. The strict endpoint's support for it is
+    // undocumented, so it joins `prefixItems` in the unrepresentable
+    // family rather than keeping two contradictory classifications.
+    "additionalItems",
 ];
+
+/// The `type` spellings the DeepSeek strict-mode contract documents.
+/// The contract enumerates a CLOSED list and states that a schema
+/// containing a JSON Schema type the server does not support returns an
+/// error (<https://api-docs.deepseek.com/guides/tool_calls/>, "`strict`
+/// Mode (Beta)"). `null` is absent on purpose: it is not a supported type
+/// anywhere, and the null family has its own arms.
+const STRICT_DOCUMENTED_TYPES: &[&str] =
+    &["object", "string", "number", "integer", "boolean", "array"];
 
 /// The name-map keys whose map values are schemas keyed by NAME. Every
 /// walker in this file draws the same line through these keys: their
@@ -4810,11 +4828,21 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
         match obj.get("type") {
             Some(Value::String(schema_type)) if schema_type == "null" => return true,
             Some(Value::Array(_)) => return true,
-            // Non-null strings fall through unjudged: the gate cannot
-            // enumerate the spellings the server accepts, so an
-            // undocumented one ships rather than being guessed at (the
-            // const/enum cross-checks below treat unknown spellings as
-            // compatible for the same reason).
+            // Split C (fresh review of PR #183): the contract enumerates a
+            // CLOSED type list and errors on a JSON Schema type the server
+            // does not support, so the old rationale here ("the gate cannot
+            // enumerate the spellings the server accepts") was contradicted
+            // by the document it cited — and the residual it licensed
+            // shipped `{"type": "int64"}` verbatim under `strict: true`,
+            // the same "shipping it verbatim bets on undocumented wire
+            // behavior" class `$dynamicRef` fails closed on. The array form
+            // is refused wholesale by the arm above, which is strictly
+            // stronger than checking each member against this list.
+            Some(Value::String(schema_type))
+                if !STRICT_DOCUMENTED_TYPES.contains(&schema_type.as_str()) =>
+            {
+                return true;
+            }
             Some(value) if !value.is_string() => return true,
             _ => {}
         }
@@ -7550,10 +7578,15 @@ fn branch_shape_unrepresentable(branch: &Value) -> bool {
     }
     match obj.get("type") {
         // The whole array form and non-string junk values fail at node
-        // level; an unknown single-string spelling ships there (the
-        // disclosed residual) and must not poison here — the union
-        // verdict would otherwise be stricter than the node verdict.
+        // level, and so does a single-string spelling outside the
+        // documented closed list (split C) — an undocumented spelling
+        // beside a live branch would otherwise ship verbatim under
+        // `strict: true`, and the documented unsupported-type error fires
+        // at schema-validation time on the whole tool.
         Some(Value::Array(_)) => return true,
+        Some(Value::String(spelling)) if !STRICT_DOCUMENTED_TYPES.contains(&spelling.as_str()) => {
+            return true;
+        }
         Some(value) if !value.is_string() => return true,
         _ => {}
     }
@@ -10701,20 +10734,20 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
                 if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
                     continue;
                 }
-                // Round 35 (fresh r8 review): annotation keys, `x-`
-                // extension keys, and `additionalItems` are not live
-                // constraint positions on the shipped subset —
-                // `title`/`description` values are never schemas in any
-                // draft this module reads, an `x-` key is the extension
-                // convention (unknown keywords are ignored per 2020-12
-                // §6.1.1... they ship verbatim unjudged), and
-                // `additionalItems` ships verbatim unjudged (it is in
-                // neither the unrepresentable family nor the widening
-                // strip), so a constraint-shaped object there failed a
-                // satisfiable tool closed for a position the wire never
-                // reads — the M-10 sibling the round-34 fix left live.
-                if matches!(key.as_str(), "title" | "description" | "additionalItems")
-                    || key.as_str().starts_with("x-")
+                // Round 35 (fresh r8 review): annotation keys and `x-`
+                // extension keys are not live constraint positions on the
+                // shipped subset — `title`/`description` values are never
+                // schemas in any draft this module reads, and an `x-` key is
+                // the extension convention (unknown keywords are ignored per
+                // 2020-12 §6.1.1... they ship verbatim unjudged), so a
+                // constraint-shaped object there failed a satisfiable tool
+                // closed for a position the wire never reads.
+                // Split C (fresh review): `additionalItems` left this skip
+                // list — it now sits in `STRICT_UNREPRESENTABLE_KEYWORDS`
+                // and fails the tool closed at the composition gate, which
+                // runs before this walk, so the position is unreachable here
+                // and the two classifications no longer contradict.
+                if matches!(key.as_str(), "title" | "description") || key.as_str().starts_with("x-")
                 {
                     continue;
                 }
@@ -19479,6 +19512,8 @@ mod tests {
             "$dynamicAnchor",
             "$recursiveAnchor",
             "$vocabulary",
+            // Split C (fresh review): `additionalItems` beside `prefixItems`.
+            "additionalItems",
         ];
         assert_eq!(STRICT_UNREPRESENTABLE_KEYWORDS.to_vec(), EXPECTED.to_vec());
     }
@@ -20403,7 +20438,8 @@ mod tests {
                 "agents/message",
                 "agents/followup",
                 "agent",
-                "Web"
+                "Web",
+                "purge_context"
             ]
         );
     }
@@ -20776,6 +20812,29 @@ mod tests {
                         "trigger_id": {"type": "string"}
                     },
                     "required": ["action"]
+                }),
+            ),
+            (
+                "purge_context",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "operations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "op": {"type": "string", "enum": ["remove", "replace"]},
+                                    "msg": {"type": "integer"},
+                                    "block": {"type": "integer"},
+                                    "pattern": {"type": "string"},
+                                    "with": {"type": "string"}
+                                },
+                                "required": ["op", "msg"]
+                            }
+                        }
+                    },
+                    "required": ["operations"]
                 }),
             ),
         ] {
@@ -40458,9 +40517,11 @@ mod strict_fixwave_r39 {
         );
     }
 
-    // Round 35 (fresh r8 review): the window walk skips annotation keys
-    // and `additionalItems` — constraint-shaped objects there are not
-    // live positions on the shipped subset.
+    // Round 35 (fresh r8 review): the window walk skips annotation keys —
+    // constraint-shaped objects there are not live positions on the shipped
+    // subset. Split C (fresh review): `additionalItems` left that skip list;
+    // it now fails the tool closed at the composition gate, which runs
+    // before this walk, so the position is unreachable here.
     #[test]
     fn window_walk_skips_annotation_and_dead_positions() {
         let (all, strict) = verdict(json!({
@@ -40475,7 +40536,7 @@ mod strict_fixwave_r39 {
             "an extension key is not a live constraint position: {strict:?}"
         );
         assert_eq!(strict, Some(true));
-        let (all2, _strict2) = verdict(json!({
+        let (all2, strict2) = verdict(json!({
             "type": "object",
             "properties": {"a": {"type": "string"}},
             "required": ["a"],
@@ -40483,9 +40544,10 @@ mod strict_fixwave_r39 {
             "additionalItems": {"type": "integer", "minimum": 10.1, "maximum": 10.9, "multipleOf": 2}
         }));
         assert!(
-            all2,
-            "additionalItems ships unjudged, so its body is not walked"
+            !all2,
+            "additionalItems fails the tool closed at the composition gate, before this walk"
         );
+        assert_eq!(strict2, Some(false));
     }
 
     // Round 35 (fresh r8 review): the single-member array spelling
@@ -45476,3 +45538,379 @@ mod strict_fixwave_r48_perf {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 1: the reference-family keywords
+// round 29 missed. Both refusal pins below were RED on the pre-fix tree
+// (`871639e2d0`) and are GREEN here; the keep-side pins freeze the
+// position-not-spelling rule.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_ref_family {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn the_missing_reference_family_keywords_fail_closed() {
+        for keyword in ["$recursiveRef", "$anchor", "$dynamicAnchor"] {
+            let mut target = serde_json::Map::new();
+            target.insert("type".into(), json!("string"));
+            target.insert(keyword.into(), json!("#"));
+            assert_eq!(
+                verdict(json!({
+                    "type": "object",
+                    "properties": {"a": Value::Object(target)},
+                    "required": ["a"]
+                })),
+                Some(false),
+                "{keyword} must fail the tool closed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reference_family_keywords_are_read_by_position_not_spelling() {
+        // A property literally NAMED after one of the keywords is a name in
+        // a name-map slot, never a keyword.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "$recursiveRef": {"type": "string"},
+                    "$anchor": {"type": "string"},
+                    "$dynamicAnchor": {"type": "string"}
+                },
+                "required": ["$recursiveRef", "$anchor", "$dynamicAnchor"]
+            })),
+            Some(true),
+            "a property named like a reference keyword is not that keyword"
+        );
+        // The same spellings inside literal data (enum/const/default/examples)
+        // are instance data, never keywords.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "string",
+                        "enum": ["$recursiveRef", "$anchor", "$dynamicAnchor"],
+                        "default": "$anchor",
+                        "examples": ["$dynamicAnchor", {"$recursiveRef": "#"}],
+                        "const": "$recursiveRef"
+                    }
+                },
+                "required": ["a"]
+            })),
+            Some(true),
+            "keyword spellings inside literal data are data, not keywords"
+        );
+        // A definition named like a keyword is a name in a name map.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/$anchor"}},
+                "required": ["a"],
+                "$defs": {"$anchor": {"type": "string"}}
+            })),
+            Some(true),
+            "a definition named like a keyword is not that keyword"
+        );
+    }
+}
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 2: the claim that a `$ref` chain
+// launders the lexical guards. It does not, and these pins freeze why.
+//
+// `ref_targets_name_map` / `pointer_traverses_literal_data` are applied to
+// the occurrence's own pointer, and `ref_chain_target` follows every hop —
+// but every hop node is itself a document node in a schema position, so the
+// walk visits it as an occurrence and applies both guards to ITS `$ref`.
+// The only nodes the walk does not visit are literal-key values and name-map
+// containers, and reaching one requires a hop pointer that traverses a
+// literal key or lands on a name map — which is exactly what the writing
+// site's guard refuses.
+//
+// These pins were GREEN on the pre-fix tree (`871639e2d0`) as well as here;
+// they are regression coverage, not a fix. Every `$ref` site is placed
+// under `$defs` rather than `/properties` so the terminal `/properties`
+// is never a source node in the expansion graph and
+// `has_structural_ref_cycle` cannot close a loop — only the lexical guard
+// can refuse, so a pin that goes red means the guard itself regressed.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_ref_chain {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn a_ref_chain_hop_into_a_name_map_fails_closed() {
+        // The direct spelling `{"$ref": "#/properties"}` already fails
+        // closed; a one-hop chain must not launder it.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["a"],
+                "$defs": {
+                    "a": {"$ref": "#/$defs/b"},
+                    "b": {"$ref": "#/properties"}
+                }
+            })),
+            Some(false),
+            "a chain hop landing on a name map must fail closed"
+        );
+    }
+
+    #[test]
+    fn a_ref_chain_hop_into_literal_data_fails_closed() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "q": {"enum": [{"type": ["string", "number"]}]},
+                    "a": {"type": "string"}
+                },
+                "required": ["q", "a"],
+                "$defs": {
+                    "a": {"$ref": "#/$defs/b"},
+                    "b": {"$ref": "#/properties/q/enum/0"}
+                }
+            })),
+            Some(false),
+            "a chain hop landing in literal data must fail closed"
+        );
+    }
+
+    #[test]
+    fn a_ref_chain_through_schema_positions_still_ships() {
+        // Keep-side: hops that stay in schema positions are unaffected.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/a"}},
+                "required": ["a"],
+                "$defs": {
+                    "a": {"$ref": "#/$defs/b"},
+                    "b": {"type": "string"}
+                }
+            })),
+            Some(true),
+            "a schema-position chain must keep shipping"
+        );
+    }
+}
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 3: `additionalItems` classified
+// contradictorily — the composition gate descended into it as a live schema
+// position while the numeric-window walk declared it dead, and it sat in
+// neither the unrepresentable family nor the widening strip, so it shipped
+// verbatim under `strict: true` unlike its companion `prefixItems`.
+// The refusal pin was RED on the pre-fix tree (`871639e2d0`).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_additional_items {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn additional_items_fails_closed_like_prefix_items() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "additionalItems": {"type": "integer"}
+                    }
+                },
+                "required": ["a"]
+            })),
+            Some(false),
+            "additionalItems must fail the tool closed"
+        );
+    }
+
+    #[test]
+    fn a_property_named_additional_items_is_not_the_keyword() {
+        // Position, not spelling: a property named `additionalItems` is a
+        // name in a name-map slot.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"additionalItems": {"type": "string"}},
+                "required": ["additionalItems"]
+            })),
+            Some(true),
+            "a property named additionalItems is not the keyword"
+        );
+    }
+}
+// ---------------------------------------------------------------------------
+// Split C (fresh review of PR #183), Fix 4: undocumented `type` spellings
+// shipped verbatim. The refusal pins were RED on the pre-fix tree
+// (`871639e2d0`); the keep-side pin freezes the documented closed list.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod strict_fail_closed_type_spellings {
+    use super::*;
+    use serde_json::json;
+
+    fn family_tool(name: &str, input_schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: name.to_string(),
+            description: name.to_string(),
+            input_schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+        }
+    }
+
+    /// The shipped verdict: `Some(true)` = strict, `Some(false)` = failed
+    /// closed (the parent marks every gate refusal relaxed with the authored
+    /// schema verbatim, never a silent `None`).
+    fn verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![family_tool("probe", schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    #[test]
+    fn an_undocumented_type_spelling_fails_closed() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"type": "int64"}},
+                "required": ["a"]
+            })),
+            Some(false),
+            "an undocumented type spelling must fail closed"
+        );
+    }
+
+    #[test]
+    fn an_undocumented_array_type_member_fails_closed() {
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {"a": {"type": ["string", "int64"]}},
+                "required": ["a"]
+            })),
+            Some(false),
+            "an undocumented array type member must fail closed"
+        );
+    }
+
+    #[test]
+    fn an_undocumented_type_spelling_in_a_branch_fails_closed() {
+        // A live sibling branch must not launder an undocumented spelling
+        // into the shipped union.
+        assert_eq!(
+            verdict(json!({
+                "type": "object",
+                "properties": {
+                    "a": {"anyOf": [{"type": "int64"}, {"type": "string"}]}
+                },
+                "required": ["a"]
+            })),
+            Some(false),
+            "an undocumented type spelling in a branch must fail closed"
+        );
+    }
+
+    #[test]
+    fn every_documented_type_spelling_still_ships() {
+        for spelling in ["object", "string", "number", "integer", "boolean", "array"] {
+            let node = match spelling {
+                "object" => json!({
+                    "type": "object",
+                    "properties": {"z": {"type": "string"}},
+                    "required": ["z"]
+                }),
+                "array" => json!({"type": "array", "items": {"type": "string"}}),
+                other => json!({"type": other}),
+            };
+            assert_eq!(
+                verdict(json!({
+                    "type": "object",
+                    "properties": {"a": node},
+                    "required": ["a"]
+                })),
+                Some(true),
+                "the documented {spelling} spelling must keep shipping"
+            );
+        }
+    }
+}
