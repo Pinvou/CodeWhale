@@ -350,7 +350,7 @@ impl ToolSpec for StartRuntimeMcpServer {
             }
         };
 
-        let mcp_tools: Vec<McpTool> = conn.tools().to_vec();
+        let mcp_tools: Vec<McpTool> = conn.enabled_tools().cloned().collect();
 
         // Build tool list with fully qualified names (mcp_{server}_{tool})
         // so the LLM can call them directly without guessing the naming convention.

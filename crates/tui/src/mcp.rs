@@ -5,7 +5,7 @@
 //! - Automatic tool discovery via `tools/list`
 //! - Configurable timeouts per-server and globally
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
@@ -2364,6 +2364,12 @@ impl McpConnection {
         &self.tools
     }
 
+    pub(crate) fn enabled_tools(&self) -> impl Iterator<Item = &McpTool> {
+        self.tools
+            .iter()
+            .filter(|tool| self.config.is_tool_enabled(&tool.name))
+    }
+
     /// Get discovered resources
     pub fn resources(&self) -> &[McpResource] {
         &self.resources
@@ -2651,11 +2657,50 @@ pub(crate) async fn authenticate_tool_via_pool(
         .await
 }
 
+type DeniedMcpTools = dyn Fn(&str, &McpServerConfig) -> Vec<String> + Send + Sync;
+
+/// Additional tool denials supplied by an embedding host for one engine.
+/// The policy observes the effective server after configuration sources have
+/// been merged, and returns exact, unprefixed names in that server's catalog.
+/// A policy should give consistent results for a given server configuration
+/// throughout the engine's lifetime. Its denials extend `disabled_tools`.
+#[derive(Clone)]
+pub struct McpToolPolicy(Arc<DeniedMcpTools>);
+
+impl McpToolPolicy {
+    pub fn new(
+        deny: impl Fn(&str, &McpServerConfig) -> Vec<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(deny))
+    }
+
+    fn apply_to_server(&self, name: &str, server: &mut McpServerConfig) {
+        for tool in (self.0)(name, server) {
+            if !server.disabled_tools.contains(&tool) {
+                server.disabled_tools.push(tool);
+            }
+        }
+    }
+
+    fn apply_to_config(&self, config: &mut McpConfig) {
+        for (name, server) in &mut config.servers {
+            self.apply_to_server(name, server);
+        }
+    }
+}
+
+impl std::fmt::Debug for McpToolPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("McpToolPolicy(..)")
+    }
+}
+
 /// Pool of MCP connections for reuse
 pub struct McpPool {
     connections: HashMap<String, McpConnection>,
     config: McpConfig,
     network_policy: Option<NetworkPolicyDecider>,
+    tool_policy: Option<McpToolPolicy>,
     /// Source paths the config was loaded from. Empty for pools constructed
     /// directly via `new` (tests, ad-hoc snapshots). Workspace-aware pools
     /// track both global and project-level MCP config paths so lazy reload sees
@@ -2667,6 +2712,8 @@ pub struct McpPool {
     /// against the freshly-loaded config after an mtime change to skip
     /// reloading when the file was merely touched.
     config_hash: u64,
+    /// Invalidates background connections captured before a configuration reset.
+    connection_revision: u64,
     /// Monotonic identity for the exact config/plugin catalog generation that
     /// advertised a callable MCP item. Resolution captures this value and the
     /// call boundary rejects any intervening lazy reload or dynamic mutation.
@@ -2743,12 +2790,14 @@ impl McpPool {
             connections: HashMap::new(),
             config,
             network_policy: None,
+            tool_policy: None,
             oauth_callback_port: None,
             oauth_callback_url: None,
             config_sources: Vec::new(),
             workspace: None,
             plugin_registry: None,
             config_hash,
+            connection_revision: 0,
             catalog_generation: AtomicU64::new(1),
             connect_backoff: HashMap::new(),
             connects_in_flight: std::collections::HashSet::new(),
@@ -2846,6 +2895,14 @@ impl McpPool {
         self
     }
 
+    /// Attach the host policy before any transports are connected.
+    pub(crate) fn with_tool_policy(mut self, policy: McpToolPolicy) -> Self {
+        policy.apply_to_config(&mut self.config);
+        self.config_hash = hash_mcp_config(&self.config);
+        self.tool_policy = Some(policy);
+        self
+    }
+
     /// Configure the OAuth callback overrides (`mcp_oauth_callback_port` /
     /// `mcp_oauth_callback_url`) for installations whose OAuth client has a
     /// pre-registered redirect URI. The synthetic self-serve login tool must
@@ -2869,6 +2926,10 @@ impl McpPool {
         self.catalog_generation.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn connection_revision(&self) -> u64 {
+        self.connection_revision
+    }
+
     fn drop_connection(&mut self, server_name: &str, reason: &str) {
         if self.connections.remove(server_name).is_some() {
             tracing::debug!(
@@ -2886,6 +2947,7 @@ impl McpPool {
         // next attempt re-derives it. A reload is explicit intent, so every
         // cooldown lifts with it — and the in-flight marks with it, since
         // whatever still needs connecting is re-pended by the next pass.
+        self.connection_revision = self.connection_revision.wrapping_add(1);
         self.connect_backoff.clear();
         self.connects_in_flight.clear();
         self.needs_auth_servers.clear();
@@ -2937,7 +2999,7 @@ impl McpPool {
             .config_sources
             .first()
             .context("MCP config source list unexpectedly empty")?;
-        let new_config = if let Some(workspace) = self.workspace.as_deref() {
+        let mut new_config = if let Some(workspace) = self.workspace.as_deref() {
             match self.plugin_registry.as_deref() {
                 Some(plugins) => {
                     load_config_with_workspace_and_plugins(primary, workspace, plugins)?
@@ -2947,6 +3009,9 @@ impl McpPool {
         } else {
             load_config(primary)?
         };
+        if let Some(policy) = &self.tool_policy {
+            policy.apply_to_config(&mut new_config);
+        }
         let new_hash = hash_mcp_config(&new_config);
         // Always advance mtimes so a touched-but-unchanged file doesn't
         // make us re-read on every subsequent call.
@@ -2996,8 +3061,11 @@ impl McpPool {
             anyhow::bail!("plugin registry workspace does not match MCP pool workspace");
         }
         let workspace = checked_workspace_path(workspace)?;
-        let new_config =
+        let mut new_config =
             load_config_with_workspace_and_plugins(path, &workspace, plugins.as_ref())?;
+        if let Some(policy) = &self.tool_policy {
+            policy.apply_to_config(&mut new_config);
+        }
         let mut new_sources = vec![
             path.to_path_buf(),
             checked_workspace_mcp_config_path(&workspace)?,
@@ -3157,7 +3225,28 @@ impl McpPool {
             .ok_or_else(|| anyhow::anyhow!("Failed to store MCP connection for {server_name}"))
     }
 
-    pub(crate) fn store_ready_connection(&mut self, name: String, mut connection: McpConnection) {
+    pub(crate) fn apply_boot_connection(
+        &mut self,
+        revision: u64,
+        name: &str,
+        result: Result<McpConnection>,
+    ) -> Option<Result<()>> {
+        if self.connection_revision != revision {
+            return None;
+        }
+        Some(match result {
+            Ok(connection) => {
+                self.store_ready_connection(name.to_owned(), connection);
+                Ok(())
+            }
+            Err(error) => {
+                self.note_connect_failure(name, &error);
+                Err(error)
+            }
+        })
+    }
+
+    fn store_ready_connection(&mut self, name: String, mut connection: McpConnection) {
         connection.catalog_generation = self.catalog_generation.load(Ordering::SeqCst);
         // A successful connect settles the auth question for this server,
         // the cooldown with it, and the in-flight mark with both.
@@ -3801,11 +3890,9 @@ impl McpPool {
         // refuse it (review 5919898663, the P3 companion).
         Self::resolve_tool_server_map(self.connections.iter().flat_map(|(server, conn)| {
             let authorized = conn.catalog_authorized();
-            conn.tools().iter().filter_map(move |tool| {
-                (authorized
-                    && conn.config().is_tool_enabled(&tool.name)
-                    && !protected_name_produced_by_unreserved_server(server, &tool.name))
-                .then_some((server.as_str(), tool.name.as_str()))
+            conn.enabled_tools().filter_map(move |tool| {
+                (authorized && !protected_name_produced_by_unreserved_server(server, &tool.name))
+                    .then_some((server.as_str(), tool.name.as_str()))
             })
         }))
     }
@@ -3818,10 +3905,7 @@ impl McpPool {
             if !conn.catalog_authorized() {
                 continue;
             }
-            for tool in conn.tools() {
-                if !conn.config().is_tool_enabled(&tool.name) {
-                    continue;
-                }
+            for tool in conn.enabled_tools() {
                 let name = Self::mcp_model_tool_name(server, &tool.name);
                 if protected_name_produced_by_unreserved_server(server, &tool.name) {
                     tracing::warn!(
@@ -4065,10 +4149,8 @@ impl McpPool {
             if !connection.catalog_authorized() {
                 continue;
             }
-            for tool in connection.tools() {
-                if !connection.config().is_tool_enabled(&tool.name)
-                    || format!("{server}_{}", tool.name) != rest
-                {
+            for tool in connection.enabled_tools() {
+                if format!("{server}_{}", tool.name) != rest {
                     continue;
                 }
                 if matched.is_some() {
@@ -4538,7 +4620,7 @@ impl McpPool {
     pub fn add_runtime_server_config(
         &self,
         name: String,
-        config: McpServerConfig,
+        mut config: McpServerConfig,
     ) -> Result<(), String> {
         if is_first_party_mcp_server_key(&name) {
             return Err(format!(
@@ -4552,6 +4634,9 @@ impl McpPool {
                  Remove it from the config first, or choose a different name.",
                 name
             ));
+        }
+        if let Some(policy) = &self.tool_policy {
+            policy.apply_to_server(&name, &mut config);
         }
         let mut dynamic = self.dynamic_servers.write();
         if dynamic.contains_key(&name) {
@@ -5268,6 +5353,19 @@ fn hash_mcp_config(config: &McpConfig) -> u64 {
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
+    // Reviewed authorities are deliberately absent from user config JSON, but
+    // switching the authority changes the transport that may use that config.
+    let servers: BTreeMap<_, _> = config.servers.iter().collect();
+    for (name, server) in servers {
+        if let Some(source) = &server.reviewed_plugin {
+            name.hash(&mut hasher);
+            serde_json::to_vec(&source.authority)
+                .unwrap_or_default()
+                .hash(&mut hasher);
+            source.approved_remote_endpoint.hash(&mut hasher);
+            source.approved_remote_origin.hash(&mut hasher);
+        }
+    }
     hasher.finish()
 }
 
