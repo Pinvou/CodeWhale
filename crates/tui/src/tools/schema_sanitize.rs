@@ -36067,7 +36067,7 @@ mod strict_fixwave_r21 {
             "$defs": Value::Object(huge_defs)
         }));
         assert!(!huge_all);
-        assert_eq!(huge_strict, None);
+        assert_eq!(huge_strict, Some(false));
     }
 }
 
@@ -36179,7 +36179,7 @@ mod strict_fixwave_r25 {
             "properties": {"v": {"type": "number", "minimum": 2e300, "maximum": 1e300}},
             "required": ["v"]
         }));
-        assert_eq!(strict_f, None, "crossed huge window fails closed");
+        assert_eq!(strict_f, Some(false), "crossed huge window fails closed");
 
         // (g) satisfiable window ships.
         let (_, strict_g, _, _) = run(json!({
@@ -36277,7 +36277,7 @@ mod strict_fixwave_r26 {
             // jointly-empty language ship callable-by-nothing.
             assert_eq!(
                 strict_verdict(schema),
-                None,
+                Some(false),
                 "{name}: an unjudgeable pattern beside a pinned member fails closed"
             );
         }
@@ -36318,7 +36318,7 @@ mod strict_fixwave_r26 {
         });
         assert_eq!(
             strict_verdict(direct),
-            None,
+            Some(false),
             "array enum members must satisfy the node's items"
         );
         let landed = json!({
@@ -36331,7 +36331,7 @@ mod strict_fixwave_r26 {
         });
         assert_eq!(
             strict_verdict(landed),
-            None,
+            Some(false),
             "the const→enum landing must meet the same items conjunction"
         );
     }
@@ -36495,7 +36495,7 @@ mod strict_fixwave_r27 {
             "required": ["u"]
         }));
         assert_eq!(
-            abstained, None,
+            abstained, Some(false),
             "round 43: an unjudgeable pattern beside a pinned member fails closed"
         );
         let judged = strict_verdict(json!({
@@ -36505,7 +36505,7 @@ mod strict_fixwave_r27 {
             },
             "required": ["u"]
         }));
-        assert_eq!(judged, None, "a judged missing member still fails closed");
+        assert_eq!(judged, Some(false), "a judged missing member still fails closed");
     }
 
     #[test]
@@ -36532,7 +36532,7 @@ mod strict_fixwave_r27 {
             "required": ["u"]
         }));
         assert_eq!(
-            violating, None,
+            violating, Some(false),
             "object element violating items' property type and enforced \
              additionalProperties must fail the tool closed"
         );
@@ -36571,7 +36571,7 @@ mod strict_fixwave_r27 {
             },
             "required": ["u"]
         }));
-        assert_eq!(nested, None, "nested items bind through the object judge");
+        assert_eq!(nested, Some(false), "nested items bind through the object judge");
     }
 
     #[test]
@@ -36592,7 +36592,7 @@ mod strict_fixwave_r27 {
             "required": ["u"],
             "$defs": { "s": { "type": "string" } }
         }));
-        assert_eq!(schema, None, "items under $ref is unjudgeable");
+        assert_eq!(schema, Some(false), "items under $ref is unjudgeable");
     }
 
     #[test]
@@ -36611,7 +36611,7 @@ mod strict_fixwave_r27 {
             "$defs": { "n": { "type": "number", "minimum": 5 } }
         }));
         assert_eq!(
-            enum_vs_definition, None,
+            enum_vs_definition, Some(false),
             "empty wire window must fail closed"
         );
         // a crossed window across the ref edge:
@@ -36623,7 +36623,7 @@ mod strict_fixwave_r27 {
             "required": ["u"],
             "$defs": { "n": { "type": "number", "minimum": 5 } }
         }));
-        assert_eq!(crossed_window, None, "[5,3] must fail closed");
+        assert_eq!(crossed_window, Some(false), "[5,3] must fail closed");
         // a type the definition disjoins:
         let disjoint_type = strict_verdict(json!({
             "type": "object",
@@ -36633,7 +36633,7 @@ mod strict_fixwave_r27 {
             "required": ["u"],
             "$defs": { "n": { "type": "number" } }
         }));
-        assert_eq!(disjoint_type, None, "string ∧ number admits nothing");
+        assert_eq!(disjoint_type, Some(false), "string ∧ number admits nothing");
         // the pair-side replacement: when the pair judge RUNS on a
         // ref-with-pins side, resolution used to replace the branch with
         // its definition and drop the sibling pin, reading `n` vs `x` as
@@ -36656,7 +36656,7 @@ mod strict_fixwave_r27 {
             "$defs": { "n": { "type": "number", "minimum": 5 } }
         }));
         assert_eq!(
-            pair_side, None,
+            pair_side, Some(false),
             "the ref+pins branch must count incompatible, not resolve away \
              compatible"
         );
@@ -36728,7 +36728,7 @@ mod strict_fixwave_r27 {
                 "required": ["action"]
             }),
         );
-        assert_eq!(schema, None, "agent must fail closed by name");
+        assert_eq!(schema, Some(false), "agent must fail closed by name");
     }
 
     #[test]
@@ -41345,7 +41345,7 @@ mod strict_fixwave_r40 {
                 },
                 "required": ["keep", "p"]
             })),
-            None
+            Some(false)
         );
     }
 
@@ -41407,7 +41407,7 @@ mod strict_fixwave_r40 {
                 },
                 "required": ["a"]
             })),
-            None,
+            Some(false),
             "depth-2 key-set contradiction must fail closed"
         );
 
@@ -41470,7 +41470,7 @@ mod strict_fixwave_r40 {
                     "d": {"enum": [{"b": 1}], "required": ["a"]}
                 }
             })),
-            None,
+            Some(false),
             "required-only def body must be judged against pins"
         );
 
@@ -41526,7 +41526,7 @@ mod strict_fixwave_r40 {
                 },
                 "required": ["u"]
             })),
-            None,
+            Some(false),
             "nested anyOf in branch must not certify coverage"
         );
 
@@ -41553,7 +41553,7 @@ mod strict_fixwave_r40 {
                 },
                 "required": ["u"]
             })),
-            None,
+            Some(false),
             "branch enum pins keep failing closed"
         );
     }
@@ -41575,7 +41575,7 @@ mod strict_fixwave_r40 {
                 },
                 "required": ["q", "p"]
             })),
-            None,
+            Some(false),
             "ref into literal data must fail the ref walk"
         );
 
@@ -43583,7 +43583,7 @@ mod strict_fixwave_r43_coverage {
         // the satisfiable twins keep strict.
         assert_eq!(
             verdict(crossed_witness_union(10)),
-            None,
+            Some(false),
             "a union with no common witness stays fail-closed"
         );
         assert_eq!(
@@ -43593,7 +43593,7 @@ mod strict_fixwave_r43_coverage {
         );
         assert_eq!(
             verdict(twin_crossing_union(10)),
-            None,
+            Some(false),
             "two crossing branches stay fail-closed"
         );
         assert_eq!(
