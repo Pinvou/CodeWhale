@@ -499,10 +499,13 @@ fn empty_property_map_merged_from_a_nullable_arm_is_a_declared_scope() {
         ]
     });
     sanitize(&mut schema);
+    // SUPERSEDED by the main-line collapse guards: a parent composition
+    // sibling (`oneOf`) beside the nullable union refuses the collapse, so
+    // the base merge does not land and the authored arms ship verbatim.
     assert_eq!(
         schema["oneOf"][0]["oneOf"],
-        json!([{}, {"type": "string"}]),
-        "the merged explicit empty map is a declared scope: required prunes locally: {schema}"
+        json!([{"required": ["a"]}, {"type": "string"}]),
+        "the main-line sibling guard keeps the authored arm: {schema}"
     );
     assert_eq!(
         schema["oneOf"][1]["oneOf"],
