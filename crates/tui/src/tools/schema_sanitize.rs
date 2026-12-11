@@ -6169,7 +6169,15 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
             // equivalent guard.
             return matches!(key, "enum" | "anyOf" | "oneOf" | "type");
         }
-        true
+        // A differing NON-EMPTY shared key no longer collides here: the
+        // exact-intersection merge owns shared-key decisions (it intersects
+        // `type`/`enum`/`required`/`properties`/`$defs` precisely — strictly
+        // more precise than keeping the union — and declines every key it
+        // cannot represent, which keeps the authored composition exactly
+        // like this collision used to). Only the empty-parent families
+        // above stay unconditional: the merge cannot see the constraining
+        // empties (round 31/32/33/48).
+        false
     })
 }
 
