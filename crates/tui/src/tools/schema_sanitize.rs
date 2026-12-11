@@ -11899,73 +11899,36 @@ fn prune_dangling_required(
     }
 }
 
-/// Collapse `{"oneOf": [X]}` → X, same for `allOf` — but only when the
-/// merge is key-complementary.
-///
-/// Single-element unions are semantically equivalent to the element itself;
-/// DeepSeek's strict validator doesn't always flatten them. The merge used
-/// to be first-wins, which silently dropped one side of a key collision:
-/// `allOf:[{"required":["b"]}]` beside `required:["a"]` collapsed to
-/// `required:["a"]`, inverting the authored AND-constraint (the optional-
-/// removal pass then stripped `b`, and the removal note told the model
-/// never to send exactly what the runtime demanded), and a single branch
-/// that was not an object vanished with its keyword — `allOf:[false]`,
-/// intentionally unsatisfiable, widened to anything. The collapse now
-/// keeps the composition keyword whenever it would lose information: a
-/// branch key that collides with a different parent value, or a
-/// non-object single branch. Consumers that cannot represent the keyword
-/// fail it closed downstream (the strict gate rejects `oneOf`/`allOf` on
-/// presence and shape-checks `anyOf` branches); consumers that can — the
-/// general JSON Schema endpoints — keep the authored constraint, with one
-/// shared-walk caveat: the same walk's dangling-required prune empties a
-/// required-only kept branch (`allOf:[{"required":["b"]}]` beside
-/// `required:["a"]` reaches them as `allOf:[{}]`), so the constraint the
-/// keyword preserves for THEM is the keyword itself (still truthy input
-/// to their own composition rules), not the branch body. That prune is
-/// pre-existing base behavior whose non-strict outcome equals the old
-/// first-wins merge; the strict path is unaffected (the gate fails the
-/// keyword closed on presence and the authored schema ships). A branch
-/// that only introduces keys the parent lacks (or repeats them with equal
-/// values) merges losslessly exactly as before.
+/// Collapse a single-branch composition only when the branch and every
+/// sibling can be represented by their exact intersection.
 fn collapse_single_element_unions(schema: &mut Value) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
     for key in ["oneOf", "allOf", "anyOf"] {
+        if obj.contains_key("default") {
+            continue;
+        }
         let single = match obj.get(key).and_then(|v| v.as_array()) {
             Some(arr) if arr.len() == 1 => arr[0].clone(),
             _ => continue,
         };
         let Some(inner) = single.as_object() else {
-            // A non-object single branch merges nothing: keeping the
-            // keyword keeps the authored constraint.
             continue;
         };
-        // The collision test is the lossless-merge contract: differing
-        // shared keys keep the keyword, equal keys and parent keys the
-        // branch lacks merge. An empty parent container asserts nothing,
-        // so it does not collide — without that, the `properties: {}` the
-        // bare-object injection leaves on `{"type":"object"}` would block
-        // the merge against a properties-bearing single branch and fail a
-        // schema closed that the documented lossless collapse serves.
-        let collides = inner
-            .iter()
-            .any(|(k, v)| parent_keyword_collides(obj, k, v));
-        if collides {
-            // Keeping the keyword is the lossless choice for strict mode —
-            // but it is not free on the sibling paths: the Moonshot MFJS
-            // validator rejects a nested `allOf`/`oneOf` outright
-            // (`UnsupportedNestedAllOf`/`ConflictingNestedUnion`), and base
-            // used to merge the colliding single-element branch away, so a
-            // schema that shipped on Moonshot before this guard now drops
-            // from every Moonshot request (`omitted_tool_names`). The
-            // direction is fail-closed and the shape is exotic; disclosed
-            // in the PR body rather than re-merged lossily here.
+        let mut outer = obj.clone();
+        outer.remove(key);
+        // An outer with no remaining keywords contributes nothing, so the
+        // exact intersection is the branch itself — the property-set guard
+        // below has nothing to protect (a root `anyOf:[object]` must
+        // collapse onto its branch rather than be dropped as root
+        // composition, review 4689524141).
+        if outer.is_empty() {
+            *obj = inner.clone();
             continue;
         }
-        obj.remove(key);
-        for (k, v) in inner {
-            obj.insert(k.clone(), v.clone());
+        if let Some(merged) = merge_schema_intersection(outer, inner) {
+            *obj = merged;
         }
     }
 }
@@ -26341,6 +26304,22 @@ fn merge_schema_intersection_bounded(
         return None;
     }
     Some(merged)
+}
+
+/// Merge two schemas that constrain the same instance. Disjoint keywords
+/// combine directly; collisions need a real intersection or the merge is
+/// declined. Returning `None` leaves the original composition untouched.
+///
+/// Takes `outer` by value: the merge builds its result from the caller's
+/// working copy in place, so a declined merge just drops the copy instead of
+/// paying a second full deep clone of the node on every attempt (round-6
+/// review).
+fn merge_schema_intersection(
+    outer: Map<String, Value>,
+    inner: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let mut work = 0usize;
+    merge_schema_intersection_bounded(outer, inner, &mut work)
 }
 
 
