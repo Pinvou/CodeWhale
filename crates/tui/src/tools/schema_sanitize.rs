@@ -1247,9 +1247,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
             // with only its discriminator. Ship unchanged and non-strict.
             tracing::debug!(
                 tool = %tool.name,
-                "strict mode: tool fails closed by name (runtime requires schema-optional parameters)"
+                "strict mode: tool fails closed by name (runtime requires schema-optional parameters); marking relaxed per the built-in tool directive"
             );
-            tool.strict = None;
+            tool.strict = Some(false);
             all_strict = false;
             continue;
         }
@@ -1277,9 +1277,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         if measured > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES {
             tracing::debug!(
                 tool = %tool.name,
-                "strict mode: schema past the gate's document cap; shipping unchanged and non-strict"
+                "strict mode: schema past the gate's document cap; marking relaxed per the built-in tool directive"
             );
-            tool.strict = None;
+            tool.strict = Some(false);
             all_strict = false;
             continue;
         }
@@ -1299,6 +1299,30 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         if let Some((normalized, removed_optionals, widened_consts, narrowed_maps)) =
             strict_schema_supported(&tool.input_schema)
         {
+            // Built-in tool directive: a strict rewrite that removes
+            // model-facing parameters is a FUNCTION LOSS (the model can no
+            // longer send them), so such a tool ships RELAXED — its authored
+            // schema verbatim with an explicit `strict: false` — instead of
+            // a stripped shape under a strict flag. Lossless or
+            // precision-improving rewrites (const→enum landings, hybrid-map
+            // collapses, widening strips that drop no parameter) keep the
+            // strict flag with their notes.
+            if !removed_optionals.is_empty() {
+                let note = format!(
+                    "strict mode unavailable: the documented strict subset requires removing optional parameters ({}); the tool ships its authored schema in relaxed mode instead.",
+                    removed_optionals.join(", ")
+                );
+                let entry = StrictGateMemoEntry {
+                    strict: false,
+                    normalized: None,
+                    note: Some(note),
+                };
+                if let Some(key) = memo_key.as_ref().filter(|_| !strict_gate_budgets_drained()) {
+                    strict_gate_memo_record(key, &entry);
+                }
+                apply_strict_gate_verdict(tool, &entry, &mut all_strict);
+                continue;
+            }
             // `narrowed_maps` is counted inside the gate on the sanitized
             // clone (the collapse-landed hybrid maps included, the
             // enforce-pass blanket injection excluded) — see the counting
@@ -1349,7 +1373,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
             if let Some(key) = memo_key.as_ref().filter(|_| !strict_gate_budgets_drained()) {
                 strict_gate_memo_record(key, &entry);
             }
-            tool.strict = None;
+            tool.strict = Some(false);
             all_strict = false;
         }
     }
@@ -1569,7 +1593,11 @@ fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
 /// context suffix.
 fn apply_strict_gate_verdict(tool: &mut Tool, entry: &StrictGateMemoEntry, all_strict: &mut bool) {
     if !entry.strict {
-        tool.strict = None;
+        // Explicit relaxed marking: a tool whose schema cannot be faithfully
+        // rewritten under the documented strict subset ships its authored
+        // schema with `strict: false` on the wire (the same explicit relaxed
+        // lane tool_search rides), never a silently degraded shape.
+        tool.strict = Some(false);
         *all_strict = false;
         return;
     }
@@ -13934,9 +13962,9 @@ mod tests {
             "the removal must be surfaced in the tool description: {}",
             tools[0].description
         );
-        assert_eq!(tools[1].strict, None);
+        assert_eq!(tools[1].strict, Some(false));
         assert!(tools[1].input_schema.get("anyOf").is_some());
-        assert_eq!(tools[2].strict, None);
+        assert_eq!(tools[2].strict, Some(false));
         assert!(
             tools[2].input_schema["properties"]["value"]
                 .get("oneOf")
@@ -13969,7 +13997,7 @@ mod tests {
         }];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
     }
 
     #[test]
@@ -13995,7 +14023,7 @@ mod tests {
         let mut tools = vec![test_tool("agent", schema.clone())];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].input_schema, schema);
     }
 
@@ -18018,7 +18046,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert!(
             tools[0].input_schema["properties"]["value"]
                 .get("oneOf")
@@ -18052,7 +18080,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert!(
             tools[0].input_schema["properties"]["value"]
                 .get("allOf")
@@ -18121,7 +18149,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["action"]["enum"],
             json!(["create", "read", "cancel"])
@@ -18169,14 +18197,14 @@ mod tests {
         ];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["mode"],
             json!({"type": ["string", "null"]})
         );
         assert_eq!(tools[0].description, "search");
         assert_eq!(
-            tools[1].strict, None,
+            tools[1].strict, Some(false),
             "a non-null type array must fail closed on its own"
         );
         assert_eq!(
@@ -18205,7 +18233,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["empty"],
             json!({"type": "null"})
@@ -18231,7 +18259,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["fixed"],
             json!({"const": null})
@@ -18256,7 +18284,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["choice"],
             json!({"enum": [null, "a"]})
@@ -18329,7 +18357,7 @@ mod tests {
                 !prepare_tools_for_strict_mode(&mut tools),
                 "the {keyword} keyword must fail the tool closed"
             );
-            assert_eq!(tools[0].strict, None, "keyword: {keyword}");
+            assert_eq!(tools[0].strict, Some(false), "keyword: {keyword}");
             assert!(
                 tools[0].input_schema["properties"]["target"]
                     .get(keyword)
@@ -18367,10 +18395,10 @@ mod tests {
         ];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].input_schema["properties"]["opts"], json!(false));
         assert_eq!(tools[0].description, "flagged");
-        assert_eq!(tools[1].strict, None);
+        assert_eq!(tools[1].strict, Some(false));
         assert_eq!(tools[1].input_schema["properties"]["opts"], json!("nope"));
     }
 
@@ -18390,7 +18418,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].input_schema["$defs"]["flag"], json!(true));
         assert_eq!(tools[0].description, "flagged");
     }
@@ -18464,7 +18492,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["choice"]["anyOf"],
             json!([{"enum": ["a", null]}, {"type": "integer"}])
@@ -18503,7 +18531,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].description, "scan");
     }
 
@@ -18659,7 +18687,7 @@ mod tests {
             }),
         )];
         assert!(!prepare_tools_for_strict_mode(&mut structural));
-        assert_eq!(structural[0].strict, None);
+        assert_eq!(structural[0].strict, Some(false));
     }
 
     #[test]
@@ -18711,7 +18739,7 @@ mod tests {
             }),
         )];
         assert!(!prepare_tools_for_strict_mode(&mut map_schema));
-        assert_eq!(map_schema[0].strict, None);
+        assert_eq!(map_schema[0].strict, Some(false));
         assert_eq!(
             map_schema[0].input_schema,
             json!({
@@ -18729,7 +18757,7 @@ mod tests {
             }),
         )];
         assert!(!prepare_tools_for_strict_mode(&mut open_map));
-        assert_eq!(open_map[0].strict, None);
+        assert_eq!(open_map[0].strict, Some(false));
 
         // An authored no-argument root: strict adds nothing, so it ships
         // non-strict like every other empty-property root.
@@ -18741,7 +18769,7 @@ mod tests {
             }),
         )];
         assert!(!prepare_tools_for_strict_mode(&mut no_arg));
-        assert_eq!(no_arg[0].strict, None);
+        assert_eq!(no_arg[0].strict, Some(false));
         assert_eq!(
             no_arg[0].input_schema,
             json!({
@@ -18756,7 +18784,7 @@ mod tests {
         // trap one keyword earlier.
         let mut bare = vec![test_tool("kwargs", json!({"type": "object"}))];
         assert!(!prepare_tools_for_strict_mode(&mut bare));
-        assert_eq!(bare[0].strict, None);
+        assert_eq!(bare[0].strict, Some(false));
 
         // An all-optional root empties out under the removal pass.
         let mut all_optional = vec![test_tool(
@@ -18770,7 +18798,7 @@ mod tests {
             }),
         )];
         assert!(!prepare_tools_for_strict_mode(&mut all_optional));
-        assert_eq!(all_optional[0].strict, None);
+        assert_eq!(all_optional[0].strict, Some(false));
         assert_eq!(
             all_optional[0].input_schema["properties"]["action"],
             json!({"type": "string"}),
@@ -19001,7 +19029,7 @@ mod tests {
                 !prepare_tools_for_strict_mode(&mut tools),
                 "{label} in anyOf must fail the tool closed"
             );
-            assert_eq!(tools[0].strict, None, "{label}: no strict flag");
+            assert_eq!(tools[0].strict, Some(false), "{label}: no strict flag");
             assert_eq!(
                 tools[0].input_schema, schema,
                 "{label}: failed closed keeps the authored schema"
@@ -19033,7 +19061,7 @@ mod tests {
                 !prepare_tools_for_strict_mode(&mut tools),
                 "{label} in anyOf must fail the tool closed"
             );
-            assert_eq!(tools[0].strict, None, "{label}: no strict flag");
+            assert_eq!(tools[0].strict, Some(false), "{label}: no strict flag");
             assert_eq!(
                 tools[0].input_schema, schema,
                 "{label}: failed closed keeps the authored schema"
@@ -19081,7 +19109,7 @@ mod tests {
                 !prepare_tools_for_strict_mode(&mut tools),
                 "{label} must fail the tool closed"
             );
-            assert_eq!(tools[0].strict, None, "{label}: no strict flag");
+            assert_eq!(tools[0].strict, Some(false), "{label}: no strict flag");
             assert_eq!(
                 tools[0].input_schema, schema,
                 "{label}: failed closed keeps the authored schema"
@@ -19109,7 +19137,7 @@ mod tests {
                 !prepare_tools_for_strict_mode(&mut tools),
                 "{label} must fail closed"
             );
-            assert_eq!(tools[0].strict, None, "{label}: no strict flag");
+            assert_eq!(tools[0].strict, Some(false), "{label}: no strict flag");
             assert_eq!(
                 tools[0].input_schema, root,
                 "{label}: failed closed keeps the authored schema"
@@ -19171,7 +19199,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert!(
             tools[0].input_schema["properties"]["value"]
                 .get("minLength")
@@ -19199,7 +19227,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert!(
             tools[0].input_schema["properties"]["value"]
                 .get("format")
@@ -19358,7 +19386,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert!(
             tools[0].input_schema["properties"]["pair"]["items"].is_array(),
             "the schema ships unchanged"
@@ -19448,7 +19476,7 @@ mod tests {
         });
         let mut tools = vec![test_tool("tag", schema.clone())];
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema, schema,
             "the fail-closed tool ships its authored schema untouched"
@@ -19472,7 +19500,7 @@ mod tests {
         });
         let mut tools = vec![test_tool("annotate", schema.clone())];
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema, schema,
             "the fail-closed tool ships its authored schema untouched"
@@ -19505,7 +19533,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["opts"]["required"],
             json!([])
@@ -19540,7 +19568,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["properties"]["config"],
             json!({"type": "object"}),
@@ -19571,7 +19599,7 @@ mod tests {
         )];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(
             tools[0].input_schema["dependencies"]["a"],
             json!({"required": ["b"]}),
@@ -19641,7 +19669,7 @@ mod tests {
         }];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].description, "Search");
         assert_eq!(
             tools[0].input_schema["properties"]["mode"]["anyOf"],
@@ -19693,7 +19721,7 @@ mod tests {
         }];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].description, "Search");
         assert_eq!(
             tools[0].input_schema["properties"]["limit"]["anyOf"],
@@ -20040,7 +20068,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20058,7 +20086,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20079,7 +20107,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20097,7 +20125,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20115,7 +20143,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20133,7 +20161,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20151,7 +20179,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original);
     }
 
@@ -20172,7 +20200,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20188,7 +20216,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20226,7 +20254,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, original, "schema unchanged");
     }
 
@@ -20251,7 +20279,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert!(
             tool.input_schema
                 .to_string()
@@ -20327,7 +20355,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20460,7 +20488,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20511,7 +20539,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20543,7 +20571,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut fails
         )));
-        assert_eq!(fails.strict, None);
+        assert_eq!(fails.strict, Some(false));
     }
 
     #[test]
@@ -20733,7 +20761,7 @@ mod tests {
                 !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
                 "{name} must fail closed by name"
             );
-            assert_eq!(tool.strict, None, "{name} must ship no strict flag");
+            assert_eq!(tool.strict, Some(false), "{name} must ship no strict flag");
         }
     }
 
@@ -20755,7 +20783,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         let mut tool = test_tool(
             "probe",
             json!({
@@ -20768,7 +20796,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20788,7 +20816,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -20808,7 +20836,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         // Keep-side: a const that satisfies its declared type keeps
         // shipping — the documented numeric-const rule is untouched.
         let mut tool = test_tool(
@@ -20872,7 +20900,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(
             tool.input_schema,
             test_tool(
@@ -20900,7 +20928,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
 
         // Keep-side: one compatible member keeps the tool strict (the
         // half-satisfiable form is the author's sloppiness, not a wire the
@@ -20992,7 +21020,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
 
         // Keep-side: the same node typed `object` is the shape the object
         // rules serve and keeps strict mode.
@@ -21037,7 +21065,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
 
         // A single branch that is not an object merges nothing: the
@@ -21053,7 +21081,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -21106,7 +21134,7 @@ mod tests {
                 "contradictory bounds must fail closed: {:?}",
                 tool.input_schema["properties"]["n"]
             );
-            assert_eq!(tool.strict, None);
+            assert_eq!(tool.strict, Some(false));
         }
         // Keep-side: satisfiable bounds keep shipping verbatim.
         let mut tool = test_tool(
@@ -21141,7 +21169,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
 
         let authored = json!({
@@ -21154,7 +21182,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
 
         // Keep-side: a chain that terminates at a concrete schema keeps
@@ -21201,7 +21229,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
 
         let mut tool = test_tool(
@@ -21273,7 +21301,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a branch requiring names outside the union node closure must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(
             tool.input_schema, authored,
             "fail-closed ships the authored schema"
@@ -21311,7 +21339,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -21386,7 +21414,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a ref branch demanding a name outside the union node closure must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -21467,7 +21495,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a union no branch covers must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -21529,7 +21557,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a union with no object branch must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -21552,7 +21580,7 @@ mod tests {
                 "an enum no member of which clears the bounds must fail closed: {:?}",
                 tool.input_schema["properties"]["n"]
             );
-            assert_eq!(tool.strict, None);
+            assert_eq!(tool.strict, Some(false));
         }
     }
 
@@ -21609,7 +21637,7 @@ mod tests {
                 "a const the bounds rule out must fail closed: {:?}",
                 tool.input_schema["properties"]["n"]
             );
-            assert_eq!(tool.strict, None);
+            assert_eq!(tool.strict, Some(false));
         }
         for fixture in [
             json!({"type": "number", "const": 42, "minimum": 40}),
@@ -21659,7 +21687,7 @@ mod tests {
                 "an untyped enum no member of which clears the bounds must fail closed: {:?}",
                 tool.input_schema["properties"]["n"]
             );
-            assert_eq!(tool.strict, None);
+            assert_eq!(tool.strict, Some(false));
         }
         for fixture in [
             json!({"enum": [1, "a"], "minimum": 5}),
@@ -21705,7 +21733,7 @@ mod tests {
                 "a malformed bound value must fail closed: {:?}",
                 tool.input_schema["properties"]["n"]
             );
-            assert_eq!(tool.strict, None);
+            assert_eq!(tool.strict, Some(false));
         }
     }
 
@@ -21739,7 +21767,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -21964,7 +21992,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a covering branch with a contradictory property value must not count as covering"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -21996,7 +22024,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a branch whose bounds window crosses the node's must not count as covering"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22026,7 +22054,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a branch whose enum disjoins the node's property enum must not count as covering"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22127,7 +22155,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "dual-form edges pin the stricter window: the crossing branch must not cover"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22192,7 +22220,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a branch property `$ref` standing for a contradictory definition must not cover"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22263,7 +22291,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "past the member cap with a judged constraint present the tool fails closed instead of shipping the disjoint pair strict"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22326,7 +22354,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a typeless node's bounds still bind its numeric members"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22349,7 +22377,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a malformed bound value fails closed regardless of the node's type"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22399,7 +22427,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an enum no member of which matches the documented pattern must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22422,7 +22450,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a const outside the node's own pattern must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22444,7 +22472,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an untyped enum still lives in the pattern's domain"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22488,7 +22516,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "round 43: an unjudgeable pattern beside a pinned enum fails closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22510,7 +22538,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an enum no member of which is plausibly the documented format must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22557,7 +22585,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a reference standing for a scalar must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22586,7 +22614,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a reference standing for a boolean schema must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22609,7 +22637,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a malformed non-array `required` must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22634,7 +22662,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an i64::MIN member beside a negative multipleOf must fail closed without panicking"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22667,7 +22695,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an anyOf-wrapped shared property disjoining the covering branch must fail the union closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22734,7 +22762,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "disjoint anyOf alternatives on both pair sides must fail the union closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22758,7 +22786,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a required nullable keyword must fail the tool closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -22793,7 +22821,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a reference chain past the hop cap must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22844,7 +22872,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a reference to a name-map container must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
 
         let mut tool = test_tool(
             "probe",
@@ -22859,7 +22887,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a nested property-map pointer must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -22916,7 +22944,7 @@ mod tests {
         assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23038,7 +23066,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "the stricter upper dual edge must fail the crossing branch closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23067,7 +23095,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an inclusive-vs-exclusive window tie admits nothing and must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23122,7 +23150,7 @@ mod tests {
             "a large flat pattern is compiled and judged: the violating \
              member fails the tool closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         let big_pattern = format!("{}$", "z".repeat(20_000));
         let mut abstained = test_tool(
             "probe",
@@ -23137,7 +23165,7 @@ mod tests {
             "round 43: past the source cap the unjudgeable pattern beside a \
              pinned member fails closed"
         );
-        assert_eq!(abstained.strict, None);
+        assert_eq!(abstained.strict, Some(false));
     }
 
     #[test]
@@ -23229,7 +23257,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "an enum member violating the node's own property must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -23318,7 +23346,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a union whose wrapper enum disjoins its only covering branch must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -23358,7 +23386,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a wrapper whose sibling contradicts its own alternatives must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -23396,7 +23424,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a wrapper const contradicted by its own alternative must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23487,7 +23515,7 @@ mod tests {
             "the count boundary no longer changes the verdict: judged either \
              way, violating members fail closed"
         );
-        assert_eq!(judged_too.strict, None);
+        assert_eq!(judged_too.strict, Some(false));
     }
 
     #[test]
@@ -23583,7 +23611,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a required structural self-reference must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
         assert_eq!(tool.input_schema, authored);
     }
 
@@ -23608,7 +23636,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "mutually recursive definitions must fail closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23666,7 +23694,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "round 43: the boundary drift beside a pinned member fails closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23754,7 +23782,7 @@ mod tests {
         // pin now catches.
         let verdict = prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool));
         assert!(!verdict, "termination holds");
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -23850,7 +23878,7 @@ mod tests {
             !prepare_tools_for_strict_mode(std::slice::from_mut(&mut tool)),
             "a pinned value the ipv6 judge rejects must fail the tool closed"
         );
-        assert_eq!(tool.strict, None);
+        assert_eq!(tool.strict, Some(false));
     }
 
     #[test]
@@ -31552,7 +31580,7 @@ mod kimi_tests {
                 "required": ["u"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31565,7 +31593,7 @@ mod kimi_tests {
                 "required": ["u"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31579,7 +31607,7 @@ mod kimi_tests {
                 "required": ["u"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31616,7 +31644,7 @@ mod kimi_tests {
                 "required": ["x"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31628,7 +31656,7 @@ mod kimi_tests {
                 "patternProperties": {"^q_": {"type": "string"}}
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31671,7 +31699,7 @@ mod kimi_tests {
                 "required": ["n"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31684,7 +31712,7 @@ mod kimi_tests {
                 "required": ["n"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31697,7 +31725,7 @@ mod kimi_tests {
                 "required": ["s"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31710,7 +31738,7 @@ mod kimi_tests {
                 "required": ["s"]
             }));
             assert!(!all);
-            assert_eq!(strict, None);
+            assert_eq!(strict, Some(false));
         }
 
         #[test]
@@ -31783,7 +31811,7 @@ mod kimi_tests {
             // Round 43: the patterns past the compile budget are unjudgeable,
             // and beside their pinned members they now fail closed instead of
             // abstaining into a shipped strict flag.
-            assert_eq!(strict1, None);
+            assert_eq!(strict1, Some(false));
         }
     }
 }
@@ -35022,7 +35050,7 @@ mod strict_fixwave_r24 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35043,7 +35071,7 @@ mod strict_fixwave_r24 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35064,7 +35092,7 @@ mod strict_fixwave_r24 {
             "required": ["a"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all_ok, strict_ok) = verdict(json!({
             "type": "object",
             "properties": {"a": {"type": "string", "pattern": judged_pattern, "enum": ["abc"]}},
@@ -35095,7 +35123,7 @@ mod strict_fixwave_r24 {
             "required": ["spec"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all_shared, strict_shared) = verdict(json!({
             "type": "object",
             "properties": {
@@ -35165,7 +35193,7 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "no number is a multiple of zero: the \
             ref-pinned node is callable by nothing"
         );
@@ -35182,7 +35210,7 @@ mod strict_fixwave_r23 {
             "$defs": {"num": {"type": "number"}}
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35199,7 +35227,7 @@ mod strict_fixwave_r23 {
             "$defs": {"num": {"type": "number"}}
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35223,7 +35251,7 @@ mod strict_fixwave_r23 {
             "$defs": {"num": {"type": "number"}}
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // A bare `$ref` beside annotation-only siblings keeps shipping:
         // annotations constrain nothing, so there is nothing to judge
         // beside the pointer.
@@ -35261,7 +35289,7 @@ mod strict_fixwave_r23 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35328,7 +35356,7 @@ mod strict_fixwave_r23 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     // --- M4: budget/depth exhaustion fails closed where a judged
@@ -35364,7 +35392,7 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "every leaf forces a numeric instance: \
             the depth budget must not answer DoesNot and ship this strict"
         );
@@ -35393,7 +35421,7 @@ mod strict_fixwave_r23 {
             "$defs": defs_map
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35442,7 +35470,7 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "budget exhaustion beside a judged \
             constraint fails the tool closed instead of shipping strict"
         );
@@ -35460,7 +35488,7 @@ mod strict_fixwave_r23 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35476,7 +35504,7 @@ mod strict_fixwave_r23 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35521,7 +35549,7 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the only enum member carries c: \"x\" \
             against a c:number property — callable by nothing"
         );
@@ -35750,7 +35778,7 @@ mod strict_fixwave_r21 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35764,7 +35792,7 @@ mod strict_fixwave_r21 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35777,7 +35805,7 @@ mod strict_fixwave_r21 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35791,7 +35819,7 @@ mod strict_fixwave_r21 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35840,7 +35868,7 @@ mod strict_fixwave_r21 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35854,7 +35882,7 @@ mod strict_fixwave_r21 {
             "required": ["p"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -35978,7 +36006,7 @@ mod strict_fixwave_r21 {
         });
         let (all, strict) = verdict(authored);
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -36117,7 +36145,7 @@ mod strict_fixwave_r25 {
             },
             "required": ["data"]
         }));
-        assert_eq!(strict, None, "items beside (injected) object fails closed");
+        assert_eq!(strict, Some(false), "items beside (injected) object fails closed");
     }
 
     #[test]
@@ -36127,7 +36155,7 @@ mod strict_fixwave_r25 {
             "properties": {"x": {"anyOf": []}},
             "required": ["x"]
         }));
-        assert_eq!(strict, None, "bare empty anyOf fails closed");
+        assert_eq!(strict, Some(false), "bare empty anyOf fails closed");
     }
 
     #[test]
@@ -36170,7 +36198,7 @@ mod strict_fixwave_r25 {
             "required": ["v"]
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "2.0 beside multipleOf:3 is unsatisfiable — fails closed"
         );
     }
@@ -36785,7 +36813,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None, "a `not` branch must poison the union");
+        assert_eq!(strict, Some(false), "a `not` branch must poison the union");
     }
 
     #[test]
@@ -36802,7 +36830,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None, "an `if`/`then` branch must poison the union");
+        assert_eq!(strict, Some(false), "an `if`/`then` branch must poison the union");
     }
 
     #[test]
@@ -36820,7 +36848,7 @@ mod strict_fixwave_r28 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "a malformed bound branch must poison the union"
         );
     }
@@ -36843,7 +36871,7 @@ mod strict_fixwave_r28 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "a `dependentSchemas` branch must poison the union"
         );
     }
@@ -36878,7 +36906,7 @@ mod strict_fixwave_r28 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the wire's `.` refuses \\r; the judge must too"
         );
         let (all, strict) = verdict(json!({
@@ -36894,7 +36922,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the escaped-dot control was already fail-closed"
         );
     }
@@ -36913,7 +36941,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "round 43: a screened pattern beside a pinned member fails closed"
         );
         assert!(has_rust_only_flag_group("(?R)"));
@@ -36937,7 +36965,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "round 43: a screened stacked quantifier beside a pinned member fails closed"
         );
         assert!(has_stacked_quantifier("a**"));
@@ -36962,7 +36990,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "round 43: a screened set operation beside a pinned member fails closed"
         );
         let (_, strict) = verdict(json!({
@@ -36977,7 +37005,7 @@ mod strict_fixwave_r28 {
         // refuses instead -- the wire reading is still never judged wrongly,
         // the tool simply ships non-strict.
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "round 43: an unjudgeable set operation beside a pinned member fails closed"
         );
         assert!(has_class_set_operation("[a-z--c]"));
@@ -37000,7 +37028,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "round 43: a screened bell escape beside a pinned member fails closed"
         );
         let node = json!({ "pattern": "^\\a$" });
@@ -37023,7 +37051,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"u": {"$dynamicRef": "#/$defs/n", "enum": [1]},
@@ -37032,7 +37060,7 @@ mod strict_fixwave_r28 {
             "$defs": {"n": {"type": "integer", "minimum": 5}}
         }));
         assert!(!all, "sibling pins beside a $dynamicRef fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"u": {"$dynamicRef": "#/$defs/n"},
@@ -37041,7 +37069,7 @@ mod strict_fixwave_r28 {
             "$defs": {"n": {"type": "string"}}
         }));
         assert!(!all, "even a resolvable dynamic reference fails closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -37057,7 +37085,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert!(!all, "an $id-carrying node fails closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -37074,7 +37102,7 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"u": {"type": "number", "enum": [3], "multipleOf": 0.5}},
@@ -37143,7 +37171,7 @@ mod strict_fixwave_r28 {
         );
         let mut tools = vec![burner, victim];
         let all = prepare_tools_for_strict_mode(&mut tools);
-        assert_eq!(tools[0].strict, None, "the burner exhausts its own pool");
+        assert_eq!(tools[0].strict, Some(false), "the burner exhausts its own pool");
         assert_eq!(
             tools[1].strict,
             Some(true),
@@ -37165,7 +37193,7 @@ mod strict_fixwave_r28 {
             "dependencies": {"a": false}
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"a": {"type": "string"}},
@@ -37267,7 +37295,7 @@ mod strict_fixwave_r29 {
             !all,
             "the empty class matches nothing: no member is wire-admissible"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Any member dies with the empty class, not just `]`.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -37277,7 +37305,7 @@ mod strict_fixwave_r29 {
             "required": ["u"]
         }));
         assert!(!all, "the whole pattern is wire-dead: {all}");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // `[^]a.x]` matches exactly the five-char shape `?a.x]`: a member
         // inside it ships strict, a member outside it fails closed.
         let (all, strict) = verdict(json!({
@@ -37303,7 +37331,7 @@ mod strict_fixwave_r29 {
             !all,
             "a member outside the negated-empty shape fails closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -37324,7 +37352,7 @@ mod strict_fixwave_r29 {
             !all,
             "a shapeless branch nested inside a shaped wrapper poisons"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // The bare nested-union branch is the same shapeless class at the
         // node level, so it poisons a witnessed union too.
         let (all, strict) = verdict(json!({
@@ -37336,7 +37364,7 @@ mod strict_fixwave_r29 {
             "required": ["u"]
         }));
         assert!(!all, "a bare nested-union branch is shapeless and poisons");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -37353,7 +37381,7 @@ mod strict_fixwave_r29 {
             "required": ["u"]
         }));
         assert!(!all, "a malformed required rides no witness onto the wire");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -37374,7 +37402,7 @@ mod strict_fixwave_r29 {
             !all,
             "items beside a typeless union is a dead letter, not a decoration"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: items on an ARRAY-typed property keeps shipping.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -37402,7 +37430,7 @@ mod strict_fixwave_r29 {
             !all,
             "the wire rejects every rounded instance of the member"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: a member both readings accept keeps shipping.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -37481,7 +37509,7 @@ mod strict_fixwave_r29 {
         let mut tools = vec![probe_tool("burner", burner), probe_tool("victim", victim)];
         let all = prepare_tools_for_strict_mode(&mut tools);
         assert_eq!(
-            tools[1].strict, None,
+            tools[1].strict, Some(false),
             "the victim's budget is its own: its violating member must fail it closed,"
         );
         // `all` is false because the victim failed closed; the burner
@@ -37573,7 +37601,7 @@ mod strict_fixwave_r29 {
             "allOf": [{"properties": {"a": {"type": "string"}}, "required": ["a"]}]
         }));
         assert!(!all, "the authored empty language must not be merged open");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: without the authored closure the lossless collapse
         // still serves the schema.
         let (all, strict) = verdict(json!({
@@ -37639,7 +37667,7 @@ mod strict_fixwave_r29 {
             !all,
             "the array pin's element violates items.enum: fail closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: a member whose element satisfies items.enum ships.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -37666,7 +37694,7 @@ mod strict_fixwave_r29 {
             "required": ["u"]
         }));
         assert!(!all, "the member violates every alternative: fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: a member clearing one alternative ships.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -37697,7 +37725,7 @@ mod strict_fixwave_r29 {
             "definitions": {"n": {"type": "number"}}
         }));
         assert!(!all, "the member is not honestly clearable past a bare ref");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: without a pinned member the bare ref keeps shipping.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -37794,7 +37822,7 @@ mod strict_fixwave_r30 {
             !all,
             "no branch admits the pinned member: the union is callable by nothing"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: a member one branch admits keeps the union shipping —
         // the conjunct is not a blanket union refusal.
         let (all, strict) = verdict(pinned_union(json!({"a": "x"})));
@@ -37818,7 +37846,7 @@ mod strict_fixwave_r30 {
         schema["properties"]["u"]["const"] = json!({"a": 1});
         let (all, strict) = verdict(schema);
         assert!(!all, "no branch admits the const instance");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Control: an admitted const instance ships.
         let mut schema = pinned_union(json!({"a": "unused"}));
         schema["properties"]["u"]
@@ -37881,7 +37909,7 @@ mod strict_fixwave_r30 {
             !all,
             "the funnel cannot resolve the ref alternative and the boolean sibling refuses the string pin: the tool ships non-strict ({all})"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let refusing = json!({
             "type": "object",
             "properties": {"u": {
@@ -37910,7 +37938,7 @@ mod strict_fixwave_r30 {
             !all,
             "the definition refuses the pinned member: callable by nothing"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 }
 
@@ -38006,7 +38034,7 @@ mod strict_fixwave_r31 {
             !all,
             "the callable-by-nothing union must fail the tool closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38035,7 +38063,7 @@ mod strict_fixwave_r31 {
             "$defs": {"str": {"type": "string"}}
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38084,7 +38112,7 @@ mod strict_fixwave_r31 {
             ]
         }));
         assert!(!all);
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-side: `additionalProperties: true` constrains nothing, so
         // the documented lossless collapse still serves the merge.
         // Round 42: the parent `type` dropped — it binds null and the
@@ -38301,7 +38329,7 @@ mod strict_fixwave_r31 {
             !all,
             "the wire rejects the only member; the judge may not admit it"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-sides: a scalar member under the same pattern still judges
         // exactly, and an astral member with NO pattern keeps shipping.
         let (all, strict) = verdict(json!({
@@ -38339,7 +38367,7 @@ mod strict_fixwave_r31 {
             !all,
             "the unjudgeable pattern beside a pinned member fails closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38426,7 +38454,7 @@ mod strict_fixwave_r32 {
             !all,
             "the callable-by-nothing items union must fail the tool closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38468,7 +38496,7 @@ mod strict_fixwave_r32 {
             !all,
             "the callable-by-nothing union must fail the tool closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38545,7 +38573,7 @@ mod strict_fixwave_r32 {
             !all,
             "the jointly-empty wrapper trio must fail the tool closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38601,7 +38629,7 @@ mod strict_fixwave_r32 {
             !all,
             "the screened pattern beside a pinned member fails closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {
@@ -38614,7 +38642,7 @@ mod strict_fixwave_r32 {
             !all,
             "the screened pattern beside a pinned member fails closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -38685,7 +38713,7 @@ mod strict_fixwave_r32 {
             !all,
             "the member outside the pinned language must not witness"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -39501,7 +39529,7 @@ mod strict_fixwave_r36 {
             !all,
             "the pin violates the property's own wrapper branch: fail closed"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-side: the admitted pin keeps shipping strict.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -39550,7 +39578,7 @@ mod strict_fixwave_r36 {
             "additionalProperties": false
         }));
         assert!(!all, "the jointly-empty pattern trio must fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Positive control (the r32 N1c shape): the same disjoint union
         // WITHOUT the sibling pattern is satisfiable and keeps shipping.
         let (all, strict) = verdict(json!({
@@ -39583,7 +39611,7 @@ mod strict_fixwave_r36 {
             "additionalProperties": false
         }));
         assert!(!all, "pattern-vs-pattern coverage must fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-side (the r32 mutation-verified member scan): pins make the
         // pair judgeable — "ba" clears both sides and the union ships.
         let (all, strict) = verdict(json!({
@@ -39628,7 +39656,7 @@ mod strict_fixwave_r36 {
             }}
         }));
         assert!(!all, "the crossed numeric windows must fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-side: the same wrapper with an uncrossed window ships.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -39664,7 +39692,7 @@ mod strict_fixwave_r36 {
             "required": ["n"]
         }));
         assert!(!all, "the provably-empty window must fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-sides: a window the multiple admits ships; a window without
         // a multiple ships; a number-typed window abstains (the scan is
         // integer-only — the honest line).
@@ -39745,7 +39773,7 @@ mod strict_fixwave_r37 {
             "dependentRequired": {"a": ["b"]}
         }));
         assert!(!all, "the runtime-dead shape must fail closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
@@ -39753,7 +39781,7 @@ mod strict_fixwave_r37 {
             "dependencies": {"a": ["b"]}
         }));
         assert!(!all, "the draft-7 name table must fail closed too");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // The schema-form spelling failed closed before (round 28) and
         // keeps failing closed — one disposition per semantics now.
         let (all, strict) = verdict(json!({
@@ -39912,8 +39940,8 @@ mod strict_fixwave_r37 {
             !prepare_tools_for_strict_mode(&mut tools),
             "both identical dead tools fail closed"
         );
-        assert_eq!(tools[0].strict, None);
-        assert_eq!(tools[1].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
+        assert_eq!(tools[1].strict, Some(false));
     }
 }
 
@@ -39964,7 +39992,7 @@ mod strict_fixwave_r38 {
             "the ordinary tool ships strict"
         );
         assert_eq!(
-            tools[1].strict, None,
+            tools[1].strict, Some(false),
             "the name-gated tool fails closed no matter what the memo holds"
         );
     }
@@ -39982,7 +40010,7 @@ mod strict_fixwave_r38 {
         let mut second = vec![probe_tool("agent", schema)];
         let _ = prepare_tools_for_strict_mode(&mut second);
         assert_eq!(
-            second[0].strict, None,
+            second[0].strict, Some(false),
             "the recorded verdict must not leak across preparations"
         );
     }
@@ -40039,7 +40067,7 @@ mod strict_fixwave_r38 {
         let mut second = vec![probe_tool("victim", schema)];
         let _ = prepare_tools_for_strict_mode(&mut second);
         assert_eq!(
-            second[0].strict, None,
+            second[0].strict, Some(false),
             "the warm re-judgment must not replay the cold lenient verdict: the violating member compiles from the cache and fails the tool closed"
         );
     }
@@ -40142,7 +40170,7 @@ mod strict_fixwave_r38 {
             !all,
             "the resolved sides carry differing pin-free patterns: the pair refuses"
         );
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     // Round 34 (fresh r7 review, live-proven N-8): the span subtraction
@@ -40182,7 +40210,7 @@ mod strict_fixwave_r38 {
             "required": ["n"]
         }));
         assert!(!all, "the exclusive window is provably empty");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // [10.5, 10.9]: fractional bounds, no integer inside.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -40195,7 +40223,7 @@ mod strict_fixwave_r38 {
             "required": ["n"]
         }));
         assert!(!all, "the fractional window is provably empty");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // [1, 5] with a 1e300 multiple: the candidate set is {0}, which
         // lies outside the window.
         let (all, strict) = verdict(json!({
@@ -40209,7 +40237,7 @@ mod strict_fixwave_r38 {
             "required": ["n"]
         }));
         assert!(!all, "the huge-multiple window is provably empty");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     // Round 34 (fresh r7 review, live-proven M-10): literal-keyed
@@ -40279,7 +40307,7 @@ mod strict_fixwave_r38 {
             "required": ["s"]
         }));
         assert!(!all, "the misplaced items dead letter fails closed");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     // Round 34 (fresh r7 review, M-12): the `dependentRequired` check
@@ -40388,7 +40416,7 @@ mod strict_fixwave_r39 {
             "required": ["n"]
         }));
         assert!(!all4, "no k*1e300 lies in [1,5]");
-        assert_eq!(strict4, None);
+        assert_eq!(strict4, Some(false));
         let (all5, _strict5) = verdict(json!({
             "type": "object",
             "properties": {"n": {"type": "integer", "minimum": -4, "maximum": -2, "multipleOf": 5}},
@@ -40657,7 +40685,7 @@ mod strict_fixwave_r39 {
             "required": ["u"]
         }));
         assert!(!all, "email branches ∧ uuid node is empty");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all2, strict2) = verdict(json!({
             "type": "object",
             "properties": {"u": {
@@ -40667,7 +40695,7 @@ mod strict_fixwave_r39 {
             "required": ["u"]
         }));
         assert!(!all2, "^a$ ∧ uuid is empty");
-        assert_eq!(strict2, None);
+        assert_eq!(strict2, Some(false));
         // Keep-sides: identical spellings share their language and stay
         // compatible; a pinned side keeps the member-scan path.
         let (all3, strict3) = verdict(json!({
@@ -40704,7 +40732,7 @@ mod strict_fixwave_r39 {
             "required": ["u"]
         }));
         assert!(!all, "the branch pin {{a:y}} clears no node shape");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Keep-side: a branch pin that clears the node still covers.
         let (all2, strict2) = verdict(json!({
             "type": "object",
@@ -40743,7 +40771,7 @@ mod strict_fixwave_r39 {
             "additionalProperties": false
         }));
         assert!(!all, "no integer in [1,5] is a multiple of 1e300 or 2e300");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         let (all2, strict2) = verdict(json!({
             "type": "object",
             "properties": {"n": {
@@ -40757,7 +40785,7 @@ mod strict_fixwave_r39 {
             "additionalProperties": false
         }));
         assert!(!all2, "1 is odd: the [1,1]x2 window behind anyOf is empty");
-        assert_eq!(strict2, None);
+        assert_eq!(strict2, Some(false));
         // Keep-side: a satisfiable joint window ships strict.
         let (all3, strict3) = verdict(json!({
             "type": "object",
@@ -40863,7 +40891,7 @@ mod strict_fixwave_r39 {
             "required": ["n"]
         }));
         assert!(!all, "no integer lies in [10.5, 10.9]");
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
         // Round 42 (fresh r11 review): the number-typed twin of the same
         // window now fails closed too — every wire multiple of an
         // integral 2 is an integer, so the integer-line read is
@@ -40882,7 +40910,7 @@ mod strict_fixwave_r39 {
             "required": ["n"]
         }));
         assert!(!all2, "the number-typed twin fails closed: {strict2:?}");
-        assert_eq!(strict2, None);
+        assert_eq!(strict2, Some(false));
         // Fractional multiples keep the abstention: real-valued windows
         // hold non-integer multiples the integer scan cannot see.
         let (all_frac, strict_frac) = verdict(json!({
@@ -40913,7 +40941,7 @@ mod strict_fixwave_r39 {
             }},
             "required": ["n"]
         }));
-        assert_eq!(strict3, None, "the null family fails the union closed");
+        assert_eq!(strict3, Some(false), "the null family fails the union closed");
     }
 
     // Round 35 (fresh r8 review, live-proven): a root `enum`/`not` was
@@ -41896,7 +41924,7 @@ mod strict_fixwave_r40_perf {
             "past the cap a properties-bearing union fails closed: {:?}",
             wide[0].strict
         );
-        assert_eq!(wide[0].strict, None);
+        assert_eq!(wide[0].strict, Some(false));
 
         let mut narrow = vec![union_tool(8)];
         let narrow_all = prepare_tools_for_strict_mode(&mut narrow);
@@ -41904,7 +41932,7 @@ mod strict_fixwave_r40_perf {
             !narrow_all,
             "under the cap the coverage arm still refuses the uncovered union"
         );
-        assert_eq!(narrow[0].strict, None);
+        assert_eq!(narrow[0].strict, Some(false));
     }
 
     #[test]
@@ -42052,7 +42080,7 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the exclusive lower edge must tighten before the scan; the joint window (5, 8] holds no multiple of 5 — all={all} strict={strict:?}"
         );
     }
@@ -42077,7 +42105,7 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the exclusive upper edge must tighten before the scan; the joint window [7, 9) holds no multiple of 3 — all={all} strict={strict:?}"
         );
     }
@@ -42107,7 +42135,7 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the joint window max(0, 5)=5 > min(3, 9)=3 is empty — the crossing, not a walk — all={all} strict={strict:?}"
         );
     }
@@ -42581,7 +42609,7 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the node's window [20, ∞) and the branches' (-∞, 5] / (-∞, 6] cross — all={all} strict={strict:?}"
         );
     }
@@ -42813,7 +42841,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "5k in [1, 2] is empty for real values too — the window fails closed"
         );
     }
@@ -42865,7 +42893,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "past the cap, with properties, nothing else judges — fail closed"
         );
     }
@@ -42886,7 +42914,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "the oversized pair's membership is decidable in linear time — fail closed"
         );
     }
@@ -42953,7 +42981,7 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "every branch provably empty — the union admits nothing"
         );
     }
@@ -43006,7 +43034,7 @@ mod strict_fixwave_r42 {
         );
         let (_all, strict, _shipped, _desc) = run(schema);
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "an oversized document ships unchanged and non-strict"
         );
     }
@@ -44196,7 +44224,7 @@ mod strict_fixwave_r46_coverage_budget {
             !all_strict,
             "losing offset/limit must fail the gate and fall the catalog back"
         );
-        assert_eq!(paginated[0].strict, None, "the tool ships non-strict");
+        assert_eq!(paginated[0].strict, Some(false), "the tool ships non-strict");
         assert!(
             paginated[0].input_schema["properties"]
                 .get("offset")
@@ -44845,7 +44873,7 @@ mod strict_fixwave_r47_review {
             "multipleOf": 0.7
         })));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "a real window admitting no multiple must not ship strict"
         );
     }
@@ -44859,7 +44887,7 @@ mod strict_fixwave_r47_review {
             "multipleOf": 1e-320
         })));
         assert_eq!(
-            strict, None,
+            strict, Some(false),
             "an undecidable subnormal multiple on a bounded window must fail closed"
         );
     }
@@ -44872,7 +44900,7 @@ mod strict_fixwave_r47_review {
             "maximum": 2,
             "multipleOf": 1e300
         })));
-        assert_eq!(strict, None);
+        assert_eq!(strict, Some(false));
     }
 
     #[test]
@@ -44892,7 +44920,7 @@ mod strict_fixwave_r47_review {
                 .expect("object")
                 .insert(keyword.to_string(), json!("https://example.test/dialect"));
             let (strict, _) = gate(required_property(property));
-            assert_eq!(strict, None, "{keyword} must not ship under a strict flag");
+            assert_eq!(strict, Some(false), "{keyword} must not ship under a strict flag");
         }
     }
 
