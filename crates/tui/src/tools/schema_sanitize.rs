@@ -5491,63 +5491,23 @@ fn collapse_nullable_unions(schema: &mut Value) {
             if !parent_pinned_members_survive(obj, &survivor) {
                 continue;
             }
-            // Round 42 (fresh r11 review, live-proven): the parent's OWN
-            // keywords bind null too. Under the module's conjunctive
-            // reading the authored language is `parent ∧ (null ∪
-            // survivor)`, so a parent `type` that excludes null makes
-            // the null branch dead weight — and the merged
-            // `nullable: true` marker MANUFACTURED an admission the
-            // authored schema rejected:
-            // `{"type":"string","anyOf":[{"type":"null"},{"type":"string"}]}`
-            // shipped `{"type":"string","nullable":true}`, and the Kimi
-            // lane's rehydration turns that marker into a REAL null
-            // branch on the wire. (A parent whose own pins lack null is
-            // already refused by the pinned-members funnel above — a
-            // dead pinned member is exactly the round-34 shape — so the
-            // `type` spelling is the hole.) An authored `nullable:
-            // false` keeps the merge: the marker is suppressed beside
-            // it, so the merged shape refuses null exactly like the
-            // authored conjunct did. An unprovable parent spelling (no
-            // `type`, a wider array, `nullable: true`) keeps the merge
-            // where the surviving guards pass.
-            let parent_type_admits_null = match obj.get("type") {
-                Some(Value::String(spelling)) => spelling == "null",
-                Some(Value::Array(spellings)) => spellings
-                    .iter()
-                    .any(|spelling| spelling.as_str() == Some("null")),
-                _ => true,
-            };
-            if !parent_type_admits_null && obj.get("nullable") != Some(&Value::Bool(false)) {
-                continue;
-            }
             // Round 42 (fresh r11 review, live-proven): the oneOf
             // double-match. Under exactly-one semantics a null instance
             // that also satisfies the survivor validates BOTH branches
             // and is REFUSED —
             // `{"oneOf":[{"type":"null"},{"type":"string","nullable":true}]}`
             // admits only strings — while the merged marker admitted it.
-            // With a type-only survivor the merge is dialect-fragile in
-            // the other direction too (a pure 2020-12 consumer DROPS the
-            // null the union admitted). The oneOf collapse stays
-            // lossless only where the parent's own refusal suppresses
-            // the marker (`nullable: false`, or the type rejection
-            // above), so oneOf keeps the authored union otherwise.
+            // The oneOf collapse stays lossless only where the parent's
+            // own refusal suppresses the marker (`nullable: false`), so
+            // oneOf keeps the authored union otherwise.
             if key == "oneOf" && obj.get("nullable") != Some(&Value::Bool(false)) {
                 continue;
             }
-            // Merging the survivor's keys over the parent is only honest
-            // when nothing is lost: a key both sides carry with differing
-            // values means the parent's constraint and the branch's
-            // disagree (the parent's own `properties`/`required` beside a
-            // branch with its own, a differing `type`), and overwriting
-            // would silently delete the parent's constraint while the
-            // collapse's `nullable` annotation claims the schema still
-            // says what it said. An empty parent container constrains
-            // nothing (see `is_empty_container`), so it never collides. A
-            // collision keeps the authored union: the strict gate then
-            // judges it like any other union, and non-strict callers keep
-            // the authored semantics instead of a schema that lost a
-            // required property.
+            // Structural collision precondition (round 40/41/45 review
+            // waves): the exact-intersection merge inserts one-side keys
+            // verbatim, so the re-scope families the merge cannot see keep
+            // the authored union here. Shared non-empty keys defer to the
+            // merge, which intersects them precisely.
             let collides = survivor.as_object().is_some_and(|inner| {
                 inner
                     .iter()
@@ -5556,31 +5516,53 @@ fn collapse_nullable_unions(schema: &mut Value) {
             if collides {
                 continue;
             }
-            obj.remove(key);
-            if let Value::Object(non_obj) = survivor {
-                for (k, v) in non_obj {
-                    // Round 41 (fresh r10 review): the survivor's own
-                    // `nullable` marker is BRANCH-INTERNAL — it scopes only
-                    // the branch's instances, not the merged node's, and
-                    // carrying a `nullable: false` over let the merged
-                    // shape refuse the very null the union's `{type:null}`
-                    // branch admits (`{anyOf:[{type:null},
-                    // {type:string,nullable:false}]}` dropped every null
-                    // call silently). The marker never crosses the merge;
-                    // the instance-level spelling below decides.
-                    if (k != "type" || v != "null") && k != "nullable" {
-                        obj.insert(k, v);
-                    }
+            // Main-line mechanics: the exact intersection carries the
+            // survivor over (type narrowing, pin intersections, required
+            // unions, recursive properties), and the null admission is
+            // only manufactured when the authored conjunct actually
+            // admits null. A parent whose declared type excludes null
+            // makes the null arm dead weight — dropping the marker ships
+            // the exact intersection instead of declining (the split-2
+            // decline predated this merge; round-42's live witness —
+            // `{"type":"string","anyOf":[{"type":"null"},{"type":"string"}]}`
+            // shipping a rehydratable marker — is closed by the honest
+            // absence, not by refusing availability).
+            let parent_excludes_null = schema_provably_excludes_null(obj);
+            let parent_declines_null = obj.get("nullable") == Some(&Value::Bool(false));
+            let mut outer = obj.clone();
+            outer.remove(key);
+            let Some(survivor_obj) = survivor.as_object() else {
+                continue;
+            };
+            let Some(mut merged) = merge_schema_intersection(outer, survivor_obj) else {
+                continue;
+            };
+            if parent_excludes_null {
+                // The surviving branch may still admit null on its own
+                // (`{type: "string", nullable: true}`); that admission is
+                // not provably dead under the parent reading, so decline
+                // rather than narrow (round-19 review).
+                if !schema_provably_excludes_null(survivor_obj) {
+                    continue;
                 }
+                // No marker: the exact intersection is the non-null schema.
+            } else if parent_declines_null {
+                // The parent explicitly forbids null while a null branch
+                // survives the merge: the intersection is unsatisfiable,
+                // so decline instead of widening the parent back to
+                // nullable (review 6061318874).
+                continue;
+            } else {
+                // The parent admits null (`nullable: true`, a `null`
+                // member of its type array, or no `type` at all), so the
+                // union null arm must survive the collapse: the module's
+                // own carrier for it is the additive marker. The
+                // survivor's branch-internal `nullable` (round-41) is
+                // overwritten by the node-level carrier here — its
+                // branch scope ends at the merge.
+                merged.insert("nullable".into(), Value::Bool(true));
             }
-            // Round 31: a PARENT-authored `nullable: false` refuses the
-            // very null this branch carries — the union's admitted
-            // language was parent ∧ survivor ∧ ¬null, and the merged
-            // shape keeps that refusal instead of being clobbered open
-            // here.
-            if obj.get("nullable") != Some(&Value::Bool(false)) {
-                obj.insert("nullable".into(), Value::Bool(true));
-            }
+            *obj = merged;
         }
     }
 }
@@ -21772,9 +21754,12 @@ mod tests {
 
     #[test]
     fn sanitize_keeps_a_nullable_union_whose_branch_collides_with_the_parent() {
-        // A branch key differing from the parent's means the merge would
-        // delete the parent's constraint: keep the authored union instead
-        // of silently un-requiring the parent's property.
+        // Main-line exact-intersection change: differing property maps and
+        // required lists no longer force the union to survive — the merge
+        // intersects them exactly (both required names carried, neither
+        // constraint deleted), and the parent's `type: "object"` makes the
+        // null arm dead weight, so the merged shape ships marker-free. The
+        // split-2 union-retention is superseded by the exact form.
         let mut schema = json!({
             "type": "object",
             "properties": {"parent_only": {"type": "string"}},
@@ -21786,13 +21771,17 @@ mod tests {
         });
         sanitize(&mut schema);
         assert_eq!(
-            schema["properties"]["parent_only"],
-            json!({"type": "string"}),
-            "the parent's property must survive the collapse: {schema}"
+            schema["properties"],
+            json!({"parent_only": {"type": "string"}, "branch_only": {"type": "string"}}),
+            "both sides' properties survive the exact intersection: {schema}"
         );
-        assert_eq!(schema["required"], json!(["parent_only"]));
-        assert!(schema.get("nullable").is_none(), "the union stays intact");
-        assert!(schema.get("anyOf").is_some());
+        assert_eq!(
+            schema["required"],
+            json!(["parent_only", "branch_only"]),
+            "the required union carries both constraints"
+        );
+        assert!(schema.get("nullable").is_none(), "no marker manufactures an admission");
+        assert!(schema.get("anyOf").is_none());
     }
 
     #[test]
@@ -42241,11 +42230,16 @@ mod strict_fixwave_r42 {
         });
         sanitize(&mut s);
         let x = &s["properties"]["x"];
-        assert!(x.get("anyOf").is_some(), "the authored union survives: {x}");
-        assert_ne!(
-            x.get("nullable"),
-            Some(&json!(true)),
-            "no marker may manufacture an admission the parent's type rejects: {x}"
+        // Main-line exact-intersection change: the parent type conjunct now
+        // resolves the merge honestly — the null arm is dead weight under
+        // `type: "string"`, so the exact intersection ships WITHOUT the
+        // union and WITHOUT a marker. The r11 witness (a manufactured
+        // admission) stays closed by the marker's absence; the split-2
+        // union-retention is superseded by the stricter shape.
+        assert_eq!(
+            x,
+            &json!({"type": "string"}),
+            "the exact intersection ships with no marker to manufacture an admission: {x}"
         );
     }
 
