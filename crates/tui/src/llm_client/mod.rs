@@ -158,6 +158,25 @@ pub trait LlmClient: Send + Sync {
         self.create_message(request)
     }
 
+    /// Live-guardian variant of [`Self::create_message_without_response_cache`]:
+    /// the consult still goes out UNCACHED — a replayed verdict is a verdict
+    /// nobody reached this time — but it remains an ORDINARY production call
+    /// for scheduling. The shared provider rate bucket, the configured
+    /// concurrency limiter, and the operation permit all stay in force, so
+    /// the consult is accounted through the same pacing every concurrent
+    /// request observes. Default: the preview-uncached path, which is right
+    /// for mocks and adapters that carry no provider scheduling state.
+    /// Round-31: the live reviewer reused the preview helper, whose
+    /// isolation deliberately detaches exactly those, and a real consult on
+    /// the child's configured provider could then run while that provider's
+    /// shared slots were full, invisible to the limiter.
+    fn create_message_uncached_shared_scheduling(
+        &self,
+        request: MessageRequest,
+    ) -> impl Future<Output = Result<MessageResponse>> + Send {
+        self.create_message_without_response_cache(request)
+    }
+
     fn create_message_stream_for_operation(
         &self,
         request: MessageRequest,

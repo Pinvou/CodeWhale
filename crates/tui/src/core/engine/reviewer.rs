@@ -145,7 +145,12 @@ pub(crate) async fn consult_reviewer(
     // because a replayed response-cache entry is a verdict nobody reached
     // this time — a cached ALLOW would execute a call the guardian was
     // never asked about (round-29: probe-pinned with two sibling consults
-    // whose providers differed only by base URL).
+    // whose providers differed only by base URL). It is still an ordinary
+    // production call for scheduling: the shared-scheduling variant keeps
+    // the provider's rate bucket, concurrency limiter, and operation permit
+    // in force, whereas the preview helper this used before round-31
+    // deliberately detaches all of them and let a real consult run outside
+    // its provider's shared slots (round-31: zhuowp + Jensen).
     let response = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => {
@@ -153,7 +158,7 @@ pub(crate) async fn consult_reviewer(
         }
         response = tokio::time::timeout(
             REVIEWER_TIMEOUT,
-            client.create_message_without_response_cache(request),
+            client.create_message_uncached_shared_scheduling(request),
         ) => response,
     };
     let response = match response {
@@ -320,6 +325,69 @@ mod tests {
                 .outcome,
             ReviewerOutcome::Unavailable {
                 reason: "the reviewer answer was incomplete".to_string()
+            }
+        );
+    }
+
+    /// Round-31: the live consult goes through the SHARED-SCHEDULING
+    /// uncached path, not the preview-isolation helper. The preview helper
+    /// detaches the provider's rate bucket, concurrency limiter, and
+    /// operation permit — right for request previews, wrong for a real
+    /// reviewer consult that must stay inside its provider's shared slots
+    /// (zhuowp + Jensen). The probe makes both wrong paths panic, so
+    /// reverting the call site turns this pin red.
+    #[tokio::test]
+    async fn consult_uses_the_shared_scheduling_uncached_path() {
+        struct Probe;
+        #[async_trait::async_trait]
+        impl crate::core::model_client::ModelClient for Probe {
+            fn provider_name(&self) -> &str {
+                "deepseek"
+            }
+            fn model(&self) -> &str {
+                "mock-model"
+            }
+            async fn create_message(
+                &self,
+                _request: MessageRequest,
+            ) -> anyhow::Result<MessageResponse> {
+                panic!("the live consult must not take the plain cached path");
+            }
+            async fn create_message_stream(
+                &self,
+                _request: MessageRequest,
+            ) -> anyhow::Result<crate::llm_client::StreamEventBox> {
+                anyhow::bail!("the reviewer consult is non-streaming")
+            }
+            async fn health_check(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn create_message_without_response_cache(
+                &self,
+                _request: MessageRequest,
+            ) -> anyhow::Result<MessageResponse> {
+                panic!(
+                    "the live consult must not take the preview-isolation helper: it detaches \
+                     the provider's shared scheduling"
+                );
+            }
+            async fn create_message_uncached_shared_scheduling(
+                &self,
+                _request: MessageRequest,
+            ) -> anyhow::Result<MessageResponse> {
+                Ok(response(
+                    r#"{"risk_level":"low","decision":"allow","reason":"shared scheduling retained"}"#,
+                    Usage::default(),
+                ))
+            }
+        }
+
+        let result = consult_reviewer(&Probe, "context", &CancellationToken::new()).await;
+        assert_eq!(
+            result.outcome,
+            ReviewerOutcome::Allow {
+                risk: ReviewerRiskLevel::Low,
+                reason: "shared scheduling retained".to_string()
             }
         );
     }

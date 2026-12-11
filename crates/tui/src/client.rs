@@ -4969,6 +4969,32 @@ impl DeepSeekClient {
             WireDialect::ChatCompletions => isolated.create_message_chat(&prepared, false).await,
         }
     }
+
+    /// The live-guardian variant: UNCACHED like the preview helper — a
+    /// replayed verdict is a verdict nobody reached this time — but WITHOUT
+    /// the preview's scheduling isolation. A real reviewer consult runs on
+    /// the child's configured provider and must be accounted through that
+    /// provider's shared rate bucket, configured concurrency limiter, and
+    /// operation permit exactly like every other production call; the
+    /// preview helper deliberately detaches all of them (fresh bucket,
+    /// `request_concurrency = None`, fresh permit), which let the live
+    /// review start while the provider's shared slots were full, invisible
+    /// to the limiter (round-31, zhuowp + Jensen). The response cache lives
+    /// on the Chat wire only, and `false` keeps the consult out of it; the
+    /// other two wires carry no response cache at all.
+    pub(crate) async fn create_message_uncached_shared_scheduling(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        let _inference = self.acquire_remote_control_inference_permit().await;
+        let _permit = self.acquire_provider_request_permit().await;
+        let prepared = self.prepare_outbound_request(request, false)?;
+        match prepared.dialect {
+            WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
+            WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
+            WireDialect::ChatCompletions => self.create_message_chat(&prepared, false).await,
+        }
+    }
 }
 
 impl DeepSeekClient {
@@ -5248,6 +5274,12 @@ impl LlmClient for DeepSeekClient {
         request: MessageRequest,
     ) -> Result<MessageResponse> {
         Self::create_message_without_response_cache(self, request).await
+    }
+    async fn create_message_uncached_shared_scheduling(
+        &self,
+        request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        Self::create_message_uncached_shared_scheduling(self, request).await
     }
     async fn create_message_stream_for_operation(
         &self,
