@@ -4986,6 +4986,28 @@ impl DeepSeekClient {
         &self,
         request: MessageRequest,
     ) -> Result<MessageResponse> {
+        // The ordinary per-operation separation (`for_operation`): each
+        // consult gets its own operation id and its own permit-registration
+        // slot, so concurrent guardians cannot overwrite each other's
+        // permit or share one lease — while the clone still shares the
+        // provider's rate bucket and configured concurrency limiter, which
+        // is the accounting the consult must stay inside. Round-31:
+        // acquiring the permit directly on `self` registered it in the
+        // shared slot one clone away from every sibling consult.
+        let operation_id = uuid::Uuid::new_v4();
+        crate::llm_client::rate_limit::with_operation(
+            self.recovery_for_operation(operation_id)?,
+            self.for_operation(operation_id)
+                .perform_message_uncached(request),
+        )
+        .await
+    }
+
+    /// [`Self::perform_message`] with the response cache unconditionally
+    /// off: cacheability is a property of the caller's intent, and the
+    /// guardian consult must never replay a verdict nobody reached this
+    /// time (round-29), whatever request shape it carries.
+    async fn perform_message_uncached(&self, request: MessageRequest) -> Result<MessageResponse> {
         let _inference = self.acquire_remote_control_inference_permit().await;
         let _permit = self.acquire_provider_request_permit().await;
         let prepared = self.prepare_outbound_request(request, false)?;
