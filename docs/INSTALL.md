@@ -104,15 +104,17 @@ assets. Artifact presence is distinct from platform qualification.
 The table below describes the v0.9.12 source candidate's platform and secondary
 packaging support; `latest` installation still selects the published release.
 Android/Termux is preview pending real-device QA. Linux ARM64 is available from
-v0.8.8 onward. Linux RISC-V prebuilts are temporarily paused because the locked
-`rquickjs-sys` dependency does not ship `riscv64gc-unknown-linux-gnu` bindings.
+v0.8.8 onward. Linux RISC-V prebuilts are paused because the release pipeline
+builds no riscv64 target; the engine is no longer the blocker (the locked
+`rquickjs-sys` 0.15 ships `riscv64gc-unknown-linux-gnu` bindings), so source
+builds work today.
 
 | Platform | Architecture | GitHub release asset | npm install | `cargo install` |
 | ------------ | ------------ | ----------------------------------------------------- | :---------: | :-------------: |
 | Linux | x64 (x86_64) | `codewhale-linux-x64`, `codew-linux-x64` | ✅ | ✅ |
 | Linux | arm64 | `codewhale-linux-arm64`, `codew-linux-arm64` | ✅ | ✅ |
 | Android / Termux | arm64 (aarch64) | `codewhale-android-arm64.tar.gz` (published in v0.9.11; device support is preview) | ⚠️⁴ preview | ⚠️⁴ preview |
-| Linux | riscv64 | temporarily unsupported until upstream bindings land | ❌¹ | ❌³ |
+| Linux | riscv64 | no prebuilt (source build works; bindings shipped) | ❌¹ | ✅³ |
 | macOS | x64 | `codewhale-macos-x64`, `codew-macos-x64` | ✅ | ✅ |
 | macOS | arm64 (M-series) | `codewhale-macos-arm64`, `codew-macos-arm64` | ✅ | ✅ |
 | Windows | x64 | `codewhale-windows-x64.exe`, `codew-windows-x64.exe` | ✅ | ✅ |
@@ -124,8 +126,9 @@ v0.8.8 onward. Linux RISC-V prebuilts are temporarily paused because the locked
 ¹ The npm package will exit with a clear error and point you here.
 ² Provided your toolchain can compile a recent Rust workspace; see
   [Build from source](#7-build-from-source) below.
-³ RISC-V source builds currently need upstream `rquickjs-sys` RISC-V bindings or
-  a bindgen-enabled dependency build.
+³ Provided your toolchain can compile a recent Rust workspace; the locked
+  `rquickjs-sys` 0.15 ships the RISC-V bindings (earlier lines needed a
+  bindgen-enabled dependency build). See [Build from source](#7-build-from-source) below.
 ⁴ The v0.9.12 source-candidate npm wrapper recognizes Android arm64 and resolves
   the matching `codewhale` and `codew` Android assets. npm
   installation works only for a package version whose GitHub Release publishes
