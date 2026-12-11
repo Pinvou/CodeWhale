@@ -2546,13 +2546,20 @@ async fn run_bing_search(
         )));
     }
     let mut entries = parse_bing_results(&body, max_results);
-    if entries.is_empty() && probe_carried && !is_bing_challenge(&body, query) {
-        // The carried probe answer parsed empty and shows no challenge
-        // fingerprint: it is not evidence that the query has no results,
-        // only that this endpoint shape answered oddly. Spend the reserved
-        // plain-SERP request before an empty verdict is reported; a
-        // challenge-carried answer keeps its single-request contract, and a
-        // failed refetch keeps the carried answer's own verdict.
+    // A carried answer may parse to results that are all outside the
+    // caller's domain constraint: a nonempty batch suppresses neither the
+    // emptiness check nor the domain check, or the plain SERP never runs
+    // while the caller's final filter drops every carried hit (review P2).
+    // A recognized challenge fingerprint keeps its single-request contract,
+    // judged — per its documented gate — only on a zero-parse page.
+    let carried_unusable = entries.is_empty() || !bing_batch_has_usable(&entries, domains);
+    let carried_challenge = entries.is_empty() && is_bing_challenge(&body, query);
+    if probe_carried && carried_unusable && !carried_challenge {
+        // The carried probe answer is not evidence that the query has no
+        // usable results — it parsed empty (this endpoint shape answered
+        // oddly) or holds no in-domain entry. Spend the reserved plain-SERP
+        // request before an empty or all-out-of-domain verdict is reported;
+        // a failed refetch keeps the carried answer's own verdict.
         let html_url = bing_search_url(endpoint, query, &extra_params, None)?;
         let (fetched_status, fetched_body) = bing_get(client, html_url, &accept_language).await?;
         if (200..300).contains(&fetched_status) {
@@ -5295,16 +5302,25 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        // The collapsed-junk rss feed answers after ~1200ms. With a 2000ms
-        // budget the relevance-retry gate must close (elapsed*2 >= timeout):
-        // the ensearch retry must not fire, the first (junky) answer is
-        // returned as-is, and exactly one request leaves the process.
+        // The probe budget reserves half the lane for the HTML channel, so a
+        // first-channel answer that only lands after the midpoint now arrives
+        // on the HTML channel: the rss probe returns empty promptly, and the
+        // delayed HTML results land after ~1200ms of a 2000ms budget. The
+        // relevance-retry gate must then close (elapsed*2 >= timeout): the
+        // ensearch retry must not fire, the HTML answer is returned as-is,
+        // exactly two channel requests leave the process, and neither
+        // carries `ensearch=1`.
         Mock::given(method("GET"))
             .and(path("/bing"))
             .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_RSS_EMPTY))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_string(BING_RSS_SANTI_DICTIONARY_JUNK)
+                    .set_body_string(BING_HTML_ONE_RESULT)
                     .set_delay(Duration::from_millis(1200)),
             )
             .mount(&server)
@@ -5313,7 +5329,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut context = ToolContext::new(tmp.path().to_path_buf());
         context.search_provider = SearchProvider::Bing;
-        let query = SearchQuery::new("三体 刘慈欣".to_string(), 5, None, Vec::new(), None);
+        let query = SearchQuery::new("rust async".to_string(), 5, None, Vec::new(), None);
         let raw = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
@@ -5328,7 +5344,17 @@ mod tests {
         .expect("a slow first channel must still answer");
         let requests = server.received_requests().await.expect("recorded requests");
 
-        assert_eq!(requests.len(), 1, "the exhausted budget must not retry");
+        assert_eq!(
+            requests.len(),
+            2,
+            "the empty probe falls through, the delayed HTML answer stands"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.query_pairs().all(|(key, _)| key != "ensearch")),
+            "the exhausted budget must not retry: {requests:?}"
+        );
         assert!(
             !raw.degraded
                 .iter()
@@ -5336,8 +5362,8 @@ mod tests {
             "no retry, no receipt: {:?}",
             raw.degraded
         );
-        assert_eq!(raw.results.len(), 2, "the first answer is kept");
-        assert_eq!(raw.results[0].title, "三_汉字字典_在线查字");
+        assert_eq!(raw.results.len(), 1, "the delayed HTML answer is kept");
+        assert_eq!(raw.results[0].title, "Html fallback result");
     }
 
     #[tokio::test]
@@ -5861,6 +5887,99 @@ mod tests {
         assert_eq!(requests.len(), 1, "a carried challenge costs one request");
         assert!(outcome.entries.is_empty());
         assert!(outcome.challenge, "the challenge verdict must stand");
+    }
+
+    #[tokio::test]
+    async fn carried_out_of_domain_answer_refetches_the_plain_serp() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A carried probe answer can parse to a nonempty batch that is all
+        // outside the caller's domain constraint: it must not suppress the
+        // plain SERP request, or the caller's final filter drops every hit
+        // and the search answers empty with a working channel untried.
+        const BING_HTML_OUT_OF_DOMAIN: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://example.com/off-domain">Off-domain probe answer</a></h2><div class="b_caption"><p>From the carried probe body.</p></div></li></ol></body></html>"#;
+        const BING_HTML_IN_DOMAIN: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a">In-domain serp answer</a></h2><div class="b_caption"><p>From the plain serp.</p></div></li></ol></body></html>"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_OUT_OF_DOMAIN))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_IN_DOMAIN))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["weread.qq.com".to_string()],
+        )
+        .await
+        .expect("an out-of-domain carried answer must fall through");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the unusable carried batch is rejected, then the plain SERP fires"
+        );
+        assert_eq!(outcome.entries.len(), 1, "the SERP answer is adopted");
+        assert_eq!(outcome.entries[0].title, "In-domain serp answer");
+    }
+
+    #[tokio::test]
+    async fn carried_usable_answer_stands_without_refetch() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // The optimization survives the domain gate: a carried probe answer
+        // holding at least one in-domain entry stands as the answer and the
+        // plain SERP request is not spent.
+        const BING_HTML_IN_DOMAIN: &str = r#"<html><body><ol><li class="b_algo"><h2><a href="https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a">In-domain carried answer</a></h2><div class="b_caption"><p>From the carried probe body.</p></div></li><li class="b_algo"><h2><a href="https://example.com/off-domain">Off-domain companion</a></h2><div class="b_caption"><p>Also carried.</p></div></li></ol></body></html>"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .and(query_param("format", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(BING_HTML_IN_DOMAIN))
+            .mount(&server)
+            .await;
+
+        let client = crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("client builds");
+        let outcome = run_bing_search(
+            &client,
+            "rust async",
+            None,
+            5,
+            &format!("{}/bing", server.uri()),
+            deadline_ms(2_000),
+            &["weread.qq.com".to_string()],
+        )
+        .await
+        .expect("a usable carried answer stands");
+        let requests = server.received_requests().await.expect("recorded requests");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "a carried batch with an in-domain entry costs one request"
+        );
+        assert_eq!(outcome.entries.len(), 2, "the carried batch is adopted");
+        assert_eq!(outcome.entries[0].title, "In-domain carried answer");
     }
 
     #[tokio::test]
