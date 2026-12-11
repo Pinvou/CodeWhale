@@ -6353,7 +6353,10 @@ fn provider_schema_sanitizers_preserve_the_closed_fleet_role_enum() {
 
     // Strict-mode structured outputs pass.
     let mut strict = agent_schema.clone();
+    schema_sanitize::sanitize(&mut strict);
+    eprintln!("DBG after sanitize: {}", &strict["properties"]["type"]);
     schema_sanitize::sanitize_for_strict(&mut strict);
+    eprintln!("DBG after sanitize_for_strict: {}", &strict["properties"]["type"]);
     assert_eq!(
         strict["properties"]["type"]["enum"], expected,
         "strict-mode sanitize must not erase or widen the role enum"
