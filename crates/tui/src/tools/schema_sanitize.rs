@@ -2733,7 +2733,6 @@ const XAI_DEFECT_PAIR_PROOF_CAP: usize = 20_000;
 /// hostile node cannot drain a later node's proof.
 const XAI_DEFECT_PAIR_WORK_CAP: usize = 2_000_000;
 
-
 thread_local! {
     /// The per-node pair-proof work left (round 48). `0` reads as
     /// exhausted.
@@ -3109,7 +3108,6 @@ fn json_value_is_type(candidate: &Value, expected: &str) -> bool {
         _ => false,
     }
 }
-
 
 /// A branch's surviving `required` group: the string names, sorted and
 /// deduplicated.
@@ -6163,14 +6161,6 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     })
 }
 
-
-
-
-
-
-
-
-
 fn intersect_schema_types<'a>(outer: &'a str, inner: &'a str) -> Option<&'a str> {
     if outer == inner || (outer == "integer" && inner == "number") {
         Some(outer)
@@ -6187,8 +6177,6 @@ fn is_null_type(v: &Value) -> bool {
         .and_then(|t| t.as_str())
         == Some("null")
 }
-
-
 
 /// Whether `value` can satisfy a schema whose single-string `type` is
 /// `schema_type`. Shared by the const arm and the enum-member arm of the
@@ -11895,42 +11883,51 @@ fn collapse_single_element_unions(schema: &mut Value) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
+    // Each key runs to a FIXPOINT: a merge can hoist the branch's own
+    // same-family union onto the node ({allOf:[{required:[a],
+    // allOf:[{properties:{}}]}]} lands `allOf:[{properties:{}}]` on the
+    // node), and leaving it for the next pass broke the module's documented
+    // two-pass idempotence (pass 2 folded what pass 1 hoisted). Every step
+    // strictly reduces union depth, so the loop terminates.
     for key in ["oneOf", "allOf", "anyOf"] {
-        if obj.contains_key("default") {
-            continue;
-        }
-        let single = match obj.get(key).and_then(|v| v.as_array()) {
-            Some(arr) if arr.len() == 1 => arr[0].clone(),
-            _ => continue,
-        };
-        let Some(inner) = single.as_object() else {
-            continue;
-        };
-        // The collision test is the lossless-merge precondition (round-40/41/
-        // 45 review waves): closure escapes, `required`-rescope, and the
-        // position/conditional/pairing families all re-scope semantics that
-        // the exact-intersection merge — which inserts a one-side key
-        // verbatim — cannot see. An over-collision keeps the authored union
-        // (availability only, never widening).
-        if inner
-            .iter()
-            .any(|(branch_key, branch_value)| parent_keyword_collides(obj, branch_key, branch_value))
-        {
-            continue;
-        }
-        let mut outer = obj.clone();
-        outer.remove(key);
-        // An outer with no remaining keywords contributes nothing, so the
-        // exact intersection is the branch itself — the property-set guard
-        // below has nothing to protect (a root `anyOf:[object]` must
-        // collapse onto its branch rather than be dropped as root
-        // composition, review 4689524141).
-        if outer.is_empty() {
-            *obj = inner.clone();
-            continue;
-        }
-        if let Some(merged) = merge_schema_intersection(outer, inner) {
-            *obj = merged;
+        loop {
+            if obj.contains_key("default") {
+                break;
+            }
+            let single = match obj.get(key).and_then(|v| v.as_array()) {
+                Some(arr) if arr.len() == 1 => arr[0].clone(),
+                _ => break,
+            };
+            let Some(inner) = single.as_object() else {
+                break;
+            };
+            // The collision test is the lossless-merge precondition (round-40/41/
+            // 45 review waves): closure escapes, `required`-rescope, and the
+            // position/conditional/pairing families all re-scope semantics that
+            // the exact-intersection merge — which inserts a one-side key
+            // verbatim — cannot see. An over-collision keeps the authored union
+            // (availability only, never widening).
+            if inner.iter().any(|(branch_key, branch_value)| {
+                parent_keyword_collides(obj, branch_key, branch_value)
+            }) {
+                break;
+            }
+            let mut outer = obj.clone();
+            outer.remove(key);
+            // An outer with no remaining keywords contributes nothing, so the
+            // exact intersection is the branch itself — the property-set guard
+            // below has nothing to protect (a root `anyOf:[object]` must
+            // collapse onto its branch rather than be dropped as root
+            // composition, review 4689524141).
+            if outer.is_empty() {
+                *obj = inner.clone();
+                continue; // fixpoint: the landed branch may carry its own union
+            }
+            if let Some(merged) = merge_schema_intersection(outer, inner) {
+                *obj = merged;
+                continue; // fixpoint: the merge may have hoisted another union
+            }
+            break;
         }
     }
 }
@@ -12308,7 +12305,6 @@ fn required_name_set(obj: &Map<String, Value>) -> std::collections::HashSet<Stri
     required_names(obj).into_iter().collect()
 }
 
-
 fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
     // Round 34 (fresh r7 review, live-proven): the round-33 guard — skip
     // branch keys the root's own `properties` does not already declare
@@ -12365,7 +12361,6 @@ fn merge_root_composition_properties(obj: &mut Map<String, Value>) {
         properties.entry(name).or_insert(schema);
     }
 }
-
 
 fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> {
     // Aggregate the required-group note for EVERY root composition keyword,
@@ -13311,10 +13306,6 @@ mod tests {
         );
     }
 
-
-
-
-
     #[test]
     fn property_union_does_not_widen_constraining_additional_properties() {
         for (outer_closed, inner_closed) in [(true, false), (false, true)] {
@@ -13595,7 +13586,12 @@ mod tests {
         };
         for (name, entry) in [
             ("generic", sanitize as fn(&mut Value)),
-            ("strict", (|value: &mut Value| { let _ = sanitize_for_strict(value); }) as fn(&mut Value)),
+            (
+                "strict",
+                (|value: &mut Value| {
+                    let _ = sanitize_for_strict(value);
+                }) as fn(&mut Value),
+            ),
         ] {
             let mut control = chain(8);
             entry(&mut control);
@@ -13814,7 +13810,11 @@ mod tests {
         // split inside `options`.
         assert_eq!(
             removed,
-            vec!["max_lines".to_string(), "start_line".to_string()]
+            vec![
+                "max_lines".to_string(),
+                "options.trim".to_string(),
+                "start_line".to_string()
+            ]
         );
         assert_eq!(schema["required"], json!(["options", "path"]));
         assert!(schema["properties"]["path"].get("nullable").is_none());
@@ -14972,7 +14972,9 @@ mod tests {
         // silent below the two-group gate.
         assert_eq!(
             note.as_deref(),
-            Some("At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies.")
+            Some(
+                "At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies."
+            )
         );
     }
 
@@ -18215,7 +18217,8 @@ mod tests {
         );
         assert_eq!(tools[0].description, "search");
         assert_eq!(
-            tools[1].strict, Some(false),
+            tools[1].strict,
+            Some(false),
             "a non-null type array must fail closed on its own"
         );
         assert_eq!(
@@ -21073,11 +21076,20 @@ mod tests {
             "allOf": [{"required": ["b"]}]
         });
         let mut tool = test_tool("probe", authored.clone());
-        assert!(!prepare_tools_for_strict_mode(std::slice::from_mut(
+        // Main-line exact-intersection change: the `required` lists UNION,
+        // so the collision resolves LOSSLESSLY — both names bind on the
+        // wire and the split-2 "silently dropped b" shape is structurally
+        // gone. The tool ships strict with the exact conjunction.
+        assert!(prepare_tools_for_strict_mode(std::slice::from_mut(
             &mut tool
         )));
-        assert_eq!(tool.strict, Some(false));
-        assert_eq!(tool.input_schema, authored);
+        assert_eq!(tool.strict, Some(true));
+        assert_eq!(
+            tool.input_schema["required"],
+            json!(["a", "b"]),
+            "the exact intersection carries both required names"
+        );
+        assert!(tool.input_schema.get("allOf").is_none());
 
         // A single branch that is not an object merges nothing: the
         // keyword disappears with it and `allOf:[false]` — intentionally
@@ -21809,7 +21821,10 @@ mod tests {
             json!(["parent_only", "branch_only"]),
             "the required union carries both constraints"
         );
-        assert!(schema.get("nullable").is_none(), "no marker manufactures an admission");
+        assert!(
+            schema.get("nullable").is_none(),
+            "no marker manufactures an admission"
+        );
         assert!(schema.get("anyOf").is_none());
     }
 
@@ -24985,7 +25000,6 @@ fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
     }
 }
 
-
 /// Remove the advisory keywords the MFJS specification does not support from
 /// every schema node of a Kimi parameters document.
 ///
@@ -25219,14 +25233,6 @@ fn inline_internal_kimi_root_ref(parameters: &mut Value) -> Result<(), KimiParam
     *parameters = Value::Object(inlined);
     Ok(())
 }
-
-
-
-
-
-
-
-
 
 /// Normalize a Kimi parameters document for MFJS validation: translate
 /// nested `oneOf` unions to `anyOf` (the wire's sibling whitelist accepts
@@ -25631,7 +25637,6 @@ fn additional_properties_constrains(schema: &Map<String, Value>) -> bool {
         Some(_) => true,
     }
 }
-
 
 /// Whether one branch's admission of an instance value is decidable well
 /// enough to distribute node-level instance data onto it.
@@ -26379,7 +26384,6 @@ fn merge_schema_intersection(
     merge_schema_intersection_bounded(outer, inner, &mut work)
 }
 
-
 fn oneof_pair_disjoint(left: &Value, right: &Value) -> bool {
     let left_required = branch_required_names(left);
     let right_required = branch_required_names(right);
@@ -26778,14 +26782,6 @@ fn oneof_branches_pairwise_disjoint(branches: &[Value]) -> bool {
     }
     true
 }
-
-
-
-
-
-
-
-
 
 fn normalize_kimi_child_schemas(schema: &mut Value) -> Result<(), KimiParameterSchemaError> {
     let Some(obj) = schema.as_object_mut() else {
@@ -27328,7 +27324,6 @@ fn mfjs_literal_kind(value: &Value) -> Option<MfjsLiteralKind> {
     }
 }
 
-
 fn validate_mfjs_enum(
     value: &Value,
     schema_type: &str,
@@ -27415,8 +27410,6 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
         .pointer(&reference[1..])
         .filter(|target| target.is_object())
 }
-
-
 
 /// The termination prepass runs before the expanded-depth walk, and its
 /// per-branch/per-property `visiting_refs` clones can multiply shared-subgraph
@@ -32022,9 +32015,8 @@ mod r7_instance_data_pins {
 #[cfg(test)]
 mod review_wave_tests {
     use super::{
-        KimiParameterSchemaError, sanitize, sanitize_for_kimi_parameters,
-        sanitize_for_responses, sanitize_for_strict, strict_schema_supported,
-        strip_annotation_keywords,
+        KimiParameterSchemaError, sanitize, sanitize_for_kimi_parameters, sanitize_for_responses,
+        sanitize_for_strict, strict_schema_supported, strip_annotation_keywords,
     };
     use serde_json::{Value, json};
 
@@ -33211,7 +33203,6 @@ mod review_wave_tests {
         assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
     }
 
-
     #[test]
     fn root_type_array_singleton_lands_exactly() {
         let schema = json!({
@@ -33339,7 +33330,7 @@ mod review_wave_tests {
     // exact `number` landing (the validator's `number` arm takes both
     // spellings and the `enum` keeps pinning the members); the mixed set
     // used to fail `MissingType` although the typed form was exact.
-            // Round-13 review: a non-type entry inside a `type` array makes the
+    // Round-13 review: a non-type entry inside a `type` array makes the
     // schema itself invalid; the null translation must fail closed like the
     // sibling array-form projection instead of being rescued by the null
     // member.
@@ -34009,16 +34000,22 @@ mod round14_exact_form_pins {
                 "default": {"a": "x"}}),
         );
 
-        // A target that already carries a conflicting default declines.
+        // A target that already carries a conflicting default: split-2
+        // round-41 reads `default` as an annotation sibling — the use-site
+        // override wins the inline instead of refusing it (annotations
+        // never change which arguments validate; refusing dropped the
+        // whole tool from every Moonshot request for zero safety gain).
         let mut conflicting = json!({
             "$ref": "#/$defs/Root",
             "default": {"a": "other"},
             "$defs": {"Root": {"type": "object", "properties": {"a": {"type": "string"}},
                 "required": ["a"], "default": {"a": "x"}}}
         });
+        let inlined = sanitize_ok(&mut conflicting);
         assert_eq!(
-            sanitize_err(&mut conflicting),
-            KimiParameterSchemaError::UnsupportedRootReference,
+            inlined["default"],
+            json!({"a": "other"}),
+            "the use-site default override wins the annotation collision"
         );
     }
 
@@ -34139,7 +34136,6 @@ mod round14_exact_form_pins {
         }
     }
 
-
     #[test]
     fn draft07_dependencies_keep_their_same_instance_context() {
         let mut schema = json!({
@@ -34198,7 +34194,6 @@ mod round14_exact_form_pins {
              stripped like any other"
         );
     }
-
 }
 
 /// Round-17 fresh-review pins: every fix in this wave fails its pin before
@@ -34214,7 +34209,6 @@ mod round17_fresh_review_pins {
             .unwrap_or_else(|error| panic!("expected an exact form, got: {error}"));
         schema.clone()
     }
-
 
     #[test]
     fn enum_distribution_declines_on_a_nullable_pin_arm() {
@@ -34332,7 +34326,6 @@ mod round17_fresh_review_pins {
         );
         assert_eq!(folded["required"], json!(["a"]));
     }
-
 
     #[test]
     fn merged_default_survives_an_undecidable_enum_comparison() {
@@ -34785,7 +34778,8 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "no number is a multiple of zero: the \
             ref-pinned node is callable by nothing"
         );
@@ -34984,7 +34978,8 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "every leaf forces a numeric instance: \
             the depth budget must not answer DoesNot and ship this strict"
         );
@@ -35062,7 +35057,8 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "budget exhaustion beside a judged \
             constraint fails the tool closed instead of shipping strict"
         );
@@ -35141,7 +35137,8 @@ mod strict_fixwave_r23 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the only enum member carries c: \"x\" \
             against a c:number property — callable by nothing"
         );
@@ -35737,7 +35734,11 @@ mod strict_fixwave_r25 {
             },
             "required": ["data"]
         }));
-        assert_eq!(strict, Some(false), "items beside (injected) object fails closed");
+        assert_eq!(
+            strict,
+            Some(false),
+            "items beside (injected) object fails closed"
+        );
     }
 
     #[test]
@@ -35790,7 +35791,8 @@ mod strict_fixwave_r25 {
             "required": ["v"]
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "2.0 beside multipleOf:3 is unsatisfiable — fails closed"
         );
     }
@@ -36087,7 +36089,8 @@ mod strict_fixwave_r27 {
             "required": ["u"]
         }));
         assert_eq!(
-            abstained, Some(false),
+            abstained,
+            Some(false),
             "round 43: an unjudgeable pattern beside a pinned member fails closed"
         );
         let judged = strict_verdict(json!({
@@ -36097,7 +36100,11 @@ mod strict_fixwave_r27 {
             },
             "required": ["u"]
         }));
-        assert_eq!(judged, Some(false), "a judged missing member still fails closed");
+        assert_eq!(
+            judged,
+            Some(false),
+            "a judged missing member still fails closed"
+        );
     }
 
     #[test]
@@ -36124,7 +36131,8 @@ mod strict_fixwave_r27 {
             "required": ["u"]
         }));
         assert_eq!(
-            violating, Some(false),
+            violating,
+            Some(false),
             "object element violating items' property type and enforced \
              additionalProperties must fail the tool closed"
         );
@@ -36163,7 +36171,11 @@ mod strict_fixwave_r27 {
             },
             "required": ["u"]
         }));
-        assert_eq!(nested, Some(false), "nested items bind through the object judge");
+        assert_eq!(
+            nested,
+            Some(false),
+            "nested items bind through the object judge"
+        );
     }
 
     #[test]
@@ -36203,7 +36215,8 @@ mod strict_fixwave_r27 {
             "$defs": { "n": { "type": "number", "minimum": 5 } }
         }));
         assert_eq!(
-            enum_vs_definition, Some(false),
+            enum_vs_definition,
+            Some(false),
             "empty wire window must fail closed"
         );
         // a crossed window across the ref edge:
@@ -36248,7 +36261,8 @@ mod strict_fixwave_r27 {
             "$defs": { "n": { "type": "number", "minimum": 5 } }
         }));
         assert_eq!(
-            pair_side, Some(false),
+            pair_side,
+            Some(false),
             "the ref+pins branch must count incompatible, not resolve away \
              compatible"
         );
@@ -36422,7 +36436,11 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert!(!all);
-        assert_eq!(strict, Some(false), "an `if`/`then` branch must poison the union");
+        assert_eq!(
+            strict,
+            Some(false),
+            "an `if`/`then` branch must poison the union"
+        );
     }
 
     #[test]
@@ -36440,7 +36458,8 @@ mod strict_fixwave_r28 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "a malformed bound branch must poison the union"
         );
     }
@@ -36463,7 +36482,8 @@ mod strict_fixwave_r28 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "a `dependentSchemas` branch must poison the union"
         );
     }
@@ -36498,7 +36518,8 @@ mod strict_fixwave_r28 {
         }));
         assert!(!all);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the wire's `.` refuses \\r; the judge must too"
         );
         let (all, strict) = verdict(json!({
@@ -36514,7 +36535,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the escaped-dot control was already fail-closed"
         );
     }
@@ -36533,7 +36555,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "round 43: a screened pattern beside a pinned member fails closed"
         );
         assert!(has_rust_only_flag_group("(?R)"));
@@ -36557,7 +36580,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "round 43: a screened stacked quantifier beside a pinned member fails closed"
         );
         assert!(has_stacked_quantifier("a**"));
@@ -36582,7 +36606,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "round 43: a screened set operation beside a pinned member fails closed"
         );
         let (_, strict) = verdict(json!({
@@ -36597,7 +36622,8 @@ mod strict_fixwave_r28 {
         // refuses instead -- the wire reading is still never judged wrongly,
         // the tool simply ships non-strict.
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "round 43: an unjudgeable set operation beside a pinned member fails closed"
         );
         assert!(has_class_set_operation("[a-z--c]"));
@@ -36620,7 +36646,8 @@ mod strict_fixwave_r28 {
             "required": ["u"]
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "round 43: a screened bell escape beside a pinned member fails closed"
         );
         let node = json!({ "pattern": "^\\a$" });
@@ -36763,7 +36790,11 @@ mod strict_fixwave_r28 {
         );
         let mut tools = vec![burner, victim];
         let all = prepare_tools_for_strict_mode(&mut tools);
-        assert_eq!(tools[0].strict, Some(false), "the burner exhausts its own pool");
+        assert_eq!(
+            tools[0].strict,
+            Some(false),
+            "the burner exhausts its own pool"
+        );
         assert_eq!(
             tools[1].strict,
             Some(true),
@@ -37101,7 +37132,8 @@ mod strict_fixwave_r29 {
         let mut tools = vec![probe_tool("burner", burner), probe_tool("victim", victim)];
         let all = prepare_tools_for_strict_mode(&mut tools);
         assert_eq!(
-            tools[1].strict, Some(false),
+            tools[1].strict,
+            Some(false),
             "the victim's budget is its own: its violating member must fail it closed,"
         );
         // `all` is false because the victim failed closed; the burner
@@ -39590,7 +39622,8 @@ mod strict_fixwave_r38 {
             "the ordinary tool ships strict"
         );
         assert_eq!(
-            tools[1].strict, Some(false),
+            tools[1].strict,
+            Some(false),
             "the name-gated tool fails closed no matter what the memo holds"
         );
     }
@@ -39608,7 +39641,8 @@ mod strict_fixwave_r38 {
         let mut second = vec![probe_tool("agent", schema)];
         let _ = prepare_tools_for_strict_mode(&mut second);
         assert_eq!(
-            second[0].strict, Some(false),
+            second[0].strict,
+            Some(false),
             "the recorded verdict must not leak across preparations"
         );
     }
@@ -39665,7 +39699,8 @@ mod strict_fixwave_r38 {
         let mut second = vec![probe_tool("victim", schema)];
         let _ = prepare_tools_for_strict_mode(&mut second);
         assert_eq!(
-            second[0].strict, Some(false),
+            second[0].strict,
+            Some(false),
             "the warm re-judgment must not replay the cold lenient verdict: the violating member compiles from the cache and fails the tool closed"
         );
     }
@@ -40545,7 +40580,11 @@ mod strict_fixwave_r39 {
             }},
             "required": ["n"]
         }));
-        assert_eq!(strict3, Some(false), "the null family fails the union closed");
+        assert_eq!(
+            strict3,
+            Some(false),
+            "the null family fails the union closed"
+        );
     }
 
     // Round 35 (fresh r8 review, live-proven): a root `enum`/`not` was
@@ -41684,7 +41723,8 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the exclusive lower edge must tighten before the scan; the joint window (5, 8] holds no multiple of 5 — all={all} strict={strict:?}"
         );
     }
@@ -41709,7 +41749,8 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the exclusive upper edge must tighten before the scan; the joint window [7, 9) holds no multiple of 3 — all={all} strict={strict:?}"
         );
     }
@@ -41739,7 +41780,8 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the joint window max(0, 5)=5 > min(3, 9)=3 is empty — the crossing, not a walk — all={all} strict={strict:?}"
         );
     }
@@ -42213,7 +42255,8 @@ mod strict_fixwave_r41 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the node's window [20, ∞) and the branches' (-∞, 5] / (-∞, 6] cross — all={all} strict={strict:?}"
         );
     }
@@ -42450,7 +42493,8 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "5k in [1, 2] is empty for real values too — the window fails closed"
         );
     }
@@ -42502,7 +42546,8 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "past the cap, with properties, nothing else judges — fail closed"
         );
     }
@@ -42523,7 +42568,8 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "the oversized pair's membership is decidable in linear time — fail closed"
         );
     }
@@ -42590,7 +42636,8 @@ mod strict_fixwave_r42 {
             "additionalProperties": false
         }));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "every branch provably empty — the union admits nothing"
         );
     }
@@ -42643,7 +42690,8 @@ mod strict_fixwave_r42 {
         );
         let (_all, strict, _shipped, _desc) = run(schema);
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "an oversized document ships unchanged and non-strict"
         );
     }
@@ -43539,7 +43587,11 @@ mod strict_fixwave_r44_defs {
         )];
         let all = prepare_tools_for_strict_mode(&mut tools);
         assert!(!all, "a conflicting alias pair must fail closed");
-        assert_eq!(tools[0].strict, Some(false), "gate refusal marks relaxed, not None");
+        assert_eq!(
+            tools[0].strict,
+            Some(false),
+            "gate refusal marks relaxed, not None"
+        );
     }
 }
 
@@ -43736,13 +43788,21 @@ mod strict_fixwave_r45_prune_scope {
         });
         let pass1 = sanitize_once(authored.clone());
         let pass2 = sanitize_once(pass1.clone());
+        // Main-line exact-intersection change: the branch's `required`
+        // hoists to the node (the merged properties map is non-empty, so
+        // the prune's resolution universe is the node's own declaration —
+        // the round-45 widening shape cannot arise), and pass 2 folds the
+        // inner allOf away entirely. The load-bearing pin: `required`
+        // survives both passes.
         for (label, shipped) in [("pass1", &pass1), ("pass2", &pass2)] {
             let kept = shipped["allOf"]
                 .as_array()
                 .and_then(|branches| branches.first())
-                .and_then(|branch| branch.get("required"));
+                .and_then(|branch| branch.get("required"))
+                .cloned()
+                .or_else(|| shipped.get("required").cloned());
             assert!(
-                kept.is_some_and(|required| required == &json!(["a"])),
+                kept.is_some_and(|required| required == json!(["a"])),
                 "{label} must keep the required: {shipped}"
             );
         }
@@ -43833,7 +43893,11 @@ mod strict_fixwave_r46_coverage_budget {
             !all_strict,
             "losing offset/limit must fail the gate and fall the catalog back"
         );
-        assert_eq!(paginated[0].strict, Some(false), "the tool ships non-strict");
+        assert_eq!(
+            paginated[0].strict,
+            Some(false),
+            "the tool ships non-strict"
+        );
         assert!(
             paginated[0].input_schema["properties"]
                 .get("offset")
@@ -44482,7 +44546,8 @@ mod strict_fixwave_r47_review {
             "multipleOf": 0.7
         })));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "a real window admitting no multiple must not ship strict"
         );
     }
@@ -44496,7 +44561,8 @@ mod strict_fixwave_r47_review {
             "multipleOf": 1e-320
         })));
         assert_eq!(
-            strict, Some(false),
+            strict,
+            Some(false),
             "an undecidable subnormal multiple on a bounded window must fail closed"
         );
     }
@@ -44529,7 +44595,11 @@ mod strict_fixwave_r47_review {
                 .expect("object")
                 .insert(keyword.to_string(), json!("https://example.test/dialect"));
             let (strict, _) = gate(required_property(property));
-            assert_eq!(strict, Some(false), "{keyword} must not ship under a strict flag");
+            assert_eq!(
+                strict,
+                Some(false),
+                "{keyword} must not ship under a strict flag"
+            );
         }
     }
 
@@ -45474,7 +45544,3 @@ mod strict_fixwave_r48_perf {
         );
     }
 }
-
-
-
-
