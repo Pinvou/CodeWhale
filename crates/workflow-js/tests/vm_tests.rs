@@ -2453,3 +2453,50 @@ async fn a_string_thrown_from_a_queued_job_is_reported_verbatim() {
         "the string throwable must reach the operator: {message}"
     );
 }
+
+#[tokio::test]
+async fn cancellation_wins_over_a_pending_queued_job() {
+    let driver = Arc::new(FakeDriver::new());
+    // Both the run's closure and its queued job park on driver calls that
+    // never reply, so the job cannot fail before the cancel lands — the only
+    // way it fails is the cancelled teardown itself (the interrupt aborts the
+    // pending pump). Whichever arm the engine takes on the way out, the run
+    // must stay `Cancelled`: classifying the queued-job failure first would
+    // report a cancelled run as a script error.
+    driver.on("park until cancelled", FakeReply::Never);
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                queueMicrotask(async () => {
+                    await task({ description: "park until cancelled" });
+                    throw new Error("job boom during cancellation");
+                });
+                return await task({ description: "park until cancelled" });
+                "#,
+                json!(null),
+                run_driver as Arc<dyn codewhale_workflow_js::WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while driver.spawn_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the run and its queued job should both park on the driver");
+    cancel.cancel();
+
+    let result = handle.await.expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancelled run must stay Cancelled even though its pending queued job \
+         fails on the way out: {result:?}"
+    );
+}
