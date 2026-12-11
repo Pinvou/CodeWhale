@@ -1299,30 +1299,11 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         if let Some((normalized, removed_optionals, widened_consts, narrowed_maps)) =
             strict_schema_supported(&tool.input_schema)
         {
-            // Built-in tool directive: a strict rewrite that removes
-            // model-facing parameters is a FUNCTION LOSS (the model can no
-            // longer send them), so such a tool ships RELAXED — its authored
-            // schema verbatim with an explicit `strict: false` — instead of
-            // a stripped shape under a strict flag. Lossless or
-            // precision-improving rewrites (const→enum landings, hybrid-map
-            // collapses, widening strips that drop no parameter) keep the
-            // strict flag with their notes.
-            if !removed_optionals.is_empty() {
-                let note = format!(
-                    "strict mode unavailable: the documented strict subset requires removing optional parameters ({}); the tool ships its authored schema in relaxed mode instead.",
-                    removed_optionals.join(", ")
-                );
-                let entry = StrictGateMemoEntry {
-                    strict: false,
-                    normalized: None,
-                    note: Some(note),
-                };
-                if let Some(key) = memo_key.as_ref().filter(|_| !strict_gate_budgets_drained()) {
-                    strict_gate_memo_record(key, &entry);
-                }
-                apply_strict_gate_verdict(tool, &entry, &mut all_strict);
-                continue;
-            }
+            // Removals here are DISCLOSED degradation, not silent loss: the
+            // note names every removed parameter in the description, so the
+            // strict shape ships with the model informed. The relaxed
+            // marking below covers only tools strict cannot represent at
+            // all (the gate-refusal arms).
             // `narrowed_maps` is counted inside the gate on the sanitized
             // clone (the collapse-landed hybrid maps included, the
             // enforce-pass blanket injection excluded) — see the counting
