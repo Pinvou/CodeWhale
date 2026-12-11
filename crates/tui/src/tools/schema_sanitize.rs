@@ -27471,21 +27471,20 @@ fn mfjs_schema_can_terminate(
 
 /// Shared state for one [`validate_mfjs_expanded_depth`] traversal.
 ///
-/// `completed` memoizes fully-walked (node identity, property depth,
-/// structural depth) states: the walk's verdict for a state depends only on
-/// the state, and an error propagates before anything is memoized, so a
-/// shared acyclic reference subgraph reached again at the same depths is
-/// skipped instead of re-walked — a compact DAG of shared `$ref`s would
-/// otherwise recompute every path and turn request preparation into
-/// exponential synchronous work on a bounded-size document (review
-/// 5886233560). `visiting_refs` stays the per-path cycle guard; its early
-/// return is path-contextual, so it is never memoized. `work` counts
-/// computed states against [`MFJS_MAX_EXPANDED_STATES`].
+/// `completed` memoizes fully-walked (node identity, depths) states. The
+/// walk descends into schemas a finite instance is forced through, so a
+/// node's traversal is path-independent and needs no active-reference key;
+/// a node whose subtree hit the reference-cycle guard keeps its path
+/// context, so its entry is removed again and other paths re-walk it under
+/// the strict total-state budget (review 4689524122). `visiting_refs` stays
+/// the per-path cycle guard. `work` counts computed states against
+/// [`MFJS_MAX_EXPANDED_STATES`].
 #[derive(Default)]
 struct MfjsExpandedWalkState {
     visiting_refs: HashSet<String>,
     completed: HashSet<(usize, usize, usize)>,
     work: usize,
+    cycle_guard_hits: usize,
 }
 
 fn validate_mfjs_expanded_depth(
@@ -27498,12 +27497,21 @@ fn validate_mfjs_expanded_depth(
     if property_depth > MFJS_MAX_OBJECT_DEPTH || structural_depth > MFJS_MAX_STRUCTURAL_DEPTH {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
+    // Charged on entry, before the reference arm: like the termination walk,
+    // an uncharged hop per `$ref` child let a re-walked node spend an
+    // unbounded number of calls in front of the budget (round-9 review
+    // P2-2).
+    state.work += 1;
+    if state.work > MFJS_MAX_EXPANDED_STATES {
+        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+    }
     let obj = schema
         .as_object()
         .ok_or(KimiParameterSchemaError::InvalidSchemaNode)?;
 
     if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
         if !state.visiting_refs.insert(reference.to_string()) {
+            state.cycle_guard_hits += 1;
             return Ok(());
         }
         let target = resolve_mfjs_reference(document, reference)
@@ -27520,7 +27528,9 @@ fn validate_mfjs_expanded_depth(
     }
 
     // The document is never mutated during validation, so the node address
-    // is a stable identity for the memo.
+    // is a stable identity for the memo. Insert before walking so a
+    // descendant re-entry skips instead of re-descending; a cycle-tainted
+    // node drops its entry after the walk.
     let state_key = (
         schema as *const Value as usize,
         property_depth,
@@ -27529,11 +27539,8 @@ fn validate_mfjs_expanded_depth(
     if !state.completed.insert(state_key) {
         return Ok(());
     }
-    state.work += 1;
-    if state.work > MFJS_MAX_EXPANDED_STATES {
-        return Err(KimiParameterSchemaError::ResourceLimitExceeded);
-    }
 
+    let guards_before = state.cycle_guard_hits;
     if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
         for property in properties.values() {
             validate_mfjs_expanded_depth(
@@ -27570,6 +27577,9 @@ fn validate_mfjs_expanded_depth(
                 state,
             )?;
         }
+    }
+    if state.cycle_guard_hits != guards_before {
+        state.completed.remove(&state_key);
     }
     Ok(())
 }
@@ -30836,7 +30846,7 @@ mod kimi_tests {
                 }
             }
         });
-        let _ = sanitize_for_kimi(&mut schema);
+        let _ = sanitize_for_kimi_compat(&mut schema);
         let handle = &schema["properties"]["handle"];
         assert_eq!(
             handle["type"],
@@ -30858,7 +30868,7 @@ mod kimi_tests {
         // The null branch still differs from the parent's type — the
         // honest restore applies there too; the typeless shape below
         // shows the push itself is alive.
-        let _ = sanitize_for_kimi(&mut schema2);
+        let _ = sanitize_for_kimi_compat(&mut schema2);
         assert_eq!(
             schema2["properties"]["handle"]["type"],
             json!("object"),
@@ -30873,7 +30883,7 @@ mod kimi_tests {
                 }
             }
         });
-        let _ = sanitize_for_kimi(&mut schema3);
+        let _ = sanitize_for_kimi_compat(&mut schema3);
         assert!(
             !schema3["properties"]["handle"]
                 .as_object()
