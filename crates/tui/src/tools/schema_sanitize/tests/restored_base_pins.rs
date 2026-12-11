@@ -1314,7 +1314,7 @@ fn xai_sanitize_flattens_object_union_with_root_enum_and_not_siblings() {
     // silent below the two-group gate.
     assert_eq!(
         note.as_deref(),
-        Some("At least one of these parameter groups must be provided: `kind`.")
+        Some("At least one of these parameter groups must be provided: `kind`. A top-level `enum`/`not` constraint is not supported by this API and was removed; the remaining schema applies.")
     );
 }
 
@@ -2237,7 +2237,7 @@ fn oneof_semantic_defect_names_rule_and_position() {
     });
     let reason = oneof_semantic_defect(&r2).expect("R2 must fire");
     assert!(
-        reason.starts_with("R2 2 non-discriminating branches at root"),
+        reason.starts_with("R2 non-discriminating branches (early exit at 2) at root"),
         "unexpected R2 reason: {reason}"
     );
 
@@ -2249,7 +2249,7 @@ fn oneof_semantic_defect_names_rule_and_position() {
     // the floors — required-free shapes flatten regardless of floor.
     let reason = oneof_semantic_defect(&r2).expect("R2 must fire");
     assert!(
-        reason.starts_with("R2 2 non-discriminating branches at root"),
+        reason.starts_with("R2 non-discriminating branches (early exit at 2) at root"),
         "unexpected R2 reason: {reason}"
     );
     for floor in [0, 1, 2] {
