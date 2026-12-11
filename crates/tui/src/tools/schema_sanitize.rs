@@ -24571,156 +24571,374 @@ pub fn sanitize_for_kimi_parameters(
     // Work on a clone so a rejected schema remains byte-for-byte unchanged for
     // callers that retain the catalog and retry against another provider.
     let mut candidate = parameters.clone();
-    let constraint_note = sanitize_kimi_parameters_candidate(&mut candidate)?;
+    let _ = sanitize_kimi_parameters_candidate(&mut candidate)?;
     validate_mfjs_parameters(&candidate)?;
     *parameters = candidate;
-    Ok(constraint_note)
+    // The split-2 candidate captured a constraint note from a pre-normalize
+    // Responses flatten; that flatten preempted main-line root rejections
+    // (a root `oneOf` was flattened to a note instead of failing closed),
+    // so the capture is dropped and the note is None until a non-destructive
+    // placement is agreed.
+    Ok(None)
 }
 
 fn sanitize_kimi_parameters_candidate(
     parameters: &mut Value,
 ) -> Result<Option<String>, KimiParameterSchemaError> {
+    if contains_dependent_keywords(parameters) {
+        return Err(KimiParameterSchemaError::UnsupportedKeyword);
+    }
     let Some(root) = parameters.as_object() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
-    if root
+    // OpenAPI 3.1 spells root types as arrays. The exact landings are the
+    // singleton object form and the Pydantic-Optional `["object","null"]`
+    // spelling — whose null member is the same dead-at-root case the root
+    // nullable arm inside the normalize pass drops exactly (function
+    // arguments are wire objects; null was never a valid wire instance at
+    // the root). Any other member set has no exact root form and keeps
+    // failing closed (round-15 review: the property-level array expansion
+    // is exact, but this gate ran ahead of it, so the round-14 expansion
+    // claim was false at the root).
+    let mut root_type_landing: Option<Value> = None;
+    if let Some(Value::Array(members)) = root.get("type") {
+        let names: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
+        if names.len() != members.len() {
+            return Err(KimiParameterSchemaError::RootMustBeObject);
+        }
+        root_type_landing = match names.as_slice() {
+            ["object"] => Some(Value::String("object".to_string())),
+            ["object", "null"] | ["null", "object"] => Some(serde_json::json!({
+                "type": "object",
+                "nullable": true
+            })),
+            _ => return Err(KimiParameterSchemaError::RootMustBeObject),
+        };
+    }
+    if let Some(landing) = root_type_landing {
+        let root_mut = parameters
+            .as_object_mut()
+            .ok_or(KimiParameterSchemaError::RootMustBeObject)?;
+        if let Some(nullable) = landing.get("nullable") {
+            root_mut.insert("nullable".to_string(), nullable.clone());
+        }
+        root_mut.insert(
+            "type".to_string(),
+            landing
+                .get("type")
+                .cloned()
+                .unwrap_or_else(|| Value::String("object".to_string())),
+        );
+    }
+    if parameters
         .get("type")
         .is_some_and(|schema_type| schema_type != "object")
     {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     }
 
-    inline_internal_kimi_root_ref(parameters)?;
-
-    // A function schema's root cannot carry MFJS composition because the
-    // Tool Use documentation requires an object root ("The root of
-    // `parameters` must be an `object`",
-    // https://platform.kimi.ai/docs/api/tool-use, fetched 2026-11-05). The
-    // MFJS specification lists `anyOf` as an applicator without authorizing
-    // it at a parameters root, so on the conflicting documents the strict
-    // face wins: every root union is flattened, and the flatten retains the
-    // dropped required-group contract as a prompt note for the model. (The
-    // 2026-11-04 live probe of the coding endpoint accepted a root union with
-    // 200 — an observation, and per policy never a shipping basis against the
-    // documents.)
-    // MFJS has no conditional keywords. The shared compatibility pass drops
-    // them with a bounded description note instead of sending a shape the
-    // validator would reject (which would drop the whole tool).
-    let constraint_note = sanitize_for_responses(parameters);
-
-    // Restore nullable unions collapsed by the registry's provider-neutral
-    // sanitizer, translate MFJS-safe scalar const values, and normalize nested
-    // composition. This changes model-facing schema guidance only; each tool
-    // keeps responsibility for validating its own arguments. Nested allOf
-    // fails closed.
-    normalize_kimi_compatibility(parameters, true, false)?;
-
-    // MFJS requires `type` to live inside each anyOf branch, never alongside
-    // the union keyword. The root is composition-free at this point, so this
-    // only adjusts valid nested unions.
-    // Main-line depth guard and union projection first (Result carries the
-    // fail-closed diagnostics), then the split-2 type-push pass with its
-    // definition-type threading over `$ref` branches.
-    sanitize_for_kimi(parameters)?;
-    sanitize_for_kimi_compat(parameters);
-
-    // Keywords the MFJS specification does not list are removed before
-    // validation when removal is a semantics-lossless or
-    // soft-constraint-losing simplification, so the tool still ships and the
-    // wire carries only the document's supported set. Anything without such
-    // an equivalent (pattern, format, $schema, prefixItems, nested allOf,
-    // exclusive bounds) is left for the validator to fail closed.
+    // Annotations go first. Every structural pass below judges or merges
+    // around a node's siblings: the union-node whitelist in
+    // `normalize_kimi_compatibility` refused a retained union that carried a
+    // `title`, and the nullable/single-branch collapses merge a branch's
+    // keys into its parent — so an annotation reaching those passes dropped
+    // every Python-SDK/Pydantic tool with an optional or union parameter,
+    // whose generated schemas stamp `title` on every node (round-9 review
+    // P1-1). Only annotations are removed: bounds and dependent keywords are
+    // real constraints, so they remain for validation to reject rather than
+    // being stripped into a wider schema.
     strip_mfjs_advisory_keywords(parameters);
-    // Unsupported `enum` values are NOT stripped: an enum carrying boolean,
-    // null, object, array, or mixed-kind literals is a real constraint the
-    // engine never re-enforces (the supported plugin path forwards input
-    // without revalidating the original schema), so removing the keyword
-    // would silently widen the advertised contract — the exact widening the
-    // boolean-enum fix (review 5910671961) already refuses for fixed pins.
-    // The keyword stays and the validator rejects the whole tool
-    // (review 5914018939): the validator mirrors the MFJS-supported literal
-    // set exactly, so every enum this strip would have removed fails closed
-    // there instead.
-
-    // JSON Schema reads an empty `items` schema as "items are unconstrained",
-    // which is exactly the MFJS-legal shape with the keyword absent. The
-    // engine-local validator requires a concrete `type` on every node, so
-    // `{}` would fail the whole tool with MissingType; repair the equivalent
-    // absent-keyword shape instead of dropping the tool from the request
-    // (the Pinvou browser `evaluate_script` catalog historically shipped
-    // `args: {"type": "array", "items": {}}`).
-    //
-    // Round 48 (fresh review): the premise is ENGINE-LOCAL, not a document
-    // clause. The specification never states that `type` is mandatory, and
-    // it gives `additionalProperties` the DEFAULT value `{}` — which is why
-    // `validate_schema` admits an empty node there through `allow_empty` and
-    // nowhere else (see the call site below). Only the local rule is being
-    // compensated for here, so this repair is semantics-preserving either
-    // way: it removes a keyword whose absence already means "unconstrained".
+    inline_internal_kimi_root_ref(parameters)?;
+    inline_resolvable_kimi_nested_refs(parameters);
+    // Root composition is not rejected here: `normalize_kimi_compatibility`
+    // first collapses exact singleton unions onto their branch (an
+    // `anyOf:[object]` root is the equivalent plain object and must not be
+    // dropped — the final root checks below still reject every surviving
+    // union), so an early rejection would preempt the collapse (review
+    // 4689524141).
+    normalize_kimi_compatibility(parameters, true, false)?;
+    sanitize_for_kimi(parameters)?;
     remove_empty_mfjs_items_schemas(parameters);
 
-    let Some(root) = parameters.as_object() else {
+    let Some(root) = parameters.as_object_mut() else {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     };
-    if root.get("type").and_then(Value::as_str) != Some("object")
-        || root.contains_key("anyOf")
-        || root.contains_key("oneOf")
-        || root.contains_key("allOf")
-        || root.contains_key("$ref")
-    {
+    if root.contains_key("oneOf") || root.contains_key("allOf") || root.contains_key("$ref") {
         return Err(KimiParameterSchemaError::RootMustBeObject);
     }
+    if root.contains_key("anyOf") || root.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(KimiParameterSchemaError::RootMustBeObject);
+    }
+    root.entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
 
-    Ok(constraint_note)
+    Ok(None)
+}
+
+/// Collect the JSON-pointer paths of every `$ref`-carrying schema node whose
+/// remaining keys are instance data or a `description` — the shapes
+/// [`inline_resolvable_kimi_nested_refs`] can inline exactly. The traversal
+/// visits schema positions only (property values, `$defs` entries,
+/// `anyOf`/`oneOf`/`allOf` branches, object-form `additionalProperties`,
+/// `items`), matching [`strip_mfjs_advisory_keywords`]; instance-data values
+/// are never visited. Position-aware like that strip and the depth guard
+/// (round-16 review): the four instance-data keys skip only at schema
+/// positions, so a property literally named `default` carrying the Pydantic
+/// `{$ref, default}` shape is collected like any other. The document root is
+/// skipped — [`inline_internal_kimi_root_ref`] owns that position.
+fn collect_ref_inline_candidates(
+    value: &Value,
+    path: String,
+    in_name_map: bool,
+    candidates: &mut Vec<String>,
+) {
+    const CARRIED_KEYS: &[&str] = &["default", "enum", "const", "description"];
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+    if !path.is_empty()
+        && obj.contains_key("$ref")
+        && obj
+            .keys()
+            .all(|key| key == "$ref" || CARRIED_KEYS.contains(&key.as_str()))
+    {
+        candidates.push(path.clone());
+    }
+    for (key, child) in obj {
+        let child_in_name_map = !in_name_map && is_schema_name_map_keyword(key);
+        if !in_name_map
+            && !child_in_name_map
+            && matches!(key.as_str(), "default" | "enum" | "const" | "examples")
+        {
+            continue;
+        }
+        let child_path = format!("{path}/{}", encode_pointer_segment(key));
+        match child {
+            Value::Object(_) => {
+                collect_ref_inline_candidates(child, child_path, child_in_name_map, candidates)
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    collect_ref_inline_candidates(
+                        item,
+                        format!("{child_path}/{index}"),
+                        child_in_name_map,
+                        candidates,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolve one nested reference the way [`inline_internal_kimi_root_ref`]
+/// does: `#/$defs/` pointers only, bare chained references followed with a
+/// cycle set, resolved target must be an object schema carrying no `$ref`
+/// beside siblings (the chained loop already rejects those). `None` leaves
+/// the candidate for the existing fail-closed paths. The pointer grammar is
+/// DELIBERATELY broader than the validator's single-decoded-name rule:
+/// multi-segment pointers (`#/$defs/A/properties/x`) inline their exact
+/// target instead of earning `InvalidReference` — same admitted set, a
+/// friendlier verdict; a slash-bearing `$defs` NAME still fails later at
+/// the validator's addressable-keys check (round-17 review records the
+/// asymmetry).
+/// Resolve a `#/$defs/...` reference (following a chain of single-key
+/// `$ref` targets) to a BORROWED node of `document`.
+///
+/// The inlining pass used to receive an owned clone and then serialize it to
+/// measure the byte cost, so every candidate paid a full deep clone plus a
+/// full serialization BEFORE the budget check could reject it. With many
+/// references pointing at one large `$defs` entry that is O(refs ×
+/// target_size) work — quadratic in document size — for a result the budget
+/// then discards. Borrowing keeps the measurement free of the clone and lets
+/// the caller cache one serialized size per distinct reference.
+fn resolve_inline_ref_target<'a>(document: &'a Value, reference: &str) -> Option<&'a Value> {
+    let mut visited = HashSet::new();
+    let mut reference = reference;
+    loop {
+        if !reference.starts_with("#/$defs/") {
+            return None;
+        }
+        if !visited.insert(reference.to_string()) {
+            return None;
+        }
+        let target = document.pointer(&reference[1..])?;
+        let target_obj = target.as_object()?;
+        match target_obj.get("$ref") {
+            None => {
+                // A target that itself carries instance data beside its own
+                // content is fine — the exactness guard at the call site
+                // handles collisions.
+                return Some(target);
+            }
+            Some(next) => {
+                if target_obj.len() != 1 {
+                    return None;
+                }
+                reference = next.as_str()?;
+            }
+        }
+    }
+}
+
+fn contains_dependent_keywords(schema: &Value) -> bool {
+    match schema {
+        Value::Object(obj) => {
+            if obj.contains_key("dependentRequired") || obj.contains_key("dependentSchemas") {
+                return true;
+            }
+            obj.iter().any(|(key, child)| {
+                if matches!(key.as_str(), "default" | "enum" | "const" | "examples") {
+                    return false;
+                }
+                // Name → schema maps: `dependencies` joins the arm so its
+                // object-form entries' schemas reach the scan — the generic
+                // arm skipped an entry keyed `default`/`enum`/`const`/
+                // `examples` as instance data and missed the nested
+                // dependent keyword that the strip pass (same walk set)
+                // removes, leaving the note unsurfaced.
+                if matches!(
+                    key.as_str(),
+                    "properties" | "$defs" | "definitions" | "patternProperties" | "dependencies"
+                ) {
+                    return child
+                        .as_object()
+                        .is_some_and(|map| map.values().any(contains_dependent_keywords));
+                }
+                contains_dependent_keywords(child)
+            })
+        }
+        Value::Array(items) => items.iter().any(contains_dependent_keywords),
+        _ => false,
+    }
+}
+
+/// Inline nested `#/$defs/...` references whose spelling blocks an exact
+/// normalization, in two shapes:
+///
+/// (a) a schema node whose only siblings are instance data (`default`/
+///     `enum`/`const`) and a `description` — the validator rejects instance
+///     data beside `$ref`, although the inlined form is exact. This is the
+///     common Pydantic v2 `{"$ref": ..., "default": ...}` property shape;
+/// (b) any other `$ref`-carrying schema node on the walk's schema positions —
+///     notably a bare `{$ref}` branch inside a retained union, where the
+///     distributor's three-valued admission cannot prove a reference arm and
+///     a node-level `default`/`enum` would decline although the inlined
+///     union admits provably (round-13's Unproven-decline stays in force for
+///     references this pass cannot resolve exactly).
+///
+/// References resolve through the same pointer rules as
+/// [`inline_internal_kimi_root_ref`] (single document, chained bare
+/// references followed, cycle set, `#/$defs/` only) and the resolved target
+/// must be a plain object schema. Total inlined bytes are capped at the
+/// document budget, so a wide shared-`$defs` fan-out cannot grow the wire
+/// form past what the validator accepts anyway. A candidate whose target
+/// already carries a colliding instance-data key is left untouched (the
+/// existing fail-closed paths reject the original spelling).
+fn inline_resolvable_kimi_nested_refs(parameters: &mut Value) {
+    // Two passes: a freshly inlined target may itself carry a bare-ref
+    // union branch (a model whose field is another named union), and the
+    // second pass inlines that inner reference with the same guards.
+    for _ in 0..2 {
+        let mut candidates: Vec<String> = Vec::new();
+        collect_ref_inline_candidates(parameters, String::new(), false, &mut candidates);
+        // The snapshot clone only pays for itself when there is something
+        // to inline; a candidate-free pass cannot change the document, so
+        // a second pass would find nothing either (round-16 review).
+        if candidates.is_empty() {
+            break;
+        }
+        let document = parameters.clone();
+        let mut inlined_bytes = 0usize;
+        let mut inlined_sizes: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for path in candidates {
+            let Some(node) = parameters.pointer_mut(&path) else {
+                continue;
+            };
+            let Value::Object(node_map) = node else {
+                continue;
+            };
+            let Some(reference) = node_map.get("$ref").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(resolved) = resolve_inline_ref_target(&document, reference) else {
+                continue;
+            };
+            // One serialized size per distinct reference per pass: many
+            // candidates commonly point at the same `$defs` entry, and
+            // re-serializing it per candidate was the quadratic hot path.
+            let added = *inlined_sizes
+                .entry(reference.to_string())
+                .or_insert_with(|| {
+                    serde_json::to_vec(resolved)
+                        .map(|encoded| encoded.len())
+                        .unwrap_or(usize::MAX)
+                });
+            if inlined_bytes.saturating_add(added) > MFJS_MAX_SCHEMA_BYTES {
+                continue;
+            }
+            let carried: Vec<(String, Value)> = node_map
+                .iter()
+                .filter(|(key, _)| {
+                    matches!(key.as_str(), "default" | "enum" | "const" | "description")
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let Some(mut inlined) = resolved.as_object().cloned() else {
+                continue;
+            };
+            let mut exact = true;
+            for (key, value) in carried {
+                match inlined.get(key.as_str()).cloned() {
+                    None => {
+                        inlined.insert(key, value);
+                    }
+                    Some(existing) if schema_value_comparison(&existing, &value) == Some(true) => {}
+                    Some(_) => {
+                        exact = false;
+                        break;
+                    }
+                }
+            }
+            if !exact {
+                continue;
+            }
+            inlined_bytes += added;
+            *node = Value::Object(inlined);
+        }
+    }
 }
 
 
 /// Remove the advisory keywords the MFJS specification does not support from
 /// every schema node of a Kimi parameters document.
 ///
-/// The strip/fail-closed boundary this function embodies is the module's
-/// degradation policy: keywords whose removal is lossless (annotations) or
-/// loses only a soft constraint (numeric bounds) are stripped so the wire
-/// still carries the document's supported set; form keywords with no
-/// document support that materially steer generation (`pattern`, `format`,
-/// `prefixItems`, …) keep the baseline whole-tool removal — better a missing
-/// tool than an unguaranteed shape. Source-comparison note (not a shipping
-/// basis): the walle implementation carries `pattern` and friends in its
-/// `FutureKeywords` set — future, i.e. not currently validated — which is
-/// consistent with, and only corroborates, keeping them off the wire.
+/// Only lossless annotations (`title`, `$comment`, `$id`) are removed. The
+/// specification's supported keyword set is closed, and min/max bounds are
+/// validation constraints rather than advisory hints: they stay in the
+/// document so `validate_mfjs_parameters` rejects them. Pattern, format,
+/// prefixItems, exclusive bounds, and unsupported composition fail the same
+/// way. Source-comparison note: walle's `FutureKeywords` are not a shipping
+/// basis for widening this whitelist.
 ///
-/// The specification's supported keyword set is closed ("若官方规范中的某些
-/// 概念、关键字或特性在本文档中未被提及，则表示当前 MFJS 尚未提供官方支持",
-/// <https://github.com/MoonshotAI/walle/blob/main/docs/mfjs-spec.zh.md>,
-/// fetched 2026-11-05), and its unsupported-features list names the
-/// annotation group (`title`, `$comment`) explicitly. The bound keywords
-/// (`minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`)
-/// and the document identity keyword `$id` are likewise unlisted. Stripping
-/// them is either semantics-lossless (annotations) or loses only soft
-/// constraints (bounds the model is free to violate without breaking the
-/// call), so removal keeps the tool shippable instead of degrading it —
-/// strictly more conservative on the wire than shipping an unlisted keyword.
-/// Every other unlisted keyword (pattern, format, $schema, prefixItems,
-/// exclusive bounds, nested allOf) has no such simplification equivalent and
-/// is left for `validate_mfjs_parameters` to fail closed.
+/// The traversal visits schema positions only, never instance data beneath
+/// `default`, `enum`, or `const`.
 ///
 /// The traversal matches `remove_empty_mfjs_items_schemas`: property values,
-/// `$defs` entries, `anyOf` branches, object-form `additionalProperties`, and
-/// `items` are the schema-value positions. `oneOf`/`allOf` need no visit:
-/// this runs after `normalize_kimi_compatibility`, which has already
-/// converted or rejected every such node.
+/// `$defs` entries, `anyOf`/`oneOf`/`allOf` branches, object-form
+/// `additionalProperties`, and `items` are the schema-value positions.
+/// `oneOf`/`allOf` branches are visited because this runs before
+/// `normalize_kimi_compatibility`, whose nullable and single-branch
+/// collapses merge such a branch's keys into its parent: an annotation
+/// inside the branch would otherwise survive the merge to the validator.
+/// Schema values under keywords MFJS rejects outright (`contains`,
+/// `prefixItems`, `patternProperties`, `not`, `if`/`then`/`else`,
+/// `propertyNames`, `unevaluatedProperties`, `unevaluatedItems`) need no
+/// visit: the keyword itself fails closed at validation.
 fn strip_mfjs_advisory_keywords(value: &mut Value) {
-    const ADVISORY_KEYWORDS: [&str; 9] = [
-        "title",
-        "$comment",
-        "$id",
-        "minLength",
-        "maxLength",
-        "minimum",
-        "maximum",
-        "minItems",
-        "maxItems",
-    ];
+    const ADVISORY_KEYWORDS: [&str; 3] = ["title", "$comment", "$id"];
     let Some(obj) = value.as_object_mut() else {
         return;
     };
@@ -24734,9 +24952,11 @@ fn strip_mfjs_advisory_keywords(value: &mut Value) {
             strip_mfjs_advisory_keywords(child);
         }
     }
-    if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
-        for branch in branches.iter_mut() {
-            strip_mfjs_advisory_keywords(branch);
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = obj.get_mut(keyword).and_then(Value::as_array_mut) {
+            for branch in branches.iter_mut() {
+                strip_mfjs_advisory_keywords(branch);
+            }
         }
     }
     if let Some(additional) = obj.get_mut("additionalProperties")
