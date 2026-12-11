@@ -738,6 +738,152 @@ official GitHub API endpoint. If a configured `update_uri` cannot be fetched or
 parsed and a release mirror env var is set, the TUI falls back to that mirror
 instead of failing startup.
 
+### DeepSeek strict tool schema mode (`strict_tool_mode`)
+
+```toml
+strict_tool_mode = true
+```
+
+Off by default. When enabled, every tool-bearing request sets
+`tool_choice: "required"` (on routes that accept a forced choice) and reshapes
+every active tool schema to DeepSeek's strict contract: optional parameters are removed from the schema (each
+removal is reported in the tool description — up to 20 names individually,
+the remainder counted), every object node has its declared properties
+forced `required` and `additionalProperties` forced `false` (an
+`additionalProperties` on a non-object node fails the tool closed),
+non-numeric `const` values land on
+`enum` (a `const: null` fails the tool closed instead), and
+conditional-requirement tables strip only when they are inert — an empty
+table, or `dependentRequired`/`dependencies` entries whose value is `true`
+(an inert table asserts nothing); any schema-valued entry
+(`dependentSchemas`), or a `dependentRequired`/`dependencies` entry whose
+value is an object, an array, or boolean `false`, fails the tool closed
+(rounds 28/33/34) — no conditional drop carries a per-tool note; the notes
+below belong to optional-parameter removals. A second keyword family
+widens **silently** — removed with no per-tool note because dropping them
+only widens what the endpoint accepts: `uniqueItems`, the
+property/containment count bounds (`minProperties`/`maxProperties`/
+`minContains`/`maxContains`), the length and item-count bounds
+(`minLength`/`maxLength`/`minItems`/`maxItems`), `format` values outside the
+documented set, draft-4 boolean exclusive bounds (a boolean `true` beside a
+numeric bound converts to the lossless exclusive spelling — rounds 40/41;
+only a bound-less `true` or a `false` drops), the content family
+(`contentEncoding`/`contentMediaType`/`contentSchema` — string-instance
+assertions outside the documented subset; round 29), and well-formed bounds/
+`pattern`/`format` values sitting beside a declared (or pipeline-injected)
+type they cannot apply
+to (round 28: the domain-mismatch strip, silent by design). Annotation
+keywords (`title`, `description`, `examples`, `default`,
+`readOnly`, `writeOnly`, `deprecated`) ship verbatim
+under `strict: true` — they assert nothing the strict subset constrains.
+The identifier and dialect keywords fail closed instead: `$id` and
+`$dynamicRef` (round 29 — `$id` re-bases URI resolution on a conformant
+wire while the pipeline's resolvers read pointers against the document
+root, and `$dynamicRef` is undocumented by the DeepSeek contract), and
+since round 47 their siblings `$schema`, `$anchor`, `$dynamicAnchor`,
+`$recursiveAnchor`, and `$vocabulary` fail closed beside them (earlier
+revisions shipped them verbatim; they address validators and dialect
+processors this wire does not run).
+Two carve-outs: on thinking-enabled requests to the DeepSeek chat dialect,
+the `tool_choice` key is omitted entirely because the chat wire rejects
+forced choices beside thinking; and on the DeepSeek Anthropic-Messages
+dialect the whole `tool_choice` key is omitted whenever thinking is on the
+wire, for every value (the drop is logged at the request site) — non-DeepSeek
+traffic on that wire keeps `tool_choice`. On routes whose model resolves to
+the Responses endpoint the reshaping still runs, but that wire itself
+hardcodes `strict: false` per tool and sends `tool_choice: "auto"`, so no
+strict enforcement reaches the endpoint. `required` applies to every other
+request on the route — including a request whose catalog carries
+directive-relaxed refusals (below), where the flag setting still holds. One
+route class carries a wire-level exception: on the canonical **non-beta**
+DeepSeek chat endpoints (`https://api.deepseek.com`,
+`https://api.deepseek.com/v1`) the chat wire strips the per-tool
+`function.strict` flag (those endpoints do not document strict mode), so the
+flag itself ships on the canonical `/beta` endpoints and on every other
+host; reshaping and `tool_choice` are unaffected there. URL spellings the
+URL standard would normalize — a trailing-dot host, percent-escaped host
+bytes, the Unicode dot separators, an explicit `:443` — and malformed
+spellings (whitespace, query or fragment strings) are transport details,
+not scope: the flag follows the setting regardless of which spelling dials
+which host.
+
+The funnel grades per tool and mixed sets ship. A tool that cannot ship the
+strict contract — root alternatives, required nullables, a schema carrying
+any keyword above that fails closed, or a runtime that demands
+schema-optional parameters — is directive-relaxed: it ships `strict: false`
+with its authored schema and description verbatim, while the shapable tools
+in the same request carry `strict: true` with their reshaped schemas. No
+active tool ships silently unmarked. Six tools are refused by name on their
+keyword or runtime shape: `update_goal` and `send_later` (their runtimes
+demand schema-optional parameters), `agent`, `agents/message`,
+`agents/followup`, and `Web`. `agent` (the model-facing sub-agent surface)
+carries its per-action requirements in a `dependentSchemas` table the
+strict contract cannot express: the gate refuses the tool on the keyword
+itself (the strict path never strips it; the runtime-truth sentence
+describes what would break without that arm — under strict every targeted
+call would be rejected, with only `roster`, a scope-less `status`, and the
+vacuous `wait` answering), and it ships non-strict with its authored schema
+beside its strict catalog-mates. `agents/message` and `agents/followup`
+are model-hidden (never offered to the model), so their entries are
+defense-in-depth. `send_later`'s read-only `list` action would have stayed
+usable and is refused with the tool — one honest omission priced over a
+half-usable strict entry. `tool_choice` follows the flag, not the funnel
+outcome: it stays `required` on routes that accept a forced choice even
+when the catalog carries directive-relaxed refusals. The child sub-agent
+surface requests with `auto` regardless.
+
+Tools that stay strict but lose per-action parameters carry a note naming
+what stopped working. Eleven tools carry such a note:
+`todo_write` writes every item pending (the item `status` is removed),
+`start_registry_mcp_server` cannot start a registry whose servers declare
+required launch arguments **without defaults** (`arguments` is removed —
+a defaulted argument still supplies its default), `bash` loses the
+sandbox-escalation retry (its `sandbox_permissions`/`justification` pair is
+removed), `Git` loses the `show`/`blame` actions (`rev`/`path` are
+removed), `remember` loses the workspace `scope` and with it the
+`revise`/`retire` actions (`replaces`/`evidence` are removed; `append`
+stays the default action), `lsp` loses the position-taking actions (`line`
+is removed), `task_shell_wait` loses explicit waits and gate-evidence
+recording (`wait`/`timeout_ms`/`gate`/`command` are removed; a wait
+returns an immediate status snapshot, completion arrives by the usual
+automatic delivery), `retrieve_tool_result` keeps only the summary mode,
+`pandoc_convert` requires `output_path` so binary targets are gone,
+`Run` loses background and custom-gate forms, and `read_media`
+loses region cropping and the detail preference. The sentence in each
+tool's note is authoritative for that tool.
+
+The setting applies on every route (third-party gateways, OpenAI wires,
+non-official hosts included): the flag follows the setting, and the
+reshaping follows DeepSeek's documents — a schema keyword another provider
+documents (e.g. `minItems`/`maxItems` on OpenAI) is still stripped, which is
+why the refusals above ship `strict: false` instead of a narrowed contract
+under a strict flag. Three provider-agnostic schema fixes apply on
+every route (including strict-off ones) because the strict contract needs
+them: the shared schema sanitizer no longer corrupts literal values or
+keyword-named properties; a colliding single-element `anyOf`/`oneOf`/
+`allOf` — and a nullable union whose surviving branch disagrees with its
+parent — now keep the authored composition instead of merging into it (on
+Moonshot this means a pathological schema that previously shipped now
+drops from the request via the omitted-tools list, fail-closed); and the
+`remember` tool's schema marks `note` required (its runtime already
+rejects a missing `note` for append and revise; `retire` ignores the field
+but the schema now demands it — the over-require is deliberate, one
+honest schema over a per-action split the strict subset cannot express,
+and an all-optional schema
+would leave strict mode nothing to keep). `purge_context` builds its
+request outside the catalog funnel and carries `strict: Some(true)` on
+every provider (the census's per-tool schema honesty: its schema ships
+shaped like any other strict tool, and its optional refinement parameters
+are removal-contract material).
+The `codewhale doctor` strict-mode verdict grades the current route by its
+URL: `disabled` (setting off), `schema_relaxed` (`tool_schema_policy =
+"relaxed"` — `required` tool choice stays on, but no strict-schema
+preparation runs and engine `Tool.strict` is `Some(false)`), `ready` (the
+route's base URL is the canonical `https://api.deepseek.com/beta` endpoint,
+where the wire keeps the flag), `fallback_non_beta` (one of the canonical
+non-beta endpoints, where the chat wire strips the flag), or
+`custom_endpoint` (any other base URL, where the flag ships).
+
 ## Workshop output budgets
 
 `[workshop]` still routes oversized tool results through the synthesis
@@ -1871,7 +2017,7 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 - `context_window` (integer, optional provider-table key): override the total context window for the active `[providers.<name>]` route when an OpenAI-compatible gateway, hosted model alias, or self-hosted runtime has a different limit than Codewhale's static model table. For example, `[providers.openai] context_window = 1000000` lets an OpenAI-compatible DashScope/Qwen route budget against a 1M-token window instead of the conservative fallback. For Kimi Code K3, keep `model = "k3"` and set `[providers.moonshot] context_window = 1048576` only when the membership plan includes 1M access; otherwise omit it to retain the 262,144-token safe baseline. The value must be greater than 0 and affects prompt context notes, compaction thresholds, context-pressure checks, and request output caps. Full resolution order, and how to see which rung produced the current window: [Context length (context window)](#context-length-context-window).
 - `path_suffix` (string, optional provider-table key): override the chat-completions path for OpenAI-compatible gateways that do not serve `/v1/chat/completions`. For example, `[providers.openai] path_suffix = "/chat/completions"` sends chat requests to the unversioned base URL plus `/chat/completions`; `models` and `beta/*` requests keep their normal routing.
 - `reasoning_stream_style` (string, optional provider-table key): override how streaming reasoning is separated from answer text for the active provider route. Use `separate_field` for `reasoning_content` / `reasoning` deltas, `inline_tags` for gateways that stream `<think>...</think>` inside `delta.content`, or `none` to render incoming content exactly as answer text.
-- `wire` (string, optional provider-table key): select the wire protocol the active route speaks. On a named custom-provider table (`[providers.<name>] kind = "openai-compatible"` selected with `provider = "<name>"`), `wire = "responses"` (aliases `responses-api`, `openai-responses`, `openai-responses-api`, `response-api`, `responses-compat`, ...) switches the route to the OpenAI Responses API at `{base}/responses`, and `wire = "anthropic"` (aliases `messages`, `claude`, `anthropic-messages`, `anthropic-compatible`, `anthropic-compat`) switches it to the Anthropic Messages API at `{base}/messages`; `wire = "chat"` / `wire = "openai"` or omitting the key keeps the default OpenAI Chat Completions contract. The dialect is the route's wire everywhere — the per-turn client binding, receipts, preflight, the `/provider` row, encrypted-reasoning capture, and prompt-suggestion eligibility (suggestions only speak Chat Completions and stay off on a non-chat custom route) — and the built-in OpenAI-compatible `/v1/chat/completions` pass-through rejects a non-chat custom table with `provider_wire_format_unsupported` instead of forwarding it a chat body. An unrecognized value (a typo such as `respones`) degrades to the default Chat policy with a warning naming the table: fix the spelling rather than assuming the endpoint is served. Dual-protocol built-in vendors (DeepSeek, MiniMax, Model Studio) accept the same key for their narrower `openai` / `anthropic` dialect space and degrade silently on anything else.
+- `wire` (string, optional provider-table key): select the wire protocol the active route speaks. On a named custom-provider table (`[providers.<name>] kind = "openai-compatible"` selected with `provider = "<name>"`), `wire = "responses"` (aliases `responses-api`, `openai-responses`, `openai-responses-api`, `response-api`, `responses-compat`, ...) switches the route to the OpenAI Responses API at `{base}/responses`, and `wire = "anthropic"` (aliases `messages`, `claude`, `anthropic-messages`, `anthropic-compatible`, `anthropic-compat`) switches it to the Anthropic Messages API at `{base}/messages`; `wire = "chat"` / `wire = "openai"` or omitting the key keeps the default OpenAI Chat Completions contract. The dialect is the route's wire everywhere — the per-turn client binding, receipts, preflight, the `/provider` row, encrypted-reasoning capture, and prompt-suggestion eligibility (suggestions only speak Chat Completions and stay off on a non-chat custom route) — and the built-in OpenAI-compatible `/v1/chat/completions` pass-through rejects a non-chat custom table with `provider_wire_format_unsupported` instead of forwarding it a chat body. An unrecognized value (a typo such as `respones`) degrades to the default Chat policy with a warning naming the table: fix the spelling rather than assuming the endpoint is served. Dual-protocol built-in vendors (DeepSeek, MiniMax, Model Studio) accept the same key for their narrower `openai` / `anthropic` dialect space and degrade silently on anything else. For the DeepSeek family the key changes no dispatch on the built-in tables: a `wire = "anthropic"` there leaves the built-in dispatch untouched — including a model whose offering resolves to the Responses endpoint, which still dispatches Responses (the strict-doctor verdicts describe that resolved dispatch, e.g. `responses_dialect` for the flash offering). The other dual-protocol built-ins split the other way, and this is per family, not global: the MiniMax and Model Studio tables honor the key everywhere the client sees it — the client construction binds the dialect the key names (dispatch included), and the doctor's strict section and its unresolved-route wire fallback read the same composition — while a resolved route's `wire_protocol` line answers the resolved candidate's own protocol, which meets the key through the endpoint resolver's default-endpoint selection when no `base_url` is configured (`wire = "anthropic"` picks the Anthropic-compatible default base URL). The DeepSeek (model-aware) tables are the key-inert half: their dispatch re-derives from the resolved route, and the endpoint resolver deliberately does not read the key either — without a `base_url` these tables dial their default chat endpoint no matter what the key says, because a key-driven endpoint flip would strand the resolved model candidate on the vendor Anthropic URL — a path outside the canonical official URL set, where the route resolver's custom-endpoint rule forces the `chat` endpoint key and the session would POST chat payloads to a Messages-only host. (The wire-keyed default-endpoint selection described above is the MiniMax and Model Studio half; the core config crate's non-doctor resolver still honors the key for DeepSeek, but no launch, client binding, receipt, or doctor surface in this application reads it.) A named custom-provider table (`[providers.<name>]`) honors the key for the whole route; this split is pre-existing resolver behavior, documented here since round 25, and the client-side pin (`wire_dialect_key_gates_fixed_family_dispatch_and_stays_out_of_model_aware`) states it as "Fixed-family dispatch must honor the key its endpoint resolver honors".
 - `[providers.<name>.auth]` (table, optional): provider-scoped auth source metadata. `source = "command"` stores a command argv plus optional `timeout_ms`; `source = "secret"` stores a `secret_id`. This slice lets provider readiness, `/provider`, and doctor JSON report the auth source class without exposing command argv output or secret values; executing commands and resolving external secret material is handled by the follow-up resolver work.
 - `insecure_skip_tls_verify` (bool, optional provider-table key): legacy compatibility key, disabled by default. When true on the active provider table, provider clients reject the configuration instead of skipping TLS certificate verification. Use `SSL_CERT_FILE` for corporate or private CA bundles; `codewhale doctor` reports stale uses of this setting.
 - `tool_schema_policy` (string, optional): `auto` (default) or `relaxed`. `auto` preserves every engine tool's incoming `strict` value and the existing strict-schema preparation selected by route-effective `strict_tool_mode`. `relaxed` sets engine-level `Tool.strict = Some(false)` on every selected tool without additional strict-schema preparation, even when `strict_tool_mode = true`; it does not change `tool_choice`. Provider-specific wire normalization and strict-flag stripping still apply, so this setting does not guarantee that every provider receives `function.strict = false` or an unchanged wire schema. This provider-neutral engine setting applies to parent and subagent requests.

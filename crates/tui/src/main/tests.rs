@@ -513,6 +513,11 @@ fn doctor_mcp_reports_redact_url_argv_and_env_values() {
 }
 #[test]
 fn doctor_provider_json_redacts_every_credential_url_to_its_authority() {
+    // Round 33: the launch-surface derivation reads persisted settings, so
+    // the loop must run on a sealed empty home — an ambient
+    // `default_provider` would re-point every iteration through one
+    // provider and silently collapse the coverage the loop exists for.
+    let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
     let mut providers = crate::config::ApiProvider::all().to_vec();
     providers.push(crate::config::ApiProvider::DeepseekCN);
 
@@ -521,7 +526,12 @@ fn doctor_provider_json_redacts_every_credential_url_to_its_authority() {
             provider: Some(provider.as_str().to_string()),
             ..Config::default()
         };
-        let report = doctor_provider_model_report_json(&config);
+        let surface = doctor_launch_surface_full(&config);
+        let report = doctor_provider_model_report_json(
+            &config,
+            &surface,
+            &resolve_credential_diagnostic_for(&surface),
+        );
         for field in ["credential_url", "credential_docs_url"] {
             let Some(value) = report["auth"][field].as_str() else {
                 continue;
@@ -542,6 +552,11 @@ fn doctor_provider_json_redacts_every_credential_url_to_its_authority() {
 }
 #[test]
 fn doctor_provider_url_reports_omit_secret_capable_components() {
+    // The api target and route report derive the launch surface (a
+    // settings read): an ambient launch override or a shared-root
+    // `default_provider` would re-point the report and vacuously pass the
+    // negative sentinel asserts (round 35 seal sweep).
+    let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
     let sentinels = [
         "PROVIDER-URL-USER-SENTINEL",
         "PROVIDER-URL-PASSWORD-SENTINEL",
@@ -644,7 +659,11 @@ fn hosted_provider_does_not_probe_without_explicit_opt_in() {
 }
 #[test]
 fn resolve_api_key_source_does_not_clone_openai_codex_env_tokens() {
-    let _guard = crate::test_support::lock_test_env();
+    // Round 34: the report below derives a launch surface (a settings
+    // read), so the same seal the redaction-loop test carries applies —
+    // an ambient identity export or a real settings document must not
+    // re-point it.
+    let _sealed_settings_env = crate::test_support::sealed_empty_settings_env();
     let sentinel = "OPENAI-CODEX-ACCESS-TOKEN-SENTINEL";
     let _token = crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", sentinel);
     let _legacy_token = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
@@ -654,7 +673,13 @@ fn resolve_api_key_source_does_not_clone_openai_codex_env_tokens() {
     };
 
     let source = resolve_api_key_source(&config);
-    let report = doctor_provider_model_report_json(&config).to_string();
+    let surface = doctor_launch_surface_full(&config);
+    let report = doctor_provider_model_report_json(
+        &config,
+        &surface,
+        &resolve_credential_diagnostic_for(&surface),
+    )
+    .to_string();
 
     assert_eq!(source, ApiKeySource::OAuth);
     assert_eq!(doctor_api_key_source_label(source), "oauth_unprobed");
@@ -837,6 +862,9 @@ fn unavailable_sentinel_routes_stay_distinct_from_unknown_and_unprobed() {
     std::fs::create_dir_all(&workspace).expect("workspace");
     let _home =
         crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", temp.path().join("codewhale-home"));
+    // Round 34: the asserts below derive launch surfaces, so an ambient
+    // identity export must not re-point them past the sealed home.
+    let _ambient = crate::test_support::remove_ambient_launch_env();
 
     for sentinel in [crate::config::API_KEYRING_SENTINEL, "  __KEYRING__  "] {
         let mut custom = std::collections::HashMap::new();
@@ -866,7 +894,13 @@ fn unavailable_sentinel_routes_stay_distinct_from_unknown_and_unprobed() {
             )
         );
         assert!(!doctor_has_credentials_or_local_runtime(&named_custom));
-        let setup = doctor_setup_report_json(&named_custom, &workspace);
+        let setup_surface = doctor_launch_surface_full(&named_custom);
+        let setup = doctor_setup_report_json_for(
+            &named_custom,
+            &setup_surface,
+            &resolve_credential_diagnostic_for(&setup_surface),
+            &workspace,
+        );
         assert_eq!(setup["credential"]["source"], "secret_store_unavailable");
         assert_eq!(setup["credential"]["availability"], "unavailable");
         assert_eq!(setup["credential"]["ready"], false);
@@ -1102,6 +1136,9 @@ fn credential_declarations_do_not_certify_setup_or_fleet_readiness() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
     let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", &codewhale_home);
+    // Round 34: the readiness asserts derive launch surfaces, so an
+    // ambient identity export must not re-point them past the sealed home.
+    let _ambient = crate::test_support::remove_ambient_launch_env();
     let _declared_value =
         crate::test_support::EnvVarGuard::set("TEST_DECLARED_API_KEY", "MUST-NOT-BE-READ");
 
@@ -1118,7 +1155,13 @@ fn credential_declarations_do_not_certify_setup_or_fleet_readiness() {
         env_diagnostic.availability,
         CredentialAvailability::NotProbed
     );
-    let env_setup = doctor_setup_report_json(&env_config, &workspace);
+    let setup_surface = doctor_launch_surface_full(&env_config);
+    let env_setup = doctor_setup_report_json_for(
+        &env_config,
+        &setup_surface,
+        &resolve_credential_diagnostic_for(&setup_surface),
+        &workspace,
+    );
     assert_eq!(env_setup["credential"]["ready"], false);
     assert_eq!(
         env_setup["operate_fleet"]["provider"]["auth"]["present_or_local"],
