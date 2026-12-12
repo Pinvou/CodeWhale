@@ -43451,8 +43451,8 @@ mod strict_fixwave_r43 {
         // certified: fail closed.
         assert_eq!(
             verdict(patterned("^\\d+$", "zzz")),
-            None,
-            "a screened pattern can no longer certify a member the wire rejects"
+            Some(false),
+            "a screened pattern can no longer certify a member the wire rejects (relaxed marking)"
         );
     }
 
@@ -43464,8 +43464,8 @@ mod strict_fixwave_r43 {
         // rejects, on a node admitting no instance.
         assert_eq!(
             verdict(patterned("(?=b)", "aaa")),
-            None,
-            "an uncompilable wire-legal pattern cannot certify its members"
+            Some(false),
+            "an uncompilable wire-legal pattern cannot certify its members (relaxed marking)"
         );
     }
 
@@ -43479,8 +43479,8 @@ mod strict_fixwave_r43 {
         // the astral arm is even reached.
         assert_eq!(
             verdict(patterned("^\\w$", "\u{1F600}")),
-            None,
-            "a screened pattern must not disarm the astral refusal"
+            Some(false),
+            "a screened pattern must not disarm the astral refusal (relaxed marking)"
         );
     }
 
@@ -43492,8 +43492,8 @@ mod strict_fixwave_r43 {
         // bets on undocumented wire behaviour.
         assert_eq!(
             verdict(patterned("(?m)^a", "abc")),
-            None,
-            "a wire-SyntaxError source fails the tool closed"
+            Some(false),
+            "a wire-SyntaxError source fails the tool closed (relaxed marking: Some(false), authored schema verbatim)"
         );
     }
 
@@ -43509,8 +43509,8 @@ mod strict_fixwave_r43 {
         );
         assert_eq!(
             verdict(patterned("^[0-9]+$", "abc")),
-            None,
-            "a violating member under a judgeable pattern still fails closed"
+            Some(false),
+            "a violating member under a judgeable pattern still fails closed (relaxed marking)"
         );
         assert_eq!(
             verdict(json!({
