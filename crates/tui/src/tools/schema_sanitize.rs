@@ -1177,14 +1177,14 @@ pub(crate) const STRICT_LITERAL_KEYS: &[&str] =
 /// is replaced by the enforced shape, its description gains the removal
 /// note, and its `strict` flag is set — including on a `false` return,
 /// where the tools that DID pass keep `strict: Some(true)` beside the ones
-/// that did not. The only production caller therefore treats `false` as
-/// all-or-nothing: `core/engine/tool_catalog.rs::active_tools_for_request`
-/// discards the reshaped slice wholesale, recomputes the pristine pre-funnel
-/// set from its immutable inputs (it deliberately does NOT snapshot before
-/// the funnel — see the note there) and clears every `strict` flag. A
-/// second caller that ignored this would reintroduce the round-44 mixed-set
-/// defect (some tools strict, some not, in one request) — the caller, not
-/// this function, is what makes the contract all-or-nothing.
+/// that did not. The caller ships per-tool verdicts: a refused tool is
+/// marked `strict: Some(false)` here with its authored schema verbatim
+/// (the built-in tool directive's relaxed marking), so a `false` return
+/// means the request carries a MIXED set — relaxed tools beside
+/// `strict: true` siblings — which is the intended contract, not a
+/// defect. The caller
+/// (`core/engine/tool_catalog.rs::active_tools_for_request`) deliberately
+/// does not consult the boolean (see the note there).
 ///
 /// Incompatible includes schemas the documented strict subset cannot
 /// represent faithfully: root alternatives, required nullables (`nullable`
@@ -1204,15 +1204,17 @@ pub(crate) const STRICT_LITERAL_KEYS: &[&str] =
 /// the enforced shape, so a null-carrying shape under an *optional* property
 /// is exempt: the removal already represents it faithfully.
 ///
-/// Callers gate this pipeline through the single predicate
-/// `crate::config::strict_tool_mode_for_route` (`core/engine.rs`,
-/// `tools/subagent/mod.rs`, `lib.rs`) — NOT through
-/// `crate::config::route_is_official_deepseek_family`, which round 44 made
-/// non-equivalent (the predicate additionally excludes
-/// `ApiProvider::DeepseekAnthropic` and requires a canonical `/beta` URL).
-/// The reshaping follows DeepSeek's strict-mode documents and would strip
-/// keywords other providers document (e.g. `minItems`/`maxItems` on
-/// OpenAI).
+/// The pipeline keys on the raw `strict_tool_mode` config flag at every
+/// consuming surface (the engine turn loop, the per-step rebuild, the
+/// child sub-agent, preview) — the route-scoped predicate
+/// `crate::config::strict_tool_mode_for_route` has no production callers
+/// and survives for its tests only. The reshaping follows DeepSeek's
+/// strict-mode documents and would strip keywords other providers
+/// document (e.g. `minItems`/`maxItems` on OpenAI); on a route whose wire
+/// cannot carry the strict flag (the OpenAI Responses serializer
+/// hardcodes `strict: false`), the narrowed declaration ships WITHOUT a
+/// strict flag — a narrowing with no strict benefit that this contract
+/// accepts explicitly.
 pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
     let mut all_strict = true;
     for tool in tools {
@@ -4445,9 +4447,9 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
 /// 6256631068 — the scoped `read` strict catalog removed `offset`/`limit`
 /// while the file reader's default truncation still told the model to
 /// continue with `offset`). A tool losing any of these fails the strict
-/// gate and ships non-strict, which under the catalog's all-or-nothing
-/// fallback keeps the whole request on its original schemas and preserves
-/// a callable continuation. Name-based and disclosed as such: the schema
+/// gate and ships `strict: Some(false)` with its authored schema
+/// verbatim, so the continuation stays callable beside `strict: true`
+/// siblings. Name-based and disclosed as such: the schema
 /// cannot say which parameters a tool's runtime needs for ordinary use,
 /// so a future tool that truncates without a representable continuation
 /// adds its parameter name here.
@@ -4717,9 +4719,9 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     // `compiled_documented_pattern` in the string-domain walk then returns
     // `BudgetExhausted` → `None` → `node_refuses`: the gate whose whole
     // job is judging `pattern` sources was refused by ANOTHER gate's
-    // spend. Because the caller is all-or-nothing
-    // (`active_tools_for_request`), one tool's cold-thread starvation
-    // drops the entire catalog out of strict mode for the request.
+    // spend. The pool is per tool (refilled in
+    // `prepare_tools_for_strict_mode`), so starvation costs only the
+    // starved tool, which then ships the relaxed marking.
     //
     // So the string-domain walk runs FIRST and always sees a full pool; the
     // composition gate runs after and may drain what is left. This is a
@@ -4779,9 +4781,9 @@ fn strict_schema_supported(schema: &Value) -> Option<(Value, Vec<String>, usize,
     // A shaped declaration that lost a continuation parameter (see
     // [`STRICT_CONTINUATION_PARAMETERS`]) cannot express the ordinary
     // follow-up the runtime then demands, so the tool fails the gate and
-    // ships non-strict — the catalog's all-or-nothing fallback keeps the
-    // request on its original schemas with the continuation callable
-    // (review 6256631068). Leaf-name match: a continuation parameter under
+    // ships `strict: Some(false)` with its authored schema verbatim,
+    // which keeps the continuation callable beside `strict: true`
+    // siblings (review 6256631068). Leaf-name match: a continuation parameter under
     // a required subtree is removed with the same functional effect.
     if removed_optionals.iter().any(|name| {
         name.rsplit('.')
@@ -5791,7 +5793,7 @@ fn collapse_nullable_unions(schema: &mut Value) {
         // reference through EVERY guard and cloned only once the collapse
         // has actually been admitted — the old code cloned the survivor
         // subtree before `pinned_value_sets_disjoint`,
-        // `parent_pinned_members_survive`, `parent_type_admits_null`,
+        // `parent_pinned_members_survive`, `schema_provably_excludes_null`,
         // the oneOf gate and the collision check, so a schema every guard
         // refused still paid a full deep clone per nullable-union node,
         // contradicting this comment.
@@ -6554,7 +6556,7 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
             // Base's first-wins merge refused it by construction (the parent
             // already carried `type`), so this was a regression. The nullable
             // collapse already refused the same shape via
-            // `parent_type_admits_null`; the single-element collapse had no
+            // `schema_provably_excludes_null`; the single-element collapse had no
             // equivalent guard.
             return matches!(key, "enum" | "anyOf" | "oneOf" | "type");
         }
@@ -25564,8 +25566,6 @@ pub enum KimiParameterSchemaError {
     ResourceLimitExceeded,
     #[error("Moonshot function parameters contain a non-terminating MFJS reference")]
     NonTerminatingReference,
-    #[error("Moonshot function parameters root reference conflicts with a root sibling constraint")]
-    RootReferenceConflict,
 }
 
 /// Normalize a complete Kimi / Moonshot `function.parameters` object.
@@ -26770,7 +26770,9 @@ fn branch_closes_without(field: &str, branch: &Value) -> bool {
 
 /// JSON-pointer escaping for one segment (`~0`/`~1`).
 fn encode_pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
+    // The RFC 6901 encoder is defined once — [`escape_pointer_token`] —
+    // after hand copies of it drifted twice in this file's history.
+    escape_pointer_token(segment)
 }
 
 /// Narrow enum/const instance data to the intersected type. A `type` that
@@ -27956,14 +27958,13 @@ const MFJS_MAX_TOTAL_PROPERTIES: usize = 3_000;
 
 const MFJS_MAX_TOTAL_ENUM_VALUES: usize = 1_000;
 
-// Round 48 (fresh review): the enum-text budget below is measured ONLY
-// for enums longer than this threshold, so a 250-member enum of long
-// strings passes while the same strings at 251 members fail — an
-// availability cliff with no stated basis in the document or in walle's
-// defaults. It is bounded rather than removed: `MFJS_MAX_SCHEMA_BYTES`
-// caps the whole serialized document first, so no member count can push
-// the measured cost past that byte cap, and dropping the threshold would
-// newly refuse documents that ship today. Disclosed instead of changed.
+// The enum-text budget below is measured UNCONDITIONALLY at every entry
+// count — main's fix superseded the split-2 threshold gate, so a
+// 250-member enum of long strings is checked exactly like the same
+// strings at 251 members and there is no availability cliff. The budget
+// itself stays bounded: `MFJS_MAX_SCHEMA_BYTES` caps the whole
+// serialized document first, so no member count can push the measured
+// cost past that byte cap.
 
 const MFJS_MAX_ENUM_STRING_LENGTH: usize = 75_000;
 
@@ -42468,12 +42469,6 @@ mod strict_fixwave_r40_lanes {
     }
 
     // ------------------------------------------------------------------
-    // M21-residual: a colliding ANNOTATION sibling on a root `$ref`
-    // inlines with the use-site override instead of refusing the whole
-    // tool off the Moonshot request; a colliding CONSTRAINT sibling
-    // still refuses.
-    // ------------------------------------------------------------------
-    // ------------------------------------------------------------------
     // M22: draft-4 boolean exclusives CONVERT onto their numeric bounds
     // instead of silently widening by the boundary value; the bound-less
     // and `false` spellings keep dropping.
@@ -42662,6 +42657,12 @@ mod strict_fixwave_r40_perf {
         let b = "{\"type\":\"array\"}".to_string();
         assert_eq!(strict_gate_memo_key(&a), strict_gate_memo_key(&a));
         assert_ne!(strict_gate_memo_key(&a), strict_gate_memo_key(&b));
+        // Bounded width regardless of schema size: a ~5 KB schema keys
+        // under the same 24-byte cap as a 20-byte one, and to a DIFFERENT
+        // digest.
+        let long = format!("{{\"type\":\"object\",\"x\":\"{}\"}}", "y".repeat(5_000));
+        assert_ne!(strict_gate_memo_key(&a), strict_gate_memo_key(&long));
+        assert!(strict_gate_memo_key(&long).len() <= 24);
         assert!(strict_gate_memo_key(&a).len() <= 24);
 
         // A >64 KB (pre-round-40 cap) but <120 KB schema memoizes now:
@@ -45121,10 +45122,7 @@ mod strict_fixwave_r46_coverage_budget {
             "required": ["path"]
         }))];
         let all_strict = prepare_tools_for_strict_mode(&mut paginated);
-        assert!(
-            !all_strict,
-            "losing offset/limit must fail the gate and fall the catalog back"
-        );
+        assert!(!all_strict, "losing offset/limit must fail the gate");
         assert_eq!(
             paginated[0].strict,
             Some(false),
