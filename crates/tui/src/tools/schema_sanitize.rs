@@ -28398,7 +28398,8 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
 /// The `work` counter bounds TOTAL visits under
 /// [`MFJS_MAX_EXPANDED_STATES`] and fails closed into the same per-tool drop
 /// (review thread on 5896144003) — the memoized walk downstream does not run
-/// when this prepass answers. Termination is a pure function of the node: the walk only descends into
+/// when this prepass answers. Termination is a pure function of the node: the
+/// walk only descends into
 /// schemas a finite instance is actually forced through (required object
 /// properties, arrays with a positive `minItems`), so an untainted verdict
 /// memoizes on node identity and structural depth alone. Nodes whose subtree
@@ -42923,6 +42924,12 @@ mod strict_fixwave_r40_lanes {
         );
     }
 
+    // ------------------------------------------------------------------
+    // M21-residual: a colliding ANNOTATION sibling on a root `$ref`
+    // inlines with the use-site override instead of refusing the whole
+    // tool off the Moonshot request; a colliding CONSTRAINT sibling
+    // still refuses.
+    // ------------------------------------------------------------------
     // ------------------------------------------------------------------
     // M22: draft-4 boolean exclusives CONVERT onto their numeric bounds
     // instead of silently widening by the boundary value; the bound-less

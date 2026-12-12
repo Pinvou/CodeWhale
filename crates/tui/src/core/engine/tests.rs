@@ -39567,7 +39567,7 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
          tools field"
     );
     assert!(
-        surface_active.iter().all(|tool| tool.strict != None),
+        surface_active.iter().all(|tool| tool.strict.is_some()),
         "every surface tool carries an explicit marking: Some(true) shapable, \
          Some(false) directive-relaxed — no silent strict: None remains"
     );
@@ -39606,10 +39606,10 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
             );
             assert!(
                 shipped.description.contains("Strict mode:")
-                    || strict_census_removed_any_property(
+                    || !strict_census_removed_any_property(
                         &authored.input_schema,
                         &shipped.input_schema
-                    ) == false,
+                    ),
                 "{}: a shaped tool that lost parameters carries the removal note",
                 shipped.name
             );
