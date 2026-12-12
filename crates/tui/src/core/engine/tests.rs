@@ -38312,7 +38312,8 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         .find(|tool| tool.name == "nested_composition")
         .expect("the nested-composition tool stays on the request");
     assert_eq!(
-        unsupported.strict, Some(false),
+        unsupported.strict,
+        Some(false),
         "an unsupported schema is explicitly relaxed, schema verbatim"
     );
     assert!(

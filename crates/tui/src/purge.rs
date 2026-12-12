@@ -542,7 +542,16 @@ pub fn build_purge_tool() -> Tool {
         allowed_callers: None,
         defer_loading: None,
         input_examples: None,
-        strict: Some(true),
+        // Fresh r12 fix wave (review P1-2): this tool ships OUTSIDE the
+        // strict funnel — `run_purge` sends its own `MessageRequest` and
+        // never passes through `active_tools_for_request`, so no gate can
+        // relax it en route. Its schema carries optional properties
+        // (`block`/`pattern`/`with`) and no `additionalProperties:false`,
+        // which violates DeepSeek's documented strict contract and 400s
+        // every `/purge` on a strict-honoring route. The honest marking is
+        // therefore made here, at the only source that can: explicit
+        // relaxed, authored schema verbatim.
+        strict: Some(false),
         cache_control: None,
     }
 }
@@ -883,6 +892,11 @@ mod tests {
     fn build_purge_tool_has_correct_shape() {
         let tool = build_purge_tool();
         assert_eq!(tool.name, "purge_context");
+        // Fresh r12 fix wave (review P1-2): the tool ships outside the
+        // strict funnel, so the honest relaxed marking must be made here —
+        // a `strict: Some(true)` on this optional-property schema 400s
+        // every `/purge` on a strict-honoring DeepSeek route.
+        assert_eq!(tool.strict, Some(false));
         let schema = &tool.input_schema;
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["operations"]["type"] == "array");
