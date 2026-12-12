@@ -8187,61 +8187,61 @@ fn fractional_multiple_verdict(integral: i128, member: f64, multiple: f64) -> Op
     if !multiple.is_finite() || multiple <= 0.0 {
         return Some(false);
     }
-    // Round 43 (fresh r12 review, live-proven): an INTEGRAL `multipleOf`
-    // beside an exact integral point is decided EXACTLY in i128, so the
-    // bounds model (exact i128) and the `multipleOf` model can no longer
-    // disagree above 2^53. Every `Some` return below used to be
-    // `Some(float)` — the f64 remainder of the point's PROJECTION — which
-    // is wrong in both directions under an exact-integer wire:
-    // `[9007199254740993, 9007199254740993] x 3` read unsatisfiable though
-    // 9007199254740993 = 3 x 3002399751580331 (a tool rejection), and its
-    // `multipleOf: 9007199254740992` twin read satisfiable though
-    // 9007199254740993 % 9007199254740992 == 1 (strict shipped on a
-    // callable-by-nothing window).
-    //
-    // This path serves the EXACT-INTEGER wire assumption (the same one the
-    // exact i128 bounds arms already serve). The f64 path below stays for
-    // every shape exactness cannot reach: a genuinely fractional multiple
-    // (the round-28/29 representation machinery), and an integral multiple
-    // at or past 2^127 where `integral_f64_exact` declines.
-    if let Some(exact_multiple) = integral_f64_exact(multiple) {
-        return Some(integral.checked_rem(exact_multiple)? == 0);
-    }
-    let bits = multiple.to_bits();
-    let raw_exponent = ((bits >> 52) & 0x7ff) as i64;
-    let raw_mantissa = bits & 0xf_ffff_ffff_ffff;
-    // Subnormals and inf/NaN: no decidable exact form, abstain (inf/NaN
-    // cannot appear in JSON at all; a subnormal multiple is outside any
-    // judgeable magnitude).
-    if raw_exponent == 0 || raw_exponent == 0x7ff {
-        return None;
-    }
-    let mantissa = (raw_mantissa | 0x10_0000_0000_0000) as i128;
-    let exponent = raw_exponent - 1075; // multiple = mantissa × 2^exponent
-    let exact = if exponent >= 0 {
-        let shifted = mantissa.checked_shl(exponent as u32)?;
-        integral.checked_rem(shifted) == Some(0)
+    // The two number models this judge serves: the exact i128 reading of
+    // the JSON text (the same model `bounds_number` serves) and the wire's
+    // f64 remainder. They AGREE below 2^53 and decide there. At or above
+    // 2^53 they can DISAGREE — the point's f64 projection
+    // (`9007199254740992.0` for `9007199254740993`) crosses a multiple
+    // boundary, so the text is a multiple under an exact-integer wire and
+    // not under an f64-parsing wire, or the reverse. Which parser the
+    // endpoint runs is not statically knowable (the fresh r12 review held
+    // this exact zone for a live probe; the round-29 pin had frozen the
+    // f64 reading on that unverified premise, and the split that chose the
+    // exact reading unverified the other direction). The module doctrine
+    // (rounds 43/44: present-but-unjudgeable fails closed) therefore
+    // decides the disagreement by REFUSING the member: `Some(false)` can
+    // only make the window read empty and cost the tool strict mode —
+    // availability-only under BOTH wire models — and can never ship
+    // `strict: true` on a language either model calls empty.
+    let exact = if let Some(exact_multiple) = integral_f64_exact(multiple) {
+        integral.checked_rem(exact_multiple).map(|r| r == 0)
     } else {
-        let shifted = integral.checked_shl((-exponent) as u32)?;
-        shifted.checked_rem(mantissa) == Some(0)
+        let bits = multiple.to_bits();
+        let raw_exponent = ((bits >> 52) & 0x7ff) as i64;
+        let raw_mantissa = bits & 0xf_ffff_ffff_ffff;
+        // Subnormals and inf/NaN: no decidable exact form, abstain (inf/NaN
+        // cannot appear in JSON at all; a subnormal multiple is outside any
+        // judgeable magnitude).
+        if raw_exponent == 0 || raw_exponent == 0x7ff {
+            return None;
+        }
+        let mantissa = (raw_mantissa | 0x10_0000_0000_0000) as i128;
+        let exponent = raw_exponent - 1075; // multiple = mantissa × 2^exponent
+        if exponent >= 0 {
+            let shifted = mantissa.checked_shl(exponent as u32)?;
+            integral.checked_rem(shifted).map(|r| r == 0)
+        } else {
+            let shifted = integral.checked_shl((-exponent) as u32)?;
+            shifted.checked_rem(mantissa).map(|r| r == 0)
+        }
+    };
+    let Some(exact) = exact else {
+        return None;
     };
     let float = member % multiple == 0.0;
     if exact == float {
         return Some(exact);
     }
-    // An integral multiple (`trunc` round-trips: 3.0 yes, 0.7 no) is
-    // exactly representable in the wire's f64 — its own storage cannot
-    // round — so the IEEE reading IS the wire reading, and fmod is exact
-    // besides. A disagreement above is then decisive, not a
-    // representation zone: the member the wire parses (every instance
-    // rounds the same way) is genuinely not a multiple (`2^53+1` divides
-    // by 3 in i128; its parsed double is `2^53`, which does not — round
-    // 29 blocker for that enum). Genuinely fractional multiples keep the
-    // disclosed abstain line.
-    if multiple.trunc() == multiple {
-        return Some(float);
+    // A genuinely fractional multiple keeps the round-45 disclosed
+    // abstain line: a rounding disagreement there is representation
+    // noise, not the magnitude zone, and the lattice machinery abstains
+    // on its own terms.
+    if multiple.trunc() != multiple {
+        return None;
     }
-    None
+    // The integral disagreement zone: refuse the member closed (see the
+    // model comment above).
+    Some(false)
 }
 
 /// The enforced property closure of one `anyOf` branch: the key set an
@@ -37670,8 +37670,12 @@ mod strict_fixwave_r29 {
         // fails for an exact-integer wire — and the same hybrid made the
         // judge wrong in BOTH directions: a satisfiable window was
         // rejected and an unsatisfiable one shipped `strict: true`. The
-        // bounds model is exact i128; the `multipleOf` model now matches
-        // it whenever both the point and the multiple are integral.
+        // fresh r12 fix wave resolves the zone the doctrine way: the two
+        // models (exact i128 and the f64 remainder) are computed and a
+        // DISAGREEMENT — possible only at or above 2^53 — refuses the
+        // member closed, because which parser the endpoint runs is not
+        // statically knowable. Refusal is availability-only under both
+        // wire models and fail-open under neither.
         //
         // The f64 path still serves every shape exactness cannot reach —
         // a genuinely fractional multiple, or an integral one at or past
@@ -37684,10 +37688,10 @@ mod strict_fixwave_r29 {
             "required": ["n"]
         }));
         assert!(
-            all,
-            "9007199254740993 = 3 x 3002399751580331 under the exact-integer wire"
+            !all,
+            "the exact reading says 9007199254740993 = 3 x 3002399751580331 but the f64 projection says otherwise: model-blind refusal"
         );
-        assert_eq!(strict, Some(true));
+        assert_eq!(strict, Some(false));
         // Control: a member both readings accept keeps shipping.
         let (all, strict) = verdict(json!({
             "type": "object",
@@ -46951,12 +46955,17 @@ mod strict_fixwave_judge_soundness {
     }
 
     // --- Fix 2: integral `multipleOf` judged in f64 while bounds are i128 ---
+    // Fresh r12 fix wave: the disagreement zone above 2^53 is model-blind
+    // (the endpoint's parser is not statically knowable), so the judge
+    // refuses the member closed instead of freezing either wire reading —
+    // availability-only under both models, fail-open under neither. A live
+    // endpoint probe can re-open this zone with the observed model.
     #[test]
-    fn an_integral_multiple_of_is_judged_exactly_above_two_pow_53() {
-        // 9007199254740993 = 3 x 3002399751580331: satisfiable under an
-        // exact-integer wire. The f64 remainder of the point's PROJECTION
-        // (9007199254740992.0 % 3.0 == 2.0) called the window empty and the
-        // tool was rejected.
+    fn an_integral_multiple_disagreement_above_two_pow_53_fails_closed() {
+        // 9007199254740993 = 3 x 3002399751580331 exactly, but its f64
+        // projection (9007199254740992.0) is NOT a multiple of 3: the two
+        // models disagree, and the judge refuses the member closed rather
+        // than certifying either wire reading.
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"n": {
@@ -46968,8 +46977,11 @@ mod strict_fixwave_judge_soundness {
             "required": ["n"],
             "additionalProperties": false
         }));
-        assert!(all, "9007199254740993 IS a multiple of 3");
-        assert_eq!(strict, Some(true));
+        assert!(
+            !all,
+            "the models disagree above 2^53: the member must be refused, not certified by either reading"
+        );
+        assert_eq!(strict, Some(false));
         // Twin: 9007199254740993 % 9007199254740992 == 1 — unsatisfiable.
         // The f64 remainder (9007199254740992.0 % 9007199254740992.0 == 0.0)
         // called it satisfiable and shipped `strict: true` on a window the
@@ -47006,10 +47018,12 @@ mod strict_fixwave_judge_soundness {
         // shift bound there abstains (`window_admits_all_wire_multiples`
         // decides the huge-multiple shapes on its own magnitude shortcut).
         assert_eq!(fractional_multiple_verdict(1, 1.0, 1e300), None);
-        // And the integral path is exact.
+        // And the integral disagreement zone (the f64 projection of
+        // 9007199254740993 is 9007199254740992.0, which 3 does not divide)
+        // refuses closed instead of certifying either wire model.
         assert_eq!(
             fractional_multiple_verdict(9007199254740993, 9007199254740992.0, 3.0),
-            Some(true)
+            Some(false)
         );
         assert_eq!(
             fractional_multiple_verdict(9007199254740993, 9007199254740992.0, 9007199254740992.0),
