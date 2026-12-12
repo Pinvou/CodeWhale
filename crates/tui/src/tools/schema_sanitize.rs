@@ -5283,7 +5283,7 @@ fn has_strict_incompatible_composition(schema: &Value, root: &Value, is_root: bo
                 // (instance data: it ships as data and never gates). The
                 // name-map arm above covers only the four map containers;
                 // `dependencies` needs its own object/array split.
-                key if key == "dependencies" => {
+                "dependencies" => {
                     let Some(deps) = value.as_object() else {
                         // A non-map `dependencies` container is a form the
                         // strict documents never describe.
@@ -27421,9 +27421,8 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
 /// The `work` counter bounds TOTAL visits under
 /// [`MFJS_MAX_EXPANDED_STATES`] and fails closed into the same per-tool drop
 /// (review thread on 5896144003) — the memoized walk downstream does not run
-/// when this prepass answers.
-
-/// Termination is a pure function of the node: the walk only descends into
+/// when this prepass answers. Termination is a pure function of the node: the
+/// walk only descends into
 /// schemas a finite instance is actually forced through (required object
 /// properties, arrays with a positive `minItems`), so an untainted verdict
 /// memoizes on node identity and structural depth alone. Nodes whose subtree
@@ -27846,13 +27845,25 @@ mod kimi_tests {
         let mut visiting = HashSet::from(["#/$defs/R".to_string()]);
 
         assert!(
-            !mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut MfjsTerminationState::default())
-                .expect("an active R is a cycle in the first context")
+            !mfjs_schema_can_terminate(
+                shared,
+                &document,
+                &mut visiting,
+                0,
+                &mut MfjsTerminationState::default()
+            )
+            .expect("an active R is a cycle in the first context")
         );
         visiting.clear();
         assert!(
-            mfjs_schema_can_terminate(shared, &document, &mut visiting, 0, &mut MfjsTerminationState::default())
-                .expect("R terminates when it is no longer active"),
+            mfjs_schema_can_terminate(
+                shared,
+                &document,
+                &mut visiting,
+                0,
+                &mut MfjsTerminationState::default()
+            )
+            .expect("R terminates when it is no longer active"),
             "a false result cached under active R must not leak into a context without R"
         );
     }
@@ -30966,7 +30977,7 @@ mod kimi_tests {
                 }
             }
         });
-        let _ = sanitize_for_kimi_compat(&mut schema);
+        sanitize_for_kimi_compat(&mut schema);
         let handle = &schema["properties"]["handle"];
         assert_eq!(
             handle["type"],
@@ -30988,7 +30999,7 @@ mod kimi_tests {
         // The null branch still differs from the parent's type — the
         // honest restore applies there too; the typeless shape below
         // shows the push itself is alive.
-        let _ = sanitize_for_kimi_compat(&mut schema2);
+        sanitize_for_kimi_compat(&mut schema2);
         assert_eq!(
             schema2["properties"]["handle"]["type"],
             json!("object"),
@@ -31003,7 +31014,7 @@ mod kimi_tests {
                 }
             }
         });
-        let _ = sanitize_for_kimi_compat(&mut schema3);
+        sanitize_for_kimi_compat(&mut schema3);
         assert!(
             !schema3["properties"]["handle"]
                 .as_object()
@@ -31018,7 +31029,7 @@ mod kimi_tests {
         );
     }
 
-        #[test]
+    #[test]
     fn kimi_parameters_add_type_to_allof_root() {
         let mut schema = json!({
             "allOf": [
@@ -31031,7 +31042,7 @@ mod kimi_tests {
         assert_eq!(schema["properties"]["name"]["type"], "string");
     }
 
-        #[test]
+    #[test]
     fn xai_union_defect_walk_computes_each_subtree_once() {
         // Reviews 5814012140 and 5814046611: the R3 recursion plus the
         // outer keyword walk used to visit every branch subtree
@@ -41484,7 +41495,7 @@ mod strict_fixwave_r40_lanes {
     // tool off the Moonshot request; a colliding CONSTRAINT sibling
     // still refuses.
     // ------------------------------------------------------------------
-        // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
     // M22: draft-4 boolean exclusives CONVERT onto their numeric bounds
     // instead of silently widening by the boundary value; the bound-less
     // and `false` spellings keep dropping.
@@ -42109,7 +42120,7 @@ mod strict_fixwave_r41 {
     // override colliding with the definition's own dropped the whole tool
     // from every Moonshot request for zero safety gain, one keyword
     // family over the round-40 exemption the same block already draws.
-        // Round 41 (fresh r10 review): the draft-4 conversion took ANY bound
+    // Round 41 (fresh r10 review): the draft-4 conversion took ANY bound
     // value beside the boolean — `{"minimum": {"x": 1},
     // "exclusiveMinimum": true}` manufactured `exclusiveMinimum: {"x":1}`
     // where the pre-round-40 drop removed the boolean and left the junk
@@ -45621,4 +45632,3 @@ mod strict_fixwave_r48_perf {
         );
     }
 }
-
