@@ -2031,7 +2031,7 @@ mod tests {
             !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
             "update_goal must fail closed, not ship strict with only `status`"
         );
-        assert_eq!(tools[0].strict, None);
+        assert_eq!(tools[0].strict, Some(false));
         assert_eq!(tools[0].input_schema, schema);
         assert_eq!(tools[0].description, tool.description());
     }
