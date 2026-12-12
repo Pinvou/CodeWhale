@@ -461,7 +461,6 @@ mod tests {
         assert!(err.to_string().to_lowercase().contains("note"), "{err}");
     }
 
-
     /// The store refuses sensitive-looking notes fail-closed; the tool surfaces
     /// that as invalid input carrying the stable refusal reason, not as a
     /// generic execution failure, and writes nothing.
