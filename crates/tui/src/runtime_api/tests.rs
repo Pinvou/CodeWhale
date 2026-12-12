@@ -9700,7 +9700,12 @@ async fn tool_schema_policy_config_validates_persists_and_reloads() -> Result<()
             Ok::<Option<bool>, anyhow::Error>(probe["function"]["strict"].as_bool())
         })
         .collect::<Result<Vec<_>>>()?;
-    assert_eq!(strict_values, vec![Some(true), None]);
+    // Split-2 contract: the read tool's optional pagination pair makes it
+    // strict-INELIGIBLE (the removal contract would take parameters the
+    // runtime demands), so the directive marks it relaxed on the first
+    // turn; the wire omits `strict: false`, so the probe reads None. The
+    // second turn is the relaxed policy: same None on the wire.
+    assert_eq!(strict_values, vec![None, None]);
 
     handle.abort();
     Ok(())

@@ -3341,36 +3341,37 @@ pub struct Config {
     pub mcp_oauth_callback_url: Option<String>,
     pub notes_path: Option<String>,
     pub memory_path: Option<String>,
-    /// When true, set `tool_choice: "required"` and opt compatible function
-    /// schemas into DeepSeek beta strict mode — meant to be effective only
-    /// on official DeepSeek-family routes (provider-typed DeepSeek on the
-    /// `api.deepseek.com` host; the scope gate is
-    /// `strict_tool_mode_for_route`), because the schema reshaping
-    /// follows DeepSeek's strict documents and would otherwise strip
-    /// keywords other providers document (e.g. OpenAI's
-    /// `minItems`/`maxItems`). At this stack layer every consuming surface
-    /// still keys on the bare flag — the route-gated wiring lands with this
-    /// stack's engine, subagent, and doctor layers. On gated routes
-    /// optional parameters are removed from the schema (reported in the
-    /// tool description), non-numeric `const` values land on `enum`, and
-    /// `dependentRequired` tables are stripped, per the strict contract.
-    /// Schemas the strict subset cannot represent faithfully — root
-    /// alternatives, required nullables (`nullable` / null-type union
-    /// branches), or tools whose runtime demands schema-optional parameters
-    /// (`update_goal`, `send_later`, `agents/message`, `agents/followup`,
-    /// `agent`, `Web`) — stay non-strict: they keep their original schema,
-    /// and a tool that declares `strict: false` is exempt on every
-    /// provider: it keeps its declared schema and is never sent as strict.
-    /// `tool_choice` is to follow the route gate on the parent turn
-    /// surface, not per-tool outcomes: it stays `required` on an in-scope
-    /// route even when some tools fail closed, and falls back to `auto`
-    /// only when the route itself is out of scope. (The child sub-agent
-    /// surface requests with `auto`, thinking-mode chat requests may drop
-    /// `tool_choice` entirely, and the `/preview-request` surface keys on
-    /// the bare flag at this layer — pre-existing surfaces this field does
-    /// not change. The schema-reshaping contract already exists and is
-    /// flag-gated today; only the route-gated wiring of it lands with the
-    /// stack's later layers.)
+    /// When true, set `tool_choice: "required"` on the parent turn surface
+    /// and opt compatible function schemas into DeepSeek strict mode. The
+    /// reshaping keys on the RAW flag at every consuming surface (the
+    /// engine turn loop, the per-step rebuild, the child sub-agent, the
+    /// preview surface; the doctor's legs report by URL kind) — there is
+    /// no route-scoped gate: `strict_tool_mode_for_route` survives for its
+    /// tests only. The reshaping follows DeepSeek's strict documents and
+    /// would otherwise strip keywords other providers document (e.g.
+    /// OpenAI's `minItems`/`maxItems`), so the flag is meant for routes
+    /// whose wire can carry the strict flag: on Chat-Completions routes
+    /// the declaration ships with its `strict` flag; on a route whose wire
+    /// hardcodes `strict: false` (the OpenAI Responses serializer) the
+    /// narrowed declaration still ships WITHOUT a strict flag — a
+    /// narrowing with no strict benefit this contract accepts explicitly
+    /// (a tool whose removal would strand a continuation parameter is
+    /// exempt; see the sanitizer's `STRICT_CONTINUATION_PARAMETERS`). On
+    /// gated routes optional parameters are removed from the schema
+    /// (reported in the tool description), non-numeric `const` values land
+    /// on `enum`, and `dependentRequired` tables are stripped, per the
+    /// strict contract. Schemas the strict subset cannot represent
+    /// faithfully — root alternatives, required nullables (`nullable` /
+    /// null-type union branches) — and tools the strict pipeline cannot
+    /// honor (`STRICT_UNUSABLE_TOOLS`) ship explicit relaxed marking:
+    /// `strict: Some(false)` with the authored schema verbatim, beside
+    /// `strict: true` siblings. A tool that declares `strict: false` is
+    /// exempt on every provider: it keeps its declared schema and is never
+    /// sent as strict. (`tool_choice` stays `required` on the parent turn
+    /// surface; the child sub-agent requests with `auto`, thinking-mode
+    /// chat may drop `tool_choice` entirely, and Moonshot routes refuse
+    /// forced `tool_choice` — pre-existing surfaces this field does not
+    /// change.)
     pub strict_tool_mode: Option<bool>,
     /// Kill switch for the Moonshot relaxed tool lane (round-10 review
     /// disposition): when true, tools declaring `strict: false` lose the

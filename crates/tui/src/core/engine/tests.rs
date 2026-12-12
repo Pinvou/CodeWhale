@@ -38288,9 +38288,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
     assert_eq!(plain.input_schema["required"], json!(["path"]));
 
     // Bounds are strict-ELIGIBLE on this lane: `sanitize_for_strict` strips
-    // them and the tool is marked `strict: true`. The pipeline only ever
-    // outputs `Some(true)` or `None` for a `strict: None` tool — it never
-    // auto-relaxes one to `Some(false)`.
+    // them and the tool is marked `strict: true`.
     let bounded = selected
         .iter()
         .find(|tool| tool.name == "bounded_string")
@@ -38303,21 +38301,26 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         "strict sanitization strips unsupported bounds: {bounded:?}"
     );
 
-    // A schema the strict pipeline cannot support keeps `strict: None` —
-    // the undeclared tool is never auto-relaxed to `Some(false)`.
+    // A schema the strict pipeline cannot support ships RELAXED
+    // (`strict: Some(false)`) with its authored schema verbatim — the
+    // built-in tool directive: strict unavailability is disclosed through
+    // the explicit relaxed marker instead of the old silent `strict: None`
+    // ambiguity (the review-6061318874 shape, superseded by the
+    // directive's disclosed marking).
     let unsupported = selected
         .iter()
         .find(|tool| tool.name == "nested_composition")
         .expect("the nested-composition tool stays on the request");
     assert_eq!(
-        unsupported.strict, None,
-        "an unsupported schema stays strict:None — never auto-relaxed"
+        unsupported.strict,
+        Some(false),
+        "an unsupported schema is explicitly relaxed, schema verbatim"
     );
     assert!(
         unsupported.input_schema["properties"]["value"]
             .get("oneOf")
             .is_some(),
-        "an unsupported schema is passed through unmodified: {unsupported:?}"
+        "a relaxed schema is passed through unmodified: {unsupported:?}"
     );
 }
 
