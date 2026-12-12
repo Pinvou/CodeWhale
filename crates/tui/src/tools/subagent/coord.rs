@@ -1438,7 +1438,11 @@ mod tests {
              with only `message`"
         );
         for (tool, (name, schema, description)) in tools.iter().zip(&original) {
-            assert_eq!(tool.strict, None, "{name} must ship non-strict");
+            assert_eq!(
+                tool.strict,
+                Some(false),
+                "{name} must ship the explicit relaxed refusal marker"
+            );
             assert_eq!(&tool.input_schema, schema, "{name} keeps its schema");
             assert_eq!(
                 &tool.description, description,
