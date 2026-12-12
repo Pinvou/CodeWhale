@@ -1740,8 +1740,9 @@ mod tests {
         );
         let shipped = &tools[0];
         assert_eq!(
-            shipped.strict, None,
-            "retrieve_tool_result never ships strict"
+            shipped.strict,
+            Some(false),
+            "retrieve_tool_result ships the explicit relaxed refusal marker,              never strict"
         );
         assert_eq!(
             shipped.input_schema, schema,
