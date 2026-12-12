@@ -7194,7 +7194,18 @@ fn compile_documented_pattern(pattern: &str) -> PatternCompileOutcome {
     if !budget_left {
         return PatternCompileOutcome::BudgetExhausted;
     }
-    PatternCompileOutcome::Final(regex::Regex::new(&ecma_dot_exact_pattern(pattern)).ok())
+    let compiled = regex::Regex::new(&ecma_dot_exact_pattern(pattern)).ok();
+    if compiled.is_none() {
+        // Fresh r12 fix wave: a compile-FAILED source holds no automaton,
+        // so its negative-cache entry is priced at the key bytes only.
+        // The scan left this source's own expansion product in the cell —
+        // up to the 10,000 limit, ~1 MB of charged cost for an entry
+        // holding nothing — and ~32 such hostile sources exhausted the
+        // byte budget, FIFO-evicting every real pattern in the table (the
+        // mirror of the round-47 stale-pricing bug, one path over).
+        LAST_PATTERN_EXPANSION.with(|cell| cell.set(0));
+    }
+    PatternCompileOutcome::Final(compiled)
 }
 
 /// Round 28: the compile copy is ECMA-exact in the `.` dimension. Rust's
@@ -10658,7 +10669,11 @@ fn rewrite_alias_references_everywhere(schema: &mut Value) {
         "dependentRequired",
         "dependencies",
     ];
-    const LITERAL_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples"];
+    // Mirrors `STRICT_LITERAL_KEYS`, singular `example` included (the
+    // fresh r12 fix wave): without it a `$ref`-shaped string inside
+    // `example` instance data was rewritten during the strict-lane
+    // rename, corrupting example text.
+    const LITERAL_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples", "example"];
     match schema {
         Value::Object(obj) => {
             for key in ["$ref", "$dynamicRef"] {
@@ -46014,6 +46029,37 @@ mod strict_fixwave_r47_review {
     }
 
     #[test]
+    fn a_ref_shaped_string_inside_example_data_is_not_renamed() {
+        // Fresh r12 fix wave: the rewrite's literal-data skip listed
+        // `examples` but not the singular `example`, so a `$ref`-shaped
+        // string inside an `example` payload was renamed during the
+        // strict-lane alias merge — corrupting example text into a
+        // spelling the instance never carried. The skip now mirrors
+        // `STRICT_LITERAL_KEYS`.
+        let (strict, shipped) = gate(json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "type": "string",
+                    "example": {"$ref": "#/$defs/X"}
+                }
+            },
+            "required": ["p"],
+            "$defs": {"X": {"type": "string"}}
+        }));
+        assert_eq!(
+            strict,
+            Some(true),
+            "the example payload is instance data; the gate ships"
+        );
+        assert_eq!(
+            shipped["properties"]["p"]["example"]["$ref"],
+            json!("#/$defs/X"),
+            "a `$ref`-shaped string inside `example` literal data must keep its authored spelling"
+        );
+    }
+
+    #[test]
     fn the_bounded_window_helper_reads_both_edges() {
         // The pre-round-47 closure checked only the upper edge, so a step far
         // larger than the lower edge certified an empty lattice satisfiable.
@@ -47059,6 +47105,56 @@ mod strict_fixwave_r48_perf {
         assert!(
             (20..100).contains(&held),
             "the byte budget must have evicted SOME but not ALL entries: {held} held"
+        );
+    }
+
+    #[test]
+    fn a_compile_failed_source_is_priced_at_its_key_not_its_expansion_product() {
+        // Fresh r12 fix wave (dialect lane): `(xw1{1,100}){1,100}` carries
+        // the exact 10,000 expansion product, passes every screen, and
+        // fails `Regex::new` on the lookahead — wire-legal, Rust-rejected.
+        // The scan left its own product in the pricing cell, so the
+        // negative-cache entry was charged ~1 MB for an entry holding no
+        // automaton: ~32 distinct such sources exhausted the 32 MiB byte
+        // budget and FIFO-evicted every real pattern in the table.
+        let unique = "(xw1{1,100}){1,100}(?=qz)";
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string", "pattern": unique, "enum": ["x"]}},
+            "required": ["p"]
+        });
+        let funnel = || {
+            let mut tools = vec![Tool {
+                tool_type: None,
+                name: "r12_probe".to_string(),
+                description: "r12_probe".to_string(),
+                input_schema: schema.clone(),
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: None,
+                cache_control: None,
+            }];
+            let all = prepare_tools_for_strict_mode(&mut tools);
+            (all, tools[0].strict)
+        };
+        let before = COMPILED_PATTERN_COST.with(|total| total.get());
+        let (all, strict) = funnel();
+        assert!(!all, "an uncompilable pattern must fail the tool closed");
+        assert_eq!(strict, Some(false));
+        let charged = COMPILED_PATTERN_COST.with(|total| total.get()) - before;
+        let len = unique.len();
+        assert!(
+            charged <= len + 100 + 32 * len,
+            "a compile-failed entry prices at key bytes only; charged {charged} for a {len}-byte source (no expansion term)"
+        );
+        // The entry is negative-cached: the second funnel run re-charges
+        // nothing.
+        let _ = funnel();
+        assert_eq!(
+            COMPILED_PATTERN_COST.with(|total| total.get()) - before,
+            charged,
+            "the negative-cached entry must not re-charge"
         );
     }
 }
