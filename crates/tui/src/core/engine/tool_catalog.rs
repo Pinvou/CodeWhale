@@ -900,9 +900,10 @@ pub(crate) fn active_tools_for_request(
             // `strict: true`. The return is intentionally not consulted: a
             // per-tool fail-closed outcome (a schema that needs an undocumented
             // keyword, or a runtime demanding parameters the strict removal
-            // takes away) ships that tool unchanged without the flag beside
-            // `strict: true` siblings, while `tool_choice` follows the route
-            // gate rather than per-tool results. The documents describe strict
+            // takes away) ships that tool unchanged with explicit relaxed
+            // marking (`strict: Some(false)`) beside `strict: true` siblings,
+            // while `tool_choice` follows the raw flag rather than per-tool
+            // results. The documents describe strict
             // mode with every function flagged and leave the server's mixed-set
             // behavior undocumented; if a probe ever shows the endpoint
             // rejecting or silently downgrading mixed sets, this discarded

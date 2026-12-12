@@ -11,11 +11,11 @@
 // `xai_union_defect_walk_computes_each_subtree_once`, survives byte-identical
 // at head under `kimi_tests` and is therefore not re-grafted here).
 //
-// WIRING (applied by the integrating lane, not by this file): inside
-// `mod tests` in `schema_sanitize.rs`, declare
-//
-//     #[path = "schema_sanitize_restored_pins.rs"]
-//     mod restored_base_pins;
+// WIRING (applied): `mod restored_base_pins;` inside `mod tests` in
+// `schema_sanitize.rs` resolves this file by default path. (A stale
+// near-duplicate of this file, `schema_sanitize_restored_pins.rs`, was
+// deleted in the fresh r12 fix wave: it was registered nowhere and its
+// assertions predated the merge adaptations.)
 //
 // Because this module is a child of `mod tests`, `use super::*;` below
 // reaches `mod tests`' imports and the file-scope items they re-export
