@@ -260,11 +260,15 @@ fn is_instance_data_keyword(key: &str) -> bool {
 /// instance data and skip the whole subtree while every walk descends it
 /// as schemas (round-17 review).
 fn is_schema_name_map_keyword(key: &str) -> bool {
+    // Mirrors the generic walk's name-map family, `"$def"` included: a
+    // definition table under the documented strict spelling is the same
+    // schema-position container for the depth guard as for the walker.
     matches!(
         key,
         "properties"
             | "$defs"
             | "definitions"
+            | "$def"
             | "patternProperties"
             | "dependencies"
             | "dependentSchemas"
@@ -25594,18 +25598,13 @@ pub enum KimiParameterSchemaError {
 pub fn sanitize_for_kimi_parameters(
     parameters: &mut Value,
 ) -> Result<Option<String>, KimiParameterSchemaError> {
-    // Round 48 (fresh review): the 120,000-byte document bound used to be
-    // applied by `validate_mfjs_parameters` only AFTER the clone below and
-    // all five mutation passes had already run, so a hostile multi-megabyte
-    // schema paid two full copies plus five walks before any bound applied.
-    // The bound is a DoS guard on the document, so it is measured here
-    // first — an oversized input is rejected before it is copied or walked.
-    // (The validator keeps its own post-mutation check: it is the authority
-    // on the shape that would actually ship.)
-    if serde_json::to_vec(parameters)
-        .map(|encoded| encoded.len() > MFJS_MAX_SCHEMA_BYTES)
-        .unwrap_or(true)
-    {
+    // Main-line admission (restored in the fresh r12 fix wave): the local
+    // MFJS budgets gate — structural depth AND the 120,000-byte document
+    // bound — runs BEFORE the clone below, so a hostile deep or
+    // multi-megabyte schema is rejected before it is copied or walked.
+    // (The validator keeps its own post-mutation check: it is the
+    // authority on the shape that would actually ship.)
+    if !schema_within_mfjs_local_budgets(parameters) {
         return Err(KimiParameterSchemaError::ResourceLimitExceeded);
     }
     // Work on a clone so a rejected schema remains byte-for-byte unchanged for
@@ -28357,7 +28356,15 @@ fn resolve_mfjs_reference<'a>(document: &'a Value, reference: &str) -> Option<&'
         return Some(document);
     }
     let name = reference.strip_prefix("#/$defs/")?;
-    if name.is_empty() || name.contains('/') {
+    // Admission and resolution must judge one spelling: the JSON Pointer
+    // lookup below decodes `~1`→`/` and `~0`→`~` (serde_json applies the
+    // same replace order), so the single-name rule runs on the decoded form.
+    // A literal `~1` in a `$defs` key stays reachable through its escaped
+    // `~01` spelling, while an escaped slash can no longer pass the raw-name
+    // check and then resolve elsewhere — deeper into the document or into a
+    // misleading `InvalidReference` (round-4 review).
+    let decoded = name.replace("~1", "/").replace("~0", "~");
+    if decoded.is_empty() || decoded.contains('/') {
         return None;
     }
     document
@@ -32337,6 +32344,245 @@ mod kimi_tests {
             assert_eq!(strict1, Some(false));
         }
     }
+    // ------------------------------------------------------------------
+    // Restored in the fresh r12 fix wave: ten base-behavior pins the
+    // content-level merge dropped while their production machinery
+    // (merge_schema_intersection, all_of_fold caps, dependent_keyword
+    // strip disclosure, enum_distribution typing, BranchAdmission::
+    // Unproven) ships unchanged and was unpinned. Re-grafted from the
+    // main-line tests verbatim.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn all_of_fold_caps_its_branch_count_like_the_any_of_distribution() {
+        // Beyond the validator's own branch cap the folded form cannot
+        // ship, and the fold's per-step accumulator work (required-array
+        // clones, enum-narrowing copies) is real work the charged counter
+        // does not meter — decline instead of spending it.
+        let branch_at = |index: usize| json!({"required": [format!("r{index}")]});
+        let over: Vec<Value> = (0..=MFJS_MAX_ANY_OF_ITEMS).map(branch_at).collect();
+        assert!(
+            merge_all_of_branches(&over).is_none(),
+            "{} branches must decline past the cap",
+            over.len()
+        );
+        let at: Vec<Value> = (0..MFJS_MAX_ANY_OF_ITEMS).map(branch_at).collect();
+        let folded = merge_all_of_branches(&at).expect("a fold at the cap completes");
+        let required = folded["required"].as_array().expect("required array");
+        assert_eq!(required.len(), MFJS_MAX_ANY_OF_ITEMS);
+    }
+
+    #[test]
+    fn all_of_fold_charges_property_collisions_and_declines_past_the_cap() {
+        // Round-15 review: the fold's property arm used to escape the shared
+        // work counter — and deep-clone the accumulated map per keyword per
+        // step — so a wide fold cost quadratic time with no ceiling. Each
+        // colliding property now charges the counter, and tripping it
+        // declines the merge (the caller keeps the fail-closed rejection).
+        // Colliding names whose per-name intersection still succeeds (a
+        // description beside the type): whole-map equality would take the
+        // linear shortcut before the arm runs, so every name here reaches
+        // the charged collision path.
+        let plain: Map<String, Value> = (0..MFJS_MAX_MERGE_WORK + 1)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let described: Map<String, Value> = (0..MFJS_MAX_MERGE_WORK + 1)
+            .map(|index| {
+                (
+                    format!("p{index}"),
+                    json!({"type": "string", "description": "d"}),
+                )
+            })
+            .collect();
+        let wide = vec![
+            json!({"type": "object"}),
+            Value::Object(
+                [("properties".to_string(), Value::Object(plain))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::Object(
+                [("properties".to_string(), Value::Object(described))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        assert!(
+            merge_all_of_branches(&wide).is_none(),
+            "a fold whose colliding-property breadth exceeds the shared work \
+             ceiling must decline instead of escaping the counter"
+        );
+        // A fold inside the ceiling still merges.
+        let small: Map<String, Value> = (0..4)
+            .map(|index| (format!("p{index}"), json!({"type": "string"})))
+            .collect();
+        let small_branches = vec![
+            json!({"type": "object"}),
+            Value::Object(
+                [("properties".to_string(), Value::Object(small.clone()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            Value::Object(
+                [("properties".to_string(), Value::Object(small))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        let folded = merge_all_of_branches(&small_branches)
+            .expect("a fold inside the work ceiling still merges");
+        assert_eq!(folded["properties"].as_object().map(Map::len), Some(4));
+    }
+
+    #[test]
+    fn required_merge_unions_deduplicated_names_in_order() {
+        let merge = |outer: Value, inner: Value| {
+            merge_schema_intersection(
+                outer.as_object().cloned().unwrap(),
+                &inner.as_object().cloned().unwrap(),
+            )
+        };
+        let merged = merge(
+            json!({"type": "object", "required": ["b", "a"]}),
+            json!({"type": "object", "required": ["a", "c", "a"]}),
+        )
+        .expect("a required-vs-required merge is an exact intersection");
+
+        assert_eq!(
+            merged.get("required"),
+            Some(&json!(["b", "a", "c"])),
+            "outer order stands, unseen inner names append in order"
+        );
+    }
+
+    #[test]
+    fn required_merge_completes_fifty_thousand_names_under_the_cap() {
+        // Round-4 review: the `required` arm's bare `contains` scan was
+        // O(|outer| × |inner|) string compares with no work accounting —
+        // ≈1.25e9 compares on this shape, uncapped on the shared registry
+        // lane. With the set-backed scan and the per-name charge the merge
+        // completes into the exact union.
+        let inner_names: Vec<Value> = (0..50_000)
+            .map(|index| Value::String(format!("private-field-{index}")))
+            .collect();
+        let merged = merge_schema_intersection(
+            json!({"type": "object", "required": ["private-field-anchor"]})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            &json!({"type": "object", "required": inner_names})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+        .expect("50_000 charged name comparisons sit under the cap");
+
+        let required = merged.get("required").and_then(Value::as_array).unwrap();
+        assert_eq!(required.len(), 50_001);
+        assert_eq!(required[0], json!("private-field-anchor"));
+    }
+
+    #[test]
+    fn required_merge_declines_when_charged_work_exceeds_the_cap() {
+        // The band pin for the required arm's work ceiling, mirroring the
+        // enum-merge band pattern: 100_001 charged inner names — one past
+        // MFJS_MAX_MERGE_WORK — must decline the merge (returning `None`
+        // preserves the original composition, the merge's fail-closed
+        // contract), and loosening the cap would complete this merge and
+        // flip the assertion.
+        let inner_names: Vec<Value> = (0..100_001)
+            .map(|index| Value::String(format!("private-field-{index}")))
+            .collect();
+        let merged = merge_schema_intersection(
+            json!({"type": "object", "required": ["private-field-anchor"]})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            &json!({"type": "object", "required": inner_names})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+
+        assert!(
+            merged.is_none(),
+            "over-cap required merge work must decline instead of scanning"
+        );
+    }
+
+    #[test]
+    fn merge_declines_rather_than_placing_a_ref_beside_constraining_keywords() {
+        // Round-4 review: merging a `$ref` with a constraining keyword would
+        // manufacture a schema the MFJS ref-sibling whitelist rejects (a
+        // misleading `InvalidReference` for a resolvable reference). The
+        // merge declines so the original union form survives; annotations
+        // beside the reference stay mergeable.
+        let merged = merge_schema_intersection(
+            json!({"type": "object"}).as_object().cloned().unwrap(),
+            &json!({"$ref": "#/$defs/A"}).as_object().cloned().unwrap(),
+        );
+        assert!(merged.is_none(), "type beside $ref is not mergeable");
+
+        let annotated = merge_schema_intersection(
+            json!({"description": "payload"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            &json!({"$ref": "#/$defs/A"}).as_object().cloned().unwrap(),
+        )
+        .expect("an annotation beside a $ref is the whitelist's own allowance");
+        assert_eq!(annotated.get("$ref"), Some(&json!("#/$defs/A")));
+        assert_eq!(annotated.get("description"), Some(&json!("payload")));
+    }
+
+    #[test]
+    fn dependent_keyword_scan_reads_draft07_dependency_entries() {
+        // A dependent keyword nested inside an object-form draft-07
+        // `dependencies` entry keyed like instance data must still surface:
+        // the strip pass (same walk set) removes it, so the scan must fire
+        // the disclosure note instead of staying silent while the constraint
+        // is dropped.
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "dependencies": {
+                "default": {"dependentRequired": {"p": ["q"]}}
+            }
+        });
+        assert!(
+            contains_dependent_keywords(&schema),
+            "a dependent keyword inside a `default`-keyed draft-07 \
+             `dependencies` entry is a schema-position keyword, not instance \
+             data"
+        );
+    }
+
+    #[test]
+    fn dependent_keyword_scan_treats_examples_as_instance_data() {
+        // The early dependent-keyword scan owns the same instance-data rule
+        // as the shared walks: a literal key inside an `examples` payload is
+        // data, not a schema-level dependency, so the scan must not fire on
+        // it. (On the Moonshot parameters lane the `examples` keyword itself
+        // still fails closed at validation — MFJS does not support it — so
+        // this scan-level rule matters on the lanes that tolerate the
+        // keyword, exactly like the other shared walks' skip arms.)
+        let schema = json!({
+            "type": "object",
+            "properties": {"x": {"type": "string",
+                "examples": [{"dependentRequired": {"a": ["b"]}}]}},
+            "required": ["x"]
+        });
+        assert!(
+            !contains_dependent_keywords(&schema),
+            "a dependent keyword inside an examples payload is instance data"
+        );
+        assert!(contains_dependent_keywords(&json!({
+            "type": "object",
+            "properties": {"x": {"type": "string"}},
+            "dependentRequired": {"x": ["y"]}
+        })));
+    }
 }
 
 #[cfg(test)]
@@ -32948,6 +33194,7 @@ mod review_wave_tests {
         KimiParameterSchemaError, sanitize, sanitize_for_kimi_parameters, sanitize_for_responses,
         sanitize_for_strict, strict_schema_supported, strip_annotation_keywords,
     };
+    use crate::tools::schema_sanitize::{BranchAdmission, branch_admission};
     use serde_json::{Value, json};
 
     #[test]
@@ -34385,6 +34632,45 @@ mod review_wave_tests {
         );
         assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
     }
+    // Restored in the fresh r12 fix wave: re-grafted from the main-line
+    // review_wave_tests verbatim (this module's `strict_lane` helper is
+    // the harness it was written against).
+
+    #[test]
+    fn pin_arm_escalates_undecidable_equality_to_unproven() {
+        // Unit-level: the pin arm's member test and const test route
+        // through the three-state comparison, so an undecidable number is
+        // Unproven (decline), never a proven exclusion. Decidable values
+        // keep their verdicts.
+        let branch = json!({"type": "integer", "enum": [9007199254740994i64]});
+        assert_eq!(
+            branch_admission(&branch, &json!(9007199254740994.0)),
+            BranchAdmission::Unproven,
+            "equality beyond ±2^53 is undecidable; guessing \"different\" \
+             narrowed the contract silently"
+        );
+        let const_branch = json!({"const": 9007199254740994i64});
+        assert_eq!(
+            branch_admission(&const_branch, &json!(9007199254740994.0)),
+            BranchAdmission::Unproven,
+            "the const arm follows the same three-state rule"
+        );
+        // Decidable values keep the proven verdicts.
+        let small = json!({"type": "integer", "enum": [5]});
+        assert_eq!(
+            branch_admission(&small, &json!(5.0)),
+            BranchAdmission::Admits,
+            "int/float spellings inside the window are proven equal"
+        );
+        assert_eq!(
+            branch_admission(&small, &json!(6)),
+            BranchAdmission::Excludes,
+            "a proven-different member still excludes"
+        );
+    }
+
+    // Restored in the fresh r12 fix wave: re-grafted from the main-line
+    // review_wave_tests verbatim.
 }
 
 /// Round-14 review pins: the exact-form recoveries (oneOf → `anyOf` under
