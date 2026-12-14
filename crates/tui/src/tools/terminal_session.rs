@@ -1436,8 +1436,8 @@ mod tests {
             Ok(_) => panic!("persisted session must not be reattached"),
             Err(error) => error,
         };
-        assert!(stale.contains("stale/lost"), "{stale}");
-        assert!(stale.contains("start a replacement"), "{stale}");
+        assert!(stale.contains("stale/lost"));
+        assert!(stale.contains("start a replacement"));
 
         let replacement = create_session(&access).unwrap();
         let replacement = replacement.lock().unwrap();

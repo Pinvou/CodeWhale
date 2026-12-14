@@ -1961,7 +1961,7 @@ mod tests {
             assert!(!guidance.contains("sed"));
 
             // Full bytes are on disk at the returned path.
-            assert!(path.exists(), "spillover file missing: {path:?}");
+            assert!(path.exists(), "spillover file missing");
             let body = fs::read_to_string(&path).unwrap();
             assert_eq!(body.len(), 200 * 1024);
 

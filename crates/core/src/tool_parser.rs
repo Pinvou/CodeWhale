@@ -2,10 +2,9 @@
 //!
 //! Structured tool-call items are preferred, but the engine still invokes
 //! this parser as a fallback when a response carries tool-call markers in
-//! plain text and no structured tool calls. Each invocation appends a fresh
-//! batch nonce to the generated local ids so later parsed responses never
-//! collide, and the engine also rewrites ids into fresh incarnations before
-//! persisting or asking for approval.
+//! plain text. The generated ids restart at 1 for every invocation and are
+//! only unique within one parsed response; the engine rewrites them into
+//! fresh incarnations before persisting or asking for approval.
 //!
 //! Some DeepSeek outputs tool calls as text in various formats:
 //! ```text
@@ -235,12 +234,6 @@ pub fn parse_tool_calls(text: &str) -> ParseResult {
         .trim()
         .to_string();
 
-    // Local counters identify calls within this response. Add a batch nonce so
-    // later text-call responses cannot reuse an earlier tool_result identity.
-    let invocation_id = uuid::Uuid::new_v4().simple().to_string();
-    for call in &mut tool_calls {
-        call.id = format!("{}_{invocation_id}", call.id);
-    }
     ParseResult {
         clean_text,
         tool_calls,
@@ -268,7 +261,6 @@ mod tool_name_regressions {
 
     #[test]
     fn forkguard_tool_scope_function_wrapper_requires_a_complete_name_and_body() {
-        let mut ids = std::collections::HashSet::new();
         for (body, expected) in [
             ("", serde_json::json!({})),
             (r#"{"value":"设备"}"#, serde_json::json!({"value":"设备"})),
@@ -279,10 +271,6 @@ mod tool_name_regressions {
             assert_eq!(result.tool_calls.len(), 1);
             assert_eq!(result.tool_calls[0].name, "mcp_example-reader_read");
             assert_eq!(result.tool_calls[0].args, expected);
-            assert!(
-                ids.insert(result.tool_calls[0].id.clone()),
-                "text-call identities must be unique across responses"
-            );
         }
         for inner in [
             "<function=read/private></function>",
