@@ -477,6 +477,8 @@ pub struct Session {
     /// Deferred tools explicitly discovered during this conversation. Names
     /// are revalidated against the live catalog before each request.
     pub(super) tool_activation_cache: ToolActivationCache,
+    /// Live native names sent in the last request, including across turns.
+    pub(super) live_native_wire_names: std::collections::HashSet<String>,
 
     /// Monotonic counter bumped on every direct mutation of `messages`.
     /// Consumed by the engine token-estimate cache
@@ -571,6 +573,7 @@ impl Session {
             prefix_stability: None,
             frozen_prefix: None,
             tool_activation_cache: ToolActivationCache::default(),
+            live_native_wire_names: Default::default(),
             messages_revision: 0,
             latest_parent_input_tokens: None,
         }

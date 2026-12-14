@@ -113,6 +113,7 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::not_available(format!("tool '{name}' is not registered")))?;
 
         enforce_tool_authority(name, &input, tool.as_ref(), &self.context)?;
+        ensure_runtime_availability(tool.as_ref())?;
         tool.execute_rich(input, &self.context)
             .await
             .map(crate::image_attach::bound_rich_tool_result)
@@ -130,6 +131,7 @@ impl ToolRegistry {
 
         let ctx = context_override.unwrap_or(&self.context);
         enforce_tool_authority(name, &input, tool.as_ref(), ctx)?;
+        ensure_runtime_availability(tool.as_ref())?;
         let mut rich = crate::image_attach::bound_rich_tool_result(
             tool.execute_rich(input.clone(), ctx).await?,
         );
@@ -532,6 +534,16 @@ impl ToolRegistry {
             );
         }
     }
+}
+
+fn ensure_runtime_availability(tool: &dyn ToolSpec) -> Result<(), ToolError> {
+    if tool.runtime_availability() == Some(false) {
+        return Err(ToolError::not_available(format!(
+            "Tool '{}' is currently unavailable",
+            tool.name()
+        )));
+    }
+    Ok(())
 }
 
 /// The complete model-visible and dispatchable surface for a machine or role

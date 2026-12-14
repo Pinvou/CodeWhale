@@ -1636,6 +1636,7 @@ impl Engine {
         let tool_schema_policy = tool_policy.tool_schema_policy;
         let mut tool_catalog = std::mem::take(&mut tool_policy.catalog);
         let mut active_tool_names = std::mem::take(&mut tool_policy.active_names);
+        let mut live_native_fallback = tool_policy.initial_live_fallback.take();
         // A note parked by an earlier turn that never reached a tool result
         // (an interrupted turn, a panic) would misattribute its evictions to
         // this turn's first result; drop it before revalidating. SyncSession
@@ -2226,12 +2227,32 @@ impl Engine {
             // helper that seeded this turn and that `/preview-request`
             // reports, so a deferred tool activated mid-turn is reflected
             // identically in both places.
+            #[cfg(feature = "benchmark-eval-controls")]
+            let refresh_native_tools = !benchmark_tool_budget_fused;
+            #[cfg(not(feature = "benchmark-eval-controls"))]
+            let refresh_native_tools = true;
+            if refresh_native_tools
+                && tool_policy.refresh_native_tools(
+                    &mut tool_catalog,
+                    &mut active_tool_names,
+                    &self.session.tool_activation_cache,
+                    mode,
+                    &mut live_native_fallback,
+                )
+            {
+                self.session.tool_activation_cache.revalidate(&tool_catalog);
+            }
             let active_tools = active_tools_for_request(
                 &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
                 &active_tool_names,
                 strict_tool_mode,
                 tool_schema_policy,
             );
+            let live_names = tool_policy.live_native_wire_names(active_tools.as_deref());
+            if live_names != self.session.live_native_wire_names {
+                self.session.live_native_wire_names = live_names;
+                self.declare_prefix_change_if_unset("tool_surface");
+            }
 
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
             let effective_reasoning_effort = resolve_auto_effort(
@@ -4263,6 +4284,14 @@ impl Engine {
                 blocked_error = Some(ToolError::permission_denied(format!(
                     "Tool '{tool_name}' does not allow caller '{}'",
                     caller_type_for_tool_use(tool_caller.as_ref())
+                )));
+            }
+
+            if blocked_error.is_none()
+                && tool_policy.native_tool_unavailable(&tool_name, tool_catalog)
+            {
+                blocked_error = Some(ToolError::not_available(format!(
+                    "Tool '{tool_name}' is currently unavailable"
                 )));
             }
 
