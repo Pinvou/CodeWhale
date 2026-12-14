@@ -1411,15 +1411,16 @@ mod tests {
     #[tokio::test]
     async fn read_media_path_escape_is_rejected() {
         let dir = tempdir().unwrap();
-        let ctx = ToolContext::new(dir.path());
+        // Use an ordinary sibling file so only workspace containment is at
+        // issue, independent of platform-specific protected paths.
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(dir.path().join("outside.png"), b"fixture").unwrap();
+        let ctx = ToolContext::new(workspace);
         let tool = ReadMediaTool;
-        let input = json!({ "path": "../../etc/shadow" });
+        let input = json!({ "path": "../outside.png" });
         let err = tool.execute_rich(input, &ctx).await.unwrap_err();
-        assert!(
-            err.to_string().contains("escapes workspace") || err.to_string().contains("permission"),
-            "{}",
-            err
-        );
+        assert!(matches!(err, ToolError::PathEscape { .. }));
     }
 
     #[tokio::test]

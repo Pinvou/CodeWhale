@@ -194,7 +194,9 @@ pub struct ResolvedRuntimeRoute {
     pub(crate) config: Box<Config>,
     pub(crate) model: String,
     pub(crate) context_window: ContextWindowResolution,
-    preflighted_client: Option<DeepSeekClient>,
+    // Like Config, the prepared client should not inflate every async route
+    // frame, including routes that have not been preflighted yet.
+    preflighted_client: Option<Box<DeepSeekClient>>,
 }
 
 impl std::fmt::Debug for ResolvedRuntimeRoute {
@@ -240,11 +242,11 @@ impl ResolvedRuntimeRoute {
 
     pub(crate) fn preflight(mut self) -> Result<Self, String> {
         if self.preflighted_client.is_none() {
-            self.preflighted_client = Some(
+            let client =
                 DeepSeekClient::from_candidate(&self.config, &self.candidate).map_err(|err| {
                     format_provider_route_preflight_error(&self.identity.key, &self.model, &err)
-                })?,
-            );
+                })?;
+            self.preflighted_client = Some(Box::new(client));
         }
         Ok(self)
     }
@@ -257,7 +259,7 @@ impl ResolvedRuntimeRoute {
     pub(crate) fn validate_with_error_envelope(
         mut self,
     ) -> Result<ValidatedRuntimeRoute, ErrorEnvelope> {
-        let client = match self.preflighted_client.take() {
+        let client = match self.take_preflighted_client() {
             Some(client) => client,
             None => {
                 DeepSeekClient::from_candidate(&self.config, &self.candidate).map_err(|err| {
@@ -282,7 +284,7 @@ impl ResolvedRuntimeRoute {
     }
 
     pub(crate) fn take_preflighted_client(&mut self) -> Option<DeepSeekClient> {
-        self.preflighted_client.take()
+        self.preflighted_client.take().map(|client| *client)
     }
 }
 
@@ -374,7 +376,7 @@ impl ValidatedRuntimeRoute {
             config: self.config,
             model: self.model,
             context_window: self.context_window,
-            preflighted_client: Some(self.client),
+            preflighted_client: Some(Box::new(self.client)),
         }
     }
 }
