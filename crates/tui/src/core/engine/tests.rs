@@ -5999,6 +5999,156 @@ fn permissive_turn_policy() -> ToolSurfacePolicy {
     )
 }
 
+#[tokio::test]
+async fn forkguard_tool_scope_unknown_calls_suggest_only_the_narrowed_catalog() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    const AVAILABLE: &str = "read";
+    const HIDDEN: &str = "write";
+    for requested in ["raed", "mcp_exampel", "tool_search"] {
+        let workspace = tempdir().unwrap();
+        let mock = Arc::new(MockLlmClient::new(vec![
+            canned::tool_call_turn("wrong-name", requested, "{}"),
+            canned::simple_text_turn("I will use the available exact name."),
+        ]));
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            mock,
+        );
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(crate::tools::ToolContext::new(
+                workspace.path().to_path_buf(),
+            ));
+        let catalog = registry.to_api_tools();
+        let policy = ToolSurfacePolicy::new(
+            registry,
+            Some(catalog),
+            AppMode::Agent,
+            &HashSet::new(),
+            &[],
+            false,
+            Some(vec![AVAILABLE.into()]),
+            None,
+            None,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        assert!(!policy.passes_allow_list(requested));
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(4), policy, None, None)
+            .await;
+        assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+        let mut events = handle.rx_event.write().await;
+        let error = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                Event::ToolCallComplete { name, result, .. } if name == requested => {
+                    Some(result.unwrap_err())
+                }
+                _ => None,
+            })
+            .expect("the original wrong name must fail, never execute a suggested replacement");
+        assert!(
+            matches!(error, crate::tools::spec::ToolError::NotAvailable { .. }),
+            "{error:?}"
+        );
+        let feedback = super::dispatch::format_tool_error(&error, requested);
+        assert!(feedback.contains(&format!("\"{AVAILABLE}\"")), "{feedback}");
+        assert!(
+            !feedback.contains(HIDDEN),
+            "hidden tools must not leak in suggestions"
+        );
+        assert!(!feedback.contains("request permission"));
+        assert!(!feedback.contains("Adjust approval"));
+        assert!(feedback.contains("tool_not_available"));
+        assert!(!feedback.contains(&format!("input schema for '{requested}'")));
+    }
+}
+
+#[tokio::test]
+async fn forkguard_tool_scope_unparsed_markers_retry_without_executing_or_persisting_them() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    const MALFORMED: &str = "I will query now. <｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">{}</｜DSML｜invoke></｜DSML｜tool_calls>";
+    for repeated in [false, true] {
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("receipt.txt"), "fresh receipt").unwrap();
+        let mut responses = vec![canned::simple_text_turn(MALFORMED)];
+        if repeated {
+            responses.extend([
+                canned::simple_text_turn(MALFORMED),
+                canned::simple_text_turn(MALFORMED),
+            ]);
+        } else {
+            responses.push(canned::tool_call_turn(
+                "valid-read",
+                "read",
+                r#"{"path":"receipt.txt"}"#,
+            ));
+            responses.push(canned::simple_text_turn("The current receipt was read."));
+        }
+        let mock = Arc::new(MockLlmClient::new(responses));
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            mock.clone(),
+        );
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(crate::tools::ToolContext::new(
+                workspace.path().to_path_buf(),
+            ));
+        let catalog = registry.to_api_tools();
+        let policy = ToolSurfacePolicy::new(
+            registry,
+            Some(catalog),
+            AppMode::Agent,
+            &HashSet::new(),
+            &[],
+            false,
+            Some(vec!["read".into()]),
+            None,
+            None,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(6), policy, None, None)
+            .await;
+        assert_eq!(
+            mock.call_count(),
+            3,
+            "format recovery must be bounded and must not finalize a promise"
+        );
+        let history = serde_json::to_string(&engine.session.messages.to_vec()).unwrap();
+        assert!(!history.contains("I will query now"));
+        assert!(!history.contains("previous response contained text tool markers"));
+        let requests = mock.captured_requests();
+        assert!(
+            serde_json::to_string(&requests[1])
+                .unwrap()
+                .contains("previous response contained text tool markers")
+        );
+        let mut events = handle.rx_event.write().await;
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let starts = events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCallStarted { .. }))
+            .count();
+        if repeated {
+            assert_eq!(status, TurnOutcomeStatus::Failed);
+            assert!(error.unwrap().contains("no call was executed"));
+            assert_eq!(starts, 0);
+        } else {
+            assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+            assert_eq!(starts, 1, "only the native exact-name call may execute");
+            assert!(history.contains("fresh receipt"));
+            assert!(
+                !serde_json::to_string(&requests[2])
+                    .unwrap()
+                    .contains("previous response contained text tool markers")
+            );
+        }
+    }
+}
+
 #[test]
 fn tool_catalog_scenario() {
     // Scenario consolidation of: tool_catalog_filter_applies_allow_and_deny_gates, tool_catalog_filter_is_inert_without_gates

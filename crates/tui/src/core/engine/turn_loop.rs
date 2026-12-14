@@ -1706,7 +1706,11 @@ impl Engine {
         // and dropped, never added to the session. Writing it to the session
         // would put a message the user never sent into the transcript, the
         // exports, and every later turn's context.
-        let mut reasoning_only_nudge: Option<Message> = None;
+        let mut request_recovery_nudge: Option<Message> = None;
+        // Unsupported text wrappers are not tool calls. Give the provider a
+        // bounded chance to use its structured channel instead of finalizing
+        // the visible promise left after the wrappers were removed.
+        let mut unparsed_tool_reprompts: u32 = 0;
         // A normally ending turn gets one explicit chance to join its owned
         // children. If the model ends again while they are still live, the
         // outer terminal barrier parks them as resumable Interrupted work.
@@ -2383,7 +2387,7 @@ impl Engine {
                     let mut messages = self.messages_with_turn_metadata();
                     // `take` is what keeps this request-scoped: the nudge is
                     // spent here and never reaches `self.session.messages`.
-                    if let Some(nudge) = reasoning_only_nudge.take() {
+                    if let Some(nudge) = request_recovery_nudge.take() {
                         messages.push(nudge);
                     }
                     messages
@@ -3045,6 +3049,34 @@ impl Engine {
                 }
             }
 
+            let can_recover_tool_protocol = !tool_catalog.is_empty();
+            #[cfg(feature = "benchmark-eval-controls")]
+            let can_recover_tool_protocol = can_recover_tool_protocol
+                && !benchmark_tool_budget_fused
+                && !benchmark_tools_disabled_from_start;
+            if can_recover_tool_protocol
+                && tool_uses.is_empty()
+                && tool_parser::has_tool_call_markers(&current_text_raw)
+                && turn_error.is_none()
+                && !self.cancel_token.is_cancelled()
+                && !stop_reason_is_output_limit(stop_reason.as_deref())
+            {
+                if unparsed_tool_reprompts >= 2 {
+                    return (
+                        TurnOutcomeStatus::Failed,
+                        Some("Model repeatedly returned text tool markers without a valid tool call; no call was executed.".to_string()),
+                    );
+                }
+                unparsed_tool_reprompts += 1;
+                request_recovery_nudge = Some(self.runtime_text_message_with_turn_metadata(
+                    "The previous response contained text tool markers, but no valid tool call was received or executed. If a tool is needed, use the native structured tool-call channel with an exact name and input schema from the advertised catalog. Otherwise answer directly without tool markers. Do not claim a query ran or infer a permission failure from this format error."
+                        .to_string(),
+                    UserInputProvenance::Runtime,
+                ));
+                turn.next_step();
+                continue;
+            }
+
             if !final_text.is_empty() {
                 content_blocks.push(ContentBlock::Text {
                     text: final_text,
@@ -3615,7 +3647,7 @@ impl Engine {
                                 crate::config::DEFAULT_REASONING_ONLY_REPROMPT_MESSAGE.to_string()
                             });
                         if !text.trim().is_empty() {
-                            reasoning_only_nudge =
+                            request_recovery_nudge =
                                 Some(self.runtime_text_message_with_turn_metadata(
                                     text,
                                     UserInputProvenance::Runtime,
@@ -4116,9 +4148,7 @@ impl Engine {
             }
 
             if blocked_error.is_none() && !tool_policy.passes_allow_list(&tool_name) {
-                blocked_error = Some(ToolError::permission_denied(format!(
-                    "Tool '{tool_name}' is not in the allowed-tools list for the current command"
-                )));
+                blocked_error = Some(tool_policy.unavailable_tool_error(&tool_name, tool_catalog));
             }
 
             if blocked_error.is_none()

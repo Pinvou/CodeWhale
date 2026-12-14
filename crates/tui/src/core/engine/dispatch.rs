@@ -237,7 +237,13 @@ pub(super) fn format_tool_error_with_schema(
         ToolError::NotAvailable { .. } => ("tool_not_available", Some("tool_name")),
         _ => return message,
     };
-    let valid_shape = bounded_valid_shape(tool_name, input_schema);
+    let valid_shape = if input_schema.is_none() && matches!(err, ToolError::NotAvailable { .. }) {
+        serde_json::json!({
+            "guidance": "Choose an exact available name from the current tool catalog, then use that tool's advertised input schema. The rejected name has no usable schema."
+        })
+    } else {
+        bounded_valid_shape(tool_name, input_schema)
+    };
     let feedback = serde_json::json!({
         "category": category,
         "bad_field": bad_field,

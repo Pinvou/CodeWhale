@@ -751,6 +751,32 @@ impl ToolSurfacePolicy {
         tool_allowed(self.allowed_tools.as_deref(), name)
     }
 
+    /// A fixed command catalog is not an interactive approval request. Use
+    /// only the already narrowed catalog for recovery hints; never reveal
+    /// hidden tools or silently dispatch a suggested spelling.
+    pub(super) fn unavailable_tool_error(&self, name: &str, catalog: &[Tool]) -> ToolError {
+        // run_turn temporarily moves self.catalog into its working catalog.
+        let mut names: Vec<_> = suggest_tool_names(catalog, name, 3)
+            .into_iter()
+            .filter(|candidate| self.allows_tool(candidate))
+            .collect();
+        if names.is_empty() {
+            names.extend(
+                catalog
+                    .iter()
+                    .filter(|tool| self.allows_tool(&tool.name))
+                    .take(16)
+                    .map(|tool| tool.name.clone()),
+            );
+        }
+        ToolError::not_available(format!(
+            "Tool '{name}' is not available in the current tool catalog for this command; this call was not executed. \
+             Use an exact advertised tool name and its input schema. Available names (bounded): {}. \
+             Approval mode cannot add an absent tool to this command's catalog.",
+            serde_json::to_string(&names).expect("tool names serialize")
+        ))
+    }
+
     pub(super) fn denies_tool(&self, name: &str) -> bool {
         tool_denied(self.disallowed_tools.as_deref(), name)
     }
