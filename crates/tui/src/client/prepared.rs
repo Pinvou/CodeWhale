@@ -1446,8 +1446,14 @@ mod dialect_seam_tests {
         );
     }
 
-    /// Every production Anthropic Messages route: native Anthropic, the
-    /// DeepSeek Messages route, and the MiniMax Messages route. Each shapes
+    /// The production Anthropic Messages lanes this seam suite covers:
+    /// native Anthropic, the DeepSeek Messages route, and the MiniMax
+    /// Messages route. The remaining Messages lanes (Model Studio's two
+    /// Anthropic offerings, OpenModel, and a Custom table with
+    /// `wire = "anthropic"`) bind the same `build_anthropic_body` with
+    /// the same provider-typed suppression gate — their expectations
+    /// match the native-Anthropic case — but they are not separately
+    /// exercised here.
     fn message(role: Role, text: &str) -> Message {
         Message {
             role,
@@ -1570,13 +1576,21 @@ mod dialect_seam_tests {
                 sha256(&canonical_json(&reference)),
                 "{provider} preview body must hash identically to the production builder"
             );
+            // Round 28: the DeepSeek Messages dialect omits `tool_choice`
+            // while thinking is on the wire (first-party contract rejects
+            // the pair); the other lanes keep it.
+            let expected_tool_choice = if provider == "deepseek-anthropic" {
+                None
+            } else {
+                Some("auto")
+            };
             assert_eq!(
                 prepared
                     .body
                     .get("tool_choice")
                     .and_then(|value| value.get("type"))
                     .and_then(serde_json::Value::as_str),
-                Some("auto"),
+                expected_tool_choice,
                 "{provider} tool_choice must come from the final Messages body"
             );
 

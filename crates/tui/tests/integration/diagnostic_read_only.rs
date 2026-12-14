@@ -36,6 +36,68 @@ fn doctor_json_leaves_a_sealed_home_untouched() {
 }
 
 #[test]
+fn doctor_json_names_the_route_scope_boundary() {
+    // Round 34: the top-level `doctor --json` report must carry the
+    // route-scope boundary under its key. The in-crate pins lock the
+    // const's content; this pins the EMBEDDING — the key lives on the
+    // print-path report, which only a process-level test can reach. This
+    // variant skips the helper's home-untouched asserts: a pnpm-equipped
+    // PATH legitimately creates a HOME tree through the dsh probe (the
+    // disclosed artifact), and this test's subject is the report body,
+    // not the sealed home.
+    let fixture = TempDir::new().expect("fixture root");
+    let workspace = fixture.path().join("workspace");
+    let sealed_home = fixture.path().join("sealed-home");
+    let codewhale_home = fixture.path().join("sealed-codewhale-home");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    let mut command = Command::new(codewhale_tui_binary());
+    command
+        .current_dir(&workspace)
+        .args(["doctor", "--json"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH"))
+        .env("HOME", &sealed_home)
+        .env("USERPROFILE", &sealed_home)
+        .env("CODEWHALE_HOME", &codewhale_home)
+        .env("CODEWHALE_SECRET_BACKEND", "file")
+        .env(
+            "CODEWHALE_RELEASE_BASE_URL",
+            "https://example.invalid/releases",
+        )
+        .env("DEEPSEEK_TUI_VERSION", env!("CARGO_PKG_VERSION"));
+    preserve_host_rustup_home(&mut command);
+    preserve_host_platform_runtime(&mut command);
+
+    let output = command.output().expect("run sealed doctor json");
+    assert!(
+        output.status.success(),
+        "doctor --json failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "doctor --json must remain machine-readable: {error}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    let boundary = report["route_scope_boundary"]
+        .as_str()
+        .unwrap_or_else(|| panic!("route_scope_boundary must carry the const: {report}"));
+    assert!(
+        boundary.contains("fleet operator route"),
+        "the embedded boundary names the fleet half: {boundary}"
+    );
+    assert!(
+        boundary.contains("project config overlay"),
+        "the embedded boundary names the overlay half: {boundary}"
+    );
+}
+
+#[test]
 fn doctor_json_rejects_kimi_code_claude_alias_with_machine_readable_guidance() {
     let fixture = TempDir::new().expect("fixture root");
     let workspace = fixture.path().join("workspace");
