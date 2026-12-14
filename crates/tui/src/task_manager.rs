@@ -1712,6 +1712,23 @@ impl TaskManager {
             // replay ignores an interrupted create until the queue write has
             // succeeded and this file is atomically promoted.
             let staged_task_path = self.tasks_dir.join(format!(".{}.json.pending", task.id));
+            // Only a matching scheduled reservation may resume a staged
+            // creation. A published task or an unrelated owner still wins.
+            if task.owner_session_id.is_none()
+                && task.conversation_key.is_some()
+                && !state.tasks.contains_key(&task.id)
+                && !task_path.exists()
+                && staged_task_path.exists()
+            {
+                let staged: TaskRecord = serde_json::from_slice(&fs::read(&staged_task_path)?)?;
+                anyhow::ensure!(
+                    staged.id == task.id
+                        && staged.owner_session_id.is_none()
+                        && staged.conversation_key == task.conversation_key,
+                    "Staged schedule task belongs to a different owner"
+                );
+                fs::remove_file(&staged_task_path)?;
+            }
             if state.tasks.contains_key(&task.id) || task_path.exists() || staged_task_path.exists()
             {
                 bail!("Task id already exists: {}", task.id);
@@ -1755,6 +1772,31 @@ impl TaskManager {
         }
         self.notify.notify_one();
         Ok(task)
+    }
+
+    /// The run receipt may lag behind task completion. Use the durable
+    /// record even when a worker holds the async mutex during scheduling.
+    pub(crate) fn automation_task_finished(&self, id: &str, automation_id: &str) -> bool {
+        if ensure_safe_storage_id("Task id", id).is_err() {
+            return false;
+        }
+        let path = self.tasks_dir.join(format!("{id}.json"));
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<TaskRecord>(&bytes).ok())
+            .is_some_and(|task| {
+                task.id == id
+                    && is_supported_task_schema_version(task.schema_version)
+                    && task.owner_session_id.is_none()
+                    && task
+                        .conversation_key
+                        .as_deref()
+                        .is_none_or(|key| key == automation_id)
+                    && matches!(
+                        task.status,
+                        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Canceled
+                    )
+            })
     }
 
     /// List tasks, newest first.
@@ -5917,6 +5959,55 @@ mod tests {
         .await;
         assert_eq!(result.status, TaskStatus::Canceled);
         assert_eq!(result.terminal_reason, TaskTerminalReason::Canceled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forkguard_scheduled_enqueue_retries_an_unpublished_task_with_the_same_identity()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = TaskManager::start_with_executor(
+            test_config(root.path().into()),
+            Arc::new(MockExecutor),
+        )
+        .await?;
+        let request = NewTaskRequest::from_prompt("scheduled staging fixture");
+        let key = Some("scheduled-fixture".to_owned());
+        let mut staged = manager
+            .add_task_with_id_and_conversation_key(
+                request.clone(),
+                TaskManager::new_task_id(),
+                key.clone(),
+            )
+            .await?;
+        staged.id = TaskManager::new_task_id();
+        let staging = manager
+            .tasks_dir
+            .join(format!(".{}.json.pending", staged.id));
+        write_json_atomic(&staging, &staged)?;
+        assert!(
+            manager
+                .add_task_with_id_and_conversation_key(
+                    request.clone(),
+                    staged.id.clone(),
+                    Some("other".into())
+                )
+                .await
+                .is_err()
+        );
+        assert!(staging.exists());
+        let saved = manager
+            .add_task_with_id_and_conversation_key(request, staged.id.clone(), key)
+            .await?;
+        assert_eq!(saved.id, staged.id);
+        assert!(!staging.exists());
+        let _busy = manager.state.lock().await;
+        staged.status = TaskStatus::Completed;
+        manager.persist_task_locked(&staged)?;
+        assert!(manager.automation_task_finished(&staged.id, "scheduled-fixture"));
+        assert!(!manager.automation_task_finished(&staged.id, "other"));
+        drop(_busy);
+        manager.shutdown();
         Ok(())
     }
 }
