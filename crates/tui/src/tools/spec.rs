@@ -1429,6 +1429,15 @@ pub trait ToolSpec: Send + Sync {
     /// Returns the capabilities this tool has.
     fn capabilities(&self) -> Vec<ToolCapability>;
 
+    /// Opt in to live availability for a registered native tool. The engine
+    /// re-reads this policy before each model request and before execution.
+    /// Return `Some` on every check after opting in. Keep the check synchronous
+    /// and free of side effects. Session authority, approval, and input
+    /// validation still apply independently.
+    fn runtime_availability(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns the approval requirement for this tool.
     fn approval_requirement(&self) -> ApprovalRequirement {
         let caps = self.capabilities();
