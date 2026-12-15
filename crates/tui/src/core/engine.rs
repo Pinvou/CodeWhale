@@ -4120,6 +4120,13 @@ impl Engine {
                             let _ = tx.send(status);
                         }
                     }
+                    Op::GetMcpRuntimeSnapshot { tx } => {
+                        if let Some(tx) = tx.lock().ok().and_then(|mut guard| guard.take()) {
+                            if !tx.is_closed() {
+                                let _ = tx.send(self.passive_mcp_runtime_snapshot());
+                            }
+                        }
+                    }
                     Op::BootstrapMcp { tx } => {
                         if self.control_plane_restricted {
                             let result =
@@ -7937,6 +7944,14 @@ impl Engine {
         ))
     }
 
+    fn passive_mcp_runtime_snapshot(&self) -> Option<crate::mcp::McpManagerSnapshot> {
+        if self.control_plane_restricted {
+            return None;
+        }
+        let pool = self.mcp_pool.as_ref()?.try_lock().ok()?;
+        Some(pool.passive_runtime_snapshot(&self.session.mcp_config_path))
+    }
+
     /// Enabled servers that have delivered no searchable tools yet and carry
     /// no diagnosis, from the pool's own live truth: a server counts as
     /// answered once its tools are exposed (`catalog_authorized`, the
@@ -9990,6 +10005,11 @@ mod tool_setup;
 pub(crate) mod turn_budget;
 pub(crate) mod turn_loop;
 pub(crate) use token_estimate_cache::TokenEstimateCache;
+
+/// Match the same names, aliases, and prefixes used for engine tool admission.
+pub fn tool_matches_any_rule(rules: &[String], tool_name: &str) -> bool {
+    tool_catalog::tool_matches_any_rule(rules, tool_name)
+}
 
 pub(super) const MAX_PARALLEL_SHELL_EXEC: usize = 4;
 

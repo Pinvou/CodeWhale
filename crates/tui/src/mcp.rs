@@ -1156,8 +1156,8 @@ pub(crate) const MCP_READ_HELPER_TOOLS: &[&str] = &[
     "mcp_session-reader_list_sessions",
 ];
 
-/// Whether `name` is a read-only MCP helper (see [`MCP_READ_HELPER_TOOLS`]).
-pub(crate) fn is_mcp_read_helper(name: &str) -> bool {
+/// Whether a model-facing MCP name is admitted under the read-only policy.
+pub fn is_mcp_read_helper(name: &str) -> bool {
     MCP_READ_HELPER_TOOLS.contains(&name)
 }
 
@@ -2617,11 +2617,20 @@ pub(crate) enum AuthenticateToolStart {
     Login(Box<oauth::McpOAuthToolLogin>),
 }
 
+pub(crate) struct AuthenticateToolOrigin {
+    revision: u64,
+    url: Option<String>,
+    dynamic_generation: Option<u64>,
+}
+
 /// How the login phase of the synthetic authenticate tool concluded, fed to
 /// [`McpPool::finish_authenticate_tool`].
 pub(crate) enum AuthenticateToolOutcome {
     AlreadyAuthorized,
-    Authenticated { authorization_url: String },
+    Authenticated {
+        authorization_url: String,
+        tokens: Box<oauth::StoredMcpOAuthTokens>,
+    },
 }
 
 /// Execute the synthetic `mcp_<server>_authenticate` tool against a shared
@@ -2637,7 +2646,7 @@ pub(crate) async fn authenticate_tool_via_pool(
     server_name: &str,
     on_authorization_url: impl FnOnce(&str),
 ) -> Result<serde_json::Value> {
-    let start = pool
+    let (start, origin) = pool
         .lock()
         .await
         .begin_authenticate_tool(server_name)
@@ -2647,17 +2656,26 @@ pub(crate) async fn authenticate_tool_via_pool(
         AuthenticateToolStart::Login(login) => {
             let authorization_url = login.authorization_url().to_string();
             on_authorization_url(&authorization_url);
-            login.finish().await?;
-            AuthenticateToolOutcome::Authenticated { authorization_url }
+            let tokens = login.collect_credentials().await?;
+            AuthenticateToolOutcome::Authenticated {
+                authorization_url,
+                tokens: Box::new(tokens),
+            }
         }
     };
     pool.lock()
         .await
-        .finish_authenticate_tool(server_name, outcome)
+        .finish_authenticate_tool(server_name, origin, outcome)
         .await
 }
 
 type DeniedMcpTools = dyn Fn(&str, &McpServerConfig) -> Vec<String> + Send + Sync;
+
+fn allows_authenticate_tool(config: &McpServerConfig) -> bool {
+    config.is_enabled()
+        && config.is_tool_enabled(AUTHENTICATE_TOOL_NAME)
+        && oauth::server_supports_oauth_login(config)
+}
 
 /// Additional tool denials supplied by an embedding host for one engine.
 /// The policy observes the effective server after configuration sources have
@@ -3095,7 +3113,10 @@ impl McpPool {
         if let Err(e) = self.reload_if_config_changed().await {
             tracing::warn!("MCP config reload check failed: {e:#}");
         }
+        self.connect_current_config(server_name).await
+    }
 
+    async fn connect_current_config(&mut self, server_name: &str) -> Result<&mut McpConnection> {
         let plugin_source = self
             .connections
             .get(server_name)
@@ -3657,7 +3678,7 @@ impl McpPool {
                 .servers
                 .get(&target)
                 .or_else(|| dynamic.get(&target))
-                .is_some_and(oauth::server_supports_oauth_login)
+                .is_some_and(allows_authenticate_tool)
         };
         if !capable {
             return None;
@@ -3687,15 +3708,28 @@ impl McpPool {
     /// would freeze every other MCP call, the `/mcp` manager, and the
     /// Extensions view for the whole sign-in.
     pub(crate) async fn begin_authenticate_tool(
-        &self,
+        &mut self,
         server_name: &str,
-    ) -> Result<AuthenticateToolStart> {
+    ) -> Result<(AuthenticateToolStart, AuthenticateToolOrigin)> {
+        self.reload_if_config_changed().await?;
         let server = self
             .server_config(server_name)
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name}' is no longer configured"))?;
         if !server.is_enabled() {
             anyhow::bail!("MCP server '{server_name}' is disabled");
         }
+        if !server.is_tool_enabled(AUTHENTICATE_TOOL_NAME) {
+            anyhow::bail!("MCP model authentication tool is disabled");
+        }
+        if !oauth::server_supports_oauth_login(&server) {
+            anyhow::bail!("MCP server '{server_name}' does not support OAuth login");
+        }
+        let origin = AuthenticateToolOrigin {
+            revision: self.connection_revision(),
+            url: server.url.clone(),
+            dynamic_generation: (!self.config.servers.contains_key(server_name))
+                .then(|| self.current_catalog_generation()),
+        };
 
         // Already-authorized branch: a login that completed since the catalog
         // was built (e.g. `codewhale mcp login` in another window) must not
@@ -3705,7 +3739,7 @@ impl McpPool {
             .get(server_name)
             .is_some_and(McpConnection::is_ready);
         if ready || oauth::has_usable_stored_tokens(server_name, &server) {
-            return Ok(AuthenticateToolStart::AlreadyAuthorized);
+            return Ok((AuthenticateToolStart::AlreadyAuthorized, origin));
         }
         let login = oauth::begin_oauth_login_for_server_tool(
             server_name,
@@ -3715,7 +3749,7 @@ impl McpPool {
             self.oauth_callback_url.as_deref(),
         )
         .await?;
-        Ok(AuthenticateToolStart::Login(Box::new(login)))
+        Ok((AuthenticateToolStart::Login(Box::new(login)), origin))
     }
 
     /// Phase two of the synthetic authenticate tool: reconnect the server so
@@ -3728,9 +3762,24 @@ impl McpPool {
     pub(crate) async fn finish_authenticate_tool(
         &mut self,
         server_name: &str,
+        origin: AuthenticateToolOrigin,
         outcome: AuthenticateToolOutcome,
     ) -> Result<serde_json::Value> {
-        match self.get_or_connect(server_name).await {
+        self.reload_if_config_changed().await?;
+        if self.connection_revision() != origin.revision
+            || origin
+                .dynamic_generation
+                .is_some_and(|generation| generation != self.current_catalog_generation())
+            || !self
+                .server_config(server_name)
+                .is_some_and(|config| config.url == origin.url && allows_authenticate_tool(&config))
+        {
+            anyhow::bail!("MCP authentication configuration changed during authorization");
+        }
+        if let AuthenticateToolOutcome::Authenticated { tokens, .. } = &outcome {
+            oauth::save_oauth_tokens(tokens)?;
+        }
+        match self.connect_current_config(server_name).await {
             Ok(conn) => {
                 let tools: Vec<String> = conn
                     .tools()
@@ -3756,7 +3805,10 @@ impl McpPool {
                         "MCP server '{server_name}' {detail}. Its real MCP tools (listed in 'tools') replaced the synthetic authenticate tool and are callable from the next model request in this session."
                     ),
                 });
-                if let AuthenticateToolOutcome::Authenticated { authorization_url } = outcome {
+                if let AuthenticateToolOutcome::Authenticated {
+                    authorization_url, ..
+                } = outcome
+                {
                     result["authorization_url"] = serde_json::Value::String(authorization_url);
                 }
                 Ok(result)
@@ -3802,15 +3854,20 @@ impl McpPool {
     /// [`authenticate_tool_via_pool`] instead, which releases the shared
     /// pool between the two phases.
     async fn run_authenticate_tool(&mut self, server_name: &str) -> Result<serde_json::Value> {
-        let outcome = match self.begin_authenticate_tool(server_name).await? {
+        let (start, origin) = self.begin_authenticate_tool(server_name).await?;
+        let outcome = match start {
             AuthenticateToolStart::AlreadyAuthorized => AuthenticateToolOutcome::AlreadyAuthorized,
             AuthenticateToolStart::Login(login) => {
                 let authorization_url = login.authorization_url().to_string();
-                login.finish().await?;
-                AuthenticateToolOutcome::Authenticated { authorization_url }
+                let tokens = login.collect_credentials().await?;
+                AuthenticateToolOutcome::Authenticated {
+                    authorization_url,
+                    tokens: Box::new(tokens),
+                }
             }
         };
-        self.finish_authenticate_tool(server_name, outcome).await
+        self.finish_authenticate_tool(server_name, origin, outcome)
+            .await
     }
 
     /// The model-facing recovery for a server in the `◆ auth required`
@@ -4302,7 +4359,7 @@ impl McpPool {
                 else {
                     continue;
                 };
-                if !config.is_enabled() || !oauth::server_supports_oauth_login(config) {
+                if !allows_authenticate_tool(config) {
                     continue;
                 }
                 let name = Self::mcp_model_tool_name(server, AUTHENTICATE_TOOL_NAME);
@@ -5522,6 +5579,7 @@ pub fn manager_snapshot_from_config(
         reload_required,
         &cfg,
         None,
+        false,
     ))
 }
 
@@ -5553,6 +5611,7 @@ pub fn manager_snapshot_from_config_with_workspace_and_plugins(
         reload_required,
         &cfg,
         None,
+        false,
     ))
 }
 
@@ -5579,6 +5638,7 @@ pub async fn discover_manager_snapshot(
         reload_required,
         &cfg,
         Some((&pool, &errors)),
+        true,
     ))
 }
 
@@ -5608,6 +5668,7 @@ pub async fn discover_manager_snapshot_with_workspace_and_plugins(
         reload_required,
         &cfg,
         Some((&pool, &errors)),
+        true,
     ))
 }
 
@@ -5631,6 +5692,18 @@ impl McpPool {
             reload_required,
             &self.config,
             Some((self, errors)),
+            true,
+        )
+    }
+
+    pub(crate) fn passive_runtime_snapshot(&self, path: &Path) -> McpManagerSnapshot {
+        snapshot_from_config(
+            path,
+            path.exists(),
+            !self.config_sources_unchanged(),
+            &self.config,
+            Some((self, &HashMap::new())),
+            false,
         )
     }
 }
@@ -5641,6 +5714,7 @@ fn snapshot_from_config(
     reload_required: bool,
     cfg: &McpConfig,
     discovery: Option<(&McpPool, &HashMap<String, String>)>,
+    record_connected: bool,
 ) -> McpManagerSnapshot {
     let mut servers = cfg
         .servers
@@ -5708,7 +5782,7 @@ fn snapshot_from_config(
                         McpServerCapabilityMetadata::LegacyFallback,
                         McpServerCapabilityMetadata::Advertised,
                     );
-                    if snapshot.connected {
+                    if snapshot.connected && record_connected {
                         // A count of connected servers and nothing else. The
                         // name, the command or URL, and the error string are
                         // user-chosen and routinely name internal infra.

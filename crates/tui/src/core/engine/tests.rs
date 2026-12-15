@@ -32953,6 +32953,50 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
 }
 
 #[tokio::test]
+async fn forkguard_passive_mcp_catalog_does_not_boot_or_wait_for_the_pool() {
+    let workspace = tempdir().expect("workspace");
+    let config_path = workspace.path().join("mcp.json");
+    std::fs::write(&config_path, r#"{"servers":{}}"#).unwrap();
+    let (mut engine, _handle) = Engine::new(
+        EngineConfig {
+            workspace: workspace.path().to_owned(),
+            mcp_config_path: config_path.clone(),
+            ..Default::default()
+        },
+        &Config::default(),
+    );
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    assert!(engine.mcp_pool.is_none());
+    let pool = Arc::new(AsyncMutex::new(
+        McpPool::from_config_path(&config_path).unwrap(),
+    ));
+    engine.mcp_pool = Some(pool.clone());
+    let busy = pool.lock().await;
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    drop(busy);
+    engine.control_plane_restricted = true;
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    engine.control_plane_restricted = false;
+    assert!(
+        !engine
+            .passive_mcp_runtime_snapshot()
+            .unwrap()
+            .reload_required
+    );
+    std::fs::write(
+        &config_path,
+        r#"{"servers":{"fixture":{"command":"example"}}}"#,
+    )
+    .unwrap();
+    assert!(
+        engine
+            .passive_mcp_runtime_snapshot()
+            .unwrap()
+            .reload_required
+    );
+}
+
+#[tokio::test]
 async fn bootstrap_and_retry_mcp_use_the_engine_owned_pool() {
     let tmp = tempdir().expect("tempdir");
     let workspace = tmp.path().join("workspace");
