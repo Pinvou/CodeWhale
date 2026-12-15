@@ -1120,3 +1120,19 @@ mod tests {
         assert!(err.ends_with('…'), "truncation is marked");
     }
 }
+
+#[test]
+fn purge_tool_ships_explicitly_relaxed_at_its_source() {
+    let tool = build_purge_tool();
+    // `/purge` bypasses the strict funnel (`run_purge` sends its own request),
+    // so the funnel cannot relax it en route. The builder therefore stamps the
+    // explicit relaxed marker at its source beside the authored schema — the
+    // same contract `build_purge_tool_has_correct_shape` pins. A `Some(true)`
+    // here would 400 every strict-honoring route and directly contradict the
+    // builder's `Some(false)` return.
+    assert_eq!(
+        tool.strict,
+        Some(false),
+        "the purge tool keeps its explicit source-level relaxed declaration"
+    );
+}
