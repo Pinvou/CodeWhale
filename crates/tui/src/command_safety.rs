@@ -1556,26 +1556,22 @@ pub(crate) fn readonly_cd_operand_admitted(target: &str) -> bool {
         || target.starts_with('=')
         || target.starts_with('+')
         || target.starts_with('~')
-        // bash 5.2's assignment-shaped member of the same family: an
-        // unquoted `=~` in an argument word expands the tilde into `$HOME`
-        // (`cd a=~/pwn` runs as `cd a=/home/asto/pwn`), so the `cd` fails
-        // and a `;` sequence continues in the original directory while the
-        // fold canonicalizes the planted LITERAL spelling — the
-        // plain-operand wall refuses `=~` for exactly this expansion but
-        // never reaches the cd arm. Quoted forms reach this rule shlex-
-        // decoded as the same word, so the spelling itself is the only
-        // judgeable surface.
-        //
-        // The colon-tilde sibling expands identically: bash and /bin/sh
-        // expand a tilde immediately after a `:` in an assignment-shaped
-        // word (`cd a=b:~/x` runs as `cd a=b:$HOME/x`, probe-pinned on
-        // bash 5.3 and sh; dash keeps cd arguments literal), so the same
-        // fold-lie follows from `cd a=b:~/x; cat link`. The `:~`
-        // substring covers every expanding spelling (`a=b:~/x`,
-        // `a=b:c:~/x`, `a=b:~`); the inert neighbours (`a:~/x` without an
-        // assignment prefix, `a=b~c` with the tilde off the separator)
-        // stay literal on every probed shell and are refused only as the
-        // documented fail-closed over-approximation.
+        // bash and /bin/sh expand a tilde immediately after an unquoted `=`
+        // or `:` inside an assignment-shaped word (`cd a=b:~/x` runs as
+        // `cd a=b:$HOME/x`, probe-pinned on bash 5.3 and sh; dash keeps cd
+        // arguments literal), so a spelling the classifier judges as a
+        // literal relative directory can land the shell somewhere else
+        // entirely — and when the real `cd` then fails, the `;`/`||`
+        // sequence continues in the ORIGINAL directory while the fold judged
+        // every later operand under the destination. The `=~`/`:~`
+        // substrings cover every expanding spelling (`a=~/x`, `a=b:~/x`,
+        // `a=b:c:~/x`); the inert neighbours (`a:~/x` without an assignment
+        // prefix, `a=b~c` with the tilde off the separator) stay literal on
+        // every probed shell and are refused only as the documented
+        // fail-closed over-approximation. Quoted forms reach this rule
+        // shlex-decoded as the same word, so the spelling itself is the
+        // only judgeable surface.
+
         || target.contains("=~")
         || target.contains(":~")
         || target.contains('\\')
@@ -3191,6 +3187,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_path_strip_keeps_non_drive_verbatim_spellings() {
+        // Host-independent (the inner transform is exposed for tests): the
+        // strip used to delete every `\\?\` unconditionally, so a verbatim-UNC
+        // operand collapsed to the shlex-decoded inert word `UNChost...`
+        // while the compound lane bound the RAW command text verbatim and the
+        // child opened the network path the gate never saw (judged≠executed).
+        // Only the drive-letter spelling resolves to the same location
+        // stripped, so only it may lose the prefix; every other form keeps
+        // the prefix and its `?`, which refuses at the glob-charset gate.
+        assert_eq!(
+            protected_windows_command_paths(r"cat \\?\C:\ws\a.txt"),
+            r"cat C:\\ws\\a.txt",
+            "the drive-letter verbatim spelling still strips and doubles"
+        );
+        for (input, expected) in [
+            (
+                r"cat \\?\UNC\host\share\f",
+                r"cat \\\\?\\UNC\\host\\share\\f",
+            ),
+            (r"cat \\?\Volume{abc}\x", r"cat \\\\?\\Volume{abc}\\x"),
+            (r"echo \\?\globalroot", r"echo \\\\?\\globalroot"),
+        ] {
+            assert_eq!(
+                protected_windows_command_paths(input),
+                expected,
+                "the non-drive verbatim prefix must survive the strip"
+            );
+            assert!(
+                input.contains('?') && expected.contains('?'),
+                "the live glob `?` must survive for the charset gate"
+            );
+        }
+    }
+
+    #[test]
+    fn cd_shape_refuses_assignment_shaped_tilde_expansion_spellings() {
+        // bash and /bin/sh expand a tilde after an unquoted `=` or `:` in an
+        // assignment-shaped word, so a cd operand spelling like `a=b:~/x`
+        // would send the shell's `cd` somewhere the literal judgment never
+        // looked — and when the real cd then fails, the sequence continues
+        // in the original directory while the fold judged later operands
+        // under the destination. Every expanding spelling refuses; the
+        // plain relative spelling stays admitted.
+        for target in ["a=~/x", "a=b:~/x", "a=b:c:~/x", "a=b:~"] {
+            assert!(
+                !readonly_cd_operand_admitted(target),
+                "{target:?} is an assignment-shaped expanding spelling and must refuse"
+            );
+        }
+        assert!(
+            readonly_cd_operand_admitted("plain/dir"),
+            "a plain relative directory keeps its admission"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn agent_readonly_shell_admits_windows_verbatim_paths() {
@@ -3227,41 +3279,6 @@ mod tests {
         assert!(is_agent_readonly_shell_command(
             r"git -C C:\Users\foo log --oneline -20"
         ));
-    }
-
-    #[test]
-    fn windows_path_strip_keeps_non_drive_verbatim_spellings() {
-        // Host-independent (the inner transform is exposed for tests): the
-        // strip used to delete every `\\?\` unconditionally, so a verbatim-UNC
-        // operand collapsed to the shlex-decoded inert word `UNChost...`
-        // while the compound lane bound the RAW command text verbatim and the
-        // child opened the network path the gate never saw (judged≠executed).
-        // Only the drive-letter spelling resolves to the same location
-        // stripped, so only it may lose the prefix; every other form keeps
-        // the prefix and its `?`, which refuses at the glob-charset gate.
-        assert_eq!(
-            protected_windows_command_paths(r"cat \\?\C:\ws\a.txt"),
-            r"cat C:\\ws\\a.txt",
-            "the drive-letter verbatim spelling still strips and doubles"
-        );
-        for (input, expected) in [
-            (
-                r"cat \\?\UNC\host\share\f",
-                r"cat \\\\?\\UNC\\host\\share\\f",
-            ),
-            (r"cat \\?\Volume{abc}\x", r"cat \\\\?\\Volume{abc}\\x"),
-            (r"echo \\?\globalroot", r"echo \\\\?\\globalroot"),
-        ] {
-            assert_eq!(
-                protected_windows_command_paths(input),
-                expected,
-                "the non-drive verbatim prefix must survive the strip"
-            );
-            assert!(
-                input.contains('?') && expected.contains('?'),
-                "the live glob `?` must survive for the charset gate"
-            );
-        }
     }
 
     #[test]
