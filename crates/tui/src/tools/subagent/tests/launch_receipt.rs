@@ -295,6 +295,78 @@ fn issue_5305_builtin_inheritance_and_redaction_are_bounded() {
     }
 }
 
+#[test]
+fn issue_5305_receipt_fits_long_profile_and_versioned_model_identifiers() {
+    // A valid configured profile plus a 53-character versioned model id
+    // serialized to 460 bytes under the former 448-byte ceiling. The budget
+    // now covers every identifier combination the spawn gates admit (custom
+    // model ids are capped by `MAX_CUSTOM_MODEL_ID_BYTES`, profile selectors
+    // by `validate_roster_selector`).
+    let profile_id = "configured-profile-with-a-valid-identifier-and-a-version-suffix-0001";
+    let mut fleet = codewhale_config::FleetConfigToml::default();
+    fleet.profiles.insert(
+        profile_id.to_string(),
+        codewhale_config::FleetProfile {
+            slot: codewhale_config::FleetSlot::Custom(profile_id.to_string()),
+            role: codewhale_config::FleetRole {
+                name: profile_id.to_string(),
+                description: None,
+                instructions: None,
+            },
+            ..codewhale_config::FleetProfile::default()
+        },
+    );
+    let host_profile = crate::fleet::profile::AgentProfile {
+        id: profile_id.to_string(),
+        display_name: None,
+        description: None,
+        requires: Vec::new(),
+        profile: fleet.profiles.get(profile_id).expect("profile").clone(),
+        source: PathBuf::from("config"),
+        origin: crate::fleet::roster::ProfileOrigin::Config,
+        plugin_authority: None,
+    };
+    let model_id = "v".repeat(53);
+    let request = parse_spawn_request(&json!({
+        "prompt": "x",
+        "type": "consultant",
+        "profile": profile_id
+    }))
+    .expect("request");
+    let requested_route = RequestedChildRoute {
+        requested_type: "consultant".to_string(),
+        requested_profile: Some(profile_id.to_string()),
+        requested_reasoning: "inherit".to_string(),
+    };
+    let runtime = stub_runtime();
+    let receipt = mint_child_route_receipt(
+        &requested_route,
+        &request,
+        &runtime,
+        model_id.clone(),
+        "agent_profile.model",
+        Some(&host_profile),
+    )
+    .expect("supported identifiers must fit the receipt budget");
+    let encoded = serde_json::to_string(&receipt).expect("receipt json");
+    assert!(
+        encoded.len() > 448,
+        "fixture must exceed the former 448-byte ceiling, got {}",
+        encoded.len()
+    );
+    assert!(
+        encoded.len() <= CHILD_ROUTE_RECEIPT_MAX_BYTES,
+        "receipt must fit the bounded budget, got {} > {}",
+        encoded.len(),
+        CHILD_ROUTE_RECEIPT_MAX_BYTES
+    );
+    assert!(
+        encoded.contains(&model_id),
+        "full model id stays on the receipt"
+    );
+    assert_eq!(receipt.model_id, model_id);
+}
+
 #[tokio::test]
 async fn issue_5305_receipt_survives_ledger_interruption_completion_and_resume() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");

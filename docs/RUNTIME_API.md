@@ -1072,10 +1072,10 @@ model ids for that provider; it does not report credential presence.
 The ids returned here are the values accepted by `POST /v1/threads`'s
 `model` field and by the switch route below. On official endpoints the route
 validates against the provider's catalog; a custom/non-official endpoint owns
-its model-id namespace and additionally accepts any non-blank id free of
-control characters verbatim (the provider API is the authority; the closed
-Chat-Completions rosters, such as OpenCode Go's, stay closed on every
-endpoint). `image_input` is the exact resolved provider/model route's
+its model-id namespace and additionally accepts any non-blank id of at most
+128 bytes free of control characters verbatim (the provider API is the
+authority; the closed Chat-Completions rosters, such as OpenCode Go's, and
+OpenCode Zen's catalog-matched resolver stay closed on every endpoint). `image_input` is the exact resolved provider/model route's
 capability state: `supported`, `unsupported`, or `unknown`. Keep `unknown`
 unknown rather than inferring from the model name or wire protocol.
 `supported` describes the model route; it does not mean a given client
@@ -1110,8 +1110,8 @@ Runtime's provider or model defaults.
 writes plus a reload.** Provider and model move together here, the model is
 validated against the dispatched endpoint before it is applied (official
 endpoints check the provider's catalog; custom/non-official endpoints own
-their model-id namespace and forward a non-blank id free of control
-characters verbatim), and `persisted` reports whether it was written to
+their model-id namespace and forward a non-blank id of at most 128 bytes
+free of control characters verbatim), and `persisted` reports whether it was written to
 config or applied to the live session only.
 Rejects an unknown provider id and the `deepseek-cn` alias with `400`.
 

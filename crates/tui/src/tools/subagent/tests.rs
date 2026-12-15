@@ -19706,6 +19706,55 @@ fn custom_endpoint_owns_model_ids_but_closed_rosters_stay_closed() {
         "an allowlisted OpenCode Go id is unaffected"
     );
 
+    // OpenCode Zen keeps the resolver's catalog-match rule on custom
+    // gateways: an unknown id the resolver would reject must fail here too,
+    // while a catalog-backed id passes.
+    let err = normalize_requested_subagent_model(
+        "unknown-model",
+        "model",
+        crate::config::ApiProvider::OpencodeZen,
+        "https://zen-gateway.example.test/v1",
+    )
+    .expect_err("a custom Zen gateway must still require a catalog match");
+    assert!(
+        err.to_string().contains("OpenCode Zen"),
+        "error should name the Zen catalog rule: {err}"
+    );
+    assert!(
+        normalize_requested_subagent_model(
+            "gpt-5.5",
+            "model",
+            crate::config::ApiProvider::OpencodeZen,
+            "https://zen-gateway.example.test/v1",
+        )
+        .is_ok(),
+        "a catalog-backed OpenCode Zen id is unaffected on a custom gateway"
+    );
+
+    // The custom-endpoint id envelope is bounded so an admitted id still
+    // fits the bounded child-route receipt; one over the cap is rejected.
+    assert!(
+        normalize_requested_subagent_model(
+            &"m".repeat(crate::config::MAX_CUSTOM_MODEL_ID_BYTES),
+            "model",
+            crate::config::ApiProvider::Deepseek,
+            "https://llm.example.com/v1",
+        )
+        .is_ok(),
+        "an id at the byte cap is admitted"
+    );
+    let err = normalize_requested_subagent_model(
+        &"m".repeat(crate::config::MAX_CUSTOM_MODEL_ID_BYTES + 1),
+        "model",
+        crate::config::ApiProvider::Deepseek,
+        "https://llm.example.com/v1",
+    )
+    .expect_err("an overlong custom id is rejected before admission");
+    assert!(
+        err.to_string().contains("control characters"),
+        "rejection must name the criterion: {err}"
+    );
+
     // A blank id is still rejected, with a message that does not point at the
     // official catalog a custom endpoint does not serve. (Blank alone is a
     // weak probe: it is rejected before either message builder runs. The

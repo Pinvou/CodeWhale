@@ -123,7 +123,7 @@ member rows that pin it are the roles it fills. There is no second list.
   this holds on custom endpoints too (a user-defined custom provider name
   bypasses that catalog gate entirely, and blank ids never reach it). A
   custom/non-official endpoint owns its model-id namespace at fleet start:
-  the start preflight forwards any non-blank id free of control characters
+  the start preflight forwards any non-blank id of at most 128 bytes free of control characters
   verbatim for members already in the fleet file, however they got there
   (hand-edited rows included), while official endpoints keep the
   provider-owned gate and closed Chat-Completions rosters such as OpenCode

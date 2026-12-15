@@ -251,7 +251,8 @@ pub(crate) fn preflight_route(
     // A custom/non-official endpoint owns its model-id namespace, exactly as
     // `/model` and the app-server resolver treat it: the route may not reject
     // an id it cannot prove foreign. Official endpoints keep the provider-owned
-    // gate, and the closed Chat-Completions rosters stay closed — see
+    // gate, and the closed rosters (OpenCode Go's Chat-Completions allowlist,
+    // OpenCode Zen's catalog match) stay closed — see
     // `config::endpoint_owns_model_ids`. Judged on the endpoint this route is
     // actually dispatched to: `prepared_route_config` drops a legacy root
     // `base_url` that names another vendor before the client is built, so
@@ -276,7 +277,10 @@ pub(crate) fn preflight_route(
                 member: member_id.to_string(),
                 provider: identity.key.clone(),
                 model: model.to_string(),
-                detail: "the id must not be blank or contain control characters".to_string(),
+                detail: format!(
+                    "the id must not be blank, longer than {} bytes, or contain control characters",
+                    crate::config::MAX_CUSTOM_MODEL_ID_BYTES
+                ),
             }
         })?
     } else {
@@ -2488,6 +2492,31 @@ permissions = "read_only"
         assert!(
             preflight_route("worker", "opencode_go", "grok-4.5", &custom).is_ok(),
             "an allowlisted OpenCode Go id is unaffected"
+        );
+
+        // OpenCode Zen keeps the resolver's catalog-match rule on custom
+        // gateways: an unknown id fails before readiness, a catalog id passes.
+        let zen_custom = Config {
+            provider: Some("opencode_zen".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                opencode_zen: crate::config::ProviderConfig {
+                    base_url: Some("https://zen-gateway.example.test/v1".to_string()),
+                    api_key: Some("zen-test-key".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = preflight_route("worker", "opencode_zen", "unknown-model", &zen_custom)
+            .expect_err("a custom Zen gateway must still require a catalog match");
+        assert!(
+            matches!(err, PreflightError::ModelUnresolved { .. }),
+            "expected ModelUnresolved, got {err:?}"
+        );
+        assert!(
+            preflight_route("worker", "opencode_zen", "gpt-5.5", &zen_custom).is_ok(),
+            "a catalog-backed OpenCode Zen id is unaffected on a custom gateway"
         );
     }
 

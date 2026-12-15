@@ -550,13 +550,16 @@ pub struct ChildRouteReceipt {
     pub requested_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_origin: Option<String>,
     pub canonical_role: String,
     pub provider_id: String,
     pub model_id: String,
     pub route_source: String,
     pub requested_reasoning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_reasoning: Option<String>,
     pub runtime_version: String,
     pub runtime_build_sha: String,
@@ -11464,7 +11467,18 @@ async fn spawn_subagent_from_input(
 
     Ok((result, spawn_metadata))
 }
-const CHILD_ROUTE_RECEIPT_MAX_BYTES: usize = 448;
+/// Byte ceiling for one serialized child-route receipt.
+///
+/// The record is a bounded admission receipt, but it must fit every
+/// identifier combination the spawn gates admit. Custom model ids are capped
+/// at `MAX_CUSTOM_MODEL_ID_BYTES` (128 bytes) by `normalize_custom_model_id`,
+/// and profile selectors are bounded by `validate_roster_selector` (128
+/// chars). A valid configured profile with a 53-character versioned model id
+/// serialized to 460 bytes under the former 448-byte ceiling; 1024 bytes
+/// leaves room for the receipt's fixed keys plus both profile ids, the
+/// capped model id and the reasoning/version fields without admitting
+/// unbounded records.
+const CHILD_ROUTE_RECEIPT_MAX_BYTES: usize = 1024;
 
 fn assemble_spawn_prompt(request: &SpawnRequest, resident: Option<&ResidentContext>) -> String {
     let prompt = match resident {
@@ -15790,8 +15804,9 @@ pub(crate) fn normalize_requested_subagent_model(
             // characters, so naming the official catalog here would point the
             // operator at a list this endpoint does not serve.
             ToolError::invalid_input(format!(
-                "Invalid {field} '{trimmed}' for provider {}: the id must not be blank or contain control characters",
-                provider_name_for_error(provider)
+                "Invalid {field} '{trimmed}' for provider {}: the id must not be blank, longer than {} bytes, or contain control characters",
+                provider_name_for_error(provider),
+                crate::config::MAX_CUSTOM_MODEL_ID_BYTES
             ))
         });
     }
@@ -16000,8 +16015,9 @@ pub(crate) fn ensure_subagent_model_for_provider(
             // characters, so naming the official catalog here would point the
             // operator at a list this endpoint does not serve.
             ToolError::invalid_input(format!(
-                "Model '{model}' is not a valid id for provider {}: the id must not be blank or contain control characters",
-                provider_name_for_error(provider)
+                "Model '{model}' is not a valid id for provider {}: the id must not be blank, longer than {} bytes, or contain control characters",
+                provider_name_for_error(provider),
+                crate::config::MAX_CUSTOM_MODEL_ID_BYTES
             ))
         });
     }

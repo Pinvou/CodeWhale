@@ -611,7 +611,7 @@ Model ids may be **any model the active provider accepts** — validation is
 provider- and endpoint-aware and happens at spawn time, not load time. On the
 official DeepSeek API only DeepSeek ids are accepted; a custom/non-official
 DeepSeek-compatible endpoint owns its model-id namespace and forwards any
-non-blank id free of control characters verbatim; every other provider
+non-blank id of at most 128 bytes free of control characters verbatim; every other provider
 passes the id through to the provider API, which is the authority. A
 non-DeepSeek example:
 
@@ -626,7 +626,7 @@ worker_model = "kimi-k2.6"
 Model ids are validated the same way when applied to a child route; an invalid
 id on the official DeepSeek API fails the spawn with the accepted-id list
 instead of an opaque provider 400, while on a custom endpoint only blank ids
-or ids containing control characters are rejected.
+ids longer than 128 bytes, or ids containing control characters are rejected.
 
 With `/model auto`, sub-agent routing is provider-aware too: providers with a
 known big/cheap pair (DeepSeek, and the hosted DeepSeek routes on NVIDIA NIM,
