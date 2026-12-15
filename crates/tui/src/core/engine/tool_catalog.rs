@@ -920,7 +920,6 @@ pub(crate) fn active_tools_for_request(
             }
         }
         crate::config::ToolSchemaPolicy::Auto => {}
-
     }
     Some(tools)
 }

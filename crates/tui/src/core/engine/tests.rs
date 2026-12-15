@@ -38340,7 +38340,6 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
     )
     .expect("a non-empty catalog yields a request tool list");
 
-
     let relaxed = selected
         .iter()
         .find(|tool| tool.name == "relaxed_union")

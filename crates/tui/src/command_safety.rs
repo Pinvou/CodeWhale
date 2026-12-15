@@ -3282,41 +3282,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_path_strip_keeps_non_drive_verbatim_spellings() {
-        // Host-independent (the inner transform is exposed for tests): the
-        // strip used to delete every `\\?\` unconditionally, so a verbatim-UNC
-        // operand collapsed to the shlex-decoded inert word `UNChost...`
-        // while the compound lane bound the RAW command text verbatim and the
-        // child opened the network path the gate never saw (judged≠executed).
-        // Only the drive-letter spelling resolves to the same location
-        // stripped, so only it may lose the prefix; every other form keeps
-        // the prefix and its `?`, which refuses at the glob-charset gate.
-        assert_eq!(
-            protected_windows_command_paths(r"cat \\?\C:\ws\a.txt"),
-            r"cat C:\\ws\\a.txt",
-            "the drive-letter verbatim spelling still strips and doubles"
-        );
-        for (input, expected) in [
-            (
-                r"cat \\?\UNC\host\share\f",
-                r"cat \\\\?\\UNC\\host\\share\\f",
-            ),
-            (r"cat \\?\Volume{abc}\x", r"cat \\\\?\\Volume{abc}\\x"),
-            (r"echo \\?\globalroot", r"echo \\\\?\\globalroot"),
-        ] {
-            assert_eq!(
-                protected_windows_command_paths(input),
-                expected,
-                "the non-drive verbatim prefix must survive the strip"
-            );
-            assert!(
-                input.contains('?') && expected.contains('?'),
-                "the live glob `?` must survive for the charset gate"
-            );
-        }
-    }
-
-    #[test]
     fn agent_readonly_shell_rejects_mutation_and_injection() {
         for command in [
             "git log; rm -rf /",

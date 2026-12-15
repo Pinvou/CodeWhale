@@ -7956,23 +7956,6 @@ fn small_surface_starts_with_only_pi_head_and_search() {
         assert_eq!(tool.input_schema, original.input_schema);
     }
 }
-
-
-    let relaxed = surface.request_tools(
-        surface.catalog.clone(),
-        true,
-        crate::config::ToolSchemaPolicy::Relaxed,
-    );
-    for tool in relaxed {
-        let original = surface
-            .catalog
-            .iter()
-            .find(|candidate| candidate.name == tool.name)
-            .expect("original child catalog tool");
-        assert_eq!(tool.strict, Some(false));
-        assert_eq!(tool.input_schema, original.input_schema);
-    }
-}
 #[tokio::test]
 async fn small_surface_read_only_child_discovers_web_deferred() {
     let registry = small_surface_registry(FleetRole::Scout);
@@ -23119,7 +23102,7 @@ fn a_verifier_runs_bounded_test_selections_and_nothing_else_at_dispatch() {
 /// verifier's shell surface is the bounded canonical `bash` tool pinned by
 /// the read-only-shell tests, not the legacy `Bash`/`exec_shell` names).
 #[test]
-fn the_verifier_catalog_offers_run_without_the_legacy_raw_shell_spellings() {
+fn the_verifier_catalog_offers_the_verification_surface_and_no_shell() {
     let (_tmp, registry) = read_only_with_shell_registry();
     let tools = registry.tools_for_model(&FleetRole::Verifier);
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
