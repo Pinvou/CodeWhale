@@ -94,7 +94,12 @@ canonical `Bash` is denied to it too (only bounded-inspection roles keep the
 classified read-only shell). Delegating to obtain shell is therefore
 mechanically useless — the scout's own bounded shell (`git -C … log`,
 `find … | head`, `npm view …`, classifier-gated) is the only shell path a
-read-only parent has. Read-only is transitive through any delegation chain:
+read-only parent has. The bounded shell admits compound probes too —
+sequences (`;`, `&&`, `||`, `|`) of individually admitted reads, plus a
+workspace-confined `cd <dir>` segment — judged against what the real shell
+would resolve (globs are walked host-side; npm metadata reads stay pinned
+to the default registry; git reads run only in a repository the workspace
+itself links to). Read-only is transitive through any delegation chain:
 the clamp (`ChildAuthority::clamp` in `fleet/exact.rs`) intersects every
 field with the narrower side, the deny-list union means a descendant can
 never drop an ancestor's restriction, and `inherit_disallowed_tools: false`

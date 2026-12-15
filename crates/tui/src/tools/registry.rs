@@ -602,10 +602,18 @@ fn enforce_tool_authority(
                     authority.owner
                 )));
             }
+            // Per stage, like the execution seam's network guard. The
+            // compound/glob shapes that walk names never reach this site
+            // live today — `is_read_only_for` above still answers through
+            // the strict parallel classifier, which refuses compounds
+            // outright — so on every input that gets here this per-stage
+            // predicate agrees with the old whole-command one; it stays
+            // stage-shaped so the envelope cannot drift from the seam's
+            // wall if the admission path widens.
             let networked_read = input
                 .get("command")
                 .and_then(Value::as_str)
-                .is_some_and(crate::command_safety::is_github_readonly_command);
+                .is_some_and(crate::command_safety::command_reaches_github_readonly);
             if networked_read && authority.network_access != Some(true) {
                 return Err(ToolError::permission_denied(format!(
                     "worker '{}' cannot use read-only GitHub CLI access: its machine-readable authority envelope does not grant network access",
