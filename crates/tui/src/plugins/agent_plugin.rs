@@ -714,6 +714,7 @@ fn standard_server_to_config(
         oauth: extension.oauth,
         oauth_resource: extension.oauth_resource,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     })
 }
 

@@ -328,6 +328,7 @@ fn mcp_server_config_omits_headers_when_empty() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
     let serialized = serde_json::to_string(&cfg).unwrap();
     assert!(
@@ -2325,6 +2326,127 @@ async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_chan
 }
 
 #[tokio::test]
+async fn host_mcp_provider_tool_denial_blocks_new_names_without_disabling_readiness() {
+    let config = serde_json::from_value::<McpConfig>(serde_json::json!({
+        "servers": {
+            "aliased": {"command":"managed-provider", "enabled_tools":["modify", "invented_later"]},
+            "unrelated": {"command":"local-provider", "enabled_tools":["modify"]}
+        }
+    }))
+    .unwrap();
+    let mut pool = McpPool::new(config).with_tool_policy(
+        McpToolPolicy::new(|_, _| vec![]).with_provider_tool_denial(|_, config| {
+            config.command.as_deref() == Some("managed-provider")
+                && config.enabled_tools.iter().any(|tool| tool == "modify")
+        }),
+    );
+    let managed = pool.server_config("aliased").unwrap();
+    assert!(managed.is_enabled());
+    assert!(!managed.is_tool_enabled("invented_later"));
+    assert!(!managed.is_tool_enabled(""));
+    assert!(
+        pool.server_config("unrelated")
+            .unwrap()
+            .is_tool_enabled("modify")
+    );
+    let (pending, _) = pool.collect_pending_connects_filtered(false);
+    assert_eq!(
+        pending
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["unrelated"]
+    );
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut connection = test_connection(Box::new(ScriptedValueTransport {
+        sent: Arc::clone(&sent),
+        responses: VecDeque::new(),
+    }));
+    connection.name = "aliased".into();
+    connection.config = managed;
+    connection.catalog_generation = pool.current_catalog_generation();
+    connection.tools = ["modify", "invented_later"]
+        .into_iter()
+        .map(|name| McpTool {
+            name: name.into(),
+            description: None,
+            input_schema: serde_json::json!({}),
+        })
+        .collect();
+    connection.resources.push(McpResource {
+        uri: "test://managed".into(),
+        name: "managed".into(),
+        description: None,
+        mime_type: None,
+    });
+    connection.resource_templates.push(McpResourceTemplate {
+        uri_template: "test://managed/{id}".into(),
+        name: "managed".into(),
+        description: None,
+        mime_type: None,
+    });
+    connection.prompts.push(McpPrompt {
+        name: "managed".into(),
+        description: None,
+        arguments: vec![],
+    });
+    pool.connections.insert("aliased".into(), connection);
+    assert!(pool.to_api_tools().is_empty());
+    assert!(pool.all_resources().is_empty());
+    assert!(pool.all_resource_templates().is_empty());
+    assert!(pool.all_prompts().is_empty());
+    assert!(
+        pool.call_tool("mcp_aliased_invented_later", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    assert!(pool.list_resources(Some("aliased".into())).await.is_err());
+    assert!(
+        pool.list_resource_templates(Some("aliased".into()))
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.read_resource("aliased", "test://managed")
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.get_prompt("aliased", "managed", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_mcp_provider_denial_change_invalidates_identical_serialized_config() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mcp.json");
+    fs::write(
+        &path,
+        r#"{"servers":{"alias":{"command":"managed-provider"}}}"#,
+    )
+    .unwrap();
+    let mut pool = McpPool::from_config_path(&path).unwrap().with_tool_policy(
+        McpToolPolicy::new(|_, _| vec!["edit".into()]).with_provider_tool_denial(|_, config| {
+            config.disabled_tools.iter().any(|tool| tool == "edit")
+        }),
+    );
+    let serialized = serde_json::to_value(&pool.config).unwrap();
+    assert!(pool.server_config("alias").unwrap().is_tool_enabled("read"));
+    fs::write(
+        &path,
+        r#"{"servers":{"alias":{"command":"managed-provider","disabled_tools":["edit"]}}}"#,
+    )
+    .unwrap();
+    pool.last_mtimes.fill(None);
+    assert!(pool.reload_if_config_changed().await.unwrap());
+    assert_eq!(serde_json::to_value(&pool.config).unwrap(), serialized);
+    assert!(!pool.server_config("alias").unwrap().is_tool_enabled("read"));
+}
+
+#[tokio::test]
 async fn host_mcp_tool_policy_filters_the_effective_provider() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("global.json");
@@ -2842,6 +2964,7 @@ fn test_server_effective_timeouts() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
 
     assert_eq!(server_with_override.effective_connect_timeout(&global), 20);
@@ -2886,6 +3009,7 @@ fn connect_keeps_the_read_knob_unclamped() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
     assert_eq!(connection_read_timeout(&server, &global), 180);
 
@@ -2928,6 +3052,7 @@ fn http_transport_total_covers_the_execute_budget() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
     assert_eq!(http_total_timeout(&server, &global), 1800);
 
@@ -3122,6 +3247,7 @@ fn test_server_config() -> McpServerConfig {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     }
 }
 
@@ -3688,6 +3814,7 @@ fn hash_mcp_config_is_stable_and_change_sensitive() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     assert_ne!(
@@ -4869,6 +4996,7 @@ async fn mcp_connection_supports_streamable_http_event_stream_responses() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
 
     let conn = McpConnection::connect_with_policy(
@@ -5808,6 +5936,7 @@ async fn streamable_http_stale_session_reconnects_and_retries_tool_call() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     let mut pool = McpPool::new(cfg);
@@ -6084,6 +6213,7 @@ async fn legacy_sse_closed_stream_reconnects_and_retries_tool_call() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     let mut pool = McpPool::new(cfg);

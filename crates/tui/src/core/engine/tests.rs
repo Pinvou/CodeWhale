@@ -36324,6 +36324,7 @@ async fn mid_turn_refresh_honors_the_turn_policy() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     let mut pool = McpPool::new(config);

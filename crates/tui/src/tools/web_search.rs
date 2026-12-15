@@ -3609,7 +3609,8 @@ mod tests {
             .mount(&provider)
             .await;
         let temp = tempfile::tempdir().expect("tempdir");
-        let mut context = crate::tools::spec::ToolContext::new(temp.path()).with_configured_search_only();
+        let mut context =
+            crate::tools::spec::ToolContext::new(temp.path()).with_configured_search_only();
         context.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
             || true,
             tokio_util::sync::CancellationToken::new(),
@@ -3617,7 +3618,14 @@ mod tests {
         let endpoint = format!("{}/search", provider.uri());
         assert!(
             WebSearchTool
-                .run_firecrawl_search_at(&endpoint, "explicit query", 5, 5_000, Some("test-key"), &context)
+                .run_firecrawl_search_at(
+                    &endpoint,
+                    "explicit query",
+                    5,
+                    5_000,
+                    Some("test-key"),
+                    &context
+                )
                 .await
                 .is_err()
         );
