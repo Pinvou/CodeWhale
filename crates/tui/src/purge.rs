@@ -1123,16 +1123,17 @@ mod tests {
 }
 
 #[test]
-fn purge_tool_ships_strict_representable_on_every_provider() {
+fn purge_tool_ships_explicitly_relaxed_at_its_source() {
     let tool = build_purge_tool();
-    // The census commit flipped the builder to `strict: Some(true)`: the
-    // purge schema is a plain typed object inside the documented strict
-    // subset, so the mixed-set funnel ships it strict beside the
-    // directive-relaxed refusals (the old `strict: None` reading predates
-    // the funnel contract this cascade adopted).
+    // `/purge` bypasses the strict funnel (`run_purge` sends its own request),
+    // so the funnel cannot relax it en route. The builder therefore stamps the
+    // explicit relaxed marker at its source beside the authored schema — the
+    // same contract `build_purge_tool_has_correct_shape` pins. A `Some(true)`
+    // here would 400 every strict-honoring route and directly contradict the
+    // builder's `Some(false)` return.
     assert_eq!(
         tool.strict,
-        Some(true),
-        "the purge schema ships strict-representable on every provider"
+        Some(false),
+        "the purge tool keeps its explicit source-level relaxed declaration"
     );
 }
