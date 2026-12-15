@@ -4121,10 +4121,10 @@ impl Engine {
                         }
                     }
                     Op::GetMcpRuntimeSnapshot { tx } => {
-                        if let Some(tx) = tx.lock().ok().and_then(|mut guard| guard.take()) {
-                            if !tx.is_closed() {
-                                let _ = tx.send(self.passive_mcp_runtime_snapshot());
-                            }
+                        if let Some(tx) = tx.lock().ok().and_then(|mut guard| guard.take())
+                            && !tx.is_closed()
+                        {
+                            let _ = tx.send(self.passive_mcp_runtime_snapshot());
                         }
                     }
                     Op::BootstrapMcp { tx } => {
