@@ -10470,6 +10470,57 @@ model = "deepseek-v4-pro"
     Ok(())
 }
 
+#[test]
+fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("codewhale-snapshot-cas-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+
+    // Absent original: a concurrent creation after the switch's write must
+    // not be deleted by rollback, and the conflict is reported explicitly.
+    let created = root.join("created.toml");
+    let mut snapshot = snapshot_config_for_switch(Some(&created));
+    assert!(snapshot.is_some());
+    fs::write(&created, "provider = \"switch\"")?;
+    record_written_config_snapshot(&mut snapshot);
+    fs::write(&created, "provider = \"concurrent\"")?;
+    let conflict = restore_config_snapshot(snapshot)
+        .expect_err("a concurrent write must skip rollback and report the conflict");
+    assert!(conflict.contains("changed concurrently"), "{conflict}");
+    assert_eq!(fs::read_to_string(&created)?, "provider = \"concurrent\"");
+
+    // Control: an unchanged switch-created file is removed on rollback.
+    let removed = root.join("removed.toml");
+    let mut snapshot = snapshot_config_for_switch(Some(&removed));
+    fs::write(&removed, "provider = \"switch\"")?;
+    record_written_config_snapshot(&mut snapshot);
+    restore_config_snapshot(snapshot).expect("unchanged own write restores to absent");
+    assert!(!removed.exists());
+
+    // Existing original: a concurrent write during the async reload must be
+    // preserved (CAS expected is the switch's own written version).
+    let existing = root.join("existing.toml");
+    fs::write(&existing, "provider = \"original\"")?;
+    let mut snapshot = snapshot_config_for_switch(Some(&existing));
+    fs::write(&existing, "provider = \"switch\"")?;
+    record_written_config_snapshot(&mut snapshot);
+    fs::write(&existing, "provider = \"concurrent\"")?;
+    let conflict = restore_config_snapshot(snapshot)
+        .expect_err("a concurrent write must skip rollback and report the conflict");
+    assert!(conflict.contains("changed concurrently"), "{conflict}");
+    assert_eq!(fs::read_to_string(&existing)?, "provider = \"concurrent\"");
+
+    // Control: an unchanged switch-written existing file restores original.
+    let restored = root.join("restored.toml");
+    fs::write(&restored, "provider = \"original\"")?;
+    let mut snapshot = snapshot_config_for_switch(Some(&restored));
+    fs::write(&restored, "provider = \"switch\"")?;
+    record_written_config_snapshot(&mut snapshot);
+    restore_config_snapshot(snapshot).expect("unchanged own write restores the snapshot");
+    assert_eq!(fs::read_to_string(&restored)?, "provider = \"original\"");
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn set_config_opencode_zen_applies_resolver_catalog_rule_on_custom_endpoint() -> Result<()> {
     // OpenCode Zen keeps the resolver's catalog-match rule even when the

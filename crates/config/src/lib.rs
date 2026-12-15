@@ -23,8 +23,8 @@ mod test_tracing;
 pub mod user_constitution;
 mod xai_credentials;
 pub use config_document::{
-    create_config_document, mutate_config_document, replace_config_document_if_unchanged,
-    set_config_document_value, unset_config_document_value,
+    create_config_document, mutate_config_document, remove_config_document_if_unchanged,
+    replace_config_document_if_unchanged, set_config_document_value, unset_config_document_value,
 };
 pub use model_reference::{Modality, ModelReferenceCard, ModelReferenceDatabase};
 pub(crate) use provider_defaults::*;

@@ -5092,10 +5092,29 @@ async fn forkguard_agent_roster_lists_only_spawnable_host_profiles() {
         "write_authority": "read_only"
     }))
     .expect_err("oversize selectors are refused at parse time, before the roster");
+    assert!(error.to_string().contains("at most 128 bytes"), "{error}");
+
+    // The selector envelope is UTF-8 bytes, not chars: 128 four-byte
+    // characters (512 bytes) must fail even though the character count is
+    // legal, while 32 such characters (128 bytes) are at the legal boundary.
+    let four_byte = "\u{1F600}".repeat(32);
+    assert_eq!(four_byte.len(), 128);
     assert!(
-        error.to_string().contains("at most 128 characters"),
-        "{error}"
+        parse_spawn_request(&json!({
+            "prompt": "review the change",
+            "profile": four_byte,
+            "write_authority": "read_only"
+        }))
+        .is_ok(),
+        "a selector at the 128-byte boundary is legal"
     );
+    let error = parse_spawn_request(&json!({
+        "prompt": "review the change",
+        "profile": "\u{1F600}".repeat(128),
+        "write_authority": "read_only"
+    }))
+    .expect_err("128 four-byte characters exceed the 128-byte selector boundary");
+    assert!(error.to_string().contains("at most 128 bytes"), "{error}");
 }
 #[test]
 fn test_resolve_spawn_role_unknown_lists_roles() {

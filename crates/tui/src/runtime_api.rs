@@ -6560,33 +6560,99 @@ struct SwitchProviderResponse {
     persisted: bool,
 }
 
+/// Snapshot of the config file around one provider-switch transaction.
+///
+/// `original` is the pre-switch bytes (or `None` when the file was absent);
+/// `written` is the exact bytes this switch last wrote, captured before the
+/// async reload so rollback CASes against the switch's own version instead of
+/// whatever another request may have written meanwhile.
+struct SwitchConfigSnapshot {
+    path: std::path::PathBuf,
+    original: Option<String>,
+    written: Option<String>,
+}
+
 /// Snapshot the config file before a provider switch so a failed validation
 /// can restore the prior on-disk state instead of leaving an unloadable
 /// provider/model combination persisted.
 fn snapshot_config_for_switch(
     config_path: Option<&std::path::Path>,
-) -> Option<(std::path::PathBuf, Option<String>)> {
+) -> Option<SwitchConfigSnapshot> {
     let path = crate::config_persistence::config_toml_path(config_path).ok()?;
     let original = std::fs::read_to_string(&path).ok();
-    Some((path, original))
+    Some(SwitchConfigSnapshot {
+        path,
+        original,
+        written: None,
+    })
 }
 
-fn restore_config_snapshot(snapshot: Option<(std::path::PathBuf, Option<String>)>) {
-    let Some((path, original)) = snapshot else {
-        return;
+/// Record the exact on-disk bytes produced by this switch's last write. The
+/// rollback CAS compares against this version, so a concurrent write that
+/// lands during the async reload is never overwritten by rollback.
+fn record_written_config_snapshot(snapshot: &mut Option<SwitchConfigSnapshot>) {
+    if let Some(snapshot) = snapshot.as_mut()
+        && let Ok(current) = std::fs::read_to_string(&snapshot.path)
+    {
+        snapshot.written = Some(current);
+    }
+}
+
+/// Restore the pre-switch config only if nobody changed the file after this
+/// switch wrote it. Returns a conflict description when the rollback is
+/// skipped, so the caller can report the concurrent change explicitly.
+fn restore_config_snapshot(snapshot: Option<SwitchConfigSnapshot>) -> Result<(), String> {
+    let Some(snapshot) = snapshot else {
+        return Ok(());
     };
-    match original {
-        Some(body) => {
-            let current = std::fs::read_to_string(&path).ok();
-            let _ = codewhale_config::replace_config_document_if_unchanged(
-                &path,
-                current.as_deref(),
-                &body,
-            );
+    let Some(written) = snapshot.written.as_deref() else {
+        return Ok(());
+    };
+    let current = std::fs::read_to_string(&snapshot.path).ok();
+    match snapshot.original.as_deref() {
+        Some(original) => {
+            if current.as_deref() == Some(original) {
+                return Ok(());
+            }
+            if current.as_deref() != Some(written) {
+                return Err(
+                    "config changed concurrently during the failed switch; left the newer on-disk config in place"
+                        .to_string(),
+                );
+            }
+            codewhale_config::replace_config_document_if_unchanged(
+                &snapshot.path,
+                Some(written),
+                original,
+            )
+            .map_err(|error| format!("could not restore the pre-switch config: {error}"))
         }
         None => {
-            let _ = std::fs::remove_file(&path);
+            if current.is_none() {
+                return Ok(());
+            }
+            if current.as_deref() != Some(written) {
+                return Err(
+                    "config changed concurrently during the failed switch; left the newer on-disk config in place"
+                        .to_string(),
+                );
+            }
+            codewhale_config::remove_config_document_if_unchanged(&snapshot.path, written).map_err(
+                |error| {
+                    format!("could not remove the config created by the failed switch: {error}")
+                },
+            )
         }
+    }
+}
+
+fn switch_error_with_rollback(error: ApiError, snapshot: Option<SwitchConfigSnapshot>) -> ApiError {
+    match restore_config_snapshot(snapshot) {
+        Ok(()) => error,
+        Err(conflict) => ApiError {
+            status: error.status,
+            message: format!("{}; {conflict}", error.message),
+        },
     }
 }
 
@@ -6670,13 +6736,14 @@ async fn switch_provider(
     // `default_text_model` that the new provider cannot serve), restore the
     // snapshot so a rejected switch never leaves the saved provider/model
     // combination invalid for the next startup.
-    let config_snapshot = snapshot_config_for_switch(state.config_path.as_deref());
+    let mut config_snapshot = snapshot_config_for_switch(state.config_path.as_deref());
     config_persistence::persist_root_string_key(
         state.config_path.as_deref(),
         "provider",
         &provider_identity,
     )
     .map_err(|e| ApiError::internal(format!("Failed to persist provider: {e}")))?;
+    record_written_config_snapshot(&mut config_snapshot);
 
     if let Some(ref model) = model_override {
         if let Err(e) = config_persistence::persist_provider_model_key(
@@ -6685,9 +6752,12 @@ async fn switch_provider(
             &provider_identity,
             model,
         ) {
-            restore_config_snapshot(config_snapshot);
-            return Err(ApiError::internal(format!("Failed to persist model: {e}")));
+            return Err(switch_error_with_rollback(
+                ApiError::internal(format!("Failed to persist model: {e}")),
+                config_snapshot,
+            ));
         }
+        record_written_config_snapshot(&mut config_snapshot);
 
         // Mirror the TUI's Settings update (ui.rs:9398-9406): record the
         // provider→model mapping, and for DeepSeek also pin the global
@@ -6723,16 +6793,18 @@ async fn switch_provider(
         match Config::load(state.config_path.clone(), state.config_profile.as_deref()) {
             Ok(reloaded) => reloaded,
             Err(e) => {
-                restore_config_snapshot(config_snapshot);
-                return Err(ApiError::internal(format!("Failed to reload config: {e}")));
+                return Err(switch_error_with_rollback(
+                    ApiError::internal(format!("Failed to reload config: {e}")),
+                    config_snapshot,
+                ));
             }
         };
     state.host_model_http_policies.apply_to(&mut reloaded);
     if let Err(err) = state.runtime_threads.reload_config(reloaded.clone()).await {
-        restore_config_snapshot(config_snapshot);
-        return Err(ApiError::bad_request(format!(
-            "Config reload rejected: {err}"
-        )));
+        return Err(switch_error_with_rollback(
+            ApiError::bad_request(format!("Config reload rejected: {err}")),
+            config_snapshot,
+        ));
     }
     {
         let mut config = state.config.write();

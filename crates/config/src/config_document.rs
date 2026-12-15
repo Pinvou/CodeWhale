@@ -117,6 +117,23 @@ pub fn replace_config_document_if_unchanged(
     })
 }
 
+/// Remove the full config document only when its on-disk bytes still equal
+/// `expected`. Used to roll back a config file that did not exist before a
+/// failed transaction without deleting a concurrent writer's file.
+pub fn remove_config_document_if_unchanged(path: &Path, expected: &str) -> Result<()> {
+    with_config_write_lock(path, |path| {
+        let current = read_optional_config(path)?;
+        if current.as_deref() != Some(expected) {
+            bail!(
+                "config changed after it was written; leaving the newer {} in place",
+                crate::quote_os_path(path)
+            );
+        }
+        fs::remove_file(path)
+            .with_context(|| format!("failed to remove config at {}", crate::quote_os_path(path)))
+    })
+}
+
 /// Set a value at `segments`, creating implicit parent tables while preserving
 /// existing key/value decor.
 pub fn set_config_document_value(

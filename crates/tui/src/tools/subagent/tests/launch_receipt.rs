@@ -367,6 +367,67 @@ fn issue_5305_receipt_fits_long_profile_and_versioned_model_identifiers() {
     assert_eq!(receipt.model_id, model_id);
 }
 
+#[test]
+fn issue_5305_receipt_fits_max_legal_selector_and_model_identifiers() {
+    // The selector and custom-model gates enforce 128 UTF-8 bytes each; the
+    // receipt budget must cover the maximum legal input even under worst-case
+    // JSON escaping (all quotes double). Both profile ids and the model id
+    // are populated here, the configuration that used to serialize past the
+    // old 1024-byte budget.
+    let profile_id = "\"".repeat(128);
+    assert_eq!(profile_id.len(), 128);
+    let model_id = "\"".repeat(crate::config::MAX_CUSTOM_MODEL_ID_BYTES);
+    assert_eq!(model_id.len(), crate::config::MAX_CUSTOM_MODEL_ID_BYTES);
+    assert!(
+        crate::config::normalize_custom_model_id(&model_id).is_some(),
+        "the quote-heavy model id is legal at the byte cap"
+    );
+    let request = parse_spawn_request(&json!({
+        "prompt": "x",
+        "type": "consultant",
+        "profile": profile_id
+    }))
+    .expect("128-byte selector is legal");
+    assert_eq!(request.profile.as_deref(), Some(profile_id.as_str()));
+    let host_profile = crate::fleet::profile::AgentProfile {
+        id: profile_id.clone(),
+        display_name: None,
+        description: None,
+        requires: Vec::new(),
+        profile: codewhale_config::FleetProfile::default(),
+        source: PathBuf::from("config"),
+        origin: crate::fleet::roster::ProfileOrigin::Config,
+        plugin_authority: None,
+    };
+    let requested_route = RequestedChildRoute {
+        requested_type: "consultant".to_string(),
+        requested_profile: Some(profile_id),
+        requested_reasoning: "inherit".to_string(),
+    };
+    let runtime = stub_runtime();
+    let receipt = mint_child_route_receipt(
+        &requested_route,
+        &request,
+        &runtime,
+        model_id,
+        "agent_profile.model",
+        Some(&host_profile),
+    )
+    .expect("maximum legal identifiers must fit the receipt budget");
+    let encoded = serde_json::to_string(&receipt).expect("receipt json");
+    assert!(
+        encoded.len() > 1024,
+        "fixture must exceed the former 1024-byte budget, got {}",
+        encoded.len()
+    );
+    assert!(
+        encoded.len() <= CHILD_ROUTE_RECEIPT_MAX_BYTES,
+        "maximum legal receipt {} exceeds the {}-byte budget",
+        encoded.len(),
+        CHILD_ROUTE_RECEIPT_MAX_BYTES
+    );
+}
+
 #[tokio::test]
 async fn issue_5305_receipt_survives_ledger_interruption_completion_and_resume() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
