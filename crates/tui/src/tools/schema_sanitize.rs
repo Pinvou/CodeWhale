@@ -1599,13 +1599,20 @@ fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
 
 /// Round 40 (fresh r9 review): the memo key is a fixed-width DIGEST —
 /// SipHash over the serialized schema bytes plus the byte length —
-/// instead of the raw serialized bytes, so a memoized key costs ~24
-/// bytes instead of the schema's full size and the eligibility cap
+/// instead of the raw serialized bytes, so a memoized key costs exactly
+/// 24 bytes instead of the schema's full size and the eligibility cap
 /// above bounds entries, not keys. Digest collisions apply a wrong
 /// verdict; at 64 keyed bits with a ≤ 4,096-entry table and a
 /// process-random key (round 41) the birthday odds are ~2⁻⁴¹ — the
 /// same order of trust the pointer-keyed defect-walk memo already
 /// extends.
+///
+/// Both halves are fixed-width hex: 16 hex digits for the 64-bit digest
+/// plus 8 hex digits for the serialized byte length. The eligibility cap
+/// (`STRICT_GATE_MEMO_MAX_SCHEMA_BYTES = 120_000`) bounds the length
+/// well inside a u32, so the encoded key is always exactly 24 bytes; a
+/// decimal hash/length pair could instead stretch to 25+ bytes for a
+/// long schema and break the width contract.
 fn strict_gate_memo_key(serialized: &str) -> String {
     use std::hash::{BuildHasher, Hash, Hasher};
     let mut hasher = STRICT_GATE_MEMO_HASH_STATE.with(|state| {
@@ -1613,7 +1620,8 @@ fn strict_gate_memo_key(serialized: &str) -> String {
         state.build_hasher()
     });
     serialized.hash(&mut hasher);
-    format!("{}:{}", hasher.finish(), serialized.len())
+    let length = u32::try_from(serialized.len()).unwrap_or(u32::MAX);
+    format!("{:016x}{:08x}", hasher.finish(), length)
 }
 
 fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
@@ -42963,8 +42971,9 @@ mod strict_fixwave_r40_perf {
         // digest.
         let long = format!("{{\"type\":\"object\",\"x\":\"{}\"}}", "y".repeat(5_000));
         assert_ne!(strict_gate_memo_key(&a), strict_gate_memo_key(&long));
+        assert_eq!(strict_gate_memo_key(&a).len(), 24);
+        assert_eq!(strict_gate_memo_key(&long).len(), 24);
         assert!(strict_gate_memo_key(&long).len() <= 24);
-        assert!(strict_gate_memo_key(&a).len() <= 24);
 
         // A >64 KB (pre-round-40 cap) but <120 KB schema memoizes now:
         // the funnel records a digest-keyed entry the second run hits.
