@@ -110,10 +110,14 @@ impl ReadDenial {
         } else {
             ""
         };
+        let guidance = if self.rule.can_exempt() {
+            "This path is treated as a credential store. If it is genuinely needed, \
+             add it to `sandbox_read_denylist_exempt` in your Codewhale config."
+        } else {
+            "This restriction applies to standard file tools. Use an authorized host tool if available."
+        };
         format!(
-            "{tool} refused to read {}{via}: the sandbox read deny-list blocks {}. \
-             This path is treated as a credential store. If it is genuinely needed, \
-             add it to `sandbox_read_denylist_exempt` in your Codewhale config.",
+            "{tool} refused to read {}{via}: the sandbox read deny-list blocks {}. {guidance}",
             self.requested.display(),
             self.rule.describe(),
         )
@@ -135,6 +139,8 @@ pub enum DenyRule {
         resolved: Option<PathBuf>,
         /// Human label, e.g. "SSH keys (~/.ssh)".
         label: &'static str,
+        /// Whether a built-in exemption can apply to this rule.
+        exemptible: bool,
     },
     /// Any file whose *name* matches, anywhere on disk. Used for `.env`, which
     /// has no fixed location.
@@ -146,13 +152,24 @@ pub enum DenyRule {
 
 impl DenyRule {
     /// A subtree rule that also remembers where its path really leads.
-    fn subtree(path: PathBuf, label: &'static str) -> Self {
+    fn subtree(path: PathBuf, label: &'static str, exemptible: bool) -> Self {
         let resolved = canonicalize_best_effort(&path);
         DenyRule::Subtree {
             resolved: (resolved != path).then_some(resolved),
             path,
             label,
+            exemptible,
         }
+    }
+
+    fn can_exempt(&self) -> bool {
+        !matches!(
+            self,
+            Self::Subtree {
+                exemptible: false,
+                ..
+            }
+        )
     }
 
     /// True when this rule, under either spelling, lies at or below one of
@@ -231,7 +248,7 @@ impl ReadDenylist {
                     .is_some_and(|name| name == std::ffi::OsStr::new(".env"))
             });
             for (raw, label) in default_denied_subtrees() {
-                let rule = DenyRule::subtree(normalize_lexically(&raw), label);
+                let rule = DenyRule::subtree(normalize_lexically(&raw), label, true);
                 if rule.is_within_any(&exempt_normalized) {
                     continue;
                 }
@@ -249,6 +266,7 @@ impl ReadDenylist {
             subtrees.push(DenyRule::subtree(
                 path,
                 "a path in `sandbox_denied_read_paths`",
+                false,
             ));
         }
 
@@ -281,6 +299,15 @@ impl ReadDenylist {
             .collect()
     }
 
+    /// Whether this root could reach a denied subtree by walking descendants.
+    pub(crate) fn intersects_subtree(&self, root: &Path) -> bool {
+        let root = normalize_lexically(root);
+        let resolved = canonicalize_best_effort(&root);
+        let roots = [root, resolved];
+        self.check(&roots[0]).is_err()
+            || self.subtrees.iter().any(|rule| rule.is_within_any(&roots))
+    }
+
     /// Check a path a tool is about to read.
     ///
     /// `requested` may be relative, may contain `..`, may be a symlink, and may
@@ -295,9 +322,10 @@ impl ReadDenylist {
         let resolved = canonicalize_best_effort(requested);
         let via_symlink = resolved != literal;
 
+        let mut default_denial = None;
         for candidate in [&literal, &resolved] {
-            if self.deny_env_files && is_env_file(candidate) {
-                return Err(ReadDenial {
+            if default_denial.is_none() && self.deny_env_files && is_env_file(candidate) {
+                default_denial = Some(ReadDenial {
                     requested: requested.to_path_buf(),
                     rule: DenyRule::FileName {
                         label: "environment files (`.env`, `.env.<name>`)",
@@ -319,16 +347,22 @@ impl ReadDenylist {
                         .as_deref()
                         .is_some_and(|real| path_is_within(candidate, real));
                 if hit {
-                    return Err(ReadDenial {
+                    let denial = ReadDenial {
                         requested: requested.to_path_buf(),
                         rule: rule.clone(),
                         via_symlink: via_symlink && candidate == &resolved,
-                    });
+                    };
+                    // A configured match controls the guidance even when a
+                    // built-in rule also covers one spelling of the path.
+                    if !rule.can_exempt() {
+                        return Err(denial);
+                    }
+                    default_denial.get_or_insert(denial);
                 }
             }
         }
 
-        Ok(())
+        default_denial.map_or(Ok(()), Err)
     }
 }
 
@@ -1098,6 +1132,26 @@ mod tests {
     }
 
     #[test]
+    fn forkguard_read_denial_guidance_prefers_configured_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let requested = tmp.path().join(".env");
+        let defaults = ReadDenylist::build(true, &[], &[]);
+        let default_message = defaults
+            .check(&requested)
+            .expect_err("deny")
+            .message("read");
+        assert!(default_message.contains("sandbox_read_denylist_exempt"));
+
+        let configured = ReadDenylist::build(true, &[tmp.path().to_path_buf()], &[]);
+        let configured_message = configured
+            .check(&requested)
+            .expect_err("deny")
+            .message("read");
+        assert!(configured_message.contains("Use an authorized host tool"));
+        assert!(!configured_message.contains("sandbox_read_denylist_exempt"));
+    }
+
+    #[test]
     #[cfg(unix)]
     fn denial_message_names_the_rule_without_echoing_the_resolved_secret_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1117,8 +1171,9 @@ mod tests {
             !message.contains("id_rsa"),
             "the refusal must not hand back the secret's real location: {message}"
         );
+        assert!(message.contains("Use an authorized host tool"), "{message}");
         assert!(
-            message.contains("sandbox_read_denylist_exempt"),
+            !message.contains("sandbox_read_denylist_exempt"),
             "{message}"
         );
     }

@@ -6661,6 +6661,7 @@ fn saved_session_with_messages(messages: Vec<Message>) -> SavedSession {
         work_state: None,
         window_title: None,
         last_auto_route: None,
+        retained_message_origins: Default::default(),
     }
 }
 

@@ -243,6 +243,11 @@ impl ErrorEnvelope {
 /// untyped errors fall back to string classification.
 #[must_use]
 pub fn envelope_for_llm_error(error: anyhow::Error, display_message: String) -> ErrorEnvelope {
+    if let Some(error) = error.downcast_ref::<ProviderStreamError>() {
+        let mut envelope = error.0.clone();
+        envelope.message = display_message;
+        return envelope;
+    }
     match error.downcast::<LlmError>() {
         Ok(llm) => {
             let mut envelope = ErrorEnvelope::from(llm);
@@ -250,10 +255,99 @@ pub fn envelope_for_llm_error(error: anyhow::Error, display_message: String) -> 
             envelope
         }
         Err(error) => {
-            drop(error);
-            ErrorEnvelope::classify(display_message, true)
+            // These two adapter-generated diagnostics wrap SSE transport
+            // failures. Provider frame fields take the typed path above.
+            let raw = error.to_string();
+            let code = if raw.starts_with("Stream read error:") {
+                Some("llm_network_error")
+            } else if raw.starts_with("SSE stream idle timeout after ") {
+                Some("llm_timeout")
+            } else {
+                None
+            };
+            let mut envelope = ErrorEnvelope::classify(display_message, true);
+            if let Some(code) = code {
+                envelope.code = code.into();
+            }
+            envelope
         }
     }
+}
+
+pub(crate) fn structured_llm_error_code(error: anyhow::Error) -> Option<String> {
+    if error.is::<ProviderStreamError>() || error.is::<LlmError>() {
+        Some(envelope_for_llm_error(error, String::new()).code)
+    } else {
+        None
+    }
+}
+
+/// Provider SSE frames carry a code independently of their display message.
+/// Keep that identity through the stream without changing the displayed text.
+#[derive(Debug)]
+struct ProviderStreamError(ErrorEnvelope);
+
+impl fmt::Display for ProviderStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for ProviderStreamError {}
+
+fn provider_stream_class(code: &str) -> Option<(ErrorCategory, bool, &'static str)> {
+    let class = match code {
+        "api_error" | "overloaded_error" | "server_error" | "service_unavailable" => {
+            (ErrorCategory::Internal, true, "llm_provider_unavailable")
+        }
+        "rate_limit_error" | "rate_limit_exceeded" => {
+            (ErrorCategory::RateLimit, true, "llm_rate_limited")
+        }
+        "insufficient_quota" | "billing_error" => {
+            (ErrorCategory::RateLimit, false, "llm_quota_exhausted")
+        }
+        "authentication_error" | "invalid_api_key" => {
+            (ErrorCategory::Authentication, false, "llm_auth_error")
+        }
+        "permission_error" | "authorization_error" => (
+            ErrorCategory::Authorization,
+            false,
+            "llm_authorization_error",
+        ),
+        "invalid_request_error" | "request_too_large" => {
+            (ErrorCategory::InvalidInput, false, "llm_invalid_request")
+        }
+        "model_not_found" => (ErrorCategory::InvalidInput, false, "llm_model_error"),
+        _ => return None,
+    };
+    Some(class)
+}
+
+pub(crate) fn provider_stream_envelope(
+    code: Option<&str>,
+    kind: Option<&str>,
+    message: String,
+) -> ErrorEnvelope {
+    let class = code
+        .and_then(provider_stream_class)
+        .or_else(|| kind.and_then(provider_stream_class));
+    if let Some((category, recoverable, code)) = class {
+        let severity = if category == ErrorCategory::Authentication {
+            ErrorSeverity::Critical
+        } else {
+            ErrorSeverity::Error
+        };
+        return ErrorEnvelope::new(category, severity, recoverable, code, message);
+    }
+    ErrorEnvelope::classify(message, true)
+}
+
+pub(crate) fn provider_stream_error(code: &str, message: String) -> anyhow::Error {
+    anyhow::Error::new(ProviderStreamError(provider_stream_envelope(
+        Some(code),
+        None,
+        message,
+    )))
 }
 
 impl From<LlmError> for ErrorEnvelope {
@@ -597,6 +691,51 @@ mod quota_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forkguard_provider_stream_frames_keep_error_identity_and_display() {
+        let displayed_http_error = "Responses API request failed";
+        let responses_http = anyhow::Error::new(LlmError::ServerError {
+            status: 502,
+            message: "request reference 401".into(),
+        })
+        .context(displayed_http_error);
+        let envelope = envelope_for_llm_error(responses_http, displayed_http_error.into());
+        assert_eq!(envelope.code, "llm_server_502");
+        assert_eq!(envelope.message, displayed_http_error);
+
+        for (diagnostic, code) in [
+            ("Stream read error: fixture", "llm_network_error"),
+            ("SSE stream idle timeout after 12s", "llm_timeout"),
+        ] {
+            let envelope = envelope_for_llm_error(anyhow::anyhow!(diagnostic), diagnostic.into());
+            assert_eq!(envelope.code, code);
+            assert_eq!(envelope.message, diagnostic);
+        }
+
+        let anthropic_message = "Anthropic stream error (overloaded_error): fixture";
+        let anthropic = provider_stream_error("overloaded_error", anthropic_message.into());
+        assert_eq!(anthropic.to_string(), anthropic_message);
+        let envelope = envelope_for_llm_error(anthropic, anthropic_message.into());
+        assert_eq!(envelope.code, "llm_provider_unavailable");
+        assert_eq!(envelope.message, anthropic_message);
+
+        let responses_message = "Responses stream error: fixture";
+        let responses = provider_stream_error("server_error", responses_message.into());
+        let envelope = envelope_for_llm_error(responses, responses_message.into());
+        assert_eq!(envelope.code, "llm_provider_unavailable");
+        assert_eq!(envelope.message, responses_message);
+
+        let chat_message = "fixture with request reference 503";
+        let chat = provider_stream_envelope(
+            Some("unknown_code"),
+            Some("invalid_request_error"),
+            chat_message.into(),
+        );
+        assert_eq!(chat.code, "llm_invalid_request");
+        assert_eq!(chat.message, chat_message);
+        assert!(!chat.recoverable);
+    }
 
     fn classify(msg: &str) -> ErrorCategory {
         classify_error_message(msg)

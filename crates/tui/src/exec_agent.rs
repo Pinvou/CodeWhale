@@ -245,6 +245,7 @@ pub(crate) async fn run_exec_agent(
     };
 
     let engine_config = EngineConfig {
+        host: Default::default(),
         model: effective_model.clone(),
         active_route_limits,
         workspace: workspace.clone(),

@@ -86,6 +86,15 @@ fn runtime_chat_inference_gate() -> Arc<RwLock<()>> {
     gate
 }
 
+/// Optional embedding-host observer for attached provider work. A host may
+/// announce activity without serializing requests; the returned lease lives
+/// until the response/stream is consumed or cancelled. No request data is sent
+/// to the observer. Standalone/unrelated clients do not participate.
+static ATTACHED_INFERENCE_OBSERVER: OnceLock<fn() -> Box<dyn Send>> = OnceLock::new();
+pub fn set_attached_inference_observer(begin: fn() -> Box<dyn Send>) -> bool {
+    ATTACHED_INFERENCE_OBSERVER.set(begin).is_ok()
+}
+
 /// Exclusive ownership retained by isolated Runtime Chat.
 pub(crate) struct RuntimeChatInferenceOwnership {
     _gate: OwnedRwLockWriteGuard<()>,
@@ -93,6 +102,7 @@ pub(crate) struct RuntimeChatInferenceOwnership {
 
 /// Shared participation retained for the full provider-output lifecycle.
 pub(crate) struct RemoteControlInferencePermit {
+    _activity: Option<Box<dyn Send>>,
     _gate: OwnedRwLockReadGuard<()>,
 }
 
@@ -112,8 +122,12 @@ pub(crate) fn try_acquire_runtime_chat_inference_ownership() -> Option<RuntimeCh
 /// Standalone background adapters that bypass `DeepSeekClient::create_message`
 /// use this guard and retain it through response decoding.
 pub(crate) async fn acquire_remote_control_inference_participant() -> RemoteControlInferencePermit {
+    let activity = ATTACHED_INFERENCE_OBSERVER.get().map(|begin| begin());
     let gate = runtime_chat_inference_gate().read_owned().await;
-    RemoteControlInferencePermit { _gate: gate }
+    RemoteControlInferencePermit {
+        _activity: activity,
+        _gate: gate,
+    }
 }
 
 pub(super) fn to_api_tool_name(name: &str) -> String {
@@ -460,6 +474,12 @@ pub struct SpeechSynthesisResponse {
     pub voice: Option<String>,
 }
 
+type GuardedHttpClients = Arc<
+    dyn Fn(&crate::config::ModelRequestAdmission) -> Result<(reqwest::Client, reqwest::Client)>
+        + Send
+        + Sync,
+>;
+
 /// Client for DeepSeek's OpenAI-compatible APIs.
 #[must_use]
 pub struct DeepSeekClient {
@@ -468,6 +488,10 @@ pub struct DeepSeekClient {
     /// stream-header fallback when H2 stalls. Same auth and headers.
     pub(super) http1_client: reqwest::Client,
     request_idempotency_header: Option<HeaderName>,
+    model_request_admission: Option<crate::config::ModelRequestAdmission>,
+    operation_admission_binding: Option<crate::config::ModelRequestAdmissionBinding>,
+    model_http_policy: Option<Arc<dyn crate::config::ModelHttpPolicy>>,
+    guarded_http_clients: GuardedHttpClients,
     // Configured route metadata for matching vision calls. Transport policies
     // remain on each client's own builder and are never borrowed from here.
     // Host capability travels with cloned/rebound clients to child registries.
@@ -1229,6 +1253,10 @@ impl Clone for DeepSeekClient {
             http_client: self.http_client.clone(),
             http1_client: self.http1_client.clone(),
             request_idempotency_header: self.request_idempotency_header.clone(),
+            model_request_admission: self.model_request_admission.clone(),
+            operation_admission_binding: self.operation_admission_binding.clone(),
+            model_http_policy: self.model_http_policy.clone(),
+            guarded_http_clients: self.guarded_http_clients.clone(),
             vision_http_policy: self.vision_http_policy.clone(),
             operation_id: self.operation_id,
             operation_recovery: self.operation_recovery.clone(),
@@ -2188,41 +2216,90 @@ impl DeepSeekClient {
             ));
         }
 
-        let build_client = |force_http1| -> Result<reqwest::Client> {
-            let builder = Self::build_http_builder_with_auth_mode(
-                &api_key,
-                &http_headers,
-                api_provider,
-                &base_url,
-                wire_format,
-                auth_disabled,
-                force_http1,
-            )?;
-            let builder = match config.model_http_policy.as_ref() {
-                Some(policy) => policy.configure(builder, &base_url).map_err(|_| {
-                    crate::error_taxonomy::ErrorEnvelope::model_transport_setup("host_policy")
-                })?,
-                None => builder,
-            };
-            builder.build().map_err(|err| {
-                if config.model_http_policy.is_some() {
-                    crate::error_taxonomy::ErrorEnvelope::model_transport_setup("client_builder")
-                        .into()
+        let model_request_admission = config
+            .model_http_policy
+            .as_ref()
+            .and_then(|policy| policy.request_admission());
+        let build_client = {
+            let api_key = api_key.clone();
+            let http_headers = http_headers.clone();
+            let base_url = base_url.clone();
+            let policy = config.model_http_policy.clone();
+            let has_route_admission = model_request_admission.is_some();
+            move |force_http1,
+                  admission: Option<&crate::config::ModelRequestAdmission>|
+                  -> Result<reqwest::Client> {
+                let builder = Self::build_http_builder_with_auth_mode(
+                    &api_key,
+                    &http_headers,
+                    api_provider,
+                    &base_url,
+                    wire_format,
+                    auth_disabled,
+                    force_http1,
+                )?;
+                let builder = if let Some(admission) = admission {
+                    let admission = admission.clone();
+                    let default = reqwest::redirect::Policy::default();
+                    builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                        if admission.check() {
+                            default.redirect(attempt)
+                        } else {
+                            attempt.stop()
+                        }
+                    }))
                 } else {
-                    err.into()
-                }
-            })
+                    builder
+                };
+                let builder = if let Some(policy) = policy.as_ref() {
+                    match admission {
+                        Some(admission) => {
+                            policy.configure_with_admission(builder, &base_url, admission)
+                        }
+                        None => policy.configure(builder, &base_url),
+                    }
+                    .map_err(|_| {
+                        crate::error_taxonomy::ErrorEnvelope::model_transport_setup("host_policy")
+                    })?
+                } else {
+                    builder
+                };
+                // Only the explicit retry loop can recheck the scoped guard.
+                let builder = if has_route_admission || admission.is_some() {
+                    builder.retry(reqwest::retry::never())
+                } else {
+                    builder
+                };
+                builder.build().map_err(|err| {
+                    if policy.is_some() {
+                        crate::error_taxonomy::ErrorEnvelope::model_transport_setup(
+                            "client_builder",
+                        )
+                        .into()
+                    } else {
+                        err.into()
+                    }
+                })
+            }
         };
-        let http_client = build_client(false)?;
-        // Always keep an HTTP/1.1 twin for automatic stream-header fallback
-        // when H2 stalls. When CODEWHALE_FORCE_HTTP1 is set, both clients are
-        // HTTP/1.1 and the fallback is a no-op retry path.
-        let http1_client = build_client(true)?;
+        let http_client = build_client(false, None)?;
+        // Keep an HTTP/1.1 twin for stream-header fallback when H2 stalls.
+        let http1_client = build_client(true, None)?;
+        let guarded_http_clients: GuardedHttpClients = Arc::new(move |admission| {
+            Ok((
+                build_client(false, Some(admission))?,
+                build_client(true, Some(admission))?,
+            ))
+        });
 
         Ok(Self {
             http_client,
             http1_client,
             request_idempotency_header,
+            model_request_admission,
+            operation_admission_binding: None,
+            model_http_policy: config.model_http_policy.clone(),
+            guarded_http_clients,
             vision_http_policy: config.vision_http_policy(),
             operation_id: None,
             operation_recovery: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4083,12 +4160,23 @@ impl DeepSeekClient {
             return;
         }
         let health_url = api_url(&self.base_url, "models");
+        if self.check_model_request_admission().is_err() {
+            return;
+        }
         let probe = self
             .http_client
             .get(health_url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
-            .await;
+            .send();
+        let probe = if let Some(admission) = &self.model_request_admission {
+            tokio::select! {
+                biased;
+                () = admission.revoked() => return,
+                response = probe => response,
+            }
+        } else {
+            probe.await
+        };
         match probe {
             Ok(resp) if resp.status().is_success() => {
                 // Consume the response body so the connection can be returned to the pool.
@@ -4155,12 +4243,38 @@ impl DeepSeekClient {
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
-        if self.isolated_request_state {
-            return self
-                .send_with_isolated_retry(build, attempt_total, &retry_cfg)
-                .await;
+        let send = async {
+            if self.isolated_request_state {
+                self.send_with_isolated_retry(build, attempt_total, &retry_cfg)
+                    .await
+            } else {
+                self.send_retry_loop(build, attempt_total, retry_cfg).await
+            }
+        };
+        if let Some(admission) = &self.model_request_admission {
+            tokio::select! {
+                biased;
+                () = admission.revoked() => Err(Self::model_request_revoked().into()),
+                result = send => result,
+            }
+        } else {
+            send.await
         }
-        self.send_retry_loop(build, attempt_total, retry_cfg).await
+    }
+
+    fn model_request_revoked() -> LlmError {
+        LlmError::Other("host model request admission revoked".into())
+    }
+
+    fn check_model_request_admission(&self) -> std::result::Result<(), LlmError> {
+        if self
+            .model_request_admission
+            .as_ref()
+            .is_some_and(|guard| !guard.check())
+        {
+            return Err(Self::model_request_revoked());
+        }
+        Ok(())
     }
 
     async fn remember_retry_minimum(&self, error: &LlmError) -> std::result::Result<(), LlmError> {
@@ -4404,6 +4518,7 @@ impl DeepSeekClient {
                             }
                             break;
                         }
+                        self.check_model_request_admission()?;
                         {
                             let recovery = crate::llm_client::rate_limit::operation();
                             let mut recovery = recovery
@@ -4621,6 +4736,7 @@ impl DeepSeekClient {
                 Ok(response)
             }
             Err(err) => {
+                self.check_model_request_admission()?;
                 if let LlmError::RateLimited { retry_after, .. }
                 | LlmError::QuotaWindow { retry_after, .. } = &err.last_error
                 {
@@ -4711,6 +4827,7 @@ impl DeepSeekClient {
                 };
                 async move {
                     self.wait_for_rate_limit().await;
+                    self.check_model_request_admission()?;
                     crate::llm_client::rate_limit::set_response_headers_received(false);
                     let response = request
                         .send()
@@ -5069,8 +5186,12 @@ impl DeepSeekClient {
         &self,
         builder: reqwest::RequestBuilder,
     ) -> reqwest::RequestBuilder {
-        match self.operation_id {
+        let builder = match self.operation_id {
             Some(id) => self.with_operation_header_for_id(builder, id),
+            None => builder,
+        };
+        match &self.operation_admission_binding {
+            Some(binding) => binding.attach(builder),
             None => builder,
         }
     }
@@ -5194,9 +5315,27 @@ impl DeepSeekClient {
         };
         let stream = Self::prepend_moonshot_mint_owners(stream, moonshot_mint_owners);
         let stream = Self::hold_provider_request_permit_for_stream(stream, permit);
-        Ok(Self::hold_remote_control_inference_permit_for_stream(
-            stream, inference,
-        ))
+        let mut stream = Self::hold_remote_control_inference_permit_for_stream(stream, inference);
+        if let Some(admission) = self.model_request_admission.clone() {
+            let binding = self.operation_admission_binding.clone();
+            return Ok(Box::pin(async_stream::stream! {
+                let _binding = binding;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = admission.revoked() => {
+                            yield Err(Self::model_request_revoked().into());
+                            break;
+                        }
+                        event = stream.next() => match event {
+                            Some(event) => yield event,
+                            None => break,
+                        },
+                    }
+                }
+            }));
+        }
+        Ok(stream)
     }
 }
 
@@ -5366,7 +5505,24 @@ impl LlmClient for DeepSeekClient {
             );
             Some(payload)
         };
-        let client = self.for_operation(operation_id);
+        let mut client = self.for_operation(operation_id);
+        if let Some(admission) = call.request_admission.clone() {
+            if !admission.check() {
+                return Err(Self::model_request_revoked().into());
+            }
+            if let Some(policy) = &client.model_http_policy {
+                client.operation_admission_binding =
+                    policy.bind_operation_admission(&client.base_url, operation_id, &admission)?;
+            }
+            let admission = match client.model_request_admission.take() {
+                Some(route) => route.and(admission),
+                None => admission,
+            };
+            let (http, http1) = (client.guarded_http_clients)(&admission)?;
+            client.http_client = http;
+            client.http1_client = http1;
+            client.model_request_admission = Some(admission);
+        }
         let inference = client.acquire_remote_control_inference_permit().await;
         let permit = client.acquire_provider_request_permit().await;
         let prepared = match payload {
@@ -16118,3 +16274,120 @@ wire = "anthropic"
 #[cfg(test)]
 #[path = "client/rate_limit_tests.rs"]
 mod rate_limit_tests;
+
+#[cfg(test)]
+pub(crate) mod attached_observer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct TestObserverCounters {
+        active: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    static TEST_OBSERVERS: OnceLock<Mutex<HashMap<tokio::runtime::Id, Arc<TestObserverCounters>>>> =
+        OnceLock::new();
+    static TEST_OBSERVER_INSTALLED: OnceLock<bool> = OnceLock::new();
+
+    pub(crate) struct TestObserverGuard {
+        runtime_id: tokio::runtime::Id,
+        counters: Arc<TestObserverCounters>,
+    }
+
+    impl TestObserverGuard {
+        pub(crate) fn active(&self) -> usize {
+            self.counters.active.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn calls(&self) -> usize {
+            self.counters.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for TestObserverGuard {
+        fn drop(&mut self) {
+            if let Some(table) = TEST_OBSERVERS.get() {
+                let mut guard = table
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(&self.runtime_id);
+            }
+        }
+    }
+
+    fn dispatch_test_observer() -> Box<dyn Send> {
+        struct Lease(Arc<TestObserverCounters>);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        // The observer is process-wide; dispatch only to the tokio runtime
+        // that registered a guard so concurrently running libtest runtimes
+        // never manufacture activity in another test case.
+        let Some(runtime_id) = tokio::runtime::Handle::try_current().ok().map(|h| h.id()) else {
+            return Box::new(());
+        };
+        let counters = TEST_OBSERVERS.get().and_then(|table| {
+            table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&runtime_id)
+                .cloned()
+        });
+        if let Some(counters) = counters {
+            counters.calls.fetch_add(1, Ordering::SeqCst);
+            counters.active.fetch_add(1, Ordering::SeqCst);
+            Box::new(Lease(counters))
+        } else {
+            Box::new(())
+        }
+    }
+
+    pub(crate) fn install_test_observer_counter() -> TestObserverGuard {
+        let runtime_id = tokio::runtime::Handle::current().id();
+        let counters = Arc::new(TestObserverCounters {
+            active: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        });
+        let table = TEST_OBSERVERS.get_or_init(|| Mutex::new(HashMap::new()));
+        table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(runtime_id, Arc::clone(&counters));
+        let installed = *TEST_OBSERVER_INSTALLED
+            .get_or_init(|| set_attached_inference_observer(dispatch_test_observer));
+        assert!(
+            installed,
+            "attached inference observer must install cleanly on first registration"
+        );
+        TestObserverGuard {
+            runtime_id,
+            counters,
+        }
+    }
+
+    #[tokio::test]
+    async fn forkguard_attached_activity_lives_through_stream_drop() {
+        let observer = install_test_observer_counter();
+        assert!(
+            !set_attached_inference_observer(dispatch_test_observer),
+            "subsequent observer registrations must fail closed"
+        );
+        let permit = acquire_remote_control_inference_participant().await;
+        let stream = Box::pin(futures_util::stream::pending::<
+            Result<crate::models::StreamEvent>,
+        >());
+        let mut guarded =
+            DeepSeekClient::hold_remote_control_inference_permit_for_stream(stream, Some(permit));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), guarded.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(observer.calls(), 1);
+        assert_eq!(observer.active(), 1);
+        drop(guarded);
+        assert_eq!(observer.active(), 0);
+    }
+}

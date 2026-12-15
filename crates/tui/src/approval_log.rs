@@ -70,6 +70,10 @@ impl ApprovalReceipt {
             Self::Asked { tool_call_id, .. } | Self::Decided { tool_call_id, .. } => tool_call_id,
         }
     }
+
+    pub(crate) fn event_key(&self) -> (&str, bool) {
+        (self.approval_id(), matches!(self, Self::Decided { .. }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +254,55 @@ impl ApprovalReceiptStore {
         self.load_unlocked(session_id)
     }
 
+    fn existing_legacy_session_dir(&self, session_id: &str) -> io::Result<Option<PathBuf>> {
+        let session_id = Self::validated_session_id(session_id)?;
+        let dir = self.sessions_dir.join(session_id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(dir)),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy approval session directory is not a real directory",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn load_legacy(&self, session_id: &str) -> io::Result<Vec<ApprovalReceipt>> {
+        let Some(dir) = self.existing_legacy_session_dir(session_id)? else {
+            return Ok(Vec::new());
+        };
+        for name in [APPROVAL_LOG_FILE, APPROVAL_LOCK_FILE] {
+            match fs::symlink_metadata(dir.join(name)) {
+                Ok(metadata) if metadata.is_file() => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "legacy approval store entry is not a regular file",
+                    ));
+                }
+            }
+        }
+        self.load(session_id)
+    }
+
+    pub(crate) fn remove_legacy(&self, session_id: &str) -> io::Result<()> {
+        let Some(dir) = self.existing_legacy_session_dir(session_id)? else {
+            return Ok(());
+        };
+        for name in [APPROVAL_LOG_FILE, APPROVAL_LOCK_FILE] {
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn replay(&self, session_id: &str) -> io::Result<ApprovalReplay> {
         let receipts = self.load(session_id)?;
         ApprovalReplay::from_receipts(&receipts)

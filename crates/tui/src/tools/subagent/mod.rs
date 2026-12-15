@@ -841,6 +841,9 @@ pub struct AgentWorkerRecord {
     pub result_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Structured provider error from the winning terminal model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_model_error_code: Option<String>,
     #[serde(default)]
     pub steps_taken: u32,
     #[serde(default)]
@@ -889,6 +892,7 @@ impl AgentWorkerRecord {
             latest_message: None,
             result_summary: None,
             error: None,
+            terminal_model_error_code: None,
             steps_taken: 0,
             events: VecDeque::new(),
         }
@@ -2596,6 +2600,28 @@ pub struct SubAgentRuntime {
 }
 
 impl SubAgentRuntime {
+    /// Construct the native Agent runtime from an embedder's already-resolved
+    /// configuration without requiring access to the private client module.
+    /// No permissions, tools, history or host services are added here.
+    pub fn from_config(
+        config: &crate::config::Config,
+        context: ToolContext,
+        allow_shell: bool,
+        event_tx: Option<mpsc::Sender<Event>>,
+        manager: SharedSubAgentManager,
+    ) -> Result<Self> {
+        let client = DeepSeekClient::new(config)?;
+        Ok(Self::new(
+            client,
+            config.default_model(),
+            context,
+            allow_shell,
+            event_tx,
+            manager,
+        )
+        .with_api_config(config.clone()))
+    }
+
     /// Create a top-level runtime configuration for sub-agent execution.
     /// Use this from the engine when constructing the runtime that the
     /// parent's tool registry passes through. Children should derive their
@@ -2880,6 +2906,9 @@ impl SubAgentRuntime {
     /// docs). Engine-only wiring; test and legacy runtimes may leave it unset.
     #[must_use]
     pub fn with_api_config(mut self, config: crate::config::Config) -> Self {
+        if config.runtime_thread_inference_unrelated {
+            self.context.runtime_thread_inference_unrelated = true;
+        }
         self.api_config = Some(std::sync::Arc::new(config));
         self
     }
@@ -3309,16 +3338,13 @@ pub const COORDINATION_LOCK_TIMEOUT_MARKER: &str =
 impl CoordinationProcessLock {
     fn acquire(state_root: &Path) -> Result<Self> {
         let requested_root = normalize_subagent_workspace(state_root);
-        let lock_dir = requested_root.join(".codewhale").join("state");
+        let lock_dir = subagent_state_directory(&requested_root);
         fs::create_dir_all(&lock_dir)?;
         // Creating a missing root can change its canonical spelling on
         // Windows (for example by adding a `\\?\` prefix). Re-resolve both
         // sides before checking containment.
         let state_root = normalize_subagent_workspace(state_root);
-        let lock_path = state_root
-            .join(".codewhale")
-            .join("state")
-            .join(SUBAGENT_STATE_LOCK_FILE);
+        let lock_path = subagent_state_directory(&state_root).join(SUBAGENT_STATE_LOCK_FILE);
         reject_root_relative_symlinks(&state_root, &lock_path)?;
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
@@ -4922,9 +4948,7 @@ impl SubAgentManager {
         } else {
             let legacy = checked_subagent_state_path(
                 &self.state_root,
-                &Path::new(".deepseek")
-                    .join("state")
-                    .join(SUBAGENT_STATE_FILE),
+                &legacy_subagent_state_directory(Path::new("")).join(SUBAGENT_STATE_FILE),
             )?;
             if legacy.exists() {
                 tracing::info!(
@@ -6916,6 +6940,7 @@ impl SubAgentManager {
             (
                 agent.agent_type.clone(),
                 build_resume_prompt(
+                    &runtime.context,
                     &agent.prompt,
                     checkpoint,
                     self.queued_mail.get(&agent_id),
@@ -8695,9 +8720,26 @@ impl SubAgentManager {
     fn finish_terminal_result(
         &mut self,
         agent_id: &str,
+        result: SubAgentResult,
+        abort_task: bool,
+        persist_after_commit: bool,
+    ) -> bool {
+        self.finish_terminal_result_with_model_error(
+            agent_id,
+            result,
+            abort_task,
+            persist_after_commit,
+            None,
+        )
+    }
+
+    fn finish_terminal_result_with_model_error(
+        &mut self,
+        agent_id: &str,
         mut result: SubAgentResult,
         abort_task: bool,
         persist_after_commit: bool,
+        model_error_code: Option<String>,
     ) -> bool {
         if result.status == SubAgentStatus::Running || result.agent_id != agent_id {
             return false;
@@ -8727,6 +8769,9 @@ impl SubAgentManager {
             delivery.deliver(&result);
         }
 
+        if let Some(record) = self.worker_records.get_mut(agent_id) {
+            record.terminal_model_error_code = model_error_code;
+        }
         self.update_from_result_with_persist(agent_id, result, persist_after_commit)
     }
 
@@ -8849,9 +8894,7 @@ pub fn read_persisted_agent_worker_records(workspace: &Path) -> Result<Vec<Agent
     } else {
         let legacy = checked_subagent_state_path(
             workspace,
-            &Path::new(".deepseek")
-                .join("state")
-                .join(SUBAGENT_STATE_FILE),
+            &legacy_subagent_state_directory(Path::new("")).join(SUBAGENT_STATE_FILE),
         )?;
         if legacy.exists() {
             legacy
@@ -8889,6 +8932,12 @@ pub fn load_persisted_agent_worker_records_with_state_root(
 /// Model-facing session projection returned by the v0.8.33 sub-agent API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubAgentSessionProjection {
+    #[serde(
+        rename = "modelHistoryProjection",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_history_projection_version: Option<u64>,
     pub name: String,
     pub agent_id: String,
     #[serde(default)]
@@ -8961,15 +9010,45 @@ fn subagent_checkpoint_is_continuable(snapshot: &SubAgentResult) -> bool {
             .is_some_and(|checkpoint| checkpoint.continuable && !checkpoint.messages.is_empty())
 }
 
+fn project_subagent_history(context: &ToolContext, messages: &mut [Message]) {
+    crate::compaction::project_model_history(
+        messages,
+        context.omit_legacy_context_updates,
+        context.model_history_projection.as_ref(),
+    );
+    if let Some(projection) = &context.model_history_projection {
+        for message in messages.iter_mut().filter(|message| {
+            message.role == Role::User
+                && !crate::runtime_handoff::has_external_user_turn_provenance(message)
+        }) {
+            for block in &mut message.content {
+                if let ContentBlock::Text { text, .. } = block {
+                    projection.apply_legacy_resume_prompt(text);
+                }
+            }
+        }
+    }
+}
+
 async fn subagent_session_projection(
-    snapshot: SubAgentResult,
+    mut snapshot: SubAgentResult,
     timed_out: bool,
     context: &ToolContext,
-    worker_record: Option<AgentWorkerRecord>,
+    mut worker_record: Option<AgentWorkerRecord>,
 ) -> SubAgentSessionProjection {
+    if let Some(checkpoint) = &mut snapshot.checkpoint {
+        project_subagent_history(context, &mut checkpoint.messages);
+    }
+    if let Some(projection) = &context.model_history_projection
+        && let Some(manifest) = worker_record
+            .as_mut()
+            .and_then(|record| record.spec.launch_manifest.as_mut())
+    {
+        projection.apply_legacy_resume_prompt(&mut manifest.prompt);
+    }
     let transcript_session_id = format!("agent:{}", snapshot.agent_id);
     let continuable = subagent_checkpoint_is_continuable(&snapshot);
-    let transcript_payload = json!({
+    let mut transcript_payload = json!({
         "kind": "subagent_session_snapshot",
         "agent_id": snapshot.agent_id.clone(),
         "name": snapshot.name.clone(),
@@ -8986,6 +9065,9 @@ async fn subagent_session_projection(
         "timed_out_with_checkpoint": timed_out && continuable,
         "snapshot": snapshot.clone(),
     });
+    if let Some(archive) = model_transcript_reference(context, &snapshot.agent_id) {
+        transcript_payload["complete_transcript_artifact"] = archive;
+    }
     let transcript_handle = {
         let mut store = context.runtime.handle_store.lock().await;
         let full_transcript_lookup = VarHandle {
@@ -9002,7 +9084,12 @@ async fn subagent_session_projection(
         {
             record.handle.clone()
         } else {
-            store.insert_json(transcript_session_id, "transcript", transcript_payload)
+            store.insert_subagent_history(
+                transcript_session_id,
+                "transcript",
+                transcript_payload,
+                context.model_history_projection.as_ref(),
+            )
         }
     };
     let run_id = worker_record
@@ -9057,6 +9144,10 @@ async fn subagent_session_projection(
         .to_string();
 
     SubAgentSessionProjection {
+        model_history_projection_version: context
+            .model_history_projection
+            .as_ref()
+            .and_then(crate::compaction::ModelHistoryProjection::receipt_version),
         name: snapshot.name.clone(),
         agent_id: snapshot.agent_id.clone(),
         run_id,
@@ -9167,12 +9258,175 @@ fn json_line(value: &Value) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
+/// Location of managed sub-agent state beneath the request owner's state root.
+pub fn subagent_state_directory(state_root: &Path) -> PathBuf {
+    state_root.join(".codewhale").join("state")
+}
+
+/// Compatibility location for pre-rename sub-agent state.
+pub fn legacy_subagent_state_directory(state_root: &Path) -> PathBuf {
+    state_root.join(".deepseek").join("state")
+}
+
+/// Location of the operator's unprojected child transcripts beneath a state root.
+fn subagent_transcript_directory(state_root: &Path) -> PathBuf {
+    subagent_state_directory(state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
+}
+
+/// Match the native archive path format without treating nearby workspace
+/// files as transcript receipts. The live reader additionally checks ownership.
+pub fn is_subagent_transcript_archive_path(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent.ends_with(subagent_transcript_directory(Path::new(""))))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.strip_suffix(".jsonl").is_some_and(|stem| {
+                    stem.len() == 64 && stem.bytes().all(|ch| ch.is_ascii_hexdigit())
+                })
+            })
+}
+
 fn subagent_transcript_artifact_relative_path(agent_id: &str) -> PathBuf {
     let digest = crate::hashing::sha256_hex(agent_id.as_bytes());
-    Path::new(".codewhale")
-        .join("state")
-        .join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
-        .join(format!("{digest}.jsonl"))
+    subagent_transcript_directory(Path::new("")).join(format!("{digest}.jsonl"))
+}
+
+#[derive(Clone)]
+pub(crate) struct ProtectedTranscripts {
+    state_root: PathBuf,
+    owner_session_id: String,
+    raw_paths: crate::sandbox::read_guard::ReadDenylist,
+}
+
+impl PartialEq for ProtectedTranscripts {
+    fn eq(&self, other: &Self) -> bool {
+        self.state_root == other.state_root && self.owner_session_id == other.owner_session_id
+    }
+}
+
+impl ProtectedTranscripts {
+    pub(crate) fn new(state_root: PathBuf, owner_session_id: String) -> Self {
+        let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(
+            false,
+            &[subagent_transcript_directory(&state_root)],
+            &[],
+        );
+        Self {
+            state_root,
+            owner_session_id,
+            raw_paths,
+        }
+    }
+
+    pub(crate) fn protects(&self, path: &Path) -> bool {
+        self.raw_paths.check(path).is_err()
+    }
+
+    pub(super) fn belongs_to_session(&self, session_id: &str) -> bool {
+        self.owner_session_id == session_id
+    }
+
+    pub(super) fn read_denylist(&self) -> &crate::sandbox::read_guard::ReadDenylist {
+        &self.raw_paths
+    }
+}
+
+fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts> {
+    // Delegates share the parent session's namespace and history projection,
+    // but the host's archive lookup belongs to the session's primary agent.
+    if context.owner_agent_id.is_some() {
+        return None;
+    }
+    let scope = context
+        .model_history_projection
+        .as_ref()?
+        .subagent_transcripts
+        .as_ref()?;
+    scope
+        .belongs_to_session(&context.state_namespace)
+        .then_some(scope)
+}
+
+fn model_transcript_reference(context: &ToolContext, agent_id: &str) -> Option<Value> {
+    let scope = owned_transcript_scope(context)?;
+    let root = normalize_subagent_workspace(&scope.state_root);
+    let relative = subagent_transcript_artifact_relative_path(agent_id);
+    let path = root.join(&relative);
+    reject_root_relative_symlinks(&root, &path).ok()?;
+    fs::symlink_metadata(&path).ok()?.is_file().then(|| {
+        json!({
+            "kind": "subagent_transcript_jsonl",
+            "schema_version": SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION,
+            "relative_path": relative,
+            "contains_session_content": true,
+        })
+    })
+}
+
+/// Take a bounded snapshot before applying the same projection as a live
+/// handle or a continued child. Seeking directly to a raw line loses the
+/// earlier tool call that identifies the source of a result.
+pub(super) fn model_transcript(
+    context: &ToolContext,
+    requested: &Path,
+) -> Option<Result<Vec<String>, ToolError>> {
+    const MAX_MODEL_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+    let projection = context.model_history_projection.as_ref()?;
+    let scope = owned_transcript_scope(context)?;
+    if !is_subagent_transcript_archive_path(requested) {
+        return None;
+    }
+    let state_root = normalize_subagent_workspace(&scope.state_root);
+    let directory = subagent_transcript_directory(&state_root);
+    let name = requested.file_name()?;
+    let parent = requested.parent()?;
+    let in_archive = if requested.is_absolute() {
+        parent == directory.as_path()
+            || parent.canonicalize().ok().as_deref() == Some(directory.as_path())
+    } else {
+        // A worker receipt names the archive relative to the private state
+        // root, which can differ from the user's bound work directory.
+        parent == subagent_transcript_directory(Path::new(""))
+    };
+    if !in_archive {
+        return None;
+    }
+    let path = directory.join(name);
+    Some((|| {
+        let unavailable = || {
+            ToolError::execution_failed(
+                "Sub-agent transcript unavailable. Use the worker status or the desktop transcript.",
+            )
+        };
+        let file =
+            open_verified_subagent_state_file(&state_root, &path).map_err(|_| unavailable())?;
+        let mut raw = Vec::new();
+        file.take(MAX_MODEL_TRANSCRIPT_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| unavailable())?;
+        if raw.len() as u64 > MAX_MODEL_TRANSCRIPT_BYTES {
+            return Err(ToolError::execution_failed(
+                "Sub-agent transcript exceeds the 8 MiB model-read budget. Use handle_read for the recent messages or the desktop transcript for the complete original.",
+            ));
+        }
+        let raw = std::str::from_utf8(&raw).map_err(|_| unavailable())?;
+        let (header, mut messages) = parse_subagent_transcript(raw, |id| {
+            subagent_transcript_artifact_relative_path(id).file_name() == Some(name)
+        })
+        .map_err(|_| unavailable())?;
+        project_subagent_history(context, &mut messages);
+        let projected_line = |mut line| {
+            crate::compaction::stamp_model_history_receipt(&mut line, projection.receipt_version());
+            line.to_string()
+        };
+        let mut lines = vec![projected_line(header)];
+        lines.extend(messages.iter().enumerate().map(|(index, message)| {
+            projected_line(json!({"kind": "message", "index": index, "message": message}))
+        }));
+        Ok(lines)
+    })())
 }
 
 fn checked_subagent_transcript_artifact_path(state_root: &Path, agent_id: &str) -> Result<PathBuf> {
@@ -9193,6 +9447,14 @@ pub fn load_subagent_transcript_artifact(
     let state_root = normalize_subagent_workspace(state_root);
     let path = checked_subagent_transcript_artifact_path(&state_root, agent_id)?;
     let raw = read_subagent_state_file(&state_root, &path)?;
+    let (_, messages) = parse_subagent_transcript(&raw, |id| id == agent_id)?;
+    Ok(messages)
+}
+
+fn parse_subagent_transcript(
+    raw: &str,
+    matches_agent: impl FnOnce(&str) -> bool,
+) -> Result<(Value, Vec<Message>)> {
     let mut lines = raw.lines();
     let header_line = lines
         .next()
@@ -9201,10 +9463,13 @@ pub fn load_subagent_transcript_artifact(
     if header.get("kind").and_then(Value::as_str) != Some("subagent_transcript_header")
         || header.get("schema_version").and_then(Value::as_u64)
             != Some(u64::from(SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION))
-        || header.get("agent_id").and_then(Value::as_str) != Some(agent_id)
+        || !header
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(matches_agent)
     {
         return Err(anyhow!(
-            "sub-agent transcript artifact header does not match agent {agent_id}"
+            "sub-agent transcript artifact header does not match the agent"
         ));
     }
 
@@ -9233,7 +9498,7 @@ pub fn load_subagent_transcript_artifact(
         )?;
         messages.push(message);
     }
-    Ok(messages)
+    Ok((header, messages))
 }
 
 fn remove_subagent_transcript_artifact(state_root: &Path, agent_id: &str) -> Result<bool> {
@@ -9273,9 +9538,7 @@ fn default_state_path(state_root: &Path) -> Result<PathBuf> {
     // is migrated on load (see load_state).
     checked_subagent_state_path(
         &state_root,
-        &Path::new(".codewhale")
-            .join("state")
-            .join(SUBAGENT_STATE_FILE),
+        &subagent_state_directory(Path::new("")).join(SUBAGENT_STATE_FILE),
     )
 }
 
@@ -9365,6 +9628,13 @@ fn reject_root_relative_symlinks(root: &Path, path: &Path) -> Result<()> {
 }
 
 fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
+    let mut file = open_verified_subagent_state_file(state_root, path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+fn open_verified_subagent_state_file(state_root: &Path, path: &Path) -> Result<fs::File> {
     let state_root = normalize_subagent_workspace(state_root);
     reject_root_relative_symlinks(&state_root, path)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -9376,10 +9646,7 @@ fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
         ));
     }
 
-    let mut file = open_subagent_state_file(path)?;
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    Ok(raw)
+    open_subagent_state_file(path)
 }
 
 #[cfg(unix)]
@@ -10511,11 +10778,18 @@ async fn inspect_agent_from_input(
         }
         projections.push(value);
     }
-    let payload = json!({
+    let mut payload = json!({
         "action": if peek { "peek" } else { "status" },
         "count": projections.len(),
         "agents": projections,
     });
+    crate::compaction::stamp_model_history_receipt(
+        &mut payload,
+        context
+            .model_history_projection
+            .as_ref()
+            .and_then(crate::compaction::ModelHistoryProjection::receipt_version),
+    );
     let mut tool_result =
         ToolResult::json(&payload).map_err(|err| ToolError::execution_failed(err.to_string()))?;
     tool_result.metadata = Some(json!({
@@ -11903,6 +12177,7 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
         ._foreground_child_registration
         .as_ref()
         .map(ForegroundChildRegistration::parking_signal);
+    let mut model_error_code = None;
     let result = if launch_wait_timed_out {
         Err(anyhow!(child_wall_time_exhausted_reason(task.wall_time)))
     } else {
@@ -11921,6 +12196,7 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
                 task.token_budget,
                 turn_end_parking,
                 task.input_rx,
+                &mut model_error_code,
             ),
         )
         .await
@@ -11958,7 +12234,8 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
         let mut manager = task.manager_handle.write().await;
         let terminal = match result {
             Ok(result) => result,
-            Err(_) => {
+            Err(err) => {
+                model_error_code = crate::error_taxonomy::structured_llm_error_code(err);
                 let mut result = match manager.get_result(&agent_id) {
                     Ok(result) => result,
                     Err(err) => {
@@ -11981,7 +12258,13 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
                 result
             }
         };
-        manager.finish_terminal_result(&agent_id, terminal, false, true)
+        manager.finish_terminal_result_with_model_error(
+            &agent_id,
+            terminal,
+            false,
+            true,
+            model_error_code,
+        )
     };
     if !terminal_committed {
         tracing::debug!(
@@ -12368,16 +12651,7 @@ async fn insert_subagent_full_transcript_handle(
     // bounded message tail — embedding it verbatim would duplicate that tail
     // inside one payload. Keep checkpoint metadata, drop its messages, and
     // record how much of the true history the bounded tail omits.
-    let projected_messages = crate::image_attach::safe_tool_result_message_projection(messages);
-    let (bounded_messages, omitted_messages) = bounded_tail_messages(
-        &projected_messages,
-        SUBAGENT_TRANSCRIPT_MESSAGE_BUDGET_BYTES,
-    );
-    let checkpoint_meta = checkpoint.map(|checkpoint| SubAgentCheckpoint {
-        omitted_messages: checkpoint.message_count,
-        messages: Vec::new(),
-        ..checkpoint.clone()
-    });
+    let mut projected_messages = crate::image_attach::safe_tool_result_message_projection(messages);
     let transcript_artifact = transcript_artifact.map(|writer| {
         let synced =
             match writer.sync_messages(&projected_messages, *status != SubAgentStatus::Running) {
@@ -12393,6 +12667,16 @@ async fn insert_subagent_full_transcript_handle(
                 }
             };
         writer.metadata(synced && writer.persisted_messages == projected_messages.len())
+    });
+    project_subagent_history(&runtime.context, &mut projected_messages);
+    let (bounded_messages, omitted_messages) = bounded_tail_messages(
+        &projected_messages,
+        SUBAGENT_TRANSCRIPT_MESSAGE_BUDGET_BYTES,
+    );
+    let checkpoint_meta = checkpoint.map(|checkpoint| SubAgentCheckpoint {
+        omitted_messages: checkpoint.message_count,
+        messages: Vec::new(),
+        ..checkpoint.clone()
     });
     let payload = json!({
         "kind": "subagent_full_transcript",
@@ -12413,7 +12697,12 @@ async fn insert_subagent_full_transcript_handle(
         "complete_transcript_artifact": transcript_artifact,
     });
     let mut store = runtime.context.runtime.handle_store.lock().await;
-    store.insert_json(format!("agent:{agent_id}"), "full_transcript", payload)
+    store.insert_subagent_history(
+        format!("agent:{agent_id}"),
+        "full_transcript",
+        payload,
+        runtime.context.model_history_projection.as_ref(),
+    )
 }
 
 /// Publish the inspectable worker transcript while a child is still running.
@@ -12648,21 +12937,29 @@ fn checkpoint_messages_to_text(messages: &[Message]) -> String {
 /// checkpoint context tail and the parent's follow-up as the latest
 /// instruction.
 fn build_resume_prompt(
+    context: &ToolContext,
     original_prompt: &str,
     checkpoint: &SubAgentCheckpoint,
     parked_mail: Option<&VecDeque<QueuedParentMessage>>,
     followup_text: &str,
 ) -> String {
+    let mut original_prompt = original_prompt.to_owned();
+    if let Some(projection) = &context.model_history_projection {
+        projection.apply_legacy_resume_prompt(&mut original_prompt);
+    }
+    let mut messages = checkpoint.messages.clone();
+    project_subagent_history(context, &mut messages);
+
     // A checkpoint can already contain the complete prior resume prompt.
     // Do not duplicate that nested input again on every incarnation.
-    let original_prompt = if checkpoint.messages.iter().any(|message| {
+    let original_prompt = if messages.iter().any(|message| {
         message.role == Role::User && message.content.iter().any(|block| {
-            matches!(block, ContentBlock::Text { text, .. } if text.contains(original_prompt))
+            matches!(block, ContentBlock::Text { text, .. } if text.contains(&original_prompt))
         })
     }) {
         ""
     } else {
-        original_prompt
+        &original_prompt
     };
     let parked = parked_mail
         .into_iter()
@@ -12679,7 +12976,7 @@ fn build_resume_prompt(
          {parked}Parent follow-up: {followup_text}",
         checkpoint.checkpoint_id,
         checkpoint.steps_taken,
-        checkpoint_messages_to_text(&checkpoint.messages),
+        checkpoint_messages_to_text(&messages),
     )
 }
 
@@ -12701,6 +12998,7 @@ enum SubAgentApiRequestFailure {
     Interrupted {
         reason: String,
         checkpoint_reason: &'static str,
+        model_error_code: Option<String>,
     },
 }
 
@@ -12905,6 +13203,7 @@ async fn request_subagent_model_response_with_retries(
                             "Rate-limit recovery stopped: {err}; checkpoint preserved for continuation"
                         ),
                         checkpoint_reason: "api_rate_limited",
+                        model_error_code: crate::error_taxonomy::structured_llm_error_code(err),
                     });
                 }
                 let retry_number = transient_failures.saturating_add(1);
@@ -12921,6 +13220,7 @@ async fn request_subagent_model_response_with_retries(
                             retryable.label
                         ),
                         checkpoint_reason: retryable.checkpoint_reason,
+                        model_error_code: crate::error_taxonomy::structured_llm_error_code(err),
                     });
                 }
 
@@ -12953,6 +13253,7 @@ async fn request_subagent_model_response_with_retries(
                             runtime.step_api_timeout.as_millis()
                         ),
                         checkpoint_reason: "api_timeout",
+                        model_error_code: Some("llm_timeout".to_string()),
                     });
                 }
 
@@ -13247,6 +13548,7 @@ async fn run_subagent(
     token_budget: Option<u64>,
     turn_end_parking: Option<Arc<std::sync::atomic::AtomicBool>>,
     mut input_rx: mpsc::UnboundedReceiver<SubAgentInput>,
+    terminal_model_error_code: &mut Option<String>,
 ) -> Result<SubAgentResult> {
     let system_prompt =
         build_subagent_system_prompt_with_skills(&agent_type, &assignment, &runtime.context);
@@ -13477,11 +13779,10 @@ async fn run_subagent(
         );
         let request_active_tool_names = tool_surface.active_names.clone();
         let has_tools = !tools.is_empty();
-        // A child sends its stored messages and nothing else. Its To-do state
-        // reaches it the same way the parent's does: through the tool results
-        // its own `work_update` calls returned, which are already in
-        // `messages`. Nothing synthetic is appended per step.
+        // Apply the host's history rules on the outbound copy. The child
+        // retains the original messages for persistence and checkpointing.
         let mut request_messages = messages.clone();
+        project_subagent_history(&runtime.context, &mut request_messages);
         let request_route = runtime
             .client
             .effective_route_envelope(&runtime.model, chrono::Utc::now());
@@ -13589,7 +13890,7 @@ async fn run_subagent(
                         // route and resume from the continuation handle.
                         // Only a child with no steps fails plainly — there
                         // is nothing to preserve yet.
-                        let (reason, checkpoint_reason) = match failure {
+                        let (reason, checkpoint_reason, model_error_code) = match failure {
                             SubAgentApiRequestFailure::Fatal(err) => {
                                 // `steps` was already incremented for THIS
                                 // attempt, so steps == 1 means the very first
@@ -13603,12 +13904,14 @@ async fn run_subagent(
                                         "fatal provider error: {err}; checkpoint preserved for continuation"
                                     ),
                                     "fatal_provider_error",
+                                    crate::error_taxonomy::structured_llm_error_code(err),
                                 )
                             }
                             SubAgentApiRequestFailure::Interrupted {
                                 reason,
                                 checkpoint_reason,
-                            } => (reason, checkpoint_reason),
+                                model_error_code,
+                            } => (reason, checkpoint_reason, model_error_code),
                         };
                         let checkpoint = checkpoint_subagent_progress(
                             runtime,
@@ -13657,6 +13960,7 @@ async fn run_subagent(
                                 needs_input.question
                             ),
                         );
+                        *terminal_model_error_code = model_error_code;
                         return Ok(SubAgentResult {
                             name: agent_id.clone(),
                             agent_id: agent_id.clone(),
@@ -16374,7 +16678,14 @@ impl SubAgentToolRegistry {
         let allowed_tools =
             intersect_explicit_tool_scope(&effective_profile.tools, explicit_allowed_tools);
         surface_options.shell_policy = child_shell;
-        let context = runtime.context.clone().with_shell_policy(child_shell);
+        let mut context = runtime.context.clone().with_shell_policy(child_shell);
+        if runtime
+            .api_config
+            .as_deref()
+            .is_some_and(|config| config.runtime_thread_inference_unrelated)
+        {
+            context.runtime_thread_inference_unrelated = true;
+        }
         let mut child_runtime = runtime.clone();
         child_runtime.parent_agent_id = Some(owner_agent_id.clone());
         child_runtime.worker_profile = effective_profile.clone();

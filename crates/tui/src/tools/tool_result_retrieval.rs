@@ -28,6 +28,43 @@ const HARD_CONTEXT_LINES: usize = 5;
 /// Retrieve summaries or slices of a prior spilled tool result.
 pub struct RetrieveToolResultTool;
 
+/// Provenance and full bytes for a verified model-facing evidence read.
+pub struct ToolResultReadEvidence<'a> {
+    pub session_id: &'a str,
+    pub tool_name: Option<&'a str>,
+    pub bytes: &'a [u8],
+    legacy_call_id_digest: Option<&'a str>,
+}
+
+impl ToolResultReadEvidence<'_> {
+    pub fn has_legacy_tool_call(&self) -> bool {
+        self.legacy_call_id_digest.is_some()
+    }
+
+    pub fn matches_legacy_tool_call(&self, call_id: &str) -> bool {
+        self.legacy_call_id_digest.is_some_and(|digest| {
+            digest == crate::tools::truncate::tool_call_identity_digest(call_id)
+        })
+    }
+}
+
+/// An optional host boundary for model-facing retrieval. Local evidence
+/// storage and detail views do not use this policy.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolResultReadPolicy {
+    admit: fn(&ToolResultReadEvidence<'_>) -> Result<(), ToolError>,
+    render: fn(Value) -> Result<ToolResult, ToolError>,
+}
+
+impl ToolResultReadPolicy {
+    pub fn new(
+        admit: fn(&ToolResultReadEvidence<'_>) -> Result<(), ToolError>,
+        render: fn(Value) -> Result<ToolResult, ToolError>,
+    ) -> Self {
+        Self { admit, render }
+    }
+}
+
 #[async_trait]
 impl ToolSpec for RetrieveToolResultTool {
     // The schema uses MFJS-unsupported keywords (bounds / nested or root
@@ -159,41 +196,37 @@ impl ToolSpec for RetrieveToolResultTool {
             HARD_MAX_BYTES,
         );
         let resolved =
-            resolve_spillover_reference(reference, &context.state_namespace, legacy_call_id)?;
-        let legacy_ownership = if resolved.kind == ResolvedReferenceKind::LegacyGlobal {
-            Some(authorize_legacy_spillover(
-                &resolved.path,
-                &context.state_namespace,
-                legacy_call_id,
-            )?)
-        } else {
-            None
+            resolve_spillover_reference(reference, &context.state_namespace, legacy_call_id, true)?;
+        let (path, bytes, mut legacy_ownership) = match resolved {
+            ResolvedSpilloverReference::ActiveSession(path) => {
+                let bytes = fs::read(&path).map_err(|_| {
+                    ToolError::execution_failed("evidence is missing or no longer retained")
+                })?;
+                (path, bytes, None)
+            }
+            ResolvedSpilloverReference::LegacyGlobal {
+                path,
+                bytes,
+                ownership,
+            } => (path, bytes, Some(ownership)),
         };
-        let bytes = fs::read(&resolved.path).map_err(|_| {
-            ToolError::execution_failed("evidence is missing or no longer retained")
-        })?;
-        if let Some(ownership) = legacy_ownership {
-            validate_owned_spillover_content(&ownership, &bytes)?;
-        }
+        let resolved_legacy = legacy_ownership.is_some();
         // An exact classic call-id has its own writer namespace. Its origin
         // and digest were checked above; metadata under the modern normalized
         // handle can be unrelated (or unavailable with the failed writer).
         // Existing artifact/path reference metadata rules remain unchanged.
-        let evidence =
-            if resolved.kind == ResolvedReferenceKind::LegacyGlobal && legacy_call_id.is_some() {
-                None
-            } else {
-                validate_evidence_if_present(
-                    reference,
-                    &resolved.path,
-                    &bytes,
-                    &context.state_namespace,
-                    &input,
-                )?
-            };
-        if resolved.kind == ResolvedReferenceKind::ActiveSession
-            && let Some(call_id) = legacy_call_id
-        {
+        let evidence = if resolved_legacy && legacy_call_id.is_some() {
+            None
+        } else {
+            validate_evidence_if_present(
+                reference,
+                &path,
+                &bytes,
+                &context.state_namespace,
+                &input,
+            )?
+        };
+        if !resolved_legacy && let Some(call_id) = legacy_call_id {
             if let Some(metadata) = evidence.as_ref() {
                 if metadata.call_id != call_id {
                     return Err(ToolError::permission_denied(
@@ -203,13 +236,35 @@ impl ToolSpec for RetrieveToolResultTool {
             } else {
                 // Classic session artifacts have no adaptive evidence record.
                 // Their own sidecar must bind this copy, not a global alias.
-                let ownership = authorize_legacy_spillover(
-                    &resolved.path,
-                    &context.state_namespace,
-                    Some(call_id),
-                )?;
+                let ownership =
+                    authorize_legacy_spillover(&path, &context.state_namespace, Some(call_id))?;
                 validate_owned_spillover_content(&ownership, &bytes)?;
+                legacy_ownership = Some(ownership);
             }
+        }
+        let policy = context.tool_result_read_policy;
+        if let Some(policy) = policy {
+            // Classic session artifacts reached by an untyped path can have a
+            // compatibility sidecar. Expose its call binding only after
+            // verifying the sidecar's ownership and exact bytes as well.
+            if evidence.is_none() && legacy_ownership.is_none() {
+                legacy_ownership =
+                    authorize_legacy_spillover(&path, &context.state_namespace, None)
+                        .ok()
+                        .filter(|ownership| {
+                            validate_owned_spillover_content(ownership, &bytes).is_ok()
+                        });
+            }
+            (policy.admit)(&ToolResultReadEvidence {
+                session_id: &context.state_namespace,
+                tool_name: evidence
+                    .as_ref()
+                    .map(|metadata| metadata.tool_name.as_str()),
+                bytes: &bytes,
+                legacy_call_id_digest: legacy_ownership
+                    .as_ref()
+                    .and_then(|ownership| ownership.tool_call_id_digest.as_deref()),
+            })?;
         }
         if mode == "metadata" {
             return retrieved_result(
@@ -220,6 +275,7 @@ impl ToolSpec for RetrieveToolResultTool {
                     "evidence": evidence,
                 }),
                 legacy_call_id,
+                policy,
             );
         }
         if mode == "bytes" {
@@ -244,6 +300,7 @@ impl ToolSpec for RetrieveToolResultTool {
                     "data": base64::engine::general_purpose::STANDARD.encode(slice),
                 }),
                 legacy_call_id,
+                policy,
             );
         }
         let content = String::from_utf8(bytes).map_err(|_| {
@@ -266,7 +323,7 @@ impl ToolSpec for RetrieveToolResultTool {
             }
         };
 
-        retrieved_result(payload, legacy_call_id)
+        retrieved_result(payload, legacy_call_id, policy)
     }
 }
 
@@ -276,12 +333,16 @@ impl ToolSpec for RetrieveToolResultTool {
 fn retrieved_result(
     mut payload: Value,
     raw_call_id: Option<&str>,
+    policy: Option<ToolResultReadPolicy>,
 ) -> Result<ToolResult, ToolError> {
     if let Some(raw_call_id) = raw_call_id
         && let Some(object) = payload.as_object_mut()
     {
         object.insert("ref".into(), Value::String(raw_call_id.to_owned()));
         object.insert("ref_kind".into(), Value::String("tool_call_id".into()));
+    }
+    if let Some(policy) = policy {
+        return (policy.render)(payload);
     }
     ToolResult::json(&payload)
         .map_err(|err| ToolError::execution_failed(format!("failed to serialize result: {err}")))
@@ -351,16 +412,51 @@ fn validate_evidence_if_present(
     Ok(Some(metadata))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedReferenceKind {
-    ActiveSession,
-    LegacyGlobal,
+/// Read a complete text receipt for a host's primary-request projection.
+/// Only the exact call's bounded, verified session artifact is eligible.
+pub fn read_session_tool_receipt(
+    session_id: &str,
+    call_id: &str,
+    tool_name: &str,
+) -> Option<String> {
+    use std::io::Read;
+
+    let reference = crate::artifacts::artifact_id_for_tool_call(call_id);
+    let ResolvedSpilloverReference::ActiveSession(path) =
+        resolve_spillover_reference(&reference, session_id, Some(call_id), false).ok()?
+    else {
+        return None;
+    };
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .ok()?
+        .take((HARD_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > HARD_MAX_BYTES {
+        return None;
+    }
+    match validate_evidence_if_present(&reference, &path, &bytes, session_id, &Value::Null).ok()? {
+        Some(metadata) => {
+            if metadata.call_id != call_id || !metadata.tool_name.eq_ignore_ascii_case(tool_name) {
+                return None;
+            }
+        }
+        None => {
+            let ownership = authorize_legacy_spillover(&path, session_id, Some(call_id)).ok()?;
+            validate_owned_spillover_content(&ownership, &bytes).ok()?;
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedSpilloverReference {
-    path: PathBuf,
-    kind: ResolvedReferenceKind,
+enum ResolvedSpilloverReference {
+    ActiveSession(PathBuf),
+    LegacyGlobal {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        ownership: crate::tools::truncate::LegacySpilloverOwnership,
+    },
 }
 
 fn authorize_legacy_spillover(
@@ -391,7 +487,7 @@ fn authorize_legacy_spillover(
             ));
         }
     };
-    if ownership.origin_session != session_id {
+    if !ownership.belongs_to(session_id) {
         return Err(ToolError::permission_denied(
             "legacy evidence belongs to another session",
         ));
@@ -411,14 +507,28 @@ fn validate_owned_spillover_content(
     ownership: &crate::tools::truncate::LegacySpilloverOwnership,
     bytes: &[u8],
 ) -> Result<(), ToolError> {
-    if ownership.size_bytes != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-        || ownership.digest != crate::hashing::sha256_hex(bytes)
-    {
+    if !ownership.matches_payload(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        &crate::hashing::sha256_hex(bytes),
+    ) {
         return Err(ToolError::execution_failed(
             "legacy evidence content is corrupt",
         ));
     }
     Ok(())
+}
+
+/// Read a file already resolved inside an allowed legacy output directory.
+pub(crate) fn read_verified_legacy_spillover(
+    path: &std::path::Path,
+    session_id: &str,
+    call_id: Option<&str>,
+) -> Result<(Vec<u8>, crate::tools::truncate::LegacySpilloverOwnership), ToolError> {
+    let ownership = authorize_legacy_spillover(path, session_id, call_id)?;
+    let bytes = fs::read(path)
+        .map_err(|_| ToolError::execution_failed("evidence is missing or no longer retained"))?;
+    validate_owned_spillover_content(&ownership, &bytes)?;
+    Ok((bytes, ownership))
 }
 
 /// Resolve a tool-result ref without weakening its ownership boundary.
@@ -430,34 +540,36 @@ fn resolve_spillover_reference(
     reference: &str,
     session_id: &str,
     legacy_call_id: Option<&str>,
+    allow_legacy: bool,
 ) -> Result<ResolvedSpilloverReference, ToolError> {
-    let root = crate::tools::truncate::spillover_root()
-        .ok_or_else(|| ToolError::execution_failed("retained evidence storage is unavailable"))?;
-    let root_canonical = root.canonicalize().ok();
-
-    // Resolve the session's `artifacts/` directory.
-    // `session_artifact_absolute_path(sid, p)` returns
-    // `~/.codewhale/sessions/<sid>/<p>` — so passing the literal
-    // `ARTIFACTS_DIR_NAME` ("artifacts") gets us the real artifacts
-    // root. An earlier draft passed `Path::new(".")` and took
-    // `.parent()`, which landed one directory too high (`<sid>` instead
-    // of `<sid>/artifacts`) and silently broke every bare `art_<id>`
-    // ref — only the legacy-spillover fallback survived. The test
-    // `resolves_art_prefix_to_legacy_spillover_id` masked it because
-    // it ONLY wrote a legacy spillover file. The new test
-    // `resolves_art_prefix_via_session_artifacts` exercises the real
-    // path.
-    let session_artifacts_root = if !session_id.is_empty() {
-        crate::artifacts::session_artifact_absolute_path(
-            session_id,
-            std::path::Path::new(crate::artifacts::ARTIFACTS_DIR_NAME),
-        )
-    } else {
-        None
+    use crate::tools::truncate::{
+        legacy_spillover_file_name, legacy_spillover_sha_file_name, legacy_spillover_storage_roots,
     };
-    let session_artifacts_root_canonical = session_artifacts_root
-        .as_ref()
-        .and_then(|p| p.canonicalize().ok());
+
+    let legacy_roots = if allow_legacy {
+        legacy_spillover_storage_roots()
+    } else {
+        Vec::new()
+    };
+    if allow_legacy && legacy_roots.is_empty() {
+        return Err(ToolError::execution_failed(
+            "retained evidence storage is unavailable",
+        ));
+    }
+    let legacy_roots_canonical: Vec<_> = legacy_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .filter(|root| root.is_dir())
+        .collect();
+
+    let session_artifacts_roots = crate::artifacts::session_artifact_read_paths(
+        session_id,
+        std::path::Path::new(crate::artifacts::ARTIFACTS_DIR_NAME),
+    );
+    let session_artifacts_roots_canonical: Vec<_> = session_artifacts_roots
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
 
     let trimmed = reference.trim();
     let stripped = trimmed
@@ -466,47 +578,55 @@ fn resolve_spillover_reference(
         .trim();
 
     let mut tried = 0_usize;
-    let try_path = |candidate: PathBuf, tried: &mut usize| -> Option<ResolvedSpilloverReference> {
-        *tried = (*tried).saturating_add(1);
+    let mut first_legacy_rejection = None;
+    let mut try_path =
+        |candidate: PathBuf, tried: &mut usize| -> Option<ResolvedSpilloverReference> {
+            *tried = (*tried).saturating_add(1);
 
-        // Reject symlinks at the leaf BEFORE canonicalizing so an
-        // attacker who can write under `<sid>/artifacts/` cannot
-        // plant a symlink to `/etc/passwd` and read it back through
-        // `retrieve_tool_result`. canonicalize() would happily
-        // follow such a link and then pass the `starts_with(root)`
-        // check because of the resolved-then-compare order. Both session and
-        // compatibility roots reject leaf symlinks. Legacy
-        // compatibility files also need a separate ownership sidecar below.
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            && meta.file_type().is_symlink()
-        {
-            return None;
-        }
+            // Reject symlinks at the leaf BEFORE canonicalizing so an
+            // attacker who can write under `<sid>/artifacts/` cannot
+            // plant a symlink to `/etc/passwd` and read it back through
+            // `retrieve_tool_result`. canonicalize() would happily
+            // follow such a link and then pass the `starts_with(root)`
+            // check because of the resolved-then-compare order. Both session and
+            // compatibility roots reject leaf symlinks. Legacy
+            // compatibility files also need a separate ownership sidecar below.
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                return None;
+            }
 
-        let canonical = candidate.canonicalize().ok()?;
-        if !canonical.is_file() {
-            return None;
-        }
-        let inside_legacy = root_canonical
-            .as_ref()
-            .is_some_and(|root| canonical.starts_with(root));
-        let inside_session = session_artifacts_root_canonical
-            .as_ref()
-            .is_some_and(|root| canonical.starts_with(root));
-        if inside_session {
-            Some(ResolvedSpilloverReference {
-                path: canonical,
-                kind: ResolvedReferenceKind::ActiveSession,
-            })
-        } else if inside_legacy {
-            Some(ResolvedSpilloverReference {
-                path: canonical,
-                kind: ResolvedReferenceKind::LegacyGlobal,
-            })
-        } else {
-            None
-        }
-    };
+            let canonical = candidate.canonicalize().ok()?;
+            if !canonical.is_file() {
+                return None;
+            }
+            let inside_legacy = legacy_roots_canonical
+                .iter()
+                .any(|root| canonical.starts_with(root));
+            let inside_session = session_artifacts_roots_canonical
+                .iter()
+                .any(|root| canonical.starts_with(root));
+            if inside_session {
+                Some(ResolvedSpilloverReference::ActiveSession(canonical))
+            } else if inside_legacy {
+                match read_verified_legacy_spillover(&canonical, session_id, legacy_call_id) {
+                    Ok((bytes, ownership)) => Some(ResolvedSpilloverReference::LegacyGlobal {
+                        path: canonical,
+                        bytes,
+                        ownership,
+                    }),
+                    Err(error) => {
+                        // A stale or foreign file in one root cannot shadow a
+                        // verified reference in the other storage layout.
+                        first_legacy_rejection.get_or_insert(error);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
 
     // Form 1/3: absolute path. Validate it lives under one of the allowed roots.
     let raw_path = PathBuf::from(stripped);
@@ -514,9 +634,9 @@ fn resolve_spillover_reference(
         if let Some(found) = try_path(raw_path, &mut tried) {
             return Ok(found);
         }
-        return Err(ToolError::permission_denied(
-            "evidence path is not owned by the active session",
-        ));
+        return Err(first_legacy_rejection.unwrap_or_else(|| {
+            ToolError::permission_denied("evidence path is not owned by the active session")
+        }));
     }
 
     // Session artifact paths take priority over legacy-global lookups.
@@ -524,25 +644,29 @@ fn resolve_spillover_reference(
         || stripped.contains('/')
         || (std::path::MAIN_SEPARATOR != '/' && stripped.contains(std::path::MAIN_SEPARATOR));
     if looks_like_path {
-        if let Some(sa_root) = session_artifacts_root.as_ref() {
-            let rel = stripped.strip_prefix("artifacts/").unwrap_or(stripped);
+        let rel = stripped.strip_prefix("artifacts/").unwrap_or(stripped);
+        for sa_root in &session_artifacts_roots {
             if let Some(found) = try_path(sa_root.join(rel), &mut tried) {
                 return Ok(found);
             }
         }
-        if let Some(found) = try_path(root.join(stripped), &mut tried) {
-            return Ok(found);
+        for root in &legacy_roots {
+            if let Some(found) = try_path(root.join(stripped), &mut tried) {
+                return Ok(found);
+            }
         }
-        return Err(not_found(reference, tried, legacy_call_id));
+        return Err(
+            first_legacy_rejection.unwrap_or_else(|| not_found(reference, tried, legacy_call_id))
+        );
     }
 
-    if let Some(sa_root) = session_artifacts_root.as_ref() {
-        let file_name = if stripped.starts_with("art_") {
-            format!("{stripped}.txt")
-        } else {
-            format!("art_{stripped}.txt")
-        };
-        if let Some(found) = try_path(sa_root.join(file_name), &mut tried) {
+    let file_name = if stripped.starts_with("art_") {
+        format!("{stripped}.txt")
+    } else {
+        format!("art_{stripped}.txt")
+    };
+    for sa_root in &session_artifacts_roots {
+        if let Some(found) = try_path(sa_root.join(&file_name), &mut tried) {
             return Ok(found);
         }
     }
@@ -551,12 +675,16 @@ fn resolve_spillover_reference(
         // Classic spillover drops unsupported characters; the session writer
         // replaces them. Resolve the exact original id through that writer,
         // never through modern aliases or the default artifact grammar.
-        if let Some(path) = crate::tools::truncate::spillover_path(raw_call_id)
-            && let Some(found) = try_path(path, &mut tried)
-        {
-            return Ok(found);
+        if let Some(name) = legacy_spillover_file_name(raw_call_id) {
+            for root in &legacy_roots {
+                if let Some(found) = try_path(root.join(&name), &mut tried) {
+                    return Ok(found);
+                }
+            }
         }
-        return Err(not_found(reference, tried, legacy_call_id));
+        return Err(
+            first_legacy_rejection.unwrap_or_else(|| not_found(reference, tried, legacy_call_id))
+        );
     }
 
     // `sha:<hex>` or bare 64-hex resolves only as legacy-global evidence and
@@ -566,28 +694,23 @@ fn resolve_spillover_reference(
         .or_else(|| stripped.strip_prefix("sha_"))
         .unwrap_or(stripped)
         .trim();
-    if crate::tools::truncate::is_valid_sha256(&sha_candidate.to_ascii_lowercase())
-        && let Some(p) = crate::tools::truncate::sha_spillover_path(sha_candidate)
-        && let Some(found) = try_path(p, &mut tried)
-    {
-        return Ok(found);
+    let names = [
+        legacy_spillover_sha_file_name(sha_candidate),
+        // An `art_<id>` may name a historical `<id>.txt` file.
+        stripped
+            .strip_prefix("art_")
+            .and_then(legacy_spillover_file_name),
+        legacy_spillover_file_name(stripped),
+    ];
+    for name in names.into_iter().flatten() {
+        for root in &legacy_roots {
+            if let Some(found) = try_path(root.join(&name), &mut tried) {
+                return Ok(found);
+            }
+        }
     }
 
-    // Compatibility lookup: `art_<id>` may name the historical `<id>.txt`.
-    if let Some(stripped_art) = stripped.strip_prefix("art_")
-        && let Some(p) = crate::tools::truncate::spillover_path(stripped_art)
-        && let Some(found) = try_path(p, &mut tried)
-    {
-        return Ok(found);
-    }
-
-    if let Some(path) = crate::tools::truncate::spillover_path(stripped)
-        && let Some(found) = try_path(path, &mut tried)
-    {
-        return Ok(found);
-    }
-
-    Err(not_found(reference, tried, legacy_call_id))
+    Err(first_legacy_rejection.unwrap_or_else(|| not_found(reference, tried, legacy_call_id)))
 }
 
 /// Missing evidence is distinct without revealing storage roots or generated
@@ -1018,6 +1141,132 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn forkguard_request_projection_reads_only_the_exact_session_tool_receipt() {
+        let _lock = test_lock();
+        let tmp = tempdir().unwrap();
+        let _root = set_spillover_root(tmp.path().join("tool_outputs"));
+        let _restore = scopeguard_for_test(crate::artifacts::set_test_artifact_sessions_root(
+            Some(tmp.path().join("sessions")),
+        ));
+        let session = "projected-receipt-fixture";
+        let call_id = "current-call";
+        let handle = crate::artifacts::artifact_id_for_tool_call(call_id);
+        publish_test_evidence_for_call(session, &handle, call_id, b"fixture receipt", false);
+        assert_eq!(
+            read_session_tool_receipt(session, call_id, "exec_shell").as_deref(),
+            Some("fixture receipt")
+        );
+        assert!(read_session_tool_receipt(session, call_id, "read_file").is_none());
+    }
+
+    #[test]
+    fn forkguard_host_evidence_admission_covers_all_projections_without_adding_tools() {
+        let _lock = test_lock();
+        let tmp = tempdir().unwrap();
+        let _root = set_spillover_root(tmp.path().join("tool_outputs"));
+        let _restore = scopeguard_for_test(crate::artifacts::set_test_artifact_sessions_root(
+            Some(tmp.path().join("sessions")),
+        ));
+        let session = "model-evidence-policy-fixture";
+        let mut context = context();
+        context.state_namespace = session.to_owned();
+        let policy = ToolResultReadPolicy::new(
+            |source| {
+                assert_eq!(source.session_id, "model-evidence-policy-fixture");
+                assert!(source.tool_name == Some("exec_shell") || source.has_legacy_tool_call());
+                if source.bytes.starts_with(b"Pending approval")
+                    || source.matches_legacy_tool_call("call_pending_legacy")
+                {
+                    return Err(ToolError::permission_denied(
+                        "evidence needs a fresh review",
+                    ));
+                }
+                Ok(())
+            },
+            |mut payload| {
+                payload["fixture_approved"] = json!(true);
+                ToolResult::json(&payload)
+                    .map_err(|error| ToolError::execution_failed(error.to_string()))
+            },
+        );
+        let default_context = context.clone();
+        context.tool_result_read_policy = Some(policy);
+        let disabled = crate::tools::ToolRegistryBuilder::new().build(context.clone());
+        assert!(disabled.get("retrieve_tool_result").is_none());
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_tool_result_retrieval_tool()
+            .build(context.clone());
+        let reader = registry.get("retrieve_tool_result").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        publish_test_evidence(
+            session,
+            "art_call_pending",
+            b"Pending approval for the draft",
+            false,
+        );
+        publish_test_evidence(
+            session,
+            "art_call_approved",
+            b"Approved inventory worksheet",
+            false,
+        );
+        let classic_pending =
+            write_owned_legacy("call_pending_legacy", "Several inventory rows", session);
+        write_owned_legacy(
+            "call_approved_legacy",
+            "Approved worksheet revision",
+            session,
+        );
+
+        for (reference, ref_kind) in [
+            ("art_call_pending", "artifact"),
+            ("call_pending_legacy", "tool_call_id"),
+            (classic_pending.to_str().unwrap(), "artifact"),
+        ] {
+            for mode in [
+                "metadata", "summary", "head", "tail", "lines", "query", "bytes",
+            ] {
+                let result = runtime.block_on(reader.execute(
+                    json!({"ref":reference,"ref_kind":ref_kind,"mode":mode,
+                           "lines":"1","query":"inventory","length":12}),
+                    &context,
+                ));
+                assert!(matches!(result, Err(ToolError::PermissionDenied { .. })));
+            }
+        }
+        for (reference, ref_kind) in [
+            ("art_call_approved", "artifact"),
+            ("call_approved_legacy", "tool_call_id"),
+        ] {
+            let result = runtime
+                .block_on(reader.execute(
+                    json!({"ref":reference,"ref_kind":ref_kind,"mode":"head"}),
+                    &context,
+                ))
+                .unwrap();
+            let projected: Value = serde_json::from_str(&result.content).unwrap();
+            assert!(projected["excerpt"].as_str().unwrap().contains("Approved"));
+            assert_eq!(projected["fixture_approved"], true);
+        }
+        let ordinary = runtime
+            .block_on(reader.execute(
+                json!({"ref":"art_call_approved","mode":"head"}),
+                &default_context,
+            ))
+            .unwrap();
+        let ordinary: Value = serde_json::from_str(&ordinary.content).unwrap();
+        assert_eq!(ordinary["excerpt"], "1: Approved inventory worksheet");
+        assert!(ordinary.get("fixture_approved").is_none());
+        assert_eq!(
+            fs::read_to_string(classic_pending).unwrap(),
+            "Several inventory rows"
+        );
     }
 
     fn write_owned_sha(content: &str, session_id: &str) -> (String, PathBuf) {
@@ -1587,6 +1836,50 @@ mod tests {
             .to_string();
         assert!(error.contains("content is corrupt"), "{error}");
         assert!(!error.contains("another session"), "{error}");
+    }
+
+    #[test]
+    fn forkguard_legacy_tool_result_reads_both_verified_storage_roots() {
+        use crate::test_support::{EnvVarGuard, lock_test_env};
+        use crate::tools::truncate::{
+            legacy_spillover_sha_file_name, legacy_spillover_storage_roots,
+            publish_spillover_ownership_for_call,
+        };
+
+        let _env = lock_test_env();
+        let _spillover = test_lock();
+        let temp = tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", temp.path());
+        let _profile = EnvVarGuard::set("USERPROFILE", temp.path());
+        let roots = legacy_spillover_storage_roots();
+        assert_eq!(roots.len(), 2);
+        for root in &roots {
+            fs::create_dir_all(root).unwrap();
+        }
+        let owner = "work-two-layouts";
+        let call = "call-retained";
+        let body = b"synthetic retained output from the older layout";
+        let historic = roots[1].join("call-retained.txt");
+        fs::write(&historic, body).unwrap();
+        publish_spillover_ownership_for_call(&historic, owner, call, body).unwrap();
+        let primary = roots[0].join("call-retained.txt");
+        fs::write(&primary, b"an incomplete newer copy").unwrap();
+        publish_spillover_ownership_for_call(&primary, owner, call, body).unwrap();
+
+        let sha = crate::hashing::sha256_hex(body);
+        let historical_sha = roots[1].join(legacy_spillover_sha_file_name(&sha).unwrap());
+        fs::write(&historical_sha, body).unwrap();
+        publish_spillover_ownership_for_call(&historical_sha, owner, call, body).unwrap();
+
+        for reference in [
+            json!({"ref": call, "ref_kind":"tool_call_id", "mode":"tail"}),
+            json!({"ref": historic, "mode":"tail"}),
+            json!({"ref": format!("sha:{sha}"), "mode":"tail"}),
+        ] {
+            let result = execute_tool_in_session(reference, owner).unwrap();
+            assert!(result.content.contains(std::str::from_utf8(body).unwrap()));
+        }
+        assert!(read_session_tool_receipt(owner, call, "fixture").is_none());
     }
 
     #[test]

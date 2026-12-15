@@ -35,6 +35,140 @@ async fn test_read_file_tool() {
     );
 }
 
+#[tokio::test]
+async fn forkguard_projected_archive_read_pages_durable_subagent_messages() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::models::{ContentBlock, Message, Role};
+    use crate::tools::subagent::{
+        load_subagent_transcript_artifact, write_subagent_transcript_artifact_for_test,
+    };
+
+    let root = tempdir().expect("temporary archive root");
+    let state_root = root.path().to_path_buf();
+    let mut context = ToolContext::new(state_root.clone()).with_state_namespace("host-session");
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|messages| {
+            if messages
+                .first()
+                .is_some_and(|message| message.role == Role::Assistant)
+                && let Some(ContentBlock::ToolResult { content, .. }) = messages
+                    .get_mut(1)
+                    .and_then(|message| message.content.first_mut())
+            {
+                *content = "Projected worksheet notes".into();
+            }
+        })
+        .with_receipt_version(7)
+        .with_protected_subagent_transcripts(state_root.clone(), context.state_namespace.clone()),
+    );
+    let messages: Vec<Message> = serde_json::from_value(json!([
+        {"role":"assistant","content":[{"type":"tool_use","id":"worksheet","name":"read","input":{"path":"worksheet.txt"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"worksheet","content":"Original worksheet notes"}]},
+        {"role":"assistant","content":[{"type":"text","text":"x".repeat(60 * 1024)}]},
+        {"role":"assistant","content":[{"type":"text","text":"Final inventory count"}]},
+    ])).expect("transcript messages");
+    let agent_id = "agent_inventory";
+    let archive = write_subagent_transcript_artifact_for_test(&state_root, agent_id, &messages)
+        .expect("persist host transcript");
+    let relative = archive
+        .strip_prefix(state_root.canonicalize().unwrap())
+        .unwrap();
+    let read = |offset| {
+        ReadFileTool::execute_contract_read(
+            json!({"path": relative, "offset": offset, "limit": 1}),
+            &context,
+        )
+    };
+
+    let page = read(3).await.unwrap().into_result();
+    assert!(
+        page.content
+            .starts_with(r#"{"modelHistoryProjection":7,"kind":"message""#)
+    );
+    assert!(page.content.contains("Projected worksheet notes"));
+    assert!(page.content.contains("offset=4"));
+    assert!(
+        read(0)
+            .await
+            .unwrap()
+            .into_result()
+            .content
+            .contains("subagent_transcript_header")
+    );
+    let oversized_record = read(4).await.unwrap().into_result();
+    assert!(
+        oversized_record
+            .content
+            .contains("subagent_transcript_omission")
+    );
+    assert!(oversized_record.content.contains("offset=5"));
+    assert!(
+        read(5)
+            .await
+            .unwrap()
+            .into_result()
+            .content
+            .contains("Final inventory count")
+    );
+    assert_eq!(
+        load_subagent_transcript_artifact(&state_root, agent_id).unwrap(),
+        messages
+    );
+    let bound_root = tempdir().unwrap();
+    let mut bound =
+        ToolContext::new(bound_root.path()).with_state_namespace(context.state_namespace.clone());
+    bound.model_history_projection = context.model_history_projection.clone();
+    let bound_page = ReadFileTool::execute_contract_read(
+        json!({"path": relative, "offset": 3, "limit": 1}),
+        &bound,
+    )
+    .await
+    .unwrap()
+    .into_result();
+    assert_eq!(bound_page.content, page.content);
+
+    fs::write(state_root.join("worksheet.txt"), "Plain worksheet").unwrap();
+    let ordinary = ReadFileTool::execute_contract_read(json!({"path":"worksheet.txt"}), &context)
+        .await
+        .unwrap()
+        .into_result();
+    assert_eq!(ordinary.content, "Plain worksheet");
+}
+
+#[tokio::test]
+async fn forkguard_delegated_read_stays_in_its_workspace() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::tools::subagent::write_subagent_transcript_artifact_for_test;
+
+    let archive_root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    fs::write(workspace.path().join("worksheet.txt"), "Worker worksheet").unwrap();
+    let archive =
+        write_subagent_transcript_artifact_for_test(archive_root.path(), "agent_inventory", &[])
+            .unwrap();
+    let mut child = ToolContext::new(workspace.path())
+        .with_trust_mode(false)
+        .with_state_namespace("host-session")
+        .with_owner_agent("agent_worker", "inventory worker");
+    child.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+            archive_root.path().to_path_buf(),
+            "host-session".into(),
+        ),
+    );
+
+    let result = ReadFileTool::execute_contract_read(json!({"path":"worksheet.txt"}), &child)
+        .await
+        .unwrap()
+        .into_result();
+    assert_eq!(result.content, "Worker worksheet");
+    assert!(
+        ReadFileTool::execute_contract_read(json!({"path":archive}), &child)
+            .await
+            .is_err()
+    );
+}
+
 // This test deliberately serializes process-global environment changes
 // while awaiting the tool path.
 #[allow(clippy::await_holding_lock)]

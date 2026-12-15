@@ -8785,6 +8785,7 @@ impl RuntimeThreadManager {
                 })?
             };
             let engine_cfg = EngineConfig {
+                host: Default::default(),
                 model: route_model.clone(),
                 active_route_limits: route_limits,
                 workspace: thread.workspace.clone(),

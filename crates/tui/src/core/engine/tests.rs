@@ -6,6 +6,9 @@ mod host_http_policy_tests;
 #[path = "operation_tests.rs"]
 mod operation_tests;
 
+#[path = "request_context_tests.rs"]
+mod request_context_tests;
+
 #[path = "output_recovery_tests.rs"]
 mod output_recovery_tests;
 
@@ -5997,6 +6000,158 @@ fn permissive_turn_policy() -> ToolSurfacePolicy {
         None,
         crate::tui::approval::ApprovalMode::Suggest,
     )
+}
+
+#[tokio::test]
+async fn forkguard_tool_scope_unknown_calls_suggest_only_the_narrowed_catalog() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    const AVAILABLE: &str = "read";
+    const HIDDEN: &str = "write";
+    for requested in ["raed", "mcp_exampel", "tool_search"] {
+        let workspace = tempdir().unwrap();
+        let mock = Arc::new(MockLlmClient::new(vec![
+            canned::tool_call_turn("wrong-name", requested, "{}"),
+            canned::simple_text_turn("I will use the available exact name."),
+        ]));
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            mock,
+        );
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(crate::tools::ToolContext::new(
+                workspace.path().to_path_buf(),
+            ));
+        let catalog = registry.to_api_tools();
+        let policy = ToolSurfacePolicy::new(
+            registry,
+            Some(catalog),
+            AppMode::Agent,
+            &HashSet::new(),
+            &[],
+            false,
+            crate::config::ToolSchemaPolicy::Auto,
+            Some(vec![AVAILABLE.into()]),
+            None,
+            None,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        assert!(!policy.passes_allow_list(requested));
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(4), policy, None, None)
+            .await;
+        assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+        let mut events = handle.rx_event.write().await;
+        let error = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                Event::ToolCallComplete { name, result, .. } if name == requested => {
+                    Some(result.unwrap_err())
+                }
+                _ => None,
+            })
+            .expect("the original wrong name must fail, never execute a suggested replacement");
+        assert!(
+            matches!(error, crate::tools::spec::ToolError::NotAvailable { .. }),
+            "{error:?}"
+        );
+        let feedback = super::dispatch::format_tool_error(&error, requested);
+        assert!(feedback.contains(&format!("\"{AVAILABLE}\"")), "{feedback}");
+        assert!(
+            !feedback.contains(HIDDEN),
+            "hidden tools must not leak in suggestions"
+        );
+        assert!(!feedback.contains("request permission"));
+        assert!(!feedback.contains("Adjust approval"));
+        assert!(feedback.contains("tool_not_available"));
+        assert!(!feedback.contains(&format!("input schema for '{requested}'")));
+    }
+}
+
+#[tokio::test]
+async fn forkguard_tool_scope_unparsed_markers_retry_without_executing_or_persisting_them() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    const MALFORMED: &str = "I will query now. <｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">{}</｜DSML｜invoke></｜DSML｜tool_calls>";
+    for repeated in [false, true] {
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("receipt.txt"), "fresh receipt").unwrap();
+        let mut responses = vec![canned::simple_text_turn(MALFORMED)];
+        if repeated {
+            responses.extend([
+                canned::simple_text_turn(MALFORMED),
+                canned::simple_text_turn(MALFORMED),
+            ]);
+        } else {
+            responses.push(canned::tool_call_turn(
+                "valid-read",
+                "read",
+                r#"{"path":"receipt.txt"}"#,
+            ));
+            responses.push(canned::simple_text_turn("The current receipt was read."));
+        }
+        let mock = Arc::new(MockLlmClient::new(responses));
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            mock.clone(),
+        );
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(crate::tools::ToolContext::new(
+                workspace.path().to_path_buf(),
+            ));
+        let catalog = registry.to_api_tools();
+        let policy = ToolSurfacePolicy::new(
+            registry,
+            Some(catalog),
+            AppMode::Agent,
+            &HashSet::new(),
+            &[],
+            false,
+            crate::config::ToolSchemaPolicy::Auto,
+            Some(vec!["read".into()]),
+            None,
+            None,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(6), policy, None, None)
+            .await;
+        assert_eq!(
+            mock.call_count(),
+            3,
+            "format recovery must be bounded and must not finalize a promise"
+        );
+        let history = serde_json::to_string(&engine.session.messages.to_vec()).unwrap();
+        assert!(!history.contains("I will query now"));
+        assert!(!history.contains("previous response contained text tool markers"));
+        let requests = mock.captured_requests();
+        assert!(
+            serde_json::to_string(&requests[1])
+                .unwrap()
+                .contains("previous response contained text tool markers")
+        );
+        let mut events = handle.rx_event.write().await;
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let starts = events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCallStarted { .. }))
+            .count();
+        if repeated {
+            assert_eq!(status, TurnOutcomeStatus::Failed);
+            assert!(error.unwrap().contains("no call was executed"));
+            assert_eq!(starts, 0);
+        } else {
+            assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+            assert_eq!(starts, 1, "only the native exact-name call may execute");
+            assert!(history.contains("fresh receipt"));
+            assert!(
+                !serde_json::to_string(&requests[2])
+                    .unwrap()
+                    .contains("previous response contained text tool markers")
+            );
+        }
+    }
 }
 
 #[test]
@@ -24415,6 +24570,71 @@ fn session_artifact_files(home: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn forkguard_subagent_evidence_retrieval_inherits_engine_policy() {
+    use crate::tools::spec::ToolSpec;
+    use crate::tools::tool_result_retrieval::{RetrieveToolResultTool, ToolResultReadPolicy};
+
+    with_artifact_home(|home| {
+        let config = EngineConfig {
+            workspace: home.to_path_buf(),
+            host: crate::core::engine::EngineHostOptions {
+                tool_result_read_policy: Some(ToolResultReadPolicy::new(
+                    |source| {
+                        assert_eq!(source.bytes, b"Reviewed inventory");
+                        Ok(())
+                    },
+                    |mut payload| {
+                        payload["fixture_reviewed"] = json!(true);
+                        ToolResult::json(&payload)
+                            .map_err(|error| ToolError::execution_failed(error.to_string()))
+                    },
+                )),
+                ..Default::default()
+            },
+            ..EngineConfig::default()
+        };
+        let route = Config {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("http://127.0.0.1:1/v1".to_string()),
+            api_key: Some("local-test-key".to_string()),
+            ..Config::default()
+        };
+        let (engine, _handle) = Engine::new(config, &route);
+        let parent_context = engine.build_tool_context(AppMode::Agent, false);
+        let child_runtime = engine
+            .off_turn_subagent_runtime()
+            .expect("session route")
+            .child_runtime();
+        assert_eq!(
+            child_runtime.context.state_namespace,
+            parent_context.state_namespace
+        );
+        crate::artifacts::write_session_artifact(
+            &parent_context.state_namespace,
+            "art_inventory",
+            "Reviewed inventory",
+        )
+        .expect("persist ordinary inventory evidence");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for context in [&parent_context, &child_runtime.context] {
+            let result = runtime
+                .block_on(
+                    RetrieveToolResultTool
+                        .execute(json!({"ref": "art_inventory", "mode": "head"}), context),
+                )
+                .expect("read approved evidence");
+            let projected: Value = serde_json::from_str(&result.content).expect("read response");
+            assert_eq!(projected["excerpt"], "1: Reviewed inventory");
+            assert_eq!(projected["fixture_reviewed"], true);
+        }
+    });
+}
+
+#[test]
 fn under_budget_results_pass_through_whole_for_every_tool() {
     let _workshop = crate::tools::large_output_router::active_workshop_test_guard();
     // #6508: one budget, sized by the route, decides what the model sees.
@@ -39320,4 +39540,26 @@ fn the_downgrade_diagnostic_fires_only_for_disabled_membership_k3() {
             );
         }
     }
+}
+
+#[test]
+fn forkguard_engine_tool_context_propagates_inference_unrelated() {
+    let default_cfg = Config::default();
+    let (default_engine, _handle) = Engine::new(EngineConfig::default(), &default_cfg);
+    let default_ctx = default_engine.build_tool_context(AppMode::Agent, false);
+    assert!(
+        !default_ctx.runtime_thread_inference_unrelated,
+        "ordinary engines must keep runtime_thread_inference_unrelated false"
+    );
+
+    let unrelated_cfg = Config {
+        runtime_thread_inference_unrelated: true,
+        ..Config::default()
+    };
+    let (unrelated_engine, _handle) = Engine::new(EngineConfig::default(), &unrelated_cfg);
+    let unrelated_ctx = unrelated_engine.build_tool_context(AppMode::Agent, false);
+    assert!(
+        unrelated_ctx.runtime_thread_inference_unrelated,
+        "unrelated background engines must propagate runtime_thread_inference_unrelated to ToolContext"
+    );
 }

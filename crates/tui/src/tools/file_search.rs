@@ -14,8 +14,8 @@ use crate::tools::search::matches_glob;
 
 use super::file::{PATH_ALIASES, SEARCH_NAME_ALIASES, SEARCH_NAME_PARAMS, apply_param_aliases};
 use super::spec::{
-    ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
-    optional_str, optional_u64, required_str,
+    ApprovalRequirement, HostPathPolicy, ToolCapability, ToolContext, ToolError, ToolResult,
+    ToolSpec, can_discover_path, optional_str, optional_u64, required_str,
 };
 
 const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -102,19 +102,10 @@ impl ToolSpec for FileSearchTool {
 
         let limit = optional_u64(&input, "limit", FILE_SEARCH_DEFAULT_LIMIT)?
             .clamp(1, FILE_SEARCH_MAX_LIMIT) as usize;
-        // S1: enumerating names inside a denied tree is a read of that tree —
-        // Seatbelt's `deny file-read*` blocks readdir of denied dirs, so a
-        // denied search root is refused rather than walked. The raw spelling is
-        // checked before `resolve_path` (F2) so the refusal names the caller's
-        // path, never a symlink target it might resolve to.
-        let base_path = match optional_str(&input, "path")? {
-            Some(path) if !path.trim().is_empty() => {
-                super::file::enforce_read_denylist(Path::new(path), "file_search")?;
-                context.resolve_path(path)?
-            }
-            _ => context.workspace.clone(),
-        };
-        super::file::enforce_read_denylist(&base_path, "file_search")?;
+        let requested = optional_str(&input, "path")?
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or(".");
+        let base_path = super::file::resolve_read_path(context, requested, "file_search")?;
 
         let extensions = parse_extensions(&input);
         let exclude_patterns = parse_exclude_patterns(&input);
@@ -127,6 +118,7 @@ impl ToolSpec for FileSearchTool {
             context.cancel_token.clone(),
             FILE_SEARCH_TIMEOUT,
             context.follow_symlinks,
+            context.host_path_policy.clone(),
         )
         .await?;
         ToolResult::json(&matches).map_err(|e| ToolError::execution_failed(e.to_string()))
@@ -143,6 +135,7 @@ async fn search_files_async(
     cancel_token: Option<CancellationToken>,
     timeout: Duration,
     follow_symlinks: bool,
+    host_path_policy: Option<HostPathPolicy>,
 ) -> Result<Vec<FileSearchMatch>, ToolError> {
     run_blocking_file_search(timeout, cancel_token, move |walk_cancel| {
         search_files(
@@ -153,6 +146,7 @@ async fn search_files_async(
             limit,
             walk_cancel,
             follow_symlinks,
+            host_path_policy,
         )
     })
     .await
@@ -284,6 +278,7 @@ fn search_files(
     limit: usize,
     cancel_token: Option<&CancellationToken>,
     follow_symlinks: bool,
+    host_path_policy: Option<HostPathPolicy>,
 ) -> Result<Vec<FileSearchMatch>, ToolError> {
     check_cancelled(cancel_token)?;
 
@@ -301,7 +296,8 @@ fn search_files(
     builder
         .hidden(false)
         .follow_links(follow_symlinks)
-        .require_git(false);
+        .require_git(false)
+        .filter_entry(move |entry| can_discover_path(entry.path(), host_path_policy.as_ref()));
     let walker = builder.build();
 
     for entry in walker {
@@ -311,20 +307,6 @@ fn search_files(
             Ok(entry) => entry,
             Err(_) => continue,
         };
-        // Sandbox read deny-list (S1). A walk rooted above a denied tree —
-        // e.g. `path = "~"` — must not enumerate the names inside it
-        // (`~/.ssh/id_rsa` …), exactly as `search` skips denied files during
-        // its walk. Skipped silently rather than failing the whole search: a
-        // name search is not a directed read, and the explicit refusal for one
-        // lives at the root guard above.
-        if let Err(denial) = crate::sandbox::read_guard::active().check(entry.path()) {
-            tracing::debug!(
-                target: "codewhale::sandbox::read_guard",
-                requested = %denial.requested.display(),
-                "sandbox read deny-list skipped an entry during file_search"
-            );
-            continue;
-        }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }

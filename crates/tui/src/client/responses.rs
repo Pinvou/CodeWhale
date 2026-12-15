@@ -638,9 +638,8 @@ impl DeepSeekClient {
                             }
                             "error" | "response.failed" => {
                                 let (code, msg) = responses_event_error_details(&event);
-                                yield Err(anyhow::anyhow!(
-                                    "Responses API error [{code}]: {msg}"
-                                ));
+                                let detail = format!("Responses API error [{code}]: {msg}");
+                                yield Err(crate::error_taxonomy::provider_stream_error(&code, detail));
                                 return;
                             }
                             _ => {

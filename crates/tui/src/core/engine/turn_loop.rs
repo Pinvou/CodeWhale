@@ -1706,7 +1706,11 @@ impl Engine {
         // and dropped, never added to the session. Writing it to the session
         // would put a message the user never sent into the transcript, the
         // exports, and every later turn's context.
-        let mut reasoning_only_nudge: Option<Message> = None;
+        let mut request_recovery_nudge: Option<Message> = None;
+        // Unsupported text wrappers are not tool calls. Give the provider a
+        // bounded chance to use its structured channel instead of finalizing
+        // the visible promise left after the wrappers were removed.
+        let mut unparsed_tool_reprompts: u32 = 0;
         // A normally ending turn gets one explicit chance to join its owned
         // children. If the model ends again while they are still live, the
         // outer terminal barrier parks them as resumable Interrupted work.
@@ -1810,12 +1814,15 @@ impl Engine {
                 && turn.steps_used() >= ((self.config.max_steps as f32 * 0.8).floor() as u32).max(1)
             {
                 soft_landing_sent = true;
-                let notice = format!(
-                    "Step budget soft landing: you have used about {}% of your {} step budget. Stop exploring; write your final, complete report now, in final form, with evidence.",
-                    80, self.config.max_steps,
-                );
-                self.add_session_message(self.user_text_message_with_turn_metadata(notice))
-                    .await;
+                let notice =
+                    crate::runtime_handoff::step_budget_soft_landing_notice(self.config.max_steps);
+                self.add_session_message(
+                    self.runtime_text_message_with_turn_metadata(
+                        notice,
+                        UserInputProvenance::Runtime,
+                    ),
+                )
+                .await;
                 let _ = self
                     .tx_event
                     .send(Event::status(
@@ -1849,12 +1856,14 @@ impl Engine {
                     // one final provider turn to write a bounded report, then
                     // let the natural no-tool termination close the turn.
                     final_report_sent = true;
-                    let notice = format!(
-                        "Your model-step budget was exhausted (limit: {}). You cannot continue working. Write your final report now: what you did, what you proved or found, what remains, and exact evidence. This is your last turn.",
+                    let notice = crate::runtime_handoff::step_budget_final_report_notice(
                         self.config.max_steps,
                     );
-                    self.add_session_message(self.user_text_message_with_turn_metadata(notice))
-                        .await;
+                    self.add_session_message(self.runtime_text_message_with_turn_metadata(
+                        notice,
+                        UserInputProvenance::Runtime,
+                    ))
+                    .await;
                     let _ = self
                         .tx_event
                         .send(Event::status(
@@ -1895,12 +1904,42 @@ impl Engine {
                 .await;
             }
 
-            let auto_compaction_config = self.config.compaction.clone();
+            let mut host_context = self.primary_request_context.as_ref().and_then(|current| {
+                request_context::user_prompt_index(&self.session.messages).and_then(|_| current())
+            });
+            let host_message = host_context
+                .as_mut()
+                .map(request_context::PrimaryRequestContext::take_reference);
+            let mut input_context = self
+                .config
+                .host
+                .primary_request_input_context
+                .as_ref()
+                .and_then(|provider| {
+                    request_context::input_index(&self.session.messages)
+                        .and_then(|_| provider.current())
+                });
+            let input_reference = input_context
+                .as_mut()
+                .map(request_context::PrimaryRequestContext::take_reference);
+            let references = [host_message.as_ref(), input_reference.as_ref()];
+            let mut auto_compaction_config = self.config.compaction.clone();
             // Billing usage accumulates every parent step and child-model
             // call. Only the most recent parent-route request describes the
             // live message list whose pressure we are checking here.
-            let billed_input_tokens =
+            let mut billed_input_tokens =
                 turn.billed_input_tokens_for_compaction(self.session.latest_parent_input_tokens);
+            for message in references.into_iter().flatten() {
+                // Reserve space in the next primary request without giving
+                // the compactor any of the ephemeral context bytes.
+                let tokens = crate::compaction::estimate_tokens(std::slice::from_ref(message)) + 12;
+                auto_compaction_config.token_threshold = auto_compaction_config
+                    .token_threshold
+                    .saturating_sub(tokens)
+                    .max(1);
+                billed_input_tokens =
+                    billed_input_tokens.map(|billed| billed.saturating_sub(tokens as u64));
+            }
             let prepared = if crate::compaction::compaction_pressure_reached_with_billed(
                 &self.session.messages,
                 self.session.system_prompt.as_ref(),
@@ -2097,7 +2136,17 @@ impl Engine {
                 self.finish_compaction(&compaction_id);
             }
 
-            let estimated_input = self.estimated_input_tokens();
+            let host_input = references
+                .into_iter()
+                .flatten()
+                .map(|message| {
+                    crate::compaction::estimate_input_tokens_conservative(
+                        std::slice::from_ref(message),
+                        None,
+                    )
+                })
+                .sum::<usize>();
+            let estimated_input = self.estimated_input_tokens().saturating_add(host_input);
             if let Some(budget) = route_context_budget_for_route(
                 self.api_provider,
                 &self.session.model,
@@ -2377,13 +2426,28 @@ impl Engine {
                 crate::logging::warn(diagnostic);
             }
 
+            let mut messages = self.messages_with_turn_metadata();
+            let history_admission = crate::compaction::project_model_request_history(
+                &mut messages,
+                self.config.host.omit_legacy_context_updates,
+                self.config.host.model_history_projection.as_ref(),
+            );
             let mut request = prepare_primary_turn_request(PrimaryTurnRequest {
                 model: self.session.model.clone(),
                 messages: {
-                    let mut messages = self.messages_with_turn_metadata();
+                    if let Some(reference) = host_message
+                        && !request_context::prepend_reference(&mut messages, reference)
+                    {
+                        host_context = None;
+                    }
+                    if let Some(reference) = input_reference
+                        && !request_context::prepend_input_reference(&mut messages, reference)
+                    {
+                        input_context = None;
+                    }
                     // `take` is what keeps this request-scoped: the nudge is
                     // spent here and never reaches `self.session.messages`.
-                    if let Some(nudge) = reasoning_only_nudge.take() {
+                    if let Some(nudge) = request_recovery_nudge.take() {
                         messages.push(nudge);
                     }
                     messages
@@ -2433,6 +2497,11 @@ impl Engine {
             // request-local payload rather than repeating provider normalization.
             // Preparation errors follow the same localized/authenticated error
             // path as dispatch errors; cancellation wins before preparation.
+            let request_admission = request_context::request_admission(
+                host_context.as_ref(),
+                input_context.as_ref(),
+                history_admission.as_ref(),
+            );
             let preparation = tokio::select! {
                 biased;
                 () = self.cancel_token.cancelled() => {
@@ -2441,7 +2510,8 @@ impl Engine {
                     return (TurnOutcomeStatus::Interrupted, None);
                 }
                 result = async {
-                    let call = client.prepare_stream_call(request)?;
+                    let mut call = client.prepare_stream_call(request)?;
+                    call.request_admission = request_admission;
                     let identity = match &call.operation_identity {
                         Some(identity) => identity.clone(),
                         None => crate::llm_client::caller_stream_operation_identity(
@@ -2451,6 +2521,14 @@ impl Engine {
                     Ok::<_, anyhow::Error>((call, identity))
                 } => result,
             };
+            if !request_context::admissions_are_current(
+                host_context.as_ref(),
+                input_context.as_ref(),
+                history_admission.as_ref(),
+            ) {
+                self.settle_steers_on_interrupt().await;
+                return (TurnOutcomeStatus::Interrupted, None);
+            }
             let prepared_stream = preparation.as_ref().ok().map(|(call, _)| call.clone());
             let operation_id = match preparation.as_ref().ok() {
                 Some((_, identity)) => {
@@ -2505,6 +2583,12 @@ impl Engine {
             };
             let stream_result = tokio::select! {
                 biased;
+                () = request_context::any_revoked(
+                    &mut host_context, &mut input_context, history_admission.as_ref()
+                ) => {
+                    self.settle_steers_on_interrupt().await;
+                    return (TurnOutcomeStatus::Interrupted, None);
+                }
                 () = self.cancel_token.cancelled() => {
                     self.settle_steers_on_interrupt().await;
                     let _ = self.tx_event.send(Event::status("Request cancelled")).await;
@@ -2522,6 +2606,14 @@ impl Engine {
                     s
                 }
                 Err(e) => {
+                    if !request_context::admissions_are_current(
+                        host_context.as_ref(),
+                        input_context.as_ref(),
+                        history_admission.as_ref(),
+                    ) {
+                        self.settle_steers_on_interrupt().await;
+                        return (TurnOutcomeStatus::Interrupted, None);
+                    }
                     let (e, request_error_source) =
                         split_stream_open_error(e, request_error_source);
                     let message = self.decorate_auth_error_message(
@@ -2588,6 +2680,35 @@ impl Engine {
                     return turn_error.expect("failure was assigned").finish(turn);
                 }
             };
+            let stream_outcome = {
+                let cancel = self.cancel_token.clone();
+                let process = crate::llm_client::rate_limit::with_observer(
+                    observer,
+                    Box::pin(
+                        self.process_stream(
+                            client.as_ref(),
+                            stream,
+                            prepared_stream
+                                .as_ref()
+                                .expect("successful stream has a prepared call"),
+                            operation_id,
+                            request_dispatched_at,
+                            stream_retry_budget.spent(),
+                        ),
+                    ),
+                );
+                tokio::pin!(process);
+                tokio::select! {
+                    biased;
+                    () = request_context::any_revoked(
+                        &mut host_context, &mut input_context, history_admission.as_ref()
+                    ) => {
+                        cancel.cancel();
+                        process.await
+                    }
+                    outcome = &mut process => outcome,
+                }
+            };
             let StreamOutcome {
                 current_text_raw,
                 current_text_visible,
@@ -2612,22 +2733,7 @@ impl Engine {
                 request_dispatched_at,
                 stream_error,
                 rate_limit_interrupted,
-            } = crate::llm_client::rate_limit::with_observer(
-                observer,
-                Box::pin(
-                    self.process_stream(
-                        client.as_ref(),
-                        stream,
-                        prepared_stream
-                            .as_ref()
-                            .expect("successful stream has a prepared call"),
-                        operation_id,
-                        request_dispatched_at,
-                        stream_retry_budget.spent(),
-                    ),
-                ),
-            )
-            .await;
+            } = stream_outcome;
             let stream_error_present = stream_error.is_some();
             turn_error = turn_error.or(stream_error);
             // Dispatch claims minted response spellings only through the
@@ -3043,6 +3149,34 @@ impl Engine {
                     turn.next_step();
                     continue;
                 }
+            }
+
+            let can_recover_tool_protocol = !tool_catalog.is_empty();
+            #[cfg(feature = "benchmark-eval-controls")]
+            let can_recover_tool_protocol = can_recover_tool_protocol
+                && !benchmark_tool_budget_fused
+                && !benchmark_tools_disabled_from_start;
+            if can_recover_tool_protocol
+                && tool_uses.is_empty()
+                && tool_parser::has_tool_call_markers(&current_text_raw)
+                && turn_error.is_none()
+                && !self.cancel_token.is_cancelled()
+                && !stop_reason_is_output_limit(stop_reason.as_deref())
+            {
+                if unparsed_tool_reprompts >= 2 {
+                    return (
+                        TurnOutcomeStatus::Failed,
+                        Some("Model repeatedly returned text tool markers without a valid tool call; no call was executed.".to_string()),
+                    );
+                }
+                unparsed_tool_reprompts += 1;
+                request_recovery_nudge = Some(self.runtime_text_message_with_turn_metadata(
+                    "The previous response contained text tool markers, but no valid tool call was received or executed. If a tool is needed, use the native structured tool-call channel with an exact name and input schema from the advertised catalog. Otherwise answer directly without tool markers. Do not claim a query ran or infer a permission failure from this format error."
+                        .to_string(),
+                    UserInputProvenance::Runtime,
+                ));
+                turn.next_step();
+                continue;
             }
 
             if !final_text.is_empty() {
@@ -3615,7 +3749,7 @@ impl Engine {
                                 crate::config::DEFAULT_REASONING_ONLY_REPROMPT_MESSAGE.to_string()
                             });
                         if !text.trim().is_empty() {
-                            reasoning_only_nudge =
+                            request_recovery_nudge =
                                 Some(self.runtime_text_message_with_turn_metadata(
                                     text,
                                     UserInputProvenance::Runtime,
@@ -4116,9 +4250,7 @@ impl Engine {
             }
 
             if blocked_error.is_none() && !tool_policy.passes_allow_list(&tool_name) {
-                blocked_error = Some(ToolError::permission_denied(format!(
-                    "Tool '{tool_name}' is not in the allowed-tools list for the current command"
-                )));
+                blocked_error = Some(tool_policy.unavailable_tool_error(&tool_name, tool_catalog));
             }
 
             if blocked_error.is_none()
@@ -6750,7 +6882,11 @@ impl Engine {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("provider stream error");
-                    let envelope = ErrorEnvelope::classify(message.to_string(), true);
+                    let envelope = crate::error_taxonomy::provider_stream_envelope(
+                        error.get("code").and_then(Value::as_str),
+                        error.get("type").and_then(Value::as_str),
+                        message.to_string(),
+                    );
                     if self.active_turn_tool_security.is_some() {
                         crate::logging::warn("Restricted provider stream error (details redacted)");
                     } else {
@@ -7007,10 +7143,19 @@ impl Engine {
         self.session.messages.clone().into()
     }
 
-    /// The persistent working kernel gets the full durable transcript as data,
-    /// not as another prompt. Python helpers can search and chunk it without
-    /// reinflating the model's visible context, while ordinary variables stay
-    /// in the same kernel across steps and user turns.
+    pub(super) fn model_messages(&self) -> Vec<Message> {
+        let mut messages = self.messages_with_turn_metadata();
+        crate::compaction::project_model_history(
+            &mut messages,
+            self.config.host.omit_legacy_context_updates,
+            self.config.host.model_history_projection.as_ref(),
+        );
+        messages
+    }
+
+    /// The working kernel receives the model's history projection as data.
+    /// Python helpers can search it without adding it to the prompt, and the
+    /// saved conversation keeps its original messages.
     fn repl_kernel_context(&self) -> String {
         let payload = serde_json::json!({
             "schema": "codewhale.persistent_kernel_context.v1",
@@ -7020,7 +7165,7 @@ impl Engine {
                 "model": self.session.model,
                 "message_count": self.session.messages.len(),
             },
-            "messages": self.messages_with_turn_metadata(),
+            "messages": self.model_messages(),
         });
         serde_json::to_string_pretty(&payload).unwrap_or_else(|error| {
             format!(

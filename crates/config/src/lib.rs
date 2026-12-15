@@ -5848,6 +5848,9 @@ pub fn default_secrets() -> &'static Secrets {
 
 pub use codewhale_paths::{CODEWHALE_APP_DIR, LEGACY_APP_DIR};
 
+/// State subdirectory for persistent interactive terminal summaries.
+pub const TERMINAL_SESSIONS_DIR: &str = "terminal-sessions";
+
 /// Resolve the primary CodeWhale home directory.
 ///
 /// `$CODEWHALE_HOME` takes precedence when set. Otherwise defaults to

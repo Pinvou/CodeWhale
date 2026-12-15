@@ -779,3 +779,84 @@ fn rebased_roots_drop_the_parent_filled_boundary_memo() {
             .is_ok()
     );
 }
+
+#[test]
+fn forkguard_host_path_policy_limits_native_workspace_resolution() {
+    let fixture = tempdir().unwrap();
+    let path = fixture.path().join("selected.txt");
+    std::fs::write(&path, "selected work").unwrap();
+    let allowed = path.canonicalize().unwrap();
+    let context = ToolContext::new(fixture.path())
+        .with_trust_mode(true)
+        .with_host_path_policy(HostPathPolicy::new(move |path| {
+            path.canonicalize().is_ok_and(|path| path == allowed)
+        }));
+    assert_eq!(
+        context.resolve_path("selected.txt").unwrap(),
+        path.canonicalize().unwrap()
+    );
+    assert!(matches!(
+        context.resolve_path("other.txt"),
+        Err(ToolError::PermissionDenied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn forkguard_host_path_policy_filters_native_discovery() {
+    use crate::tools::{file::ListDirTool, file_search::FileSearchTool, search::GrepFilesTool};
+
+    let fixture = tempdir().unwrap();
+    let workspace = fixture.path().canonicalize().unwrap();
+    let selected = workspace.join("selected");
+    let drafts = workspace.join("drafts");
+    let reserved = workspace.join(".env");
+    for directory in [&selected, &drafts, &reserved] {
+        std::fs::create_dir(directory).unwrap();
+        std::fs::write(directory.join("report.txt"), "ready for review").unwrap();
+    }
+    let context = ToolContext::new(workspace.clone())
+        .with_host_path_policy(HostPathPolicy::new(move |path| !path.starts_with(&drafts)));
+
+    let listing = ListDirTool.execute(json!({}), &context).await.unwrap();
+    let entries: serde_json::Value = serde_json::from_str(&listing.content).unwrap();
+    assert_eq!(entries, json!([{"name": "selected", "is_dir": true}]));
+
+    let search = FileSearchTool
+        .execute(json!({"query": "report"}), &context)
+        .await
+        .unwrap();
+    let names: serde_json::Value = serde_json::from_str(&search.content).unwrap();
+    assert_eq!(names.as_array().unwrap().len(), 1);
+    assert_eq!(names[0]["path"], "selected/report.txt");
+
+    let grep = GrepFilesTool
+        .execute(json!({"pattern": "ready for review"}), &context)
+        .await
+        .unwrap();
+    let contents: serde_json::Value = serde_json::from_str(&grep.content).unwrap();
+    assert_eq!(contents["total_matches"], 1);
+    assert_eq!(contents["files_searched"], 1);
+}
+
+#[test]
+fn forkguard_read_refusal_uses_the_requested_spelling() {
+    use crate::tools::file::{enforce_read_denylist_for_request, resolve_read_path};
+
+    let fixture = tempdir().unwrap();
+    let workspace = fixture.path().canonicalize().unwrap();
+    let context = ToolContext::new(workspace.clone());
+    let allowed = workspace.join("report.txt");
+    std::fs::write(&allowed, "ordinary report").unwrap();
+    assert_eq!(
+        resolve_read_path(&context, "report.txt", "grep_files").unwrap(),
+        allowed
+    );
+
+    let requested = Path::new("project-settings");
+    let refusal =
+        enforce_read_denylist_for_request(&workspace.join(".env"), requested, "grep_files")
+            .unwrap_err()
+            .to_string();
+    assert!(refusal.contains("project-settings"));
+    assert!(!refusal.contains(workspace.to_string_lossy().as_ref()));
+}

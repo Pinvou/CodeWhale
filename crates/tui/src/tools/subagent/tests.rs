@@ -13,6 +13,129 @@ mod launch_receipt;
 mod operation_identity;
 mod terminal_parent_mail;
 
+#[tokio::test]
+async fn forkguard_host_agent_from_config_preserves_scope_without_ambient_history() {
+    let root = tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("inside.txt"), "scoped fixture").unwrap();
+    fs::write(root.path().join("outside.txt"), "outside fixture").unwrap();
+    let config = crate::config::Config {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    };
+    let context = ToolContext::new(&workspace).with_state_namespace("isolated-host");
+    let manager = new_shared_subagent_manager(workspace.clone(), 1);
+    let runtime =
+        SubAgentRuntime::from_config(&config, context.clone(), false, None, manager.clone())
+            .unwrap();
+    assert!(!runtime.allow_shell);
+    assert!(!runtime.context.trust_mode);
+    assert!(!runtime.context.auto_approve);
+    assert!(runtime.fork_context.is_none());
+    assert!(runtime.mcp_pool.is_none());
+    assert_eq!(runtime.context.workspace, workspace);
+    assert_eq!(runtime.context.state_namespace, "isolated-host");
+    let scoped_context = runtime.context.clone();
+    let tool = AgentTool::new(manager, runtime);
+    let roster = tool
+        .execute(json!({"action":"roster"}), &context)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(&roster.content).unwrap();
+    assert_eq!(value["host_profile_count"], 0);
+    let allowed = crate::tools::file::ReadFileTool
+        .execute(json!({"path":"inside.txt"}), &scoped_context)
+        .await
+        .unwrap();
+    assert!(allowed.content.contains("scoped fixture"));
+    let denied = crate::tools::file::ReadFileTool
+        .execute(json!({"path":"../outside.txt"}), &scoped_context)
+        .await;
+    assert!(denied.is_err(), "constructor must not widen file authority");
+}
+
+#[test]
+fn forkguard_subagent_from_config_propagates_inference_unrelated() {
+    let root = tempdir().expect("tempdir");
+    let workspace = root.path().to_path_buf();
+    let manager = new_shared_subagent_manager(workspace.clone(), 1);
+
+    let attached_cfg = crate::config::Config {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    };
+    let attached_runtime = SubAgentRuntime::from_config(
+        &attached_cfg,
+        ToolContext::new(&workspace),
+        false,
+        None,
+        manager.clone(),
+    )
+    .expect("attached subagent runtime");
+    assert!(!attached_runtime.context.runtime_thread_inference_unrelated);
+    assert!(
+        !attached_runtime
+            .child_runtime()
+            .context
+            .runtime_thread_inference_unrelated
+    );
+
+    let unrelated_cfg = crate::config::Config {
+        api_key: Some("test-key".into()),
+        runtime_thread_inference_unrelated: true,
+        ..Default::default()
+    };
+    let unrelated_runtime = SubAgentRuntime::from_config(
+        &unrelated_cfg,
+        ToolContext::new(&workspace),
+        false,
+        None,
+        manager.clone(),
+    )
+    .expect("unrelated subagent runtime");
+    assert!(
+        unrelated_runtime.context.runtime_thread_inference_unrelated,
+        "from_config must propagate runtime_thread_inference_unrelated to root context"
+    );
+    assert!(
+        unrelated_runtime
+            .child_runtime()
+            .context
+            .runtime_thread_inference_unrelated,
+        "child_runtime must preserve runtime_thread_inference_unrelated"
+    );
+    assert!(
+        unrelated_runtime
+            .background_runtime()
+            .context
+            .runtime_thread_inference_unrelated,
+        "background_runtime must preserve runtime_thread_inference_unrelated"
+    );
+
+    // Even if a caller replaces runtime.context with a fresh context after
+    // `with_api_config`, building the child's tool registry must still honor
+    // `runtime.api_config.runtime_thread_inference_unrelated`.
+    let mut overwritten = unrelated_runtime.clone();
+    overwritten.context = ToolContext::new(&workspace);
+    let child_registry = SubAgentToolRegistry::new_with_owner(
+        overwritten,
+        FleetRole::Worker,
+        "child-1".to_string(),
+        "worker-1".to_string(),
+        None,
+        crate::tools::todo::new_shared_todo_list(),
+        crate::tools::plan::new_shared_plan_state(),
+    );
+    assert!(
+        child_registry
+            .registry
+            .context()
+            .runtime_thread_inference_unrelated,
+        "child tool registry must inherit runtime_thread_inference_unrelated from api_config"
+    );
+}
+
 fn built_in_whale_name_that_cannot_be_generated_for(agent_id: &str) -> &'static str {
     WHALE_NICKNAMES
         .iter()
@@ -2363,6 +2486,7 @@ async fn tool_free_subagent_omits_chat_tools_and_tool_choice() {
         None,
         None,
         input_rx,
+        &mut None,
     )
     .await
     .expect("tool-free sub-agent should complete");
@@ -2596,6 +2720,7 @@ async fn blocking_child_loop_refuses_the_moonshot_malformed_arguments_sentinel()
         None,
         None,
         input_rx,
+        &mut None,
     )
     .await
     .expect("the child should complete after refusing the sentinel");
@@ -2659,6 +2784,7 @@ async fn blocking_child_loop_executes_a_legitimate_raw_arguments_shaped_call() {
         None,
         None,
         input_rx,
+        &mut None,
     )
     .await
     .expect("the child should complete after the tool's own input validation");
@@ -10200,7 +10326,7 @@ async fn plan_parent_profile_narrows_even_implementer_child_to_read_only() {
     assert!(!workspace.join("plan-parent-write.txt").exists());
 }
 #[tokio::test]
-async fn api_timeout_preserves_checkpoint_and_returns_needs_input_without_parking() {
+async fn forkguard_api_timeout_preserves_checkpoint_and_worker_error_code() {
     let tmp = tempdir().expect("tempdir");
     let manager = Arc::new(RwLock::new(SubAgentManager::new(
         tmp.path().to_path_buf(),
@@ -10334,6 +10460,14 @@ async fn api_timeout_preserves_checkpoint_and_returns_needs_input_without_parkin
         let manager = manager.read().await;
         manager.get_worker_record(&agent_id)
     };
+    assert_eq!(
+        worker_record
+            .as_ref()
+            .unwrap()
+            .terminal_model_error_code
+            .as_deref(),
+        Some("llm_timeout")
+    );
     let projection =
         subagent_session_projection(interrupted.clone(), false, &ctx, worker_record).await;
     assert_eq!(projection.status, "waiting_for_user");
@@ -16829,6 +16963,7 @@ async fn turn_end_parking_preserves_a_step_zero_resumable_checkpoint() {
         None,
         Some(parking),
         input_rx,
+        &mut None,
     )
     .await
     .expect("turn-end parking should return a terminal projection");
@@ -20835,6 +20970,213 @@ fn bounded_tail_messages_always_keeps_the_final_message() {
     assert_eq!(omitted, 1);
     assert!(message_text(&kept[0]).starts_with('b'));
 }
+#[tokio::test]
+async fn forkguard_subagent_history_projects_requests_and_handles_without_rewriting_disk() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::tools::handle::HandleReadTool;
+
+    let tmp = tempdir().expect("tempdir");
+    let (client, calls, bodies) = delayed_chat_client(Duration::ZERO, "Inventory done").await;
+    let mut parent = stub_runtime();
+    parent.client = client;
+    parent.manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 2);
+    parent.context = ToolContext::new(tmp.path());
+    parent.context.omit_legacy_context_updates = true;
+    parent.context.model_history_projection = Some(
+        ModelHistoryProjection::new(|messages| {
+            for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+                if let ContentBlock::ToolResult { content, .. } = block
+                    && content == "Stored inventory worksheet"
+                {
+                    *content = "Refresh the inventory worksheet".into();
+                }
+            }
+        })
+        .with_receipt_version(7)
+        .with_protected_subagent_transcripts(
+            tmp.path().to_path_buf(),
+            parent.context.state_namespace.clone(),
+        ),
+    );
+    let agent_id = "agent_projected_history";
+    let mut snapshot = make_snapshot(SubAgentStatus::Interrupted("inventory paused".into()));
+    snapshot.agent_id = agent_id.to_owned();
+    let messages = vec![
+        text_message("user", "Inspect the inventory worksheet"),
+        text_message(
+            "user",
+            "<context_update>\nSession context changed since it was pinned; the pinned system prompt is unchanged. Delta (+ added, - removed):\n+ Previous private context fixture\n</context_update>",
+        ),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "history_call".into(),
+                name: "read_inventory".into(),
+                input: json!({}),
+                caller: None,
+                thought_signature: None,
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "history_call".into(),
+                content: "Stored inventory worksheet".into(),
+                is_error: None,
+                content_blocks: None,
+            }],
+        },
+    ];
+    let checkpoint = make_checkpoint(agent_id, 1, messages.clone());
+    snapshot.checkpoint = Some(checkpoint.clone());
+    let child = parent
+        .child_runtime()
+        .with_fork_context(SubAgentForkContext {
+            messages: messages.clone(),
+            structured_state_block: None,
+            work_source: None,
+        });
+    let resume = build_resume_prompt(
+        &child.context,
+        "Inspect the inventory worksheet",
+        &checkpoint,
+        None,
+        "Continue the audit",
+    );
+    assert!(resume.contains(&format!(
+        "[RESUMED SESSION — checkpoint {}]\nThis session was interrupted after {} step(s).",
+        checkpoint.checkpoint_id, checkpoint.steps_taken,
+    )));
+    assert!(resume.contains("Inspect the inventory worksheet"));
+    assert!(resume.contains("Continue the audit"));
+    assert!(resume.contains("Refresh the inventory worksheet"));
+    assert!(!resume.contains("Stored inventory worksheet"));
+    assert!(!resume.contains("Previous private context fixture"));
+
+    write_subagent_transcript_artifact_for_test(tmp.path(), agent_id, &messages)
+        .expect("persist the transcript from an earlier run");
+    let delegated_context = child
+        .context
+        .clone()
+        .with_owner_agent("agent_worker", "inventory worker");
+    assert!(model_transcript_reference(&delegated_context, agent_id).is_none());
+    let supervised = subagent_session_projection(snapshot, false, &parent.context, None).await;
+    assert!(
+        serde_json::to_string(&supervised)
+            .unwrap()
+            .starts_with(r#"{"modelHistoryProjection":7,"name":"#)
+    );
+    for value in [
+        serde_json::to_string(&supervised.checkpoint).unwrap(),
+        serde_json::to_string(&supervised.snapshot.checkpoint).unwrap(),
+    ] {
+        assert!(value.contains("Refresh the inventory worksheet"));
+        assert!(!value.contains("Stored inventory worksheet"));
+        assert!(!value.contains("Previous private context fixture"));
+    }
+    let supervision_read = HandleReadTool
+        .execute(
+            json!({"handle": supervised.transcript_handle, "jsonpath": "$.checkpoint.messages"}),
+            &parent.context,
+        )
+        .await
+        .expect("read supervised checkpoint");
+    assert!(
+        supervision_read
+            .content
+            .contains("Refresh the inventory worksheet")
+    );
+    assert!(
+        supervision_read
+            .content
+            .contains("\"model_history_projected\":true")
+    );
+    let projected: Value = serde_json::from_str(&supervision_read.content).unwrap();
+    assert_eq!(projected["modelHistoryProjection"], 7);
+    let archived = HandleReadTool
+        .execute(
+            json!({"handle": supervised.transcript_handle,
+                   "jsonpath": "$.complete_transcript_artifact.relative_path"}),
+            &parent.context,
+        )
+        .await
+        .expect("read the archived transcript reference from the reloaded status");
+    let archived: Value = serde_json::from_str(&archived.content).unwrap();
+    assert_eq!(
+        archived["matches"][0],
+        json!(subagent_transcript_artifact_relative_path(agent_id))
+    );
+    assert!(
+        supervision_read
+            .content
+            .starts_with(r#"{"modelHistoryProjection":7,"handle":"#)
+    );
+    assert!(
+        !supervision_read
+            .content
+            .contains("Stored inventory worksheet")
+    );
+
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut terminal_model_error_code = None;
+    let result = run_subagent(
+        &child,
+        agent_id.to_owned(),
+        FleetRole::Worker,
+        "Continue the audit".to_owned(),
+        make_assignment(),
+        Some(Vec::new()),
+        true,
+        Instant::now(),
+        1,
+        None,
+        None,
+        input_rx,
+        &mut terminal_model_error_code,
+    )
+    .await
+    .expect("child with restored inventory messages completes");
+    assert_eq!(result.status, SubAgentStatus::Completed);
+    assert_eq!(terminal_model_error_code, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let request = bodies.lock().unwrap()[0].to_string();
+    assert!(request.contains("Refresh the inventory worksheet"));
+    assert!(request.contains("Inspect the inventory worksheet"));
+    assert!(!request.contains("Stored inventory worksheet"));
+    assert!(!request.contains("Previous private context fixture"));
+
+    let full_read = HandleReadTool
+        .execute(
+            json!({"handle": format!("agent:{agent_id}/full_transcript"), "jsonpath": "$.messages"}),
+            &child.context,
+        )
+        .await
+        .expect("read the complete transcript handle");
+    let projected: Value = serde_json::from_str(&full_read.content).unwrap();
+    assert_eq!(projected["modelHistoryProjection"], 7);
+    assert!(
+        full_read
+            .content
+            .starts_with(r#"{"modelHistoryProjection":7,"handle":"#)
+    );
+    assert!(
+        full_read
+            .content
+            .contains("Refresh the inventory worksheet")
+    );
+    assert!(!full_read.content.contains("Stored inventory worksheet"));
+    assert!(
+        !full_read
+            .content
+            .contains("Previous private context fixture")
+    );
+
+    let disk =
+        load_subagent_transcript_artifact(tmp.path(), agent_id).expect("complete disk record");
+    assert_eq!(&disk[..messages.len()], &messages);
+    assert_eq!(checkpoint.messages, messages);
+}
+
 #[tokio::test]
 async fn complete_transcript_artifact_survives_resident_handle_compaction() {
     let tmp = tempdir().expect("tempdir");

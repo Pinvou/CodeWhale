@@ -55,6 +55,7 @@ pub(crate) struct DeferredStreamPreparationError(pub anyhow::Error);
 pub struct PreparedStreamCall {
     pub request: MessageRequest,
     pub operation_identity: Option<String>,
+    pub(crate) request_admission: Option<crate::config::ModelRequestAdmission>,
     transport: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -64,6 +65,7 @@ impl PreparedStreamCall {
         Self {
             request,
             operation_identity: None,
+            request_admission: None,
             transport: None,
         }
     }
@@ -76,6 +78,7 @@ impl PreparedStreamCall {
         Self {
             request,
             operation_identity: Some(identity),
+            request_admission: None,
             transport: Some(Arc::new(payload)),
         }
     }

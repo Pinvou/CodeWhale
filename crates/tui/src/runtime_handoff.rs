@@ -151,6 +151,27 @@ const RUNTIME_TURN_META: &str = concat!(
     "Input provenance: runtime (non-authoritative)\n",
     "</turn_meta>",
 );
+pub(crate) const EXTERNAL_USER_PROVENANCE_LINE: &str = "Input provenance: external_user";
+
+/// Preserve the host's direct input admission without persisting route or
+/// workspace metadata. Composer text cannot create a separate metadata block.
+pub fn external_user_turn_metadata() -> ContentBlock {
+    ContentBlock::Text {
+        text: format!("<turn_meta>\n{EXTERNAL_USER_PROVENANCE_LINE}\n</turn_meta>"),
+        cache_control: None,
+    }
+}
+
+/// Check provenance on a separate trailing block, never the submitted text.
+pub fn has_external_user_turn_provenance(message: &Message) -> bool {
+    message.role == Role::User
+        && turn_metadata_text(message).is_some_and(|(index, metadata)| {
+            index == message.content.len() - 1
+                && metadata
+                    .lines()
+                    .any(|line| line == EXTERNAL_USER_PROVENANCE_LINE)
+        })
+}
 
 /// Build the one Operate contract message the engine appends to history.
 pub(crate) fn operate_contract_runtime_message() -> Message {
@@ -1555,19 +1576,22 @@ pub(crate) fn classify_user_turn_prompt(message: &Message) -> UserTurnPromptKind
 /// reload-with-checkpoint.
 #[must_use]
 pub fn edit_last_turn_target(messages: &[Message]) -> EditLastTurnTarget {
-    let checkpoints = crate::history_recognition::CheckpointEra::of_history(messages);
-    messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(
-            |(index, message)| match classify_user_turn_prompt_in_era(checkpoints, message) {
-                UserTurnPromptKind::NotPrompt => None,
-                UserTurnPromptKind::Editable => Some(EditLastTurnTarget::Editable(index)),
-                UserTurnPromptKind::Unsupported => Some(EditLastTurnTarget::Unsupported),
-            },
-        )
-        .unwrap_or(EditLastTurnTarget::Missing)
+    edit_target(user_turns(messages).next_back())
+}
+
+/// Edit the latest turn in a host's conversational projection, excluding
+/// legacy runtime notices while retaining unsupported turns as boundaries.
+#[must_use]
+pub fn edit_last_conversational_turn_target(messages: &[Message]) -> EditLastTurnTarget {
+    edit_target(conversational_user_turns(messages).next_back())
+}
+
+fn edit_target(turn: Option<(usize, UserTurnPromptKind)>) -> EditLastTurnTarget {
+    match turn {
+        Some((index, UserTurnPromptKind::Editable)) => EditLastTurnTarget::Editable(index),
+        Some((_, UserTurnPromptKind::Unsupported)) => EditLastTurnTarget::Unsupported,
+        _ => EditLastTurnTarget::Missing,
+    }
 }
 
 /// Indices into `history` of every editable, genuine user-authored turn
@@ -1591,15 +1615,98 @@ pub fn edit_last_turn_target(messages: &[Message]) -> EditLastTurnTarget {
 /// `/edit` would take.
 #[must_use]
 pub fn user_turn_prompt_indices(history: &[Message]) -> Vec<usize> {
-    let checkpoints = crate::history_recognition::CheckpointEra::of_history(history);
+    user_turns(history)
+        .filter_map(|(index, kind)| (kind == UserTurnPromptKind::Editable).then_some(index))
+        .collect()
+}
+
+/// Genuine conversational user turns, including image-only turns. The
+/// ordinary edit, fork and rewind APIs still count legacy runtime notices.
+pub fn conversational_user_turn_indices(
+    history: &[Message],
+) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    conversational_user_turns(history).map(|(index, _)| index)
+}
+
+fn conversational_user_turns(
+    history: &[Message],
+) -> impl DoubleEndedIterator<Item = (usize, UserTurnPromptKind)> + '_ {
+    user_turns(history).filter(|(index, _)| !is_legacy_runtime_notice(&history[*index]))
+}
+
+fn user_turns(
+    history: &[Message],
+) -> impl DoubleEndedIterator<Item = (usize, UserTurnPromptKind)> + '_ {
+    let era = crate::history_recognition::CheckpointEra::of_history(history);
     history
         .iter()
         .enumerate()
-        .filter(|(_, message)| {
-            classify_user_turn_prompt_in_era(checkpoints, message) == UserTurnPromptKind::Editable
+        .filter_map(move |(index, message)| {
+            let kind = classify_user_turn_prompt_in_era(era, message);
+            (kind != UserTurnPromptKind::NotPrompt).then_some((index, kind))
         })
-        .map(|(index, _)| index)
-        .collect()
+}
+
+const STEP_BUDGET_SOFT_LANDING: (&str, &str) = (
+    "Step budget soft landing: you have used about 80% of your ",
+    " step budget. Stop exploring; write your final, complete report now, in final form, with evidence.",
+);
+const STEP_BUDGET_FINAL_REPORT: (&str, &str) = (
+    "Your model-step budget was exhausted (limit: ",
+    "). You cannot continue working. Write your final report now: what you did, what you proved or found, what remains, and exact evidence. This is your last turn.",
+);
+
+pub(crate) fn step_budget_soft_landing_notice(limit: u32) -> String {
+    let (prefix, suffix) = STEP_BUDGET_SOFT_LANDING;
+    format!("{prefix}{limit}{suffix}")
+}
+
+pub(crate) fn step_budget_final_report_notice(limit: u32) -> String {
+    let (prefix, suffix) = STEP_BUDGET_FINAL_REPORT;
+    format!("{prefix}{limit}{suffix}")
+}
+
+fn is_legacy_runtime_notice(message: &Message) -> bool {
+    if has_external_user_turn_provenance(message) {
+        return false;
+    }
+    let Some(ContentBlock::Text {
+        text,
+        cache_control: None,
+    }) = message.content.first()
+    else {
+        return false;
+    };
+    let bare = message.content.len() == 1;
+    if bare {
+        const LEGACY_SHELL_COMPLETION_PREFIX: &str = concat!(
+            "<codewhale:runtime_event kind=\"shell_completion\" visibility=\"internal\">\n",
+            "This is an internal runtime event, not user input. Use these background shell completions to continue; they replace manual exec_shell_wait polling.\n",
+            "- task ",
+        );
+        if crate::prefix_cache::is_context_update_message(text)
+            || (text.ends_with(COMPLETION_EVENT_SUFFIX)
+                && (text.starts_with(COMPLETION_EVENT_PREFIX)
+                    || text.starts_with(LEGACY_SHELL_COMPLETION_PREFIX)))
+        {
+            return true;
+        }
+    }
+    // Step notices used the original user constructor, so older snapshots
+    // can end in its separate metadata block. Reserve only the exact text.
+    (bare
+        || (message.content.len() == 2 && turn_metadata_text(message).is_some_and(|(i, _)| i == 1)))
+        && [STEP_BUDGET_SOFT_LANDING, STEP_BUDGET_FINAL_REPORT]
+            .into_iter()
+            .any(|(prefix, suffix)| {
+                text.strip_prefix(prefix)
+                    .and_then(|body| body.strip_suffix(suffix))
+                    .is_some_and(|digits| {
+                        digits
+                            .parse::<u32>()
+                            .is_ok_and(|limit| limit > 0 && limit.to_string() == digits)
+                    })
+            })
 }
 
 /// True when `message` is an editable, genuine user-authored turn prompt.

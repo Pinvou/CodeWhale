@@ -3,6 +3,7 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::DEFAULT_TEXT_MODEL;
@@ -61,12 +62,176 @@ pub struct CompactionConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedCompactionEnvelope {
     pub config: CompactionConfig,
+    pub(crate) omit_legacy_context_updates: bool,
+    pub(crate) model_history_projection: Option<ModelHistoryProjection>,
 }
 
 impl PreparedCompactionEnvelope {
     #[must_use]
     pub fn new(config: CompactionConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            omit_legacy_context_updates: false,
+            model_history_projection: None,
+        }
+    }
+}
+
+/// A host projection of historical content for model requests. The callback
+/// can replace content in the outbound copy while preserving message order
+/// and tool pairing. It does not change the saved messages.
+#[derive(Clone)]
+pub struct ModelHistoryProjection {
+    messages: std::sync::Arc<MessageProjection>,
+    request: Option<std::sync::Arc<RequestHistoryProjection>>,
+    legacy_resume_prompt: Option<std::sync::Arc<ResumePromptProjection>>,
+    receipt_version: Option<u64>,
+    pub(crate) subagent_transcripts: Option<crate::tools::subagent::ProtectedTranscripts>,
+}
+
+type MessageProjection = dyn Fn(&mut [Message]) + Send + Sync;
+type RequestHistoryProjection =
+    dyn Fn(&mut [Message]) -> Option<crate::config::ModelRequestAdmission> + Send + Sync;
+type ResumePromptProjection = dyn Fn(&mut String) + Send + Sync;
+
+/// The model budget can retain only the head and tail of a receipt. Keep
+/// the host's projection version before fields that can grow or be omitted.
+pub(crate) fn stamp_model_history_receipt(receipt: &mut serde_json::Value, version: Option<u64>) {
+    if let (Some(fields), Some(version)) = (receipt.as_object_mut(), version) {
+        let mut ordered = serde_json::Map::new();
+        ordered.insert(
+            "modelHistoryProjection".into(),
+            serde_json::Value::from(version),
+        );
+        ordered.append(fields);
+        *fields = ordered;
+    }
+}
+
+impl ModelHistoryProjection {
+    pub fn new(project: impl Fn(&mut [Message]) + Send + Sync + 'static) -> Self {
+        Self {
+            messages: std::sync::Arc::new(project),
+            request: None,
+            legacy_resume_prompt: None,
+            receipt_version: None,
+            subagent_transcripts: None,
+        }
+    }
+
+    /// Project the primary request's private copy of conversation history.
+    /// The returned authority follows that copy across dispatch and retries.
+    /// Durable exports and compaction keep using the historical projection.
+    #[must_use]
+    pub fn with_request_projection(
+        mut self,
+        project: impl Fn(&mut [Message]) -> Option<crate::config::ModelRequestAdmission>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.request = Some(std::sync::Arc::new(project));
+        self
+    }
+
+    /// Also project a model-facing copy of a stored sub-agent launch or
+    /// continuation prompt. Hosts can migrate historical evidence that older
+    /// workers serialized into the text of a continuation.
+    pub fn with_legacy_resume_prompt(
+        mut self,
+        project: impl Fn(&mut String) + Send + Sync + 'static,
+    ) -> Self {
+        self.legacy_resume_prompt = Some(std::sync::Arc::new(project));
+        self
+    }
+
+    /// Identify the projection that produced a model-visible transcript
+    /// receipt so a host can refresh receipts saved under an older policy.
+    pub fn with_receipt_version(mut self, version: u64) -> Self {
+        self.receipt_version = Some(version);
+        self
+    }
+
+    pub(crate) fn receipt_version(&self) -> Option<u64> {
+        self.receipt_version
+    }
+
+    /// Protect a host-owned sub-agent archive. Its primary session may read
+    /// the projected transcript. Delegates and other sessions still apply
+    /// the host projection to their own model-facing history.
+    pub fn with_protected_subagent_transcripts(
+        mut self,
+        state_root: PathBuf,
+        owner_session_id: String,
+    ) -> Self {
+        self.subagent_transcripts = Some(crate::tools::subagent::ProtectedTranscripts::new(
+            state_root,
+            owner_session_id,
+        ));
+        self
+    }
+
+    pub(crate) fn apply(&self, messages: &mut [Message]) {
+        (self.messages)(messages);
+    }
+
+    pub(crate) fn apply_legacy_resume_prompt(&self, prompt: &mut String) {
+        if let Some(project) = &self.legacy_resume_prompt {
+            project(prompt);
+        }
+    }
+}
+
+pub(crate) fn project_model_history(
+    messages: &mut [Message],
+    omit_legacy_context_updates: bool,
+    projection: Option<&ModelHistoryProjection>,
+) {
+    if omit_legacy_context_updates {
+        crate::prefix_cache::omit_legacy_context_updates(messages);
+    }
+    if let Some(projection) = projection {
+        projection.apply(messages);
+    }
+}
+
+pub(crate) fn project_model_request_history(
+    messages: &mut [Message],
+    omit_legacy_context_updates: bool,
+    projection: Option<&ModelHistoryProjection>,
+) -> Option<crate::config::ModelRequestAdmission> {
+    if let Some(project) = projection.and_then(|projection| projection.request.as_ref()) {
+        if omit_legacy_context_updates {
+            crate::prefix_cache::omit_legacy_context_updates(messages);
+        }
+        project(messages)
+    } else {
+        project_model_history(messages, omit_legacy_context_updates, projection);
+        None
+    }
+}
+
+impl std::fmt::Debug for ModelHistoryProjection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ModelHistoryProjection")
+    }
+}
+
+impl PartialEq for ModelHistoryProjection {
+    fn eq(&self, other: &Self) -> bool {
+        self.receipt_version == other.receipt_version
+            && self.subagent_transcripts == other.subagent_transcripts
+            && std::sync::Arc::ptr_eq(&self.messages, &other.messages)
+            && match (&self.request, &other.request) {
+                (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.legacy_resume_prompt, &other.legacy_resume_prompt) {
+                (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -1236,7 +1401,7 @@ pub async fn compact_messages_safe(
         match compact_messages_with_metadata(
             client,
             compaction_input,
-            config,
+            prepared,
             &mut quality_retries,
             &mut summary_operation,
         )
@@ -1374,9 +1539,14 @@ async fn compact_messages(
     config: &CompactionConfig,
 ) -> Result<(Vec<Message>, Option<SystemPrompt>, Vec<Message>)> {
     let mut quality_retries = 0;
-    let (messages, summary_prompt, _coverage, _origins) =
-        compact_messages_with_metadata(client, messages, config, &mut quality_retries, &mut None)
-            .await?;
+    let (messages, summary_prompt, _coverage, _origins) = compact_messages_with_metadata(
+        client,
+        messages,
+        &PreparedCompactionEnvelope::new(config.clone()),
+        &mut quality_retries,
+        &mut None,
+    )
+    .await?;
     Ok((messages, summary_prompt, Vec::new()))
 }
 
@@ -1394,7 +1564,7 @@ type SummaryMetadata = (
 async fn compact_messages_with_metadata(
     client: &dyn ModelClient,
     messages: &[Message],
-    config: &CompactionConfig,
+    prepared: &PreparedCompactionEnvelope,
     quality_retries: &mut u32,
     summary_operation: &mut Option<(String, uuid::Uuid)>,
 ) -> Result<SummaryMetadata> {
@@ -1402,8 +1572,15 @@ async fn compact_messages_with_metadata(
         return Ok((Vec::new(), None, CompactionCoverage::default(), Vec::new()));
     }
 
-    let summary =
-        create_summary(client, messages, config, quality_retries, summary_operation).await?;
+    let summary = create_summary(
+        client,
+        messages,
+        prepared,
+        quality_retries,
+        summary_operation,
+    )
+    .await?;
+    let config = &prepared.config;
     let anchors = user_anchors_section(config.workspace.as_deref());
     let checkpoint_text = build_compaction_summary_block_text(&summary, &anchors);
     let summary_block = SystemBlock {
@@ -1519,14 +1696,20 @@ fn drop_oldest_history_messages(messages: &mut Vec<Message>) {
 async fn create_summary(
     client: &dyn ModelClient,
     messages: &[Message],
-    config: &CompactionConfig,
+    prepared: &PreparedCompactionEnvelope,
     quality_retries: &mut u32,
     summary_operation: &mut Option<(String, uuid::Uuid)>,
 ) -> Result<String> {
     // The summarization request IS the live conversation plus one final user
     // message asking for the handoff summary, so the provider's prefix cache
     // covers everything already sent this session.
+    let config = &prepared.config;
     let mut request_messages = messages.to_vec();
+    project_model_history(
+        &mut request_messages,
+        prepared.omit_legacy_context_updates,
+        prepared.model_history_projection.as_ref(),
+    );
     let stripped_images = crate::image_attach::strip_images_when_unsupported(
         &mut request_messages,
         config.image_input,
@@ -1736,6 +1919,105 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn forkguard_compaction_projects_legacy_context_only_for_its_model_request() {
+        use crate::llm_client::mock::{MockLlmClient, canned};
+
+        let legacy =
+            crate::prefix_cache::context_update_message("private restored fixture", "").unwrap();
+        let messages = vec![
+            msg("user", &legacy),
+            msg("user", "Finish the accepted work."),
+            msg("assistant", "The confirmed work is complete."),
+        ];
+        let client = MockLlmClient::new(vec![canned::simple_text_turn(
+            "The confirmed work completed; keep its result for the next step.",
+        )]);
+        let mut prepared = PreparedCompactionEnvelope::new(CompactionConfig::default());
+        prepared.omit_legacy_context_updates = true;
+        compact_messages_safe(&client, &messages, None, &prepared)
+            .await
+            .unwrap();
+        let request = client.last_request().expect("compaction model call");
+        let wire = serde_json::to_string(&request.messages).unwrap();
+        assert!(!wire.contains("private restored fixture"));
+        assert!(wire.contains("Finish the accepted work."));
+        assert_eq!(messages[0], msg("user", &legacy));
+    }
+
+    #[tokio::test]
+    async fn forkguard_compaction_applies_host_history_projection_to_request_copy() {
+        use crate::llm_client::mock::{MockLlmClient, canned};
+
+        let messages = vec![
+            msg("user", "Finish the user's current work."),
+            tool_use("old", "host_history", json!({})),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "old".into(),
+                    content: "private saved lookup slice".into(),
+                    is_error: None,
+                    content_blocks: None,
+                }],
+            },
+            msg("assistant", "The user's work is complete."),
+        ];
+        let client = MockLlmClient::new(vec![canned::simple_text_turn(
+            "The confirmed work completed; keep its result for the next step.",
+        )]);
+        let mut prepared = PreparedCompactionEnvelope::new(CompactionConfig::default());
+        prepared.model_history_projection = Some(ModelHistoryProjection::new(|messages| {
+            for message in messages {
+                for block in &mut message.content {
+                    if let ContentBlock::ToolResult { content, .. } = block {
+                        *content = "Refresh the history entry if needed.".into();
+                    }
+                }
+            }
+        }));
+        compact_messages_safe(&client, &messages, None, &prepared)
+            .await
+            .unwrap();
+        let request = client.last_request().expect("compaction model call");
+        let wire = serde_json::to_string(&request.messages).unwrap();
+        assert!(!wire.contains("private saved lookup slice"));
+        assert!(wire.contains("Refresh the history entry if needed."));
+        assert!(wire.contains("Finish the user's current work."));
+        assert!(
+            serde_json::to_string(&messages)
+                .unwrap()
+                .contains("private saved lookup slice")
+        );
+    }
+
+    #[test]
+    fn forkguard_request_history_projection_keeps_live_receipts_out_of_saved_exports() {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let receipt = msg("user", "current approved fixture");
+        let saved = [receipt.clone()];
+        let token = cancellation.clone();
+        let projection = ModelHistoryProjection::new(|messages| {
+            messages[0] = msg("user", "Refresh the source.");
+        })
+        .with_request_projection(move |_| {
+            Some(crate::config::ModelRequestAdmission::new(
+                || true,
+                token.clone(),
+            ))
+        });
+        let mut historical = saved.clone();
+        project_model_history(&mut historical, false, Some(&projection));
+        assert_eq!(historical, [msg("user", "Refresh the source.")]);
+        let mut current = saved.clone();
+        let authority = project_model_request_history(&mut current, false, Some(&projection))
+            .expect("projection carries its request authority");
+        assert_eq!(current, saved);
+        assert!(authority.check());
+        cancellation.cancel();
+        assert!(!authority.check());
+    }
 
     fn msg(role: &str, text: &str) -> Message {
         Message {

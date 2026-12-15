@@ -442,7 +442,7 @@ impl Engine {
         // request actually carries, not the session's current one.
         let system_prompt_text = crate::prefix_cache::system_prompt_text(system_prompt.as_ref());
 
-        let mut messages = self.messages_with_turn_metadata();
+        let mut messages = self.model_messages();
         messages.push(hypothetical_user_message);
 
         // Transforms the turn loop would apply to this conversation between

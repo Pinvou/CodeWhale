@@ -1104,6 +1104,11 @@ impl AutomationManager {
     }
 
     pub fn save_automation(&self, record: &AutomationRecord) -> Result<()> {
+        self.with_mutation_lock(|| self.write_automation(record))
+    }
+
+    // Already protected by the same transaction as admission and deletion.
+    fn write_automation(&self, record: &AutomationRecord) -> Result<()> {
         if record.model_provider.is_some() || record.model_provider_id.is_some() {
             if record
                 .model
@@ -1226,7 +1231,7 @@ impl AutomationManager {
             }
 
             existing.updated_at = Utc::now();
-            self.save_automation(&existing)?;
+            self.write_automation(&existing)?;
             Ok(existing)
         })
     }
@@ -1630,7 +1635,7 @@ impl AutomationManager {
         {
             automation.last_run_at = run.ended_at.or(Some(Utc::now()));
             automation.updated_at = Utc::now();
-            self.save_automation(&automation)?;
+            self.write_automation(&automation)?;
         }
         Ok(())
     }
@@ -1717,7 +1722,7 @@ impl AutomationManager {
                         Err(err) => return Err(err),
                     };
                 automation.updated_at = now;
-                self.save_automation(&automation)?;
+                self.write_automation(&automation)?;
                 continue;
             };
             if due_at > now {
@@ -1727,12 +1732,9 @@ impl AutomationManager {
             let existing_for_slot = runs
                 .iter()
                 .any(|run| run.scheduled_for == due_at && run_proves_dispatch(run, task_manager));
-            let has_active_run = runs.iter().any(|run| {
-                matches!(
-                    run.status,
-                    AutomationRunStatus::Queued | AutomationRunStatus::Running
-                ) && run_proves_dispatch(run, task_manager)
-            });
+            let has_active_run = runs
+                .iter()
+                .any(|run| run_blocks_next_slot(run, task_manager));
             let missed_recurring_slot = !matches!(&schedule, AutomationSchedule::Once { .. })
                 && now.signed_duration_since(due_at)
                     > Duration::seconds(AUTOMATION_MISFIRE_GRACE_SECS);
@@ -1795,12 +1797,9 @@ impl AutomationManager {
             candidate.scheduled_for == run.scheduled_for
                 && run_proves_dispatch(candidate, task_manager)
         });
-        let has_active_run = runs.iter().any(|candidate| {
-            matches!(
-                candidate.status,
-                AutomationRunStatus::Queued | AutomationRunStatus::Running
-            ) && run_proves_dispatch(candidate, task_manager)
-        });
+        let has_active_run = runs
+            .iter()
+            .any(|run| run_blocks_next_slot(run, task_manager));
         let missed_recurring_slot = !matches!(&schedule, AutomationSchedule::Once { .. })
             && now.signed_duration_since(run.scheduled_for)
                 > Duration::seconds(AUTOMATION_MISFIRE_GRACE_SECS);
@@ -1827,6 +1826,15 @@ impl AutomationManager {
             return Ok(());
         };
         let schedule = AutomationSchedule::parse_rrule(&automation.rrule)?;
+        if automation.status != AutomationStatus::Active
+            || automation.next_run_at != Some(run.scheduled_for)
+            || !matches!(
+                run.status,
+                AutomationRunStatus::Running | AutomationRunStatus::Completed
+            )
+        {
+            return Ok(());
+        }
         self.advance_automation_after_slot(&mut automation, &schedule, run.scheduled_for, now)
     }
 
@@ -1847,7 +1855,7 @@ impl AutomationManager {
         if automation.next_run_at.is_none() {
             automation.status = AutomationStatus::Paused;
         }
-        self.save_automation(automation)
+        self.write_automation(automation)
     }
 
     /// Snapshot every active run for reconciliation outside the lock. Taskless
@@ -2087,6 +2095,16 @@ fn run_proves_dispatch(
     }
 }
 
+fn run_blocks_next_slot(run: &AutomationRunRecord, tasks: Option<&SharedTaskManager>) -> bool {
+    matches!(
+        run.status,
+        AutomationRunStatus::Queued | AutomationRunStatus::Running
+    ) && run_proves_dispatch(run, tasks)
+        && !tasks
+            .zip(run.task_id.as_deref())
+            .is_some_and(|(tasks, id)| tasks.automation_task_finished(id, &run.automation_id))
+}
+
 /// Enqueue the automation's durable task, folding the outcome into `run`.
 /// Free function (no `AutomationManager` receiver) so callers can await
 /// task-manager latency without holding the shared manager mutex.
@@ -2192,10 +2210,28 @@ where
         ) {
             automation.last_run_at = run.ended_at.or(Some(Utc::now()));
         }
-        manager.save_automation(&automation)?;
+        manager.write_automation(&automation)?;
     }
 
     Ok(run)
+}
+
+/// Reconcile published reservations without creating tasks. An embedding
+/// host can restore its timer projection before admitting any new work.
+pub async fn recover_scheduled_enqueue_receipts(
+    automations: &SharedAutomationManager,
+    task_manager: &SharedTaskManager,
+) -> Result<()> {
+    let mut published = Vec::new();
+    for run in automations.lock().await.collect_pending_runs()? {
+        let Some(id) = run.task_id.as_deref() else {
+            continue;
+        };
+        if task_manager.durable_task_exists(id)? {
+            published.push(run);
+        }
+    }
+    reconcile_pending_runs_shared(automations, task_manager, published).await
 }
 
 async fn scheduler_tick_shared(
@@ -5113,6 +5149,193 @@ model = "private-model"
             "the poisoned automation's slot is neither advanced nor duplicated — \
              retried on the next tick"
         );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn forkguard_completed_immediate_run_does_not_skip_a_due_appointment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = AutomationManager::open(root.path().join("automations"))?;
+        let task_manager = TaskManager::start_with_executor(
+            automation_task_config(root.path().join("tasks")),
+            Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let due_at = Utc::now() - Duration::seconds(1);
+        let mut appointment = automation_record_with_settings(None, None, None, None);
+        appointment.rrule = format!("FREQ=ONCE;AT={}", due_at.to_rfc3339());
+        appointment.next_run_at = Some(due_at);
+        manager.save_automation(&appointment)?;
+        let shared = Arc::new(Mutex::new(manager));
+        let manual = run_now_shared(&shared, &appointment.id, &task_manager).await?;
+        let manual_task_id = manual.task_id.as_deref().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if task_manager.get_task(manual_task_id).await?.status == TaskStatus::Completed {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(
+            shared.lock().await.list_runs(&appointment.id, None)?[0].status,
+            AutomationRunStatus::Running
+        );
+        scheduler_tick_shared(&shared, &task_manager).await?;
+        {
+            let manager = shared.lock().await;
+            let runs = manager.list_runs(&appointment.id, None)?;
+            assert_eq!(runs.len(), 2);
+            assert!(runs.iter().any(|run| {
+                run.scheduled_for == due_at && run.task_id.as_deref() != Some(manual_task_id)
+            }));
+            assert_eq!(manager.get_automation(&appointment.id)?.next_run_at, None);
+        }
+        task_manager.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn forkguard_old_scheduled_run_keeps_the_new_schedule_and_its_own_receipt() -> Result<()> {
+        let now = Utc.with_ymd_and_hms(2025, 1, 10, 12, 0, 2).unwrap();
+        let due = now - Duration::seconds(32);
+        for change in ["new-rule", "new-slot", "paused"] {
+            let tempdir = tempfile::tempdir()?;
+            let manager = AutomationManager::open(tempdir.path().to_path_buf())?;
+            let mut automation = automation_record_with_settings(None, None, None, None);
+            automation.rrule = format!("FREQ=ONCE;AT={}", due.to_rfc3339());
+            automation.next_run_at = Some(due);
+            manager.save_automation(&automation)?;
+            let (_, mut run) = manager.collect_due_runs(now)?.pop().unwrap();
+            run.task_id = Some("owned-enqueue-fixture".to_owned());
+
+            let edited_at = now + Duration::milliseconds(500);
+            automation.updated_at = edited_at;
+            match change {
+                "new-rule" => {
+                    let local = now.with_timezone(&Local);
+                    automation.rrule = format!(
+                        "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR={};BYMINUTE={}",
+                        local.hour(),
+                        local.minute(),
+                    );
+                    automation.next_run_at = Some(
+                        AutomationSchedule::parse_rrule(&automation.rrule)?
+                            .next_after_with_anchor(edited_at, automation.created_at)?,
+                    );
+                    automation.prompt = "replace the old appointment".into();
+                }
+                "new-slot" => automation.next_run_at = Some(now + Duration::hours(1)),
+                "paused" => {
+                    automation.status = AutomationStatus::Paused;
+                    automation.next_run_at = None;
+                }
+                _ => unreachable!(),
+            }
+            manager.save_automation(&automation)?;
+            run.status = AutomationRunStatus::Running;
+            manager.finish_scheduled_run(&run, now + Duration::seconds(1))?;
+
+            let saved = manager.get_automation(&automation.id)?;
+            assert_eq!(saved.status, automation.status);
+            assert_eq!(saved.next_run_at, automation.next_run_at);
+            assert_eq!(saved.updated_at, edited_at);
+            assert_eq!(saved.prompt, automation.prompt);
+            let runs = manager.list_runs(&automation.id, None)?;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].id, run.id);
+            assert_eq!(runs[0].task_id, run.task_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forkguard_scheduled_enqueue_rechecks_pause_after_collecting_a_due_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = AutomationManager::open(dir.path().into())?;
+        let mut record = automation_record_with_settings(None, None, None, None);
+        let now = Utc::now();
+        record.next_run_at = Some(now);
+        manager.save_automation(&record)?;
+        let (snapshot, run) = manager.collect_due_runs(now)?.pop().unwrap();
+        manager.pause_automation(&snapshot.id)?;
+        assert!(
+            manager
+                .with_mutation_lock(
+                    || manager.prepare_scheduled_run_locked(&snapshot, &run, now, None)
+                )?
+                .is_none()
+        );
+        assert!(manager.list_runs(&snapshot.id, None)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forkguard_scheduled_enqueue_recovers_the_committed_task_after_receipt_write_failure()
+    -> Result<()> {
+        assert_receipt_recovery(false, false).await
+    }
+
+    #[tokio::test]
+    async fn forkguard_recovered_terminal_receipt_does_not_skip_a_due_reappointment() -> Result<()>
+    {
+        assert_receipt_recovery(true, false).await
+    }
+
+    #[tokio::test]
+    async fn forkguard_host_startup_recovers_published_receipts_without_dispatching_new_tasks()
+    -> Result<()> {
+        assert_receipt_recovery(true, true).await
+    }
+
+    async fn assert_receipt_recovery(replace: bool, startup: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("automations");
+        let manager = AutomationManager::open(root.clone())?;
+        let tasks = TaskManager::start_with_executor(
+            automation_task_config(dir.path().join("tasks")),
+            Arc::new(AutomationNoopExecutor),
+        )
+        .await?;
+        let now = Utc::now();
+        let due = now - Duration::minutes(2);
+        let mut record = automation_record_with_settings(None, None, None, None);
+        record.rrule = format!("FREQ=ONCE;AT={}", due.to_rfc3339());
+        record.next_run_at = Some(due);
+        manager.save_automation(&record)?;
+        let mut run = new_run_record(&record.id, due, now);
+        manager.save_run(&run)?;
+        enqueue_run_task(&record, &mut run, &tasks).await;
+        let id = run.task_id.as_deref().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tasks.get_task(id).await?.status != TaskStatus::Completed {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        // Reopen after promotion, without the post-enqueue receipt write.
+        if replace {
+            let next = now - Duration::seconds(5);
+            record.next_run_at = Some(next);
+            record.rrule = format!("FREQ=ONCE;AT={}", next.to_rfc3339());
+            manager.save_automation(&record)?;
+        }
+        let shared = Arc::new(Mutex::new(AutomationManager::open(root)?));
+        recover_scheduled_enqueue_receipts(&shared, &tasks).await?;
+        let runs = manager.list_runs(&record.id, None)?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].task_id, run.task_id);
+        assert_eq!(runs[0].status, AutomationRunStatus::Completed);
+        assert_eq!(tasks.list_tasks(None).await.len(), 1);
+        if !startup {
+            scheduler_tick_shared(&shared, &tasks).await?;
+            assert_eq!(
+                tasks.list_tasks(None).await.len(),
+                if replace { 2 } else { 1 }
+            );
+        }
+        tasks.shutdown();
         Ok(())
     }
 }

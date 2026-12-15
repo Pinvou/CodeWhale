@@ -575,7 +575,7 @@ impl ToolSpec for AgentsInterruptTool {
             manager.get_worker_record_for_session(&context.state_namespace, &snapshot.agent_id)
         };
         let projection = subagent_session_projection(snapshot, false, context, worker_record).await;
-        let payload = json!({
+        let mut payload = json!({
             "action": "interrupt",
             "agent_id": projection.agent_id,
             "prior_status": subagent_status_name(&prior.status),
@@ -586,6 +586,10 @@ impl ToolSpec for AgentsInterruptTool {
             "projection": projection,
             "child_route": projection.child_route,
         });
+        crate::compaction::stamp_model_history_receipt(
+            &mut payload,
+            projection.model_history_projection_version,
+        );
         let mut tool_result = ToolResult::json(&payload)
             .map_err(|err| ToolError::execution_failed(err.to_string()))?;
         tool_result.metadata = Some(json!({
@@ -2027,6 +2031,32 @@ mod tests {
             .await
             .expect_err("missing target");
         assert!(err.to_string().contains("not found") || err.to_string().contains("Agent"));
+    }
+
+    #[tokio::test]
+    async fn forkguard_projected_interrupt_receipt_preserves_its_version_through_formatting() {
+        let tmp = tempdir().unwrap();
+        let (manager, agent_id) = manager_with_running_child(tmp.path()).await;
+        let mut context = ToolContext::new(tmp.path());
+        context.model_history_projection =
+            Some(crate::compaction::ModelHistoryProjection::new(|_| {}).with_receipt_version(7));
+        let result = AgentsInterruptTool::new(manager)
+            .execute(json!({ "agent_id": agent_id }), &context)
+            .await
+            .expect("interrupt the parent's child");
+        let receipt: Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(receipt["action"], "interrupt");
+        assert_eq!(receipt["modelHistoryProjection"], 7);
+        let retained = crate::core::engine::compact_tool_result_for_route(
+            crate::config::ApiProvider::Deepseek,
+            "deepseek-v4-flash",
+            None,
+            "agent",
+            &result,
+        );
+        assert!(retained.starts_with(
+            "[sub-agent receipt]\n{\"modelHistoryProjection\":7,\"action\":\"interrupt\","
+        ));
     }
 
     #[tokio::test]

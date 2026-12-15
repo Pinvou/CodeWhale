@@ -646,6 +646,30 @@ impl SandboxManager {
         }
     }
 
+    /// Check the prepared launch, since a policy can fall back to an unwrapped
+    /// process and bubblewrap can skip a directory that does not yet exist.
+    pub(crate) fn protects_read_directories(&self, env: &ExecEnv, directories: &[PathBuf]) -> bool {
+        if directories.is_empty()
+            || !directories
+                .iter()
+                .all(|path| self.denied_read_subpaths.contains(path))
+        {
+            return false;
+        }
+        match env.sandbox_type {
+            #[cfg(target_os = "macos")]
+            SandboxType::MacosSeatbelt => true,
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            SandboxType::LinuxBubblewrap => directories.iter().all(|path| {
+                env.command
+                    .windows(2)
+                    .take_while(|args| args[0] != "--")
+                    .any(|args| args[0] == "--tmpfs" && std::path::Path::new(&args[1]) == path)
+            }),
+            _ => false,
+        }
+    }
+
     /// Prepare an unsandboxed execution environment.
     fn prepare_unsandboxed(spec: &CommandSpec) -> ExecEnv {
         let mut command = vec![spec.program.clone()];
