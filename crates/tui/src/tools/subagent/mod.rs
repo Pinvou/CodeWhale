@@ -9916,7 +9916,7 @@ const ROSTER_HOST_PROFILE_LIMIT: usize = 48;
 /// Upper bound for the roster `profile_query` keyword. An over-long query is
 /// truncated to this prefix instead of refused: the filter is read-only and
 /// lenient by convention, unlike `profile=<id>` selectors, which error over
-/// 128 UTF-8 bytes so a refused selector stays correctable.
+/// 128 characters so a refused selector stays correctable.
 const ROSTER_PROFILE_QUERY_MAX_CHARS: usize = 256;
 
 /// Start a child agent task through a single simplified model-facing surface.
@@ -11472,16 +11472,17 @@ async fn spawn_subagent_from_input(
 /// The record is a bounded admission receipt, but it must fit every
 /// identifier combination the spawn gates admit. Custom model ids are capped
 /// at `MAX_CUSTOM_MODEL_ID_BYTES` (128 bytes) by `normalize_custom_model_id`,
-/// and profile selectors are bounded by `validate_roster_selector` to
-/// `MAX_ROSTER_SELECTOR_BYTES` (128 UTF-8 bytes), so the receipt embeds at
-/// most three 128-byte identifier values (`requested_profile`,
-/// `resolved_profile_id`, `model_id`). Worst-case JSON escaping doubles each
-/// value (quotes/backslashes), and the fixed keys plus the remaining small
-/// fields add ~400 bytes: 3 × 256 + 400 ≈ 1,170 bytes, leaving headroom for
-/// provider/role spellings inside 2048. A valid profile with a 53-character
-/// versioned model id serialized to 460 bytes under the former 448-byte
-/// ceiling; this 2048-byte envelope covers the maximum legal selector and
-/// model identifiers.
+/// while profile selectors stay on their original character contract:
+/// `validate_roster_selector` admits up to 128 Unicode characters
+/// (`MAX_ROSTER_SELECTOR_CHARS`), which serialize to at most 512 UTF-8 bytes
+/// (four-byte characters); JSON escaping can double a quote/backslash build
+/// but those are one byte each, so 512 bytes is the per-selector maximum.
+/// The receipt embeds two selectors (`requested_profile`,
+/// `resolved_profile_id`) at 512 bytes each, a 128-byte `model_id` whose
+/// escaping can reach 256 bytes, and ~400 bytes of fixed keys and small
+/// fields: 2 × 512 + 256 + 400 ≈ 1,680 bytes, inside 2048. A valid profile
+/// with a 53-character versioned model id serialized to 460 bytes under the
+/// former 448-byte ceiling.
 const CHILD_ROUTE_RECEIPT_MAX_BYTES: usize = 2048;
 
 fn assemble_spawn_prompt(request: &SpawnRequest, resident: Option<&ResidentContext>) -> String {
@@ -15344,22 +15345,20 @@ fn validate_role_name(value: &str) -> Result<String, ToolError> {
     validate_roster_selector(value, "role")
 }
 
-/// Byte ceiling for a roster selector (profile/role). The child-route
-/// receipt embeds `requested_profile` and `resolved_profile_id`, so the
-/// selector envelope is measured in UTF-8 bytes (matching
-/// `MAX_CUSTOM_MODEL_ID_BYTES`) rather than characters: 128 four-byte
-/// characters used to pass character counting while serializing past the
-/// bounded receipt.
-const MAX_ROSTER_SELECTOR_BYTES: usize = 128;
+/// Character ceiling for a roster selector (profile/role). The admitted
+/// identifier contract stays character-based so existing non-ASCII profile ids
+/// remain valid; 128 characters can serialize to at most 512 UTF-8 bytes, and
+/// `CHILD_ROUTE_RECEIPT_MAX_BYTES` budgets for that worst case.
+const MAX_ROSTER_SELECTOR_CHARS: usize = 128;
 
 fn validate_roster_selector(value: &str, field: &str) -> Result<String, ToolError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(format!("{field} cannot be blank")));
     }
-    if trimmed.len() > MAX_ROSTER_SELECTOR_BYTES {
+    if trimmed.chars().count() > MAX_ROSTER_SELECTOR_CHARS {
         return Err(ToolError::invalid_input(format!(
-            "{field} must be at most {MAX_ROSTER_SELECTOR_BYTES} bytes"
+            "{field} must be at most {MAX_ROSTER_SELECTOR_CHARS} characters"
         )));
     }
     if trimmed.chars().any(char::is_control) {

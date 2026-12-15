@@ -5092,13 +5092,17 @@ async fn forkguard_agent_roster_lists_only_spawnable_host_profiles() {
         "write_authority": "read_only"
     }))
     .expect_err("oversize selectors are refused at parse time, before the roster");
-    assert!(error.to_string().contains("at most 128 bytes"), "{error}");
+    assert!(
+        error.to_string().contains("at most 128 characters"),
+        "{error}"
+    );
 
-    // The selector envelope is UTF-8 bytes, not chars: 128 four-byte
-    // characters (512 bytes) must fail even though the character count is
-    // legal, while 32 such characters (128 bytes) are at the legal boundary.
-    let four_byte = "\u{1F600}".repeat(32);
-    assert_eq!(four_byte.len(), 128);
+    // The admitted identifier contract stays character-based: a non-ASCII
+    // selector of 128 four-byte characters (512 UTF-8 bytes) must remain
+    // legal so existing profile ids keep resolving, while 129 characters are
+    // refused. The receipt budget absorbs the 512-byte serialized form.
+    let four_byte = "\u{1F600}".repeat(128);
+    assert_eq!(four_byte.len(), 512);
     assert!(
         parse_spawn_request(&json!({
             "prompt": "review the change",
@@ -5106,15 +5110,18 @@ async fn forkguard_agent_roster_lists_only_spawnable_host_profiles() {
             "write_authority": "read_only"
         }))
         .is_ok(),
-        "a selector at the 128-byte boundary is legal"
+        "128 Unicode characters remain legal regardless of UTF-8 byte length"
     );
     let error = parse_spawn_request(&json!({
         "prompt": "review the change",
-        "profile": "\u{1F600}".repeat(128),
+        "profile": "\u{1F600}".repeat(129),
         "write_authority": "read_only"
     }))
-    .expect_err("128 four-byte characters exceed the 128-byte selector boundary");
-    assert!(error.to_string().contains("at most 128 bytes"), "{error}");
+    .expect_err("129 characters exceed the selector character boundary");
+    assert!(
+        error.to_string().contains("at most 128 characters"),
+        "{error}"
+    );
 }
 #[test]
 fn test_resolve_spawn_role_unknown_lists_roles() {

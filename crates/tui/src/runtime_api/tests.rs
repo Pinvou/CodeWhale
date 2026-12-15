@@ -10475,14 +10475,17 @@ fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<
     let root = std::env::temp_dir().join(format!("codewhale-snapshot-cas-{}", Uuid::new_v4()));
     fs::create_dir_all(&root)?;
 
-    // Absent original: a concurrent creation after the switch's write must
-    // not be deleted by rollback, and the conflict is reported explicitly.
+    // Absent original: the switch's own written version comes back from the
+    // persistence critical section. A concurrent creation after the switch's
+    // write must not be deleted by rollback, and the conflict is reported.
     let created = root.join("created.toml");
     let mut snapshot = snapshot_config_for_switch(Some(&created));
     assert!(snapshot.is_some());
-    fs::write(&created, "provider = \"switch\"")?;
-    record_written_config_snapshot(&mut snapshot);
+    let (_, written) =
+        crate::config_persistence::persist_provider_switch(Some(&created), "switch", None)?;
+    // Peer writes immediately after our transaction returns, before rollback.
     fs::write(&created, "provider = \"concurrent\"")?;
+    set_switch_written_snapshot(&mut snapshot, written);
     let conflict = restore_config_snapshot(snapshot)
         .expect_err("a concurrent write must skip rollback and report the conflict");
     assert!(conflict.contains("changed concurrently"), "{conflict}");
@@ -10491,19 +10494,22 @@ fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<
     // Control: an unchanged switch-created file is removed on rollback.
     let removed = root.join("removed.toml");
     let mut snapshot = snapshot_config_for_switch(Some(&removed));
-    fs::write(&removed, "provider = \"switch\"")?;
-    record_written_config_snapshot(&mut snapshot);
+    let (_, written) =
+        crate::config_persistence::persist_provider_switch(Some(&removed), "switch", None)?;
+    set_switch_written_snapshot(&mut snapshot, written);
     restore_config_snapshot(snapshot).expect("unchanged own write restores to absent");
     assert!(!removed.exists());
 
     // Existing original: a concurrent write during the async reload must be
-    // preserved (CAS expected is the switch's own written version).
+    // preserved (CAS expected is the switch's own written version, not a
+    // reread that could pick up the peer's bytes).
     let existing = root.join("existing.toml");
     fs::write(&existing, "provider = \"original\"")?;
     let mut snapshot = snapshot_config_for_switch(Some(&existing));
-    fs::write(&existing, "provider = \"switch\"")?;
-    record_written_config_snapshot(&mut snapshot);
+    let (_, written) =
+        crate::config_persistence::persist_provider_switch(Some(&existing), "switch", None)?;
     fs::write(&existing, "provider = \"concurrent\"")?;
+    set_switch_written_snapshot(&mut snapshot, written);
     let conflict = restore_config_snapshot(snapshot)
         .expect_err("a concurrent write must skip rollback and report the conflict");
     assert!(conflict.contains("changed concurrently"), "{conflict}");
@@ -10513,8 +10519,9 @@ fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<
     let restored = root.join("restored.toml");
     fs::write(&restored, "provider = \"original\"")?;
     let mut snapshot = snapshot_config_for_switch(Some(&restored));
-    fs::write(&restored, "provider = \"switch\"")?;
-    record_written_config_snapshot(&mut snapshot);
+    let (_, written) =
+        crate::config_persistence::persist_provider_switch(Some(&restored), "switch", None)?;
+    set_switch_written_snapshot(&mut snapshot, written);
     restore_config_snapshot(snapshot).expect("unchanged own write restores the snapshot");
     assert_eq!(fs::read_to_string(&restored)?, "provider = \"original\"");
 

@@ -22,6 +22,18 @@ pub fn mutate_config_document<T, F>(path: &Path, mutate: F) -> Result<T>
 where
     F: FnOnce(&mut toml_edit::DocumentMut) -> Result<T>,
 {
+    mutate_config_document_capture(path, mutate).map(|(result, _)| result)
+}
+
+/// Like [`mutate_config_document`], but also returns the exact bytes this call
+/// left on disk (`None` when the file remains absent), captured while the
+/// shared write lock is still held. Callers that must later CAS a rollback
+/// against "the version I wrote" use this instead of rereading the file after
+/// the lock is released, which another writer could interleave.
+pub fn mutate_config_document_capture<T, F>(path: &Path, mutate: F) -> Result<(T, Option<String>)>
+where
+    F: FnOnce(&mut toml_edit::DocumentMut) -> Result<T>,
+{
     with_config_write_lock(path, |path| {
         let original = read_optional_config(path)?;
         let mut document = match original.as_deref() {
@@ -39,10 +51,10 @@ where
         let result = mutate(&mut document)?;
         let body = document.to_string();
         if original.as_deref() == Some(body.as_str()) || (original.is_none() && body.is_empty()) {
-            return Ok(result);
+            return Ok((result, original));
         }
         persist_locked(path, original.as_deref(), body.as_bytes())?;
-        Ok(result)
+        Ok((result, Some(body)))
     })
 }
 

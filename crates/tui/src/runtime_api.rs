@@ -6587,14 +6587,16 @@ fn snapshot_config_for_switch(
     })
 }
 
-/// Record the exact on-disk bytes produced by this switch's last write. The
-/// rollback CAS compares against this version, so a concurrent write that
-/// lands during the async reload is never overwritten by rollback.
-fn record_written_config_snapshot(snapshot: &mut Option<SwitchConfigSnapshot>) {
-    if let Some(snapshot) = snapshot.as_mut()
-        && let Ok(current) = std::fs::read_to_string(&snapshot.path)
-    {
-        snapshot.written = Some(current);
+/// Record the exact bytes the switch's locked config transaction left on disk.
+/// Captured inside the mutation's critical section (never by rereading after
+/// the lock is released), so the rollback CAS compares against this switch's
+/// own version and a peer write landing at any point is preserved.
+fn set_switch_written_snapshot(
+    snapshot: &mut Option<SwitchConfigSnapshot>,
+    written: Option<String>,
+) {
+    if let Some(snapshot) = snapshot.as_mut() {
+        snapshot.written = written;
     }
 }
 
@@ -6737,28 +6739,21 @@ async fn switch_provider(
     // snapshot so a rejected switch never leaves the saved provider/model
     // combination invalid for the next startup.
     let mut config_snapshot = snapshot_config_for_switch(state.config_path.as_deref());
-    config_persistence::persist_root_string_key(
+    match config_persistence::persist_provider_switch(
         state.config_path.as_deref(),
-        "provider",
         &provider_identity,
-    )
-    .map_err(|e| ApiError::internal(format!("Failed to persist provider: {e}")))?;
-    record_written_config_snapshot(&mut config_snapshot);
-
-    if let Some(ref model) = model_override {
-        if let Err(e) = config_persistence::persist_provider_model_key(
-            state.config_path.as_deref(),
-            target,
-            &provider_identity,
-            model,
-        ) {
+        model_override.as_deref().map(|model| (target, model)),
+    ) {
+        Ok((_path, written)) => set_switch_written_snapshot(&mut config_snapshot, written),
+        Err(e) => {
             return Err(switch_error_with_rollback(
-                ApiError::internal(format!("Failed to persist model: {e}")),
+                ApiError::internal(format!("Failed to persist provider switch: {e}")),
                 config_snapshot,
             ));
         }
-        record_written_config_snapshot(&mut config_snapshot);
+    }
 
+    if let Some(ref model) = model_override {
         // Mirror the TUI's Settings update (ui.rs:9398-9406): record the
         // provider→model mapping, and for DeepSeek also pin the global
         // `default_model`. Failures here are non-fatal — the config.toml
