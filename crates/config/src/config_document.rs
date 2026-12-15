@@ -25,12 +25,28 @@ where
     mutate_config_document_capture(path, mutate).map(|(result, _)| result)
 }
 
-/// Like [`mutate_config_document`], but also returns the exact bytes this call
-/// left on disk (`None` when the file remains absent), captured while the
-/// shared write lock is still held. Callers that must later CAS a rollback
-/// against "the version I wrote" use this instead of rereading the file after
-/// the lock is released, which another writer could interleave.
-pub fn mutate_config_document_capture<T, F>(path: &Path, mutate: F) -> Result<(T, Option<String>)>
+/// The exact document bytes around one locked config mutation.
+///
+/// `before` is what the lock observed before applying the mutation; `after`
+/// is what the mutation left on disk (`None` when the file is absent).
+/// Capturing both in the same critical section lets a caller that must roll
+/// back later restore the true preimage — including unrelated updates
+/// committed before the lock — while CASing against its own postimage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMutationVersions {
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Like [`mutate_config_document`], but also returns the exact preimage and
+/// postimage bytes captured while the shared write lock is still held.
+/// Callers that must later CAS a rollback against "the version I wrote" use
+/// this instead of rereading the file after the lock is released, which
+/// another writer could interleave.
+pub fn mutate_config_document_capture<T, F>(
+    path: &Path,
+    mutate: F,
+) -> Result<(T, ConfigMutationVersions)>
 where
     F: FnOnce(&mut toml_edit::DocumentMut) -> Result<T>,
 {
@@ -51,10 +67,22 @@ where
         let result = mutate(&mut document)?;
         let body = document.to_string();
         if original.as_deref() == Some(body.as_str()) || (original.is_none() && body.is_empty()) {
-            return Ok((result, original));
+            return Ok((
+                result,
+                ConfigMutationVersions {
+                    before: original.clone(),
+                    after: original,
+                },
+            ));
         }
         persist_locked(path, original.as_deref(), body.as_bytes())?;
-        Ok((result, Some(body)))
+        Ok((
+            result,
+            ConfigMutationVersions {
+                before: original,
+                after: Some(body),
+            },
+        ))
     })
 }
 

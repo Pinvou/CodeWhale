@@ -10471,21 +10471,17 @@ model = "deepseek-v4-pro"
 }
 
 #[test]
-fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<()> {
+fn switch_snapshot_restores_true_preimage_and_cas_guards_later_writes() -> Result<()> {
     let root = std::env::temp_dir().join(format!("codewhale-snapshot-cas-{}", Uuid::new_v4()));
     fs::create_dir_all(&root)?;
 
-    // Absent original: the switch's own written version comes back from the
-    // persistence critical section. A concurrent creation after the switch's
-    // write must not be deleted by rollback, and the conflict is reported.
+    // Absent original: the locked mutation captures before/after. A peer
+    // creation after the switch's write must not be deleted by rollback.
     let created = root.join("created.toml");
-    let mut snapshot = snapshot_config_for_switch(Some(&created));
-    assert!(snapshot.is_some());
-    let (_, written) =
+    let (path, versions) =
         crate::config_persistence::persist_provider_switch(Some(&created), "switch", None)?;
-    // Peer writes immediately after our transaction returns, before rollback.
+    let snapshot = switch_config_snapshot(path, versions);
     fs::write(&created, "provider = \"concurrent\"")?;
-    set_switch_written_snapshot(&mut snapshot, written);
     let conflict = restore_config_snapshot(snapshot)
         .expect_err("a concurrent write must skip rollback and report the conflict");
     assert!(conflict.contains("changed concurrently"), "{conflict}");
@@ -10493,23 +10489,65 @@ fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<
 
     // Control: an unchanged switch-created file is removed on rollback.
     let removed = root.join("removed.toml");
-    let mut snapshot = snapshot_config_for_switch(Some(&removed));
-    let (_, written) =
+    let (path, versions) =
         crate::config_persistence::persist_provider_switch(Some(&removed), "switch", None)?;
-    set_switch_written_snapshot(&mut snapshot, written);
+    let snapshot = switch_config_snapshot(path, versions);
     restore_config_snapshot(snapshot).expect("unchanged own write restores to absent");
     assert!(!removed.exists());
 
+    // Existing original with a peer update committed BEFORE the switch's
+    // locked mutation: rollback restores the locked preimage, preserving the
+    // unrelated update instead of reverting to a pre-lock stale snapshot.
+    let pre_locked = root.join("pre-locked.toml");
+    let original = "provider = \"original\"\nreasoning_effort = \"low\"\n";
+    let peer_update = "provider = \"original\"\nreasoning_effort = \"high\"\n";
+    fs::write(&pre_locked, original)?;
+    fs::write(&pre_locked, peer_update)?;
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&pre_locked), "switch", None)?;
+    assert_eq!(
+        versions.before.as_deref(),
+        Some(peer_update),
+        "the preimage must be the version observed under the lock"
+    );
+    assert!(
+        versions
+            .after
+            .as_deref()
+            .is_some_and(|after| after.contains("provider = \"switch\"")
+                && after.contains("reasoning_effort = \"high\"")),
+        "postimage should combine our write with the pre-lock update: {:?}",
+        versions.after
+    );
+    let snapshot = switch_config_snapshot(path, versions);
+    restore_config_snapshot(snapshot).expect("rollback restores the true pre-lock preimage");
+    assert_eq!(
+        fs::read_to_string(&pre_locked)?,
+        peer_update,
+        "rollback must preserve unrelated updates committed before the lock"
+    );
+
+    // Originally-absent file created by a peer BEFORE the locked mutation:
+    // the preimage is that peer document, so rollback restores it rather than
+    // removing the file and the peer's update.
+    let created_before = root.join("created-before.toml");
+    let peer_created = "provider = \"peer\"\nreasoning_effort = \"high\"\n";
+    fs::write(&created_before, peer_created)?;
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&created_before), "switch", None)?;
+    assert_eq!(versions.before.as_deref(), Some(peer_created));
+    let snapshot = switch_config_snapshot(path, versions);
+    restore_config_snapshot(snapshot).expect("rollback restores the peer-created preimage");
+    assert_eq!(fs::read_to_string(&created_before)?, peer_created);
+
     // Existing original: a concurrent write during the async reload must be
-    // preserved (CAS expected is the switch's own written version, not a
-    // reread that could pick up the peer's bytes).
+    // preserved (CAS expected is the switch's own written version).
     let existing = root.join("existing.toml");
     fs::write(&existing, "provider = \"original\"")?;
-    let mut snapshot = snapshot_config_for_switch(Some(&existing));
-    let (_, written) =
+    let (path, versions) =
         crate::config_persistence::persist_provider_switch(Some(&existing), "switch", None)?;
+    let snapshot = switch_config_snapshot(path, versions);
     fs::write(&existing, "provider = \"concurrent\"")?;
-    set_switch_written_snapshot(&mut snapshot, written);
     let conflict = restore_config_snapshot(snapshot)
         .expect_err("a concurrent write must skip rollback and report the conflict");
     assert!(conflict.contains("changed concurrently"), "{conflict}");
@@ -10518,13 +10556,76 @@ fn restore_config_snapshot_uses_the_switches_written_version_as_cas() -> Result<
     // Control: an unchanged switch-written existing file restores original.
     let restored = root.join("restored.toml");
     fs::write(&restored, "provider = \"original\"")?;
-    let mut snapshot = snapshot_config_for_switch(Some(&restored));
-    let (_, written) =
+    let (path, versions) =
         crate::config_persistence::persist_provider_switch(Some(&restored), "switch", None)?;
-    set_switch_written_snapshot(&mut snapshot, written);
+    let snapshot = switch_config_snapshot(path, versions);
     restore_config_snapshot(snapshot).expect("unchanged own write restores the snapshot");
     assert_eq!(fs::read_to_string(&restored)?, "provider = \"original\"");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_rejects_kimi_code_claude_alias_before_persist_and_valid_model_reloads()
+-> Result<()> {
+    // The generic Moonshot normalization passes a Claude-Code-style alias
+    // like `k3[1m]` through, but Config::validate rejects it on the Kimi Code
+    // membership route. set_config must run that endpoint-aware check before
+    // persisting so a successful response can never save a model the next
+    // config load refuses.
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-kimi-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    let original = r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "moonshot-test-key"
+base_url = "https://api.kimi.com/coding/v1"
+model = "k3"
+"#;
+    fs::write(&config_file, original)?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    for persist in [false, true] {
+        let (status, body) =
+            post_set_config(&client, &addr, "default_model", "k3[1m]", persist).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the Kimi Code Claude alias must be rejected before persistence (persist={persist}), body: {body}"
+        );
+    }
+    let persisted = fs::read_to_string(&config_file)?;
+    assert_eq!(
+        persisted, original,
+        "a rejected default_model must leave config.toml untouched"
+    );
+    let loaded = crate::config::Config::load(Some(config_file.clone()), None)?;
+    assert_eq!(loaded.default_model(), "k3");
+
+    // Positive control: a valid Kimi Code membership id persists and the
+    // saved config reloads through Config::load.
+    let (status, body) = post_set_config(&client, &addr, "default_model", "k3.1-pro", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a valid Kimi Code membership id must persist, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("model = \"k3.1-pro\""),
+        "valid Kimi Code model must land in the provider table. Actual config:\n{persisted}"
+    );
+    let loaded = crate::config::Config::load(Some(config_file.clone()), None)?;
+    assert_eq!(loaded.default_model(), "k3.1-pro");
+
+    handle.abort();
     Ok(())
 }
 

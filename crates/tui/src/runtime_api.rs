@@ -6562,42 +6562,27 @@ struct SwitchProviderResponse {
 
 /// Snapshot of the config file around one provider-switch transaction.
 ///
-/// `original` is the pre-switch bytes (or `None` when the file was absent);
-/// `written` is the exact bytes this switch last wrote, captured before the
-/// async reload so rollback CASes against the switch's own version instead of
-/// whatever another request may have written meanwhile.
+/// `before` and `written` are both captured by the switch's single locked
+/// mutation (`persist_provider_switch`): `before` is the true preimage the
+/// lock observed (including unrelated updates committed before the lock), and
+/// `written` is the exact postimage this switch left on disk. Rollback
+/// restores `before` only while the file still equals `written`, preserving
+/// both pre-lock peer updates and later concurrent writes.
 struct SwitchConfigSnapshot {
     path: std::path::PathBuf,
-    original: Option<String>,
+    before: Option<String>,
     written: Option<String>,
 }
 
-/// Snapshot the config file before a provider switch so a failed validation
-/// can restore the prior on-disk state instead of leaving an unloadable
-/// provider/model combination persisted.
-fn snapshot_config_for_switch(
-    config_path: Option<&std::path::Path>,
+fn switch_config_snapshot(
+    path: std::path::PathBuf,
+    versions: codewhale_config::ConfigMutationVersions,
 ) -> Option<SwitchConfigSnapshot> {
-    let path = crate::config_persistence::config_toml_path(config_path).ok()?;
-    let original = std::fs::read_to_string(&path).ok();
     Some(SwitchConfigSnapshot {
         path,
-        original,
-        written: None,
+        before: versions.before,
+        written: versions.after,
     })
-}
-
-/// Record the exact bytes the switch's locked config transaction left on disk.
-/// Captured inside the mutation's critical section (never by rereading after
-/// the lock is released), so the rollback CAS compares against this switch's
-/// own version and a peer write landing at any point is preserved.
-fn set_switch_written_snapshot(
-    snapshot: &mut Option<SwitchConfigSnapshot>,
-    written: Option<String>,
-) {
-    if let Some(snapshot) = snapshot.as_mut() {
-        snapshot.written = written;
-    }
 }
 
 /// Restore the pre-switch config only if nobody changed the file after this
@@ -6610,10 +6595,13 @@ fn restore_config_snapshot(snapshot: Option<SwitchConfigSnapshot>) -> Result<(),
     let Some(written) = snapshot.written.as_deref() else {
         return Ok(());
     };
+    if snapshot.before.as_deref() == Some(written) {
+        return Ok(());
+    }
     let current = std::fs::read_to_string(&snapshot.path).ok();
-    match snapshot.original.as_deref() {
-        Some(original) => {
-            if current.as_deref() == Some(original) {
+    match snapshot.before.as_deref() {
+        Some(before) => {
+            if current.as_deref() == Some(before) {
                 return Ok(());
             }
             if current.as_deref() != Some(written) {
@@ -6625,7 +6613,7 @@ fn restore_config_snapshot(snapshot: Option<SwitchConfigSnapshot>) -> Result<(),
             codewhale_config::replace_config_document_if_unchanged(
                 &snapshot.path,
                 Some(written),
-                original,
+                before,
             )
             .map_err(|error| format!("could not restore the pre-switch config: {error}"))
         }
@@ -6708,13 +6696,17 @@ async fn switch_provider(
     let model_override: Option<String> = match req.model.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(raw) => {
-            let endpoint_owns_model_ids = {
+            let (endpoint_owns_model_ids, target_base_url) = {
                 let config = state.config.read();
-                crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, target)
+                (
+                    crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, target),
+                    crate::route_runtime::dispatch_base_url_for(&config, target),
+                )
             };
             Some(normalize_runtime_config_model(
                 target,
                 endpoint_owns_model_ids,
+                &target_base_url,
                 raw,
             )?)
         }
@@ -6738,13 +6730,13 @@ async fn switch_provider(
     // `default_text_model` that the new provider cannot serve), restore the
     // snapshot so a rejected switch never leaves the saved provider/model
     // combination invalid for the next startup.
-    let mut config_snapshot = snapshot_config_for_switch(state.config_path.as_deref());
+    let mut config_snapshot: Option<SwitchConfigSnapshot> = None;
     match config_persistence::persist_provider_switch(
         state.config_path.as_deref(),
         &provider_identity,
         model_override.as_deref().map(|model| (target, model)),
     ) {
-        Ok((_path, written)) => set_switch_written_snapshot(&mut config_snapshot, written),
+        Ok((path, versions)) => config_snapshot = switch_config_snapshot(path, versions),
         Err(e) => {
             return Err(switch_error_with_rollback(
                 ApiError::internal(format!("Failed to persist provider switch: {e}")),
@@ -7011,12 +7003,19 @@ async fn set_config(
         // for every other active provider the value lands in that provider's
         // own table and cannot seed another provider's route.
         "model" | "default_model" => {
-            let endpoint_owns_model_ids = {
+            let (endpoint_owns_model_ids, base_url) = {
                 let config = state.config.read();
-                crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, active_route.0)
+                (
+                    crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, active_route.0),
+                    crate::route_runtime::dispatch_base_url_for(&config, active_route.0),
+                )
             };
-            value =
-                normalize_runtime_config_model(active_route.0, endpoint_owns_model_ids, &value)?;
+            value = normalize_runtime_config_model(
+                active_route.0,
+                endpoint_owns_model_ids,
+                &base_url,
+                &value,
+            )?;
         }
         "tool_schema_policy" => {
             value = crate::config::ToolSchemaPolicy::parse(&value)
@@ -7235,6 +7234,7 @@ async fn set_config(
 fn normalize_runtime_config_model(
     provider: ApiProvider,
     endpoint_owns_model_ids: bool,
+    base_url: &str,
     value: &str,
 ) -> Result<String, ApiError> {
     let value = value.trim();
@@ -7252,7 +7252,7 @@ fn normalize_runtime_config_model(
     // `route_runtime::dispatch_endpoint_owns_model_ids`, never from
     // `Config::base_url_for_route`.
     if endpoint_owns_model_ids {
-        return crate::config::normalize_custom_model_id(value).ok_or_else(|| {
+        let normalized = crate::config::normalize_custom_model_id(value).ok_or_else(|| {
             // On a custom endpoint the only rejections are blank and control
             // characters; naming the official catalog here would point the
             // operator at a list this endpoint does not serve (the subagent
@@ -7262,15 +7262,24 @@ fn normalize_runtime_config_model(
                 provider.as_str(),
                 crate::config::MAX_CUSTOM_MODEL_ID_BYTES
             ))
-        });
+        })?;
+        crate::config::validate_kimi_code_api_model_id(provider, base_url, &normalized)
+            .map_err(ApiError::bad_request)?;
+        return Ok(normalized);
     }
     validate_route(provider, value).map_err(ApiError::bad_request)?;
-    normalize_model_name_for_provider(provider, value).ok_or_else(|| {
+    let normalized = normalize_model_name_for_provider(provider, value).ok_or_else(|| {
         ApiError::bad_request(format!(
             "Invalid model '{value}' for provider '{}'.",
             provider.as_str()
         ))
-    })
+    })?;
+    // Official Kimi Code / Moonshot direct routes reject cross-route and
+    // Claude-alias ids at Config::validate; run that endpoint-aware check
+    // before persisting so a saved model never fails the next config load.
+    crate::config::validate_kimi_code_api_model_id(provider, base_url, &normalized)
+        .map_err(ApiError::bad_request)?;
+    Ok(normalized)
 }
 
 async fn reload_config(

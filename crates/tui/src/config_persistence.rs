@@ -27,16 +27,16 @@ where
     codewhale_config::mutate_config_document(path, mutate)
 }
 
-/// Like [`mutate_config_document`], but returns the exact bytes the locked
-/// mutation left on disk (`None` when the file remains absent).
+/// Like [`mutate_config_document`], but returns the exact preimage and
+/// postimage bytes the locked mutation observed/left on disk.
 pub(crate) fn mutate_config_document_capture<F>(
     path: &Path,
     mutate: F,
-) -> anyhow::Result<Option<String>>
+) -> anyhow::Result<codewhale_config::ConfigMutationVersions>
 where
     F: FnOnce(&mut toml_edit::DocumentMut) -> anyhow::Result<()>,
 {
-    codewhale_config::mutate_config_document_capture(path, mutate).map(|((), written)| written)
+    codewhale_config::mutate_config_document_capture(path, mutate).map(|((), versions)| versions)
 }
 
 /// Atomically replace `path` with `body` via a same-directory temp file and
@@ -297,18 +297,19 @@ pub(crate) fn persist_provider_model_key(
 }
 
 /// Persist the provider key and optional model key in one locked config
-/// transaction, returning the exact bytes it left on disk.
+/// transaction, returning the exact preimage and postimage bytes from that
+/// critical section.
 ///
 /// Both keys are written under a single acquisition of the shared config lock
-/// so another writer cannot interleave between them, and the returned body is
-/// captured inside that critical section. A rollback can therefore CAS against
-/// the switch's own version without any reread window where a peer's write
-/// could be mistaken for ours.
+/// so another writer cannot interleave between them, and both versions are
+/// captured inside it. A rollback can therefore restore the true preimage the
+/// mutation observed (preserving unrelated updates committed before the lock)
+/// while CASing against the switch's own postimage.
 pub(crate) fn persist_provider_switch(
     config_path: Option<&Path>,
     provider_identity: &str,
     model: Option<(ApiProvider, &str)>,
-) -> anyhow::Result<(PathBuf, Option<String>)> {
+) -> anyhow::Result<(PathBuf, codewhale_config::ConfigMutationVersions)> {
     let model_segments: Option<Vec<String>> = match model {
         None => None,
         Some((ApiProvider::Deepseek | ApiProvider::DeepseekCN, _)) => {
@@ -332,7 +333,7 @@ pub(crate) fn persist_provider_switch(
         }
     };
     let path = config_toml_path(config_path)?;
-    let written = mutate_config_document_capture(&path, |doc| {
+    let versions = mutate_config_document_capture(&path, |doc| {
         set_document_value(doc, &["provider"], provider_identity)?;
         if let (Some(segments), Some((_, value))) = (&model_segments, model) {
             let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
@@ -340,7 +341,7 @@ pub(crate) fn persist_provider_switch(
         }
         Ok(())
     })?;
-    Ok((path, written))
+    Ok((path, versions))
 }
 
 fn provider_base_url_table_key(provider: ApiProvider) -> anyhow::Result<&'static str> {
