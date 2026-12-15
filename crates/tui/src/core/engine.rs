@@ -302,6 +302,9 @@ impl std::fmt::Debug for ExtraTools {
 /// standalone operation without a host or a separate configuration file.
 #[derive(Debug, Clone, Default)]
 pub struct EngineHostOptions {
+    /// These names belong to the embedding host. Local plugins and replacement
+    /// overrides cannot claim them, even on a restricted turn without the tool.
+    pub reserved_native_tool_names: Vec<String>,
     /// Optional request-only reference for the latest non-tool input, including
     /// host-initiated turns. It does not change the pinned prefix or history.
     pub primary_request_input_context: Option<PrimaryRequestInputContext>,
@@ -5865,8 +5868,11 @@ impl Engine {
         // Load plugin tools from the user's tools directory and apply any
         // config.toml overrides. Explicit overrides win over auto-discovered
         // scripts with the same tool name.
-        let plugin_tool_names =
-            configure_plugin_tools(&mut tool_registry, self.config.tools.as_ref());
+        let plugin_tool_names = configure_plugin_tools(
+            &mut tool_registry,
+            self.config.tools.as_ref(),
+            &self.config.host.reserved_native_tool_names,
+        );
 
         let mcp_state = if self.active_turn_tool_security.is_none()
             && self.config.features.enabled(Feature::Mcp)
@@ -8974,6 +8980,7 @@ fn plugin_tools_dir(tools_config: Option<&crate::config::ToolsConfig>) -> PathBu
 fn configure_plugin_tools(
     tool_registry: &mut crate::tools::ToolRegistry,
     tools_config: Option<&crate::config::ToolsConfig>,
+    reserved_names: &[String],
 ) -> std::collections::HashSet<String> {
     let names_before: std::collections::HashSet<String> = tool_registry
         .names()
@@ -8982,12 +8989,19 @@ fn configure_plugin_tools(
         .collect();
 
     let plugin_dir = plugin_tools_dir(tools_config);
-    tool_registry.load_plugins(&plugin_dir);
+    let reserved = |name: &str| {
+        reserved_names
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
+    };
+    tool_registry.load_plugins_matching(&plugin_dir, |name| !reserved(name));
 
     if let Some(tools_config) = tools_config
         && let Some(ref overrides) = tools_config.overrides
     {
-        tool_registry.apply_overrides(overrides, &plugin_dir);
+        tool_registry.apply_overrides_matching(overrides, &plugin_dir, |name, entry| {
+            !reserved(name) || matches!(entry, crate::config::ToolOverride::Disabled)
+        });
     }
 
     let names_after: std::collections::HashSet<String> = tool_registry
