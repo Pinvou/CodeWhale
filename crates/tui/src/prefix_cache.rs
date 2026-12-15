@@ -1016,6 +1016,37 @@ mod tests {
     }
 
     #[test]
+    fn preparer_refusal_warm_cache_reuses_wire_digest_across_declaration_types() {
+        // Review 6360933162 nonblocking gap: the committed regression only
+        // covered cold fingerprints. A cache warmed by a preparer-refusal
+        // declaration must serve the wire-equivalent plain tool as a hit with
+        // the same digest, while an author opt-out (which emits strict:false)
+        // must miss into its own entry.
+        let mut refusal = make_tool("weather");
+        refusal.strict = Some(false);
+        refusal.strict_preparer_refusal = true;
+        let plain = make_tool("weather");
+        let mut opt_out = make_tool("weather");
+        opt_out.strict = Some(false);
+
+        let mut cache = ToolCatalogCache::new();
+        let refusal_fp = cache.fingerprint_for(std::slice::from_ref(&refusal));
+        let warm_plain_fp = cache.fingerprint_for(std::slice::from_ref(&plain));
+        assert_eq!(
+            refusal_fp.sha256_hex, warm_plain_fp.sha256_hex,
+            "wire-equivalent plain declaration must hit the refusal-warmed cache"
+        );
+        assert_eq!(cache.len(), 1, "warm plain lookup must not add an entry");
+
+        let opt_out_fp = cache.fingerprint_for(std::slice::from_ref(&opt_out));
+        assert_ne!(
+            opt_out_fp.sha256_hex, warm_plain_fp.sha256_hex,
+            "author opt-out strict:false must keep its own digest"
+        );
+        assert_eq!(cache.len(), 2, "author opt-out must miss into a new entry");
+    }
+
+    #[test]
     fn same_prefix_produces_same_fingerprint() {
         let a = PrefixFingerprint::compute("hello world", None);
         let b = PrefixFingerprint::compute("hello world", None);
