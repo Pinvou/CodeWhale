@@ -354,11 +354,18 @@ fn tool_set_identity(tools: &[Tool]) -> u64 {
     for tool in tools {
         tool.name.hash(&mut hasher);
         tool.description.hash(&mut hasher);
-        // `strict` participates in `tool_to_api_json` output (it is part of
-        // the wire-format the chat API receives), so it MUST be part of the
-        // identity. Omitting it lets two semantically different catalogs
-        // collide and serve a stale fingerprint.
-        tool.strict.hash(&mut hasher);
+        // The effective `strict` flag participates in `tool_to_api_json`
+        // output (the wire shape the chat API receives), so it MUST be part
+        // of the identity. A preparer refusal omits the field from the wire
+        // declaration, so hash the emitted value rather than the raw catalog
+        // slot; omitting it would let semantically different catalogs collide
+        // and serve a stale fingerprint.
+        let wire_strict = if tool.strict_preparer_refusal {
+            None
+        } else {
+            tool.strict
+        };
+        wire_strict.hash(&mut hasher);
         // Walk the schema JSON directly instead of materializing it as a
         // String. For a 60-tool catalog this saves ~25-40 KB of allocation
         // on every cache miss.
@@ -721,6 +728,7 @@ pub(crate) fn tool_to_api_json(tool: &Tool) -> Option<String> {
         }
     });
     if let Some(strict) = tool.strict
+        && !tool.strict_preparer_refusal
         && let Some(function) = value.get_mut("function")
     {
         function["strict"] = serde_json::json!(strict);
@@ -968,6 +976,43 @@ mod tests {
             cache_control: None,
             strict_preparer_refusal: false,
         }
+    }
+
+    #[test]
+    fn preparer_refusal_diagnostic_matches_wire_omitted_strict_flag() {
+        // A strict preparer refusal omits `strict` from the Chat declaration;
+        // the prefix diagnostic and fingerprint must describe that same wire
+        // shape instead of reporting `strict: false`. Author opt-outs still
+        // transmit `strict: false` and stay distinguishable.
+        let mut refusal = make_tool("weather");
+        refusal.strict = Some(false);
+        refusal.strict_preparer_refusal = true;
+        let refusal_json = tool_to_api_json(&refusal).expect("refusal diagnostic");
+        assert!(
+            !refusal_json.contains("\"strict\""),
+            "preparer refusal must not report a strict field: {refusal_json}"
+        );
+
+        let mut opt_out = make_tool("weather");
+        opt_out.strict = Some(false);
+        let opt_out_json = tool_to_api_json(&opt_out).expect("opt-out diagnostic");
+        assert!(
+            opt_out_json.contains("\"strict\":false"),
+            "author opt-out must keep its wire strict flag: {opt_out_json}"
+        );
+
+        let plain = make_tool("weather");
+        let refusal_fp = PrefixFingerprint::compute("system", Some(std::slice::from_ref(&refusal)));
+        let opt_out_fp = PrefixFingerprint::compute("system", Some(std::slice::from_ref(&opt_out)));
+        let plain_fp = PrefixFingerprint::compute("system", Some(std::slice::from_ref(&plain)));
+        assert_eq!(
+            refusal_fp.combined_sha256, plain_fp.combined_sha256,
+            "refusal diagnostic must match the wire-equivalent no-flag tool"
+        );
+        assert_ne!(
+            opt_out_fp.combined_sha256, plain_fp.combined_sha256,
+            "author opt-out wire flag must remain part of the identity"
+        );
     }
 
     #[test]
