@@ -358,6 +358,7 @@ impl ToolRegistry {
                     input_examples: None,
                     strict: tool.strict(),
                     cache_control: None,
+                    strict_preparer_refusal: false,
                 }
             })
             .collect()

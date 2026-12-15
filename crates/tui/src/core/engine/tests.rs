@@ -5967,6 +5967,7 @@ fn catalog_tool(name: &str) -> Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 
@@ -8487,6 +8488,7 @@ async fn request_selector_distinguishes_absent_tools_from_present_empty_tools() 
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let selected = active_tools_for_request(
         &[deferred_only],
@@ -8640,6 +8642,7 @@ async fn request_snapshot_reports_registry_provenance_for_the_transmitted_catalo
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }]);
 
     // The same surface context `handle_send_message` resolves for a real turn:
@@ -13956,6 +13959,7 @@ fn api_tool(name: &str) -> Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 
@@ -29482,6 +29486,7 @@ fn caller_policy_defaults_to_direct() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let direct = ToolCaller {
         caller_type: "direct".to_string(),
@@ -29509,6 +29514,7 @@ fn tool_search_activates_discovered_deferred_tools() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
         Tool {
             tool_type: None,
@@ -29520,6 +29526,7 @@ fn tool_search_activates_discovered_deferred_tools() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
     ];
     let always_load = HashSet::new();
@@ -29636,6 +29643,7 @@ fn tool_search_catalog_with_matches(count: usize) -> Vec<Tool> {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         })
         .collect::<Vec<_>>();
     let always_load = HashSet::new();
@@ -29772,6 +29780,7 @@ fn missing_tool_error_message_offers_suggestions() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
         Tool {
             tool_type: None,
@@ -29783,6 +29792,7 @@ fn missing_tool_error_message_offers_suggestions() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
     ];
 
@@ -29807,6 +29817,7 @@ fn missing_tool_scenario() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         let message = missing_tool_error_message("totally_unknown_tool", &catalog);
@@ -35597,6 +35608,7 @@ async fn booting_turn_refresh_appends_newly_ready_server_tools_deferred() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }];
 
     engine
@@ -36547,6 +36559,7 @@ fn heavy_deferred_tool(name: &str, description_bytes: usize) -> crate::models::T
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 
@@ -39120,6 +39133,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: Some(false),
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let plain_object = crate::models::Tool {
         tool_type: Some("function".to_string()),
@@ -39135,6 +39149,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let bounded_string = crate::models::Tool {
         tool_type: Some("function".to_string()),
@@ -39150,6 +39165,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let nested_composition = crate::models::Tool {
         tool_type: Some("function".to_string()),
@@ -39171,6 +39187,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let original_relaxed_schema = relaxed_union.input_schema.clone();
     let catalog = vec![
@@ -39538,6 +39555,7 @@ fn strict_tool_choice_probe_tool() -> crate::models::Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 

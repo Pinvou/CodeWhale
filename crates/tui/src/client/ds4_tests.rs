@@ -78,6 +78,7 @@ fn named_ds4_route_removes_unsupported_strict_tool_flag() -> Result<()> {
         input_examples: None,
         strict: Some(true),
         cache_control: None,
+        strict_preparer_refusal: false,
     }]);
 
     let outbound = client.prepare_outbound_request(request, true)?;
@@ -159,6 +160,7 @@ fn ds4_normalizes_an_explicit_non_strict_tool_before_clearing_the_flag() -> Resu
         input_examples: None,
         strict: Some(false),
         cache_control: None,
+        strict_preparer_refusal: false,
     }]);
     let outbound = client.prepare_outbound_request(req, true)?;
     let tool = &outbound.body["tools"][0];

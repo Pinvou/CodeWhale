@@ -335,6 +335,7 @@ pub(crate) fn ensure_advanced_tooling(
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         });
     }
 
@@ -389,6 +390,7 @@ pub(crate) fn ensure_advanced_tooling(
             // being dropped by strict mode (review 4689524086).
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         });
     }
 }
@@ -1071,6 +1073,7 @@ pub(crate) fn active_tools_for_request(
         crate::config::ToolSchemaPolicy::Relaxed => {
             for tool in &mut tools {
                 tool.strict = Some(false);
+                tool.strict_preparer_refusal = false;
             }
         }
         crate::config::ToolSchemaPolicy::Auto if strict_tool_mode => {
@@ -1099,6 +1102,7 @@ pub(crate) fn active_tools_for_request(
                 if let Some(schema) = original {
                     tool.input_schema = schema;
                     tool.strict = Some(false);
+                    tool.strict_preparer_refusal = false;
                 }
             }
         }

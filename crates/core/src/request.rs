@@ -301,6 +301,14 @@ pub struct Tool {
     /// earlier "Moonshot-only wire" wording).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
+    /// Whether the strict preparer set `strict: Some(false)` because this
+    /// tool's schema could not be faithfully represented under the strict
+    /// contract, as opposed to an author-declared relaxed opt-out. Provider
+    /// serializers keep refusals on their normal schema-sanitizer lane (e.g.
+    /// the Kimi normalizer still handles a nullable object root) and only
+    /// route author opt-outs through the explicit relaxed lane.
+    #[serde(skip)]
+    pub strict_preparer_refusal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
 }
@@ -331,6 +339,7 @@ mod tests {
                 defer_loading: None,
                 input_examples: None,
                 strict: None,
+                strict_preparer_refusal: false,
                 cache_control: None,
             }]),
             tool_choice: Some(json!({"type": "auto"})),

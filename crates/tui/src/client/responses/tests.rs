@@ -661,6 +661,7 @@ fn concentrate_responses_body_sends_only_documented_fields() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }]);
 
     let body = build_responses_body_for_provider(
@@ -1733,6 +1734,7 @@ fn responses_function_tool_sanitizes_root_composition_schema() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
 
     let payload = tool_to_responses_function(&tool);
@@ -1779,6 +1781,7 @@ fn responses_function_tool_trims_description_before_constraint_note() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
 
     let payload = tool_to_responses_function(&tool);
@@ -1806,6 +1809,7 @@ fn responses_function_tool_leaves_description_unchanged_without_constraint_note(
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
 
     let payload = tool_to_responses_function(&tool);

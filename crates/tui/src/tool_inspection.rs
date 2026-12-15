@@ -848,6 +848,7 @@ mod tests {
             input_examples: None,
             strict: Some(true),
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 

@@ -1310,6 +1310,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
                 "strict mode: tool fails closed by name (runtime requires schema-optional parameters); marking relaxed per the built-in tool directive"
             );
             tool.strict = Some(false);
+            tool.strict_preparer_refusal = true;
             all_strict = false;
             continue;
         }
@@ -1340,6 +1341,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
                 "strict mode: schema past the gate's document cap; marking relaxed per the built-in tool directive"
             );
             tool.strict = Some(false);
+            tool.strict_preparer_refusal = true;
             all_strict = false;
             continue;
         }
@@ -1415,6 +1417,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
                 strict_gate_memo_record(key, &entry);
             }
             tool.strict = Some(false);
+            tool.strict_preparer_refusal = true;
             all_strict = false;
         }
     }
@@ -1679,11 +1682,16 @@ fn apply_strict_gate_verdict(tool: &mut Tool, entry: &StrictGateMemoEntry, all_s
         // Explicit relaxed marking: a tool whose schema cannot be faithfully
         // rewritten under the documented strict subset ships its authored
         // schema with `strict: false` on the wire (the same explicit relaxed
-        // lane tool_search rides), never a silently degraded shape.
+        // lane tool_search rides), never a silently degraded shape. The
+        // refusal marker keeps this distinct from an author opt-out so the
+        // Kimi normalizer still gets to handle schemas it supports (e.g. a
+        // nullable object root).
         tool.strict = Some(false);
+        tool.strict_preparer_refusal = true;
         *all_strict = false;
         return;
     }
+    tool.strict_preparer_refusal = false;
     if let Some(normalized) = &entry.normalized {
         tool.input_schema = normalized.clone();
     }
@@ -13384,6 +13392,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -14930,6 +14939,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
@@ -19103,6 +19113,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         assert!(prepare_tools_for_strict_mode(&mut tools));
@@ -20661,6 +20672,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
@@ -20713,6 +20725,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         assert!(!prepare_tools_for_strict_mode(&mut tools));
@@ -32114,6 +32127,7 @@ mod kimi_tests {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }];
             let all = prepare_tools_for_strict_mode(&mut tools);
             (all, tools[0].strict)
@@ -35825,6 +35839,7 @@ mod strict_fixwave_r24 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -35982,6 +35997,7 @@ mod strict_fixwave_r23 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -36576,6 +36592,7 @@ mod strict_fixwave_r21 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -36915,6 +36932,7 @@ mod strict_fixwave_r25 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -37054,6 +37072,7 @@ mod strict_fixwave_r26 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -37240,6 +37259,7 @@ mod strict_fixwave_r27 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -37628,6 +37648,7 @@ mod strict_fixwave_r28 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -38120,6 +38141,7 @@ mod strict_fixwave_r29 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -38652,6 +38674,7 @@ mod strict_fixwave_r30 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -38834,6 +38857,7 @@ mod strict_fixwave_r31 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -39295,6 +39319,7 @@ mod strict_fixwave_r32 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -39751,6 +39776,7 @@ mod strict_fixwave_r33 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -40372,6 +40398,7 @@ mod strict_fixwave_r36 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -40633,6 +40660,7 @@ mod strict_fixwave_r37 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -41003,6 +41031,7 @@ mod strict_fixwave_r38 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -41422,6 +41451,7 @@ mod strict_fixwave_r39 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -42083,6 +42113,7 @@ mod strict_fixwave_r40 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -42928,6 +42959,7 @@ mod strict_fixwave_r40_perf {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }
         };
         let mut wide = vec![union_tool(600)];
@@ -43010,6 +43042,7 @@ mod strict_fixwave_r40_perf {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
         let _ = prepare_tools_for_strict_mode(&mut tools);
         assert!(
@@ -43044,6 +43077,7 @@ mod strict_fixwave_r40_perf {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
         let _ = prepare_tools_for_strict_mode(&mut big_tools);
         assert!(
@@ -43076,6 +43110,7 @@ mod strict_fixwave_r41 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -43657,6 +43692,7 @@ mod strict_fixwave_r42 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -44219,6 +44255,7 @@ mod strict_fixwave_r43 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -44432,6 +44469,7 @@ mod strict_fixwave_r43_defects {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -44629,6 +44667,7 @@ mod strict_fixwave_r43_coverage {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -44820,6 +44859,7 @@ mod strict_fixwave_r44 {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -44962,6 +45002,7 @@ mod strict_fixwave_r44_defs {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -45154,6 +45195,7 @@ mod strict_fixwave_r45_multiples {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -45411,6 +45453,7 @@ mod strict_fixwave_r46_coverage_budget {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -45622,6 +45665,7 @@ mod strict_fixwave_r46_memo_bound {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -45855,6 +45899,7 @@ mod strict_fixwave_r47_review {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -46392,6 +46437,7 @@ mod strict_fixwave_r48_covxai {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -46976,6 +47022,7 @@ mod strict_fixwave_r48_perf {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -47143,6 +47190,7 @@ mod strict_fixwave_r48_perf {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }];
             let all = prepare_tools_for_strict_mode(&mut tools);
             (all, tools[0].strict)
@@ -47409,6 +47457,7 @@ mod strict_fail_closed_ref_family {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -47524,6 +47573,7 @@ mod strict_fail_closed_ref_chain {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -47617,6 +47667,7 @@ mod strict_fail_closed_additional_items {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -47684,6 +47735,7 @@ mod strict_fail_closed_type_spellings {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -47784,6 +47836,7 @@ mod strict_fixwave_judge_soundness {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
         let all = prepare_tools_for_strict_mode(&mut tools);
         (all, tools[0].strict)
