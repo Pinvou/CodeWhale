@@ -392,6 +392,7 @@ fn make_server(command: Option<&str>, args: &[&str], url: Option<&str>) -> McpSe
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     }
 }
 

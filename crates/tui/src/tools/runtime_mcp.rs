@@ -60,6 +60,7 @@ pub fn parse_mcp_command(input: &str) -> Result<ParsedMcpServer> {
                 oauth: None,
                 oauth_resource: None,
                 reviewed_plugin: None,
+                host_denies_provider_access: false,
             },
         });
     }
@@ -105,6 +106,7 @@ pub fn parse_mcp_command(input: &str) -> Result<ParsedMcpServer> {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     })
 }

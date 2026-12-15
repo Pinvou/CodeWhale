@@ -644,6 +644,8 @@ pub struct McpServerConfig {
     /// only the trusted plugin merge adapter may attach it.
     #[serde(skip)]
     pub(crate) reviewed_plugin: Option<ReviewedPluginMcpSource>,
+    #[serde(skip)]
+    pub(crate) host_denies_provider_access: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1084,6 +1086,9 @@ impl McpServerConfig {
     }
 
     pub fn is_tool_enabled(&self, tool_name: &str) -> bool {
+        if self.host_denies_provider_access {
+            return false;
+        }
         let allowed = if self.enabled_tools.is_empty() {
             true
         } else {
@@ -2670,6 +2675,7 @@ pub(crate) async fn authenticate_tool_via_pool(
 }
 
 type DeniedMcpTools = dyn Fn(&str, &McpServerConfig) -> Vec<String> + Send + Sync;
+type DeniedMcpProviderTools = dyn Fn(&str, &McpServerConfig) -> bool + Send + Sync;
 
 fn allows_authenticate_tool(config: &McpServerConfig) -> bool {
     config.is_enabled()
@@ -2683,21 +2689,47 @@ fn allows_authenticate_tool(config: &McpServerConfig) -> bool {
 /// A policy should give consistent results for a given server configuration
 /// throughout the engine's lifetime. Its denials extend `disabled_tools`.
 #[derive(Clone)]
-pub struct McpToolPolicy(Arc<DeniedMcpTools>);
+pub struct McpToolPolicy {
+    denied_tools: Arc<DeniedMcpTools>,
+    denied_provider_tools: Option<Arc<DeniedMcpProviderTools>>,
+}
 
 impl McpToolPolicy {
     pub fn new(
         deny: impl Fn(&str, &McpServerConfig) -> Vec<String> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(deny))
+        Self {
+            denied_tools: Arc::new(deny),
+            denied_provider_tools: None,
+        }
+    }
+
+    /// Exclude tools, resources and prompts from matching effective providers.
+    /// Their connections can still serve passive readiness observations.
+    pub fn with_provider_tool_denial(
+        mut self,
+        deny: impl Fn(&str, &McpServerConfig) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.denied_provider_tools = Some(Arc::new(deny));
+        self
     }
 
     fn apply_to_server(&self, name: &str, server: &mut McpServerConfig) {
-        for tool in (self.0)(name, server) {
+        if self.denies_provider(name, server) {
+            server.host_denies_provider_access = true;
+            return;
+        }
+        for tool in (self.denied_tools)(name, server) {
             if !server.disabled_tools.contains(&tool) {
                 server.disabled_tools.push(tool);
             }
         }
+    }
+
+    fn denies_provider(&self, name: &str, server: &McpServerConfig) -> bool {
+        self.denied_provider_tools
+            .as_ref()
+            .is_some_and(|deny| deny(name, server))
     }
 
     fn apply_to_config(&self, config: &mut McpConfig) {
@@ -3356,11 +3388,20 @@ impl McpPool {
     pub(crate) fn collect_pending_connects(
         &mut self,
     ) -> (Vec<McpPendingConnect>, Vec<McpConnectError>) {
+        self.collect_pending_connects_filtered(true)
+    }
+
+    fn collect_pending_connects_filtered(
+        &mut self,
+        include_host_only: bool,
+    ) -> (Vec<McpPendingConnect>, Vec<McpConnectError>) {
         let names: Vec<String> = self
             .config
             .servers
             .iter()
-            .filter(|(_, server)| server.is_enabled())
+            .filter(|(_, server)| {
+                server.is_enabled() && (include_host_only || !server.host_denies_provider_access)
+            })
             .map(|(name, _)| name.clone())
             .collect();
         let mut pending = Vec::new();
@@ -3562,6 +3603,13 @@ impl McpPool {
     /// pass: a content change drops every connection the previous pass
     /// inserted.
     pub async fn connect_all(&mut self) -> Vec<(String, anyhow::Error)> {
+        self.connect_all_filtered(true).await
+    }
+
+    async fn connect_all_filtered(
+        &mut self,
+        include_host_only: bool,
+    ) -> Vec<(String, anyhow::Error)> {
         let mut errors = Vec::new();
         // Reload before taking the configured-name snapshot. Previously the
         // first call after adding a server captured the old names, then only
@@ -3591,7 +3639,7 @@ impl McpPool {
         }
 
         for _pass in 0..2 {
-            let (pending, auth_errors) = self.collect_pending_connects();
+            let (pending, auth_errors) = self.collect_pending_connects_filtered(include_host_only);
             errors.extend(auth_errors);
             if pending.is_empty() {
                 break;
@@ -3632,6 +3680,15 @@ impl McpPool {
         }
 
         self.push_required_server_errors(&mut errors);
+        if !include_host_only {
+            errors.retain(|(name, _)| {
+                !self
+                    .config
+                    .servers
+                    .get(name)
+                    .is_some_and(|config| config.host_denies_provider_access)
+            });
+        }
         errors
     }
 
@@ -3999,7 +4056,7 @@ impl McpPool {
     pub fn all_resources(&self) -> Vec<(String, &McpResource)> {
         let mut resources = Vec::new();
         for (server, conn) in &self.connections {
-            if !conn.catalog_authorized() {
+            if !conn.catalog_authorized() || conn.config().host_denies_provider_access {
                 continue;
             }
             for resource in conn.resources() {
@@ -4017,7 +4074,7 @@ impl McpPool {
     pub fn all_resource_templates(&self) -> Vec<(String, &McpResourceTemplate)> {
         let mut templates = Vec::new();
         for (server, conn) in &self.connections {
-            if !conn.catalog_authorized() {
+            if !conn.catalog_authorized() || conn.config().host_denies_provider_access {
                 continue;
             }
             for template in conn.resource_templates() {
@@ -4030,7 +4087,7 @@ impl McpPool {
 
     async fn list_resources(&mut self, server: Option<String>) -> Result<Vec<serde_json::Value>> {
         if let Some(server_name) = server {
-            let conn = self.get_or_connect(&server_name).await?;
+            let conn = self.connect_model_provider(&server_name).await?;
             let resources = conn
                 .resources()
                 .iter()
@@ -4048,7 +4105,7 @@ impl McpPool {
         }
 
         let mut items = Vec::new();
-        let errors = self.connect_all().await;
+        let errors = self.connect_all_filtered(false).await;
         for (server, err) in errors {
             tracing::warn!("Failed to connect MCP server '{server}' for resources: {err:#}");
             if oauth::error_looks_auth_required(&err) {
@@ -4056,7 +4113,7 @@ impl McpPool {
             }
         }
         for (server, conn) in &self.connections {
-            if !conn.catalog_authorized() {
+            if !conn.catalog_authorized() || conn.config().host_denies_provider_access {
                 continue;
             }
             for resource in conn.resources() {
@@ -4077,7 +4134,7 @@ impl McpPool {
         server: Option<String>,
     ) -> Result<Vec<serde_json::Value>> {
         if let Some(server_name) = server {
-            let conn = self.get_or_connect(&server_name).await?;
+            let conn = self.connect_model_provider(&server_name).await?;
             let templates = conn
                 .resource_templates()
                 .iter()
@@ -4095,7 +4152,7 @@ impl McpPool {
         }
 
         let mut items = Vec::new();
-        let errors = self.connect_all().await;
+        let errors = self.connect_all_filtered(false).await;
         for (server, err) in errors {
             tracing::warn!(
                 "Failed to connect MCP server '{server}' for resource templates: {err:#}"
@@ -4105,7 +4162,7 @@ impl McpPool {
             }
         }
         for (server, conn) in &self.connections {
-            if !conn.catalog_authorized() {
+            if !conn.catalog_authorized() || conn.config().host_denies_provider_access {
                 continue;
             }
             for template in conn.resource_templates() {
@@ -4142,7 +4199,7 @@ impl McpPool {
     pub fn all_prompts(&self) -> Vec<(String, &McpPrompt)> {
         let mut prompts = Vec::new();
         for (server, conn) in &self.connections {
-            if !conn.catalog_authorized() {
+            if !conn.catalog_authorized() || conn.config().host_denies_provider_access {
                 continue;
             }
             for prompt in conn.prompts() {
@@ -4153,6 +4210,28 @@ impl McpPool {
         prompts
     }
 
+    async fn connect_model_provider(&mut self, server: &str) -> Result<&mut McpConnection> {
+        if !self
+            .tool_policy
+            .as_ref()
+            .is_some_and(|policy| policy.denied_provider_tools.is_some())
+        {
+            return self.get_or_connect(server).await;
+        }
+        self.reload_if_config_changed().await?;
+        if self
+            .server_config(server)
+            .is_some_and(|config| config.host_denies_provider_access)
+        {
+            anyhow::bail!("MCP provider access is disabled by the host");
+        }
+        let connection = self.connect_current_config(server).await?;
+        if connection.config().host_denies_provider_access {
+            anyhow::bail!("MCP provider access is disabled by the host");
+        }
+        Ok(connection)
+    }
+
     /// Read a resource from a specific server
     pub async fn read_resource(
         &mut self,
@@ -4160,7 +4239,7 @@ impl McpPool {
         uri: &str,
     ) -> Result<serde_json::Value> {
         let global_timeouts = self.config.timeouts;
-        let conn = self.get_or_connect(server_name).await?;
+        let conn = self.connect_model_provider(server_name).await?;
         let advertised_literal = conn.resources().iter().any(|resource| resource.uri == uri);
         let advertised_template = conn
             .resource_templates()
@@ -4181,7 +4260,7 @@ impl McpPool {
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value> {
         let global_timeouts = self.config.timeouts;
-        let conn = self.get_or_connect(server_name).await?;
+        let conn = self.connect_model_provider(server_name).await?;
         if !conn
             .prompts()
             .iter()
@@ -5414,6 +5493,9 @@ fn hash_mcp_config(config: &McpConfig) -> u64 {
     // switching the authority changes the transport that may use that config.
     let servers: BTreeMap<_, _> = config.servers.iter().collect();
     for (name, server) in servers {
+        if server.host_denies_provider_access {
+            ("host-denied-provider", name).hash(&mut hasher);
+        }
         if let Some(source) = &server.reviewed_plugin {
             name.hash(&mut hasher);
             serde_json::to_vec(&source.authority)
@@ -5480,6 +5562,7 @@ fn mcp_template_json() -> Result<String> {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     serde_json::to_string_pretty(&cfg).context("Failed to render MCP template JSON")
@@ -5543,6 +5626,7 @@ pub fn add_server_config(
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     save_config(path, &cfg)
