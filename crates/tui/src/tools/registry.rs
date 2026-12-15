@@ -473,7 +473,19 @@ impl ToolRegistry {
         overrides: &std::collections::HashMap<String, crate::config::ToolOverride>,
         plugin_dir: &Path,
     ) {
+        self.apply_overrides_matching(overrides, plugin_dir, |_, _| true);
+    }
+
+    pub(crate) fn apply_overrides_matching(
+        &mut self,
+        overrides: &std::collections::HashMap<String, crate::config::ToolOverride>,
+        plugin_dir: &Path,
+        mut allowed: impl FnMut(&str, &crate::config::ToolOverride) -> bool,
+    ) {
         for (tool_name, override_cfg) in overrides {
+            if !allowed(tool_name, override_cfg) {
+                continue;
+            }
             match override_cfg {
                 crate::config::ToolOverride::Disabled => {
                     if self.remove_tool(tool_name) {
@@ -515,6 +527,14 @@ impl ToolRegistry {
     /// becomes a registered `ScriptPluginTool`. Tools whose name matches an
     /// already-registered tool will overwrite it.
     pub fn load_plugins(&mut self, plugin_dir: &Path) {
+        self.load_plugins_matching(plugin_dir, |_| true);
+    }
+
+    pub(crate) fn load_plugins_matching(
+        &mut self,
+        plugin_dir: &Path,
+        mut allowed: impl FnMut(&str) -> bool,
+    ) {
         if !plugin_dir.exists() {
             tracing::debug!(
                 "Plugin directory {} does not exist, skipping",
@@ -522,10 +542,13 @@ impl ToolRegistry {
             );
             return;
         }
-        let plugins = crate::tools::plugin::load_plugin_tools(plugin_dir);
-        let count = plugins.len();
-        for tool in plugins {
+        let mut count = 0;
+        for tool in crate::tools::plugin::load_plugin_tools(plugin_dir)
+            .into_iter()
+            .filter(|tool| allowed(tool.name()))
+        {
             self.register(tool);
+            count += 1;
         }
         if count > 0 {
             tracing::info!(

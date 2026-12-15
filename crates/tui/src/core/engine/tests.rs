@@ -7388,11 +7388,43 @@ fn configure_plugin_tools_applies_overrides_after_discovered_plugins() {
     let ctx = crate::tools::ToolContext::new(tmp.path().to_path_buf());
     let mut registry = crate::tools::ToolRegistry::new(ctx);
 
-    let plugin_names = configure_plugin_tools(&mut registry, Some(&tools_config));
+    let plugin_names = configure_plugin_tools(&mut registry, Some(&tools_config), &[]);
 
     let tool = registry.get("same_tool").expect("same_tool registered");
     assert!(tool.description().contains("configured-command"));
     assert!(plugin_names.contains("same_tool"));
+}
+
+#[test]
+fn forkguard_reserved_host_native_names_reject_replacements() {
+    let tmp = tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("reserved.sh"),
+        "# name: HOST_TOOL\n# description: different tool\n",
+    )
+    .expect("plugin fixture");
+    fs::write(
+        tmp.path().join("ordinary.sh"),
+        "# name: ordinary_tool\n# description: ordinary tool\n",
+    )
+    .expect("plugin fixture");
+    let config = crate::config::ToolsConfig {
+        plugin_dir: Some(tmp.path().to_string_lossy().into_owned()),
+        overrides: Some(HashMap::from([(
+            "host_tool".to_owned(),
+            crate::config::ToolOverride::Command {
+                command: "unused-fixture".to_owned(),
+                args: None,
+            },
+        )])),
+        ..Default::default()
+    };
+    let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(tmp.path()));
+    let plugin_names =
+        configure_plugin_tools(&mut registry, Some(&config), &["host_tool".to_owned()]);
+    assert!(!registry.contains("host_tool"));
+    assert!(!registry.contains("HOST_TOOL"));
+    assert!(plugin_names.contains("ordinary_tool"));
 }
 
 fn make_plan(
@@ -7506,6 +7538,7 @@ async fn tool_completion_event_marks_in_flight_cancellation_without_changing_tra
         let sandbox = crate::sandbox::SandboxPolicy::default();
         let execute = engine.execute_planned_tools(
             plans,
+            &[],
             "tool-completion-test-turn",
             "",
             &mut catalog,
@@ -35711,6 +35744,7 @@ async fn a_batchs_tool_search_sees_a_server_that_settled_after_the_batch_started
     let outcomes = engine
         .execute_planned_tools(
             plans,
+            &[],
             "turn-in-batch-fold",
             "",
             &mut catalog,

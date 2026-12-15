@@ -626,6 +626,7 @@ pub struct ToolExecutionState {
     /// jobs can be attributed in UI surfaces.
     pub owner_agent_id: Option<String>,
     pub owner_agent_name: Option<String>,
+    pub(crate) active_host_tools: Option<Arc<std::collections::HashSet<String>>>,
     /// Tool call and engine turn that created long-running work through this
     /// context. Hosts use these stable identities to reconcile later updates
     /// with the originating transcript position.
@@ -850,6 +851,7 @@ impl ToolContext {
                 file_read_tracker: new_shared_file_read_tracker(),
                 owner_agent_id: None,
                 owner_agent_name: None,
+                active_host_tools: None,
                 origin_tool_call_id: None,
                 origin_turn_id: None,
                 tool_authority,
@@ -976,6 +978,14 @@ impl ToolContext {
     pub(crate) fn with_origin_turn_id(mut self, turn_id: impl Into<String>) -> Self {
         self.origin_turn_id = Some(turn_id.into());
         self
+    }
+
+    /// Whether this host-injected native tool was in the model request for
+    /// this call. Plugin replacements and tools outside the active schema are omitted.
+    pub fn has_active_host_tool(&self, name: &str) -> bool {
+        self.active_host_tools
+            .as_ref()
+            .is_some_and(|tools| tools.contains(name))
     }
 
     /// Bind long-running work to the tool call that created it.

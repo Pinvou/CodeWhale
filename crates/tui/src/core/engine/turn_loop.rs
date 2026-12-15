@@ -3940,6 +3940,7 @@ impl Engine {
             let outcomes = self
                 .execute_planned_tools(
                     plans,
+                    current_tools,
                     &turn.id,
                     &current_text_visible,
                     &mut tool_catalog,
@@ -4909,6 +4910,7 @@ impl Engine {
     pub(super) async fn execute_planned_tools(
         &mut self,
         plans: Vec<ToolExecutionPlan>,
+        request_tools: &[crate::models::Tool],
         origin_turn_id: &str,
         current_text_visible: &str,
         tool_catalog: &mut Vec<crate::models::Tool>,
@@ -4921,6 +4923,22 @@ impl Engine {
         mode: &mut AppMode,
         questions_allowed: &mut bool,
     ) -> Vec<Option<ToolExecOutcome>> {
+        let active_host_tools = tool_registry.map(|registry| {
+            Arc::new(
+                self.config
+                    .extra_tools
+                    .0
+                    .iter()
+                    .filter(|tool| {
+                        request_tools.iter().any(|entry| entry.name == tool.name())
+                            && registry
+                                .get(tool.name())
+                                .is_some_and(|actual| Arc::ptr_eq(tool, &actual))
+                    })
+                    .map(|tool| tool.name().to_owned())
+                    .collect(),
+            )
+        });
         // --- Intent summary for write tools (#2381) ---
         // When the model invokes write tools, extract its preceding text
         // as an "intent summary" so the approval view can show *why* the
@@ -5058,9 +5076,11 @@ impl Engine {
                 continue;
             }
 
-            let batch_tool_context = self
-                .live_tool_context(tool_registry)
-                .map(|context| context.with_origin_turn_id(origin_turn_id));
+            let batch_tool_context = self.live_tool_context(tool_registry).map(|context| {
+                let mut context = context.with_origin_turn_id(origin_turn_id);
+                context.active_host_tools = active_host_tools.clone();
+                context
+            });
 
             if parallel_allowed {
                 let parallel_plan_receipts: Vec<_> = plans
