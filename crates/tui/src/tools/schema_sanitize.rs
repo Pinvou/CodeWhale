@@ -1183,10 +1183,12 @@ pub(crate) const STRICT_LITERAL_KEYS: &[&str] =
 /// where the tools that DID pass keep `strict: Some(true)` beside the ones
 /// that did not. The caller ships per-tool verdicts: a refused tool is
 /// marked `strict: Some(false)` here with its authored schema verbatim
-/// (the built-in tool directive's relaxed marking), so a `false` return
-/// means the request carries a MIXED set — relaxed tools beside
-/// `strict: true` siblings — which is the intended contract, not a
-/// defect. The caller
+/// (the built-in tool directive's relaxed marking) plus the
+/// `strict_preparer_refusal` origin marker, so provider serializers can keep
+/// refusals on their normal schema-sanitizer lane instead of the author
+/// relaxed lane; a `false` return means the request carries a MIXED set —
+/// relaxed tools beside `strict: true` siblings — which is the intended
+/// contract, not a defect. The caller
 /// (`core/engine/tool_catalog.rs::active_tools_for_request`) deliberately
 /// does not consult the boolean (see the note there).
 ///
@@ -1679,13 +1681,14 @@ fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
 /// context suffix.
 fn apply_strict_gate_verdict(tool: &mut Tool, entry: &StrictGateMemoEntry, all_strict: &mut bool) {
     if !entry.strict {
-        // Explicit relaxed marking: a tool whose schema cannot be faithfully
-        // rewritten under the documented strict subset ships its authored
-        // schema with `strict: false` on the wire (the same explicit relaxed
-        // lane tool_search rides), never a silently degraded shape. The
-        // refusal marker keeps this distinct from an author opt-out so the
-        // Kimi normalizer still gets to handle schemas it supports (e.g. a
-        // nullable object root).
+        // Explicit relaxed marking in the engine catalog: a tool whose schema
+        // cannot be faithfully rewritten under the documented strict subset
+        // keeps its authored schema with `strict: Some(false)`, never a
+        // silently degraded shape. The refusal marker keeps this distinct
+        // from an author opt-out: wire serializers omit the strict flag for a
+        // refusal and let the provider's normal sanitizer run (e.g. Kimi
+        // handling a nullable object root), while the author opt-out lane
+        // (`tool_search` and friends) still transmits `strict: false`.
         tool.strict = Some(false);
         tool.strict_preparer_refusal = true;
         *all_strict = false;
