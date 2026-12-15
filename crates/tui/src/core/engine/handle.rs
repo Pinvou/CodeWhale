@@ -626,6 +626,15 @@ impl EngineHandle {
             .map_err(|_| anyhow::anyhow!("Engine dropped provider runtime status oneshot"))
     }
 
+    /// Read the current MCP catalog when the engine pool can answer immediately.
+    pub async fn get_mcp_runtime_snapshot(&self) -> Result<Option<crate::mcp::McpManagerSnapshot>> {
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        self.send(Op::GetMcpRuntimeSnapshot { tx }).await?;
+        rx.await
+            .map_err(|_| anyhow!("Engine dropped MCP runtime snapshot oneshot"))
+    }
+
     /// Run the bounded initial connection pass on the engine-owned MCP pool.
     ///
     /// The returned manager snapshot and every later tool call therefore see

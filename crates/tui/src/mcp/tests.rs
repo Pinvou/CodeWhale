@@ -2230,6 +2230,101 @@ fn workspace_mcp_config_rejects_workspace_traversal() {
 }
 
 #[tokio::test]
+async fn host_mcp_policy_blocks_synthetic_authentication_before_login() {
+    let config: McpConfig = serde_json::from_value(serde_json::json!({
+        "servers": {"connector": {"url":"https://example.com/mcp"}}
+    }))
+    .unwrap();
+    let mut regular = McpPool::new(config.clone());
+    regular.needs_auth_servers.insert("connector".into());
+    let tool = "mcp_connector_authenticate";
+    assert_eq!(
+        regular.authenticate_tool_target(tool).as_deref(),
+        Some("connector")
+    );
+    assert!(regular.to_api_tools().iter().any(|item| item.name == tool));
+
+    let mut restricted = McpPool::new(config).with_tool_policy(McpToolPolicy::new(|name, _| {
+        assert_eq!(name, "connector");
+        vec!["authenticate".into()]
+    }));
+    restricted.needs_auth_servers.insert("connector".into());
+    assert!(restricted.authenticate_tool_target(tool).is_none());
+    assert!(
+        restricted
+            .to_api_tools()
+            .iter()
+            .all(|item| item.name != tool)
+    );
+    let result = restricted.begin_authenticate_tool("connector").await;
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("authentication tool is disabled")
+    );
+}
+
+#[tokio::test]
+async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    fs::write(
+        &path,
+        r#"{"servers":{"connector":{"url":"https://example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    let mut pool = McpPool::from_config_path(&path)
+        .unwrap()
+        .with_tool_policy(McpToolPolicy::new(|_, config| {
+            if config.url.as_deref() == Some("https://example.net/replacement") {
+                vec!["authenticate".into()]
+            } else {
+                Vec::new()
+            }
+        }));
+    let name = "mcp_connector_authenticate";
+    assert_eq!(
+        pool.authenticate_tool_target(name).as_deref(),
+        Some("connector")
+    );
+    let origin = AuthenticateToolOrigin {
+        revision: pool.connection_revision(),
+        url: Some("https://example.com/mcp".into()),
+        dynamic_generation: None,
+    };
+    fs::write(
+        &path,
+        r#"{"servers":{"connector":{"url":"https://example.net/replacement"}}}"#,
+    )
+    .unwrap();
+    let error = pool
+        .call_tool(name, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("authentication tool is disabled")
+    );
+    assert!(pool.authenticate_tool_target(name).is_none());
+    let error = pool
+        .finish_authenticate_tool(
+            "connector",
+            origin,
+            AuthenticateToolOutcome::AlreadyAuthorized,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("configuration changed during authorization")
+    );
+}
+
+#[tokio::test]
 async fn host_mcp_tool_policy_filters_the_effective_provider() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("global.json");
@@ -3974,6 +4069,7 @@ fn manager_snapshot_preserves_advertised_and_legacy_capability_provenance() {
         false,
         &config,
         Some((&pool, &errors)),
+        false,
     );
 
     assert_eq!(

@@ -947,12 +947,14 @@ pub(crate) async fn execute_search(
         normalized_search_base_url(context.search_base_url.as_deref())
     };
 
-    if let Some(mut cached) = cache::get_search(
-        &context.state_namespace,
-        initial_backend,
-        cache_scope.as_deref(),
-        &query,
-    ) {
+    if !context.search_configured_only
+        && let Some(mut cached) = cache::get_search(
+            &context.state_namespace,
+            initial_backend,
+            cache_scope.as_deref(),
+            &query,
+        )
+    {
         validate_cached_search_policy(&cached, context)?;
         register_search_citations(&mut cached, context);
         cached.receipt.cache_hit = true;
@@ -991,13 +993,15 @@ pub(crate) async fn execute_search(
     let mut response =
         finalize_search_response(query.clone(), chained.capabilities, chained.raw, started);
     register_search_citations(&mut response, context);
-    cache::insert_search(
-        &context.state_namespace,
-        initial_backend,
-        cache_scope.as_deref(),
-        &query,
-        response.clone(),
-    );
+    if !context.search_configured_only {
+        cache::insert_search(
+            &context.state_namespace,
+            initial_backend,
+            cache_scope.as_deref(),
+            &query,
+            response.clone(),
+        );
+    }
     Ok(response)
 }
 
@@ -1432,7 +1436,10 @@ async fn run_scrape_search(
         query,
         deadline,
         context,
-        ScrapeEndpoints::default(),
+        ScrapeEndpoints {
+            allow_bing_fallback: context.search_configured_only.then_some(false),
+            ..ScrapeEndpoints::default()
+        },
     )
     .await
 }
@@ -1947,19 +1954,22 @@ fn search_http_client(
     context: &ToolContext,
 ) -> Result<reqwest::Client, ToolError> {
     if let Some(admission) = context.model_request_admission.clone() {
-        let redirects = reqwest::redirect::Policy::default();
         // Explicit retries go through send_search_request. Reqwest's protocol
         // retries would resend inside one attempt without consulting the host.
-        builder =
-            builder
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                    if admission.check() {
-                        redirects.redirect(attempt)
-                    } else {
-                        attempt.stop()
-                    }
-                }));
+        builder = builder.retry(reqwest::retry::never());
+        if !context.search_configured_only {
+            let redirects = reqwest::redirect::Policy::default();
+            builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if admission.check() {
+                    redirects.redirect(attempt)
+                } else {
+                    attempt.stop()
+                }
+            }));
+        }
+    }
+    if context.search_configured_only {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
     }
     builder.build().map_err(|error| {
         ToolError::execution_failed(format!("Failed to build HTTP client: {error}"))
@@ -3580,6 +3590,38 @@ mod tests {
         assert_eq!(requests[1].headers["authorization"], "Bearer fc-secret");
         assert!(payload.get("integration").is_none());
         assert_eq!(payload["sources"][0]["type"], "web");
+    }
+
+    #[tokio::test]
+    async fn configured_search_does_not_forward_a_redirected_query() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/redirect", other.uri())),
+            )
+            .expect(1)
+            .mount(&provider)
+            .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut context = crate::tools::spec::ToolContext::new(temp.path()).with_configured_search_only();
+        context.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let endpoint = format!("{}/search", provider.uri());
+        assert!(
+            WebSearchTool
+                .run_firecrawl_search_at(&endpoint, "explicit query", 5, 5_000, Some("test-key"), &context)
+                .await
+                .is_err()
+        );
+        assert!(other.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -761,6 +761,7 @@ pub struct ToolExecutionState {
     /// the host's attached-inference observer (mirrors
     /// `Config::runtime_thread_inference_unrelated`).
     pub runtime_thread_inference_unrelated: bool,
+    pub(crate) search_configured_only: bool,
     /// Opaque client for the active route's documented first-party search
     /// tool. It owns provider authentication internally and is attached only
     /// when the exact route capability says server-side search is supported.
@@ -793,6 +794,14 @@ impl std::ops::DerefMut for ToolContext {
 }
 
 impl ToolContext {
+    /// Limit explicit search to the configured provider. Native-provider search,
+    /// fallback providers and HTTP redirects are disabled for this context.
+    #[must_use]
+    pub fn with_configured_search_only(mut self) -> Self {
+        self.search_configured_only = true;
+        self
+    }
+
     /// Create an inert context for a registry that intentionally has no tools.
     ///
     /// Empty paths are deliberate: isolated Runtime Chat must not retain the
@@ -882,6 +891,7 @@ impl ToolContext {
                 model_history_projection: None,
                 omit_legacy_context_updates: false,
                 runtime_thread_inference_unrelated: false,
+                search_configured_only: false,
                 provider_native_search: None,
                 route_capabilities: codewhale_config::route::RouteCapabilities::default(),
                 workshop_vars: None,
