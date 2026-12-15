@@ -6418,6 +6418,7 @@ fn provider_schema_sanitizers_preserve_the_closed_fleet_role_enum() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }];
     // The gate refuses the schema outright (`dependentSchemas` is in the
     // fail-closed family), so the built-in tool directive marks it RELAXED:
@@ -8286,6 +8287,7 @@ fn synthetic_deferred_tool(name: &str, description_bytes: usize) -> Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 // Pinvou fork: the toolbox size bounds are disabled (see the constant docs in

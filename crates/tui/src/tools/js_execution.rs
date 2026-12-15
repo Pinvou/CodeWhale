@@ -108,6 +108,7 @@ pub fn js_execution_tool_definition() -> Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 

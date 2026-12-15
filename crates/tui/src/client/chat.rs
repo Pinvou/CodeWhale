@@ -4690,6 +4690,7 @@ pub(super) fn tool_to_chat(tool: &Tool) -> Value {
         }
     });
     if let Some(strict) = tool.strict
+        && !tool.strict_preparer_refusal
         && let Some(function) = value.get_mut("function")
     {
         function["strict"] = json!(strict);
@@ -10192,6 +10193,7 @@ mod alias_thinking_detection_tests {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }]),
             tool_choice: None,
             metadata: None,
@@ -10218,6 +10220,7 @@ mod alias_thinking_detection_tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -13331,6 +13334,7 @@ mod alias_thinking_detection_tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let mut request = sampling_probe_request("k3.1-pro");
         request.tools = Some(vec![patterned_tool]);
@@ -14951,6 +14955,7 @@ mod image_block_wire_tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let request = MessageRequest {
             model: "grok-4".to_string(),
@@ -15034,6 +15039,7 @@ mod image_block_wire_tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let request = MessageRequest {
             model: "grok-4".to_string(),
@@ -15131,6 +15137,7 @@ mod image_block_wire_tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let mut request = MessageRequest {
             model: crate::config::KIMI_CODE_K3_MODEL.to_string(),
@@ -15182,6 +15189,94 @@ mod image_block_wire_tests {
     }
 
     #[test]
+    fn strict_preparer_refusal_reaches_kimi_normalizer_for_nullable_object_root() {
+        // A normal nullable object root is refused by the DeepSeek strict
+        // gate, which marks it explicit relaxed (`strict: Some(false)`) per
+        // the built-in tool directive. That refusal is NOT an author relaxed
+        // opt-in: the Kimi serializer must not route it through the explicit
+        // relaxed lane (which requires a plain object root and would drop the
+        // tool) — it keeps the normal Kimi sanitizer path that projects
+        // `["object", "null"]` into the supported object form.
+        let nullable_schema = json!({
+            "type": ["object", "null"],
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"]
+        });
+        let catalog = vec![Tool {
+            tool_type: None,
+            name: "weather_lookup".to_string(),
+            description: "probe".to_string(),
+            input_schema: nullable_schema.clone(),
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            strict_preparer_refusal: false,
+            cache_control: None,
+        }];
+        let active = crate::core::engine::tool_catalog::active_tools_for_request(
+            &catalog,
+            &std::collections::HashSet::from(["weather_lookup".to_string()]),
+            true,
+            crate::config::ToolSchemaPolicy::Auto,
+        )
+        .expect("non-empty catalog yields request tools");
+        assert_eq!(active[0].strict, Some(false));
+        assert!(
+            active[0].strict_preparer_refusal,
+            "the strict gate's refusal must be recorded distinctly from an author opt-out"
+        );
+        assert_eq!(
+            active[0].input_schema, nullable_schema,
+            "a refused tool keeps its authored schema"
+        );
+
+        let request = MessageRequest {
+            model: crate::config::MOONSHOT_KIMI_K3_MODEL.to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "probe".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 128,
+            system: None,
+            tools: Some(active),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+        let body = build_chat_wire_body(
+            &request,
+            ApiProvider::Moonshot,
+            crate::config::DEFAULT_MOONSHOT_BASE_URL,
+            false,
+        )
+        .expect("Kimi wire body");
+        assert!(
+            body.omitted_tool_names.is_empty(),
+            "preparer-refused nullable object tool must stay on the Kimi request: {:?}",
+            body.omitted_tool_names
+        );
+        let function = &body.body["tools"][0]["function"];
+        assert_eq!(function["name"], json!("weather_lookup"));
+        assert_eq!(
+            function["parameters"]["type"],
+            json!("object"),
+            "the Kimi normalizer projects the nullable root into the supported object form"
+        );
+        assert!(
+            function.get("strict").is_none(),
+            "a preparer refusal is not transmitted as an explicit author relaxed lane: {function}"
+        );
+    }
+
+    #[test]
     fn strict_false_still_rejects_a_root_that_is_not_provably_an_object() {
         let mut request = MessageRequest {
             model: crate::config::MOONSHOT_KIMI_K3_MODEL.to_string(),
@@ -15209,6 +15304,7 @@ mod image_block_wire_tests {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }]),
             tool_choice: None,
             metadata: None,
@@ -15481,6 +15577,7 @@ mod image_block_wire_tests {
             input_examples: None,
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let request = MessageRequest {
             model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
@@ -15557,6 +15654,7 @@ mod image_block_wire_tests {
             input_examples: None,
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let request = MessageRequest {
             model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),
@@ -15634,6 +15732,7 @@ mod image_block_wire_tests {
             input_examples: None,
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let request = MessageRequest {
             model: crate::config::MOONSHOT_KIMI_K2_6_MODEL.to_string(),

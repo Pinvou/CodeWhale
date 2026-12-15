@@ -1314,6 +1314,7 @@ mod tests {
             input_examples: None,
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         let mut expected = tool.input_schema.clone();
         crate::tools::schema_sanitize::sanitize(&mut expected);
@@ -1367,6 +1368,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -1396,6 +1398,7 @@ mod tests {
             input_examples: None,
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         assert!(
             crate::client::normalized_explicit_non_strict_tool(&tool).is_none(),
@@ -1490,6 +1493,7 @@ mod tests {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }]);
 
             let body = client.build_anthropic_body(&request, true);
@@ -1520,6 +1524,7 @@ mod tests {
                 input_examples: None,
                 strict: Some(false),
                 cache_control: None,
+                strict_preparer_refusal: false,
             }]);
             let body = client.build_anthropic_body(&request, true);
             assert_eq!(
@@ -1726,6 +1731,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
 
         let client = test_client();
@@ -1781,6 +1787,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
 
         let client = test_client();
@@ -1902,6 +1909,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }]);
         let enum_root = Tool {
             tool_type: None,
@@ -1916,6 +1924,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         };
         request.tools.as_mut().unwrap().push(enum_root);
 
@@ -2080,6 +2089,7 @@ mod tests {
             input_examples: None,
             strict: Some(true),
             cache_control: None,
+            strict_preparer_refusal: false,
         }]);
 
         let body = client.build_anthropic_body(&request, true);

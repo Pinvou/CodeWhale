@@ -553,6 +553,7 @@ pub fn build_purge_tool() -> Tool {
         // relaxed, authored schema verbatim.
         strict: Some(false),
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 

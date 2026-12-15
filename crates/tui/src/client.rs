@@ -318,7 +318,10 @@ pub(super) fn decode_bare_hex_escapes(input: &str) -> String {
 pub(super) fn normalized_explicit_non_strict_tool(
     tool: &crate::models::Tool,
 ) -> Option<crate::models::Tool> {
-    if tool.strict != Some(false) {
+    if tool.strict != Some(false) || tool.strict_preparer_refusal {
+        // Only an author-declared relaxed opt-out takes this lane. A strict
+        // preparer refusal is not an explicit API opt-in; its schema stays on
+        // the provider dialect's normal sanitizer path.
         return None;
     }
     let memo = RELAXED_TOOL_MEMO.get_or_init(|| StdMutex::new(RelaxedToolMemo::default()));
@@ -6577,6 +6580,7 @@ mod tests {
             input_examples: None,
             strict: Some(true),
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -6592,6 +6596,7 @@ mod tests {
             input_examples: None,
             strict: spec.strict(),
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 
@@ -13869,6 +13874,7 @@ mod tests {
                 input_examples: None,
                 strict: Some(true),
                 cache_control: None,
+                strict_preparer_refusal: false,
             };
             let encoded = tool_to_chat(&tool);
             assert_eq!(
@@ -13892,6 +13898,7 @@ mod tests {
                 input_examples: Some(vec![json!({"uri": "file://example"})]),
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             };
 
             let encoded = tool_to_chat_for_base_url(&tool, "https://api.fireworks.ai/inference/v1");
@@ -13914,6 +13921,7 @@ mod tests {
             input_examples: None,
             strict: Some(true),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
 
         let encoded = tool_to_chat_for_base_url(&tool, "https://api.deepseek.com/v1");
@@ -13938,6 +13946,7 @@ mod tests {
             input_examples: None,
             strict: Some(true),
             cache_control: None,
+            strict_preparer_refusal: false,
         };
 
         for base_url in [
