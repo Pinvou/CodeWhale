@@ -8,11 +8,30 @@ use std::io::Write;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
+
+type SessionArtifactDirectory = fn(&str) -> Option<PathBuf>;
+static HOST_SESSION_ARTIFACT_DIRECTORY: OnceLock<SessionArtifactDirectory> = OnceLock::new();
+
+/// Let an embedding host reserve stable storage for its private session
+/// namespaces. The resolver returns a full session directory. Returning None
+/// keeps the embedded session on the ordinary CodeWhale layout.
+pub fn set_host_session_artifact_directory(resolver: fn(&str) -> Option<PathBuf>) -> bool {
+    HOST_SESSION_ARTIFACT_DIRECTORY.set(resolver).is_ok()
+}
+
+fn host_session_artifact_directory(session_id: &str) -> Option<PathBuf> {
+    (HOST_SESSION_ARTIFACT_DIRECTORY.get()?)(session_id)
+}
+
+pub(crate) fn uses_host_session_artifacts(session_id: &str) -> bool {
+    host_session_artifact_directory(session_id).is_some()
+}
 
 #[cfg(test)]
 static TEST_ARTIFACT_SESSIONS_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -90,26 +109,35 @@ fn session_artifact_relative_path_with_extension(
     Ok(PathBuf::from(ARTIFACTS_DIR_NAME).join(format!("{artifact_id}.{extension}")))
 }
 
-fn artifact_sessions_root() -> Option<PathBuf> {
+/// Current and legacy storage locations for session-owned artifacts, in write
+/// preference order. Hosts can protect existing and future archives without
+/// needing to know which layout the writer currently uses.
+#[must_use]
+pub fn session_artifact_storage_roots() -> Vec<PathBuf> {
     #[cfg(test)]
     if let Some(root) = TEST_ARTIFACT_SESSIONS_ROOT
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clone()
     {
-        return Some(root);
+        return vec![root];
     }
 
-    // Honor explicit HOME/USERPROFILE isolation before consulting the host
-    // known-folder API. On Windows, `crate::config::effective_home_dir()` can ignore subprocess
-    // environment redirection and leak artifacts into the runner profile.
-    let home = crate::config::effective_home_dir()?;
-    let primary = home.join(".codewhale").join("sessions");
-    let legacy = home.join(".deepseek").join("sessions");
-    if primary.exists() || !legacy.exists() {
-        return Some(primary);
+    crate::config::effective_home_dir().map_or_else(Vec::new, |home| {
+        vec![
+            home.join(".codewhale").join("sessions"),
+            home.join(".deepseek").join("sessions"),
+        ]
+    })
+}
+
+fn artifact_sessions_root() -> Option<PathBuf> {
+    let mut roots = session_artifact_storage_roots().into_iter();
+    let preferred = roots.next()?;
+    if preferred.exists() {
+        return Some(preferred);
     }
-    Some(legacy)
+    Some(roots.find(|root| root.exists()).unwrap_or(preferred))
 }
 
 #[cfg(test)]
@@ -120,23 +148,57 @@ pub(crate) fn set_test_artifact_sessions_root(root: Option<PathBuf>) -> Option<P
     std::mem::replace(&mut *guard, root)
 }
 
+fn valid_artifact_path(session_id: &str, relative_path: &Path) -> bool {
+    is_valid_session_id(session_id)
+        && !relative_path.is_absolute()
+        && !relative_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+fn session_artifact_write_path(session_id: &str, relative_path: &Path) -> Option<PathBuf> {
+    if !valid_artifact_path(session_id, relative_path) {
+        return None;
+    }
+    let directory = match host_session_artifact_directory(session_id) {
+        Some(directory) if directory.is_absolute() => directory,
+        Some(_) => return None,
+        None => artifact_sessions_root()?.join(session_id),
+    };
+    Some(directory.join(relative_path))
+}
+
+/// Resolve the active layout first and then the previous locations for a
+/// host-owned session. Standalone sessions keep the ordinary layout.
+#[must_use]
+pub(crate) fn session_artifact_read_paths(session_id: &str, relative_path: &Path) -> Vec<PathBuf> {
+    if !valid_artifact_path(session_id, relative_path) {
+        return Vec::new();
+    }
+    let mut paths: Vec<_> = session_artifact_write_path(session_id, relative_path)
+        .into_iter()
+        .collect();
+    if uses_host_session_artifacts(session_id) {
+        paths.extend(
+            session_artifact_storage_roots()
+                .into_iter()
+                .map(|root| root.join(session_id).join(relative_path)),
+        );
+    }
+    paths
+}
+
 #[must_use]
 pub fn session_artifact_absolute_path(session_id: &str, relative_path: &Path) -> Option<PathBuf> {
-    if !is_valid_session_id(session_id) {
-        return None;
+    let mut paths = session_artifact_read_paths(session_id, relative_path).into_iter();
+    let preferred = paths.next()?;
+    if paths.len() == 0 || preferred.exists() {
+        return Some(preferred);
     }
-    if relative_path.is_absolute()
-        || relative_path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return None;
-    }
-    Some(
-        artifact_sessions_root()?
-            .join(session_id)
-            .join(relative_path),
-    )
+    Some(paths.find(|path| path.exists()).unwrap_or(preferred))
 }
 
 pub fn write_session_artifact(
@@ -146,7 +208,7 @@ pub fn write_session_artifact(
 ) -> io::Result<(PathBuf, PathBuf)> {
     let relative_path = session_artifact_relative_path(artifact_id);
     let absolute_path =
-        session_artifact_absolute_path(session_id, &relative_path).ok_or_else(|| {
+        session_artifact_write_path(session_id, &relative_path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "could not resolve session artifact path (missing home directory)",
@@ -168,21 +230,23 @@ pub fn write_session_relative_immutable(
     content: &[u8],
 ) -> io::Result<PathBuf> {
     let absolute_path =
-        session_artifact_absolute_path(session_id, relative_path).ok_or_else(|| {
+        session_artifact_write_path(session_id, relative_path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid session artifact path")
         })?;
-    if let Some(parent) = absolute_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if absolute_path.exists() {
-        return if std::fs::read(&absolute_path)? == content {
-            Ok(absolute_path)
+    if let Some(existing) = session_artifact_absolute_path(session_id, relative_path)
+        && existing.exists()
+    {
+        return if std::fs::read(&existing)? == content {
+            Ok(existing)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "immutable artifact handle already contains different bytes",
             ))
         };
+    }
+    if let Some(parent) = absolute_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
     let temp_path = absolute_path.with_file_name(format!(
         ".artifact.{}.{}.tmp",
@@ -242,7 +306,7 @@ pub fn write_session_artifact_bytes(
 ) -> io::Result<(PathBuf, PathBuf)> {
     let relative_path = session_artifact_relative_path_with_extension(artifact_id, extension)?;
     let absolute_path =
-        session_artifact_absolute_path(session_id, &relative_path).ok_or_else(|| {
+        session_artifact_write_path(session_id, &relative_path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "could not resolve session artifact path (missing home directory)",
@@ -350,6 +414,10 @@ mod tests {
             .unwrap_or_else(|err| err.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let _root = set_test_sessions_root(tmp.path().join("sessions"));
+        assert_eq!(
+            session_artifact_storage_roots(),
+            vec![tmp.path().join("sessions")]
+        );
 
         let path = session_artifact_absolute_path(
             "session-123",
@@ -365,6 +433,66 @@ mod tests {
                 .join("artifacts")
                 .join("art_call-big.txt")
         );
+    }
+
+    #[test]
+    fn forkguard_host_private_artifacts_keep_existing_handles_and_use_protected_storage() {
+        let _guard = TEST_ARTIFACT_SESSIONS_GUARD
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let temporary = tempfile::tempdir().unwrap();
+        let previous = temporary.path().join("sessions");
+        let _root = set_test_sessions_root(previous.clone());
+        let session = "host-private-fixture";
+        let older = session_artifact_relative_path("earlier");
+        let historical = previous.join(session).join(&older);
+        std::fs::create_dir_all(historical.parent().unwrap()).unwrap();
+        std::fs::write(&historical, b"saved receipt").unwrap();
+
+        assert!(set_host_session_artifact_directory(|session| {
+            if session != "host-private-fixture" {
+                return None;
+            }
+            let previous = TEST_ARTIFACT_SESSIONS_ROOT
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            Some(
+                previous
+                    .as_ref()?
+                    .parent()?
+                    .join("host-private")
+                    .join(session),
+            )
+        }));
+
+        let (current, relative) =
+            write_session_artifact_immutable(session, "current", b"new receipt").unwrap();
+        assert_eq!(
+            current,
+            temporary
+                .path()
+                .join("host-private")
+                .join(session)
+                .join(&relative)
+        );
+        assert!(!previous.join(session).join(relative).exists());
+        assert_eq!(
+            session_artifact_absolute_path(session, &older),
+            Some(historical.clone())
+        );
+        assert_eq!(
+            write_session_relative_immutable(session, &older, b"saved receipt").unwrap(),
+            historical
+        );
+        assert_eq!(
+            write_session_relative_immutable(session, &older, b"replacement")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let (ordinary, _) =
+            write_session_artifact_immutable("work-fixture", "current", b"work receipt").unwrap();
+        assert!(ordinary.starts_with(previous));
     }
 
     #[test]

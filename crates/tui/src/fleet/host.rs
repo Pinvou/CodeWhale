@@ -1076,7 +1076,7 @@ pub(crate) fn process_table_inspection_available() -> bool {
 }
 
 #[cfg(all(unix, target_os = "linux"))]
-fn unix_process_ids() -> FleetHostResult<Vec<libc::pid_t>> {
+pub(crate) fn unix_process_ids() -> FleetHostResult<Vec<libc::pid_t>> {
     unix_process_ids_uncached()
 }
 
@@ -1098,7 +1098,7 @@ fn unix_process_ids_uncached() -> FleetHostResult<Vec<libc::pid_t>> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn unix_process_ids() -> FleetHostResult<Vec<libc::pid_t>> {
+pub(crate) fn unix_process_ids() -> FleetHostResult<Vec<libc::pid_t>> {
     if let Some(available) = process_table_probe_cell().get()
         && !*available
     {
@@ -1200,7 +1200,7 @@ fn signal_unix_session(
 }
 
 #[cfg(unix)]
-fn unix_pid_is_running(pid: libc::pid_t) -> bool {
+pub(crate) fn unix_pid_is_running(pid: libc::pid_t) -> bool {
     if !unix_pid_exists(pid) {
         return false;
     }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::compaction::ModelHistoryProjection;
 use crate::tools::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
 };
@@ -71,6 +72,8 @@ pub struct HandleKey {
 pub struct HandleRecord {
     pub handle: VarHandle,
     pub value: HandleValue,
+    model_history_projected: bool,
+    model_history_projection_version: Option<u64>,
     /// Insertion order, for least-recently-inserted eviction under the store's
     /// byte budget. `HashMap` has no order of its own.
     seq: u64,
@@ -137,7 +140,7 @@ impl HandleStore {
         name: impl Into<String>,
         text: impl Into<String>,
     ) -> VarHandle {
-        self.insert(session_id, name, HandleValue::Text(text.into()))
+        self.insert(session_id, name, HandleValue::Text(text.into()), None)
     }
 
     #[must_use]
@@ -147,7 +150,17 @@ impl HandleStore {
         name: impl Into<String>,
         value: Value,
     ) -> VarHandle {
-        self.insert(session_id, name, HandleValue::Json(value))
+        self.insert(session_id, name, HandleValue::Json(value), None)
+    }
+
+    pub(super) fn insert_subagent_history(
+        &mut self,
+        session_id: String,
+        name: &str,
+        value: Value,
+        projection: Option<&ModelHistoryProjection>,
+    ) -> VarHandle {
+        self.insert(session_id, name, HandleValue::Json(value), projection)
     }
 
     #[must_use]
@@ -176,6 +189,7 @@ impl HandleStore {
         session_id: impl Into<String>,
         name: impl Into<String>,
         value: HandleValue,
+        projection: Option<&ModelHistoryProjection>,
     ) -> VarHandle {
         let session_id = session_id.into();
         let name = name.into();
@@ -197,6 +211,9 @@ impl HandleStore {
             HandleRecord {
                 handle: handle.clone(),
                 value,
+                model_history_projected: projection.is_some(),
+                model_history_projection_version: projection
+                    .and_then(ModelHistoryProjection::receipt_version),
                 seq,
                 bytes,
             },
@@ -371,7 +388,7 @@ impl ToolSpec for HandleReadTool {
             ));
         }
 
-        let output = match projection {
+        let mut output = match projection {
             Projection::Count => count_projection(record),
             Projection::Slice { start, end, unit } => {
                 slice_projection(record, start, end, unit, max_chars)
@@ -382,6 +399,13 @@ impl ToolSpec for HandleReadTool {
             Projection::JsonPath(path) => jsonpath_projection(record, &path, max_chars)?,
             Projection::Introspect => introspect_projection(record),
         };
+        if record.model_history_projected {
+            output["model_history_projected"] = Value::Bool(true);
+        }
+        crate::compaction::stamp_model_history_receipt(
+            &mut output,
+            record.model_history_projection_version,
+        );
 
         ToolResult::json(&output).map_err(|e| ToolError::execution_failed(e.to_string()))
     }

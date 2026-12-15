@@ -1,13 +1,14 @@
 //! Real inference-client builders, including the fallback and standalone vision.
 use super::*;
-use crate::config::{ModelHttpPolicy, VisionModelConfig};
+use crate::config::{ModelHttpPolicy, ModelRequestAdmission, VisionModelConfig};
 use crate::tools::spec::{ToolContext, ToolSpec};
 use crate::vision::tools::ImageAnalyzeTool;
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use tokio_util::sync::CancellationToken;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method},
@@ -157,4 +158,163 @@ async fn forkguard_host_http_policy_construction_denial_fails_closed() {
     );
     assert!(route.is_err());
     assert_eq!(policy.calls.load(Ordering::SeqCst), 2);
+}
+
+#[derive(Debug)]
+struct AdmissionPolicy(ModelRequestAdmission);
+
+impl ModelHttpPolicy for AdmissionPolicy {
+    fn configure(
+        &self,
+        builder: reqwest::ClientBuilder,
+        _base_url: &str,
+    ) -> Result<reqwest::ClientBuilder> {
+        Ok(builder.no_proxy())
+    }
+
+    fn request_admission(&self) -> Option<ModelRequestAdmission> {
+        Some(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn forkguard_host_request_admission_checks_each_model_dispatch() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("authorization", "Bearer owned-fixture-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices":[{"message":{"content":"owned fixture"}}]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let current = Arc::new(AtomicBool::new(true));
+    let cancelled = CancellationToken::new();
+    let admission = ModelRequestAdmission::new(
+        {
+            let current = current.clone();
+            move || current.load(Ordering::SeqCst)
+        },
+        cancelled.clone(),
+    );
+    let base = format!("{}/v1", server.uri());
+    let client = DeepSeekClient::new(&Config {
+        provider: Some("deepseek".into()),
+        api_key: Some("owned-fixture-key".into()),
+        base_url: Some(base.clone()),
+        model_http_policy: Some(Arc::new(AdmissionPolicy(admission))),
+        ..Config::default()
+    })
+    .unwrap();
+    let url = format!("{base}/chat/completions");
+    let body = serde_json::json!({"model":"owned fixture", "messages":[]});
+    // A non-streaming call (such as compaction) can be the first dispatch.
+    client.send_json_with_retry(&url, &body).await.unwrap();
+    let open_stream = || {
+        client.open_stream_json_with_retry(
+            client.http1_fallback_client(),
+            &url,
+            &body,
+            stream_entry::StreamHttpPolicy::Http1Only,
+        )
+    };
+    open_stream().await.unwrap();
+
+    current.store(false, Ordering::SeqCst);
+    let denied = open_stream().await.unwrap_err();
+    assert!(matches!(
+        denied.downcast_ref::<LlmError>(),
+        Some(LlmError::Other(_))
+    ));
+    assert!(cancelled.is_cancelled());
+    current.store(true, Ordering::SeqCst);
+    assert!(
+        client
+            .clone()
+            .send_json_with_retry(&url, &body)
+            .await
+            .is_err()
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn forkguard_prepared_input_admission_guards_redirect_and_stream_reopen() {
+    use wiremock::matchers::path;
+
+    let server = MockServer::start().await;
+    let current = Arc::new(AtomicBool::new(true));
+    let revoke_at_redirect = Arc::new(AtomicBool::new(false));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with({
+            let current = current.clone();
+            let revoke_at_redirect = revoke_at_redirect.clone();
+            move |_: &wiremock::Request| {
+                if revoke_at_redirect.load(Ordering::SeqCst) {
+                    current.store(false, Ordering::SeqCst);
+                }
+                ResponseTemplate::new(307).insert_header("Location", "/approved")
+            }
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/approved"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let client = DeepSeekClient::new(&Config {
+        provider: Some("deepseek".into()),
+        api_key: Some("owned-fixture-key".into()),
+        base_url: Some(format!("{}/v1", server.uri())),
+        ..Config::default()
+    })
+    .unwrap();
+    let request: MessageRequest = serde_json::from_value(serde_json::json!({
+        "model":"deepseek-chat", "messages":[{"role":"user", "content":[{"type":"text", "text":"fixture"}]}],
+        "max_tokens":16, "stream":true,
+    })).unwrap();
+    let mut call = client.prepare_stream_call(request.clone()).unwrap();
+    call.request_admission = Some(ModelRequestAdmission::new(
+        {
+            let current = current.clone();
+            move || current.load(Ordering::SeqCst)
+        },
+        CancellationToken::new(),
+    ));
+    let operation_id = uuid::Uuid::new_v4();
+    let stream = client
+        .create_prepared_message_stream_for_operation(call.clone(), operation_id)
+        .await
+        .unwrap();
+    drop(stream);
+
+    revoke_at_redirect.store(true, Ordering::SeqCst);
+    assert!(
+        client
+            .create_prepared_message_stream_for_operation(call.clone(), operation_id)
+            .await
+            .is_err()
+    );
+    current.store(true, Ordering::SeqCst);
+    assert!(
+        client
+            .create_prepared_message_stream_for_operation(call, operation_id)
+            .await
+            .is_err()
+    );
+
+    // The failed guard applies only to the prepared body which carried it.
+    let plain = client.prepare_stream_call(request).unwrap();
+    let stream = client
+        .create_prepared_message_stream_for_operation(plain, uuid::Uuid::new_v4())
+        .await
+        .unwrap();
+    drop(stream);
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
 }

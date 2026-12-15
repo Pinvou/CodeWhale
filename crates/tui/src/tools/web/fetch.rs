@@ -67,7 +67,7 @@ pub(crate) async fn fetch(
     context: &ToolContext,
     tool_label: &str,
 ) -> Result<FetchedPayload, ToolError> {
-    fetch_inner(url, options, context, tool_label, None).await
+    fetch_with_admission(url, options, context, tool_label, None).await
 }
 
 #[cfg(test)]
@@ -78,7 +78,41 @@ pub(crate) async fn fetch_with_initial_pin(
     tool_label: &str,
     initial_pin: DnsPin,
 ) -> Result<FetchedPayload, ToolError> {
-    fetch_inner(url, options, context, tool_label, Some(initial_pin)).await
+    fetch_with_admission(url, options, context, tool_label, Some(initial_pin)).await
+}
+
+fn fetch_request_revoked() -> ToolError {
+    ToolError::cancelled("Host page fetch admission was withdrawn")
+}
+
+fn check_fetch_request_admission(context: &ToolContext) -> Result<(), ToolError> {
+    if context
+        .fetch_request_admission
+        .as_ref()
+        .is_some_and(|admission| !admission.check())
+    {
+        return Err(fetch_request_revoked());
+    }
+    Ok(())
+}
+
+async fn fetch_with_admission(
+    url: &str,
+    options: &FetchOptions,
+    context: &ToolContext,
+    tool_label: &str,
+    test_initial_pin: Option<DnsPin>,
+) -> Result<FetchedPayload, ToolError> {
+    let fetch = fetch_inner(url, options, context, tool_label, test_initial_pin);
+    if let Some(admission) = &context.fetch_request_admission {
+        tokio::select! {
+            biased;
+            () = admission.revoked() => Err(fetch_request_revoked()),
+            result = fetch => result,
+        }
+    } else {
+        fetch.await
+    }
 }
 
 async fn fetch_inner(
@@ -98,10 +132,12 @@ async fn fetch_inner(
 
     // Validation precedes cache lookup so a policy tightened during the
     // session cannot be bypassed by a previously cached response.
+    check_fetch_request_admission(context)?;
     let validated_initial_pin = match test_initial_pin {
         Some(pin) => pin,
         None => validate_fetch_target(&initial_url, context, tool_label).await?,
     };
+    check_fetch_request_admission(context)?;
 
     if let Some(cached) = cache::get(
         &context.state_namespace,
@@ -129,7 +165,7 @@ async fn fetch_inner(
         if remaining.is_zero() {
             break;
         }
-        match fetch_attempt(
+        let result = fetch_attempt(
             initial_url.clone(),
             options,
             context,
@@ -137,8 +173,9 @@ async fn fetch_inner(
             remaining,
             validated_initial_pin.clone(),
         )
-        .await
-        {
+        .await;
+        check_fetch_request_admission(context)?;
+        match result {
             Ok(payload) if is_transient_status(payload.status) && attempt == 0 => {
                 last_transient = Some(format!("HTTP {}", payload.status));
             }
@@ -200,6 +237,9 @@ async fn fetch_attempt(
     let deadline = Instant::now() + timeout;
 
     let response = loop {
+        // Each hop can resolve a new host. Check before any DNS work and
+        // recheck at the send boundary after the destination is pinned.
+        check_fetch_request_admission(context).map_err(AttemptError::Fatal)?;
         let dns_pin = if redirects == 0 {
             match initial_pin.take() {
                 Some(pin) => Some(pin),
@@ -223,6 +263,10 @@ async fn fetch_attempt(
             .timeout(remaining)
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none());
+        if context.fetch_request_admission.is_some() {
+            // Keep retries in fetch_inner, where the host can recheck each one.
+            builder = builder.retry(reqwest::retry::never());
+        }
         if let Some((hostname, validated_ip)) = dns_pin {
             builder = builder.resolve(&hostname, std::net::SocketAddr::new(validated_ip, 0));
         }
@@ -231,6 +275,7 @@ async fn fetch_attempt(
                 "failed to build HTTP client: {err}"
             )))
         })?;
+        check_fetch_request_admission(context).map_err(AttemptError::Fatal)?;
         let response = client
             .get(current_url.clone())
             .header("Accept", options.accept)
@@ -366,13 +411,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use serde_json::json;
+    use tokio_util::sync::CancellationToken;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use super::*;
+    use crate::config::ModelRequestAdmission;
 
     fn context(namespace: &str) -> ToolContext {
         ToolContext::new(".").with_state_namespace(namespace)
@@ -430,6 +477,113 @@ mod tests {
             .expect("cache hit");
         assert!(second.cache_hit);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn forkguard_fetch_admission_rechecks_redirects_and_retries() {
+        let server = MockServer::start().await;
+        let options = FetchOptions::new(Duration::from_secs(5), 1_024, "text/plain");
+        for (name, status) in [("/redirect", 302), ("/retry-revoked", 503)] {
+            let current = Arc::new(AtomicBool::new(true));
+            let before_response = Arc::clone(&current);
+            Mock::given(method("GET"))
+                .and(path(name))
+                .respond_with(move |_: &Request| {
+                    before_response.store(false, Ordering::SeqCst);
+                    let response = ResponseTemplate::new(status);
+                    if status == 302 {
+                        response.insert_header("Location", "http://127.0.0.1/next")
+                    } else {
+                        response
+                    }
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut context = context("guarded-fetch-revalidate");
+            context.fetch_request_admission = Some(ModelRequestAdmission::new(
+                move || current.load(Ordering::SeqCst),
+                CancellationToken::new(),
+            ));
+            let url = format!("http://public.example:{}{name}", server.address().port());
+            let error = fetch_with_initial_pin(&url, &options, &context, "fetch_url", pin())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ToolError::Cancelled { .. }), "{error}");
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn guarded_fetch_returns_cached_result_only_during_current_admission() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cached"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain")
+                    .set_body_string("fixture"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let context_name = "guarded-fetch-cache";
+        let mut context = context(context_name);
+        let current = Arc::new(AtomicBool::new(true));
+        let admission_current = Arc::clone(&current);
+        context.fetch_request_admission = Some(ModelRequestAdmission::new(
+            move || admission_current.load(Ordering::SeqCst),
+            CancellationToken::new(),
+        ));
+        let options = FetchOptions::new(Duration::from_secs(5), 1_024, "text/plain");
+        let url = format!("http://public.example:{}/cached", server.address().port());
+        let first = fetch_with_initial_pin(&url, &options, &context, "fetch_url", pin())
+            .await
+            .unwrap();
+        assert_eq!(&*first.bytes, b"fixture");
+        let cached = fetch_with_initial_pin(&url, &options, &context, "fetch_url", pin())
+            .await
+            .unwrap();
+        assert!(cached.cache_hit);
+
+        current.store(false, Ordering::SeqCst);
+        let error = fetch_with_initial_pin(&url, &options, &context, "fetch_url", pin())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::Cancelled { .. }));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn guarded_fetch_observes_cancel_while_waiting_for_response() {
+        let server = MockServer::start().await;
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let server_arrived = Arc::clone(&arrived);
+        Mock::given(method("GET"))
+            .and(path("/waiting"))
+            .respond_with(move |_: &Request| {
+                server_arrived.notify_one();
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(5))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut context = context("guarded-fetch-cancel");
+        let cancel = CancellationToken::new();
+        context.fetch_request_admission = Some(ModelRequestAdmission::new(|| true, cancel.clone()));
+        let options = FetchOptions::new(Duration::from_secs(8), 1_024, "text/plain");
+        let url = format!("http://public.example:{}/waiting", server.address().port());
+        let fetch = fetch_with_initial_pin(&url, &options, &context, "fetch_url", pin());
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(fetch, async {
+                arrived.notified().await;
+                cancel.cancel();
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ToolError::Cancelled { .. })));
+        server.verify().await;
     }
 
     #[tokio::test]

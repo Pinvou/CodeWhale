@@ -297,6 +297,7 @@ impl WebSearchTool {
             max_results,
             timeout_ms,
             context.search_api_key.as_deref().or(env_key.as_deref()),
+            context,
         )
         .await
     }
@@ -308,14 +309,14 @@ impl WebSearchTool {
         max_results: usize,
         timeout_ms: u64,
         api_key: Option<&str>,
+        context: &ToolContext,
     ) -> Result<(Vec<WebSearchEntry>, String), ToolError> {
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder()
+                .timeout(Duration::from_millis(timeout_ms))
+                .user_agent(USER_AGENT),
+            context,
+        )?;
         let api_key = api_key.map(str::trim).filter(|key| !key.is_empty());
         let payload = json!({
             "query": query,
@@ -326,9 +327,11 @@ impl WebSearchTool {
         if let Some(key) = api_key {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await.map_err(|e| {
-            ToolError::execution_failed(format!("Firecrawl search request failed: {e}"))
-        })?;
+        let response = send_search_request(request, context)
+            .await
+            .map_err(|error| {
+                error.into_tool_error(|error| format!("Firecrawl search request failed: {error}"))
+            })?;
         let status = response.status();
         let body = response.text().await.map_err(|e| {
             ToolError::execution_failed(format!("Failed to read Firecrawl response: {e}"))
@@ -375,21 +378,20 @@ impl WebSearchTool {
         let (url, host) = searxng_search_url(context.search_base_url.as_deref(), query)?;
         check_policy(context.network_policy.as_ref(), &host)?;
 
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder()
+                .timeout(Duration::from_millis(timeout_ms))
+                .user_agent(USER_AGENT),
+            context,
+        )?;
 
-        let resp = client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
+        let request = client.get(&url).header("Accept", "application/json");
+        let resp = send_search_request(request, context)
             .await
-            .map_err(|e| {
-                ToolError::execution_failed(format!("SearXNG search request to {host} failed: {e}"))
+            .map_err(|error| {
+                error.into_tool_error(|error| {
+                    format!("SearXNG search request to {host} failed: {error}")
+                })
             })?;
 
         let status = resp.status();
@@ -451,23 +453,21 @@ impl WebSearchTool {
                 )
             })?;
 
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder().timeout(Duration::from_millis(timeout_ms)),
+            context,
+        )?;
 
         let payload = Self::tavily_search_payload(api_key, query, max_results);
 
-        let resp = client
+        let request = client
             .post(TAVILY_ENDPOINT)
             .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
+            .json(&payload);
+        let resp = send_search_request(request, context)
             .await
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Tavily search request failed: {e}"))
+            .map_err(|error| {
+                error.into_tool_error(|error| format!("Tavily search request failed: {error}"))
             })?;
 
         let status = resp.status();
@@ -509,27 +509,25 @@ impl WebSearchTool {
                 )
             })?;
 
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder().timeout(Duration::from_millis(timeout_ms)),
+            context,
+        )?;
 
         let payload = json!({
             "query": query,
             "max_results": max_results,
         });
 
-        let resp = client
+        let request = client
             .post(SOFYA_ENDPOINT)
             .header("Content-Type", "application/json")
             .bearer_auth(api_key)
-            .json(&payload)
-            .send()
+            .json(&payload);
+        let resp = send_search_request(request, context)
             .await
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Sofya search request failed: {e}"))
+            .map_err(|error| {
+                error.into_tool_error(|error| format!("Sofya search request failed: {error}"))
             })?;
 
         let status = resp.status();
@@ -569,12 +567,10 @@ impl WebSearchTool {
                 )
             })?;
 
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder().timeout(Duration::from_millis(timeout_ms)),
+            context,
+        )?;
 
         let payload = json!({
             "query": query,
@@ -582,15 +578,15 @@ impl WebSearchTool {
             "count": max_results,
         });
 
-        let resp = client
+        let request = client
             .post(BOCHA_ENDPOINT)
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&payload)
-            .send()
+            .json(&payload);
+        let resp = send_search_request(request, context)
             .await
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Bocha search request failed: {e}"))
+            .map_err(|error| {
+                error.into_tool_error(|error| format!("Bocha search request failed: {error}"))
             })?;
 
         let status = resp.status();
@@ -637,12 +633,10 @@ impl WebSearchTool {
                 )
             })?;
 
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder().timeout(Duration::from_millis(timeout_ms)),
+            context,
+        )?;
 
         let size = max_results.clamp(1, 100);
         let payload = json!({
@@ -651,15 +645,15 @@ impl WebSearchTool {
             "size": size,
         });
 
-        let resp = client
+        let request = client
             .post(format!("{METASO_ENDPOINT}/search"))
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&payload)
-            .send()
+            .json(&payload);
+        let resp = send_search_request(request, context)
             .await
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Metaso search request failed: {e}"))
+            .map_err(|error| {
+                error.into_tool_error(|error| format!("Metaso search request failed: {error}"))
             })?;
 
         let status = resp.status();
@@ -709,6 +703,18 @@ impl WebSearchTool {
         timeout_ms: u64,
         context: &ToolContext,
     ) -> Result<Vec<WebSearchEntry>, ToolError> {
+        self.run_baidu_search_to(BAIDU_ENDPOINT, query, max_results, timeout_ms, context)
+            .await
+    }
+
+    async fn run_baidu_search_to(
+        &self,
+        endpoint: &str,
+        query: &str,
+        max_results: usize,
+        timeout_ms: u64,
+        context: &ToolContext,
+    ) -> Result<Vec<WebSearchEntry>, ToolError> {
         let env_key = std::env::var("BAIDU_SEARCH_API_KEY").ok();
         let api_key = context
             .search_api_key
@@ -720,12 +726,10 @@ impl WebSearchTool {
                 )
             })?;
 
-        let client = crate::tls::reqwest_client_builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+        let client = search_http_client(
+            crate::tls::reqwest_client_builder().timeout(Duration::from_millis(timeout_ms)),
+            context,
+        )?;
 
         let payload = baidu_search_payload(query, max_results);
 
@@ -734,16 +738,19 @@ impl WebSearchTool {
         // as model-backed for attached-run ownership; a false negative here
         // could overlap Runtime Chat, while the conservative read lease only
         // serializes work that already belongs to the same interactive run.
-        let _inference = acquire_model_backed_search_inference_participant().await;
+        // Standalone/background runtimes opt out via
+        // `runtime_thread_inference_unrelated` so they neither join attached
+        // ownership nor trigger the host's attached-inference observer.
+        let _inference = acquire_model_backed_search_inference_permit(context).await;
 
-        let resp = client
-            .post(BAIDU_ENDPOINT)
+        let request = client
+            .post(endpoint)
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&payload)
-            .send()
+            .json(&payload);
+        let resp = send_search_request(request, context)
             .await
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Baidu search request failed: {e}"))
+            .map_err(|error| {
+                error.into_tool_error(|error| format!("Baidu search request failed: {error}"))
             })?;
 
         let status = resp.status();
@@ -782,6 +789,24 @@ impl WebSearchTool {
         timeout_ms: u64,
         context: &ToolContext,
     ) -> Result<Vec<WebSearchEntry>, ToolError> {
+        self.run_volcengine_search_to(
+            VOLCENGINE_RESPONSES_ENDPOINT,
+            query,
+            max_results,
+            timeout_ms,
+            context,
+        )
+        .await
+    }
+
+    async fn run_volcengine_search_to(
+        &self,
+        endpoint: &str,
+        query: &str,
+        max_results: usize,
+        timeout_ms: u64,
+        context: &ToolContext,
+    ) -> Result<Vec<WebSearchEntry>, ToolError> {
         let volc_key = std::env::var("VOLCENGINE_API_KEY").ok();
         let volc_ark_key = std::env::var("VOLCENGINE_ARK_API_KEY").ok();
         let ark_key = std::env::var("ARK_API_KEY").ok();
@@ -800,17 +825,14 @@ impl WebSearchTool {
 
         let effective_timeout = timeout_ms.max(90_000);
 
-        let client = crate::tls::reqwest_client_builder()
+        let builder = crate::tls::reqwest_client_builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_millis(effective_timeout))
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .http2_keep_alive_interval(Some(Duration::from_secs(15)))
             .http2_keep_alive_timeout(Duration::from_secs(20))
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| {
-                ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
-            })?;
+            .user_agent(USER_AGENT);
+        let client = search_http_client(builder, context)?;
 
         let payload = volcengine_search_payload(query, max_results);
 
@@ -818,8 +840,9 @@ impl WebSearchTool {
         // endpoint runs a named model and returns model-generated text. Keep
         // that provider lifecycle inside the attached CWC run's shared read
         // ownership through retries and response decoding, so an isolated
-        // Runtime Chat turn cannot be projected alongside it.
-        let _inference = acquire_model_backed_search_inference_participant().await;
+        // Runtime Chat turn cannot be projected alongside it. Standalone
+        // background runtimes opt out via `runtime_thread_inference_unrelated`.
+        let _inference = acquire_model_backed_search_inference_permit(context).await;
 
         let mut last_err: Option<ToolError> = None;
         for attempt in 0..3 {
@@ -827,13 +850,11 @@ impl WebSearchTool {
                 tokio::time::sleep(Duration::from_millis(1000 * (1 << (attempt - 1)))).await;
             }
 
-            match client
-                .post(VOLCENGINE_RESPONSES_ENDPOINT)
+            let request = client
+                .post(endpoint)
                 .header("Authorization", format!("Bearer {api_key}"))
-                .json(&payload)
-                .send()
-                .await
-            {
+                .json(&payload);
+            match send_search_request(request, context).await {
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.map_err(|e| {
@@ -870,7 +891,8 @@ impl WebSearchTool {
 
                     return Ok(parse_volcengine_results(&response_text, max_results));
                 }
-                Err(e) => {
+                Err(SearchRequestError::Revoked) => return Err(search_request_revoked()),
+                Err(SearchRequestError::Transport(e)) => {
                     let is_transient = e.is_timeout() || e.is_connect();
                     if !is_transient || attempt == 2 {
                         return Err(ToolError::execution_failed(format!(
@@ -897,6 +919,7 @@ pub(crate) async fn execute_search(
     timeout_ms: u64,
     context: &ToolContext,
 ) -> Result<SearchResponse, ToolError> {
+    check_search_request_admission(context)?;
     if configured_search_base_url(context.search_base_url.as_deref()).is_some()
         && !matches!(
             context.search_provider,
@@ -949,14 +972,22 @@ pub(crate) async fn execute_search(
         provider_native_timeout_floor,
     );
     let deadline = started + total_timeout;
-    let chained = chain
-        .search(
-            &query,
-            deadline,
-            first_attempt_budget,
-            fallback_budget_after_first,
-        )
-        .await?;
+    let search = chain.search(
+        &query,
+        deadline,
+        first_attempt_budget,
+        fallback_budget_after_first,
+    );
+    let chained = if let Some(admission) = &context.model_request_admission {
+        tokio::select! {
+            biased;
+            () = admission.revoked() => return Err(search_request_revoked()),
+            result = search => result?,
+        }
+    } else {
+        search.await?
+    };
+    check_search_request_admission(context)?;
     let mut response =
         finalize_search_response(query.clone(), chained.capabilities, chained.raw, started);
     register_search_citations(&mut response, context);
@@ -1261,6 +1292,9 @@ pub(crate) async fn run_backend_search(
     deadline: Instant,
     context: &ToolContext,
 ) -> Result<BackendSearch, ToolError> {
+    // Confirm the query may still leave this context if an earlier backend
+    // failed or produced no results and the chain selected a fallback.
+    check_search_request_admission(context)?;
     let timeout_ms = u64::try_from(
         deadline
             .saturating_duration_since(Instant::now())
@@ -1421,13 +1455,12 @@ async fn run_scrape_search_with_endpoints(
             .max(1),
     )
     .unwrap_or(u64::MAX);
-    let client = crate::tls::reqwest_client_builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|error| {
-            ToolError::execution_failed(format!("Failed to build HTTP client: {error}"))
-        })?;
+    let client = search_http_client(
+        crate::tls::reqwest_client_builder()
+            .timeout(Duration::from_millis(timeout_ms))
+            .user_agent(USER_AGENT),
+        context,
+    )?;
     let max_results = usize::from(query.max_results);
     let mut degraded = Vec::new();
 
@@ -1446,6 +1479,7 @@ async fn run_scrape_search_with_endpoints(
             endpoints.bing,
             deadline,
             &query.domains,
+            context,
         )
         .await?;
         if outcome.challenge {
@@ -1491,17 +1525,17 @@ async fn run_scrape_search_with_endpoints(
         .allow_bing_fallback
         .unwrap_or_else(|| duckduckgo_allows_bing_fallback(context.search_base_url.as_deref()));
     check_policy(decider, &duckduckgo_host)?;
-    let resp = client
+    let request = client
         .get(&url)
         .header(
             "Accept",
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         )
-        .header("Accept-Language", scrape_accept_language(market.as_deref()))
-        .send()
+        .header("Accept-Language", scrape_accept_language(market.as_deref()));
+    let resp = send_search_request(request, context)
         .await
         .map_err(|error| {
-            ToolError::execution_failed(format!("Web search request failed: {error}"))
+            error.into_tool_error(|error| format!("Web search request failed: {error}"))
         })?;
     let status = resp.status();
     let body = resp.text().await.map_err(|error| {
@@ -1567,6 +1601,7 @@ async fn run_scrape_search_with_endpoints(
         endpoints.bing,
         deadline,
         &query.domains,
+        context,
     )
     .await
     {
@@ -1611,6 +1646,7 @@ async fn run_scrape_search_with_endpoints(
         Ok(_) if blocked => Err(ToolError::execution_failed(
             "DuckDuckGo returned a bot challenge and Bing fallback returned no results",
         )),
+        Err(error @ ToolError::Cancelled { .. }) => Err(error),
         Err(error) if blocked => Err(ToolError::execution_failed(format!(
             "DuckDuckGo returned a bot challenge and Bing fallback failed: {error}"
         ))),
@@ -1889,6 +1925,90 @@ fn baidu_error_message(parsed: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown error");
     Some(format!("Baidu search API error (code {code}: {message})"))
+}
+
+fn search_request_revoked() -> ToolError {
+    ToolError::cancelled("Host web search admission was withdrawn")
+}
+
+fn check_search_request_admission(context: &ToolContext) -> Result<(), ToolError> {
+    if context
+        .model_request_admission
+        .as_ref()
+        .is_some_and(|admission| !admission.check())
+    {
+        return Err(search_request_revoked());
+    }
+    Ok(())
+}
+
+fn search_http_client(
+    mut builder: reqwest::ClientBuilder,
+    context: &ToolContext,
+) -> Result<reqwest::Client, ToolError> {
+    if let Some(admission) = context.model_request_admission.clone() {
+        let redirects = reqwest::redirect::Policy::default();
+        // Explicit retries go through send_search_request. Reqwest's protocol
+        // retries would resend inside one attempt without consulting the host.
+        builder =
+            builder
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if admission.check() {
+                        redirects.redirect(attempt)
+                    } else {
+                        attempt.stop()
+                    }
+                }));
+    }
+    builder.build().map_err(|error| {
+        ToolError::execution_failed(format!("Failed to build HTTP client: {error}"))
+    })
+}
+
+enum SearchRequestError {
+    Revoked,
+    Transport(reqwest::Error),
+}
+
+impl SearchRequestError {
+    fn into_tool_error(self, describe: impl FnOnce(reqwest::Error) -> String) -> ToolError {
+        match self {
+            Self::Revoked => search_request_revoked(),
+            Self::Transport(error) => ToolError::execution_failed(describe(error)),
+        }
+    }
+}
+
+async fn send_search_request(
+    request: reqwest::RequestBuilder,
+    context: &ToolContext,
+) -> Result<reqwest::Response, SearchRequestError> {
+    let Some(admission) = &context.model_request_admission else {
+        return request.send().await.map_err(SearchRequestError::Transport);
+    };
+    if !admission.check() {
+        return Err(SearchRequestError::Revoked);
+    }
+    let result = tokio::select! {
+        biased;
+        () = admission.revoked() => return Err(SearchRequestError::Revoked),
+        result = request.send() => result,
+    };
+    if !admission.check() {
+        return Err(SearchRequestError::Revoked);
+    }
+    result.map_err(SearchRequestError::Transport)
+}
+
+async fn acquire_model_backed_search_inference_permit(
+    context: &ToolContext,
+) -> Option<crate::client::RemoteControlInferencePermit> {
+    if context.runtime_thread_inference_unrelated {
+        None
+    } else {
+        Some(acquire_model_backed_search_inference_participant().await)
+    }
 }
 
 async fn acquire_model_backed_search_inference_participant()
@@ -2415,6 +2535,7 @@ async fn run_bing_search(
     endpoint: &str,
     deadline: Instant,
     domains: &[String],
+    context: &ToolContext,
 ) -> Result<BingSearchOutcome, ToolError> {
     let started = Instant::now();
     // The relevance-retry gate is lane-relative and conservative; the
@@ -2447,7 +2568,7 @@ async fn run_bing_search(
     let mut probe_carried = false;
     if let Ok(Ok((status, body))) = tokio::time::timeout(
         bing_probe_budget(deadline),
-        bing_get(client, rss_url, &accept_language),
+        bing_get(client, rss_url, &accept_language, context),
     )
     .await
         && (200..300).contains(&status)
@@ -2475,7 +2596,7 @@ async fn run_bing_search(
                     // into a Timeout by the backend chain's wrapper.
                     if let Ok(Ok((retry_status, retry_body))) = tokio::time::timeout(
                         retry_budget,
-                        bing_get(client, retry_url, &accept_language),
+                        bing_get(client, retry_url, &accept_language, context),
                     )
                     .await
                         && (200..300).contains(&retry_status)
@@ -2537,7 +2658,7 @@ async fn run_bing_search(
         (200, body)
     } else {
         let html_url = bing_search_url(endpoint, query, &extra_params, None)?;
-        bing_get(client, html_url, &accept_language).await?
+        bing_get(client, html_url, &accept_language, context).await?
     };
     if !(200..300).contains(&status) {
         return Err(ToolError::execution_failed(format!(
@@ -2561,7 +2682,8 @@ async fn run_bing_search(
         // request before an empty or all-out-of-domain verdict is reported;
         // a failed refetch keeps the carried answer's own verdict.
         let html_url = bing_search_url(endpoint, query, &extra_params, None)?;
-        let (fetched_status, fetched_body) = bing_get(client, html_url, &accept_language).await?;
+        let (fetched_status, fetched_body) =
+            bing_get(client, html_url, &accept_language, context).await?;
         if (200..300).contains(&fetched_status) {
             body = fetched_body;
             entries = parse_bing_results(&body, max_results);
@@ -2585,8 +2707,11 @@ async fn run_bing_search(
         // Same reservation as the RSS retry: cut the hung retry at the
         // attempt deadline (minus the wrapper yield margin) and keep the
         // answered entries.
-        if let Ok(Ok((retry_status, retry_body))) =
-            tokio::time::timeout(retry_budget, bing_get(client, retry_url, &accept_language)).await
+        if let Ok(Ok((retry_status, retry_body))) = tokio::time::timeout(
+            retry_budget,
+            bing_get(client, retry_url, &accept_language, context),
+        )
+        .await
             && (200..300).contains(&retry_status)
         {
             let retried = parse_bing_results(&retry_body, max_results);
@@ -2645,17 +2770,20 @@ async fn bing_get(
     client: &reqwest::Client,
     url: reqwest::Url,
     accept_language: &str,
+    context: &ToolContext,
 ) -> Result<(u16, String), ToolError> {
-    let resp = client
+    let request = client
         .get(url)
         .header(
             "Accept",
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         )
-        .header("Accept-Language", accept_language)
-        .send()
+        .header("Accept-Language", accept_language);
+    let resp = send_search_request(request, context)
         .await
-        .map_err(|e| ToolError::execution_failed(format!("Bing search request failed: {e}")))?;
+        .map_err(|error| {
+            error.into_tool_error(|error| format!("Bing search request failed: {error}"))
+        })?;
     let status = resp.status().as_u16();
     let body = resp.text().await.map_err(|e| {
         ToolError::execution_failed(format!("Failed to read Bing search response: {e}"))
@@ -2907,14 +3035,14 @@ mod tests {
     use super::{
         ERROR_BODY_PREVIEW_BYTES, KIMI_K3_FORMULA_MIN_TIMEOUT_MS, RelevanceRetryOutcome,
         ScrapeEndpoints, SearchProbeTargetError, WebSearchTool,
-        acquire_model_backed_search_inference_participant, baidu_search_payload,
-        bocha_error_message, domain_matches, duckduckgo_search_url, extract_search_query,
-        finalize_search_response, optional_search_max_results, parse_baidu_results,
-        parse_bocha_results, parse_metaso_results, parse_searxng_results, parse_sofya_results,
-        parse_tavily_results, parse_volcengine_results, register_search_citations, rerank,
-        run_bing_search, run_scrape_search_with_endpoints, sanitize_error_body,
-        search_probe_target, search_timeout_budgets, searxng_search_url, truncate_error_body,
-        volcengine_extract_text,
+        acquire_model_backed_search_inference_participant,
+        acquire_model_backed_search_inference_permit, baidu_search_payload, bocha_error_message,
+        domain_matches, duckduckgo_search_url, extract_search_query, finalize_search_response,
+        optional_search_max_results, parse_baidu_results, parse_bocha_results,
+        parse_metaso_results, parse_searxng_results, parse_sofya_results, parse_tavily_results,
+        parse_volcengine_results, register_search_citations, rerank, run_bing_search,
+        run_scrape_search_with_endpoints, sanitize_error_body, search_probe_target,
+        search_timeout_budgets, searxng_search_url, truncate_error_body, volcengine_extract_text,
     };
     use crate::config::SearchProvider;
     use crate::tools::web::contract::{
@@ -2928,6 +3056,13 @@ mod tests {
     /// milliseconds, anchored now.
     fn deadline_ms(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
+    }
+
+    /// Admission-free context for direct backend-lane tests: no host
+    /// admission is attached, so requests send exactly as the bare client
+    /// would.
+    fn plain_context() -> crate::tools::spec::ToolContext {
+        crate::tools::spec::ToolContext::new(std::path::PathBuf::from("."))
     }
 
     #[test]
@@ -3395,6 +3530,7 @@ mod tests {
 
     #[tokio::test]
     async fn firecrawl_keyless_request_is_headerless_and_keyed_request_is_explicit() {
+        use crate::tools::spec::ToolContext;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3412,12 +3548,21 @@ mod tests {
             .mount(&server)
             .await;
         let endpoint = format!("{}/v2/search", server.uri());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(temp.path());
         let (entries, mode) = WebSearchTool
-            .run_firecrawl_search_at(&endpoint, "codewhale", 5, 5_000, None)
+            .run_firecrawl_search_at(&endpoint, "codewhale", 5, 5_000, None, &context)
             .await
             .expect("keyless Firecrawl search");
         WebSearchTool
-            .run_firecrawl_search_at(&endpoint, "codewhale", 5, 5_000, Some("fc-secret"))
+            .run_firecrawl_search_at(
+                &endpoint,
+                "codewhale",
+                5,
+                5_000,
+                Some("fc-secret"),
+                &context,
+            )
             .await
             .expect("authenticated Firecrawl search");
         let requests = server.received_requests().await.expect("recorded requests");
@@ -3439,6 +3584,7 @@ mod tests {
 
     #[tokio::test]
     async fn firecrawl_keyless_rate_limit_is_actionable() {
+        use crate::tools::spec::ToolContext;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3448,6 +3594,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(429))
             .mount(&server)
             .await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(temp.path());
         let error = WebSearchTool
             .run_firecrawl_search_at(
                 &format!("{}/v2/search", server.uri()),
@@ -3455,6 +3603,7 @@ mod tests {
                 5,
                 5_000,
                 None,
+                &context,
             )
             .await
             .expect_err("429 must be actionable");
@@ -5728,6 +5877,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(1_000),
             &[],
+            &plain_context(),
         )
         .await
         .expect("a hung retry must not fail the answered search");
@@ -5787,6 +5937,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(1_000),
             &[],
+            &plain_context(),
         )
         .await
         .expect("a stalled probe must not fail the attempt");
@@ -5840,6 +5991,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &[],
+            &plain_context(),
         )
         .await
         .expect("the carried empty answer must fall through to the SERP");
@@ -5879,6 +6031,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &[],
+            &plain_context(),
         )
         .await
         .expect("a carried challenge is a verdict, not an error");
@@ -5925,6 +6078,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &["weread.qq.com".to_string()],
+            &plain_context(),
         )
         .await
         .expect("an out-of-domain carried answer must fall through");
@@ -5968,6 +6122,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &["weread.qq.com".to_string()],
+            &plain_context(),
         )
         .await
         .expect("a usable carried answer stands");
@@ -6019,6 +6174,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &["weread.qq.com".to_string()],
+            &plain_context(),
         )
         .await
         .expect("an out-of-domain batch must fall through, not fail");
@@ -6073,6 +6229,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &["zidian.example.com".to_string()],
+            &plain_context(),
         )
         .await
         .expect("the degenerate in-domain answer must stand");
@@ -6127,6 +6284,7 @@ mod tests {
             &format!("{}/bing", server.uri()),
             deadline_ms(2_000),
             &["zidian.example.com".to_string()],
+            &plain_context(),
         )
         .await
         .expect("an in-domain retry answer replaces as before");
@@ -7099,5 +7257,391 @@ mod tests {
             .expect("degraded receipt must produce a warning");
         assert!(warning.contains("bot challenge"), "{warning}");
         assert!(warning.contains("used bing fallback"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn forkguard_scrape_search_rechecks_host_admission() {
+        use crate::config::ModelRequestAdmission;
+        use crate::tools::spec::{ToolContext, ToolError};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let current = Arc::new(AtomicBool::new(true));
+        Mock::given(method("GET"))
+            .and(path("/entry"))
+            .and(query_param("q", "fixture"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/results"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let current_at_redirect = Arc::clone(&current);
+        Mock::given(method("GET"))
+            .and(path("/withdraw"))
+            .and(query_param("q", "fixture"))
+            .respond_with(move |_: &Request| {
+                current_at_redirect.store(false, Ordering::SeqCst);
+                ResponseTemplate::new(302).insert_header("Location", "/results")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/results"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ol><li class="b_algo"><h2><a href="https://example.invalid/fixture">Fixture</a></h2></li></ol>"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(temp.path());
+        let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
+        for (path, authorized) in [("/entry", true), ("/withdraw", false), ("/entry", false)] {
+            let token = CancellationToken::new();
+            let current = Arc::clone(&current);
+            context.model_request_admission = Some(ModelRequestAdmission::new(
+                move || current.load(Ordering::SeqCst),
+                token.clone(),
+            ));
+            let result = run_scrape_search_with_endpoints(
+                SearchProvider::Bing,
+                &query,
+                deadline_ms(5_000),
+                &context,
+                ScrapeEndpoints {
+                    bing: &format!("{}{path}", server.uri()),
+                    allow_bing_fallback: None,
+                },
+            )
+            .await;
+            if authorized {
+                assert_eq!(result.unwrap().results.len(), 1);
+            } else {
+                assert!(matches!(result, Err(ToolError::Cancelled { .. })));
+                assert!(token.is_cancelled());
+            }
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn forkguard_scrape_fallback_rechecks_host_admission() {
+        use crate::config::ModelRequestAdmission;
+        use crate::tools::spec::{ToolContext, ToolError};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let first_response = Arc::new(AtomicBool::new(false));
+        let first_response_at_server = Arc::clone(&first_response);
+        Mock::given(method("GET"))
+            .and(path("/html/"))
+            .respond_with(move |_: &Request| {
+                first_response_at_server.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string("<html></html>")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bing"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut context = ToolContext::new(temp.path());
+        context.search_provider = SearchProvider::DuckDuckGo;
+        context.search_base_url = Some(format!("{}/html/", server.uri()));
+        let token = CancellationToken::new();
+        let authorized_first_response = AtomicBool::new(false);
+        context.model_request_admission = Some(ModelRequestAdmission::new(
+            move || {
+                // The first response is admitted; the next outbound request
+                // must observe a new authorization decision.
+                !first_response.load(Ordering::SeqCst)
+                    || !authorized_first_response.swap(true, Ordering::SeqCst)
+            },
+            token.clone(),
+        ));
+        let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
+        let result = run_scrape_search_with_endpoints(
+            SearchProvider::DuckDuckGo,
+            &query,
+            deadline_ms(5_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/bing", server.uri()),
+                allow_bing_fallback: Some(true),
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(ToolError::Cancelled { .. })));
+        assert!(token.is_cancelled());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn forkguard_model_backed_search_rechecks_host_admission() {
+        use crate::config::ModelRequestAdmission;
+        use crate::tools::spec::{ToolContext, ToolError};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/baidu-entry"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", "/baidu"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/baidu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "references": [{"title": "Fixture", "url": "https://example.invalid/fixture"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/volcengine"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "output": [{"type": "message", "content": [{
+                    "type": "output_text",
+                    "text": "{\"results\":[{\"title\":\"Fixture\",\"url\":\"https://example.invalid/fixture\",\"snippet\":\"fixture\"}]}"
+                }]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let current = Arc::new(AtomicBool::new(true));
+        let current_at_response = Arc::clone(&current);
+        Mock::given(method("POST"))
+            .and(path("/baidu-redirect"))
+            .respond_with(move |_: &Request| {
+                current_at_response.store(false, Ordering::SeqCst);
+                ResponseTemplate::new(307).insert_header("Location", "/baidu")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut context = ToolContext::new(temp.path());
+        context.search_api_key = Some("fixture-key".into());
+        context.runtime_thread_inference_unrelated = true;
+        let install = |context: &mut ToolContext| {
+            let token = CancellationToken::new();
+            let current = Arc::clone(&current);
+            context.model_request_admission = Some(ModelRequestAdmission::new(
+                move || current.load(Ordering::SeqCst),
+                token.clone(),
+            ));
+            token
+        };
+        let token = install(&mut context);
+        let url = |path: &str| format!("{}{path}", server.uri());
+        let tool = WebSearchTool;
+        assert_eq!(
+            tool.run_baidu_search_to(&url("/baidu-entry"), "fixture", 3, 5_000, &context)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            tool.run_volcengine_search_to(&url("/volcengine"), "fixture", 3, 5_000, &context)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let denied_redirect = tool
+            .run_baidu_search_to(&url("/baidu-redirect"), "fixture", 3, 5_000, &context)
+            .await;
+        assert!(matches!(denied_redirect, Err(ToolError::Cancelled { .. })));
+        assert!(token.is_cancelled());
+        let token = install(&mut context);
+        assert!(matches!(
+            tool.run_volcengine_search_to(&url("/volcengine"), "fixture", 3, 5_000, &context)
+                .await,
+            Err(ToolError::Cancelled { .. })
+        ));
+        assert!(token.is_cancelled());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn forkguard_unrelated_model_backed_search_skips_attached_inference_participant() {
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/baidu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "references": [
+                    {
+                        "title": "Baidu Result",
+                        "url": "https://example.com/baidu",
+                        "content": "Baidu snippet"
+                    }
+                ]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/volcengine"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "{\"results\":[{\"title\":\"Volc Result\",\"url\":\"https://example.com/volc\",\"snippet\":\"Volc snippet\"}]}"
+                            }
+                        ]
+                    }
+                ]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let baidu_url = format!("{}/baidu", server.uri());
+        let volc_url = format!("{}/volcengine", server.uri());
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let mut attached_ctx = ToolContext::new(tmp.path());
+        assert!(
+            !attached_ctx.runtime_thread_inference_unrelated,
+            "ToolContext must default runtime_thread_inference_unrelated to false"
+        );
+        attached_ctx.search_api_key = Some("test-key".to_string());
+
+        let mut unrelated_ctx = attached_ctx.clone();
+        unrelated_ctx.runtime_thread_inference_unrelated = true;
+
+        let observer = crate::client::attached_observer_tests::install_test_observer_counter();
+        let ownership = crate::client::acquire_runtime_chat_inference_ownership().await;
+
+        // Unrelated background contexts must neither acquire the attached-run
+        // inference participant nor trigger ATTACHED_INFERENCE_OBSERVER, and
+        // must complete even while Runtime Chat holds exclusive ownership.
+        let unrelated_permit = tokio::time::timeout(
+            Duration::from_secs(1),
+            acquire_model_backed_search_inference_permit(&unrelated_ctx),
+        )
+        .await
+        .expect("unrelated permit check must not block on Runtime Chat ownership");
+        assert!(unrelated_permit.is_none());
+        assert_eq!(observer.calls(), 0);
+        assert_eq!(observer.active(), 0);
+
+        let baidu_unrelated = tokio::time::timeout(
+            Duration::from_secs(1),
+            WebSearchTool.run_baidu_search_to(&baidu_url, "rust", 3, 5_000, &unrelated_ctx),
+        )
+        .await
+        .expect("unrelated Baidu search must not block on Runtime Chat ownership")
+        .expect("unrelated Baidu search succeeds");
+        assert_eq!(baidu_unrelated.len(), 1);
+        assert_eq!(baidu_unrelated[0].url, "https://example.com/baidu");
+        assert_eq!(
+            observer.calls(),
+            0,
+            "unrelated Baidu search must not invoke ATTACHED_INFERENCE_OBSERVER"
+        );
+        assert_eq!(observer.active(), 0);
+
+        let volc_unrelated = tokio::time::timeout(
+            Duration::from_secs(1),
+            WebSearchTool.run_volcengine_search_to(&volc_url, "rust", 3, 5_000, &unrelated_ctx),
+        )
+        .await
+        .expect("unrelated Volcengine search must not block on Runtime Chat ownership")
+        .expect("unrelated Volcengine search succeeds");
+        assert_eq!(volc_unrelated.len(), 1);
+        assert_eq!(volc_unrelated[0].url, "https://example.com/volc");
+        assert_eq!(
+            observer.calls(),
+            0,
+            "unrelated Volcengine search must not invoke ATTACHED_INFERENCE_OBSERVER"
+        );
+        assert_eq!(observer.active(), 0);
+
+        // Attached contexts (`runtime_thread_inference_unrelated == false`)
+        // must still invoke ATTACHED_INFERENCE_OBSERVER and wait behind
+        // Runtime Chat ownership.
+        let permit_ctx = attached_ctx.clone();
+        let mut attached_permit_task =
+            tokio::spawn(
+                async move { acquire_model_backed_search_inference_permit(&permit_ctx).await },
+            );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut attached_permit_task)
+                .await
+                .is_err(),
+            "attached model-backed search permit must wait behind Runtime Chat ownership"
+        );
+        assert_eq!(observer.calls(), 1);
+        assert_eq!(observer.active(), 1);
+
+        drop(ownership);
+
+        let attached_permit = tokio::time::timeout(Duration::from_secs(1), attached_permit_task)
+            .await
+            .expect("attached permit resolves after Runtime Chat releases ownership")
+            .expect("attached permit task");
+        assert!(attached_permit.is_some());
+        assert_eq!(observer.active(), 1);
+        drop(attached_permit);
+        assert_eq!(observer.active(), 0);
+
+        let baidu_attached = WebSearchTool
+            .run_baidu_search_to(&baidu_url, "rust", 3, 5_000, &attached_ctx)
+            .await
+            .expect("attached Baidu search succeeds");
+        assert_eq!(baidu_attached.len(), 1);
+        assert_eq!(
+            observer.calls(),
+            2,
+            "attached Baidu search must invoke ATTACHED_INFERENCE_OBSERVER"
+        );
+        assert_eq!(observer.active(), 0);
+
+        let volc_attached = WebSearchTool
+            .run_volcengine_search_to(&volc_url, "rust", 3, 5_000, &attached_ctx)
+            .await
+            .expect("attached Volcengine search succeeds");
+        assert_eq!(volc_attached.len(), 1);
+        assert_eq!(
+            observer.calls(),
+            3,
+            "attached Volcengine search must invoke ATTACHED_INFERENCE_OBSERVER"
+        );
+        assert_eq!(observer.active(), 0);
     }
 }

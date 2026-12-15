@@ -3182,6 +3182,99 @@ impl TranscriptConfig {
     }
 }
 
+/// A host-owned admission check for model transport. It carries no prompt
+/// content and also applies to auxiliary completions on the configured route.
+#[derive(Clone)]
+pub struct ModelRequestAdmission {
+    is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    cancelled: tokio_util::sync::CancellationToken,
+    upstream_revocations: Vec<tokio_util::sync::CancellationToken>,
+}
+
+impl ModelRequestAdmission {
+    pub fn new(
+        is_current: impl Fn() -> bool + Send + Sync + 'static,
+        cancelled: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            is_current: std::sync::Arc::new(is_current),
+            cancelled,
+            upstream_revocations: Vec::new(),
+        }
+    }
+
+    /// Require both the route authority and the current request's authority.
+    pub fn and(self, other: Self) -> Self {
+        let upstream_revocations = [&self, &other]
+            .into_iter()
+            .flat_map(|guard| std::iter::once(&guard.cancelled).chain(&guard.upstream_revocations))
+            .cloned()
+            .collect();
+        let mut guard = Self::new(
+            move || self.check() && other.check(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        guard.upstream_revocations = upstream_revocations;
+        guard
+    }
+
+    /// Check whether the host still admits this request. A refusal also
+    /// cancels in-flight work using this admission.
+    pub fn check(&self) -> bool {
+        if self.cancelled.is_cancelled() || !(self.is_current)() {
+            self.cancelled.cancel();
+            return false;
+        }
+        !self.cancelled.is_cancelled()
+    }
+
+    pub async fn revoked(&self) {
+        if self.upstream_revocations.is_empty() {
+            self.cancelled.cancelled().await;
+        } else {
+            futures_util::future::select_all(
+                std::iter::once(&self.cancelled)
+                    .chain(&self.upstream_revocations)
+                    .map(|token| Box::pin(token.cancelled())),
+            )
+            .await;
+        }
+    }
+}
+
+impl std::fmt::Debug for ModelRequestAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ModelRequestAdmission")
+    }
+}
+
+/// Opaque host registration carried only to the matching transport for one
+/// streaming operation. Keep the registration alive through its response.
+#[derive(Clone)]
+pub struct ModelRequestAdmissionBinding {
+    header: reqwest::header::HeaderName,
+    receipt: reqwest::header::HeaderValue,
+    _registration: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl ModelRequestAdmissionBinding {
+    pub fn new(
+        header: reqwest::header::HeaderName,
+        receipt: reqwest::header::HeaderValue,
+        registration: impl Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            header,
+            receipt,
+            _registration: std::sync::Arc::new(registration),
+        }
+    }
+
+    pub(crate) fn attach(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        builder.header(self.header.clone(), self.receipt.clone())
+    }
+}
+
 /// Host-owned constraints for the primary model, HTTP/1 fallback and standalone
 /// vision client builders wired through this configuration. Never loaded from
 /// TOML. Speech synthesis uses the model client and inherits this hook; voice
@@ -3202,6 +3295,36 @@ pub trait ModelHttpPolicy: std::fmt::Debug + Send + Sync {
         builder: reqwest::ClientBuilder,
         base_url: &str,
     ) -> Result<reqwest::ClientBuilder>;
+
+    /// Configure a delegated transport that must also honor the outer host's
+    /// admission. A policy that follows redirects can use the admission to
+    /// recheck each hop while retaining its own transport restrictions.
+    fn configure_with_admission(
+        &self,
+        builder: reqwest::ClientBuilder,
+        base_url: &str,
+        _admission: &ModelRequestAdmission,
+    ) -> Result<reqwest::ClientBuilder> {
+        self.configure(builder, base_url)
+    }
+
+    /// Carry the same operation admission into a host-managed transport when
+    /// it performs a second, independently queued send. Other routes use only
+    /// the process-local admission check. Never bind to an unrelated base URL.
+    fn bind_operation_admission(
+        &self,
+        _base_url: &str,
+        _operation_id: uuid::Uuid,
+        _admission: &ModelRequestAdmission,
+    ) -> Result<Option<ModelRequestAdmissionBinding>> {
+        Ok(None)
+    }
+
+    /// Opt into a check after provider throttling and before each HTTP attempt.
+    /// Existing builder-only policies need not supply an admission guard.
+    fn request_admission(&self) -> Option<ModelRequestAdmission> {
+        None
+    }
 }
 
 /// Provider-neutral projection of tool schemas and their `strict` flags.
@@ -3333,7 +3456,7 @@ pub struct Config {
     /// exclusive Chat ownership gate. RuntimeThreadManager sets this marker on
     /// its private config clone; it is never user-configurable or serialized.
     #[serde(skip)]
-    pub(crate) runtime_thread_inference_unrelated: bool,
+    pub runtime_thread_inference_unrelated: bool,
     /// Native tool catalog controls. This table controls built-in
     /// tool loading policy.
     #[serde(default)]

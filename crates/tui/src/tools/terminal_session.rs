@@ -12,7 +12,10 @@ use std::io::Write;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -25,11 +28,15 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use uuid::Uuid;
 
+#[cfg(unix)]
+use super::shell::ShellManager;
 use super::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
 };
 #[cfg(unix)]
 use super::spec::{optional_u64, required_str};
+#[cfg(unix)]
+use crate::sandbox::{CommandSpec, ExecEnv, SandboxPolicy, SandboxType};
 
 #[cfg(unix)]
 const BUFFER_LIMIT: usize = 512 * 1024;
@@ -43,19 +50,182 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 const CANCEL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const CANCEL_SENTINEL_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(unix)]
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(unix)]
 struct TerminalSession {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    child: Box<dyn portable_pty::Child + Send>,
+    writer: Mutex<Box<dyn Write + Send>>,
     output: Arc<Mutex<OutputBuffer>>,
     read_cursor: u64,
     command: Option<CommandState>,
     durable: DurableTerminalRecord,
     durable_path: PathBuf,
-    /// True when the live PTY was started through a real sandbox backend.
-    /// A later narrowed posture must not reuse an unsandboxed shell.
-    sandbox_confined: bool,
+}
+
+#[cfg(unix)]
+impl TerminalSession {
+    fn persist(&self) -> Result<(), String> {
+        persist_durable(&self.durable_path, &self.durable)
+    }
+}
+
+#[cfg(unix)]
+struct LiveTerminal {
+    state: Mutex<TerminalSession>,
+    process: Mutex<TerminalProcess>,
+    closed: AtomicBool,
+    sandbox_command: Vec<String>,
+    sandbox_type: SandboxType,
+}
+
+#[cfg(unix)]
+impl LiveTerminal {
+    fn lock(&self) -> Result<MutexGuard<'_, TerminalSession>, &'static str> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("terminal session is closed");
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "terminal session lock poisoned")?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("terminal session is closed");
+        }
+        Ok(state)
+    }
+
+    fn stop(&self, deadline: Instant) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        self.process
+            .lock()
+            .map_err(|_| "terminal process lock poisoned".to_string())?
+            .stop(deadline)
+    }
+}
+
+// Reset can interrupt a shell even while another tool is writing to the PTY.
+#[cfg(unix)]
+struct TerminalProcess {
+    child: Option<Box<dyn portable_pty::Child + Send>>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    signalled: bool,
+}
+
+#[cfg(unix)]
+impl TerminalProcess {
+    fn stop(&mut self, deadline: Instant) -> Result<(), String> {
+        if let Some(child) = self.child.as_ref() {
+            let leader = child
+                .process_id()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .filter(|pid| *pid > 0)
+                .ok_or("terminal child has no process group")?;
+            if !self.signalled {
+                if let Some(foreground) = self.master.process_group_leader()
+                    // A foreground group must belong to this PTY's session.
+                    && foreground > 0 && foreground != leader
+                    && unsafe { libc::getsid(foreground) } == leader
+                {
+                    signal_terminal_group(foreground)?;
+                }
+                // portable-pty starts the shell as its own POSIX session
+                // leader. Stop it before it can launch any more jobs.
+                signal_terminal_group(leader)?;
+                self.signalled = true;
+            }
+            // The direct child has not been reaped, so the session identity
+            // cannot be recycled while we finish its separate job groups.
+            stop_terminal_session_jobs(leader, deadline)?;
+        }
+        loop {
+            if let Some(child) = self.child.as_mut()
+                && child
+                    .try_wait()
+                    .map_err(|e| format!("failed to reap terminal shell: {e}"))?
+                    .is_some()
+            {
+                self.child.take();
+            }
+            if self.child.is_none()
+                && self
+                    .reader
+                    .as_ref()
+                    .is_none_or(std::thread::JoinHandle::is_finished)
+            {
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("terminal process or PTY reader did not stop in time".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stop_terminal_session_jobs(leader: libc::pid_t, deadline: Instant) -> Result<(), String> {
+    use crate::fleet::host::{unix_pid_is_running, unix_process_ids};
+
+    loop {
+        let pids = unix_process_ids()
+            .map_err(|error| format!("could not inspect terminal session jobs: {error}"))?;
+        let mut found_running_job = false;
+        for pid in pids {
+            if pid <= 0
+                || pid == leader
+                || unsafe { libc::getsid(pid) } != leader
+                || !unix_pid_is_running(pid)
+            {
+                continue;
+            }
+            // Revalidate membership after the liveness probe. A process
+            // started by a different owner is never part of this PTY scope.
+            if unsafe { libc::getsid(pid) } != leader {
+                continue;
+            }
+            if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(format!("failed to stop an owned terminal job: {error}"));
+                }
+            }
+            found_running_job = true;
+        }
+        if !found_running_job {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("terminal session jobs did not stop in time".into());
+        }
+        // Recheck for children a job started before its signal took effect.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalProcess {
+    fn drop(&mut self) {
+        let _ = self.stop(Instant::now() + Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+fn signal_terminal_group(group: libc::pid_t) -> Result<(), String> {
+    // SAFETY: both callers check a positive group belonging to the owned child.
+    if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!(
+                "failed to terminate terminal process group: {error}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -126,13 +296,55 @@ impl OutputBuffer {
 }
 
 #[cfg(unix)]
-type SharedSession = Arc<Mutex<TerminalSession>>;
+type SharedSession = Arc<LiveTerminal>;
 
 #[cfg(unix)]
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct SessionKey {
     workspace: PathBuf,
     name: String,
+}
+
+#[cfg(unix)]
+pub(crate) struct TerminalScope {
+    owner: String,
+    authorize: Arc<dyn Fn() -> bool + Send + Sync>,
+    closed: AtomicBool,
+    sessions: Mutex<HashMap<SessionKey, SharedSession>>,
+}
+
+#[cfg(unix)]
+impl TerminalScope {
+    pub(crate) fn new(owner: &str, authorize: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            owner: owner.to_owned(),
+            authorize,
+            closed: AtomicBool::new(false),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && (self.authorize)()
+    }
+
+    pub(crate) fn close(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        let mut registry = self
+            .sessions
+            .lock()
+            .map_err(|_| "terminal registry lock poisoned")?;
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        let mut failure = None;
+        registry.retain(|_, terminal| match terminal.stop(deadline) {
+            Ok(()) => false,
+            Err(error) => {
+                failure.get_or_insert(error);
+                true
+            }
+        });
+        failure.map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(unix)]
@@ -148,7 +360,7 @@ fn runtime_nonce() -> &'static str {
 
 #[cfg(unix)]
 fn sessions() -> &'static Mutex<HashMap<SessionKey, SharedSession>> {
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    SESSIONS.get_or_init(Mutex::default)
 }
 
 #[cfg(unix)]
@@ -162,7 +374,7 @@ fn session_key(name: &str, workspace: &Path) -> SessionKey {
 }
 
 #[cfg(unix)]
-fn durable_path(name: &str, workspace: &Path) -> Result<PathBuf, String> {
+fn durable_path(name: &str, workspace: &Path, owner: Option<&str>) -> Result<PathBuf, String> {
     let workspace = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -170,6 +382,10 @@ fn durable_path(name: &str, workspace: &Path) -> Result<PathBuf, String> {
     hasher.update(workspace.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     hasher.update(name.as_bytes());
+    if let Some(owner) = owner {
+        hasher.update(b"\0host\0");
+        hasher.update(owner.as_bytes());
+    }
     let digest = hasher
         .finalize()
         .iter()
@@ -178,7 +394,7 @@ fn durable_path(name: &str, workspace: &Path) -> Result<PathBuf, String> {
     #[cfg(test)]
     let state_dir = workspace.join(".codewhale-test-terminal-sessions");
     #[cfg(not(test))]
-    let state_dir = codewhale_config::ensure_state_dir("terminal-sessions")
+    let state_dir = codewhale_config::ensure_state_dir(codewhale_config::TERMINAL_SESSIONS_DIR)
         .map_err(|error| format!("failed to resolve terminal session state directory: {error}"))?;
     std::fs::create_dir_all(&state_dir)
         .map_err(|error| format!("failed to create terminal session state directory: {error}"))?;
@@ -214,11 +430,12 @@ fn pty_sandbox_policy(context: &ToolContext) -> crate::sandbox::SandboxPolicy {
 
 #[cfg(unix)]
 fn prepare_pty_shell(
+    manager: &ShellManager,
     shell: &str,
-    workspace: &std::path::Path,
-    policy: crate::sandbox::SandboxPolicy,
-) -> Result<(crate::sandbox::ExecEnv, bool), String> {
-    let spec = crate::sandbox::CommandSpec {
+    workspace: &Path,
+    policy: SandboxPolicy,
+) -> Result<ExecEnv, String> {
+    let spec = CommandSpec {
         program: shell.to_string(),
         args: vec!["-i".to_string()],
         cwd: workspace.to_path_buf(),
@@ -228,7 +445,7 @@ fn prepare_pty_shell(
         justification: Some("persistent PTY shell".to_string()),
         requested_command: None,
     };
-    let prepared = crate::sandbox::SandboxManager::new().prepare(&spec);
+    let prepared = manager.prepare_persistent_terminal(&spec);
     if pty_lacks_required_sandbox(&policy, prepared.sandbox_type) {
         return Err(
             "terminal PTY tools cannot run unsandboxed under a narrowed filesystem posture; use Full Access / ExternalSandbox or enable seatbelt/bwrap"
@@ -238,27 +455,147 @@ fn prepare_pty_shell(
     if prepared.command.is_empty() {
         return Err("sandbox prepare returned an empty PTY command".to_string());
     }
-    let confined = !matches!(prepared.sandbox_type, crate::sandbox::SandboxType::None);
-    Ok((prepared, confined))
+    Ok(prepared)
 }
 
 #[cfg(unix)]
-fn create_session(
-    name: &str,
-    workspace: &std::path::Path,
-    policy: crate::sandbox::SandboxPolicy,
-) -> Result<SharedSession, String> {
-    // Unit tests exercise the persistent-PTY contract, not a developer's
-    // interactive shell startup files. Keep their deadlines deterministic and
-    // avoid racing process-global HOME/SHELL overrides from parallel tests.
-    #[cfg(test)]
-    let shell = "/bin/sh".to_string();
-    #[cfg(not(test))]
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let workspace = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let durable_path = durable_path(name, &workspace)?;
+struct TerminalAccess {
+    scope: Option<Arc<TerminalScope>>,
+    key: SessionKey,
+    shell: String,
+    launch: ExecEnv,
+    durable_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl TerminalAccess {
+    fn new(name: &str, context: &ToolContext) -> Result<Self, String> {
+        let key = session_key(name, &context.workspace);
+        let manager = context
+            .shell_manager
+            .lock()
+            .map_err(|_| "shell manager lock poisoned".to_string())?;
+        let scope = manager.terminal_scope();
+        if scope
+            .as_ref()
+            .is_some_and(|scope| scope.owner != context.state_namespace)
+        {
+            return Err("terminal scope belongs to a different session".into());
+        }
+        if scope.as_ref().is_some_and(|scope| !scope.is_live()) {
+            return Err("terminal scope is closed".into());
+        }
+        // Bubblewrap can only mask an existing directory. Resolve the
+        // actual state store before constructing the sandbox command.
+        let durable_path = durable_path(
+            &key.name,
+            &key.workspace,
+            scope.as_ref().map(|scope| scope.owner.as_str()),
+        )?;
+        let shell = if cfg!(test) {
+            "/bin/sh".to_string()
+        } else {
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+        };
+        let launch = prepare_pty_shell(
+            &manager,
+            &shell,
+            &key.workspace,
+            pty_sandbox_policy(context),
+        )?;
+        Ok(Self {
+            scope,
+            key,
+            shell,
+            launch,
+            durable_path,
+        })
+    }
+
+    fn open_registry(&self) -> Result<MutexGuard<'_, HashMap<SessionKey, SharedSession>>, String> {
+        let registry = match &self.scope {
+            Some(scope) => &scope.sessions,
+            None => sessions(),
+        }
+        .lock()
+        .map_err(|_| "terminal session registry lock poisoned".to_string())?;
+        if self.scope.as_ref().is_some_and(|scope| !scope.is_live()) {
+            return Err("terminal scope is closed".into());
+        }
+        Ok(registry)
+    }
+
+    fn check_access(&self, session: &LiveTerminal) -> Result<(), String> {
+        if self.launch.policy.should_sandbox()
+            && (session.sandbox_type != self.launch.sandbox_type
+                || session.sandbox_command != self.launch.command)
+        {
+            return Err("existing PTY session has a different sandbox policy; reset it or start a new session name".into());
+        }
+        Ok(())
+    }
+
+    fn get_or_create(&self) -> Result<SharedSession, String> {
+        let mut registry = self.open_registry()?;
+        if let Some(session) = registry.get(&self.key) {
+            self.check_access(session)?;
+            return Ok(Arc::clone(session));
+        }
+        let session = create_session(self)?;
+        registry.insert(self.key.clone(), Arc::clone(&session));
+        Ok(session)
+    }
+
+    fn find(&self) -> Result<SharedSession, String> {
+        let registry = self.open_registry()?;
+        let session = self.find_in(&registry)?;
+        self.check_access(&session)?;
+        Ok(session)
+    }
+
+    fn find_in(
+        &self,
+        registry: &HashMap<SessionKey, SharedSession>,
+    ) -> Result<SharedSession, String> {
+        if let Some(session) = registry.get(&self.key) {
+            return Ok(Arc::clone(session));
+        }
+        let SessionKey { workspace, name } = &self.key;
+        if let Some(mut record) = load_durable(&self.durable_path) {
+            record.state = DurableTerminalState::StaleLost;
+            record.updated_at = chrono::Utc::now().to_rfc3339();
+            let _ = persist_durable(&self.durable_path, &record);
+            return Err(format!(
+                "terminal session '{name}' is stale/lost after restart (last cwd: {}); run terminal/run with this name to start a replacement while preserving the historical summary",
+                record.last_known_cwd.display()
+            ));
+        }
+        Err(format!(
+            "terminal session '{name}' does not exist in workspace {}",
+            workspace.display()
+        ))
+    }
+
+    fn reset(&self) -> Result<(), String> {
+        let mut registry = self.open_registry()?;
+        let old = self.find_in(&registry)?;
+        old.stop(Instant::now() + SHUTDOWN_GRACE)?;
+        registry.remove(&self.key);
+        if let Ok(mut state) = old.state.try_lock() {
+            state.durable.state = DurableTerminalState::Reset;
+            state.durable.updated_at = chrono::Utc::now().to_rfc3339();
+            let _ = state.persist();
+        }
+        let fresh = create_session(self)?;
+        registry.insert(self.key.clone(), fresh);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn create_session(access: &TerminalAccess) -> Result<SharedSession, String> {
+    let SessionKey { name, workspace } = &access.key;
+    let durable_path = access.durable_path.clone();
     let previous = load_durable(&durable_path).map(|mut record| {
         // A persisted shell is historical evidence only. A random per-process
         // nonce makes PID reuse irrelevant and deliberately forbids reattach.
@@ -276,7 +613,7 @@ fn create_session(
         })
         .map_err(|e| format!("failed to open PTY: {e}"))?;
 
-    let (prepared, sandbox_confined) = prepare_pty_shell(&shell, &workspace, policy)?;
+    let prepared = &access.launch;
     let mut command = portable_pty::CommandBuilder::new(&prepared.command[0]);
     for arg in &prepared.command[1..] {
         command.arg(arg);
@@ -285,12 +622,6 @@ fn create_session(
     for (key, value) in &prepared.env {
         command.env(key, value);
     }
-    let child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|e| format!("failed to start shell {shell}: {e}"))?;
-    drop(pair.slave);
-
     let reader = pair
         .master
         .try_clone_reader()
@@ -299,9 +630,20 @@ fn create_session(
         .master
         .take_writer()
         .map_err(|e| format!("failed to write PTY: {e}"))?;
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|e| format!("failed to start shell {}: {e}", access.shell))?;
+    drop(pair.slave);
+    let mut process = TerminalProcess {
+        child: Some(child),
+        master: pair.master,
+        reader: None,
+        signalled: false,
+    };
     let output = Arc::new(Mutex::new(OutputBuffer::default()));
     let reader_output = Arc::clone(&output);
-    std::thread::spawn(move || {
+    process.reader = Some(std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = [0u8; 8192];
         loop {
@@ -314,7 +656,7 @@ fn create_session(
                 }
             }
         }
-    });
+    }));
 
     let durable = DurableTerminalRecord {
         schema_version: 1,
@@ -322,9 +664,9 @@ fn create_session(
         runtime_nonce: runtime_nonce().to_string(),
         process_id: std::process::id(),
         workspace: workspace.clone(),
-        name: name.to_string(),
-        shell,
-        last_known_cwd: workspace,
+        name: name.clone(),
+        shell: access.shell.clone(),
+        last_known_cwd: workspace.clone(),
         environment_summary: EnvironmentSummary {
             term: std::env::var("TERM").ok().filter(|value| !value.trim().is_empty()),
             virtual_env_active: std::env::var_os("VIRTUAL_ENV").is_some(),
@@ -337,74 +679,22 @@ fn create_session(
         updated_at: chrono::Utc::now().to_rfc3339(),
         previous,
     };
-    persist_durable(&durable_path, &durable)?;
-
-    Ok(Arc::new(Mutex::new(TerminalSession {
-        writer: Arc::new(Mutex::new(writer)),
-        child,
+    let state = TerminalSession {
+        writer: Mutex::new(writer),
         output,
         read_cursor: 0,
         command: None,
         durable,
         durable_path,
-        sandbox_confined,
-    })))
-}
-
-#[cfg(unix)]
-fn get_or_create(
-    name: &str,
-    workspace: &std::path::Path,
-    policy: crate::sandbox::SandboxPolicy,
-) -> Result<SharedSession, String> {
-    let key = session_key(name, workspace);
-    let mut registry = sessions()
-        .lock()
-        .map_err(|_| "terminal session registry lock poisoned".to_string())?;
-    if let Some(session) = registry.get(&key) {
-        let confined = session
-            .lock()
-            .ok()
-            .map(|guard| guard.sandbox_confined)
-            .unwrap_or(false);
-        if policy.should_sandbox() && !confined {
-            return Err(
-                "existing PTY session was started without a sandbox; start a new session name under the current posture or use Full Access"
-                    .to_string(),
-            );
-        }
-        return Ok(Arc::clone(session));
-    }
-    let session = create_session(name, workspace, policy)?;
-    registry.insert(key, Arc::clone(&session));
-    Ok(session)
-}
-
-#[cfg(unix)]
-fn find(name: &str, workspace: &Path) -> Result<SharedSession, String> {
-    let live = sessions()
-        .lock()
-        .map_err(|_| "terminal session registry lock poisoned".to_string())?
-        .get(&session_key(name, workspace))
-        .cloned();
-    if let Some(live) = live {
-        return Ok(live);
-    }
-    if let Ok(path) = durable_path(name, workspace)
-        && let Some(mut record) = load_durable(&path)
-    {
-        record.state = DurableTerminalState::StaleLost;
-        record.updated_at = chrono::Utc::now().to_rfc3339();
-        let _ = persist_durable(&path, &record);
-        return Err(format!(
-            "terminal session '{name}' is stale/lost after restart (last cwd: {}); run terminal/run with this name to start a replacement while preserving the historical summary",
-            record.last_known_cwd.display()
-        ));
-    }
-    Err(format!(
-        "terminal session '{name}' does not exist in workspace {}",
-        workspace.display()
-    ))
+    };
+    state.persist()?;
+    Ok(Arc::new(LiveTerminal {
+        state: Mutex::new(state),
+        process: Mutex::new(process),
+        closed: AtomicBool::new(false),
+        sandbox_command: prepared.command.clone(),
+        sandbox_type: prepared.sandbox_type,
+    }))
 }
 
 #[cfg(unix)]
@@ -499,7 +789,7 @@ fn start_command(session: &mut TerminalSession, command: &str) -> Result<(), Str
     session.command = Some(CommandState { marker });
     session.durable.state = DurableTerminalState::Running;
     session.durable.updated_at = chrono::Utc::now().to_rfc3339();
-    persist_durable(&session.durable_path, &session.durable)?;
+    session.persist()?;
     Ok(())
 }
 
@@ -541,9 +831,7 @@ fn wait_shared_session(
     let deadline = Instant::now() + timeout;
     loop {
         let done = {
-            let session = session
-                .lock()
-                .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
+            let session = session.lock().map_err(ToolError::execution_failed)?;
             completion(&session)
         };
         if let Some(done) = done {
@@ -566,9 +854,7 @@ fn wait_shared_session(
 #[cfg(unix)]
 fn cancel_shared_session(session: &SharedSession) -> Result<(i32, String), ToolError> {
     let marker = {
-        let session = session
-            .lock()
-            .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
+        let session = session.lock().map_err(ToolError::execution_failed)?;
         if session.command.is_none() || completion(&session).is_some() {
             return Err(ToolError::execution_failed(
                 "terminal session has no running foreground command",
@@ -586,9 +872,7 @@ fn cancel_shared_session(session: &SharedSession) -> Result<(i32, String), ToolE
 
     loop {
         std::thread::sleep(CANCEL_SENTINEL_RETRY_INTERVAL);
-        let session = session
-            .lock()
-            .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
+        let session = session.lock().map_err(ToolError::execution_failed)?;
         if let Some(done) = completion(&session) {
             return Ok(done);
         }
@@ -630,7 +914,7 @@ fn session_result(
         DurableTerminalState::Failed
     };
     session.durable.updated_at = chrono::Utc::now().to_rfc3339();
-    let persistence_error = persist_durable(&session.durable_path, &session.durable).err();
+    let persistence_error = session.persist().err();
     let previous = session.durable.previous.as_deref().map(|record| {
         json!({
             "session_id": record.session_id,
@@ -740,21 +1024,19 @@ impl ToolSpec for TerminalRunTool {
         #[cfg(unix)]
         {
             let command = required_str(&input, "command")?.to_string();
-            let name = session_name(&input, false)?.to_string();
-            let session = get_or_create(&name, &context.workspace, pty_sandbox_policy(context))
-                .map_err(ToolError::execution_failed)?;
+            let name = session_name(&input, false)?;
             let timeout = timeout_secs(&input, "timeout_secs")?;
+            let access = TerminalAccess::new(name, context).map_err(ToolError::execution_failed)?;
             return tokio::task::spawn_blocking(move || {
+                let session = access
+                    .get_or_create()
+                    .map_err(ToolError::execution_failed)?;
                 {
-                    let mut session = session.lock().map_err(|_| {
-                        ToolError::execution_failed("terminal session lock poisoned")
-                    })?;
+                    let mut session = session.lock().map_err(ToolError::execution_failed)?;
                     start_command(&mut session, &command).map_err(ToolError::execution_failed)?;
                 }
                 let (done, timed_out) = wait_shared_session(&session, timeout)?;
-                let mut session = session
-                    .lock()
-                    .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
+                let mut session = session.lock().map_err(ToolError::execution_failed)?;
                 Ok(session_result(&mut session, done, timed_out))
             })
             .await
@@ -795,19 +1077,21 @@ impl ToolSpec for TerminalSendTool {
         shell_allowed(context)?;
         #[cfg(unix)]
         {
-            let name = session_name(&input, true)?.to_string();
+            let name = session_name(&input, true)?;
             let text = required_str(&input, "text")?.as_bytes().to_vec();
-            let session = find(&name, &context.workspace).map_err(ToolError::execution_failed)?;
             let wait =
                 Duration::from_millis(optional_u64(&input, "wait_ms", 250)?.clamp(1, 60_000));
+            let access = TerminalAccess::new(name, context).map_err(ToolError::execution_failed)?;
             return tokio::task::spawn_blocking(move || {
-                let mut session = session
-                    .lock()
-                    .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
-                write_bytes(&session, &text).map_err(ToolError::execution_failed)?;
+                let session = access.find().map_err(ToolError::execution_failed)?;
+                {
+                    let state = session.lock().map_err(ToolError::execution_failed)?;
+                    write_bytes(&state, &text).map_err(ToolError::execution_failed)?;
+                }
                 std::thread::sleep(wait);
-                let done = completion(&session);
-                Ok(session_result(&mut session, done, false))
+                let mut state = session.lock().map_err(ToolError::execution_failed)?;
+                let done = completion(&state);
+                Ok(session_result(&mut state, done, false))
             })
             .await
             .map_err(|e| ToolError::execution_failed(e.to_string()))?;
@@ -847,14 +1131,13 @@ impl ToolSpec for TerminalWaitTool {
         shell_allowed(context)?;
         #[cfg(unix)]
         {
-            let name = session_name(&input, true)?.to_string();
-            let session = find(&name, &context.workspace).map_err(ToolError::execution_failed)?;
+            let name = session_name(&input, true)?;
             let timeout = timeout_secs(&input, "timeout_secs")?;
+            let access = TerminalAccess::new(name, context).map_err(ToolError::execution_failed)?;
             return tokio::task::spawn_blocking(move || {
+                let session = access.find().map_err(ToolError::execution_failed)?;
                 let (done, timed_out) = wait_shared_session(&session, timeout)?;
-                let mut session = session
-                    .lock()
-                    .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
+                let mut session = session.lock().map_err(ToolError::execution_failed)?;
                 Ok(session_result(&mut session, done, timed_out))
             })
             .await
@@ -886,13 +1169,12 @@ impl ToolSpec for TerminalCancelTool {
         shell_allowed(context)?;
         #[cfg(unix)]
         {
-            let name = session_name(&input, true)?.to_string();
-            let session = find(&name, &context.workspace).map_err(ToolError::execution_failed)?;
+            let name = session_name(&input, true)?;
+            let access = TerminalAccess::new(name, context).map_err(ToolError::execution_failed)?;
             return tokio::task::spawn_blocking(move || {
+                let session = access.find().map_err(ToolError::execution_failed)?;
                 let done = cancel_shared_session(&session)?;
-                let mut session = session
-                    .lock()
-                    .map_err(|_| ToolError::execution_failed("terminal session lock poisoned"))?;
+                let mut session = session.lock().map_err(ToolError::execution_failed)?;
                 let mut result = session_result(&mut session, Some(done), false);
                 result.success = true;
                 if let Some(metadata) = result.metadata.as_mut() {
@@ -931,19 +1213,10 @@ impl ToolSpec for TerminalResetTool {
         #[cfg(unix)]
         {
             let name = session_name(&input, true)?.to_string();
-            let old = find(&name, &context.workspace).map_err(ToolError::execution_failed)?;
-            let workspace = context.workspace.clone();
-            let policy = pty_sandbox_policy(context);
+            let access =
+                TerminalAccess::new(&name, context).map_err(ToolError::execution_failed)?;
             return tokio::task::spawn_blocking(move || {
-                if let Ok(mut old) = old.lock() { let _ = old.child.kill(); }
-                if let Ok(mut old) = old.lock() {
-                    old.durable.state = DurableTerminalState::Reset;
-                    old.durable.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = persist_durable(&old.durable_path, &old.durable);
-                }
-                let fresh = create_session(&name, &workspace, policy)
-                    .map_err(ToolError::execution_failed)?;
-                sessions().lock().map_err(|_| ToolError::execution_failed("terminal session registry lock poisoned"))?.insert(session_key(&name, &workspace), fresh);
+                access.reset().map_err(ToolError::execution_failed)?;
                 Ok(ToolResult { content: format!("Reset terminal session '{name}'. Lost shell state and any running command."), success: true, metadata: Some(json!({"session":name,"reset":true,"lost_state":["cwd","environment","functions","activated environments","running command"]})) })
             }).await.map_err(|e| ToolError::execution_failed(e.to_string()))?;
         }
@@ -959,27 +1232,17 @@ impl ToolSpec for TerminalResetTool {
 mod tests {
     use super::*;
 
+    fn full_access(name: &str, workspace: &Path) -> TerminalAccess {
+        TerminalAccess::new(
+            name,
+            &ToolContext::new(workspace)
+                .with_elevated_sandbox_policy(SandboxPolicy::DangerFullAccess),
+        )
+        .unwrap()
+    }
+
     fn fresh(name: &str) -> SharedSession {
-        let session = get_or_create(
-            name,
-            std::path::Path::new("/tmp"),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
-        let mut session_guard = session.lock().unwrap();
-        let _ = session_guard.child.kill();
-        drop(session_guard);
-        let replacement = create_session(
-            name,
-            std::path::Path::new("/tmp"),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
-        sessions().lock().unwrap().insert(
-            session_key(name, Path::new("/tmp")),
-            Arc::clone(&replacement),
-        );
-        replacement
+        create_session(&full_access(name, Path::new("/tmp"))).unwrap()
     }
 
     fn run(session: &SharedSession, command: &str, timeout: Duration) -> ToolResult {
@@ -1031,7 +1294,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn reset_replaces_shell_environment() {
-        let session = fresh("test-reset");
+        let workspace = tempfile::tempdir().unwrap();
+        let access = full_access("test-reset", workspace.path());
+        let session = access.get_or_create().unwrap();
         let _ = run(
             &session,
             "export CW_TERM_RESET=present",
@@ -1042,17 +1307,8 @@ mod tests {
                 .content
                 .contains("present")
         );
-        let _ = session.lock().unwrap().child.kill();
-        let replacement = create_session(
-            "test-reset",
-            std::path::Path::new("/tmp"),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
-        sessions().lock().unwrap().insert(
-            session_key("test-reset", Path::new("/tmp")),
-            Arc::clone(&replacement),
-        );
+        access.reset().unwrap();
+        let replacement = access.find().unwrap();
         assert!(
             !run(
                 &replacement,
@@ -1062,6 +1318,7 @@ mod tests {
             .content
             .contains("present")
         );
+        access.open_registry().unwrap().remove(&access.key);
     }
 
     #[test]
@@ -1124,13 +1381,14 @@ mod tests {
 
     #[test]
     fn full_access_prepares_an_unsandboxed_pty() {
-        let (prepared, confined) = prepare_pty_shell(
+        let prepared = prepare_pty_shell(
+            &ShellManager::new(PathBuf::from("/tmp")),
             "/bin/sh",
             Path::new("/tmp"),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
+            SandboxPolicy::DangerFullAccess,
         )
         .expect("full access may start a PTY");
-        assert!(!confined);
+        assert_eq!(prepared.sandbox_type, SandboxType::None);
         assert_eq!(prepared.command[0], "/bin/sh");
         assert_eq!(prepared.command[1], "-i");
     }
@@ -1140,22 +1398,21 @@ mod tests {
     fn session_names_are_scoped_to_workspace() {
         let first_workspace = tempfile::tempdir().unwrap();
         let second_workspace = tempfile::tempdir().unwrap();
-        let first = get_or_create(
-            "shared-name",
-            first_workspace.path(),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
-        let second = get_or_create(
-            "shared-name",
-            second_workspace.path(),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
+        let first_access = full_access("shared-name", first_workspace.path());
+        let second_access = full_access("shared-name", second_workspace.path());
+        let first = first_access.get_or_create().unwrap();
+        let second = second_access.get_or_create().unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
-        assert!(find("shared-name", first_workspace.path()).is_ok());
-        assert!(find("shared-name", second_workspace.path()).is_ok());
-        assert!(find("shared-name", Path::new("/tmp")).is_err());
+        assert!(first_access.find().is_ok());
+        assert!(second_access.find().is_ok());
+        assert!(
+            full_access("shared-name", Path::new("/tmp"))
+                .find()
+                .is_err()
+        );
+        for access in [&first_access, &second_access] {
+            access.open_registry().unwrap().remove(&access.key);
+        }
     }
 
     #[test]
@@ -1164,12 +1421,8 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let canonical_workspace = workspace.path().canonicalize().unwrap();
         let name = format!("restart-proof-{}", Uuid::new_v4());
-        let first = create_session(
-            &name,
-            workspace.path(),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
+        let access = full_access(&name, workspace.path());
+        let first = access.get_or_create().unwrap();
         let first_record = first.lock().unwrap().durable.clone();
         assert_eq!(first_record.state, DurableTerminalState::Idle);
         assert_eq!(first_record.last_known_cwd, canonical_workspace);
@@ -1177,23 +1430,16 @@ mod tests {
 
         // Removing only the process-local registry entry models a restart.
         // The durable record remains, but cannot be used to reattach.
-        sessions()
-            .lock()
-            .unwrap()
-            .remove(&session_key(&name, workspace.path()));
-        let stale = match find(&name, workspace.path()) {
+        access.open_registry().unwrap().remove(&access.key);
+        drop(first);
+        let stale = match access.find() {
             Ok(_) => panic!("persisted session must not be reattached"),
             Err(error) => error,
         };
         assert!(stale.contains("stale/lost"), "{stale}");
         assert!(stale.contains("start a replacement"), "{stale}");
 
-        let replacement = create_session(
-            &name,
-            workspace.path(),
-            crate::sandbox::SandboxPolicy::DangerFullAccess,
-        )
-        .unwrap();
+        let replacement = create_session(&access).unwrap();
         let replacement = replacement.lock().unwrap();
         assert_ne!(replacement.durable.session_id, first_record.session_id);
         let previous = replacement.durable.previous.as_deref().unwrap();
@@ -1232,5 +1478,88 @@ mod tests {
             "the kept tail must be a real window (~2/3 of the cap), got {len} bytes",
             len = kept_tail.len()
         );
+    }
+
+    #[test]
+    fn forkguard_owned_interactive_terminal_closes_with_its_host_session() {
+        use super::super::shell::new_owned_terminal_shell_manager;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let authorized = Arc::new(AtomicBool::new(true));
+        let grant = Arc::clone(&authorized);
+        let host =
+            new_owned_terminal_shell_manager(workspace.path().into(), "owned-session", move || {
+                grant.load(Ordering::Acquire)
+            });
+        let context = ToolContext::new(workspace.path())
+            .with_shell_manager(host.clone())
+            .with_state_namespace("owned-session")
+            .with_elevated_sandbox_policy(SandboxPolicy::DangerFullAccess);
+        let owned = TerminalAccess::new("fixture", &context).unwrap();
+        let terminal = owned.get_or_create().unwrap();
+        let ordinary = full_access("fixture", workspace.path());
+        let other = ordinary.get_or_create().unwrap();
+        assert!(!Arc::ptr_eq(&terminal, &other));
+        assert!(run(&terminal, "printf ready", Duration::from_secs(3)).success);
+        assert!(
+            host.lock()
+                .unwrap()
+                .kill_running_for_session("owned-session")
+                .is_ok()
+        );
+        assert!(owned.find().is_ok());
+
+        assert!(
+            run(
+                &terminal,
+                "(sleep 2; printf completed > late-output.txt) & printf ready",
+                Duration::from_secs(1),
+            )
+            .success
+        );
+        authorized.store(false, Ordering::Release);
+        assert!(owned.get_or_create().is_err());
+        host.lock().unwrap().close_owned_terminals().unwrap();
+        assert!(terminal.lock().is_err());
+        assert!(terminal.process.lock().unwrap().child.is_none());
+        assert!(!workspace.path().join("late-output.txt").exists());
+        assert!(ordinary.find().is_ok());
+        let owned_state = durable_path("fixture", workspace.path(), Some("owned-session")).unwrap();
+        assert!(owned_state.is_file());
+        ordinary.reset().unwrap();
+        ordinary.open_registry().unwrap().remove(&ordinary.key);
+    }
+
+    #[test]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    fn forkguard_persistent_terminal_inherits_shell_manager_read_masks() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let protected = root.join(".codewhale-test-terminal-sessions");
+        let context = ToolContext::new(&root).with_elevated_sandbox_policy(SandboxPolicy::ReadOnly);
+        {
+            let mut manager = context.shell_manager.lock().unwrap();
+            manager.set_prefer_bwrap(true);
+            manager.set_denied_read_subpaths(vec![protected.clone()]);
+            if manager.configured_sandbox_type().is_none() {
+                return;
+            }
+        }
+        assert!(!protected.exists());
+        let first = TerminalAccess::new("fixture", &context).unwrap();
+        assert_eq!(first.durable_path.parent(), Some(protected.as_path()));
+        assert_ne!(first.launch.sandbox_type, SandboxType::None);
+        assert!(
+            first
+                .launch
+                .command
+                .iter()
+                .any(|arg| arg.contains(protected.to_str().unwrap()))
+        );
+        let later = TerminalAccess::new("fixture", &context).unwrap();
+        assert_eq!(first.launch.command, later.launch.command);
     }
 }

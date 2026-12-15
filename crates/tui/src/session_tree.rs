@@ -305,18 +305,45 @@ impl SessionJournal {
     /// The existing active branch remains as evidence. We reuse its longest
     /// unchanged prefix, then append the repaired suffix as a sibling branch.
     pub fn rebranch_active_messages(&mut self, messages: &[Message]) {
+        let _ = self.rebranch_active_messages_with_retained_entry(messages, None);
+    }
+
+    /// Return the new and previous IDs if a proven retained message acquires
+    /// a new ID. Positions refer to the previous and replacement projections.
+    pub(crate) fn rebranch_active_messages_with_retained_entry(
+        &mut self,
+        messages: &[Message],
+        retained: Option<(usize, usize)>,
+    ) -> Option<(EntryId, EntryId)> {
         let active_path = self.root_to_leaf();
-        let shared_prefix = active_path
+        let mut shared_prefix = active_path
             .iter()
             .zip(messages)
             .take_while(|(entry, message)| entry.kind.as_message().as_ref() == Some(*message))
             .count();
+        let retained = retained.and_then(|(previous, replacement)| {
+            let entry = active_path.get(previous)?;
+            let message = messages.get(replacement)?;
+            if entry.kind.as_message().as_ref() != Some(message) {
+                return None;
+            }
+            if previous != replacement {
+                // Equal message content may sit in multiple distinct turns.
+                shared_prefix = shared_prefix.min(replacement);
+            }
+            Some((replacement, entry.id.clone()))
+        });
         self.leaf_id = shared_prefix
             .checked_sub(1)
             .map(|index| active_path[index].id.clone());
-        for message in &messages[shared_prefix..] {
-            self.append_message(message.clone());
+        let mut origin = None;
+        for (index, message) in messages.iter().enumerate().skip(shared_prefix) {
+            let id = self.append_message(message.clone());
+            if let Some((_, previous)) = retained.as_ref().filter(|(slot, _)| *slot == index) {
+                origin = Some((id, previous.clone()));
+            }
         }
+        origin
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -544,6 +571,32 @@ mod tests {
             journal.entries.len(),
             5,
             "one shared entry plus two branches"
+        );
+    }
+    #[test]
+    fn forkguard_retained_message_rebranch_requires_equal_slots_and_keeps_the_earlier_id_distinct()
+    {
+        let prompt = msg("user", "same text");
+        let mut journal = SessionJournal::from_messages(
+            vec![prompt.clone(), msg("assistant", "reply"), prompt.clone()],
+            0,
+        );
+        let earlier_id = journal.entries[0].id.clone();
+        let later_id = journal.entries[2].id.clone();
+        let (new, previous) = journal
+            .rebranch_active_messages_with_retained_entry(&[prompt], Some((2, 0)))
+            .unwrap();
+        assert_eq!(previous, later_id);
+        assert_ne!(new, earlier_id);
+        assert_eq!(journal.leaf_id.as_deref(), Some(new.as_str()));
+        assert!(journal.contains(&earlier_id));
+        assert!(
+            journal
+                .rebranch_active_messages_with_retained_entry(
+                    &[msg("user", "changed text")],
+                    Some((0, 0)),
+                )
+                .is_none()
         );
     }
     #[test]

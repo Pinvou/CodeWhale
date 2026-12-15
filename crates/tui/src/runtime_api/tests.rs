@@ -381,6 +381,7 @@ fn saved_session_with_blocks(blocks: Vec<crate::models::ContentBlock>) -> SavedS
         work_state: None,
         window_title: None,
         last_auto_route: None,
+        retained_message_origins: Default::default(),
     }
 }
 
@@ -2648,6 +2649,7 @@ async fn agent_runs_runtime_api_exposes_persisted_worker_receipts() -> Result<()
         latest_message: Some("completed".to_string()),
         result_summary: Some("receipt complete".to_string()),
         error: None,
+        terminal_model_error_code: None,
         steps_taken: 2,
         events: VecDeque::from([AgentWorkerEvent {
             seq: 1,

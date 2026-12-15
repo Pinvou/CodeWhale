@@ -39,6 +39,51 @@ fn assert_safe_setup(envelope: &ErrorEnvelope) {
     assert!(!envelope.message.contains(PRIVATE_DETAIL));
 }
 
+#[tokio::test]
+async fn forkguard_turn_search_context_inherits_route_admission() {
+    use crate::config::{ModelHttpPolicy, ModelRequestAdmission};
+
+    #[derive(Debug)]
+    struct AdmittedTransport(ModelRequestAdmission);
+
+    impl ModelHttpPolicy for AdmittedTransport {
+        fn configure(
+            &self,
+            builder: reqwest::ClientBuilder,
+            _: &str,
+        ) -> anyhow::Result<reqwest::ClientBuilder> {
+            Ok(builder.no_proxy())
+        }
+
+        fn request_admission(&self) -> Option<ModelRequestAdmission> {
+            Some(self.0.clone())
+        }
+    }
+
+    let _env = lock_test_env();
+    let root = tempdir().unwrap();
+    let _home = EnvVarGuard::set("CODEWHALE_HOME", root.path());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let admission = ModelRequestAdmission::new(|| true, cancel.clone());
+    let mut api = goal_custom_route_config();
+    api.model_http_policy = Some(Arc::new(AdmittedTransport(admission)));
+    let (engine, _handle) = Engine::new(
+        EngineConfig {
+            workspace: root.path().to_path_buf(),
+            snapshots_enabled: false,
+            subagents_enabled: false,
+            terminal_chrome_enabled: false,
+            ..EngineConfig::default()
+        },
+        &api,
+    );
+    let context = engine.build_tool_context(AppMode::Agent, false);
+    let installed = context.model_request_admission.as_ref().unwrap();
+    assert!(installed.check());
+    cancel.cancel();
+    assert!(!installed.check());
+}
+
 #[test]
 fn forkguard_host_http_policy_primary_diagnostics_hide_callback_and_builder_errors() {
     for mode in [0, 1] {

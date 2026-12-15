@@ -49,6 +49,7 @@ mod output;
 
 use super::shell_output::{summarize_output, truncate_with_meta};
 use crate::child_env;
+use crate::sandbox::read_guard::ReadDenylist;
 use crate::sandbox::{
     CommandSpec,
     ExecEnv,
@@ -72,6 +73,11 @@ use output::{
 };
 
 const READONLY_ENV_MARKER: &str = "CODEWHALE_INTERNAL_READONLY_ARGV";
+
+struct ReadonlyShellScope<'a> {
+    roots: &'a [PathBuf],
+    archive: Option<&'a ReadDenylist>,
+}
 
 #[cfg(unix)]
 static PENDING_PERSISTENT_PROCESS_GROUPS: std::sync::OnceLock<
@@ -2438,6 +2444,8 @@ pub struct ShellManager {
     default_workspace: PathBuf,
     sandbox_manager: SandboxManager,
     sandbox_policy: ExecutionSandboxPolicy,
+    #[cfg(unix)]
+    terminal_scope: Option<Arc<super::terminal_session::TerminalScope>>,
     foreground_background_requested: bool,
     /// Directory for lowercase-`bash` complete-output spill files
     /// (`None` = process temp dir). Overridable so tests can fault-inject a
@@ -2483,6 +2491,8 @@ impl ShellManager {
             default_workspace: workspace,
             sandbox_manager: SandboxManager::new(),
             sandbox_policy: ExecutionSandboxPolicy::default(),
+            #[cfg(unix)]
+            terminal_scope: None,
             foreground_background_requested: false,
             output_spill_dir: None,
         }
@@ -2735,6 +2745,26 @@ impl ShellManager {
         self.sandbox_manager.set_denied_read_subpaths(paths);
     }
 
+    #[cfg(unix)]
+    pub(crate) fn prepare_persistent_terminal(&self, spec: &CommandSpec) -> ExecEnv {
+        self.sandbox_manager.prepare(spec)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn terminal_scope(&self) -> Option<Arc<super::terminal_session::TerminalScope>> {
+        self.terminal_scope.clone()
+    }
+
+    /// Retire the host-owned interactive PTYs without affecting Bash jobs or
+    /// terminals managed by other sessions.
+    pub fn close_owned_terminals(&self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(scope) = self.terminal_scope.as_ref() {
+            scope.close().map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
     /// Return the OS sandbox wrapper this shell manager is configured and able
     /// to apply to commands.
     pub fn configured_sandbox_type(&self) -> Option<SandboxType> {
@@ -2913,7 +2943,7 @@ impl ShellManager {
         origin_tool_call_id: Option<String>,
         origin_turn_id: Option<String>,
         work_lifecycle: Option<ShellWorkLifecycle>,
-        readonly_roots: Option<&[PathBuf]>,
+        readonly_scope: Option<ReadonlyShellScope<'_>>,
         persist_pending: bool,
         timeout_bounds_ms: (u64, u64),
     ) -> Result<ShellResult> {
@@ -2929,7 +2959,9 @@ impl ShellManager {
         let policy = policy_override.unwrap_or_else(|| self.sandbox_policy.clone());
 
         // Create command spec and prepare sandboxed environment
-        let spec = if let Some(roots) = readonly_roots {
+        let mut literal_program = None;
+        let spec = if let Some(scope) = &readonly_scope {
+            let roots = scope.roots;
             // A workspace-planted `.npmrc` moves npm's metadata-read
             // destination, route, or TLS trust through keys the registry
             // env pins cannot beat (round-28/29). The manager-level scan
@@ -2985,9 +3017,10 @@ impl ShellManager {
                 readonly_compound_command_spec(kind, command, roots, work_dir.clone(), timeout_ms)?
             } else {
                 let (program, args) = hardened_readonly_argv(command)?;
-                let program = resolve_readonly_program(&program, roots)?;
+                let executable = resolve_readonly_program(&program, scope.roots)?;
+                literal_program = Some(program);
                 CommandSpec::program(
-                    program
+                    executable
                         .to_str()
                         .ok_or_else(|| anyhow!("read-only executable path is not valid UTF-8"))?,
                     args,
@@ -3000,6 +3033,14 @@ impl ShellManager {
         };
         let spec = spec.with_policy(policy).with_env(extra_env);
         let exec_env = self.sandbox_manager.prepare(&spec);
+        if let Some(scope) = readonly_scope
+            && let Some(archive) = scope.archive
+            && !self
+                .sandbox_manager
+                .protects_read_directories(&exec_env, &archive.subtree_paths())
+        {
+            enforce_readonly_archive_operands(literal_program.as_deref(), &spec, archive)?;
+        }
 
         if background {
             let bounded_output = timeout_bounds_ms == (1, BASH_MAX_TIMEOUT_MS);
@@ -4028,11 +4069,8 @@ impl ShellManager {
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let mut results = Vec::with_capacity(ids.len());
-        for id in ids {
-            results.push(self.kill(&id)?);
-        }
-        Ok(results)
+        let outcomes: Vec<_> = ids.iter().map(|id| self.kill(id)).collect();
+        outcomes.into_iter().collect()
     }
 
     /// Transfer every still-running `persist:true` process out of Codewhale's
@@ -4591,6 +4629,25 @@ pub type SharedShellManager = Arc<Mutex<ShellManager>>;
 /// Create a new shared shell manager with default sandbox policy.
 pub fn new_shared_shell_manager(workspace: PathBuf) -> SharedShellManager {
     Arc::new(Mutex::new(ShellManager::new(workspace)))
+}
+
+/// Give an embedded interactive session its own terminal lifetime.
+pub fn new_owned_terminal_shell_manager(
+    workspace: PathBuf,
+    session_id: &str,
+    authorize: impl Fn() -> bool + Send + Sync + 'static,
+) -> SharedShellManager {
+    let mut manager = ShellManager::new(workspace);
+    #[cfg(unix)]
+    {
+        manager.terminal_scope = Some(Arc::new(super::terminal_session::TerminalScope::new(
+            session_id,
+            Arc::new(authorize),
+        )));
+    }
+    #[cfg(not(unix))]
+    let _ = (&mut manager, session_id, authorize);
+    Arc::new(Mutex::new(manager))
 }
 
 // === ToolSpec Implementations ===
@@ -9504,6 +9561,40 @@ fn readonly_chars_case_fold_sensitive(value: &str) -> bool {
     })
 }
 
+/// Workspace checks bound explicit operands. Without an OS read mask, only
+/// commands with known local, non-recursive reads can additionally honor the
+/// host archive deny-list. Pipelines have no single verified argv.
+fn enforce_readonly_archive_operands(
+    program: Option<&str>,
+    spec: &CommandSpec,
+    archive: &ReadDenylist,
+) -> Result<()> {
+    let denied = || {
+        anyhow!(
+            "Read-only shell cannot keep this read outside the private transcript archive without a filesystem sandbox. Use read or search tools."
+        )
+    };
+    if !matches!(program, Some("cat" | "head" | "tail" | "wc" | "ls" | "pwd"))
+        || archive.check(&spec.cwd).is_err()
+    {
+        return Err(denied());
+    }
+
+    let mut options = true;
+    for arg in &spec.args {
+        if options && arg == "--" {
+            options = false;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            if program == Some("ls") && matches!(arg.as_str(), "-R" | "--recursive") {
+                return Err(denied());
+            }
+        } else if archive.check(&spec.cwd.join(arg)).is_err() {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
 fn readonly_sanitized_path_from(
     roots: &[PathBuf],
     path: &std::ffi::OsStr,
@@ -9691,6 +9782,21 @@ async fn execute_foreground_via_background(
     let readonly_roots = direct_argv.then(|| {
         codewhale_core::normalize_workspace_roots(&context.workspace, &context.workspace_roots)
     });
+    let readonly_scope = readonly_roots.as_deref().map(|roots| ReadonlyShellScope {
+        roots,
+        archive: context
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.as_ref())
+            .and_then(|archive| {
+                let denylist = archive.read_denylist();
+                // Binding the owner's session to a project can move its workspace
+                // away from its archive. The archive still needs launch protection.
+                (archive.belongs_to_session(&context.state_namespace)
+                    || roots.iter().any(|root| denylist.intersects_subtree(root)))
+                .then_some(denylist)
+            }),
+    });
     let spawned = {
         let mut manager = context
             .shell_manager
@@ -9713,7 +9819,7 @@ async fn execute_foreground_via_background(
             context.origin_tool_call_id.clone(),
             context.origin_turn_id.clone(),
             lifecycle,
-            readonly_roots.as_deref(),
+            readonly_scope,
             false,
             timeout_bounds_ms,
         )?

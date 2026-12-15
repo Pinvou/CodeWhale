@@ -565,6 +565,39 @@ pub(crate) fn resolve_strict_authority_path(
 }
 
 /// Context passed to tools during execution.
+/// An embedding host can reserve private paths from its native tools. A
+/// missing policy preserves the normal workspace and trust-mode behavior.
+#[derive(Clone)]
+pub struct HostPathPolicy(std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for HostPathPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPathPolicy").finish_non_exhaustive()
+    }
+}
+
+impl HostPathPolicy {
+    pub fn new(check: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    pub(crate) fn allows(&self, path: &Path) -> bool {
+        (self.0)(path)
+    }
+
+    pub(crate) fn allows_discovered_path(&self, path: &Path) -> bool {
+        self.allows(path)
+            && path
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == path || self.allows(&resolved))
+    }
+}
+
+pub(super) fn can_discover_path(path: &Path, policy: Option<&HostPathPolicy>) -> bool {
+    policy.is_none_or(|policy| policy.allows_discovered_path(path))
+        && crate::sandbox::read_guard::active().check(path).is_ok()
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     /// The workspace root directory
@@ -713,6 +746,21 @@ pub struct ToolExecutionState {
     pub search_api_key: Option<String>,
     /// Optional DuckDuckGo-compatible HTML endpoint override for `web_search`.
     pub search_base_url: Option<String>,
+    /// Optional host admission for model-backed tool calls on this turn.
+    pub model_request_admission: Option<crate::config::ModelRequestAdmission>,
+    /// Host opt-in admission for guarded page fetches in this context.
+    pub fetch_request_admission: Option<crate::config::ModelRequestAdmission>,
+    /// Host admission and rendering for retained evidence shared by this session's tools.
+    pub(crate) tool_result_read_policy: Option<super::tool_result_retrieval::ToolResultReadPolicy>,
+    pub(crate) host_path_policy: Option<HostPathPolicy>,
+    /// Host history rules inherited by workers and used on model-facing copies.
+    pub(crate) model_history_projection: Option<crate::compaction::ModelHistoryProjection>,
+    pub(crate) omit_legacy_context_updates: bool,
+    /// When true, this tool context belongs to a standalone/background runtime
+    /// that must not participate in attached-run inference ownership or trigger
+    /// the host's attached-inference observer (mirrors
+    /// `Config::runtime_thread_inference_unrelated`).
+    pub runtime_thread_inference_unrelated: bool,
     /// Opaque client for the active route's documented first-party search
     /// tool. It owns provider authentication internally and is attached only
     /// when the exact route capability says server-side search is supported.
@@ -827,6 +875,13 @@ impl ToolContext {
                 search_provider: crate::config::SearchProvider::default(),
                 search_api_key: None,
                 search_base_url: None,
+                model_request_admission: None,
+                fetch_request_admission: None,
+                tool_result_read_policy: None,
+                host_path_policy: None,
+                model_history_projection: None,
+                omit_legacy_context_updates: false,
+                runtime_thread_inference_unrelated: false,
                 provider_native_search: None,
                 route_capabilities: codewhale_config::route::RouteCapabilities::default(),
                 workshop_vars: None,
@@ -1130,12 +1185,48 @@ impl ToolContext {
         })
     }
 
+    pub fn with_host_path_policy(mut self, policy: HostPathPolicy) -> Self {
+        self.host_path_policy = Some(policy);
+        self
+    }
+
     pub fn resolve_path(&self, raw: &str) -> Result<PathBuf, ToolError> {
         let candidate = if std::path::Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
             self.workspace.join(raw)
         };
+
+        self.check_host_path(&candidate)?;
+        let resolved = self.resolve_candidate_path(candidate)?;
+        self.check_host_path(&resolved)?;
+        Ok(resolved)
+    }
+
+    fn check_host_path(&self, path: &Path) -> Result<(), ToolError> {
+        if self
+            .host_path_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows(path))
+        {
+            return Ok(());
+        }
+        Err(ToolError::permission_denied(
+            "This path is reserved for the host.",
+        ))
+    }
+
+    fn resolve_candidate_path(&self, candidate: PathBuf) -> Result<PathBuf, ToolError> {
+        if self
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.as_ref())
+            .is_some_and(|transcripts| transcripts.protects(&candidate))
+        {
+            return Err(ToolError::permission_denied(
+                "The raw sub-agent transcript is reserved for the host.",
+            ));
+        }
 
         // In trust mode, allow any path without validation
         if self.trust_mode {

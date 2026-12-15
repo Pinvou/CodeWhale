@@ -8,8 +8,9 @@
 
 use super::diff_format::make_unified_diff;
 use super::spec::{
-    ApprovalRequirement, RichToolResult, ToolCapability, ToolContext, ToolError, ToolResult,
-    ToolSpec, lsp_diagnostics_for_paths, optional_str, optional_u64, required_str,
+    ApprovalRequirement, HostPathPolicy, RichToolResult, ToolCapability, ToolContext, ToolError,
+    ToolResult, ToolSpec, can_discover_path, lsp_diagnostics_for_paths, optional_str, optional_u64,
+    required_str,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -475,9 +476,18 @@ fn is_config_or_backup(candidate: &Path, config_path: &Path) -> bool {
 /// result, which would read as "the file is empty" and invite the model to
 /// probe siblings.
 pub(crate) fn enforce_read_denylist(path: &Path, tool: &str) -> Result<(), ToolError> {
+    enforce_read_denylist_for_request(path, path, tool)
+}
+
+pub(crate) fn enforce_read_denylist_for_request(
+    path: &Path,
+    requested: &Path,
+    tool: &str,
+) -> Result<(), ToolError> {
     match crate::sandbox::read_guard::active().check(path) {
         Ok(()) => Ok(()),
-        Err(denial) => {
+        Err(mut denial) => {
+            denial.requested = requested.to_path_buf();
             let message = denial.message(tool);
             tracing::warn!(
                 target: "codewhale::sandbox::read_guard",
@@ -489,6 +499,29 @@ pub(crate) fn enforce_read_denylist(path: &Path, tool: &str) -> Result<(), ToolE
             Err(ToolError::permission_denied(message))
         }
     }
+}
+
+pub(crate) fn check_requested_read_path(
+    context: &ToolContext,
+    requested: &Path,
+    tool: &str,
+) -> Result<(), ToolError> {
+    if requested.is_absolute() {
+        return enforce_read_denylist(requested, tool);
+    }
+    enforce_read_denylist_for_request(&context.workspace.join(requested), requested, tool)
+}
+
+pub(crate) fn resolve_read_path(
+    context: &ToolContext,
+    path: &str,
+    tool: &str,
+) -> Result<PathBuf, ToolError> {
+    let requested = Path::new(path);
+    check_requested_read_path(context, requested, tool)?;
+    let resolved = context.resolve_path(path)?;
+    enforce_read_denylist_for_request(&resolved, requested, tool)?;
+    Ok(resolved)
 }
 
 pub(crate) fn is_codewhale_credential_path(path: &Path) -> bool {
@@ -735,6 +768,59 @@ fn contract_read_window(content: &str) -> ContractReadWindow {
     }
 }
 
+fn model_transcript_page(
+    context: &ToolContext,
+    lines: &[String],
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<RichToolResult, ToolError> {
+    let offset = offset.unwrap_or(1).max(1);
+    let start = offset - 1;
+    let available = lines
+        .get(start..)
+        .filter(|lines| !lines.is_empty())
+        .ok_or_else(|| {
+            ToolError::invalid_input(format!(
+                "Offset {offset} is beyond the projected transcript ({} lines total)",
+                lines.len()
+            ))
+        })?;
+    let selected = limit.map_or(available, |limit| &available[..limit.min(available.len())]);
+    let window = contract_read_window(&selected.join("\n"));
+    let (mut output, shown) = if window.first_line_too_large {
+        let mut omission = json!({
+            "kind": "subagent_transcript_omission",
+            "line": offset,
+            "reason": "Projected record exceeds the read budget. The complete original remains in the desktop transcript."
+        });
+        crate::compaction::stamp_model_history_receipt(
+            &mut omission,
+            context
+                .model_history_projection
+                .as_ref()
+                .and_then(crate::compaction::ModelHistoryProjection::receipt_version),
+        );
+        (omission.to_string(), 1)
+    } else {
+        (window.content, window.shown_lines)
+    };
+    if start + shown < lines.len() {
+        let next = offset + shown;
+        output.push_str(&format!(
+            "\n\n[Use offset={next} to continue reading the projected transcript.]"
+        ));
+    }
+    Ok(budgeted_contract_read(output))
+}
+
+fn budgeted_contract_read(output: String) -> RichToolResult {
+    let budgeted_bytes = output.len();
+    RichToolResult::plain(ToolResult::success(output).with_metadata(json!({
+        "evidence_routing": "inline",
+        "read_budget_bytes": budgeted_bytes
+    })))
+}
+
 /// Tool for reading UTF-8 files from the workspace.
 pub struct ReadFileTool;
 
@@ -749,23 +835,18 @@ impl ReadFileTool {
         let path_str = required_str(&input, "path")?;
         let offset = contract_line_number(&input, "offset")?;
         let limit = contract_line_number(&input, "limit")?;
-        // S1/F2: check the caller's own spelling BEFORE `resolve_path`
-        // canonicalizes it. A workspace symlink `notes.txt` -> a denied vault
-        // file resolves to the secret's absolute location, and a denial raised
-        // only on the resolved path would name that location in the error —
-        // answering the very question ("where is the secret?") the read was
-        // probing for. `read_guard::check` canonicalizes internally, so the
-        // raw spelling still matches by its target; the resolved check after
-        // `resolve_path` stays as defense in depth for callers whose process
-        // cwd is not the workspace.
-        enforce_read_denylist(Path::new(path_str), "read")?;
-        let file_path = context.resolve_path(path_str)?;
+        check_file_operation_cancelled(context)?;
+        if let Some(lines) = super::subagent::model_transcript(context, Path::new(path_str)) {
+            let lines = lines?;
+            check_file_operation_cancelled(context)?;
+            return model_transcript_page(context, &lines, offset, limit);
+        }
+        let file_path = resolve_read_path(context, path_str, "read")?;
         if is_codewhale_credential_path(&file_path) {
             return Err(ToolError::permission_denied(
                 "read cannot expose Codewhale configuration or credential-store files; use `codewhale config list` or `codewhale auth status` for safe inspection",
             ));
         }
-        enforce_read_denylist(&file_path, "read")?;
         check_file_operation_cancelled(context)?;
         let bytes = fs::read(&file_path).map_err(|error| {
             ToolError::execution_failed(format!("Failed to read {}: {error}", file_path.display()))
@@ -864,13 +945,7 @@ impl ReadFileTool {
         // payload size lets the context compactor honor `read_budget_bytes`
         // (raw bytes <= budget) so an already-bounded read is never truncated
         // a second time on its way into the conversation.
-        let budgeted_bytes = output.len();
-        Ok(RichToolResult::plain(
-            ToolResult::success(output).with_metadata(json!({
-                "evidence_routing": "inline",
-                "read_budget_bytes": budgeted_bytes
-            })),
-        ))
+        Ok(budgeted_contract_read(output))
     }
 }
 
@@ -928,17 +1003,12 @@ impl ToolSpec for ReadFileTool {
         READ_PARAMS.reject_unknown(&input)?;
 
         let path_str = required_str(&input, "path")?;
-        // S1/F2: raw spelling first, resolved path after — see the matching
-        // comment in `execute_contract_read`. Only the raw-spelling denial can
-        // promise an error that never names the symlink target's location.
-        enforce_read_denylist(Path::new(path_str), "read_file")?;
-        let file_path = context.resolve_path(path_str)?;
+        let file_path = resolve_read_path(context, path_str, "read_file")?;
         if is_codewhale_credential_path(&file_path) {
             return Err(ToolError::permission_denied(
                 "File `read` cannot expose Codewhale configuration or credential-store files; use `codewhale config list` or `codewhale auth status` for safe inspection",
             ));
         }
-        enforce_read_denylist(&file_path, "read_file")?;
         let pages = optional_str(&input, "pages")?;
 
         if let Some(result) = read_pdf_if_detected(
@@ -2758,18 +2828,15 @@ impl ToolSpec for ListDirTool {
         LIST_PARAMS.reject_unknown(&input)?;
 
         let path_str = optional_str(&input, "path")?.unwrap_or(".");
-        // S1: enumerating a denied directory is a read of it — `list_dir ~/.ssh`
-        // hands back the key file names. Seatbelt's `deny file-read*` blocks
-        // readdir of denied dirs, so refusing here matches the OS layer. The
-        // raw spelling is checked first (F2) so the refusal names the caller's
-        // path, never a symlink target it might resolve to.
-        enforce_read_denylist(Path::new(path_str), "list_dir")?;
-        let dir_path = context.resolve_path(path_str)?;
-        enforce_read_denylist(&dir_path, "list_dir")?;
+        let dir_path = resolve_read_path(context, path_str, "list_dir")?;
 
-        let entries =
-            list_dir_entries_async(dir_path, context.cancel_token.clone(), LIST_DIR_TIMEOUT)
-                .await?;
+        let entries = list_dir_entries_async(
+            dir_path,
+            context.cancel_token.clone(),
+            LIST_DIR_TIMEOUT,
+            context.host_path_policy.clone(),
+        )
+        .await?;
 
         ToolResult::json(&entries).map_err(|e| ToolError::execution_failed(e.to_string()))
     }
@@ -2779,10 +2846,15 @@ async fn list_dir_entries_async(
     dir_path: PathBuf,
     cancel_token: Option<CancellationToken>,
     timeout: Duration,
+    host_path_policy: Option<HostPathPolicy>,
 ) -> Result<Value, ToolError> {
     let worker_cancel_token = cancel_token.clone();
     run_blocking_list_dir(timeout, cancel_token, move || {
-        list_dir_entries(&dir_path, worker_cancel_token.as_ref())
+        list_dir_entries(
+            &dir_path,
+            worker_cancel_token.as_ref(),
+            host_path_policy.as_ref(),
+        )
     })
     .await
 }
@@ -2823,6 +2895,7 @@ where
 fn list_dir_entries(
     dir_path: &Path,
     cancel_token: Option<&CancellationToken>,
+    host_path_policy: Option<&HostPathPolicy>,
 ) -> Result<Value, ToolError> {
     check_list_dir_cancelled(cancel_token)?;
 
@@ -2839,6 +2912,9 @@ fn list_dir_entries(
         check_list_dir_cancelled(cancel_token)?;
 
         let entry = entry.map_err(|e| ToolError::execution_failed(e.to_string()))?;
+        if !can_discover_path(&entry.path(), host_path_policy) {
+            continue;
+        }
         total_entries += 1;
         // Past the cap, keep counting for the truncation metadata but stop
         // materializing entries.

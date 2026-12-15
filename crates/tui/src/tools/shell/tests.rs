@@ -6596,6 +6596,64 @@ async fn readonly_shell_executes_admitted_compound_sequence() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn forkguard_readonly_shell_keeps_literal_reads_in_the_protected_workspace() {
+    use crate::compaction::ModelHistoryProjection;
+
+    let workspace = tempdir().expect("worksheet workspace");
+    let private_state = tempdir().expect("separate private state");
+    let worksheet = workspace.path().join("worksheet.txt");
+    std::fs::write(&worksheet, "Worksheet fixture").expect("ordinary worksheet");
+    let mut context = ToolContext::new(workspace.path())
+        .with_state_namespace("worksheet")
+        .with_owner_agent("reviewer", "Worksheet reviewer")
+        .with_shell_policy(ShellPolicy::ReadOnly)
+        .with_elevated_sandbox_policy(ExecutionSandboxPolicy::DangerFullAccess);
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+            workspace.path().to_path_buf(),
+            "worksheet".into(),
+        ),
+    );
+
+    let literal = LowercaseBashTool
+        .execute(json!({"command":"cat worksheet.txt"}), &context)
+        .await
+        .expect("authorized literal read");
+    assert!(literal.success, "{}", literal.content);
+    assert!(literal.content.contains("Worksheet fixture"));
+
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+            private_state.path().to_path_buf(),
+            "worksheet".into(),
+        ),
+    );
+    let bound_project = LowercaseBashTool
+        .execute(json!({"command":"cat worksheet.txt"}), &context)
+        .await
+        .expect("authorized literal read in a bound project");
+    assert!(bound_project.success, "{}", bound_project.content);
+    assert!(bound_project.content.contains("Worksheet fixture"));
+
+    // A bound project still needs proof of protection for its owner's private
+    // archive before admitting commands with an implicit read scope.
+    let command = json!({"command":"du worksheet.txt"});
+    let unproven = LowercaseBashTool
+        .execute(command.clone(), &context)
+        .await
+        .expect("read-only shell explains the scope limit");
+    assert!(!unproven.success, "{}", unproven.content);
+    assert!(unproven.content.contains("Use read or search tools."));
+
+    let full_access = LowercaseBashTool
+        .execute(command, &context.with_shell_policy(ShellPolicy::Full))
+        .await
+        .expect("full-access shell keeps the worksheet operation");
+    assert!(full_access.success, "{}", full_access.content);
+}
+
 /// B14-1: the operand/cwd gate judges against the full declared root set.
 /// Operands and working directories under an attached root were already
 /// admitted by the roots-aware `resolve_path`; refusing them here would
@@ -7245,7 +7303,10 @@ fn readonly_compound_lane_refuses_a_shell_binary_inside_the_workspace_roots() {
             None,
             None,
             None,
-            Some(&[shell_dir]),
+            Some(ReadonlyShellScope {
+                roots: &[shell_dir],
+                archive: None,
+            }),
             false,
             (1_000, 600_000),
         )
@@ -15104,7 +15165,10 @@ fn npm_registry_reads_refuse_a_workspace_npmrc_destination_key() {
             None,
             None,
             None,
-            Some(&[workspace.path().to_path_buf()]),
+            Some(ReadonlyShellScope {
+                roots: &[workspace.path().to_path_buf()],
+                archive: None,
+            }),
             false,
             (1_000, 600_000),
         )
@@ -15133,7 +15197,10 @@ fn npm_registry_reads_refuse_a_workspace_npmrc_destination_key() {
             None,
             None,
             None,
-            Some(&[workspace.path().to_path_buf()]),
+            Some(ReadonlyShellScope {
+                roots: &[workspace.path().to_path_buf()],
+                archive: None,
+            }),
             false,
             (1_000, 600_000),
         )

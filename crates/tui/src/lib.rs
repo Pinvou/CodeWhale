@@ -34,6 +34,7 @@ mod auto_reasoning;
 pub mod automation_manager;
 mod child_env;
 mod client;
+pub use client::set_attached_inference_observer;
 pub mod cloud_dispatch;
 mod codex_model_cache;
 mod command_safety;
@@ -104,6 +105,7 @@ mod operate;
 mod palette;
 mod plugins;
 mod prefix_cache;
+pub use prefix_cache::omit_legacy_context_updates;
 mod pricing;
 mod project_context;
 mod project_context_cache;
@@ -132,7 +134,9 @@ mod runtime_api;
 mod runtime_chat_relay;
 mod runtime_handoff;
 pub use runtime_handoff::{
-    EditLastTurnTarget, edit_last_turn_target, is_user_turn_prompt, user_turn_prompt_indices,
+    EditLastTurnTarget, conversational_user_turn_indices, edit_last_conversational_turn_target,
+    edit_last_turn_target, external_user_turn_metadata, has_external_user_turn_provenance,
+    is_user_turn_prompt, user_turn_prompt_indices,
 };
 mod runtime_log;
 mod runtime_policy;

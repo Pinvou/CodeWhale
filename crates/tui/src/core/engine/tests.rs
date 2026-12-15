@@ -6,6 +6,9 @@ mod host_http_policy_tests;
 #[path = "operation_tests.rs"]
 mod operation_tests;
 
+#[path = "request_context_tests.rs"]
+mod request_context_tests;
+
 #[path = "output_recovery_tests.rs"]
 mod output_recovery_tests;
 
@@ -6028,6 +6031,7 @@ async fn forkguard_tool_scope_unknown_calls_suggest_only_the_narrowed_catalog() 
             &HashSet::new(),
             &[],
             false,
+            crate::config::ToolSchemaPolicy::Auto,
             Some(vec![AVAILABLE.into()]),
             None,
             None,
@@ -6104,6 +6108,7 @@ async fn forkguard_tool_scope_unparsed_markers_retry_without_executing_or_persis
             &HashSet::new(),
             &[],
             false,
+            crate::config::ToolSchemaPolicy::Auto,
             Some(vec!["read".into()]),
             None,
             None,
@@ -24565,6 +24570,71 @@ fn session_artifact_files(home: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn forkguard_subagent_evidence_retrieval_inherits_engine_policy() {
+    use crate::tools::spec::ToolSpec;
+    use crate::tools::tool_result_retrieval::{RetrieveToolResultTool, ToolResultReadPolicy};
+
+    with_artifact_home(|home| {
+        let config = EngineConfig {
+            workspace: home.to_path_buf(),
+            host: crate::core::engine::EngineHostOptions {
+                tool_result_read_policy: Some(ToolResultReadPolicy::new(
+                    |source| {
+                        assert_eq!(source.bytes, b"Reviewed inventory");
+                        Ok(())
+                    },
+                    |mut payload| {
+                        payload["fixture_reviewed"] = json!(true);
+                        ToolResult::json(&payload)
+                            .map_err(|error| ToolError::execution_failed(error.to_string()))
+                    },
+                )),
+                ..Default::default()
+            },
+            ..EngineConfig::default()
+        };
+        let route = Config {
+            provider: Some("deepseek".to_string()),
+            base_url: Some("http://127.0.0.1:1/v1".to_string()),
+            api_key: Some("local-test-key".to_string()),
+            ..Config::default()
+        };
+        let (engine, _handle) = Engine::new(config, &route);
+        let parent_context = engine.build_tool_context(AppMode::Agent, false);
+        let child_runtime = engine
+            .off_turn_subagent_runtime()
+            .expect("session route")
+            .child_runtime();
+        assert_eq!(
+            child_runtime.context.state_namespace,
+            parent_context.state_namespace
+        );
+        crate::artifacts::write_session_artifact(
+            &parent_context.state_namespace,
+            "art_inventory",
+            "Reviewed inventory",
+        )
+        .expect("persist ordinary inventory evidence");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for context in [&parent_context, &child_runtime.context] {
+            let result = runtime
+                .block_on(
+                    RetrieveToolResultTool
+                        .execute(json!({"ref": "art_inventory", "mode": "head"}), context),
+                )
+                .expect("read approved evidence");
+            let projected: Value = serde_json::from_str(&result.content).expect("read response");
+            assert_eq!(projected["excerpt"], "1: Reviewed inventory");
+            assert_eq!(projected["fixture_reviewed"], true);
+        }
+    });
+}
+
+#[test]
 fn under_budget_results_pass_through_whole_for_every_tool() {
     let _workshop = crate::tools::large_output_router::active_workshop_test_guard();
     // #6508: one budget, sized by the route, decides what the model sees.
@@ -39470,4 +39540,26 @@ fn the_downgrade_diagnostic_fires_only_for_disabled_membership_k3() {
             );
         }
     }
+}
+
+#[test]
+fn forkguard_engine_tool_context_propagates_inference_unrelated() {
+    let default_cfg = Config::default();
+    let (default_engine, _handle) = Engine::new(EngineConfig::default(), &default_cfg);
+    let default_ctx = default_engine.build_tool_context(AppMode::Agent, false);
+    assert!(
+        !default_ctx.runtime_thread_inference_unrelated,
+        "ordinary engines must keep runtime_thread_inference_unrelated false"
+    );
+
+    let unrelated_cfg = Config {
+        runtime_thread_inference_unrelated: true,
+        ..Config::default()
+    };
+    let (unrelated_engine, _handle) = Engine::new(EngineConfig::default(), &unrelated_cfg);
+    let unrelated_ctx = unrelated_engine.build_tool_context(AppMode::Agent, false);
+    assert!(
+        unrelated_ctx.runtime_thread_inference_unrelated,
+        "unrelated background engines must propagate runtime_thread_inference_unrelated to ToolContext"
+    );
 }

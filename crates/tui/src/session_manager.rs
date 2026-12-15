@@ -809,8 +809,30 @@ pub struct SavedSession {
     /// is `auto`. Optional for backward-compatible session loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_auto_route: Option<SavedAutoRouteReceipt>,
+    /// Earlier journal IDs for copies whose retained positions were proven.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) retained_message_origins: BTreeMap<String, String>,
 }
 impl SavedSession {
+    /// Reconcile the current messages with the journal and retain a proven
+    /// copy's identity in the same durable snapshot.
+    pub fn rebranch_with_retained_message(&mut self, retained: Option<(usize, usize)>) {
+        if let Some(journal) = self.journal.as_mut() {
+            if let Some((new, previous)) =
+                journal.rebranch_active_messages_with_retained_entry(&self.messages, retained)
+            {
+                self.retained_message_origins.insert(new, previous);
+            }
+            self.leaf_id.clone_from(&journal.leaf_id);
+        }
+    }
+
+    pub fn retained_message_origin(&self, entry_id: &str) -> Option<&str> {
+        self.retained_message_origins
+            .get(entry_id)
+            .map(String::as_str)
+    }
+
     /// Drop the journal-derived compatibility projection before an async
     /// persistence request takes ownership. Disk serialization restores it.
     pub(crate) fn compact_for_persistence_queue(&mut self) {
@@ -946,6 +968,7 @@ impl SavedSession {
             work_state: None,
             window_title: None,
             last_auto_route: None,
+            retained_message_origins: Default::default(),
         })
     }
 }
@@ -971,6 +994,14 @@ pub struct SessionManager {
     /// direct), so tests can observe the throttle without timing races.
     #[cfg(test)]
     janitor_runs: std::sync::atomic::AtomicU32,
+    record_partition: Option<SessionRecordPartition>,
+}
+
+#[derive(Debug)]
+struct SessionRecordPartition {
+    directory: PathBuf,
+    includes: fn(&str) -> bool,
+    legacy_approval_dirs: Vec<PathBuf>,
 }
 
 /// Origin of a crash-recovery checkpoint file.
@@ -996,12 +1027,52 @@ const LEGACY_CHECKPOINT_FILE: &str = "latest.json";
 const OFFLINE_QUEUE_FILE: &str = "offline_queue.json";
 
 impl SessionManager {
-    fn approval_receipt_store(&self) -> ApprovalReceiptStore {
-        ApprovalReceiptStore::new(self.sessions_dir.clone())
+    fn load_approval_receipts(
+        &self,
+        id: &str,
+        archived: &[ApprovalReceipt],
+    ) -> io::Result<Vec<ApprovalReceipt>> {
+        let id = self.validated_session_id(id)?;
+        let Some(partition) = self.record_partition_for(id) else {
+            return ApprovalReceiptStore::new(self.sessions_dir.clone()).load(id);
+        };
+        let mut copies = archived.to_vec();
+        for (directory, legacy) in partition
+            .legacy_approval_dirs
+            .iter()
+            .map(|directory| (directory, true))
+            .chain([(&self.sessions_dir, false), (&partition.directory, false)])
+        {
+            let store = ApprovalReceiptStore::new(directory.clone());
+            copies.extend(if legacy {
+                store.load_legacy(id)?
+            } else {
+                store.load(id)?
+            });
+        }
+        let mut receipts = Vec::new();
+        let mut seen = BTreeMap::new();
+        for receipt in copies {
+            let (approval_id, decided) = receipt.event_key();
+            let key = (approval_id.to_owned(), decided);
+            if let Some(&position) = seen.get(&key) {
+                if receipts[position] != receipt {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting approval receipt copies",
+                    ));
+                }
+            } else {
+                seen.insert(key, receipts.len());
+                receipts.push(receipt);
+            }
+        }
+        Ok(receipts)
     }
 
     fn hydrate_approval_receipts(&self, session: &mut SavedSession) -> io::Result<()> {
-        let durable = self.approval_receipt_store().load(&session.metadata.id)?;
+        let durable =
+            self.load_approval_receipts(&session.metadata.id, &session.approval_receipts)?;
         if !durable.is_empty() {
             session.approval_receipts = durable;
         }
@@ -1013,7 +1084,8 @@ impl SessionManager {
     /// Reconstruct completed approvals and interrupted unmatched asks for one
     /// session without consulting the model transcript.
     pub(crate) fn replay_approvals(&self, session_id: &str) -> io::Result<ApprovalReplay> {
-        self.approval_receipt_store().replay(session_id)
+        ApprovalReplay::from_receipts(&self.load_approval_receipts(session_id, &[])?)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     fn validated_session_id<'a>(&self, id: &'a str) -> std::io::Result<&'a str> {
@@ -1044,7 +1116,46 @@ impl SessionManager {
 
     fn validated_session_path(&self, id: &str) -> std::io::Result<PathBuf> {
         let trimmed = self.validated_session_id(id)?;
-        Ok(self.sessions_dir.join(format!("{trimmed}.json")))
+        Ok(self
+            .record_directory(trimmed)
+            .join(format!("{trimmed}.json")))
+    }
+
+    fn record_partition_for(&self, id: &str) -> Option<&SessionRecordPartition> {
+        self.record_partition
+            .as_ref()
+            .filter(|partition| (partition.includes)(id))
+    }
+
+    fn record_directory(&self, id: &str) -> &Path {
+        self.record_partition_for(id)
+            .map_or(&self.sessions_dir, |partition| &partition.directory)
+    }
+
+    fn prefer_partitioned_record(primary: PathBuf, legacy: PathBuf) -> io::Result<PathBuf> {
+        if primary == legacy {
+            return Ok(primary);
+        }
+        match fs::symlink_metadata(&primary) {
+            Ok(_) => Ok(primary),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(legacy),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The destination for a host write. The original layout stays available
+    /// to the read resolver for records written before partitioning.
+    pub fn session_record_path(&self, id: &str) -> io::Result<PathBuf> {
+        self.validated_session_path(id)
+    }
+
+    /// Resolve the current session snapshot, including an older host record.
+    pub fn session_record_path_for_read(&self, id: &str) -> io::Result<PathBuf> {
+        let id = self.validated_session_id(id)?;
+        Self::prefer_partitioned_record(
+            self.validated_session_path(id)?,
+            self.sessions_dir.join(format!("{id}.json")),
+        )
     }
 
     fn checkpoints_dir(&self) -> PathBuf {
@@ -1124,7 +1235,18 @@ impl SessionManager {
                 format!("Session id '{trimmed}' collides with a reserved checkpoint file"),
             ));
         }
-        Ok(self.checkpoints_dir().join(format!("{trimmed}.json")))
+        Ok(self
+            .record_directory(trimmed)
+            .join("checkpoints")
+            .join(format!("{trimmed}.json")))
+    }
+
+    fn checkpoint_path_for_read(&self, id: &str) -> io::Result<PathBuf> {
+        let id = self.validated_session_id(id)?;
+        Self::prefer_partitioned_record(
+            self.validated_checkpoint_path(id)?,
+            self.checkpoints_dir().join(format!("{id}.json")),
+        )
     }
 
     /// Create a new `SessionManager` with the specified sessions directory
@@ -1137,7 +1259,52 @@ impl SessionManager {
             janitor_last_run_secs: std::sync::atomic::AtomicI64::new(0),
             #[cfg(test)]
             janitor_runs: std::sync::atomic::AtomicU32::new(0),
+            record_partition: None,
         })
+    }
+
+    /// Give a host a stable directory for its selected transcripts,
+    /// checkpoints, and approval receipts. Extra legacy directories contain
+    /// only historical approval receipts for those selected sessions.
+    pub fn with_record_partition(
+        mut self,
+        directory: PathBuf,
+        includes: fn(&str) -> bool,
+        legacy_approval_dirs: Vec<PathBuf>,
+    ) -> io::Result<Self> {
+        fs::create_dir_all(&directory)?;
+        if !fs::symlink_metadata(&directory)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session record partition must be a real directory",
+            ));
+        }
+        let directory = normalize_managed_dir(directory)?;
+        if directory == self.sessions_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session record partition must have its own directory",
+            ));
+        }
+        let mut distinct_legacy_dirs: Vec<PathBuf> = Vec::new();
+        for root in legacy_approval_dirs {
+            let root = normalize_managed_dir(root)?;
+            if paths_equivalent(&root, &self.sessions_dir)
+                || paths_equivalent(&root, &directory)
+                || distinct_legacy_dirs
+                    .iter()
+                    .any(|existing| paths_equivalent(&root, existing))
+            {
+                continue;
+            }
+            distinct_legacy_dirs.push(root);
+        }
+        self.record_partition = Some(SessionRecordPartition {
+            directory,
+            includes,
+            legacy_approval_dirs: distinct_legacy_dirs,
+        });
+        Ok(self)
     }
 
     /// Create a `SessionManager` using the default location.
@@ -1280,12 +1447,12 @@ impl SessionManager {
     /// hydrate, and atomically write the record. No retention side effects.
     fn persist_session(&self, session: &SavedSession) -> std::io::Result<PathBuf> {
         let path = self.validated_session_path(&session.metadata.id)?;
-        let already_persisted = path.exists()
-            || self
-                .validated_checkpoint_path(&session.metadata.id)
-                .is_ok_and(|checkpoint| checkpoint.exists());
+        let already_persisted = self.session_record_exists(&session.metadata.id);
 
-        self.archive_before_first_graph_write(session, &path)?;
+        self.archive_before_first_graph_write(
+            session,
+            &self.session_record_path_for_read(&session.metadata.id)?,
+        )?;
 
         let mut durable_session = session.clone();
         self.hydrate_approval_receipts(&mut durable_session)?;
@@ -1304,10 +1471,13 @@ impl SessionManager {
     /// concurrent sessions never overwrite each other's crash-recovery state.
     pub fn save_checkpoint(&self, session: &SavedSession) -> std::io::Result<PathBuf> {
         let path = self.validated_checkpoint_path(&session.metadata.id)?;
-        let session_path = self.validated_session_path(&session.metadata.id)?;
+        let session_path = self.session_record_path_for_read(&session.metadata.id)?;
         self.archive_before_first_graph_write(session, &session_path)?;
-        fs::create_dir_all(self.checkpoints_dir())?;
-        let already_persisted = path.exists() || session_path.exists();
+        fs::create_dir_all(
+            self.record_directory(&session.metadata.id)
+                .join("checkpoints"),
+        )?;
+        let already_persisted = self.session_record_exists(&session.metadata.id);
         let mut durable_session = session.clone();
         self.hydrate_approval_receipts(&mut durable_session)?;
         let content = serialize_saved_session(&durable_session)?;
@@ -1331,10 +1501,10 @@ impl SessionManager {
     /// Does any durable record (session file or crash checkpoint) exist for
     /// this session id?
     fn session_record_exists(&self, session_id: &str) -> bool {
-        self.validated_session_path(session_id)
+        self.session_record_path_for_read(session_id)
             .is_ok_and(|path| path.exists())
             || self
-                .validated_checkpoint_path(session_id)
+                .checkpoint_path_for_read(session_id)
                 .is_ok_and(|path| path.exists())
     }
 
@@ -1429,7 +1599,9 @@ impl SessionManager {
         if already_graph_backed {
             return Ok(());
         }
-        let archive_dir = self.sessions_dir.join(WORK_GRAPH_IMPORT_ARCHIVE_DIR);
+        let archive_dir = self
+            .record_directory(&session.metadata.id)
+            .join(WORK_GRAPH_IMPORT_ARCHIVE_DIR);
         fs::create_dir_all(&archive_dir)?;
         let archive =
             archive_dir.join(source.file_name().ok_or_else(|| {
@@ -1467,7 +1639,7 @@ impl SessionManager {
         &self,
         session_id: &str,
     ) -> std::io::Result<Option<SavedSession>> {
-        let path = self.validated_checkpoint_path(session_id)?;
+        let path = self.checkpoint_path_for_read(session_id)?;
         self.read_checkpoint_file(&path)
     }
 
@@ -1481,9 +1653,14 @@ impl SessionManager {
     /// Clear one session's crash-recovery checkpoint. Scoped: this can never
     /// remove another session's checkpoint file or the legacy slot.
     pub fn clear_session_checkpoint(&self, session_id: &str) -> std::io::Result<()> {
-        let path = self.validated_checkpoint_path(session_id)?;
-        if path.exists() {
-            fs::remove_file(path)?;
+        let id = self.validated_session_id(session_id)?;
+        let primary = self.validated_checkpoint_path(id)?;
+        let legacy = self.checkpoints_dir().join(format!("{id}.json"));
+        if legacy != primary && legacy.exists() {
+            fs::remove_file(legacy)?;
+        }
+        if primary.exists() {
+            fs::remove_file(primary)?;
         }
         Ok(())
     }
@@ -1501,41 +1678,48 @@ impl SessionManager {
     /// the legacy single slot), sorted most recently modified first. Only
     /// file metadata is read here; callers load content per candidate.
     pub fn list_checkpoints(&self) -> std::io::Result<Vec<CheckpointRef>> {
-        let dir = self.checkpoints_dir();
+        let legacy = self.checkpoints_dir();
+        let partition = self
+            .record_partition
+            .as_ref()
+            .map(|partition| partition.directory.join("checkpoints"));
         let mut refs = Vec::new();
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(refs),
-            Err(err) => return Err(err),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().is_none_or(|ext| ext != "json") {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
+        for directory in std::iter::once(&legacy).chain(partition.iter()) {
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
-            let source = if name == LEGACY_CHECKPOINT_FILE {
-                CheckpointSource::Legacy
-            } else if name == OFFLINE_QUEUE_FILE {
-                continue;
-            } else {
-                let session_id = name.trim_end_matches(".json").to_string();
-                if self.validated_checkpoint_path(&session_id).is_err() {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() || path.extension().is_none_or(|ext| ext != "json") {
                     continue;
                 }
-                CheckpointSource::Session(session_id)
-            };
-            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
-                continue;
-            };
-            refs.push(CheckpointRef {
-                source,
-                path,
-                modified,
-            });
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let source = if name == LEGACY_CHECKPOINT_FILE && directory == &legacy {
+                    CheckpointSource::Legacy
+                } else {
+                    let session_id = name.trim_end_matches(".json");
+                    if !self
+                        .checkpoint_path_for_read(session_id)
+                        .is_ok_and(|selected| selected == path)
+                    {
+                        continue;
+                    }
+                    CheckpointSource::Session(session_id.to_owned())
+                };
+                let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+                    continue;
+                };
+                refs.push(CheckpointRef {
+                    source,
+                    path,
+                    modified,
+                });
+            }
         }
         refs.sort_by_key(|r| std::cmp::Reverse(r.modified));
         Ok(refs)
@@ -1550,7 +1734,7 @@ impl SessionManager {
         &self,
         session: &SavedSession,
     ) -> std::io::Result<bool> {
-        let path = self.validated_checkpoint_path(&session.metadata.id)?;
+        let path = self.checkpoint_path_for_read(&session.metadata.id)?;
         if path.exists() {
             return Ok(false);
         }
@@ -1617,7 +1801,7 @@ impl SessionManager {
     /// durable session while an engine may still be executing a tool call.
     /// A dangling `tool_use` is not proof of a crashed process in that state.
     pub fn load_session_snapshot(&self, id: &str) -> std::io::Result<SavedSession> {
-        let path = self.validated_session_path(id)?;
+        let path = self.session_record_path_for_read(id)?;
 
         let content = fs::read_to_string(&path)?;
         let mut session: SavedSession = serde_json::from_str(&content)
@@ -1712,15 +1896,34 @@ impl SessionManager {
     /// List all saved sessions, sorted by most recently updated
     pub fn list_sessions(&self) -> std::io::Result<Vec<SessionMetadata>> {
         let mut sessions = Vec::new();
+        let partition = self.record_partition.as_ref();
 
-        for entry in fs::read_dir(&self.sessions_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.extension().is_some_and(|ext| ext == "json")
-                && let Ok(session) = Self::load_session_metadata(&path)
-            {
-                sessions.push(session);
+        for directory in std::iter::once(&self.sessions_dir)
+            .chain(partition.iter().map(|partition| &partition.directory))
+        {
+            for entry in fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.extension().is_none_or(|extension| extension != "json") {
+                    continue;
+                }
+                if let Some(partition) = partition {
+                    let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                        continue;
+                    };
+                    if directory == &partition.directory && !(partition.includes)(id) {
+                        continue;
+                    }
+                    if (partition.includes)(id)
+                        && !self
+                            .session_record_path_for_read(id)
+                            .is_ok_and(|selected| selected == path)
+                    {
+                        continue;
+                    }
+                }
+                if let Ok(session) = Self::load_session_metadata(&path) {
+                    sessions.push(session);
+                }
             }
         }
 
@@ -1791,7 +1994,7 @@ impl SessionManager {
     /// record is not an error: the first save of a new session has nothing to
     /// merge from.
     pub fn merge_persisted_lifecycle(&self, metadata: &mut SessionMetadata) -> bool {
-        let Ok(path) = self.validated_session_path(&metadata.id) else {
+        let Ok(path) = self.session_record_path_for_read(&metadata.id) else {
             return false;
         };
         let Ok(persisted) = Self::load_session_metadata(&path) else {
@@ -1882,13 +2085,41 @@ impl SessionManager {
 
     /// Delete a session by ID
     pub fn delete_session(&self, id: &str) -> std::io::Result<()> {
-        let path = self.validated_session_path(id)?;
+        let id = self.validated_session_id(id)?;
+        let path = self.session_record_path_for_read(id)?;
+        let legacy = self.sessions_dir.join(format!("{id}.json"));
+        let partition = self.record_partition_for(id);
         self.save_session_goal(id, None)?;
-        fs::remove_file(path)?;
+        if legacy != path {
+            match fs::remove_file(legacy) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let removal = fs::remove_file(path);
+        if removal
+            .as_ref()
+            .is_err_and(|error| error.kind() != io::ErrorKind::NotFound || partition.is_none())
+        {
+            return removal;
+        }
         self.clear_session_boot_owner(id);
-        let session_dir = self.sessions_dir.join(id.trim());
-        if session_dir.exists() {
-            fs::remove_dir_all(session_dir)?;
+        let session_dir = self.sessions_dir.join(id);
+        if let Some(partition) = partition {
+            for directory in &partition.legacy_approval_dirs {
+                ApprovalReceiptStore::new(directory.clone()).remove_legacy(id)?;
+            }
+            match fs::remove_dir_all(partition.directory.join(id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match fs::remove_dir_all(session_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -1954,16 +2185,7 @@ impl SessionManager {
             if !is_session_uuid(id) {
                 continue;
             }
-            let Ok(session_path) = self.validated_session_path(id) else {
-                continue;
-            };
-            if session_path.exists() || is_live_session(id) || is_claimed_session_dir(id) {
-                continue;
-            }
-            if self
-                .validated_checkpoint_path(id)
-                .is_ok_and(|checkpoint| checkpoint.exists())
-            {
+            if self.session_record_exists(id) || is_live_session(id) || is_claimed_session_dir(id) {
                 continue;
             }
             if fs::remove_dir_all(entry.path()).is_ok() {
@@ -2466,6 +2688,7 @@ pub fn create_saved_session_with_id_and_mode(
         work_state: None,
         window_title: None,
         last_auto_route: None,
+        retained_message_origins: Default::default(),
     }
 }
 
@@ -3239,6 +3462,7 @@ mod tests {
             work_state: None,
             window_title: None,
             last_auto_route: None,
+            retained_message_origins: Default::default(),
         }
     }
 
@@ -3325,6 +3549,7 @@ mod tests {
             work_state: None,
             window_title: None,
             last_auto_route: None,
+            retained_message_origins: Default::default(),
         };
         manager.save_session(&session).expect("save empty");
     }
@@ -4073,6 +4298,163 @@ mod tests {
         let loaded = manager.load_session(&session_id).expect("load");
         assert_eq!(loaded.metadata.id, session_id);
         assert_eq!(loaded.messages.len(), 2);
+    }
+
+    #[test]
+    fn forkguard_host_private_session_records_use_a_prepared_directory() {
+        let tmp = tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        let legacy = SessionManager::new(sessions.clone()).unwrap();
+        let mut session = create_saved_session(&[], "fixture", tmp.path(), 0, None);
+        session.metadata.id = "fixture-private".into();
+        session.metadata.title = "Earlier title".into();
+        let legacy_record = legacy.save_session(&session).unwrap();
+        let legacy_checkpoint = legacy.save_checkpoint(&session).unwrap();
+        ApprovalReceiptStore::new(sessions.clone())
+            .append(
+                &session.metadata.id,
+                &ApprovalReceipt::asked("legacy", "fixture"),
+            )
+            .unwrap();
+
+        let private = sessions.join(".records");
+        let host = SessionManager::new(sessions)
+            .unwrap()
+            .with_record_partition(private.clone(), |id| id == "fixture-private", Vec::new())
+            .unwrap();
+        let id = session.metadata.id.clone();
+        assert!(private.is_dir());
+        assert_eq!(
+            host.session_record_path_for_read(&id).unwrap(),
+            legacy_record
+        );
+        assert!(host.load_session_checkpoint(&id).unwrap().is_some());
+        session.metadata.title = "Updated title".into();
+        let record = host.save_session(&session).unwrap();
+        let checkpoint = host.save_checkpoint(&session).unwrap();
+        assert!(record.starts_with(&private));
+        assert!(checkpoint.starts_with(&private));
+        assert!(legacy_record.is_file());
+        assert_eq!(
+            host.load_session_snapshot(&id).unwrap().metadata.title,
+            "Updated title"
+        );
+        assert_eq!(host.list_sessions().unwrap().len(), 1);
+        assert_eq!(host.list_checkpoints().unwrap()[0].path, checkpoint);
+        ApprovalReceiptStore::new(private.clone())
+            .append(&id, &ApprovalReceipt::asked("current", "fixture"))
+            .unwrap();
+        assert_eq!(
+            host.load_session_snapshot(&id)
+                .unwrap()
+                .approval_receipts
+                .len(),
+            2
+        );
+        host.clear_session_checkpoint(&id).unwrap();
+        assert!(!legacy_checkpoint.exists());
+        host.delete_session(&id).unwrap();
+        assert!(!legacy_record.exists());
+        assert!(!record.exists());
+        assert!(!private.join(&id).exists());
+    }
+
+    #[test]
+    fn forkguard_host_private_approval_receipts_reconcile_legacy_roots() {
+        let tmp = tempdir().unwrap();
+        let sessions = tmp.path().join("host").join("sessions");
+        let private = sessions.join(".records");
+        let older = tmp.path().join("legacy-engine").join("sessions");
+        let previous = tmp.path().join("engine").join("sessions");
+        let id = "fixture-private";
+        let ordinary = "fixture-normal";
+        let ask = ApprovalReceipt::asked("older-event", "fixture");
+        for root in [&older, &previous] {
+            let store = ApprovalReceiptStore::new(root.clone());
+            store.append(id, &ask).unwrap();
+            store
+                .append(
+                    ordinary,
+                    &ApprovalReceipt::asked("standalone-event", "fixture"),
+                )
+                .unwrap();
+        }
+        let unrelated = previous.join(id).join("standalone-note.txt");
+        fs::write(&unrelated, "Keep this ordinary fixture.").unwrap();
+        let host = SessionManager::new(sessions.clone())
+            .unwrap()
+            .with_record_partition(
+                private.clone(),
+                |id| id == "fixture-private",
+                vec![previous.clone(), older.clone(), sessions],
+            )
+            .unwrap();
+        let mut session = create_saved_session(&[], "fixture", tmp.path(), 0, None);
+        session.metadata.id = id.into();
+        let record = host.save_session(&session).unwrap();
+        let current = ApprovalReceipt::asked("current-event", "fixture");
+        ApprovalReceiptStore::new(private.clone())
+            .append(id, &current)
+            .unwrap();
+        assert_eq!(
+            host.load_session_snapshot(id).unwrap().approval_receipts,
+            [ask, current]
+        );
+        assert_eq!(host.replay_approvals(id).unwrap().unmatched_asks.len(), 2);
+        assert!(
+            host.load_approval_receipts(ordinary, &[])
+                .unwrap()
+                .is_empty()
+        );
+
+        // The record may already be gone after an interrupted deletion.
+        fs::remove_file(record).unwrap();
+        host.delete_session(id).unwrap();
+        assert!(unrelated.is_file());
+        assert!(!private.join(id).exists());
+        for root in [older, previous] {
+            assert!(!root.join(id).join("approval_receipts.lock").exists());
+            let store = ApprovalReceiptStore::new(root);
+            assert!(store.load(id).unwrap().is_empty());
+            assert_eq!(store.load(ordinary).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn forkguard_host_private_approval_receipts_survive_a_snapshot_restore() {
+        let tmp = tempdir().unwrap();
+        let sessions = tmp.path().join("host");
+        let private = sessions.join(".records");
+        let previous = tmp.path().join("old-engine");
+        let id = "fixture-private";
+        let old = ApprovalReceipt::asked("old-engine-event", "fixture");
+        let current = ApprovalReceipt::asked("current-engine-event", "fixture");
+        let legacy = ApprovalReceiptStore::new(previous.clone());
+        legacy.append(id, &old).unwrap();
+        let host = SessionManager::new(sessions)
+            .unwrap()
+            .with_record_partition(
+                private.clone(),
+                |id| id == "fixture-private",
+                vec![previous],
+            )
+            .unwrap();
+        let mut session = create_saved_session(&[], "fixture", tmp.path(), 0, None);
+        session.metadata.id = id.into();
+        host.save_session(&session).unwrap();
+        host.save_session(&host.load_session_snapshot(id).unwrap())
+            .unwrap();
+        legacy.remove_legacy(id).unwrap();
+        ApprovalReceiptStore::new(private)
+            .append(id, &current)
+            .unwrap();
+        let restored = host.load_session_snapshot(id).unwrap();
+        assert_eq!(restored.approval_receipts, [old, current]);
+        host.save_session(&restored).unwrap();
+        assert_eq!(
+            host.load_session_snapshot(id).unwrap().approval_receipts,
+            restored.approval_receipts,
+        );
     }
 
     /// #4681: reopening a session must not surface `<turn_meta>` machine
