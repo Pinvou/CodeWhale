@@ -1011,6 +1011,13 @@ pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) 
 // Canonical membership IS officialness: `provider_base_url_is_official`'s
 // DeepSeek arm consumes these same lists, so a URL that is canonical for the
 // wire is also inside the model-namespace and credential family.
+pub(crate) use codewhale_config::{
+    deepseek_base_url_is_canonical, deepseek_base_url_is_canonical_beta,
+    deepseek_base_url_is_canonical_non_beta,
+};
+// Production code reaches the sets through the predicates above; only the
+// list-level invariant tests read the raw slices.
+#[cfg(test)]
 pub(crate) use codewhale_config::{DEEPSEEK_CANONICAL_BETA_URLS, DEEPSEEK_CANONICAL_NON_BETA_URLS};
 
 /// Whether the URL sits on an official DeepSeek host: the scheme-and-host
