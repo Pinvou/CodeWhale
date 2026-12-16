@@ -5677,6 +5677,7 @@ fn readonly_operand_gate_judges_glob_expansions_by_resolved_location() {
         .expect_err("a dangling glob match cannot be proven inside")
         .to_string();
     assert!(error.contains("operand.unresolved"), "{error}");
+    std::fs::remove_file(sub.join("dangl")).expect("remove dangling symlink");
     // Expansions that stay inside, and globs that match nothing, are admitted.
     for command in [
         "cat clean/*",
