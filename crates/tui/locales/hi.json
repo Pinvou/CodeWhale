@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(डिफ़ॉल्ट)",
   "ConfigDefaultReasoning": "(कॉन्फ़िग/डिफ़ॉल्ट)",
   "ConfigUnavailable": "(अनुपलब्ध)",
+  "ConfiguredImageSearchUnavailable": "जब खोज कॉन्फ़िगर किए गए प्रदाता तक सीमित हो, तो चित्र खोज उपलब्ध नहीं होती।",
   "ConfigLabelProvider": "सक्रिय प्रोवाइडर",
   "ConfigLabelBaseUrlDeepseek": "प्रोवाइडर API URL (DeepSeek रूट)",
   "ConfigLabelProviderUrl": "प्रोवाइडर API URL",

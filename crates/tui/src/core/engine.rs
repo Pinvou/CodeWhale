@@ -305,6 +305,11 @@ pub struct EngineHostOptions {
     /// These names belong to the embedding host. Local plugins and replacement
     /// overrides cannot claim them, even on a restricted turn without the tool.
     pub reserved_native_tool_names: Vec<String>,
+    /// Host-denied MCP catalog and execution access, including when a different
+    /// engine launcher also installs primary request or authoritative routing.
+    pub mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
+    /// Restrict explicit searches to the configured backend for this engine.
+    pub search_configured_only: bool,
     /// Optional request-only reference for the latest non-tool input, including
     /// host-initiated turns. It does not change the pinned prefix or history.
     pub primary_request_input_context: Option<PrimaryRequestInputContext>,
@@ -1280,6 +1285,7 @@ pub struct Engine {
     /// transient `ToolContext` (#4475).
     file_read_tracker: SharedFileReadTracker,
     mcp_pool: Option<Arc<AsyncMutex<McpPool>>>,
+    mcp_authentication_lifetime: Option<tokio_util::sync::DropGuard>,
     mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
     /// Last connection diagnosis for each configured MCP server.
     ///
@@ -2582,6 +2588,7 @@ impl Engine {
         // `run_turn` restarts it per turn; this initial value only matters
         // for hosts that inspect the engine before the first turn.
         let turn_wall_clock_budget = config.turn_wall_clock;
+        let mcp_tool_policy = config.host.mcp_tool_policy.clone();
         let engine = Engine {
             config,
             active_turn_tool_security,
@@ -2601,7 +2608,8 @@ impl Engine {
             shell_manager,
             file_read_tracker,
             mcp_pool: None,
-            mcp_tool_policy: None,
+            mcp_authentication_lifetime: None,
+            mcp_tool_policy,
             mcp_connection_errors: HashMap::new(),
             mcp_boot_in_flight: false,
             mcp_boot_rx: None,
@@ -3186,7 +3194,10 @@ impl Engine {
         // Runtime-added MCP servers are conversation capabilities even when
         // both conversations use the same workspace. Configured servers can
         // reconnect lazily after the new session is installed.
+        self.invalidate_mcp_boot_for_workspace_change();
         self.mcp_pool = None;
+        self.mcp_connection_errors.clear();
+        self.session.live_native_wire_names.clear();
         self.session.id = next_session_id;
         Some(previous_session_id)
     }
@@ -4358,6 +4369,7 @@ impl Engine {
     }
 
     async fn shutdown_mcp_pool(&mut self) {
+        self.mcp_authentication_lifetime.take();
         // Boot owns the same pool in a background task. Drain it before the
         // shutdown pass so a late handshake cannot insert a live transport
         // after shutdown_all (or outlive the engine's op-channel closure).
@@ -5680,11 +5692,19 @@ impl Engine {
                 todo_list,
                 plan_state,
             )
-            .with_dynamic_tools(if self.active_turn_tool_security.is_some() {
-                &[]
-            } else {
-                dynamic_tools
-            });
+            .with_dynamic_tools_matching(
+                if self.active_turn_tool_security.is_some() {
+                    &[]
+                } else {
+                    dynamic_tools
+                },
+                |name| {
+                    !tool_catalog::tool_matches_any_rule(
+                        &self.config.host.reserved_native_tool_names,
+                        name,
+                    )
+                },
+            );
 
         let subagents_available = self.active_turn_tool_security.is_none()
             && self.config.subagents_enabled
@@ -7717,6 +7737,8 @@ impl Engine {
         ctx.search_provider = self.config.search_provider;
         ctx.search_api_key = self.config.search_api_key.clone();
         ctx.search_base_url = self.config.search_base_url.clone();
+        ctx.search_configured_only = self.config.host.search_configured_only;
+        ctx.locale = crate::localization::resolve_locale(&self.config.locale_tag);
         ctx.tool_result_read_policy = self.config.host.tool_result_read_policy;
         ctx.host_path_policy = self.config.host.host_path_policy.clone();
         ctx.model_history_projection = self.config.host.model_history_projection.clone();
@@ -7883,6 +7905,7 @@ impl Engine {
             self.config.mcp_oauth_callback_port,
             self.config.mcp_oauth_callback_url.clone(),
         );
+        self.mcp_authentication_lifetime = Some(pool.authentication_lifetime_guard());
         let pool = Arc::new(AsyncMutex::new(pool));
         self.mcp_pool = Some(Arc::clone(&pool));
         Ok(pool)
@@ -7951,11 +7974,16 @@ impl Engine {
     }
 
     fn passive_mcp_runtime_snapshot(&self) -> Option<crate::mcp::McpManagerSnapshot> {
-        if self.control_plane_restricted {
+        if self.control_plane_restricted || self.mcp_boot_in_flight {
             return None;
         }
         let pool = self.mcp_pool.as_ref()?.try_lock().ok()?;
-        Some(pool.passive_runtime_snapshot(&self.session.mcp_config_path))
+        Some(
+            pool.passive_runtime_snapshot(
+                &self.session.mcp_config_path,
+                &self.mcp_connection_errors,
+            ),
+        )
     }
 
     /// Enabled servers that have delivered no searchable tools yet and carry
@@ -7975,7 +8003,8 @@ impl Engine {
         pool.enabled_server_names()
             .into_iter()
             .filter(|name| {
-                !searchable.contains(name.as_str())
+                !pool.host_denies_model_access(name)
+                    && !searchable.contains(name.as_str())
                     && !diagnosed.contains(name)
                     && !errors.contains_key(name)
             })
@@ -8024,6 +8053,7 @@ impl Engine {
     /// same-named server recovering later must not announce a briefing the
     /// new history never saw.
     fn invalidate_mcp_boot_for_workspace_change(&mut self) {
+        self.mcp_authentication_lifetime.take();
         self.mcp_boot_generation = None;
         self.mcp_boot_pool = None;
         self.mcp_boot_in_flight = false;
@@ -8051,8 +8081,15 @@ impl Engine {
     /// append-only history growth, so the KV-cache prefix only extends. Every
     /// boot-finish seam that calls this runs while the engine is idle, so the
     /// briefing is never appended mid-tool-loop.
-    fn record_mcp_boot_briefing(&mut self, generation: u64) -> bool {
+    fn record_mcp_boot_briefing(
+        &mut self,
+        generation: u64,
+        mut failures: Vec<(String, String)>,
+    ) -> bool {
         if self.api_config.runtime_chat_isolated || self.mcp_connection_errors.is_empty() {
+            return false;
+        }
+        if failures.is_empty() {
             return false;
         }
         if self.mcp_boot_briefing_generation == Some(generation) {
@@ -8060,13 +8097,14 @@ impl Engine {
             // still covers every current failure; a stale subset (restored
             // from history mid-boot, or narrowed by later recoveries) must
             // be re-announced so the delta is not silently unbriefed.
-            if self.briefing_covers_current_failures(&self.mcp_boot_briefing_servers) {
+            if failures
+                .iter()
+                .all(|(name, _)| self.mcp_boot_briefing_servers.contains(name))
+            {
                 return false;
             }
         }
         self.mcp_boot_briefing_generation = Some(generation);
-        let mut failures: Vec<(String, String)> =
-            self.mcp_connection_errors.clone().into_iter().collect();
         failures.sort_by(|left, right| left.0.cmp(&right.0));
         self.mcp_boot_briefing_servers = failures.iter().map(|(name, _)| name.clone()).collect();
         self.session
@@ -8077,7 +8115,9 @@ impl Engine {
     }
 
     async fn maybe_inject_mcp_boot_briefing(&mut self, generation: u64) {
-        if self.record_mcp_boot_briefing(generation) {
+        if let Some(failures) = self.model_mcp_boot_failures()
+            && self.record_mcp_boot_briefing(generation, failures)
+        {
             self.emit_session_updated().await;
         }
     }
@@ -8182,9 +8222,25 @@ impl Engine {
     /// adjusted for servers the history reports as recovered), so the
     /// conversation needs no new briefing for them.
     fn briefing_covers_current_failures(&self, briefed: &[String]) -> bool {
+        self.model_mcp_boot_failures()
+            .is_some_and(|failures| failures.iter().all(|(name, _)| briefed.contains(name)))
+    }
+
+    fn model_mcp_boot_failures(&self) -> Option<Vec<(String, String)>> {
+        let pool = if self.mcp_tool_policy.is_some() {
+            Some(self.mcp_pool.as_ref()?.try_lock().ok()?)
+        } else {
+            None
+        };
+        Some(self.model_mcp_boot_failures_for_pool(pool.as_deref()))
+    }
+
+    fn model_mcp_boot_failures_for_pool(&self, pool: Option<&McpPool>) -> Vec<(String, String)> {
         self.mcp_connection_errors
-            .keys()
-            .all(|name| briefed.contains(name))
+            .iter()
+            .filter(|(name, _)| pool.is_none_or(|pool| !pool.host_denies_model_access(name)))
+            .map(|(name, error)| (name.clone(), error.clone()))
+            .collect()
     }
 
     async fn emit_mcp_session_boot(&self, generation: u64, finished: bool) {
@@ -8273,7 +8329,11 @@ impl Engine {
         let recorded = if finished {
             self.finish_mcp_boot_generation(generation);
             self.declare_prefix_change_if_unset("mcp-session-boot");
-            current && self.record_mcp_boot_briefing(generation)
+            current
+                && self.record_mcp_boot_briefing(
+                    generation,
+                    self.model_mcp_boot_failures_for_pool(pool.as_deref()),
+                )
         } else {
             false
         };
@@ -8989,11 +9049,7 @@ fn configure_plugin_tools(
         .collect();
 
     let plugin_dir = plugin_tools_dir(tools_config);
-    let reserved = |name: &str| {
-        reserved_names
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name))
-    };
+    let reserved = |name: &str| tool_catalog::tool_matches_any_rule(reserved_names, name);
     tool_registry.load_plugins_matching(&plugin_dir, |name| !reserved(name));
 
     if let Some(tools_config) = tools_config
@@ -9436,26 +9492,18 @@ fn apply_patch_permission_paths(input: &Value) -> Vec<String> {
 
 /// Spawn the engine in a background task
 pub fn spawn_engine(config: EngineConfig, api_config: &Config) -> EngineHandle {
-    spawn_engine_with_policy(config, api_config, None)
+    let (engine, handle) = Engine::new(config, api_config);
+    spawn_engine_loop(engine, handle)
 }
 
 /// Spawn an embedded engine with host-enforced denials for its MCP tools.
 pub fn spawn_engine_with_mcp_tool_policy(
-    config: EngineConfig,
+    mut config: EngineConfig,
     api_config: &Config,
     policy: crate::mcp::McpToolPolicy,
 ) -> EngineHandle {
-    spawn_engine_with_policy(config, api_config, Some(policy))
-}
-
-fn spawn_engine_with_policy(
-    config: EngineConfig,
-    api_config: &Config,
-    mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
-) -> EngineHandle {
-    let (mut engine, handle) = Engine::new(config, api_config);
-    engine.mcp_tool_policy = mcp_tool_policy;
-    spawn_engine_loop(engine, handle)
+    config.host.mcp_tool_policy = Some(policy);
+    spawn_engine(config, api_config)
 }
 
 /// Spawn an ordinary engine with a host contribution evaluated for each

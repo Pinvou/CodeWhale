@@ -102,6 +102,24 @@ MCP tools are dynamic. Successfully connected servers register names such as
 must not be presented as available. MCP and plugin tools are deferred unless a
 user explicitly names them in `[tools].always_load`.
 
+Hosts can enroll a native tool in live availability checks by returning
+`Some` from `ToolSpec::runtime_availability` at registration. Enrolled tools
+must report their availability on each check. If unavailable, they are
+omitted from requests and rejected at dispatch, while existing search
+activations are retained for recovery. `has_active_host_tool` reports whether
+the genuine host instance was active in the model request that produced the
+tool call. `reserved_native_tool_names` protects the configured names and
+their aliases against replacement while honoring explicit tool disables.
+
+An engine can set `mcp_tool_policy` and `search_configured_only` through
+`EngineHostOptions` alongside its existing request context and route settings.
+MCP host readiness can still connect to a provider denied to the model.
+Model connections, boot briefings, and snapshot catalogs respect the policy.
+The passive engine snapshot returns no value before readiness, during a pool
+operation, or in a restricted context. Standalone CLI login and standalone
+workflow pools use their own configuration. Configured-only search disallows
+image search because the image backend is separate from the selected provider.
+
 ### Conversation toolbox cache
 
 A successful search activation is remembered by name for the current

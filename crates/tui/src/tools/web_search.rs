@@ -1934,11 +1934,11 @@ fn baidu_error_message(parsed: &Value) -> Option<String> {
     Some(format!("Baidu search API error (code {code}: {message})"))
 }
 
-fn search_request_revoked() -> ToolError {
+pub(super) fn search_request_revoked() -> ToolError {
     ToolError::cancelled("Host web search admission was withdrawn")
 }
 
-fn check_search_request_admission(context: &ToolContext) -> Result<(), ToolError> {
+pub(super) fn check_search_request_admission(context: &ToolContext) -> Result<(), ToolError> {
     if context
         .model_request_admission
         .as_ref()
@@ -1949,7 +1949,7 @@ fn check_search_request_admission(context: &ToolContext) -> Result<(), ToolError
     Ok(())
 }
 
-fn search_http_client(
+pub(super) fn search_http_client(
     mut builder: reqwest::ClientBuilder,
     context: &ToolContext,
 ) -> Result<reqwest::Client, ToolError> {
@@ -1976,13 +1976,16 @@ fn search_http_client(
     })
 }
 
-enum SearchRequestError {
+pub(super) enum SearchRequestError {
     Revoked,
     Transport(reqwest::Error),
 }
 
 impl SearchRequestError {
-    fn into_tool_error(self, describe: impl FnOnce(reqwest::Error) -> String) -> ToolError {
+    pub(super) fn into_tool_error(
+        self,
+        describe: impl FnOnce(reqwest::Error) -> String,
+    ) -> ToolError {
         match self {
             Self::Revoked => search_request_revoked(),
             Self::Transport(error) => ToolError::execution_failed(describe(error)),
@@ -1990,7 +1993,7 @@ impl SearchRequestError {
     }
 }
 
-async fn send_search_request(
+pub(super) async fn send_search_request(
     request: reqwest::RequestBuilder,
     context: &ToolContext,
 ) -> Result<reqwest::Response, SearchRequestError> {

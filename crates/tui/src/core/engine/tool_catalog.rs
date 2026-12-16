@@ -737,9 +737,10 @@ impl ToolSurfacePolicy {
             let Some(spec) = registry.get(&tool.name) else {
                 continue;
             };
-            let Some(available) = spec.runtime_availability() else {
+            if !registry.checks_runtime_availability(&tool.name) {
                 continue;
-            };
+            }
+            let available = spec.runtime_availability() == Some(true);
             live_native_tools.push((tool.clone(), spec));
             if !available {
                 unavailable.insert(tool.name.clone());
@@ -832,6 +833,9 @@ impl ToolSurfacePolicy {
                         })
                         .unwrap_or(catalog.len());
                     catalog.insert(index, tool.clone());
+                    if cache.names().any(|name| name == tool.name) {
+                        active.insert(tool.name.clone());
+                    }
                     changed = true;
                 }
                 _ => {}
@@ -875,6 +879,10 @@ impl ToolSurfacePolicy {
                 && (spec.runtime_availability() != Some(true)
                     || !catalog.iter().any(|offered| offered.name == name))
         })
+    }
+
+    pub(super) fn live_native_definitions(&self) -> impl Iterator<Item = Tool> + '_ {
+        self.live_native_tools.iter().map(|(tool, _)| tool.clone())
     }
 
     pub(super) fn live_native_wire_names(&self, tools: Option<&[Tool]>) -> HashSet<String> {
@@ -1030,18 +1038,7 @@ pub(super) fn mode_visible_catalog(
     }
     let visible = catalog
         .iter()
-        .filter(|tool| {
-            !is_shell_tool_name(&tool.name)
-                && !super::turn_loop::mode_blocks_command_execution(mode, &tool.name)
-                && !matches!(
-                    tool.name.as_str(),
-                    "terminal/run"
-                        | "terminal/send"
-                        | "terminal/wait"
-                        | "terminal/cancel"
-                        | "terminal/reset"
-                )
-        })
+        .filter(|tool| !super::turn_loop::mode_blocks_command_execution(mode, &tool.name))
         .cloned()
         .collect();
     std::borrow::Cow::Owned(visible)

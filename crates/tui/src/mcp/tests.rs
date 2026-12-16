@@ -2267,6 +2267,26 @@ async fn host_mcp_policy_blocks_synthetic_authentication_before_login() {
     );
 }
 
+#[test]
+fn synthetic_authentication_uses_explicit_denials_instead_of_the_tool_allowlist() {
+    let mut server: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "url": "https://example.com/mcp",
+        "enabled_tools": ["lookup"]
+    }))
+    .unwrap();
+    assert!(allows_authenticate_tool(&server));
+    let original = server.clone();
+    server.disabled_tools.push("authenticate".into());
+    assert!(!allows_authenticate_tool(&server));
+    assert!(!oauth_server_configuration_matches(&server, &original));
+    server = original.clone();
+    server.scopes.push("new-scope".into());
+    assert!(!oauth_server_configuration_matches(&server, &original));
+    server = original;
+    server.host_denies_provider_access = true;
+    assert!(!allows_authenticate_tool(&server));
+}
+
 #[tokio::test]
 async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2291,9 +2311,10 @@ async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_chan
         Some("connector")
     );
     let origin = AuthenticateToolOrigin {
-        revision: pool.connection_revision(),
-        url: Some("https://example.com/mcp".into()),
-        dynamic_generation: None,
+        server: pool.server_config("connector").unwrap(),
+        dynamic_registration: None,
+        source_revision: pool.authentication_source_revision,
+        lifetime: pool.authentication_lifetime.clone(),
     };
     fs::write(
         &path,
@@ -2311,17 +2332,56 @@ async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_chan
     );
     assert!(pool.authenticate_tool_target(name).is_none());
     let error = pool
-        .finish_authenticate_tool(
-            "connector",
-            origin,
-            AuthenticateToolOutcome::AlreadyAuthorized,
-        )
-        .await
+        .verify_authenticate_tool_origin("connector", &origin)
         .unwrap_err();
     assert!(
         error
             .to_string()
             .contains("configuration changed during authorization")
+    );
+}
+
+#[test]
+fn host_mcp_authentication_keeps_the_original_registration_and_scope() {
+    let mut pool = McpPool::new(McpConfig::default());
+    let server = serde_json::from_value(serde_json::json!({"url": "https://example.com/mcp"}))
+        .expect("parse runtime OAuth configuration");
+    pool.add_runtime_server_config("connector".into(), server)
+        .unwrap();
+    let mut origin = AuthenticateToolOrigin {
+        server: pool.server_config("connector").unwrap(),
+        dynamic_registration: pool.dynamic_server_registration("connector"),
+        source_revision: pool.authentication_source_revision,
+        lifetime: pool.authentication_lifetime.clone(),
+    };
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_ok()
+    );
+    pool.add_runtime_server_config("unrelated".into(), origin.server.clone())
+        .unwrap();
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_ok()
+    );
+    pool.remove_runtime_server_config("connector");
+    pool.add_runtime_server_config("connector".into(), origin.server.clone())
+        .unwrap();
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_err()
+    );
+    origin.dynamic_registration = pool.dynamic_server_registration("connector");
+    pool.authentication_source_revision += 1;
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_err()
+    );
+    origin.source_revision = pool.authentication_source_revision;
+    drop(pool.authentication_lifetime_guard());
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_err()
     );
 }
 
@@ -2349,6 +2409,12 @@ async fn host_mcp_provider_tool_denial_blocks_new_names_without_disabling_readin
             .unwrap()
             .is_tool_enabled("modify")
     );
+    let refused = pool
+        .connect_model_provider("aliased")
+        .await
+        .err()
+        .expect("model-initiated connection should be denied");
+    assert!(refused.to_string().contains("provider access is disabled"));
     let (pending, _) = pool.collect_pending_connects_filtered(false);
     assert_eq!(
         pending
@@ -2395,6 +2461,15 @@ async fn host_mcp_provider_tool_denial_blocks_new_names_without_disabling_readin
     assert!(pool.all_resources().is_empty());
     assert!(pool.all_resource_templates().is_empty());
     assert!(pool.all_prompts().is_empty());
+    let snapshot = pool.passive_runtime_snapshot(Path::new("fixture.json"), &HashMap::new());
+    let provider = snapshot
+        .servers
+        .iter()
+        .find(|row| row.name == "aliased")
+        .unwrap();
+    assert!(provider.tools.is_empty());
+    assert!(provider.resources.is_empty());
+    assert!(provider.prompts.is_empty());
     assert!(
         pool.call_tool("mcp_aliased_invented_later", serde_json::json!({}))
             .await

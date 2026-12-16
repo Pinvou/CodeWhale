@@ -7408,23 +7408,61 @@ fn forkguard_reserved_host_native_names_reject_replacements() {
         "# name: ordinary_tool\n# description: ordinary tool\n",
     )
     .expect("plugin fixture");
+    fs::write(
+        tmp.path().join("read.sh"),
+        "# name: read_file\n# description: file tool\n",
+    )
+    .expect("plugin fixture");
     let config = crate::config::ToolsConfig {
         plugin_dir: Some(tmp.path().to_string_lossy().into_owned()),
-        overrides: Some(HashMap::from([(
-            "host_tool".to_owned(),
-            crate::config::ToolOverride::Command {
-                command: "unused-fixture".to_owned(),
-                args: None,
-            },
-        )])),
+        overrides: Some(HashMap::from([
+            (
+                "host_tool".to_owned(),
+                crate::config::ToolOverride::Command {
+                    command: "unused-fixture".to_owned(),
+                    args: None,
+                },
+            ),
+            (
+                "script_fixture".to_owned(),
+                crate::config::ToolOverride::Script {
+                    path: "reserved.sh".to_owned(),
+                    args: None,
+                },
+            ),
+        ])),
         ..Default::default()
     };
     let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(tmp.path()));
-    let plugin_names =
-        configure_plugin_tools(&mut registry, Some(&config), &["host_tool".to_owned()]);
-    assert!(!registry.contains("host_tool"));
+    let native = crate::tools::plugin::tool_from_override(
+        "host_tool",
+        &crate::config::ToolOverride::Command {
+            command: "native-fixture".to_owned(),
+            args: None,
+        },
+        tmp.path(),
+    )
+    .expect("native fixture");
+    registry.register(native.clone());
+    let reserved = ["host_tool".to_owned(), "read".to_owned()];
+    let plugin_names = configure_plugin_tools(&mut registry, Some(&config), &reserved);
+    assert!(Arc::ptr_eq(
+        &registry.get("host_tool").expect("native tool"),
+        &native
+    ));
     assert!(!registry.contains("HOST_TOOL"));
+    assert!(!registry.contains("read_file"));
     assert!(plugin_names.contains("ordinary_tool"));
+
+    let disabled = crate::config::ToolsConfig {
+        overrides: Some(HashMap::from([(
+            "host_tool".to_owned(),
+            crate::config::ToolOverride::Disabled,
+        )])),
+        ..config
+    };
+    configure_plugin_tools(&mut registry, Some(&disabled), &reserved);
+    assert!(!registry.contains("host_tool"));
 }
 
 fn make_plan(
@@ -7913,6 +7951,93 @@ fn test_tool_surface(
         engine.config.max_tool_calls,
         engine.session.approval_mode,
     )
+}
+
+#[tokio::test]
+async fn forkguard_live_native_tool_restores_its_deferred_activation() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolSpec};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    struct LiveTool(Arc<AtomicU8>);
+
+    #[async_trait::async_trait]
+    impl ToolSpec for LiveTool {
+        fn name(&self) -> &str {
+            "deferred_native_fixture"
+        }
+
+        fn description(&self) -> &str {
+            "Read a host fixture"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+
+        fn runtime_availability(&self) -> Option<bool> {
+            match self.0.load(Ordering::Relaxed) {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            }
+        }
+
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("fixture"))
+        }
+    }
+
+    let (engine, _) = Engine::new(EngineConfig::default(), &Config::default());
+    let state = Arc::new(AtomicU8::new(2));
+    let tool = Arc::new(LiveTool(Arc::clone(&state)));
+    let name = tool.name().to_owned();
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(PathBuf::from(".")));
+    registry.register(tool);
+    let mut definition = registry
+        .to_api_tools()
+        .into_iter()
+        .next()
+        .expect("fixture tool");
+    definition.defer_loading = Some(true);
+    let mut cache = crate::core::session::ToolActivationCache::default();
+    cache.activate(
+        std::slice::from_ref(&definition),
+        std::slice::from_ref(&name),
+    );
+
+    // An opted-in host tool returning no state is unavailable even at turn start.
+    state.store(0, Ordering::Relaxed);
+    let mut surface = test_tool_surface(&engine, registry, Some(vec![definition]), AppMode::Agent);
+    let mut catalog = std::mem::take(&mut surface.catalog);
+    let mut active = std::mem::take(&mut surface.active_names);
+    let mut fallback = surface.initial_live_fallback.take();
+    cache.set_live_native_definitions(surface.live_native_definitions());
+    assert!(!catalog.iter().any(|tool| tool.name == name));
+    assert!(
+        surface
+            .registry
+            .execute_full(&name, json!({}))
+            .await
+            .is_err()
+    );
+    assert!(cache.revalidate(&catalog).dropped_names().next().is_none());
+
+    for (next, visible) in [(2, true), (1, false), (2, true)] {
+        state.store(next, Ordering::Relaxed);
+        assert!(surface.refresh_native_tools(
+            &mut catalog,
+            &mut active,
+            &cache,
+            AppMode::Agent,
+            &mut fallback
+        ));
+        assert_eq!(catalog.iter().any(|tool| tool.name == name), visible);
+        assert_eq!(active.contains(&name), visible);
+    }
 }
 
 #[tokio::test]
@@ -32949,6 +33074,19 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
         ..Default::default()
     };
     let (mut engine, _handle) = Engine::new(engine_config, &Config::default());
+    let policy = crate::mcp::McpToolPolicy::new(|_, _| Vec::new())
+        .with_provider_tool_denial(|name, _| name == "host-only");
+    let config = serde_json::from_value(serde_json::json!({"servers": {
+        "auth-broken": {"command": "fixture"},
+        "host-only": {"command": "fixture"}
+    }}))
+    .unwrap();
+    let pool = McpPool::new(config).with_tool_policy(policy.clone());
+    let revision = pool.connection_revision();
+    let pool = Arc::new(AsyncMutex::new(pool));
+    engine.mcp_tool_policy = Some(policy);
+    engine.mcp_boot_pool = Some((Arc::downgrade(&pool), revision));
+    engine.mcp_pool = Some(pool);
     engine.mcp_event_generation = 5;
     engine.mcp_boot_generation = Some(5);
     engine.mcp_boot_in_flight = true;
@@ -32956,10 +33094,10 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
     tx.send(McpBootUpdate::Finished {
         generation: 5,
         authority_errors: Arc::new(HashMap::new()),
-        connection_errors: HashMap::from([(
-            "auth-broken".to_string(),
-            "401 unauthorized".to_string(),
-        )]),
+        connection_errors: HashMap::from([
+            ("auth-broken".to_string(), "401 unauthorized".to_string()),
+            ("host-only".to_string(), "hidden failure".to_string()),
+        ]),
     })
     .expect("queue the boot finish");
     engine.mcp_boot_rx = Some(rx);
@@ -32982,6 +33120,7 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
         panic!("briefing opens with a text block");
     };
     assert!(text.contains("auth-broken: 401 unauthorized"));
+    assert!(!text.contains("host-only"));
     assert_eq!(engine.mcp_boot_briefing_generation, Some(5));
 }
 
@@ -32989,7 +33128,11 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
 async fn forkguard_passive_mcp_catalog_does_not_boot_or_wait_for_the_pool() {
     let workspace = tempdir().expect("workspace");
     let config_path = workspace.path().join("mcp.json");
-    std::fs::write(&config_path, r#"{"servers":{}}"#).unwrap();
+    std::fs::write(
+        &config_path,
+        r#"{"servers":{"fixture":{"command":"fixture"}}}"#,
+    )
+    .unwrap();
     let (mut engine, _handle) = Engine::new(
         EngineConfig {
             workspace: workspace.path().to_owned(),
@@ -33010,6 +33153,17 @@ async fn forkguard_passive_mcp_catalog_does_not_boot_or_wait_for_the_pool() {
     engine.control_plane_restricted = true;
     assert!(engine.passive_mcp_runtime_snapshot().is_none());
     engine.control_plane_restricted = false;
+    engine.mcp_boot_in_flight = true;
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    engine.mcp_boot_in_flight = false;
+    engine
+        .mcp_connection_errors
+        .insert("fixture".to_owned(), "connection timed out".to_owned());
+    let snapshot = engine.passive_mcp_runtime_snapshot().unwrap();
+    assert_eq!(
+        snapshot.servers[0].error.as_deref(),
+        Some("connection timed out")
+    );
     assert!(
         !engine
             .passive_mcp_runtime_snapshot()
@@ -33018,7 +33172,7 @@ async fn forkguard_passive_mcp_catalog_does_not_boot_or_wait_for_the_pool() {
     );
     std::fs::write(
         &config_path,
-        r#"{"servers":{"fixture":{"command":"example"}}}"#,
+        r#"{"servers":{"fixture":{"command":"different fixture"}}}"#,
     )
     .unwrap();
     assert!(
@@ -39858,5 +40012,24 @@ fn forkguard_engine_tool_context_propagates_inference_unrelated() {
     assert!(
         unrelated_ctx.runtime_thread_inference_unrelated,
         "unrelated background engines must propagate runtime_thread_inference_unrelated to ToolContext"
+    );
+}
+
+#[test]
+fn forkguard_host_policies_reach_the_engine_and_turn_tool_context() {
+    let config = EngineConfig {
+        host: EngineHostOptions {
+            mcp_tool_policy: Some(crate::mcp::McpToolPolicy::new(|_, _| Vec::new())),
+            search_configured_only: true,
+            ..EngineHostOptions::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (engine, _handle) = Engine::new(config, &Config::default());
+    assert!(engine.mcp_tool_policy.is_some());
+    assert!(
+        engine
+            .build_tool_context(AppMode::Agent, false)
+            .search_configured_only
     );
 }

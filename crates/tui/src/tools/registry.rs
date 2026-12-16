@@ -6,7 +6,7 @@
 //! - Conversion to API Tool format
 //! - Filtering by capability
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use std::path::{Path, PathBuf};
@@ -37,6 +37,7 @@ const CLASSIC_TRUNCATION_FOOTER: &str =
 /// Registry that holds all available tools.
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn ToolSpec>>,
+    runtime_checked_tools: HashSet<String>,
     context: ToolContext,
     /// Memoised serialised tool catalog. Rebuilt lazily on first
     /// `to_api_tools` call after a mutation; pinned across reads so the
@@ -51,6 +52,7 @@ impl ToolRegistry {
     pub fn new(context: ToolContext) -> Self {
         Self {
             tools: HashMap::new(),
+            runtime_checked_tools: HashSet::new(),
             context,
             api_cache: OnceLock::new(),
         }
@@ -59,6 +61,11 @@ impl ToolRegistry {
     /// Register a tool in the registry.
     pub fn register(&mut self, tool: Arc<dyn ToolSpec>) {
         let name = tool.name().to_string();
+        if tool.runtime_availability().is_some() {
+            self.runtime_checked_tools.insert(name.clone());
+        } else {
+            self.runtime_checked_tools.remove(&name);
+        }
         if self.tools.insert(name.clone(), tool).is_some() {
             tracing::warn!("Overwriting existing tool: {}", name);
         }
@@ -82,6 +89,10 @@ impl ToolRegistry {
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    pub(crate) fn checks_runtime_availability(&self, name: &str) -> bool {
+        self.runtime_checked_tools.contains(name)
     }
 
     /// Get all registered tool names.
@@ -113,7 +124,7 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::not_available(format!("tool '{name}' is not registered")))?;
 
         enforce_tool_authority(name, &input, tool.as_ref(), &self.context)?;
-        ensure_runtime_availability(tool.as_ref())?;
+        ensure_runtime_availability(tool.as_ref(), self.checks_runtime_availability(name))?;
         tool.execute_rich(input, &self.context)
             .await
             .map(crate::image_attach::bound_rich_tool_result)
@@ -131,7 +142,7 @@ impl ToolRegistry {
 
         let ctx = context_override.unwrap_or(&self.context);
         enforce_tool_authority(name, &input, tool.as_ref(), ctx)?;
-        ensure_runtime_availability(tool.as_ref())?;
+        ensure_runtime_availability(tool.as_ref(), self.checks_runtime_availability(name))?;
         let mut rich = crate::image_attach::bound_rich_tool_result(
             tool.execute_rich(input.clone(), ctx).await?,
         );
@@ -455,6 +466,7 @@ impl ToolRegistry {
     /// was present and removed, `false` if no tool with that name existed.
     pub fn remove_tool(&mut self, name: &str) -> bool {
         let existed = self.tools.remove(name).is_some();
+        self.runtime_checked_tools.remove(name);
         if existed {
             self.invalidate_api_cache();
         }
@@ -498,6 +510,12 @@ impl ToolRegistry {
                     // Script and Command overrides create replacement tools.
                     use crate::tools::plugin::tool_from_override;
                     match tool_from_override(tool_name, override_cfg, plugin_dir) {
+                        Some(replacement) if !allowed(replacement.name(), override_cfg) => {
+                            tracing::warn!(
+                                "Tool override '{}' resolves to a reserved tool name",
+                                tool_name
+                            );
+                        }
                         Some(replacement) => {
                             self.register(replacement);
                             tracing::info!("Tool '{}' replaced via config override", tool_name);
@@ -559,8 +577,8 @@ impl ToolRegistry {
     }
 }
 
-fn ensure_runtime_availability(tool: &dyn ToolSpec) -> Result<(), ToolError> {
-    if tool.runtime_availability() == Some(false) {
+fn ensure_runtime_availability(tool: &dyn ToolSpec, enrolled: bool) -> Result<(), ToolError> {
+    if !tool.runtime_availability().unwrap_or(!enrolled) {
         return Err(ToolError::not_available(format!(
             "Tool '{}' is currently unavailable",
             tool.name()
@@ -840,8 +858,16 @@ impl ToolRegistryBuilder {
     }
 
     #[must_use]
-    pub fn with_dynamic_tools(mut self, dynamic_tools: &[DynamicToolSpec]) -> Self {
-        for tool in dynamic_tools {
+    pub fn with_dynamic_tools(self, dynamic_tools: &[DynamicToolSpec]) -> Self {
+        self.with_dynamic_tools_matching(dynamic_tools, |_| true)
+    }
+
+    pub(crate) fn with_dynamic_tools_matching(
+        mut self,
+        dynamic_tools: &[DynamicToolSpec],
+        mut allowed: impl FnMut(&str) -> bool,
+    ) -> Self {
+        for tool in dynamic_tools.iter().filter(|tool| allowed(&tool.name)) {
             self = self.with_tool(Arc::new(super::dynamic::RuntimeDynamicTool::new(
                 tool.clone(),
             )));

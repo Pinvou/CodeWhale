@@ -2623,13 +2623,14 @@ pub(crate) enum AuthenticateToolStart {
 }
 
 pub(crate) struct AuthenticateToolOrigin {
-    revision: u64,
-    url: Option<String>,
-    dynamic_generation: Option<u64>,
+    server: McpServerConfig,
+    dynamic_registration: Option<u64>,
+    source_revision: u64,
+    lifetime: tokio_util::sync::CancellationToken,
 }
 
 /// How the login phase of the synthetic authenticate tool concluded, fed to
-/// [`McpPool::finish_authenticate_tool`].
+/// [`McpPool::reconnect_authenticated_tool`].
 pub(crate) enum AuthenticateToolOutcome {
     AlreadyAuthorized,
     Authenticated {
@@ -2668,9 +2669,29 @@ pub(crate) async fn authenticate_tool_via_pool(
             }
         }
     };
-    pool.lock()
-        .await
-        .finish_authenticate_tool(server_name, origin, outcome)
+    let mut pool = if let AuthenticateToolOutcome::Authenticated { tokens, .. } = &outcome {
+        // Once the browser has returned credentials, let the verified save
+        // finish even if the turn stops waiting for its result.
+        let pool = Arc::clone(pool);
+        let name = server_name.to_owned();
+        let tokens = tokens.clone();
+        tokio::spawn(async move {
+            let mut pool = tokio::select! {
+                biased;
+                () = origin.lifetime.cancelled() => anyhow::bail!("MCP authentication session ended"),
+                guard = pool.lock_owned() => guard,
+            };
+            pool.verify_authenticate_tool_origin(&name, &origin)?;
+            oauth::save_oauth_tokens(&tokens)?;
+            Ok::<_, anyhow::Error>(pool)
+        })
+        .await??
+    } else {
+        let mut pool = Arc::clone(pool).lock_owned().await;
+        pool.verify_authenticate_tool_origin(server_name, &origin)?;
+        pool
+    };
+    pool.reconnect_authenticated_tool(server_name, outcome)
         .await
 }
 
@@ -2679,8 +2700,36 @@ type DeniedMcpProviderTools = dyn Fn(&str, &McpServerConfig) -> bool + Send + Sy
 
 fn allows_authenticate_tool(config: &McpServerConfig) -> bool {
     config.is_enabled()
-        && config.is_tool_enabled(AUTHENTICATE_TOOL_NAME)
+        && !config.host_denies_provider_access
+        && !config
+            .disabled_tools
+            .iter()
+            .any(|tool| tool == AUTHENTICATE_TOOL_NAME)
         && oauth::server_supports_oauth_login(config)
+}
+
+fn oauth_server_configuration_matches(
+    current: &McpServerConfig,
+    original: &McpServerConfig,
+) -> bool {
+    let (Ok(current_config), Ok(original_config)) = (
+        serde_json::to_value(current),
+        serde_json::to_value(original),
+    ) else {
+        return false;
+    };
+    if canonicalize_json_keys(current_config) != canonicalize_json_keys(original_config) {
+        return false;
+    }
+    match (&current.reviewed_plugin, &original.reviewed_plugin) {
+        (None, None) => true,
+        (Some(current), Some(original)) => {
+            current.authority == original.authority
+                && current.approved_remote_endpoint == original.approved_remote_endpoint
+                && current.approved_remote_origin == original.approved_remote_origin
+        }
+        _ => false,
+    }
 }
 
 /// Additional tool denials supplied by an embedding host for one engine.
@@ -2764,6 +2813,8 @@ pub struct McpPool {
     config_hash: u64,
     /// Invalidates background connections captured before a configuration reset.
     connection_revision: u64,
+    authentication_source_revision: u64,
+    authentication_lifetime: tokio_util::sync::CancellationToken,
     /// Monotonic identity for the exact config/plugin catalog generation that
     /// advertised a callable MCP item. Resolution captures this value and the
     /// call boundary rejects any intervening lazy reload or dynamic mutation.
@@ -2773,6 +2824,7 @@ pub struct McpPool {
     /// Dynamically added MCP servers (from tool calls at runtime).
     /// These are not persisted to disk and live for the process lifetime.
     pub(crate) dynamic_servers: Arc<RwLock<HashMap<String, McpServerConfig>>>,
+    dynamic_server_registrations: RwLock<HashMap<String, u64>>,
     /// Servers whose most recent connect attempt failed auth-required (401 /
     /// OAuth not logged in). Each gets a synthetic `mcp_<server>_authenticate`
     /// tool in the model catalog so the model can self-serve the OAuth login
@@ -2848,11 +2900,14 @@ impl McpPool {
             plugin_registry: None,
             config_hash,
             connection_revision: 0,
+            authentication_source_revision: 0,
+            authentication_lifetime: tokio_util::sync::CancellationToken::new(),
             catalog_generation: AtomicU64::new(1),
             connect_backoff: HashMap::new(),
             connects_in_flight: std::collections::HashSet::new(),
             last_mtimes: Vec::new(),
             dynamic_servers: Arc::new(RwLock::new(HashMap::new())),
+            dynamic_server_registrations: RwLock::new(HashMap::new()),
             needs_auth_servers: BTreeSet::new(),
             needs_auth_generation: 0,
         }
@@ -2978,6 +3033,10 @@ impl McpPool {
 
     pub(crate) fn connection_revision(&self) -> u64 {
         self.connection_revision
+    }
+
+    pub(crate) fn authentication_lifetime_guard(&self) -> tokio_util::sync::DropGuard {
+        self.authentication_lifetime.clone().drop_guard()
     }
 
     fn drop_connection(&mut self, server_name: &str, reason: &str) {
@@ -3127,6 +3186,7 @@ impl McpPool {
             .collect();
 
         self.drop_all_connections("config source switch");
+        self.authentication_source_revision = self.authentication_source_revision.wrapping_add(1);
         self.config_hash = hash_mcp_config(&new_config);
         self.config = new_config;
         self.config_sources = new_sources;
@@ -3372,6 +3432,11 @@ impl McpPool {
                     .is_some_and(|suffix| suffix.starts_with('_'))
             })
             .max_by_key(|server| server.len())
+            .filter(|server| {
+                self.server_config(server)
+                    .as_ref()
+                    .is_some_and(allows_authenticate_tool)
+            })
             .cloned()
     }
 
@@ -3756,6 +3821,16 @@ impl McpPool {
             .or_else(|| self.dynamic_servers.read().get(server_name).cloned())
     }
 
+    fn dynamic_server_registration(&self, server_name: &str) -> Option<u64> {
+        if self.config.servers.contains_key(server_name) {
+            return None;
+        }
+        self.dynamic_server_registrations
+            .read()
+            .get(server_name)
+            .copied()
+    }
+
     /// Phase one of the synthetic `mcp_<server>_authenticate` tool: decide
     /// whether a browser login is needed and, if so, start it. Only touches
     /// config, the connection map, and the token store — it returns as soon
@@ -3775,17 +3850,17 @@ impl McpPool {
         if !server.is_enabled() {
             anyhow::bail!("MCP server '{server_name}' is disabled");
         }
-        if !server.is_tool_enabled(AUTHENTICATE_TOOL_NAME) {
-            anyhow::bail!("MCP model authentication tool is disabled");
-        }
         if !oauth::server_supports_oauth_login(&server) {
             anyhow::bail!("MCP server '{server_name}' does not support OAuth login");
         }
+        if !allows_authenticate_tool(&server) {
+            anyhow::bail!("MCP model authentication tool is disabled");
+        }
         let origin = AuthenticateToolOrigin {
-            revision: self.connection_revision(),
-            url: server.url.clone(),
-            dynamic_generation: (!self.config.servers.contains_key(server_name))
-                .then(|| self.current_catalog_generation()),
+            server: server.clone(),
+            dynamic_registration: self.dynamic_server_registration(server_name),
+            source_revision: self.authentication_source_revision,
+            lifetime: self.authentication_lifetime.clone(),
         };
 
         // Already-authorized branch: a login that completed since the catalog
@@ -3816,26 +3891,32 @@ impl McpPool {
     /// it. Errors are never swallowed — a reconnect that still fails
     /// auth-required re-marks the server (via `get_or_connect`) and surfaces
     /// truthfully for the model to relay.
-    pub(crate) async fn finish_authenticate_tool(
+    fn verify_authenticate_tool_origin(
         &mut self,
         server_name: &str,
-        origin: AuthenticateToolOrigin,
+        origin: &AuthenticateToolOrigin,
+    ) -> Result<()> {
+        self.reload_from_config_sources(false)?;
+        if origin.lifetime.is_cancelled()
+            || origin.source_revision != self.authentication_source_revision
+            || origin.dynamic_registration != self.dynamic_server_registration(server_name)
+            || !self.server_config(server_name).is_some_and(|config| {
+                allows_authenticate_tool(&config)
+                    && oauth_server_configuration_matches(&config, &origin.server)
+            })
+        {
+            anyhow::bail!(
+                "MCP authentication configuration changed during authorization; new credentials were not saved"
+            );
+        }
+        Ok(())
+    }
+
+    async fn reconnect_authenticated_tool(
+        &mut self,
+        server_name: &str,
         outcome: AuthenticateToolOutcome,
     ) -> Result<serde_json::Value> {
-        self.reload_if_config_changed().await?;
-        if self.connection_revision() != origin.revision
-            || origin
-                .dynamic_generation
-                .is_some_and(|generation| generation != self.current_catalog_generation())
-            || !self
-                .server_config(server_name)
-                .is_some_and(|config| config.url == origin.url && allows_authenticate_tool(&config))
-        {
-            anyhow::bail!("MCP authentication configuration changed during authorization");
-        }
-        if let AuthenticateToolOutcome::Authenticated { tokens, .. } = &outcome {
-            oauth::save_oauth_tokens(tokens)?;
-        }
         match self.connect_current_config(server_name).await {
             Ok(conn) => {
                 let tools: Vec<String> = conn
@@ -3923,7 +4004,11 @@ impl McpPool {
                 }
             }
         };
-        self.finish_authenticate_tool(server_name, origin, outcome)
+        self.verify_authenticate_tool_origin(server_name, &origin)?;
+        if let AuthenticateToolOutcome::Authenticated { tokens, .. } = &outcome {
+            oauth::save_oauth_tokens(tokens)?;
+        }
+        self.reconnect_authenticated_tool(server_name, outcome)
             .await
     }
 
@@ -4210,7 +4295,10 @@ impl McpPool {
         prompts
     }
 
-    async fn connect_model_provider(&mut self, server: &str) -> Result<&mut McpConnection> {
+    pub(crate) async fn connect_model_provider(
+        &mut self,
+        server: &str,
+    ) -> Result<&mut McpConnection> {
         if !self
             .tool_policy
             .as_ref()
@@ -4321,6 +4409,7 @@ impl McpPool {
                 .iter()
                 .filter_map(|(name, config)| {
                     (config.is_enabled()
+                        && !config.host_denies_provider_access
                         && rest
                             .strip_prefix(name)
                             .is_some_and(|suffix| suffix.starts_with('_')))
@@ -4328,6 +4417,7 @@ impl McpPool {
                 })
                 .chain(dynamic.iter().filter_map(|(name, config)| {
                     (config.is_enabled()
+                        && !config.host_denies_provider_access
                         && rest
                             .strip_prefix(name)
                             .is_some_and(|suffix| suffix.starts_with('_')))
@@ -4340,7 +4430,7 @@ impl McpPool {
         for server in candidates {
             // Connecting and catalog discovery are the only lazy side effects.
             // A guessed method is never sent to the transport.
-            let _ = self.get_or_connect(&server).await?;
+            let _ = self.connect_model_provider(&server).await?;
         }
         let (server_name, tool_name) = self.parse_prefixed_name(prefixed_name)?;
         self.capture_tool_route(server_name, tool_name)
@@ -4386,7 +4476,7 @@ impl McpPool {
             .collect();
         let dynamic = self.dynamic_servers.read();
         for (server, config) in self.config.servers.iter().chain(dynamic.iter()) {
-            if config.is_enabled() && oauth::server_supports_oauth_login(config) {
+            if allows_authenticate_tool(config) {
                 names.insert(Self::mcp_model_tool_name(server, AUTHENTICATE_TOOL_NAME));
             }
         }
@@ -4667,7 +4757,7 @@ impl McpPool {
         let tool_name = route.tool_name.clone();
         // Copy the global timeouts to avoid borrow conflict
         let global_timeouts = self.config.timeouts;
-        let conn = self.get_or_connect(&server_name).await?;
+        let conn = self.connect_model_provider(&server_name).await?;
         if conn.catalog_generation != route.catalog_generation {
             anyhow::bail!("MCP catalog changed after tool resolution; retry the call");
         }
@@ -4701,7 +4791,7 @@ impl McpPool {
                 self.drop_connection(&server_name, "stale session retry");
                 // No `?` here: a reconnect that fails auth-required must
                 // still reach the classification below.
-                match self.get_or_connect(&server_name).await {
+                match self.connect_model_provider(&server_name).await {
                     Ok(conn) => {
                         if conn.catalog_generation != route.catalog_generation
                             || conn
@@ -4782,8 +4872,11 @@ impl McpPool {
                 name
             ));
         }
+        let registration = self.catalog_generation.fetch_add(1, Ordering::SeqCst);
+        self.dynamic_server_registrations
+            .write()
+            .insert(name.clone(), registration);
         dynamic.insert(name, config);
-        self.catalog_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -4793,6 +4886,7 @@ impl McpPool {
     pub fn remove_runtime_server_config(&mut self, name: &str) {
         self.drop_connection(name, "runtime server start rolled back");
         if self.dynamic_servers.write().remove(name).is_some() {
+            self.dynamic_server_registrations.write().remove(name);
             self.catalog_generation.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -4831,6 +4925,19 @@ impl McpPool {
             }
         }
         names
+    }
+
+    pub(crate) fn host_denies_model_access(&self, name: &str) -> bool {
+        self.config
+            .servers
+            .get(name)
+            .map(|config| config.host_denies_provider_access)
+            .unwrap_or_else(|| {
+                self.dynamic_servers
+                    .read()
+                    .get(name)
+                    .is_some_and(|config| config.host_denies_provider_access)
+            })
     }
 
     /// Whether every configured MCP source still has the mtime this pool last
@@ -5780,13 +5887,17 @@ impl McpPool {
         )
     }
 
-    pub(crate) fn passive_runtime_snapshot(&self, path: &Path) -> McpManagerSnapshot {
+    pub(crate) fn passive_runtime_snapshot(
+        &self,
+        path: &Path,
+        errors: &HashMap<String, String>,
+    ) -> McpManagerSnapshot {
         snapshot_from_config(
             path,
             path.exists(),
             !self.config_sources_unchanged(),
             &self.config,
-            Some((self, &HashMap::new())),
+            Some((self, errors)),
             false,
         )
     }
@@ -5849,6 +5960,8 @@ fn snapshot_from_config(
             if let Some((pool, errors)) = discovery {
                 if let Some(error) = errors.get(name) {
                     snapshot.error = Some(error.clone());
+                } else if let Some(backoff) = pool.connect_backoff.get(name) {
+                    snapshot.error = Some(backoff.last_error.clone());
                 }
                 // The pool's needs-auth set is the authority; the error text
                 // fallback keeps a boot-time error map (held by the engine
@@ -5872,6 +5985,9 @@ fn snapshot_from_config(
                         // user-chosen and routinely name internal infra.
                         codewhale_telemetry::session_counters()
                             .bump(codewhale_telemetry::Counter::McpServerConnected);
+                    }
+                    if !conn.catalog_authorized() || conn.config().host_denies_provider_access {
+                        return snapshot;
                     }
                     snapshot.tools = conn
                         .tools()

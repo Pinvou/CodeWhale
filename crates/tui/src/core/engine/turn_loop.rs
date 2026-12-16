@@ -1643,6 +1643,9 @@ impl Engine {
         // already clears it at the conversation edge — this covers the
         // same-conversation case.
         self.session.pending_toolbox_eviction_notes.clear();
+        self.session
+            .tool_activation_cache
+            .set_live_native_definitions(tool_policy.live_native_definitions());
         // Search activations belong to the conversation, not just the user
         // turn. Revalidate names against the runtime catalog before applying
         // request visibility; entries lost to registry or policy changes disappear.
@@ -2231,16 +2234,16 @@ impl Engine {
             let refresh_native_tools = !benchmark_tool_budget_fused;
             #[cfg(not(feature = "benchmark-eval-controls"))]
             let refresh_native_tools = true;
-            if refresh_native_tools
-                && tool_policy.refresh_native_tools(
+            if refresh_native_tools {
+                // Live availability hides a tool from this wire request. An
+                // existing activation can still be used if the tool returns.
+                tool_policy.refresh_native_tools(
                     &mut tool_catalog,
                     &mut active_tool_names,
                     &self.session.tool_activation_cache,
                     mode,
                     &mut live_native_fallback,
-                )
-            {
-                self.session.tool_activation_cache.revalidate(&tool_catalog);
+                );
             }
             let active_tools = active_tools_for_request(
                 &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
@@ -2251,7 +2254,14 @@ impl Engine {
             let live_names = tool_policy.live_native_wire_names(active_tools.as_deref());
             if live_names != self.session.live_native_wire_names {
                 self.session.live_native_wire_names = live_names;
-                self.declare_prefix_change_if_unset("tool_surface");
+                if self
+                    .session
+                    .prefix_stability
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.pinned_fingerprint().is_some())
+                {
+                    self.declare_prefix_change_if_unset("tool_surface");
+                }
             }
 
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
@@ -7383,6 +7393,13 @@ pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> b
                 | "exec_shell_interact"
                 | "exec_wait"
                 | "exec_interact"
+                | "task_shell_start"
+                | "task_shell_wait"
+                | "terminal/run"
+                | "terminal/send"
+                | "terminal/wait"
+                | "terminal/cancel"
+                | "terminal/reset"
                 | CODE_EXECUTION_TOOL_NAME
                 | JS_EXECUTION_TOOL_NAME
         )

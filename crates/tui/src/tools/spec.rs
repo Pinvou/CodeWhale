@@ -763,6 +763,7 @@ pub struct ToolExecutionState {
     /// `Config::runtime_thread_inference_unrelated`).
     pub runtime_thread_inference_unrelated: bool,
     pub(crate) search_configured_only: bool,
+    pub(crate) locale: crate::localization::Locale,
     /// Opaque client for the active route's documented first-party search
     /// tool. It owns provider authentication internally and is attached only
     /// when the exact route capability says server-side search is supported.
@@ -894,6 +895,7 @@ impl ToolContext {
                 omit_legacy_context_updates: false,
                 runtime_thread_inference_unrelated: false,
                 search_configured_only: false,
+                locale: crate::localization::resolve_locale("auto"),
                 provider_native_search: None,
                 route_capabilities: codewhale_config::route::RouteCapabilities::default(),
                 workshop_vars: None,
