@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::approval::{ApprovalDecision, UserInputDecision};
 use super::{
     CancelMode, CancelReason, EngineHandle, EngineRunCompletion, LiveRuntimeAuthority, Op,
-    ReservedSteer, RuntimePermissionAuthority, SteerWithdrawal, UserInputResponse,
+    ReservedSteer, RuntimePermissionAuthority, SteerMessage, SteerWithdrawal, UserInputResponse,
 };
 
 /// Bound on waiting for the engine to acknowledge an approval decision.
@@ -324,7 +324,7 @@ impl EngineHandle {
         self.steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(id.clone(), target)
+            .register(id.clone(), target, false)
             .map_err(anyhow::Error::msg)?;
         Ok(ReservedSteer {
             permit: Some(permit),
@@ -602,6 +602,49 @@ impl EngineHandle {
     /// Steer an in-flight turn and return its opaque correlation id.
     pub async fn steer(&self, content: impl Into<String>) -> Result<String> {
         Ok(self.reserve_steer().await?.send(content.into()))
+    }
+
+    /// Submit additional input only to the exact displayed turn. A full
+    /// channel, closing turn or stale identity leaves the mailbox untouched.
+    /// Input still pending at the target's terminal boundary is dropped.
+    /// Use a fresh correlation UUID for each submission.
+    pub fn try_steer_turn(
+        &self,
+        turn_id: &str,
+        correlation: uuid::Uuid,
+        content: String,
+    ) -> Result<()> {
+        anyhow::ensure!(!content.trim().is_empty(), "empty steer content");
+        let permit = self.tx_steer.try_reserve()?;
+        let slot = self
+            .cancel_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self
+            .steer_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(
+            slot.turn_id.as_deref() == Some(turn_id)
+                && control.active_turn_id.as_deref() == Some(turn_id)
+                && !slot.token.is_cancelled(),
+            "steer target is no longer active",
+        );
+        let target = control.active_target().map_err(anyhow::Error::msg)?;
+        let id = correlation.to_string();
+        anyhow::ensure!(
+            !control.unsettled.contains_key(&id),
+            "steer id already queued"
+        );
+        control
+            .register(id.clone(), target, true)
+            .map_err(anyhow::Error::msg)?;
+        permit.send(SteerMessage {
+            id,
+            target,
+            content,
+        });
+        Ok(())
     }
 
     /// Request a snapshot of the current session state.

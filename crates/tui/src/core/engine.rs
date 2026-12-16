@@ -792,9 +792,16 @@ struct SteerControlState {
     session_epoch: u64,
     next_turn_generation: u64,
     active_turn_generation: Option<u64>,
+    active_turn_id: Option<String>,
     drop_through_generation: u64,
-    unsettled: HashMap<String, SteerTarget>,
+    unsettled: HashMap<String, RegisteredSteer>,
     withdrawn: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RegisteredSteer {
+    target: SteerTarget,
+    turn_bound: bool,
 }
 
 /// Best-effort terminal settlement for abrupt engine drops. Keeping this in a
@@ -824,6 +831,7 @@ impl Default for SteerControlState {
             session_epoch: 1,
             next_turn_generation: 0,
             active_turn_generation: None,
+            active_turn_id: None,
             drop_through_generation: 0,
             unsettled: HashMap::new(),
             withdrawn: HashSet::new(),
@@ -840,21 +848,34 @@ enum SteerSettlement {
 }
 
 impl SteerControlState {
-    fn begin_turn(&mut self) -> SteerTarget {
+    fn begin_turn(&mut self, turn_id: &str) -> SteerTarget {
         self.next_turn_generation = self.next_turn_generation.saturating_add(1);
         self.active_turn_generation = Some(self.next_turn_generation);
+        self.active_turn_id = Some(turn_id.to_owned());
         SteerTarget {
             session_epoch: self.session_epoch,
             turn_generation: self.next_turn_generation,
         }
     }
 
-    fn finish_turn(&mut self, target: SteerTarget) {
+    fn finish_turn(&mut self, target: SteerTarget) -> Vec<String> {
         if target.session_epoch == self.session_epoch
             && self.active_turn_generation == Some(target.turn_generation)
         {
             self.active_turn_generation = None;
+            self.active_turn_id = None;
         }
+        let mut dropped = Vec::new();
+        self.unsettled.retain(|id, steer| {
+            if steer.turn_bound && steer.target == target {
+                dropped.push(id.clone());
+                self.withdrawn.remove(id);
+                false
+            } else {
+                true
+            }
+        });
+        dropped
     }
 
     fn active_target(&self) -> Result<SteerTarget, &'static str> {
@@ -870,11 +891,17 @@ impl SteerControlState {
         })
     }
 
-    fn register(&mut self, id: String, target: SteerTarget) -> Result<(), &'static str> {
+    fn register(
+        &mut self,
+        id: String,
+        target: SteerTarget,
+        turn_bound: bool,
+    ) -> Result<(), &'static str> {
         if self.active_target()? != target {
             return Err("steer target changed while waiting for channel capacity");
         }
-        self.unsettled.insert(id, target);
+        self.unsettled
+            .insert(id, RegisteredSteer { target, turn_bound });
         Ok(())
     }
 
@@ -893,21 +920,22 @@ impl SteerControlState {
     }
 
     fn is_deliverable(&self, steer: &SteerMessage) -> bool {
-        self.unsettled.get(&steer.id) == Some(&steer.target)
-            && steer.target.session_epoch == self.session_epoch
+        self.unsettled.get(&steer.id).is_some_and(|item| {
+            item.target == steer.target
+                && (!item.turn_bound
+                    || self.active_turn_generation == Some(steer.target.turn_generation))
+        }) && steer.target.session_epoch == self.session_epoch
             && steer.target.turn_generation > self.drop_through_generation
             && !self.withdrawn.contains(&steer.id)
     }
 
     fn settle(&mut self, steer: &SteerMessage, content_is_empty: bool) -> SteerSettlement {
-        let Some(registered_target) = self.unsettled.get(&steer.id).copied() else {
+        // A queued frame can outlive its registration when a bound turn ends.
+        // It cannot settle a later registration with the same correlation ID.
+        if self.unsettled.get(&steer.id).map(|item| item.target) != Some(steer.target) {
             return SteerSettlement::Ignore;
-        };
-        let should_drop = registered_target != steer.target
-            || steer.target.session_epoch != self.session_epoch
-            || steer.target.turn_generation <= self.drop_through_generation
-            || self.withdrawn.contains(&steer.id)
-            || content_is_empty;
+        }
+        let should_drop = content_is_empty || !self.is_deliverable(steer);
         self.abandon(&steer.id);
         if should_drop {
             SteerSettlement::Drop
@@ -928,6 +956,7 @@ impl SteerControlState {
             let generation = self
                 .unsettled
                 .values()
+                .map(|steer| steer.target)
                 .filter(|target| target.session_epoch == self.session_epoch)
                 .map(|target| target.turn_generation)
                 .chain(self.active_turn_generation)
@@ -941,7 +970,8 @@ impl SteerControlState {
     fn take_stopped(&mut self) -> Vec<String> {
         let drop_through = self.drop_through_generation;
         let mut dropped = Vec::new();
-        self.unsettled.retain(|id, target| {
+        self.unsettled.retain(|id, item| {
+            let target = item.target;
             let keep =
                 target.session_epoch == self.session_epoch && target.turn_generation > drop_through;
             if !keep {
@@ -958,6 +988,7 @@ impl SteerControlState {
     fn retire_session(&mut self) -> Vec<String> {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.active_turn_generation = None;
+        self.active_turn_id = None;
         self.drop_through_generation = 0;
         self.withdrawn.clear();
         self.unsettled.drain().map(|(id, _)| id).collect()
@@ -4340,18 +4371,36 @@ impl Engine {
         self.config.runtime_services.active_thread_id.is_some()
     }
 
-    fn begin_steer_turn(&self) -> SteerTarget {
+    fn begin_steer_turn(&self, turn_id: &str) -> SteerTarget {
         self.steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_turn()
+            .begin_turn(turn_id)
     }
 
-    fn finish_steer_turn(&self, target: SteerTarget) {
-        self.steer_control
+    async fn finish_steer_turn(&mut self, target: SteerTarget) {
+        let dropped = self
+            .steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .finish_turn(target);
+        if !dropped.is_empty() {
+            let is_retired =
+                |steer: &SteerMessage| steer.target == target && dropped.contains(&steer.id);
+            self.pending_steers.retain(|steer| !is_retired(steer));
+            // A bound sender publishes under the control lock. Its retired
+            // frames are already buffered; clear them before the idle boundary.
+            // Keep the relative order of other frames for the next drain.
+            for _ in 0..self.rx_steer.len() {
+                let Ok(steer) = self.rx_steer.try_recv() else {
+                    break;
+                };
+                if !is_retired(&steer) {
+                    self.pending_steers.push(steer);
+                }
+            }
+            self.emit_dropped_steers(dropped).await;
+        }
     }
 
     async fn emit_dropped_steers(&self, ids: Vec<String>) {
@@ -6098,7 +6147,7 @@ impl Engine {
 
         // Publish the destination before TurnStarted so hosts can reserve a
         // steer against this exact turn generation.
-        let steer_target = self.begin_steer_turn();
+        let steer_target = self.begin_steer_turn(&turn.id);
         self.turn_counter = self.turn_counter.saturating_add(1);
         let turn_started_at = chrono::Utc::now();
         // Mint the route receipt from the client that `install_resolved_runtime_route`
@@ -6252,6 +6301,7 @@ impl Engine {
         let snapshot_prompt_post = content.clone();
 
         if self.model_client.is_none() {
+            self.finish_steer_turn(steer_target).await;
             let mut error = self
                 .deepseek_client_error
                 .clone()
@@ -6282,7 +6332,6 @@ impl Engine {
                 error: Some(message),
             };
             self.reconcile_non_completed_goal_turn(&outcome).await;
-            self.finish_steer_turn(steer_target);
             return outcome;
         }
 
@@ -6562,10 +6611,9 @@ impl Engine {
                 )
             }
         };
-        // Close admission before terminal bookkeeping or event awaits. Inputs
-        // already accepted remain queued unless a stop/session boundary
-        // retired them.
-        self.finish_steer_turn(steer_target);
+        // Close admission before terminal bookkeeping or event awaits.
+        // Pending turn-bound inputs drop here; legacy inputs remain queued.
+        self.finish_steer_turn(steer_target).await;
 
         // Update session usage
         self.session.total_usage.add(&turn.usage);
@@ -9487,7 +9535,7 @@ pub(crate) fn mock_engine_handle() -> MockEngineHandle {
     )));
     let compaction_cancellation = Arc::new(StdMutex::new(CompactionCancellationState::default()));
     let mut steer_control_state = SteerControlState::default();
-    steer_control_state.begin_turn();
+    steer_control_state.begin_turn("test-turn");
     let handle = EngineHandle {
         run_completion: None,
         idle_retirement: None,
