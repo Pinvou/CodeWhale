@@ -240,6 +240,53 @@ pub fn parse_tool_calls(text: &str) -> ParseResult {
     }
 }
 
+#[cfg(test)]
+mod tool_name_regressions {
+    #[test]
+    fn forkguard_tool_scope_flexible_names_preserve_complete_identifiers() {
+        for name in ["mcp_example-reader_read_session", "multi_tool_use.parallel"] {
+            let text = format!("[TOOL_CALL]\nname: {name}\nargs: {{\"value\":1}}\n[/TOOL_CALL]");
+            let result = super::parse_tool_calls(&text);
+            assert_eq!(result.tool_calls.len(), 1);
+            assert_eq!(result.tool_calls[0].name, name);
+            assert_eq!(result.tool_calls[0].args, serde_json::json!({"value":1}));
+        }
+        let invalid =
+            super::parse_tool_calls("[TOOL_CALL]\nname: read/private\nargs: {}\n[/TOOL_CALL]");
+        assert!(
+            invalid.tool_calls.is_empty(),
+            "never turn an invalid identifier into an executable prefix"
+        );
+    }
+
+    #[test]
+    fn forkguard_tool_scope_function_wrapper_requires_a_complete_name_and_body() {
+        for (body, expected) in [
+            ("", serde_json::json!({})),
+            (r#"{"value":"设备"}"#, serde_json::json!({"value":"设备"})),
+        ] {
+            let result = super::parse_tool_calls(&format!(
+                "<tool_call>\n<function=mcp_example-reader_read>{body}</function>\n</tool_call>"
+            ));
+            assert_eq!(result.tool_calls.len(), 1);
+            assert_eq!(result.tool_calls[0].name, "mcp_example-reader_read");
+            assert_eq!(result.tool_calls[0].args, expected);
+        }
+        for inner in [
+            "<function=read/private></function>",
+            "<function=read><parameter=path>private.txt</parameter></function>",
+            "<function=read>{bad json}</function>",
+            "<function=read></function>trailing",
+        ] {
+            let result = super::parse_tool_calls(&format!("<tool_call>{inner}</tool_call>"));
+            assert!(
+                result.tool_calls.is_empty(),
+                "must not discard input or shorten a name: {inner}"
+            );
+        }
+    }
+}
+
 /// Parse an `<invoke>` block into a tool call.
 fn parse_invoke_block(content: &str, id_counter: &mut u32) -> Option<ParsedToolCall> {
     let invoke_regex = get_invoke_regex();
@@ -311,6 +358,31 @@ fn parse_xml_parameters(content: &str) -> Value {
 
 /// Parse the inner content of a `TOOL_CALL` block.
 fn parse_tool_call_inner(inner: &str, id_counter: &mut u32) -> Option<ParsedToolCall> {
+    // Some local chat templates emit a function= wrapper inside tool_call.
+    // Require a complete identifier and body; never discard unparsed XML
+    // parameters and accidentally execute the tool with default arguments.
+    if inner.starts_with("<function=") {
+        let regex =
+            Regex::new(r"(?s)^<function=([a-zA-Z_][a-zA-Z0-9_.-]*)>\s*(.*?)\s*</function>$")
+                .ok()?;
+        let captures = regex.captures(inner)?;
+        let body = captures.get(2)?.as_str().trim();
+        let args = if body.is_empty() {
+            json!({})
+        } else {
+            let value: Value = serde_json::from_str(body).ok()?;
+            if !value.is_object() {
+                return None;
+            }
+            value
+        };
+        *id_counter += 1;
+        return Some(ParsedToolCall {
+            name: captures.get(1)?.as_str().to_string(),
+            args,
+            id: format!("text_tool_{id_counter}"),
+        });
+    }
     // Try to parse as JSON first
     if let Ok(json) = serde_json::from_str::<Value>(inner) {
         return parse_from_json(&json, id_counter);
@@ -466,7 +538,7 @@ fn parse_flexible_format(inner: &str, id_counter: &mut u32) -> Option<ParsedTool
     // function: list_dir
 
     let patterns = [(
-        r#"(?:tool|name|function)\s*[:=]\s*"?([a-zA-Z_][a-zA-Z0-9_]*)"?"#,
+        r#"\b(?:tool|name|function)\s*[:=]\s*["']?([a-zA-Z_][a-zA-Z0-9_.-]*)(?:["'\s,}]|$)"#,
         1,
     )];
 

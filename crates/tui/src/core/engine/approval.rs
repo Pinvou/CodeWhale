@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keyless_engine_persists_every_closed_approval_outcome() {
+    async fn forkguard_host_approval_receipts_use_the_configured_directory() {
         enum Decision {
             Approve,
             Deny,
@@ -367,9 +367,19 @@ mod tests {
 
         for (index, (decision, expected)) in cases.into_iter().enumerate() {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let (mut engine, handle) = Engine::new(EngineConfig::default(), &Config::default());
-            let store = crate::approval_log::ApprovalReceiptStore::new(tmp.path().join("sessions"));
-            engine.approval_receipt_store = Ok(store.clone());
+            let root = tmp.path().join("prepared-receipts");
+            std::fs::create_dir(&root).unwrap();
+            let (mut engine, handle) = Engine::new(
+                EngineConfig {
+                    host: crate::core::engine::EngineHostOptions {
+                        host_approval_receipts_dir: Some(root.clone()),
+                        ..Default::default()
+                    },
+                    ..EngineConfig::default()
+                },
+                &Config::default(),
+            );
+            let store = crate::approval_log::ApprovalReceiptStore::new(root);
             let session_id = engine.session.id.clone();
             let tool_id = format!("tool-{index}");
             let event = approval_event(&tool_id);

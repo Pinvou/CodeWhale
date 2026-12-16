@@ -3924,6 +3924,7 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
                 requested_reasoning: true,
                 is_codex: true,
                 verify_tool_batches: true,
+                responses_tool_seen: None,
                 redirected_without_replay: false,
                 allow_stream_output,
             },
@@ -4285,6 +4286,99 @@ async fn forkguard_capture_replay_drops_across_a_base_url_edit() {
             .is_some_and(|items| items.iter().all(|item| item["type"] != "reasoning")),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch() {
+    use crate::error_taxonomy::{ErrorEnvelope, RESPONSES_TOOL_CONTINUATION_UNVERIFIED};
+    use std::io;
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    let mut client = {
+        let _env_lock = crate::test_support::lock_test_env();
+        let _token =
+            crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-token");
+        DeepSeekClient::new(&test_codex_config(&server)).unwrap()
+    };
+    client.stream_idle_timeout = Duration::from_millis(25);
+    for (saw_tool, failure) in [
+        (true, "read"),
+        (true, "idle"),
+        (true, "decode"),
+        (false, "read"),
+        (false, "idle"),
+        (false, "decode"),
+    ] {
+        let frame = if saw_tool {
+            concat!(
+                "data: {\"type\":\"response.output_item.added\",\"item\":",
+                "{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"read_file\"}}\n\n",
+            )
+        } else {
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\"}}\n\n"
+        };
+        let chunks = futures_util::stream::iter([Ok::<_, io::Error>(frame.as_bytes().to_vec())]);
+        let body = if failure == "idle" {
+            reqwest::Body::wrap_stream(chunks.chain(futures_util::stream::pending()))
+        } else if failure == "decode" {
+            reqwest::Body::wrap_stream(
+                chunks.chain(futures_util::stream::iter([Ok(vec![0xff, b'\n'])])),
+            )
+        } else {
+            reqwest::Body::wrap_stream(chunks.chain(futures_util::stream::iter([Err(
+                io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "fixture stream read interrupted",
+                ),
+            )])))
+        };
+        let response = reqwest::Response::from(http::Response::builder().body(body).unwrap());
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events = client
+            .read_responses_stream(
+                response,
+                ResponsesStreamContext {
+                    wire_model: "fixture".to_owned(),
+                    reasoning_origin: None,
+                    requested_reasoning: true,
+                    is_codex: true,
+                    verify_tool_batches: true,
+                    responses_tool_seen: Some(observed.clone()),
+                    redirected_without_replay: false,
+                    allow_stream_output: false,
+                },
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            Ok(StreamEvent::ContentBlockStart {
+                content_block: ContentBlockStart::ToolUse { .. },
+                ..
+            })
+        )));
+        let error = events.last().expect("stream events").as_ref().unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<ErrorEnvelope>()
+                .is_some_and(|error| error.code == RESPONSES_TOOL_CONTINUATION_UNVERIFIED),
+            saw_tool,
+            "failure={failure}: {error:#}",
+        );
+        assert_eq!(observed.load(Ordering::Acquire), saw_tool);
+        if !saw_tool {
+            let message = error.to_string();
+            assert!(
+                match failure {
+                    "idle" => message.contains("idle"),
+                    "read" => message.contains("Stream read error"),
+                    _ => message.contains("UTF-8"),
+                },
+                "{message}"
+            );
+        }
+    }
 }
 
 // Review 6061318874: a Responses SSE stream that ends after output events

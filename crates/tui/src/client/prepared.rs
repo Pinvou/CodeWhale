@@ -289,6 +289,7 @@ pub(crate) struct PreparedOutboundRequest {
     /// Raw mixed Responses replay bytes beyond the ordinary history estimate,
     /// expressed in estimated tokens for this specific outbound route.
     pub(crate) extra_mixed_replay_tokens: usize,
+    pub(crate) responses_tool_seen: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Which transport entry point prepared this request. Never a substitute
     /// for [`Self::wire_stream_field`], which is the wire truth.
     pub(crate) entrypoint: CallerStreamMode,
@@ -324,6 +325,7 @@ impl PreparedOutboundRequest {
             reasoning,
             replay_input_tokens,
             extra_mixed_replay_tokens: 0,
+            responses_tool_seen: None,
             entrypoint,
             omitted_tool_names: Vec::new(),
             moonshot_mint_owners: std::collections::HashMap::new(),

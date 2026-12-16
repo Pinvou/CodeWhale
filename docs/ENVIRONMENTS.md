@@ -37,6 +37,25 @@ CODEWHALE_PROVIDER=vllm VLLM_BASE_URL=http://127.0.0.1:8000/v1 VLLM_MODEL=<id> \
 `codewhale exec` (add `--auto` for tool use) is the non-interactive path to
 exercise the full agent loop.
 
+## Mainland-China networks
+
+- **Keyless web search:** DuckDuckGo is unreachable (DNS poisoning plus SNI
+  reset), so API-backed `[search]` providers degrade straight to the Bing
+  tail instead of routing through DuckDuckGo. The Bing lane probes the
+  `format=rss` channel first and falls back to the HTML channel; the cn
+  edge can answer multi-token Chinese queries with single-character
+  dictionary filler, which the lane detects and repairs with at most one
+  `ensearch=1` international-index retry per search (a collapsed answer
+  from either channel is retried once, and a non-empty retry answer is
+  adopted without a relevance re-check). Unsegmented Chinese
+  strings ("三体刘慈欣") and single-token queries have no collapse signal
+  to detect and are not retried — the `web_search` tool schema advises
+  spacing CJK keywords. Bot-challenge interstitials surface as an
+  actionable error naming the egress on the direct Bing lane, not as an
+  empty result; reached as the keyless tail of a provider-native chain,
+  the same situation reports through the chain's backends-unavailable
+  guidance instead.
+
 ## Consolidated runtime commands
 
 The current `codewhale` binary runs the TUI in-process. Release installers copy

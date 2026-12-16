@@ -472,9 +472,8 @@ impl DeepSeekClient {
                     match convert_anthropic_sse_data(data) {
                         Some(Ok(StreamEvent::Error { error })) => {
                             let (error_type, message) = anthropic_error_fields(&error);
-                            yield Err(anyhow::anyhow!(
-                                "Anthropic stream error ({error_type}): {message}"
-                            ));
+                            let detail = format!("Anthropic stream error ({error_type}): {message}");
+                            yield Err(crate::error_taxonomy::provider_stream_error(&error_type, detail));
                             return;
                         }
                         Some(Ok(event)) => {

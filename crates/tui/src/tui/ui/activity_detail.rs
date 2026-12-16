@@ -329,31 +329,28 @@ fn read_owned_session_artifact(artifact: &crate::artifacts::ArtifactRecord) -> O
     if artifact.storage_path.is_absolute() {
         return None;
     }
-    let root = crate::artifacts::session_artifact_absolute_path(
+    let roots = crate::artifacts::session_artifact_read_paths(
         &artifact.session_id,
         std::path::Path::new(crate::artifacts::ARTIFACTS_DIR_NAME),
-    )?;
+    );
     let candidate = crate::artifacts::session_artifact_absolute_path(
         &artifact.session_id,
         &artifact.storage_path,
     )?;
-    let path = canonical_owned_file(&candidate, &root)?;
+    let path = roots
+        .iter()
+        .find_map(|root| canonical_owned_file(&candidate, root))?;
     std::fs::read_to_string(path).ok()
 }
 
 fn read_owned_legacy_spillover(path: &std::path::Path, session_id: &str) -> Option<String> {
-    let root = crate::tools::truncate::spillover_root()?;
-    let path = canonical_owned_file(path, &root)?;
-    let ownership = crate::tools::truncate::read_legacy_spillover_ownership(&path).ok()?;
-    if ownership.origin_session != session_id {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if ownership.size_bytes != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-        || ownership.digest != crate::hashing::sha256_hex(&bytes)
-    {
-        return None;
-    }
+    let path = crate::tools::truncate::legacy_spillover_storage_roots()
+        .iter()
+        .find_map(|root| canonical_owned_file(path, root))?;
+    let (bytes, _) = crate::tools::tool_result_retrieval::read_verified_legacy_spillover(
+        &path, session_id, None,
+    )
+    .ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -370,7 +367,7 @@ fn canonical_owned_file(
     }
     let root = root.canonicalize().ok()?;
     let candidate = candidate.canonicalize().ok()?;
-    (candidate.is_file() && candidate.starts_with(root)).then_some(candidate)
+    (root.is_dir() && candidate.is_file() && candidate.starts_with(root)).then_some(candidate)
 }
 
 pub(crate) fn open_details_pager_for_cell(app: &mut App, cell_index: usize) -> bool {

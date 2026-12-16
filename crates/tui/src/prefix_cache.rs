@@ -41,7 +41,7 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{SystemPrompt, Tool};
+use crate::models::{ContentBlock, Message, Role, SystemPrompt, Tool};
 
 /// A snapshot of the immutable prefix's fingerprint.
 ///
@@ -743,7 +743,133 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub const CONTEXT_UPDATE_MAX_LINES: usize = 80;
 pub const CONTEXT_UPDATE_MAX_BYTES: usize = 6_000;
 
-pub fn context_update_message(known: &str, current: &str) -> Option<String> {
+const CONTEXT_UPDATE_PREFIX: &str = "<context_update>\nSession context changed since it was pinned; the pinned system \
+                                      prompt is unchanged. Delta (+ added, - removed):\n";
+const CONTEXT_UPDATE_SUFFIX: &str = "</context_update>";
+
+pub(crate) fn is_context_update_message(text: &str) -> bool {
+    text.starts_with(CONTEXT_UPDATE_PREFIX)
+        && text
+            .strip_suffix(CONTEXT_UPDATE_SUFFIX)
+            .is_some_and(|body| body.ends_with('\n'))
+}
+
+const CURRENT_HOST_CONTEXT: &str = "Current host instruction sources:\n";
+
+/// Remove only the model-facing body of an old runtime delta. Prior writers
+/// emitted an exact header followed by +/− lines, which cannot mimic the
+/// unprefixed marker emitted by the opted-in composer. Compaction can retain a
+/// prefix of a delta, so the closing tag is not needed for this projection.
+pub fn omit_legacy_context_updates(messages: &mut [Message]) {
+    fn is_legacy(text: &str) -> bool {
+        const TRUNCATION_TAIL: &str =
+            " more changed lines, additions and removals; re-read the files you need)";
+        let Some(body) = text.strip_prefix(CONTEXT_UPDATE_PREFIX) else {
+            return false;
+        };
+        let mut lines = body.lines().peekable();
+        let mut saw_delta = false;
+        while let Some(line) = lines.next() {
+            let last = lines.peek().is_none();
+            if line.starts_with("+ ") || line.starts_with("- ") {
+                saw_delta = true;
+                continue;
+            }
+            if saw_delta && last && CONTEXT_UPDATE_SUFFIX.starts_with(line) {
+                return true;
+            }
+            if last && matches!(line, "+" | "-") {
+                return saw_delta;
+            }
+            if let Some(marker) = line.strip_prefix('(') {
+                let rest = marker.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                let has_count = marker.len() > rest.len();
+                if (last && has_count && TRUNCATION_TAIL.starts_with(rest))
+                    || (has_count
+                        && rest == TRUNCATION_TAIL
+                        && lines
+                            .next()
+                            .is_some_and(|tail| CONTEXT_UPDATE_SUFFIX.starts_with(tail))
+                        && lines.next().is_none())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        saw_delta
+    }
+
+    for message in messages {
+        if message.role != Role::User
+            || crate::runtime_handoff::has_external_user_turn_provenance(message)
+        {
+            continue;
+        }
+        let legacy = match message.content.as_slice() {
+            [
+                ContentBlock::Text {
+                    text,
+                    cache_control: None,
+                },
+            ] => {
+                // An ordinary message need not allocate. Normalize only an
+                // old carrier saved with platform-specific line endings.
+                let text = text.trim();
+                is_legacy(text)
+                    || (text.starts_with("<context_update>\r\n")
+                        && is_legacy(&text.replace("\r\n", "\n")))
+            }
+            [
+                ContentBlock::Text {
+                    text,
+                    cache_control: None,
+                },
+                ..,
+            ] if text.trim_start().starts_with('<') => {
+                let Some(parts): Option<Vec<_>> = message
+                    .content
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text {
+                            text,
+                            cache_control: None,
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+                else {
+                    continue;
+                };
+                let text = parts.concat().replace("\r\n", "\n");
+                let text = text.trim();
+                // A human quote with a trailing native metadata block is
+                // not a runtime delta, even without an external-user stamp.
+                is_context_update_message(text) && is_legacy(text)
+            }
+            _ => false,
+        };
+        if legacy {
+            message.content = vec![ContentBlock::Text {
+                text: format!(
+                    "{CONTEXT_UPDATE_PREFIX}Historical runtime context omitted.\n{CONTEXT_UPDATE_SUFFIX}"
+                ),
+                cache_control: None,
+            }];
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn context_update_message(known: &str, current: &str) -> Option<String> {
+    context_update_message_for_host(known, current, false)
+}
+
+pub(crate) fn context_update_message_for_host(
+    known: &str,
+    current: &str,
+    current_host_sources: bool,
+) -> Option<String> {
     use std::collections::HashMap;
     let mut counts: HashMap<&str, i64> = HashMap::new();
     for line in known.lines() {
@@ -778,10 +904,10 @@ pub fn context_update_message(known: &str, current: &str) -> Option<String> {
         return None;
     }
 
-    let mut out = String::from(
-        "<context_update>\nSession context changed since it was pinned; the pinned system \
-         prompt is unchanged. Delta (+ added, - removed):\n",
-    );
+    let mut out = String::from(CONTEXT_UPDATE_PREFIX);
+    if current_host_sources {
+        out.push_str(CURRENT_HOST_CONTEXT);
+    }
     let mut lines_written = 0usize;
     let mut truncated = 0usize;
     for (sign, group) in [("+ ", &added), ("- ", &removed)] {
@@ -803,7 +929,7 @@ pub fn context_update_message(known: &str, current: &str) -> Option<String> {
             "({truncated} more changed lines, additions and removals; re-read the files you need)\n"
         ));
     }
-    out.push_str("</context_update>");
+    out.push_str(CONTEXT_UPDATE_SUFFIX);
     Some(out)
 }
 

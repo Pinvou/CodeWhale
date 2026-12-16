@@ -2,7 +2,7 @@
 
 > 本文面向**完全没接触过 AI 编程智能体、使用 Windows 系统**的初学者。所有命令和路径均已在 Windows 环境实际验证。
 >
-> 本文为中文原创文档（无对应英文版），2026-08-11 最后更新。
+> 本文为中文原创文档（无对应英文版），2026-12-10 最后更新。
 
 ---
 
@@ -144,7 +144,7 @@ codewhale auth set --provider moonshot --api-key "你的中国区Kimi API key"
 
 1. 输入 `/provider` 打开厂商选择器 → 选 **moonshot**（可能显示 missing key，不用管，继续选）
 2. 如果提示输入 key，就粘贴你的中国区 key
-3. 选模型：`/model kimi-k2.7-code`（当前默认），或按需选择 `/model kimi-k3`（1M 上下文，始终思考）、`/model kimi-k3.1-pro`
+3. 选模型：`/model kimi-k3`（当前默认，1M 上下文），或按需选择 `/model kimi-k3.1-pro`、`/model kimi-k2.7-code`
 4. 发一条测试消息，能正常回复就说明切换成功
 5. 输入 `/status` 确认 provider 是 moonshot、地址是 `api.moonshot.cn/v1`
 
@@ -152,11 +152,10 @@ codewhale auth set --provider moonshot --api-key "你的中国区Kimi API key"
 
 | 模型 ID | 说明 |
 |---|---|
-| `kimi-k2.7-code` | 当前默认，上一代编程模型 |
-| `kimi-k3` | 始终思考，1M 上下文；推理档位选 `off` 会被自动当作 `low` |
+| `kimi-k3` | 当前默认，始终思考，1M 上下文；推理档位选 `off` 会被自动当作 `low` |
 | `kimi-k3.1-pro` | K3.1 Pro，始终思考，1M 上下文；`off` 同样规范化为 `low` |
 | `kimi-k3.1-pro-highspeed` | K3.1 Pro 高速版，其他契约与 `kimi-k3.1-pro` 相同 |
-| `kimi-k2.7-code-highspeed` | 当前默认的高速版 |
+| `kimi-k2.7-code` / `kimi-k2.7-code-highspeed` | 上一代编程模型及其高速版 |
 | `kimi-k2.6` | 上一代轻量模型 |
 
 > 注：`k3` 和 `k3.1-pro[-highspeed]` 是 Kimi Code 会员端点的模型 ID，不是普通开放平台 ID 的简写；普通中国区 API 入口使用表中的 `kimi-` 全称。

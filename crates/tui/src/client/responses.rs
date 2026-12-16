@@ -210,6 +210,7 @@ struct ResponsesStreamContext {
     requested_reasoning: bool,
     is_codex: bool,
     verify_tool_batches: bool,
+    responses_tool_seen: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     redirected_without_replay: bool,
     allow_stream_output: bool,
 }
@@ -356,6 +357,7 @@ impl DeepSeekClient {
                 requested_reasoning,
                 is_codex,
                 verify_tool_batches,
+                responses_tool_seen: prepared.responses_tool_seen.clone(),
                 redirected_without_replay,
                 allow_stream_output,
             },
@@ -385,6 +387,7 @@ impl DeepSeekClient {
             requested_reasoning,
             is_codex,
             verify_tool_batches,
+            responses_tool_seen,
             redirected_without_replay,
             allow_stream_output,
         } = context;
@@ -472,17 +475,29 @@ impl DeepSeekClient {
                             }
                         }
                         Ok(Some(Err(e))) => {
-                            yield Err(anyhow::anyhow!("Stream read error: {e}"));
+                            // A buffered native batch is already a response. Refuse it
+                            // explicitly so the engine cannot treat this as a pre-response retry.
+                            let error = if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
+                                tool_continuation_unverified()
+                            } else {
+                                anyhow::anyhow!("Stream read error: {e}")
+                            };
+                            yield Err(error);
                             return;
                         }
                         Ok(None) => ended = true,
                         Err(_) => {
-                            yield Err(anyhow::anyhow!(super::stream_entry::idle_timeout_message(
-                                stream_idle_timeout,
-                                bytes_received,
-                                stream_start.elapsed(),
-                                last_chunk_at.elapsed(),
-                            )));
+                            let error = if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
+                                tool_continuation_unverified()
+                            } else {
+                                anyhow::anyhow!(super::stream_entry::idle_timeout_message(
+                                    stream_idle_timeout,
+                                    bytes_received,
+                                    stream_start.elapsed(),
+                                    last_chunk_at.elapsed(),
+                                ))
+                            };
+                            yield Err(error);
                             return;
                         }
                     }
@@ -494,7 +509,12 @@ impl DeepSeekClient {
                         Ok(Some(line)) => line,
                         Ok(None) => break,
                         Err(err) => {
-                            yield Err(anyhow::anyhow!("{err}"));
+                            let error = if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
+                                tool_continuation_unverified()
+                            } else {
+                                anyhow::anyhow!("{err}")
+                            };
+                            yield Err(error);
                             return;
                         }
                     };
@@ -636,6 +656,9 @@ impl DeepSeekClient {
                                             }
                                             current_tool_item = Some((item_id.clone(), call_id.clone(), name.clone()));
                                             saw_tool_call = true;
+                                            if let Some(seen) = &responses_tool_seen {
+                                                seen.store(true, std::sync::atomic::Ordering::Release);
+                                            }
                                             // call_id and item_id are folded
                                             // into a composite tool-use id so
                                             // the function_call_output can be
@@ -820,6 +843,9 @@ impl DeepSeekClient {
                                     && current_tool_item.is_none()
                                 {
                                     saw_unopened_tool_call = true;
+                                    if let Some(seen) = &responses_tool_seen {
+                                        seen.store(true, std::sync::atomic::Ordering::Release);
+                                    }
                                 }
                                 let matching_item = event.get("item").filter(|item| {
                                     current_block_index.is_some() && opened_output_item.as_ref().is_some_and(|(id, kind)| {
@@ -916,6 +942,9 @@ impl DeepSeekClient {
                                 saw_unopened_tool_call |= !saw_tool_call && output.is_some_and(|items| {
                                     items.iter().any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
                                 });
+                                if saw_unopened_tool_call && let Some(seen) = &responses_tool_seen {
+                                    seen.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 let completed = event_type == "response.completed"
                                     && event.pointer("/response/status").and_then(Value::as_str) == Some("completed");
                                 let verified_output = if verify_tool_batches && completed {
@@ -989,9 +1018,8 @@ impl DeepSeekClient {
                             }
                             "error" | "response.failed" => {
                                 let (code, msg) = responses_event_error_details(&event);
-                                yield Err(anyhow::anyhow!(
-                                    "Responses API error [{code}]: {msg}"
-                                ));
+                                let detail = format!("Responses API error [{code}]: {msg}");
+                                yield Err(crate::error_taxonomy::provider_stream_error(&code, detail));
                                 return;
                             }
                             _ => {
@@ -1779,7 +1807,7 @@ fn replay_mixed_output(
     Some((output, output_bytes))
 }
 
-fn tool_continuation_unverified() -> anyhow::Error {
+pub(crate) fn tool_continuation_unverified() -> anyhow::Error {
     ErrorEnvelope::new(
         ErrorCategory::Tool,
         ErrorSeverity::Error,

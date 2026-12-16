@@ -1011,6 +1011,13 @@ pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) 
 // Canonical membership IS officialness: `provider_base_url_is_official`'s
 // DeepSeek arm consumes these same lists, so a URL that is canonical for the
 // wire is also inside the model-namespace and credential family.
+pub(crate) use codewhale_config::{
+    deepseek_base_url_is_canonical, deepseek_base_url_is_canonical_beta,
+    deepseek_base_url_is_canonical_non_beta,
+};
+// Production code reaches the sets through the predicates above; only the
+// list-level invariant tests read the raw slices.
+#[cfg(test)]
 pub(crate) use codewhale_config::{DEEPSEEK_CANONICAL_BETA_URLS, DEEPSEEK_CANONICAL_NON_BETA_URLS};
 
 /// Whether the URL sits on an official DeepSeek host: the scheme-and-host
@@ -1742,14 +1749,10 @@ pub fn model_completion_names_for_provider(provider: ApiProvider) -> Vec<&'stati
         // ids through the configured model and the route-aware picker rows.
         ApiProvider::Moonshot => vec![
             DEFAULT_MOONSHOT_MODEL,
-            // DEFAULT_MOONSHOT_MODEL is the kimi-k2.7-code spelling today,
-            // so K3 needs its explicit entry; the migration PR flips the
-            // default to kimi-k3, at which point the explicit entry moves
-            // to MOONSHOT_KIMI_K2_7_CODE_MODEL (never list an id twice).
-            MOONSHOT_KIMI_K3_MODEL,
             MOONSHOT_KIMI_K31_PRO_MODEL,
             MOONSHOT_KIMI_K31_PRO_HIGHSPEED_MODEL,
             MOONSHOT_KIMI_K2_6_MODEL,
+            MOONSHOT_KIMI_K2_7_CODE_MODEL,
             MOONSHOT_KIMI_K2_7_CODE_HIGHSPEED_MODEL,
         ],
         ApiProvider::Huggingface => {
@@ -3179,6 +3182,99 @@ impl TranscriptConfig {
     }
 }
 
+/// A host-owned admission check for model transport. It carries no prompt
+/// content and also applies to auxiliary completions on the configured route.
+#[derive(Clone)]
+pub struct ModelRequestAdmission {
+    is_current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    cancelled: tokio_util::sync::CancellationToken,
+    upstream_revocations: Vec<tokio_util::sync::CancellationToken>,
+}
+
+impl ModelRequestAdmission {
+    pub fn new(
+        is_current: impl Fn() -> bool + Send + Sync + 'static,
+        cancelled: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            is_current: std::sync::Arc::new(is_current),
+            cancelled,
+            upstream_revocations: Vec::new(),
+        }
+    }
+
+    /// Require both the route authority and the current request's authority.
+    pub fn and(self, other: Self) -> Self {
+        let upstream_revocations = [&self, &other]
+            .into_iter()
+            .flat_map(|guard| std::iter::once(&guard.cancelled).chain(&guard.upstream_revocations))
+            .cloned()
+            .collect();
+        let mut guard = Self::new(
+            move || self.check() && other.check(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        guard.upstream_revocations = upstream_revocations;
+        guard
+    }
+
+    /// Check whether the host still admits this request. A refusal also
+    /// cancels in-flight work using this admission.
+    pub fn check(&self) -> bool {
+        if self.cancelled.is_cancelled() || !(self.is_current)() {
+            self.cancelled.cancel();
+            return false;
+        }
+        !self.cancelled.is_cancelled()
+    }
+
+    pub async fn revoked(&self) {
+        if self.upstream_revocations.is_empty() {
+            self.cancelled.cancelled().await;
+        } else {
+            futures_util::future::select_all(
+                std::iter::once(&self.cancelled)
+                    .chain(&self.upstream_revocations)
+                    .map(|token| Box::pin(token.cancelled())),
+            )
+            .await;
+        }
+    }
+}
+
+impl std::fmt::Debug for ModelRequestAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ModelRequestAdmission")
+    }
+}
+
+/// Opaque host registration carried only to the matching transport for one
+/// streaming operation. Keep the registration alive through its response.
+#[derive(Clone)]
+pub struct ModelRequestAdmissionBinding {
+    header: reqwest::header::HeaderName,
+    receipt: reqwest::header::HeaderValue,
+    _registration: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl ModelRequestAdmissionBinding {
+    pub fn new(
+        header: reqwest::header::HeaderName,
+        receipt: reqwest::header::HeaderValue,
+        registration: impl Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            header,
+            receipt,
+            _registration: std::sync::Arc::new(registration),
+        }
+    }
+
+    pub(crate) fn attach(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        builder.header(self.header.clone(), self.receipt.clone())
+    }
+}
+
 /// Host-owned constraints for the primary model, HTTP/1 fallback and standalone
 /// vision client builders wired through this configuration. Never loaded from
 /// TOML. Speech synthesis uses the model client and inherits this hook; voice
@@ -3199,6 +3295,36 @@ pub trait ModelHttpPolicy: std::fmt::Debug + Send + Sync {
         builder: reqwest::ClientBuilder,
         base_url: &str,
     ) -> Result<reqwest::ClientBuilder>;
+
+    /// Configure a delegated transport that must also honor the outer host's
+    /// admission. A policy that follows redirects can use the admission to
+    /// recheck each hop while retaining its own transport restrictions.
+    fn configure_with_admission(
+        &self,
+        builder: reqwest::ClientBuilder,
+        base_url: &str,
+        _admission: &ModelRequestAdmission,
+    ) -> Result<reqwest::ClientBuilder> {
+        self.configure(builder, base_url)
+    }
+
+    /// Carry the same operation admission into a host-managed transport when
+    /// it performs a second, independently queued send. Other routes use only
+    /// the process-local admission check. Never bind to an unrelated base URL.
+    fn bind_operation_admission(
+        &self,
+        _base_url: &str,
+        _operation_id: uuid::Uuid,
+        _admission: &ModelRequestAdmission,
+    ) -> Result<Option<ModelRequestAdmissionBinding>> {
+        Ok(None)
+    }
+
+    /// Opt into a check after provider throttling and before each HTTP attempt.
+    /// Existing builder-only policies need not supply an admission guard.
+    fn request_admission(&self) -> Option<ModelRequestAdmission> {
+        None
+    }
 
     /// Stable proof of the authorization and tenant context selected by this
     /// host for the given route. Both transport variants must use this same
@@ -3339,7 +3465,7 @@ pub struct Config {
     /// exclusive Chat ownership gate. RuntimeThreadManager sets this marker on
     /// its private config clone; it is never user-configurable or serialized.
     #[serde(skip)]
-    pub(crate) runtime_thread_inference_unrelated: bool,
+    pub runtime_thread_inference_unrelated: bool,
     /// Native tool catalog controls. This table controls built-in
     /// tool loading policy.
     #[serde(default)]
@@ -10972,10 +11098,10 @@ mod kimi_code_pairing_tests {
             (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K3_MODEL),
             (DEFAULT_MOONSHOT_BASE_URL, DEFAULT_MOONSHOT_MODEL),
             // The explicit k2.7 spellings are pinned separately from the
-            // DEFAULT constant: today they are equal strings, and after the
-            // migration PR flips the default, a duplicate entry here would
-            // silently un-pin `kimi-k2.7-code`'s direct-endpoint acceptance
-            // (round-16 review).
+            // DEFAULT constant: they were equal strings before the
+            // migration PR flipped the default to kimi-k3, and only these
+            // explicit entries keep `kimi-k2.7-code`'s direct-endpoint
+            // acceptance pinned now (round-16 review).
             (DEFAULT_MOONSHOT_BASE_URL, MOONSHOT_KIMI_K2_7_CODE_MODEL),
             (
                 DEFAULT_MOONSHOT_BASE_URL,

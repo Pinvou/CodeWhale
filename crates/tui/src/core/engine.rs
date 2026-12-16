@@ -298,6 +298,28 @@ impl std::fmt::Debug for ExtraTools {
     }
 }
 
+/// Embedding hooks are scoped to a single engine. The default preserves
+/// standalone operation without a host or a separate configuration file.
+#[derive(Debug, Clone, Default)]
+pub struct EngineHostOptions {
+    /// Optional request-only reference for the latest non-tool input, including
+    /// host-initiated turns. It does not change the pinned prefix or history.
+    pub primary_request_input_context: Option<PrimaryRequestInputContext>,
+    /// The host's pinned instructions no longer contain protected reference
+    /// data. Keep older, unmarked instruction deltas out of the model view.
+    pub omit_legacy_context_updates: bool,
+    /// Optional host projection of the model's copy of conversation history.
+    pub model_history_projection: Option<crate::compaction::ModelHistoryProjection>,
+    /// Optional host policy on the model's existing retained evidence reader.
+    pub tool_result_read_policy: Option<crate::tools::tool_result_retrieval::ToolResultReadPolicy>,
+    pub host_path_policy: Option<crate::tools::spec::HostPathPolicy>,
+    /// Host-selected directory for this engine's durable approval receipts.
+    pub host_approval_receipts_dir: Option<std::path::PathBuf>,
+    /// An embedding host may give each shell its own read masks when
+    /// in-process tools use a session-owned host path policy.
+    pub shell_denied_read_paths: Option<Vec<PathBuf>>,
+}
+
 /// Configuration for the engine
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -427,6 +449,8 @@ pub struct EngineConfig {
     pub lsp_config: Option<crate::lsp::LspConfig>,
     /// Durable runtime services exposed to model-visible tools.
     pub runtime_services: RuntimeToolServices,
+    /// Optional per-engine policies supplied by an embedding host.
+    pub host: EngineHostOptions,
     /// Per-role/type sub-agent model overrides already resolved from config.
     pub subagent_model_overrides: HashMap<String, String>,
     /// Merged fleet roster (built-ins + config + personal/workspace agent
@@ -543,10 +567,8 @@ pub struct EngineConfig {
     /// User-configured bwrap mount extensions (#5410): extra read-only roots
     /// and writable device nodes such as `/dev/null`.
     pub bwrap_extensions: crate::sandbox::BwrapMountExtensions,
-    /// Sandbox read deny-list (S1). One source of truth for two enforcement
-    /// points: the OS wrappers get its subtree paths, and the in-process
-    /// file-reading tools consult it directly (they run inside the harness
-    /// process and are never wrapped by `sandbox-exec` or `bwrap`).
+    /// Read deny-list for in-process file tools. The OS sandbox uses its
+    /// subtree paths by default.
     /// Defense-in-depth, not a security boundary — see
     /// `crate::sandbox::read_guard` for what it does and does not stop.
     pub read_denylist: crate::sandbox::read_guard::ReadDenylist,
@@ -627,6 +649,7 @@ impl Default for EngineConfig {
                 crate::snapshot::DEFAULT_MAX_WORKSPACE_BYTES_FOR_SNAPSHOT,
             lsp_config: None,
             runtime_services: RuntimeToolServices::default(),
+            host: Default::default(),
             subagent_model_overrides: HashMap::new(),
             fleet_roster: std::sync::Arc::new(crate::fleet::roster::FleetRoster::built_ins_only()),
             memory_enabled: false,
@@ -1202,6 +1225,7 @@ pub struct Engine {
     /// clients remain temporarily available to provider-specific helper tools
     /// while those boundaries migrate independently.
     model_client: Option<SharedModelClient>,
+    primary_request_context: Option<Box<dyn Fn() -> Option<PrimaryRequestContext> + Send + Sync>>,
     /// Test/embedding seam: an explicitly injected provider-neutral client
     /// remains the I/O authority while typed routes still validate receipts,
     /// endpoint metadata, and budgets.
@@ -2432,17 +2456,22 @@ impl Engine {
             .shell_manager
             .clone()
             .unwrap_or_else(|| new_shared_shell_manager(config.workspace.clone()));
+        let denied_read_paths = config
+            .host
+            .shell_denied_read_paths
+            .clone()
+            .unwrap_or_else(|| config.read_denylist.subtree_paths());
         match shell_manager.lock() {
             Ok(mut manager) => {
                 manager.set_prefer_bwrap(config.prefer_bwrap);
                 manager.set_bwrap_extensions(config.bwrap_extensions.clone());
-                manager.set_denied_read_subpaths(config.read_denylist.subtree_paths());
+                manager.set_denied_read_subpaths(denied_read_paths);
             }
             Err(poisoned) => {
                 let mut manager = poisoned.into_inner();
                 manager.set_prefer_bwrap(config.prefer_bwrap);
                 manager.set_bwrap_extensions(config.bwrap_extensions.clone());
-                manager.set_denied_read_subpaths(config.read_denylist.subtree_paths());
+                manager.set_denied_read_subpaths(denied_read_paths);
             }
         }
         // Coordination reservations validate in-flight shell jobs against
@@ -2499,13 +2528,20 @@ impl Engine {
         let active_turn_tool_security = config.turn_tool_security.clone();
         let control_plane_restricted = active_turn_tool_security.is_some();
         let shared_auto_review_policy = Arc::new(config.auto_review_policy.clone());
-        #[cfg(not(test))]
-        let approval_receipt_store =
-            ApprovalReceiptStore::default_location().map_err(|err| err.to_string());
-        #[cfg(test)]
-        let approval_receipt_store = Ok(ApprovalReceiptStore::new(
-            std::env::temp_dir().join(format!("codewhale-approval-tests-{}", uuid::Uuid::new_v4())),
-        ));
+        let approval_receipt_store = if let Some(root) = &config.host.host_approval_receipts_dir {
+            Ok(ApprovalReceiptStore::new(root.clone()))
+        } else {
+            #[cfg(not(test))]
+            {
+                ApprovalReceiptStore::default_location().map_err(|err| err.to_string())
+            }
+            #[cfg(test)]
+            {
+                Ok(ApprovalReceiptStore::new(std::env::temp_dir().join(
+                    format!("codewhale-approval-tests-{}", uuid::Uuid::new_v4()),
+                )))
+            }
+        };
         // R1: seed the wall clock from the config the engine is built with.
         // `run_turn` restarts it per turn; this initial value only matters
         // for hosts that inspect the engine before the first turn.
@@ -2518,6 +2554,7 @@ impl Engine {
             authoritative_route_config: None,
             deepseek_client,
             model_client,
+            primary_request_context: None,
             model_client_injected: false,
             deepseek_client_error,
             api_key_env_only_recovery,
@@ -4146,9 +4183,13 @@ impl Engine {
                         // point by genuine user prompt — a bare role scan would
                         // land mid-turn on a tool_result and keep the old
                         // prompt plus its tool round-trips in history.
-                        let idx = match crate::runtime_handoff::edit_last_turn_target(
-                            &self.session.messages,
-                        ) {
+                        let messages = &self.session.messages;
+                        let target = if self.primary_request_context.is_some() {
+                            crate::runtime_handoff::edit_last_conversational_turn_target(messages)
+                        } else {
+                            crate::runtime_handoff::edit_last_turn_target(messages)
+                        };
+                        let idx = match target {
                             crate::runtime_handoff::EditLastTurnTarget::Editable(idx) => idx,
                             crate::runtime_handoff::EditLastTurnTarget::Unsupported => {
                                 self.reject_edit_last_turn(submission_id.clone(), ErrorEnvelope::new(
@@ -4740,15 +4781,16 @@ impl Engine {
         if let Some(transition) = authority_transition.as_ref() {
             lines.push(transition.render());
         }
-        // On ordinary external turns the user's own message is authoritative by
-        // construction, so provenance is redundant. On non-external turns
-        // (sub-agent handoff, runtime events) the *reduced* authority is the
-        // sole signal, so surface it as one condensed line.
+        // Non-external turns carry reduced authority. A host supplying
+        // request-scoped context also needs a positive anchor when the user's
+        // whole text quotes an old unauthenticated runtime message verbatim.
         if !provenance.can_authorize_work() {
             lines.push(format!(
                 "Input provenance: {} (non-authoritative)",
                 provenance.as_str()
             ));
+        } else if self.primary_request_context.is_some() {
+            lines.push(crate::runtime_handoff::EXTERNAL_USER_PROVENANCE_LINE.into());
         }
         // #3947: when runtime policy narrowed this turn's authority, the model
         // learns that it happened, why, and the exact sentence the user saw.
@@ -4895,6 +4937,8 @@ impl Engine {
         let mut content = self.user_content_blocks(text);
         if let Some(turn_metadata) = turn_metadata {
             content.push(turn_metadata);
+        } else if self.primary_request_context.is_some() && provenance.can_authorize_work() {
+            content.push(crate::runtime_handoff::external_user_turn_metadata());
         }
         Message {
             role: Role::User,
@@ -4976,6 +5020,8 @@ impl Engine {
         let mut content = self.user_content_blocks(text);
         if let Some(turn_metadata) = turn_metadata {
             content.push(turn_metadata);
+        } else if self.primary_request_context.is_some() && provenance.can_authorize_work() {
+            content.push(crate::runtime_handoff::external_user_turn_metadata());
         }
         Message {
             role: Role::User,
@@ -5592,7 +5638,7 @@ impl Engine {
             )
             .await;
             Some(SubAgentForkContext {
-                messages: self.messages_with_turn_metadata(),
+                messages: self.model_messages(),
                 structured_state_block: state.to_system_block(),
                 // Resolve at spawn time so a todo_write earlier in this turn
                 // reaches the child rather than freezing turn-start state.
@@ -5727,8 +5773,8 @@ impl Engine {
                 // #4042: stamp the session's --disallowed-tools onto the parent
                 // runtime so every model-spawned sub-agent inherits the deny-list
                 // (plan-mode role override above is intentionally before this).
-                rt.worker_profile.denied_tools =
-                    self.config.disallowed_tools.clone().unwrap_or_default();
+                rt.worker_profile
+                    .seed_operator_denies(self.config.disallowed_tools.as_deref());
                 if let Some(context) = fork_context_for_runtime.clone() {
                     rt = rt.with_fork_context(context);
                 }
@@ -6628,7 +6674,7 @@ impl Engine {
                 })
                 .clone();
 
-            let advisor_messages: Vec<crate::models::Message> = self.session.messages.to_vec();
+            let advisor_messages = self.model_messages();
             let advisor_config = self.config.advisor_config.clone();
             let advisor_model = self.session.model.clone();
             let advisor_tx = self.tx_event.clone();
@@ -6687,7 +6733,10 @@ impl Engine {
         config
             .workspace
             .get_or_insert_with(|| self.config.workspace.clone());
-        PreparedCompactionEnvelope::new(config)
+        let mut prepared = PreparedCompactionEnvelope::new(config);
+        prepared.omit_legacy_context_updates = self.config.host.omit_legacy_context_updates;
+        prepared.model_history_projection = self.config.host.model_history_projection.clone();
+        prepared
     }
 
     async fn handle_manual_compaction_op(
@@ -7453,7 +7502,8 @@ impl Engine {
         if matches!(mode, AppMode::Plan) {
             rt.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
         }
-        rt.worker_profile.denied_tools = self.config.disallowed_tools.clone().unwrap_or_default();
+        rt.worker_profile
+            .seed_operator_denies(self.config.disallowed_tools.as_deref());
         Some(rt)
     }
 
@@ -7556,7 +7606,7 @@ impl Engine {
             route.model.clone(),
             self.session.workspace.clone(),
             self.session.system_prompt.clone(),
-            self.session.messages.clone().into(),
+            self.model_messages(),
         ))
         .with_cancel_token(self.cancel_token.clone())
         .with_shell_policy(self.effective_turn_shell_policy(authority.shell_policy()))
@@ -7602,6 +7652,17 @@ impl Engine {
         ctx.search_provider = self.config.search_provider;
         ctx.search_api_key = self.config.search_api_key.clone();
         ctx.search_base_url = self.config.search_base_url.clone();
+        ctx.tool_result_read_policy = self.config.host.tool_result_read_policy;
+        ctx.host_path_policy = self.config.host.host_path_policy.clone();
+        ctx.model_history_projection = self.config.host.model_history_projection.clone();
+        ctx.omit_legacy_context_updates = self.config.host.omit_legacy_context_updates;
+        ctx.model_request_admission = route
+            .api_config
+            .model_http_policy
+            .as_ref()
+            .and_then(|policy| policy.request_admission());
+        ctx.runtime_thread_inference_unrelated = self.api_config.runtime_thread_inference_unrelated
+            || route.api_config.runtime_thread_inference_unrelated;
         ctx.route_capabilities = route.capabilities;
         if route.capabilities.server_side_web_search.is_supported() {
             ctx.provider_native_search = route
@@ -8618,7 +8679,11 @@ impl Engine {
         if known_text == current_text {
             return None;
         }
-        let summary = crate::prefix_cache::context_update_message(&known_text, &current_text)?;
+        let summary = crate::prefix_cache::context_update_message_for_host(
+            &known_text,
+            &current_text,
+            self.config.host.omit_legacy_context_updates,
+        )?;
         self.session.context_update_baseline = Some(current_text);
         if let Some(pm) = self.session.prefix_stability.as_mut() {
             pm.note_context_update();
@@ -9256,8 +9321,24 @@ fn apply_patch_permission_paths(input: &Value) -> Vec<String> {
 
 /// Spawn the engine in a background task
 pub fn spawn_engine(config: EngineConfig, api_config: &Config) -> EngineHandle {
-    let (engine, mut handle) = Engine::new(config, api_config);
+    let (engine, handle) = Engine::new(config, api_config);
+    spawn_engine_loop(engine, handle)
+}
 
+/// Spawn an ordinary engine with a host contribution evaluated for each
+/// primary model request. Secondary operations such as compaction and local
+/// preview continue to use just the conversation and their own inputs.
+pub fn spawn_engine_with_primary_request_context(
+    config: EngineConfig,
+    api_config: &Config,
+    context: impl Fn() -> Option<PrimaryRequestContext> + Send + Sync + 'static,
+) -> EngineHandle {
+    let (mut engine, handle) = Engine::new(config, api_config);
+    engine.primary_request_context = Some(Box::new(context));
+    spawn_engine_loop(engine, handle)
+}
+
+fn spawn_engine_loop(engine: Engine, mut handle: EngineHandle) -> EngineHandle {
     // Keep the large run future boxed before entering the supervisor.
     let (run, completion) = run_completion::observe(Box::pin(engine.run()));
     handle.run_completion = Some(completion);
@@ -9765,7 +9846,9 @@ mod approval;
 mod context;
 mod handle;
 mod idle_shutdown;
+mod request_context;
 mod run_completion;
+pub use request_context::{PrimaryRequestContext, PrimaryRequestInputContext};
 pub use run_completion::EngineRunCompletion;
 pub mod preview;
 pub(crate) use self::dispatch::bounded_raw_arguments_excerpt;

@@ -35,7 +35,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::tools::spec::ToolResult;
 
@@ -43,6 +43,7 @@ use crate::tools::spec::ToolResult;
 pub const SPILLOVER_DIR_NAME: &str = "tool_outputs";
 
 const LEGACY_SPILLOVER_OWNER_SCHEMA_VERSION: u32 = 1;
+pub const LEGACY_SPILLOVER_OWNER_MAX_BYTES: usize = 4096;
 
 /// Session proof for compatibility payloads kept in the historical global
 /// `tool_outputs/` directory.
@@ -52,13 +53,46 @@ const LEGACY_SPILLOVER_OWNER_SCHEMA_VERSION: u32 = 1;
 /// when this sidecar names the active origin session and still matches the
 /// immutable bytes being returned.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub(crate) struct LegacySpilloverOwnership {
-    pub schema_version: u32,
-    pub origin_session: String,
+pub struct LegacySpilloverOwnership {
+    pub(crate) schema_version: u32,
+    pub(crate) origin_session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id_digest: Option<String>,
-    pub digest: String,
-    pub size_bytes: u64,
+    pub(crate) tool_call_id_digest: Option<String>,
+    pub(crate) digest: String,
+    pub(crate) size_bytes: u64,
+}
+
+impl LegacySpilloverOwnership {
+    /// Decode the bounded proof read from an already opened metadata file.
+    pub fn from_json(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() > LEGACY_SPILLOVER_OWNER_MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "legacy spillover ownership requires a small local file",
+            ));
+        }
+        let ownership: Self = serde_json::from_slice(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if ownership.schema_version != LEGACY_SPILLOVER_OWNER_SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported legacy spillover ownership schema",
+            ));
+        }
+        Ok(ownership)
+    }
+
+    pub fn belongs_to(&self, session_id: &str) -> bool {
+        self.origin_session == session_id
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub fn matches_payload(&self, size_bytes: u64, digest: &str) -> bool {
+        self.size_bytes == size_bytes && self.digest == digest
+    }
 }
 
 /// Default threshold above which a tool result is a candidate for
@@ -84,23 +118,112 @@ pub(crate) static TEST_SPILLOVER_GUARD: std::sync::Mutex<()> = std::sync::Mutex:
 /// this). Callers should treat `None` as "spillover unavailable" and
 /// degrade gracefully rather than fail the tool call.
 #[must_use]
-pub fn spillover_root() -> Option<PathBuf> {
+pub fn legacy_spillover_storage_roots() -> Vec<PathBuf> {
     #[cfg(test)]
     if let Some(root) = TEST_SPILLOVER_ROOT
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clone()
     {
-        return Some(root);
+        return vec![root];
     }
 
-    let home = crate::config::effective_home_dir()?;
-    let primary = home.join(".codewhale").join(SPILLOVER_DIR_NAME);
-    let legacy = home.join(".deepseek").join(SPILLOVER_DIR_NAME);
-    if primary.exists() || !legacy.exists() {
-        return Some(primary);
+    crate::config::effective_home_dir().map_or_else(Vec::new, |home| {
+        vec![
+            home.join(".codewhale").join(SPILLOVER_DIR_NAME),
+            home.join(".deepseek").join(SPILLOVER_DIR_NAME),
+        ]
+    })
+}
+
+/// Serialize publication, pruning and host cleanup of a legacy output root.
+///
+/// Keep the lock next to the output directory so age-based pruning by older
+/// processes cannot remove it. A busy root can be retried without waiting
+/// indefinitely while holding a session mutation guard.
+pub fn with_legacy_spillover_lock<T>(
+    root: &Path,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    if !legacy_spillover_storage_roots()
+        .iter()
+        .any(|path| path == root)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unknown legacy spillover root",
+        ));
     }
-    Some(legacy)
+    let root_metadata = fs::symlink_metadata(root)?;
+    if !root_metadata.is_dir() || legacy_spillover_reparse_point(&root_metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "legacy spillover root is not a real directory",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let lock_file = options.open(root.with_extension("lock"))?;
+    let metadata = lock_file.metadata()?;
+    if !metadata.is_file() || legacy_spillover_reparse_point(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "legacy spillover lock is not a regular file",
+        ));
+    }
+    let mut lock = fd_lock::RwLock::new(lock_file);
+    let started = Instant::now();
+    let _guard = loop {
+        match lock.try_write() {
+            Ok(guard) => break guard,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && started.elapsed() < Duration::from_millis(250) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    operation()
+}
+
+fn legacy_spillover_reparse_point(_metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        _metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[must_use]
+pub fn spillover_root() -> Option<PathBuf> {
+    let mut roots = legacy_spillover_storage_roots().into_iter();
+    let preferred = roots.next()?;
+    if preferred.exists() {
+        return Some(preferred);
+    }
+    Some(roots.find(|root| root.exists()).unwrap_or(preferred))
 }
 
 /// Override the spillover root for tests without mutating `$HOME`.
@@ -118,12 +241,15 @@ pub(crate) fn set_test_spillover_root(root: Option<PathBuf>) -> Option<PathBuf> 
 /// treat that as "spillover unavailable" and skip the write.
 #[must_use]
 pub fn spillover_path(id: &str) -> Option<PathBuf> {
-    let sanitised = sanitise_id(id)?;
-    Some(spillover_root()?.join(format!("{sanitised}.txt")))
+    Some(spillover_root()?.join(legacy_spillover_file_name(id)?))
+}
+
+pub(super) fn legacy_spillover_file_name(id: &str) -> Option<String> {
+    sanitise_id(id).map(|id| format!("{id}.txt"))
 }
 
 #[must_use]
-pub(crate) fn legacy_spillover_ownership_path(payload_path: &Path) -> PathBuf {
+pub fn legacy_spillover_ownership_path(payload_path: &Path) -> PathBuf {
     let ordinary = payload_path.with_extension("owner.json");
     if ordinary
         .file_name()
@@ -187,8 +313,15 @@ fn publish_spillover_ownership(
         digest: crate::hashing::sha256_hex(bytes),
         size_bytes: bytes.len().try_into().unwrap_or(u64::MAX),
     };
+    write_spillover_ownership(payload_path, &ownership)
+}
+
+fn write_spillover_ownership(
+    payload_path: &Path,
+    ownership: &LegacySpilloverOwnership,
+) -> io::Result<PathBuf> {
     let sidecar = legacy_spillover_ownership_path(payload_path);
-    let encoded = serde_json::to_vec_pretty(&ownership)
+    let encoded = serde_json::to_vec_pretty(ownership)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     crate::utils::write_atomic(&sidecar, &encoded)?;
     Ok(sidecar)
@@ -197,25 +330,18 @@ fn publish_spillover_ownership(
 pub(crate) fn read_legacy_spillover_ownership(
     payload_path: &Path,
 ) -> io::Result<LegacySpilloverOwnership> {
-    let sidecar = legacy_spillover_ownership_path(payload_path);
-    if std::fs::symlink_metadata(&sidecar)?
-        .file_type()
-        .is_symlink()
-    {
+    read_spillover_ownership_sidecar(&legacy_spillover_ownership_path(payload_path))
+}
+
+fn read_spillover_ownership_sidecar(sidecar: &Path) -> io::Result<LegacySpilloverOwnership> {
+    let metadata = std::fs::symlink_metadata(sidecar)?;
+    if !metadata.is_file() || metadata.len() > LEGACY_SPILLOVER_OWNER_MAX_BYTES as u64 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "legacy spillover ownership sidecar must not be a symlink",
+            "legacy spillover ownership requires a small local file",
         ));
     }
-    let ownership = serde_json::from_slice::<LegacySpilloverOwnership>(&std::fs::read(sidecar)?)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if ownership.schema_version != LEGACY_SPILLOVER_OWNER_SCHEMA_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported legacy spillover ownership schema",
-        ));
-    }
-    Ok(ownership)
+    LegacySpilloverOwnership::from_json(&std::fs::read(sidecar)?)
 }
 
 /// Resolve the spillover-file path for a SHA256 content hash. Separate
@@ -226,11 +352,12 @@ pub(crate) fn read_legacy_spillover_ownership(
 /// case-insensitive matching is done by the caller.
 #[must_use]
 pub fn sha_spillover_path(sha: &str) -> Option<PathBuf> {
+    Some(spillover_root()?.join(legacy_spillover_sha_file_name(sha)?))
+}
+
+pub(super) fn legacy_spillover_sha_file_name(sha: &str) -> Option<String> {
     let sha = sha.trim().to_ascii_lowercase();
-    if !is_valid_sha256(&sha) {
-        return None;
-    }
-    Some(spillover_root()?.join(format!("sha_{sha}.txt")))
+    is_valid_sha256(&sha).then(|| format!("sha_{sha}.txt"))
 }
 
 /// True when `s` is a 64-character lowercase ASCII hex string. Used
@@ -270,17 +397,75 @@ pub fn write_sha_spillover(sha: &str, content: &str) -> io::Result<PathBuf> {
 /// then renamed into place. Failures bubble up as `io::Error` so the
 /// caller can decide whether to surface them.
 pub fn write_spillover(id: &str, content: &str) -> io::Result<PathBuf> {
+    write_compatibility_output(id, content, None)
+}
+
+fn write_compatibility_output(
+    id: &str,
+    content: &str,
+    origin_session: Option<&str>,
+) -> io::Result<PathBuf> {
     let path = spillover_path(id).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "could not resolve spillover path (empty/invalid id or missing home directory)",
         )
     })?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    crate::utils::write_atomic(&path, content.as_bytes())?;
+    let root = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "legacy output has no root"))?;
+    fs::create_dir_all(root)?;
+    with_legacy_spillover_lock(root, || {
+        let existing = match read_legacy_spillover_ownership(&path) {
+            Ok(proof) => Some(proof),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if existing
+            .as_ref()
+            .is_some_and(|proof| !origin_session.is_some_and(|session| proof.belongs_to(session)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "legacy spillover path belongs to another session",
+            ));
+        }
+        let Some(session) = origin_session else {
+            return crate::utils::write_atomic(&path, content.as_bytes());
+        };
+        if existing.is_none() {
+            require_unpublished_spillover_path(&path)?;
+        }
+        // Keep the session owner visible to private-path policy. The new
+        // proof already binds the new call and its exact bytes before the
+        // payload can replace the previous one.
+        let proof = publish_spillover_ownership_for_call(&path, session, id, content.as_bytes())?;
+        let written = crate::utils::write_atomic(&path, content.as_bytes());
+        if written.is_err() {
+            // write_atomic reports errors before committing its rename.
+            // Restore the last published proof while the root lock is held.
+            let restore = match existing {
+                Some(previous) => write_spillover_ownership(&path, &previous).map(|_| ()),
+                None => fs::remove_file(proof),
+            };
+            if let Err(error) = restore {
+                tracing::warn!(target: "spillover", ?error, "legacy spillover proof rollback failed");
+            }
+        }
+        written
+    })?;
     Ok(path)
+}
+
+fn require_unpublished_spillover_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "legacy spillover path is already in use",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Drop spillover files older than `max_age`. Returns the number of
@@ -294,23 +479,29 @@ pub fn prune_older_than(max_age: Duration) -> io::Result<usize> {
     if !root.exists() {
         return Ok(0);
     }
+    with_legacy_spillover_lock(&root, || prune_legacy_root(&root, max_age))
+}
+
+fn prune_legacy_root(root: &Path, max_age: Duration) -> io::Result<usize> {
     let cutoff = SystemTime::now()
         .checked_sub(max_age)
         .unwrap_or(SystemTime::UNIX_EPOCH);
+    let paths = fs::read_dir(root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    // Keep a proof as long as its payload could still be read. If this sweep
+    // removes the payload, the orphan proof is eligible at the next sweep.
+    let live_proofs: std::collections::HashSet<_> = paths
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .map(|path| legacy_spillover_ownership_path(path))
+        .collect();
     let mut pruned = 0usize;
-    for entry in fs::read_dir(&root)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::warn!(target: "spillover", ?err, "skipping unreadable dir entry");
-                continue;
-            }
-        };
-        let path = entry.path();
-        if !path.is_file() {
+    for path in paths {
+        if live_proofs.contains(&path) || !path.is_file() {
             continue;
         }
-        let modified = match entry.metadata().and_then(|m| m.modified()) {
+        let modified = match fs::symlink_metadata(&path).and_then(|metadata| metadata.modified()) {
             Ok(t) => t,
             Err(err) => {
                 tracing::warn!(target: "spillover", ?err, ?path, "skipping unreadable mtime");
@@ -547,8 +738,9 @@ fn apply_spillover_inner(
     tool_id: &str,
     artifact_context: Option<ArtifactSpilloverContext<'_>>,
 ) -> Option<PathBuf> {
-    if !crate::tools::large_output_router::classic_output_routing_enabled()
-        && let Some(context) = artifact_context
+    if let Some(context) = artifact_context
+        && (!crate::tools::large_output_router::classic_output_routing_enabled()
+            || crate::artifacts::uses_host_session_artifacts(context.session_id))
     {
         return apply_adaptive_evidence_inner(result, tool_id, context);
     }
@@ -564,57 +756,31 @@ fn apply_spillover_inner(
     {
         return None;
     }
-    let outcome = match maybe_spillover(
+    let published_legacy_path = match write_compatibility_output(
         tool_id,
         &original_content,
-        SPILLOVER_THRESHOLD_BYTES,
-        SPILLOVER_HEAD_BYTES,
+        artifact_context.map(|context| context.session_id),
     ) {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return None,
+        Ok(path) => Some(path),
         Err(err) => {
             tracing::warn!(
                 target: "spillover",
                 ?err,
                 tool_id,
-                "spillover write failed; passing original content through"
+                "legacy spillover publication failed"
             );
-            return None;
+            None
         }
     };
-    let (_head, path) = outcome;
     let (head, tail) = head_tail_windows(
         &original_content,
         SPILLOVER_HEAD_BYTES,
         SPILLOVER_TAIL_BYTES,
     );
     let digest = crate::hashing::sha256_hex(original_content.as_bytes());
-    let path_str = path.display().to_string();
-
-    // Keep publishing the legacy ownership proof even though the model-facing
-    // footer no longer mentions retrieval: the tool-details pager authorizes
-    // legacy spillover reads through this sidecar.
-    let legacy_recovery_available = if let Some(context) = artifact_context {
-        match publish_spillover_ownership_for_call(
-            &path,
-            context.session_id,
-            tool_id,
-            original_content.as_bytes(),
-        ) {
-            Ok(_) => true,
-            Err(err) => {
-                tracing::warn!(
-                target: "spillover",
-                ?err,
-                    tool_id,
-                    "legacy spillover ownership publication failed"
-                    );
-                false
-            }
-        }
-    } else {
-        true
-    };
+    let legacy_path = published_legacy_path
+        .as_ref()
+        .map(|path| path.display().to_string());
 
     let mut artifact_path = None;
     if let Some(context) = artifact_context {
@@ -685,26 +851,26 @@ fn apply_spillover_inner(
     }
 
     if artifact_path.is_none() {
-        if !legacy_recovery_available {
-            // Both stores failed to publish a recoverable copy. Keep the raw
-            // result rather than advertise an unowned compatibility payload.
-            return None;
-        }
+        // Both stores can fail. Keep the raw result if there is no proof for
+        // an available compatibility payload.
+        let path = legacy_path.as_deref()?;
         // Legacy fallback: no session artifact was written, so there is no
         // `art_<id>` ref to hand over. Name the exact writer ID, which may
         // differ from the provider tool_use_id in a child worker.
-        result.content = truncated_preview(head, tail, &original_content, &path_str, None, tool_id);
+        result.content = truncated_preview(head, tail, &original_content, path, None, tool_id);
     }
 
     let obj = metadata_object_mut(result);
     if let Some((absolute_path, relative_path, record)) = artifact_path.as_ref() {
         stamp_artifact_metadata(obj, absolute_path, relative_path, record);
-        obj.insert(
-            "legacy_spillover_path".into(),
-            serde_json::Value::String(path_str),
-        );
-    } else {
-        obj.insert("spillover_path".into(), serde_json::Value::String(path_str));
+        if let Some(path) = legacy_path {
+            obj.insert(
+                "legacy_spillover_path".into(),
+                serde_json::Value::String(path),
+            );
+        }
+    } else if let Some(path) = legacy_path {
+        obj.insert("spillover_path".into(), serde_json::Value::String(path));
     }
     if let Some(obj) = result
         .metadata
@@ -737,7 +903,7 @@ fn apply_spillover_inner(
     }
     artifact_path
         .map(|(absolute_path, _, _)| absolute_path)
-        .or(Some(path))
+        .or(published_legacy_path)
 }
 
 /// The result's metadata as a JSON object, created when absent. Metadata that
@@ -1383,6 +1549,79 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[test]
+    fn forkguard_host_legacy_spillover_cleanup_reuses_proof_validation() {
+        let scratch = tempdir().unwrap();
+        let payload = scratch.path().join("legacy-output.txt");
+        let bytes = b"synthetic historical output";
+        std::fs::write(&payload, bytes).unwrap();
+        let owner =
+            publish_spillover_ownership_for_call(&payload, "fixture", "call-1", bytes).unwrap();
+        assert_eq!(owner, legacy_spillover_ownership_path(&payload));
+        let proof = LegacySpilloverOwnership::from_json(&std::fs::read(owner).unwrap()).unwrap();
+        assert!(proof.belongs_to("fixture"));
+        assert!(!proof.belongs_to("other"));
+        assert!(proof.matches_payload(bytes.len() as u64, &crate::hashing::sha256_hex(bytes)));
+        assert!(!proof.matches_payload(bytes.len() as u64, &crate::hashing::sha256_hex(b"other")));
+        assert!(
+            LegacySpilloverOwnership::from_json(&[0; LEGACY_SPILLOVER_OWNER_MAX_BYTES + 1])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn forkguard_classic_spillover_publication_and_prune_share_host_lock() {
+        let _g = setup();
+        let scratch = tempdir().unwrap();
+        with_test_home(scratch.path(), || {
+            let path = write_compatibility_output("fixture", "initial data", Some("first"))
+                .expect("first publication");
+            let root = path.parent().unwrap();
+            with_legacy_spillover_lock(root, || {
+                let blocked = write_compatibility_output("fixture", "replacement", Some("second"))
+                    .unwrap_err();
+                assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+                assert_eq!(
+                    prune_older_than(Duration::ZERO).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(fs::read_to_string(&path).unwrap(), "initial data");
+                assert!(
+                    read_legacy_spillover_ownership(&path)
+                        .unwrap()
+                        .belongs_to("first")
+                );
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(
+                write_compatibility_output("fixture", "replacement", Some("second"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "initial data");
+            assert!(
+                read_legacy_spillover_ownership(&path)
+                    .unwrap()
+                    .belongs_to("first")
+            );
+            let updated = "same session update";
+            write_compatibility_output("fixture", updated, Some("first")).unwrap();
+            let refreshed = read_legacy_spillover_ownership(&path).unwrap();
+            assert!(refreshed.belongs_to("first"));
+            assert!(refreshed.matches_payload(
+                updated.len() as u64,
+                &crate::hashing::sha256_hex(updated.as_bytes())
+            ));
+            let next = write_compatibility_output("next", "replacement", Some("second")).unwrap();
+            let proof = read_legacy_spillover_ownership(&next).unwrap();
+            assert!(proof.belongs_to("second"));
+            assert!(proof.matches_payload(11, &crate::hashing::sha256_hex(b"replacement")));
+        });
+    }
+
     /// Tests in this module serialize through this guard because they mutate
     /// process-global test storage roots. Without it, cargo's parallel runner
     /// would observe interleaved overrides.
@@ -1599,14 +1838,17 @@ mod tests {
         with_test_home(tmp.path(), || {
             let fresh = write_spillover("fresh", "x").unwrap();
             let stale = write_spillover("stale", "y").unwrap();
+            let proof = publish_legacy_spillover_ownership(&fresh, "fixture", b"x").unwrap();
 
             // Backdate `stale` to 30 days ago.
             let thirty_days = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
             filetime_set_modified(&stale, thirty_days);
+            filetime_set_modified(&proof, thirty_days);
 
             let pruned = prune_older_than(SPILLOVER_MAX_AGE).unwrap();
             assert_eq!(pruned, 1);
             assert!(fresh.exists());
+            assert!(proof.exists());
             assert!(!stale.exists());
         });
     }
@@ -1681,7 +1923,10 @@ mod tests {
     #[test]
     fn apply_spillover_truncates_and_stamps_metadata_above_threshold() {
         let _g = setup();
-        let tmp = tempdir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("focused-")
+            .tempdir()
+            .unwrap();
         with_test_home(tmp.path(), || {
             // 200 KiB body — well above the 100 KiB threshold.
             let big = "X".repeat(200 * 1024);
@@ -1711,11 +1956,12 @@ mod tests {
                 "the classic footer must teach the working retrieval route: {}",
                 &result.content[result.content.len().saturating_sub(400)..]
             );
-            assert!(!result.content.contains("read_file"));
-            assert!(!result.content.contains("sed"));
+            let guidance = result.content.replace(&path.display().to_string(), "");
+            assert!(!guidance.contains("read_file"));
+            assert!(!guidance.contains("sed"));
 
             // Full bytes are on disk at the returned path.
-            assert!(path.exists(), "spillover file missing: {path:?}");
+            assert!(path.exists(), "spillover file missing");
             let body = fs::read_to_string(&path).unwrap();
             assert_eq!(body.len(), 200 * 1024);
 

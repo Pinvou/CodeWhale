@@ -316,13 +316,8 @@ pub(crate) async fn execute_read_media(
     }
 
     // 2. Resolve path and protect credentials (including symlink/canonicalization escapes)
-    // S1/F2: the deny-list check on the caller's raw spelling runs BEFORE
-    // `resolve_path` — resolution canonicalizes a workspace symlink to the
-    // secret's real location, and an error raised only afterwards would name
-    // that location. `read_guard::check` canonicalizes internally, so the raw
-    // spelling still matches by target; the resolved check below remains as
-    // defense in depth.
-    crate::tools::file::enforce_read_denylist(std::path::Path::new(path_str), "read_media")?;
+    let requested = std::path::Path::new(path_str);
+    crate::tools::file::check_requested_read_path(context, requested, "read_media")?;
     let file_path = match context.resolve_path(path_str) {
         Ok(path) => path,
         Err(primary_err) => {
@@ -350,7 +345,7 @@ pub(crate) async fn execute_read_media(
             "read_media cannot read Codewhale configuration or credential-store files; use `codewhale config list` or `codewhale auth status` for safe inspection",
         ));
     }
-    crate::tools::file::enforce_read_denylist(&file_path, "read_media")?;
+    crate::tools::file::enforce_read_denylist_for_request(&file_path, requested, "read_media")?;
 
     // Check cancellation immediately before dispatching blocking I/O and decode work
     if context
@@ -1416,15 +1411,16 @@ mod tests {
     #[tokio::test]
     async fn read_media_path_escape_is_rejected() {
         let dir = tempdir().unwrap();
-        let ctx = ToolContext::new(dir.path());
+        // Use an ordinary sibling file so only workspace containment is at
+        // issue, independent of platform-specific protected paths.
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(dir.path().join("outside.png"), b"fixture").unwrap();
+        let ctx = ToolContext::new(workspace);
         let tool = ReadMediaTool;
-        let input = json!({ "path": "../../etc/shadow" });
+        let input = json!({ "path": "../outside.png" });
         let err = tool.execute_rich(input, &ctx).await.unwrap_err();
-        assert!(
-            err.to_string().contains("escapes workspace") || err.to_string().contains("permission"),
-            "{}",
-            err
-        );
+        assert!(matches!(err, ToolError::PathEscape { .. }));
     }
 
     #[tokio::test]

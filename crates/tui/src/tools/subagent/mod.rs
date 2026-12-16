@@ -36,8 +36,8 @@ use crate::core::engine::tool_catalog::{
     TOOL_SEARCH_NAME, active_tools_for_request, apply_native_tool_deferral,
     bounded_toolbox_eviction_note, ensure_advanced_tooling, execute_tool_search_with_cache,
     initial_active_tools, is_tool_search_tool, park_toolbox_eviction, remove_toolbox_drops,
-    render_toolbox_eviction_notes, tool_matches_any_rule, toolbox_oversize_reason,
-    touch_cached_tool_after_execution,
+    render_toolbox_eviction_notes, rule_matches_tool, tool_matches_any_rule,
+    toolbox_oversize_reason, touch_cached_tool_after_execution,
 };
 use crate::core::events::{AgentProgressEventMeta, Event};
 use crate::core::session::{PendingToolboxEviction, ToolActivationCache, ToolboxEvictionTrigger};
@@ -407,7 +407,7 @@ fn subagent_perf_enabled() -> bool {
 
 const VALID_SUBAGENT_TYPES: &str = "general, explore, planner, reviewer, implement, test, advisor, custom \
      (legacy aliases remain accepted: worker, scout, builder, verifier, consultant, general-purpose, general_purpose, default, exploration/explorer, plan/planning/awaiter, review/code-review/code_review, implementer/implementation, verify/verification/validator/tester, oracle)";
-const SUBAGENT_TYPE_DESCRIPTION: &str = "Fleet role for this delegated worker. general: full tool access for multi-step tasks; write-capable, so it claims the parent workspace unless write_roots narrows it — parallel generals without disjoint write_roots contend, so prefer a read-only role for research fan-outs. explore: fast read-only exploration. planner: grounded strategy with read-only probes. reviewer: reads and grades code. implement: lands focused code changes; write-capable under the same workspace-claim rules as general, so parallel implements need disjoint write_roots or worktree=true. test: runs tests/validation gates and reports evidence. advisor: read-only high-reasoning counsel for judgement calls and design critique. custom: the tools listed in allowed_tools on the parent's posture; without an explicit write authority it starts read-only and never contends. Legacy aliases remain accepted at deserialization boundaries.";
+const SUBAGENT_TYPE_DESCRIPTION: &str = "Fleet role for this delegated worker. general: full tool access for multi-step tasks; write-capable, so it claims the parent workspace unless write_roots narrows it — parallel generals without disjoint write_roots contend, so prefer a read-only role for research fan-outs. explore: fast read-only exploration. planner: grounded strategy with read-only probes. reviewer: reads and grades code. implement: lands focused code changes; write-capable under the same workspace-claim rules as general, so parallel implements need disjoint write_roots or worktree=true. test: runs the built-in verification gates and reports evidence, with a bounded read-only shell — for in-session delegations — for gathering it; a read-only-shell parent clamps the gates (probes remain), a shell-less parent leaves neither, and custom commands are refused. advisor: read-only high-reasoning counsel for judgement calls and design critique. custom: the tools listed in allowed_tools on the parent's posture; without an explicit write authority it starts read-only and never contends. Legacy aliases remain accepted at deserialization boundaries.";
 
 // === Types ===
 
@@ -841,6 +841,9 @@ pub struct AgentWorkerRecord {
     pub result_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Structured provider error from the winning terminal model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_model_error_code: Option<String>,
     #[serde(default)]
     pub steps_taken: u32,
     #[serde(default)]
@@ -889,6 +892,7 @@ impl AgentWorkerRecord {
             latest_message: None,
             result_summary: None,
             error: None,
+            terminal_model_error_code: None,
             steps_taken: 0,
             events: VecDeque::new(),
         }
@@ -1815,9 +1819,24 @@ struct SpawnRequest {
     /// Extra tool deny-list from the caller, unioned with the parent runtime's
     /// inherited deny-list. Deny always wins over allow (#4042).
     disallowed_tools: Option<Vec<String>>,
+    /// True when `disallowed_tools` carries AUTOMATIC authority-derived
+    /// clamp rules rather than genuine caller or operator restrictions.
+    /// The flag never rides the model-facing input: the parse hardcodes
+    /// `false`, and only the exact-Fleet Workflow call of
+    /// `spawn_subagent_from_input` stamps `true` for its derived
+    /// `ChildAuthority` deny list at the call boundary. Provenance matters: the carve-out override
+    /// reads the explicit-bookkeeping set to decide which denials a
+    /// bounded surface may lift, so an automatic clamp recorded as
+    /// explicit would let that override veto the clamp itself and erase
+    /// the bounded surface the authority deliberately kept (review
+    /// 5911268495).
+    disallowed_tools_from_authority: bool,
     /// When true (default), the child inherits the parent runtime's
-    /// `disallowed_tools`. Set `false` to start the child with a clean slate
-    /// (only the explicit `disallowed_tools` above, if any, then apply).
+    /// `disallowed_tools`. Set `false` to drop the inherited PREFERENCE
+    /// denies: rules that shape-match an enforced ceiling survive as
+    /// posture denials (in both ledgers, so their operator provenance
+    /// survives with them), and the caller's own `disallowed_tools` list
+    /// still applies on top.
     inherit_disallowed_tools: bool,
     /// Declared child write authority. Not schema decoration: `ReadOnly`
     /// narrows the child worker profile's write permission before spawn, so a
@@ -2581,6 +2600,28 @@ pub struct SubAgentRuntime {
 }
 
 impl SubAgentRuntime {
+    /// Construct the native Agent runtime from an embedder's already-resolved
+    /// configuration without requiring access to the private client module.
+    /// No permissions, tools, history or host services are added here.
+    pub fn from_config(
+        config: &crate::config::Config,
+        context: ToolContext,
+        allow_shell: bool,
+        event_tx: Option<mpsc::Sender<Event>>,
+        manager: SharedSubAgentManager,
+    ) -> Result<Self> {
+        let client = DeepSeekClient::new(config)?;
+        Ok(Self::new(
+            client,
+            config.default_model(),
+            context,
+            allow_shell,
+            event_tx,
+            manager,
+        )
+        .with_api_config(config.clone()))
+    }
+
     /// Create a top-level runtime configuration for sub-agent execution.
     /// Use this from the engine when constructing the runtime that the
     /// parent's tool registry passes through. Children should derive their
@@ -2865,6 +2906,9 @@ impl SubAgentRuntime {
     /// docs). Engine-only wiring; test and legacy runtimes may leave it unset.
     #[must_use]
     pub fn with_api_config(mut self, config: crate::config::Config) -> Self {
+        if config.runtime_thread_inference_unrelated {
+            self.context.runtime_thread_inference_unrelated = true;
+        }
         self.api_config = Some(std::sync::Arc::new(config));
         self
     }
@@ -3294,16 +3338,13 @@ pub const COORDINATION_LOCK_TIMEOUT_MARKER: &str =
 impl CoordinationProcessLock {
     fn acquire(state_root: &Path) -> Result<Self> {
         let requested_root = normalize_subagent_workspace(state_root);
-        let lock_dir = requested_root.join(".codewhale").join("state");
+        let lock_dir = subagent_state_directory(&requested_root);
         fs::create_dir_all(&lock_dir)?;
         // Creating a missing root can change its canonical spelling on
         // Windows (for example by adding a `\\?\` prefix). Re-resolve both
         // sides before checking containment.
         let state_root = normalize_subagent_workspace(state_root);
-        let lock_path = state_root
-            .join(".codewhale")
-            .join("state")
-            .join(SUBAGENT_STATE_LOCK_FILE);
+        let lock_path = subagent_state_directory(&state_root).join(SUBAGENT_STATE_LOCK_FILE);
         reject_root_relative_symlinks(&state_root, &lock_path)?;
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
@@ -4907,9 +4948,7 @@ impl SubAgentManager {
         } else {
             let legacy = checked_subagent_state_path(
                 &self.state_root,
-                &Path::new(".deepseek")
-                    .join("state")
-                    .join(SUBAGENT_STATE_FILE),
+                &legacy_subagent_state_directory(Path::new("")).join(SUBAGENT_STATE_FILE),
             )?;
             if legacy.exists() {
                 tracing::info!(
@@ -6901,6 +6940,7 @@ impl SubAgentManager {
             (
                 agent.agent_type.clone(),
                 build_resume_prompt(
+                    &runtime.context,
                     &agent.prompt,
                     checkpoint,
                     self.queued_mail.get(&agent_id),
@@ -7698,22 +7738,34 @@ impl SubAgentManager {
         };
         let runtime_profile = match options.preserve_runtime_profile.clone() {
             Some(preserved) => {
-                runtime.worker_profile = preserved.clone();
-                preserved
+                // A preserved record from the schema without the
+                // explicit-origin field carries ambiguous deny provenance:
+                // the conservative migration treats every ambiguous entry as
+                // operator-explicit, so a resume can never replace a fresh
+                // dual-stamped profile with an ambiguous one whose empty
+                // explicit set would let the bounded read-only bash
+                // carve-out override an untraceable restriction. A record
+                // stamped by the dual-ledger save skips the migration: its
+                // empty explicit set is meaningful provenance (clamp or
+                // authority rules stay liftable exactly as before the
+                // save — review 6033553944), not an ambiguity.
+                preserved.with_ambiguous_denies_treated_explicit()
             }
-            None => {
-                let profile = worker_profile_for_spawn(
-                    &runtime,
-                    &agent_type,
-                    &tool_profile,
-                    &agent.model,
-                    options.model_route.clone(),
-                    options.write_claim.is_some(),
-                );
-                runtime.worker_profile = profile.clone();
-                profile
-            }
-        };
+            None => worker_profile_for_spawn(
+                &runtime,
+                &agent_type,
+                &tool_profile,
+                &agent.model,
+                options.model_route.clone(),
+                options.write_claim.is_some(),
+            ),
+        }
+        // Persisted with the spec, so a later resume can tell a stamped
+        // dual-ledger record from a genuinely ambiguous schema-1 one. The
+        // live runtime carries the same stamped profile: the two copies of
+        // one record must not differ in provenance.
+        .with_persisted_explicit_denies();
+        runtime.worker_profile = runtime_profile.clone();
         // A child spawned from inside an isolated worktree without its own
         // `worktree`/`cwd` request keeps that worktree (or a path inside it)
         // as its workspace, so its writes are confined there exactly like its
@@ -8668,9 +8720,26 @@ impl SubAgentManager {
     fn finish_terminal_result(
         &mut self,
         agent_id: &str,
+        result: SubAgentResult,
+        abort_task: bool,
+        persist_after_commit: bool,
+    ) -> bool {
+        self.finish_terminal_result_with_model_error(
+            agent_id,
+            result,
+            abort_task,
+            persist_after_commit,
+            None,
+        )
+    }
+
+    fn finish_terminal_result_with_model_error(
+        &mut self,
+        agent_id: &str,
         mut result: SubAgentResult,
         abort_task: bool,
         persist_after_commit: bool,
+        model_error_code: Option<String>,
     ) -> bool {
         if result.status == SubAgentStatus::Running || result.agent_id != agent_id {
             return false;
@@ -8700,6 +8769,9 @@ impl SubAgentManager {
             delivery.deliver(&result);
         }
 
+        if let Some(record) = self.worker_records.get_mut(agent_id) {
+            record.terminal_model_error_code = model_error_code;
+        }
         self.update_from_result_with_persist(agent_id, result, persist_after_commit)
     }
 
@@ -8822,9 +8894,7 @@ pub fn read_persisted_agent_worker_records(workspace: &Path) -> Result<Vec<Agent
     } else {
         let legacy = checked_subagent_state_path(
             workspace,
-            &Path::new(".deepseek")
-                .join("state")
-                .join(SUBAGENT_STATE_FILE),
+            &legacy_subagent_state_directory(Path::new("")).join(SUBAGENT_STATE_FILE),
         )?;
         if legacy.exists() {
             legacy
@@ -8862,6 +8932,12 @@ pub fn load_persisted_agent_worker_records_with_state_root(
 /// Model-facing session projection returned by the v0.8.33 sub-agent API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubAgentSessionProjection {
+    #[serde(
+        rename = "modelHistoryProjection",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_history_projection_version: Option<u64>,
     pub name: String,
     pub agent_id: String,
     #[serde(default)]
@@ -8934,15 +9010,45 @@ fn subagent_checkpoint_is_continuable(snapshot: &SubAgentResult) -> bool {
             .is_some_and(|checkpoint| checkpoint.continuable && !checkpoint.messages.is_empty())
 }
 
+fn project_subagent_history(context: &ToolContext, messages: &mut [Message]) {
+    crate::compaction::project_model_history(
+        messages,
+        context.omit_legacy_context_updates,
+        context.model_history_projection.as_ref(),
+    );
+    if let Some(projection) = &context.model_history_projection {
+        for message in messages.iter_mut().filter(|message| {
+            message.role == Role::User
+                && !crate::runtime_handoff::has_external_user_turn_provenance(message)
+        }) {
+            for block in &mut message.content {
+                if let ContentBlock::Text { text, .. } = block {
+                    projection.apply_legacy_resume_prompt(text);
+                }
+            }
+        }
+    }
+}
+
 async fn subagent_session_projection(
-    snapshot: SubAgentResult,
+    mut snapshot: SubAgentResult,
     timed_out: bool,
     context: &ToolContext,
-    worker_record: Option<AgentWorkerRecord>,
+    mut worker_record: Option<AgentWorkerRecord>,
 ) -> SubAgentSessionProjection {
+    if let Some(checkpoint) = &mut snapshot.checkpoint {
+        project_subagent_history(context, &mut checkpoint.messages);
+    }
+    if let Some(projection) = &context.model_history_projection
+        && let Some(manifest) = worker_record
+            .as_mut()
+            .and_then(|record| record.spec.launch_manifest.as_mut())
+    {
+        projection.apply_legacy_resume_prompt(&mut manifest.prompt);
+    }
     let transcript_session_id = format!("agent:{}", snapshot.agent_id);
     let continuable = subagent_checkpoint_is_continuable(&snapshot);
-    let transcript_payload = json!({
+    let mut transcript_payload = json!({
         "kind": "subagent_session_snapshot",
         "agent_id": snapshot.agent_id.clone(),
         "name": snapshot.name.clone(),
@@ -8959,6 +9065,9 @@ async fn subagent_session_projection(
         "timed_out_with_checkpoint": timed_out && continuable,
         "snapshot": snapshot.clone(),
     });
+    if let Some(archive) = model_transcript_reference(context, &snapshot.agent_id) {
+        transcript_payload["complete_transcript_artifact"] = archive;
+    }
     let transcript_handle = {
         let mut store = context.runtime.handle_store.lock().await;
         let full_transcript_lookup = VarHandle {
@@ -8975,7 +9084,12 @@ async fn subagent_session_projection(
         {
             record.handle.clone()
         } else {
-            store.insert_json(transcript_session_id, "transcript", transcript_payload)
+            store.insert_subagent_history(
+                transcript_session_id,
+                "transcript",
+                transcript_payload,
+                context.model_history_projection.as_ref(),
+            )
         }
     };
     let run_id = worker_record
@@ -9030,6 +9144,10 @@ async fn subagent_session_projection(
         .to_string();
 
     SubAgentSessionProjection {
+        model_history_projection_version: context
+            .model_history_projection
+            .as_ref()
+            .and_then(crate::compaction::ModelHistoryProjection::receipt_version),
         name: snapshot.name.clone(),
         agent_id: snapshot.agent_id.clone(),
         run_id,
@@ -9140,12 +9258,175 @@ fn json_line(value: &Value) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
+/// Location of managed sub-agent state beneath the request owner's state root.
+pub fn subagent_state_directory(state_root: &Path) -> PathBuf {
+    state_root.join(".codewhale").join("state")
+}
+
+/// Compatibility location for pre-rename sub-agent state.
+pub fn legacy_subagent_state_directory(state_root: &Path) -> PathBuf {
+    state_root.join(".deepseek").join("state")
+}
+
+/// Location of the operator's unprojected child transcripts beneath a state root.
+fn subagent_transcript_directory(state_root: &Path) -> PathBuf {
+    subagent_state_directory(state_root).join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
+}
+
+/// Match the native archive path format without treating nearby workspace
+/// files as transcript receipts. The live reader additionally checks ownership.
+pub fn is_subagent_transcript_archive_path(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent.ends_with(subagent_transcript_directory(Path::new(""))))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.strip_suffix(".jsonl").is_some_and(|stem| {
+                    stem.len() == 64 && stem.bytes().all(|ch| ch.is_ascii_hexdigit())
+                })
+            })
+}
+
 fn subagent_transcript_artifact_relative_path(agent_id: &str) -> PathBuf {
     let digest = crate::hashing::sha256_hex(agent_id.as_bytes());
-    Path::new(".codewhale")
-        .join("state")
-        .join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR)
-        .join(format!("{digest}.jsonl"))
+    subagent_transcript_directory(Path::new("")).join(format!("{digest}.jsonl"))
+}
+
+#[derive(Clone)]
+pub(crate) struct ProtectedTranscripts {
+    state_root: PathBuf,
+    owner_session_id: String,
+    raw_paths: crate::sandbox::read_guard::ReadDenylist,
+}
+
+impl PartialEq for ProtectedTranscripts {
+    fn eq(&self, other: &Self) -> bool {
+        self.state_root == other.state_root && self.owner_session_id == other.owner_session_id
+    }
+}
+
+impl ProtectedTranscripts {
+    pub(crate) fn new(state_root: PathBuf, owner_session_id: String) -> Self {
+        let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(
+            false,
+            &[subagent_transcript_directory(&state_root)],
+            &[],
+        );
+        Self {
+            state_root,
+            owner_session_id,
+            raw_paths,
+        }
+    }
+
+    pub(crate) fn protects(&self, path: &Path) -> bool {
+        self.raw_paths.check(path).is_err()
+    }
+
+    pub(super) fn belongs_to_session(&self, session_id: &str) -> bool {
+        self.owner_session_id == session_id
+    }
+
+    pub(super) fn read_denylist(&self) -> &crate::sandbox::read_guard::ReadDenylist {
+        &self.raw_paths
+    }
+}
+
+fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts> {
+    // Delegates share the parent session's namespace and history projection,
+    // but the host's archive lookup belongs to the session's primary agent.
+    if context.owner_agent_id.is_some() {
+        return None;
+    }
+    let scope = context
+        .model_history_projection
+        .as_ref()?
+        .subagent_transcripts
+        .as_ref()?;
+    scope
+        .belongs_to_session(&context.state_namespace)
+        .then_some(scope)
+}
+
+fn model_transcript_reference(context: &ToolContext, agent_id: &str) -> Option<Value> {
+    let scope = owned_transcript_scope(context)?;
+    let root = normalize_subagent_workspace(&scope.state_root);
+    let relative = subagent_transcript_artifact_relative_path(agent_id);
+    let path = root.join(&relative);
+    reject_root_relative_symlinks(&root, &path).ok()?;
+    fs::symlink_metadata(&path).ok()?.is_file().then(|| {
+        json!({
+            "kind": "subagent_transcript_jsonl",
+            "schema_version": SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION,
+            "relative_path": relative,
+            "contains_session_content": true,
+        })
+    })
+}
+
+/// Take a bounded snapshot before applying the same projection as a live
+/// handle or a continued child. Seeking directly to a raw line loses the
+/// earlier tool call that identifies the source of a result.
+pub(super) fn model_transcript(
+    context: &ToolContext,
+    requested: &Path,
+) -> Option<Result<Vec<String>, ToolError>> {
+    const MAX_MODEL_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+    let projection = context.model_history_projection.as_ref()?;
+    let scope = owned_transcript_scope(context)?;
+    if !is_subagent_transcript_archive_path(requested) {
+        return None;
+    }
+    let state_root = normalize_subagent_workspace(&scope.state_root);
+    let directory = subagent_transcript_directory(&state_root);
+    let name = requested.file_name()?;
+    let parent = requested.parent()?;
+    let in_archive = if requested.is_absolute() {
+        parent == directory.as_path()
+            || parent.canonicalize().ok().as_deref() == Some(directory.as_path())
+    } else {
+        // A worker receipt names the archive relative to the private state
+        // root, which can differ from the user's bound work directory.
+        parent == subagent_transcript_directory(Path::new(""))
+    };
+    if !in_archive {
+        return None;
+    }
+    let path = directory.join(name);
+    Some((|| {
+        let unavailable = || {
+            ToolError::execution_failed(
+                "Sub-agent transcript unavailable. Use the worker status or the desktop transcript.",
+            )
+        };
+        let file =
+            open_verified_subagent_state_file(&state_root, &path).map_err(|_| unavailable())?;
+        let mut raw = Vec::new();
+        file.take(MAX_MODEL_TRANSCRIPT_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| unavailable())?;
+        if raw.len() as u64 > MAX_MODEL_TRANSCRIPT_BYTES {
+            return Err(ToolError::execution_failed(
+                "Sub-agent transcript exceeds the 8 MiB model-read budget. Use handle_read for the recent messages or the desktop transcript for the complete original.",
+            ));
+        }
+        let raw = std::str::from_utf8(&raw).map_err(|_| unavailable())?;
+        let (header, mut messages) = parse_subagent_transcript(raw, |id| {
+            subagent_transcript_artifact_relative_path(id).file_name() == Some(name)
+        })
+        .map_err(|_| unavailable())?;
+        project_subagent_history(context, &mut messages);
+        let projected_line = |mut line| {
+            crate::compaction::stamp_model_history_receipt(&mut line, projection.receipt_version());
+            line.to_string()
+        };
+        let mut lines = vec![projected_line(header)];
+        lines.extend(messages.iter().enumerate().map(|(index, message)| {
+            projected_line(json!({"kind": "message", "index": index, "message": message}))
+        }));
+        Ok(lines)
+    })())
 }
 
 fn checked_subagent_transcript_artifact_path(state_root: &Path, agent_id: &str) -> Result<PathBuf> {
@@ -9166,6 +9447,14 @@ pub fn load_subagent_transcript_artifact(
     let state_root = normalize_subagent_workspace(state_root);
     let path = checked_subagent_transcript_artifact_path(&state_root, agent_id)?;
     let raw = read_subagent_state_file(&state_root, &path)?;
+    let (_, messages) = parse_subagent_transcript(&raw, |id| id == agent_id)?;
+    Ok(messages)
+}
+
+fn parse_subagent_transcript(
+    raw: &str,
+    matches_agent: impl FnOnce(&str) -> bool,
+) -> Result<(Value, Vec<Message>)> {
     let mut lines = raw.lines();
     let header_line = lines
         .next()
@@ -9174,10 +9463,13 @@ pub fn load_subagent_transcript_artifact(
     if header.get("kind").and_then(Value::as_str) != Some("subagent_transcript_header")
         || header.get("schema_version").and_then(Value::as_u64)
             != Some(u64::from(SUBAGENT_TRANSCRIPT_ARTIFACT_SCHEMA_VERSION))
-        || header.get("agent_id").and_then(Value::as_str) != Some(agent_id)
+        || !header
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(matches_agent)
     {
         return Err(anyhow!(
-            "sub-agent transcript artifact header does not match agent {agent_id}"
+            "sub-agent transcript artifact header does not match the agent"
         ));
     }
 
@@ -9206,7 +9498,7 @@ pub fn load_subagent_transcript_artifact(
         )?;
         messages.push(message);
     }
-    Ok(messages)
+    Ok((header, messages))
 }
 
 fn remove_subagent_transcript_artifact(state_root: &Path, agent_id: &str) -> Result<bool> {
@@ -9246,9 +9538,7 @@ fn default_state_path(state_root: &Path) -> Result<PathBuf> {
     // is migrated on load (see load_state).
     checked_subagent_state_path(
         &state_root,
-        &Path::new(".codewhale")
-            .join("state")
-            .join(SUBAGENT_STATE_FILE),
+        &subagent_state_directory(Path::new("")).join(SUBAGENT_STATE_FILE),
     )
 }
 
@@ -9338,6 +9628,13 @@ fn reject_root_relative_symlinks(root: &Path, path: &Path) -> Result<()> {
 }
 
 fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
+    let mut file = open_verified_subagent_state_file(state_root, path)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+fn open_verified_subagent_state_file(state_root: &Path, path: &Path) -> Result<fs::File> {
     let state_root = normalize_subagent_workspace(state_root);
     reject_root_relative_symlinks(&state_root, path)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -9349,10 +9646,7 @@ fn read_subagent_state_file(state_root: &Path, path: &Path) -> Result<String> {
         ));
     }
 
-    let mut file = open_subagent_state_file(path)?;
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    Ok(raw)
+    open_subagent_state_file(path)
 }
 
 #[cfg(unix)]
@@ -9766,7 +10060,7 @@ fn parse_agent_ref(input: &Value) -> Result<Option<AgentRef>, ToolError> {
 /// #5186: whether an `agent action=start` call asks for exactly a canonical
 /// read-only Fleet role and nothing that could widen it. Those spawns run
 /// without an approval modal in the default posture because the child's own
-/// posture gates (`role_posture_permits`, `SubAgentToolRegistry`) enforce
+/// posture gates (`role_permits_suggest`, `SubAgentToolRegistry`) enforce
 /// read-only behavior from the inside.
 ///
 /// Anything this parser cannot prove read-only stays gated: no role token
@@ -9828,7 +10122,7 @@ impl ToolSpec for AgentTool {
         concat!(
             "Start with action=start and prompt; returns a turn-owned agent_id immediately. A prompt-only start (no type/profile) launches read-only; pass a write-capable type (e.g. implement) or declare write_roots before write work. Read-only roles need no extra fields. Set detached=true only for work that must remain independently observable after the turn. ",
             "Use multiple starts for independent parallel tasks. ",
-            "type selects the Fleet role: general (full tool access), explore (fast read-only exploration), planner (grounded strategy, read-only probes), reviewer (reads and grades code), implement (lands focused code changes), test (runs tests and reports evidence), advisor (read-only design counsel), or custom (allowed_tools on the parent's posture); legacy aliases are still accepted. ",
+            "type selects the Fleet role: general (full tool access), explore (fast read-only exploration), planner (grounded strategy, read-only probes), reviewer (reads and grades code), implement (lands focused code changes), test (built-in verification gates; custom commands refused), advisor (read-only design counsel), or custom (allowed_tools on the parent's posture); legacy aliases are still accepted. ",
             "profile runs the child as a named Fleet role or an exact prompt-only profile explicitly presented by the embedding host — pass it only when the task needs that identity. The child follows the operator's per-role model configuration, else the parent's model; model or thinking overrides are not advertised (parse-accepted for compatibility). ",
             "Use action=roster to inspect Fleet roles and host-presented prompt-only profiles before choosing a type or profile. The host-profile listing is capped and unpaged — search a large pool with profile_query. ",
             "Child run budgets come from Fleet role defaults and operator [subagents] config; budget fields are not advertised (parse-accepted for compatibility). ",
@@ -10227,7 +10521,8 @@ impl ToolSpec for AgentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let (snapshot, _spawn_metadata) =
-            spawn_subagent_from_input(input, self.manager.clone(), self.runtime.clone()).await?;
+            spawn_subagent_from_input(input, self.manager.clone(), self.runtime.clone(), false)
+                .await?;
         let worker_record = {
             let manager = self.manager.read().await;
             manager.get_worker_record_for_session(&context.state_namespace, &snapshot.agent_id)
@@ -10483,11 +10778,18 @@ async fn inspect_agent_from_input(
         }
         projections.push(value);
     }
-    let payload = json!({
+    let mut payload = json!({
         "action": if peek { "peek" } else { "status" },
         "count": projections.len(),
         "agents": projections,
     });
+    crate::compaction::stamp_model_history_receipt(
+        &mut payload,
+        context
+            .model_history_projection
+            .as_ref()
+            .and_then(crate::compaction::ModelHistoryProjection::receipt_version),
+    );
     let mut tool_result =
         ToolResult::json(&payload).map_err(|err| ToolError::execution_failed(err.to_string()))?;
     tool_result.metadata = Some(json!({
@@ -10784,14 +11086,78 @@ fn rederive_sandbox_policy_roots(context: &mut ToolContext) {
     }
 }
 
+/// #4042: merge the parent runtime's inherited deny-list with the caller's
+/// explicit `disallowed_tools` on the resolved child profile.
+/// `background_runtime()` already cloned the parent's
+/// `worker_profile.denied_tools` (the session `--disallowed-tools`), so by
+/// default the child inherits it. `inherit_disallowed_tools: false` drops
+/// *only* the inherited list; an explicit caller `disallowed_tools` always
+/// applies (union, deny never relaxes).
+fn merge_spawn_deny_lists(worker_profile: &mut WorkerRuntimeProfile, spawn_request: &SpawnRequest) {
+    if !spawn_request.inherit_disallowed_tools {
+        // Drops the *preference* half of the inherited list only. A rule that
+        // expresses an enforced ceiling survives, because a child that could
+        // clear it would be widening its parent's network/write/execution
+        // envelope by asking — see `crate::fleet::role::is_posture_denial`.
+        worker_profile
+            .denied_tools
+            .retain(|rule| is_posture_denial(rule));
+        // The dropped preferences were the inherited operator rules; their
+        // explicit-bookkeeping twins go with them, so the child's explicit
+        // set holds exactly the caller's list below — except a twin whose
+        // rule survived the retain above: it keeps its enforcement as a
+        // posture denial, so it keeps its operator provenance too and the
+        // bounded read-only lane stays closed for it. An automatic clamp rule
+        // is never booked in this ledger (the spawn merge only ever books
+        // caller denies), so nothing clamp-owned is retained here; the
+        // schema-1 promotion deliberately treats ambiguous entries as
+        // operator-explicit and stamps the record, which this retain
+        // preserves.
+        worker_profile
+            .explicit_denied_tools
+            .retain(|rule| is_posture_denial(rule));
+    }
+    if let Some(ref caller_deny) = spawn_request.disallowed_tools {
+        for tool in caller_deny {
+            crate::worker_profile::push_if_absent(&mut worker_profile.denied_tools, tool);
+            // Bookkeep the caller's provenance even when the rule string was
+            // already present (e.g. the role clamp installed the same
+            // `Bash` rule): the carve-outs override the clamp's automatic
+            // denial, never the caller's. Authority-derived rules — the
+            // exact-Fleet Workflow path forwarding its derived
+            // `ChildAuthority` clamp — are NOT caller restrictions: the
+            // bounded surfaces that authority deliberately kept (canonical
+            // `bash` on an inspection role) must stay liftable by the
+            // carve-outs, so they bypass this bookkeeping (review
+            // 5911268495).
+            if !spawn_request.disallowed_tools_from_authority {
+                crate::worker_profile::push_if_absent(
+                    &mut worker_profile.explicit_denied_tools,
+                    tool,
+                );
+            }
+        }
+    }
+}
+
 async fn spawn_subagent_from_input(
     input: Value,
     manager: SharedSubAgentManager,
     mut runtime: SubAgentRuntime,
+    authority_origin_denies: bool,
 ) -> Result<(SubAgentResult, WorkflowTaskSpawnMetadata), ToolError> {
     apply_session_spawn_defaults(&mut runtime);
     refresh_spawn_route_sources(&mut runtime);
     let mut spawn_request = parse_spawn_request(&input)?;
+    // Authority provenance rides the call boundary, not the model-facing
+    // input: only the exact-Fleet Workflow path stamps its derived clamp as
+    // authority-derived, so a spawn request cannot re-label its own caller
+    // denies as liftable by the bounded carve-outs.
+    spawn_request.disallowed_tools_from_authority = authority_origin_denies
+        && spawn_request
+            .disallowed_tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty());
     let requested_route = RequestedChildRoute {
         requested_type: spawn_request.agent_type.as_str().to_string(),
         requested_profile: spawn_request.profile.clone(),
@@ -10932,34 +11298,7 @@ async fn spawn_subagent_from_input(
                 Some(parent_plugins.rediscover_for_workspace(&workspace));
         }
     }
-    // #4042: merge the parent runtime's inherited deny-list with the caller's
-    // explicit `disallowed_tools`. `background_runtime()` already cloned the
-    // parent's `worker_profile.denied_tools` (the session `--disallowed-tools`),
-    // so by default the child inherits it. `inherit_disallowed_tools: false`
-    // drops *only* the inherited list; an explicit caller `disallowed_tools`
-    // always applies (union, deny never relaxes).
-    if !spawn_request.inherit_disallowed_tools {
-        // Drops the *preference* half of the inherited list only. A rule that
-        // expresses an enforced ceiling survives, because a child that could
-        // clear it would be widening its parent's network/write/execution
-        // envelope by asking — see `crate::fleet::role::is_posture_denial`.
-        child_runtime
-            .worker_profile
-            .denied_tools
-            .retain(|rule| is_posture_denial(rule));
-    }
-    if let Some(ref caller_deny) = spawn_request.disallowed_tools {
-        for tool in caller_deny {
-            if !child_runtime
-                .worker_profile
-                .denied_tools
-                .iter()
-                .any(|existing| existing == tool)
-            {
-                child_runtime.worker_profile.denied_tools.push(tool.clone());
-            }
-        }
-    }
+    merge_spawn_deny_lists(&mut child_runtime.worker_profile, &spawn_request);
     apply_spawn_write_authority(&mut child_runtime, &spawn_request);
     let write_capable = spawn_request_is_write_capable(&spawn_request);
     let write_claim = write_capable.then(|| WriteScopeClaim {
@@ -11344,6 +11683,13 @@ pub(crate) async fn spawn_workflow_task(
     // A host-derived ceiling (e.g. an exact Fleet member's
     // `network_tool = false`) reaches the child as a deny list, which the child
     // registry applies to both the model-visible surface and the call guard.
+    // These rules are the derived `ChildAuthority` clamp, NOT caller
+    // restrictions: the provenance flag — stamped on the parsed request at
+    // the `spawn_subagent_from_input` boundary, never read from the input —
+    // keeps them out of the child's explicit-bookkeeping set, whose
+    // carve-out override must stay able to lift a clamp-shaped denial for a
+    // bounded surface while never lifting a genuine caller deny (review
+    // 5911268495).
     if !request.disallowed_tools.is_empty() {
         input["disallowed_tools"] = json!(request.disallowed_tools);
     }
@@ -11375,7 +11721,7 @@ pub(crate) async fn spawn_workflow_task(
     // Suggest-level file edits for write-capable roles. Shell / network / MCP
     // still require parent auto-approve (or fail closed).
     runtime.accept_edits = true;
-    let (result, mut metadata) = spawn_subagent_from_input(input, manager, runtime).await?;
+    let (result, mut metadata) = spawn_subagent_from_input(input, manager, runtime, true).await?;
     // Prefer the identity values the driver stamped; fall back to task options.
     let workflow_task_label = identity
         .workflow_task_label
@@ -11831,6 +12177,7 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
         ._foreground_child_registration
         .as_ref()
         .map(ForegroundChildRegistration::parking_signal);
+    let mut model_error_code = None;
     let result = if launch_wait_timed_out {
         Err(anyhow!(child_wall_time_exhausted_reason(task.wall_time)))
     } else {
@@ -11849,6 +12196,7 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
                 task.token_budget,
                 turn_end_parking,
                 task.input_rx,
+                &mut model_error_code,
             ),
         )
         .await
@@ -11886,7 +12234,8 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
         let mut manager = task.manager_handle.write().await;
         let terminal = match result {
             Ok(result) => result,
-            Err(_) => {
+            Err(err) => {
+                model_error_code = crate::error_taxonomy::structured_llm_error_code(err);
                 let mut result = match manager.get_result(&agent_id) {
                     Ok(result) => result,
                     Err(err) => {
@@ -11909,7 +12258,13 @@ async fn run_subagent_task_inner(task: SubAgentTask) {
                 result
             }
         };
-        manager.finish_terminal_result(&agent_id, terminal, false, true)
+        manager.finish_terminal_result_with_model_error(
+            &agent_id,
+            terminal,
+            false,
+            true,
+            model_error_code,
+        )
     };
     if !terminal_committed {
         tracing::debug!(
@@ -12296,16 +12651,7 @@ async fn insert_subagent_full_transcript_handle(
     // bounded message tail — embedding it verbatim would duplicate that tail
     // inside one payload. Keep checkpoint metadata, drop its messages, and
     // record how much of the true history the bounded tail omits.
-    let projected_messages = crate::image_attach::safe_tool_result_message_projection(messages);
-    let (bounded_messages, omitted_messages) = bounded_tail_messages(
-        &projected_messages,
-        SUBAGENT_TRANSCRIPT_MESSAGE_BUDGET_BYTES,
-    );
-    let checkpoint_meta = checkpoint.map(|checkpoint| SubAgentCheckpoint {
-        omitted_messages: checkpoint.message_count,
-        messages: Vec::new(),
-        ..checkpoint.clone()
-    });
+    let mut projected_messages = crate::image_attach::safe_tool_result_message_projection(messages);
     let transcript_artifact = transcript_artifact.map(|writer| {
         let synced =
             match writer.sync_messages(&projected_messages, *status != SubAgentStatus::Running) {
@@ -12321,6 +12667,16 @@ async fn insert_subagent_full_transcript_handle(
                 }
             };
         writer.metadata(synced && writer.persisted_messages == projected_messages.len())
+    });
+    project_subagent_history(&runtime.context, &mut projected_messages);
+    let (bounded_messages, omitted_messages) = bounded_tail_messages(
+        &projected_messages,
+        SUBAGENT_TRANSCRIPT_MESSAGE_BUDGET_BYTES,
+    );
+    let checkpoint_meta = checkpoint.map(|checkpoint| SubAgentCheckpoint {
+        omitted_messages: checkpoint.message_count,
+        messages: Vec::new(),
+        ..checkpoint.clone()
     });
     let payload = json!({
         "kind": "subagent_full_transcript",
@@ -12341,7 +12697,12 @@ async fn insert_subagent_full_transcript_handle(
         "complete_transcript_artifact": transcript_artifact,
     });
     let mut store = runtime.context.runtime.handle_store.lock().await;
-    store.insert_json(format!("agent:{agent_id}"), "full_transcript", payload)
+    store.insert_subagent_history(
+        format!("agent:{agent_id}"),
+        "full_transcript",
+        payload,
+        runtime.context.model_history_projection.as_ref(),
+    )
 }
 
 /// Publish the inspectable worker transcript while a child is still running.
@@ -12576,21 +12937,29 @@ fn checkpoint_messages_to_text(messages: &[Message]) -> String {
 /// checkpoint context tail and the parent's follow-up as the latest
 /// instruction.
 fn build_resume_prompt(
+    context: &ToolContext,
     original_prompt: &str,
     checkpoint: &SubAgentCheckpoint,
     parked_mail: Option<&VecDeque<QueuedParentMessage>>,
     followup_text: &str,
 ) -> String {
+    let mut original_prompt = original_prompt.to_owned();
+    if let Some(projection) = &context.model_history_projection {
+        projection.apply_legacy_resume_prompt(&mut original_prompt);
+    }
+    let mut messages = checkpoint.messages.clone();
+    project_subagent_history(context, &mut messages);
+
     // A checkpoint can already contain the complete prior resume prompt.
     // Do not duplicate that nested input again on every incarnation.
-    let original_prompt = if checkpoint.messages.iter().any(|message| {
+    let original_prompt = if messages.iter().any(|message| {
         message.role == Role::User && message.content.iter().any(|block| {
-            matches!(block, ContentBlock::Text { text, .. } if text.contains(original_prompt))
+            matches!(block, ContentBlock::Text { text, .. } if text.contains(&original_prompt))
         })
     }) {
         ""
     } else {
-        original_prompt
+        &original_prompt
     };
     let parked = parked_mail
         .into_iter()
@@ -12607,7 +12976,7 @@ fn build_resume_prompt(
          {parked}Parent follow-up: {followup_text}",
         checkpoint.checkpoint_id,
         checkpoint.steps_taken,
-        checkpoint_messages_to_text(&checkpoint.messages),
+        checkpoint_messages_to_text(&messages),
     )
 }
 
@@ -12629,6 +12998,7 @@ enum SubAgentApiRequestFailure {
     Interrupted {
         reason: String,
         checkpoint_reason: &'static str,
+        model_error_code: Option<String>,
     },
 }
 
@@ -12833,6 +13203,7 @@ async fn request_subagent_model_response_with_retries(
                             "Rate-limit recovery stopped: {err}; checkpoint preserved for continuation"
                         ),
                         checkpoint_reason: "api_rate_limited",
+                        model_error_code: crate::error_taxonomy::structured_llm_error_code(err),
                     });
                 }
                 let retry_number = transient_failures.saturating_add(1);
@@ -12849,6 +13220,7 @@ async fn request_subagent_model_response_with_retries(
                             retryable.label
                         ),
                         checkpoint_reason: retryable.checkpoint_reason,
+                        model_error_code: crate::error_taxonomy::structured_llm_error_code(err),
                     });
                 }
 
@@ -12881,6 +13253,7 @@ async fn request_subagent_model_response_with_retries(
                             runtime.step_api_timeout.as_millis()
                         ),
                         checkpoint_reason: "api_timeout",
+                        model_error_code: Some("llm_timeout".to_string()),
                     });
                 }
 
@@ -13175,6 +13548,7 @@ async fn run_subagent(
     token_budget: Option<u64>,
     turn_end_parking: Option<Arc<std::sync::atomic::AtomicBool>>,
     mut input_rx: mpsc::UnboundedReceiver<SubAgentInput>,
+    terminal_model_error_code: &mut Option<String>,
 ) -> Result<SubAgentResult> {
     let system_prompt =
         build_subagent_system_prompt_with_skills(&agent_type, &assignment, &runtime.context);
@@ -13405,11 +13779,10 @@ async fn run_subagent(
         );
         let request_active_tool_names = tool_surface.active_names.clone();
         let has_tools = !tools.is_empty();
-        // A child sends its stored messages and nothing else. Its To-do state
-        // reaches it the same way the parent's does: through the tool results
-        // its own `work_update` calls returned, which are already in
-        // `messages`. Nothing synthetic is appended per step.
+        // Apply the host's history rules on the outbound copy. The child
+        // retains the original messages for persistence and checkpointing.
         let mut request_messages = messages.clone();
+        project_subagent_history(&runtime.context, &mut request_messages);
         let request_route = runtime
             .client
             .effective_route_envelope(&runtime.model, chrono::Utc::now());
@@ -13517,7 +13890,7 @@ async fn run_subagent(
                         // route and resume from the continuation handle.
                         // Only a child with no steps fails plainly — there
                         // is nothing to preserve yet.
-                        let (reason, checkpoint_reason) = match failure {
+                        let (reason, checkpoint_reason, model_error_code) = match failure {
                             SubAgentApiRequestFailure::Fatal(err) => {
                                 // `steps` was already incremented for THIS
                                 // attempt, so steps == 1 means the very first
@@ -13531,12 +13904,14 @@ async fn run_subagent(
                                         "fatal provider error: {err}; checkpoint preserved for continuation"
                                     ),
                                     "fatal_provider_error",
+                                    crate::error_taxonomy::structured_llm_error_code(err),
                                 )
                             }
                             SubAgentApiRequestFailure::Interrupted {
                                 reason,
                                 checkpoint_reason,
-                            } => (reason, checkpoint_reason),
+                                model_error_code,
+                            } => (reason, checkpoint_reason, model_error_code),
                         };
                         let checkpoint = checkpoint_subagent_progress(
                             runtime,
@@ -13585,6 +13960,7 @@ async fn run_subagent(
                                 needs_input.question
                             ),
                         );
+                        *terminal_model_error_code = model_error_code;
                         return Ok(SubAgentResult {
                             name: agent_id.clone(),
                             agent_id: agent_id.clone(),
@@ -14495,6 +14871,11 @@ fn parse_spawn_request(input: &Value) -> Result<SpawnRequest, ToolError> {
 
     // #4042: optional caller-supplied tool deny-list (unioned with the parent's
     // inherited deny-list) and the inheritance opt-out flag (default inherits).
+    // The authority-origin provenance flag is deliberately NOT read here: it
+    // is a host-side marker the exact-Fleet Workflow path stamps onto the
+    // parsed request struct, never a model-facing key — an input spelling
+    // could otherwise re-label a caller deny as clamp-owned and let the
+    // bounded lane lift it.
     let disallowed_tools = parse_disallowed_tools(input)?;
     let inherit_disallowed_tools = parse_optional_bool(
         input,
@@ -14624,6 +15005,8 @@ fn parse_spawn_request(input: &Value) -> Result<SpawnRequest, ToolError> {
         max_steps,
         wall_time,
         disallowed_tools,
+        // Authority provenance is a host-side stamp, never parsed input.
+        disallowed_tools_from_authority: false,
         inherit_disallowed_tools,
         write_authority,
         expected_artifact,
@@ -16115,27 +16498,23 @@ impl SubAgentToolSurface {
     }
 }
 
-/// Role-only approval posture; the registry allow/deny and runtime envelope
-/// remain the authoritative per-tool checks.
+/// Whether the role's default posture may describe a `Suggest` tool: a
+/// write-capable role, or Custom (its explicit allowlist and the runtime
+/// envelope still narrow what it can execute). The registry allow/deny and
+/// the runtime envelope remain the authoritative per-tool checks.
 ///
-/// `Auto` is safe for every role. `Suggest` requires a write-capable role;
-/// `Required` requires the full-shell posture. A Custom worker may describe
-/// either posture, but its explicit allowlist and the runtime envelope still
-/// narrow what it can execute. Read-only bash operations are classified Auto,
-/// so Scouts and Reviewers do not gain general shell authority through this
-/// branch.
-fn role_posture_permits(agent_type: &FleetRole, approval: ApprovalRequirement) -> bool {
-    if matches!(agent_type, FleetRole::Custom) {
-        return true;
-    }
-    let profile = WorkerRuntimeProfile::for_role(agent_type.clone());
-    match approval {
-        ApprovalRequirement::Auto => true,
-        ApprovalRequirement::Suggest => profile.permissions.write,
-        ApprovalRequirement::Required => {
-            matches!(profile.shell, crate::worker_profile::ShellPolicy::Full)
-        }
-    }
+/// Only this answer is consulted. The posture gate decides `Auto` itself,
+/// and its `Required` branch keys on the held shell policy plus the
+/// verifier's recorded parent-shell grant (`holds_shell_authority`), never
+/// on a role-only table: a role's *default* posture must not hand back the
+/// authority a parent clamp removed. Read-only bash operations are
+/// classified Auto, so the read-only roles do not gain general shell
+/// authority through this predicate.
+fn role_permits_suggest(agent_type: &FleetRole) -> bool {
+    matches!(agent_type, FleetRole::Custom)
+        || WorkerRuntimeProfile::for_role(agent_type.clone())
+            .permissions
+            .write
 }
 
 /// Intersect an explicit parent scope with the child's requested subset.
@@ -16188,12 +16567,26 @@ struct SubAgentToolRegistry {
     // parent/child scope. Deny rules always win, including canonical prefixes.
     allowed_tools: Option<Vec<String>>,
     disallowed_tools: Vec<String>,
+    // The operator/caller subset of `disallowed_tools` (session
+    // `--disallowed-tools` preferences plus the spawn request's explicit
+    // `disallowed_tools`). The strings overlap the role clamp's automatic
+    // rules, so provenance is carried: the bounded read-only bash lane
+    // overrides the clamp's automatic denial, never one of these.
+    operator_denied_tools: Vec<String>,
     // Approval posture is separate from authority. Auto approval can remove a
     // prompt, but cannot restore a tool removed by role, scope, or envelope.
     auto_approve: bool,
     accept_edits: bool,
     agent_type: FleetRole,
     runtime_profile: WorkerRuntimeProfile,
+    /// Whether the child's requested shell was a full shell *after the parent
+    /// clamp but before the role's own narrowing* — i.e. the read-only shell
+    /// it now runs under came from its role's own narrowing, not from a
+    /// parent that itself held no shell authority. Keys the Verifier's
+    /// verification-surface carve-out in [`Self::holds_shell_authority`] so a
+    /// read-only role parent cannot obtain gate execution it never had by
+    /// delegating to `test`.
+    parent_shell_authority: bool,
     // Depth is the only special authority governing nested `agent` calls.
     can_spawn_child: bool,
     // Every mutation is attributed to the child and checked against its live
@@ -16264,11 +16657,17 @@ impl SubAgentToolRegistry {
         let coordination_manager = Arc::clone(&runtime.manager);
         let mut surface_options = runtime.agent_tool_surface_options.clone();
         // Shell authority is an intersection: a parent cannot delegate more
-        // than it owns, and read-only inspection roles (Scout, Reviewer) are
-        // narrowed to the hardened read-only classifier even when the parent
-        // has a full shell.
+        // than it owns, and read-only roles (Scout, Reviewer, Planner,
+        // Verifier) are narrowed to the hardened read-only classifier even
+        // when the parent has a full shell.
         let parent_shell = ShellPolicy::from_legacy_allow_shell(runtime.allow_shell);
         let mut child_shell = runtime.worker_profile.shell.min_with(parent_shell);
+        // Capture the grant before the role narrowing below: a Full shell
+        // here means the parent itself could run processes, so the role's
+        // read-only downgrade is the child's own posture. A clamped
+        // (read-only-parent) child must not regain authority through a
+        // role carve-out it merely shares the name of.
+        let parent_shell_authority = matches!(child_shell, ShellPolicy::Full);
         if crate::fleet::role::role_requires_read_only_shell(&agent_type)
             && child_shell.allows_shell()
         {
@@ -16279,7 +16678,14 @@ impl SubAgentToolRegistry {
         let allowed_tools =
             intersect_explicit_tool_scope(&effective_profile.tools, explicit_allowed_tools);
         surface_options.shell_policy = child_shell;
-        let context = runtime.context.clone().with_shell_policy(child_shell);
+        let mut context = runtime.context.clone().with_shell_policy(child_shell);
+        if runtime
+            .api_config
+            .as_deref()
+            .is_some_and(|config| config.runtime_thread_inference_unrelated)
+        {
+            context.runtime_thread_inference_unrelated = true;
+        }
         let mut child_runtime = runtime.clone();
         child_runtime.parent_agent_id = Some(owner_agent_id.clone());
         child_runtime.worker_profile = effective_profile.clone();
@@ -16310,10 +16716,12 @@ impl SubAgentToolRegistry {
         Self {
             allowed_tools,
             disallowed_tools: effective_profile.denied_tools.clone(),
+            operator_denied_tools: effective_profile.explicit_denied_tools.clone(),
             auto_approve: runtime.context.auto_approve,
             accept_edits: runtime.accept_edits,
             agent_type,
             runtime_profile: effective_profile,
+            parent_shell_authority,
             can_spawn_child,
             owner_agent_id,
             owner_agent_name,
@@ -16332,10 +16740,11 @@ impl SubAgentToolRegistry {
     /// clears the role-based delegation rules on its own.
     fn delegation_refusal(&self, name: &str, input: &Value) -> Option<String> {
         // #5595/#5438: session approval is transport, not a second shell
-        // classifier. Scout/Reviewer/Planner calls already proven by the exact
-        // predicate used at posture, envelope, and execute boundaries are
-        // delegated reads even though lowercase `bash` deliberately keeps the
-        // stricter parent-parallel classifier as its generic approval baseline.
+        // classifier. Scout/Reviewer/Planner/Verifier calls already proven by
+        // the exact predicate used at posture, envelope, and execute
+        // boundaries are delegated reads even though lowercase `bash`
+        // deliberately keeps the stricter parent-parallel classifier as its
+        // generic approval baseline.
         if self.bounded_readonly_bash_evidence(name, input) {
             return None;
         }
@@ -16909,8 +17318,7 @@ impl SubAgentToolRegistry {
             ) {
                 ApprovalRequirement::Auto => true,
                 ApprovalRequirement::Suggest => {
-                    self.runtime_profile.permissions.write
-                        && role_posture_permits(&self.agent_type, ApprovalRequirement::Suggest)
+                    self.runtime_profile.permissions.write && role_permits_suggest(&self.agent_type)
                 }
                 ApprovalRequirement::Required => {
                     // #5426 acceptance point 1: the bounded read-only shell.
@@ -16931,8 +17339,18 @@ impl SubAgentToolRegistry {
                     {
                         return true;
                     }
-                    matches!(self.runtime_profile.shell, ShellPolicy::Full)
-                        && role_posture_permits(&self.agent_type, ApprovalRequirement::Required)
+                    // Canonical `bash` on a lane role is deliberately NOT
+                    // covered by the authority check below: the classifier
+                    // carve-out above is its only door, so a command the
+                    // grammar refuses keeps the `[shell.readonly.command]`
+                    // refusal instead of being waved through to the
+                    // envelope. The check is case-aware because legacy
+                    // `Bash` is the raw-shell alias — the carve-out is
+                    // exact-name `bash` only, and the alias must not
+                    // re-enter through this branch.
+                    let bash_must_use_classifier_lane = name.eq_ignore_ascii_case("bash")
+                        && self.allows_bounded_readonly_bash("bash");
+                    !bash_must_use_classifier_lane && self.holds_shell_authority()
                 }
             },
             None => true,
@@ -16949,9 +17367,11 @@ impl SubAgentToolRegistry {
     /// Whether this child may surface and dispatch the canonical lowercase
     /// `bash` tool under the read-only inspection posture.
     ///
-    /// Scout, Reviewer, and Planner keep exactly one shell entry point —
-    /// canonical `bash` — whose concrete calls the strict read-only
-    /// classifier bounds.
+    /// Scout, Reviewer, Planner, and Verifier keep exactly one shell entry
+    /// point — canonical `bash` — whose concrete calls the strict read-only
+    /// classifier bounds. For the Verifier this is the evidence lane: running
+    /// the built-in gates is only half the role, and "pass/fail with
+    /// evidence" needs probes like `wc -c` the raw surface can never allow.
     /// Catalog visibility and dispatch authorization consult this same
     /// predicate, so a tool that appears on the wire can always be called and
     /// one that is denied never appears.
@@ -16969,13 +17389,20 @@ impl SubAgentToolRegistry {
     /// case-insensitive compare would hand these roles back the raw shell this
     /// carve-out exists to withhold. Only the canonical lowercase tool the
     /// first-turn catalog actually offers is bounded by the classifier.
+    ///
+    /// The lane overrides exactly ONE denial source: the role clamp's
+    /// automatic raw-shell rules. An operator or caller who denied `bash` (or
+    /// any rule matching it — `exec_shell*`, a wildcard) by name keeps that
+    /// restriction authoritative at catalog admission and dispatch alike, so
+    /// any operator/caller rule matching `bash` disables the lane outright.
     fn allows_bounded_readonly_bash(&self, name: &str) -> bool {
         name == "bash"
-            && matches!(
-                &self.agent_type,
-                FleetRole::Scout | FleetRole::Reviewer | FleetRole::Planner
-            )
+            && crate::fleet::role::role_requires_read_only_shell(&self.agent_type)
             && self.runtime_profile.shell != crate::worker_profile::ShellPolicy::None
+            && !self
+                .operator_denied_tools
+                .iter()
+                .any(|rule| rule_matches_tool(rule, name))
     }
 
     fn legacy_action_alias(family: &str, action: &str) -> Option<&'static str> {
@@ -17032,8 +17459,10 @@ impl SubAgentToolRegistry {
 
     fn role_blocks_unhardened_process_tool(&self, name: &str) -> bool {
         // Catalog filtering is defense in depth. Scout/Reviewer see only the
-        // hardened evidence profile; Verifier may receive bounded Run but not
-        // any raw or session-oriented shell path. Dispatch repeats this check.
+        // hardened evidence profile; Verifier may receive bounded Run and the
+        // same classifier-bounded canonical `bash` lane as the inspection
+        // roles, but not any raw or session-oriented shell path. Dispatch
+        // repeats this check.
         let lower = name.to_ascii_lowercase();
         let evidence_tool = crate::tools::registry::readonly_evidence_tool_name(name)
             || self
@@ -17043,14 +17472,19 @@ impl SubAgentToolRegistry {
         let bounded_inspection = matches!(&self.agent_type, FleetRole::Scout | FleetRole::Reviewer)
             && lower != "agent"
             && !evidence_tool;
-        let raw_shell = lower == "bash"
-            || lower.starts_with("exec_shell")
+        let raw_shell = lower.starts_with("exec_shell")
             || matches!(
                 lower.as_str(),
                 "exec_wait" | "exec_interact" | "task_shell_start" | "task_shell_wait"
             )
             || lower.starts_with("terminal/");
-        bounded_inspection || matches!(&self.agent_type, FleetRole::Verifier) && raw_shell
+        // For a verifier, canonical `bash` is hardened exactly when the
+        // bounded read-only lane admits it (`allows_bounded_readonly_bash`);
+        // every other raw-shell spelling — and legacy `Bash`, which fails the
+        // lane's exact-name check — stays unhardened and blocked.
+        let verifier_shell = matches!(&self.agent_type, FleetRole::Verifier)
+            && (raw_shell || (lower == "bash" && !self.allows_bounded_readonly_bash(name)));
+        bounded_inspection || verifier_shell
     }
 
     fn network_is_denied(&self) -> bool {
@@ -17063,12 +17497,38 @@ impl SubAgentToolRegistry {
         !self.runtime_profile.permissions.write
     }
 
+    /// Shell *authority* — the right to start the processes the built-in
+    /// verification surface runs. A full runtime shell holds it. The one
+    /// narrowed exception is the Verifier whose *parent granted a full
+    /// shell* (`parent_shell_authority`): `role_requires_read_only_shell`
+    /// downgrades the Verifier's raw-command policy to the classifier-bounded
+    /// probe lane, and running the workspace's own gates is the role's entire
+    /// purpose, so that role-own downgrade must not take the gates away
+    /// (`reject_unbounded_verification` and the envelope still bound every
+    /// concrete call). The grant cannot travel through delegation: a Verifier
+    /// child of a read-only role parent was clamped by that parent, holds no
+    /// authority of its own, and stays refused — delegation moves work, never
+    /// authority. No other role regains authority through a narrowed shell: a
+    /// Builder or Custom child of a read-only parent inherits
+    /// `ShellPolicy::ReadOnly` and must not start the test runner its parent
+    /// cannot — keying this on the role's *default* posture would hand
+    /// exactly that to every role whose default shell is full.
+    fn holds_shell_authority(&self) -> bool {
+        matches!(self.runtime_profile.shell, ShellPolicy::Full)
+            || (self.parent_shell_authority
+                && matches!(self.agent_type, FleetRole::Verifier)
+                // Defensive: under the constructor's capture-before-narrowing
+                // ordering a recorded grant implies the pre-narrowing shell
+                // was `Full`, so the narrowed profile is `ReadOnly`, never
+                // `None`. The conjunct keeps the carve-out closed if that
+                // construction ordering ever changes.
+                && !matches!(self.runtime_profile.shell, ShellPolicy::None))
+    }
+
     fn shell_is_denied(&self) -> bool {
-        // Likewise, shell requires both a Full profile and no explicit shell
-        // sentinel. Read-only evidence commands are Auto-classified exceptions,
-        // not a Full-shell grant.
-        !matches!(self.runtime_profile.shell, ShellPolicy::Full)
-            || self.is_tool_denied(SHELL_AUTHORITY_SENTINEL)
+        // Read-only evidence commands are Auto-classified exceptions, not a
+        // shell-authority grant; the explicit shell sentinel always wins.
+        !self.holds_shell_authority() || self.is_tool_denied(SHELL_AUTHORITY_SENTINEL)
     }
 
     fn execution_envelope(&self) -> crate::tools::execution_envelope::ExecutionEnvelope {
@@ -17167,10 +17627,9 @@ impl SubAgentToolRegistry {
         // Visibility and dispatch consult the same capability guard. These
         // representative calls let a read-only bash schema survive catalog
         // shaping without treating an empty input as arbitrary shell authority.
-        if !matches!(
-            &self.agent_type,
-            FleetRole::Scout | FleetRole::Reviewer | FleetRole::Planner
-        ) {
+        // The role set is the one `allows_bounded_readonly_bash` admits: the
+        // read-only-shell roles, including the verifier's evidence lane.
+        if !crate::fleet::role::role_requires_read_only_shell(&self.agent_type) {
             return None;
         }
         match name {
@@ -17253,7 +17712,7 @@ impl SubAgentToolRegistry {
                 };
                 let posture_allows = tool.name != "File"
                     || (self.runtime_profile.permissions.write
-                        && role_posture_permits(&self.agent_type, ApprovalRequirement::Suggest))
+                        && role_permits_suggest(&self.agent_type))
                     || matches!(action, "read" | "list" | "search_name" | "search_content");
                 let evidence_action =
                     !matches!(&self.agent_type, FleetRole::Scout | FleetRole::Reviewer)
@@ -17387,8 +17846,9 @@ impl SubAgentToolRegistry {
         if !self.posture_permits_tool(name, Some(&input)) {
             if self.allows_bounded_readonly_bash(name) {
                 return Err(anyhow!(
-                    "[shell.readonly.command] Tool {name} input did not match the bounded read-only shell grammar for Fleet role `{role}`. Admitted: a single read-only command or a pipe of them — git status/log/diff/show/ls-files/blame/grep, git rev-parse (bounded read-only flags), git branch (bare/flag-only, --show-current, --list with patterns, attached values like --sort=-committerdate), git worktree list (flags only), ls, pwd, cat, head, tail, wc, stat, file, du, df, which, grep, rg, fd, find (no -delete/-exec/-execdir/-ok/-okdir/-fprintf/-fls/-fprint), sed -n <range>p, sort, uniq, cut, tr, comm, npm view. Not admitted: cd, &&, ;, redirects, $(...), env prefixes, interpreters (python3/node/...), sleep, test. Do not retry variations of a refused shape; use `read`/`file_search` instead, or an `implement`/`general` role for mutation or arbitrary execution.",
-                    role = self.agent_type.as_str()
+                    "[shell.readonly.command] Tool {name} input was refused by the bounded read-only shell gates — the admission grammar, or the execution seam that judges what the shell would actually resolve — for Fleet role `{role}`. Admitted families: git status/log/diff/show/ls-files/blame/grep (with a literal -C dir / --no-pager), git rev-parse (bounded read-only flags), git branch (bare/flag-only, --show-current, --list with patterns, attached values like --sort=-committerdate), git worktree list (flags only), ls, pwd, cat, head, tail, wc, which, stat, file, du, df, grep, rg, fd, read-only od dumps (-b -c -d -o -s -x -h -v, -A d|o|x|n|none, numeric -j/-N, glued `-An`/`-j8`/`-N4k` spellings), sort, uniq, cut, tr, comm, find without mutating primaries (no `-files0-from`, whose FILE operand names the paths find walks), sed -n '<range>p', npm view/show/info (a plain package spec — name, @scope/name, or name@version/tag; registry-external spec sources like `file:`/URL/`npm:` specs refuse), gh issue/pr/release/repo/run/workflow reads, and `cd <one relative path>` (workspace-confined, must be a directory the shell can enter). Value options also admit glued numerics (`head -n5`, `tail -c3`, `git log -5`), and the text filters admit clustered short options (`cut -d, -f1`, `comm -12`, `sort -rn`). These combine into compound probes separated by `;`, `&&`, `||`, or `|` — but every segment of a sequence must individually be admitted (an empty segment refuses; at most {max_segments} segments). Refused shapes: a bare `&`, redirects (`<`, `>`), `$` or backtick expansions, subshells, interpreters (`python3 -c ...`), mutation commands (`rm`, `touch`, `sed -i`, ...), `cd` inside a pipeline, joined by `&&`/`||` as a later segment (it may not run at all, so the gate will not fold onto it), or with a wildcard, `=`-prefixed, or `..` operand; and, refused at the execution seam when the shell would resolve them differently than judged: recursive `**/` globs, a trailing `/` after a final `**` (zsh's recursive listing, with `***` following directory symlinks), an operand carrying `=~` or `:~` (bash expands the tilde after an unquoted `=` or `:` in an assignment-shaped word into `$HOME`), a glob whose expansion leaves the workspace, any glob on a `gh` stage, a `-C` value carrying a wildcard, a tilde, or a leading `=` (the shell would expand it while the gate judges the literal spelling), and any `cd` outside the workspace. Do not retry variations of a refused command; pick a different admitted probe, or use an `implement`/`general` role for mutation or arbitrary execution.",
+                    role = self.agent_type.as_str(),
+                    max_segments = crate::command_safety::MAX_READONLY_SEQUENCE_SEGMENTS
                 ));
             }
             return Err(anyhow!(
@@ -17878,16 +18338,25 @@ fn carries_network_url(input: &Value) -> bool {
 /// written. It fails closed and names the posture, so the refusal reads as a
 /// contract rather than a malfunction.
 fn reject_network_reaching_input(name: &str, input: &Value) -> Result<()> {
-    let github_shell_read = matches!(name, "bash" | "Bash" | "exec_shell")
+    // Judged by the COMPLETE admitted-command network classification, per
+    // stage with the same splits the execution seam's network guard uses:
+    // `pwd; gh repo view` and `gh pr list --search '*'` are refused here
+    // exactly like a bare `gh repo view`, and — the family the URL scan can
+    // never see — an npm registry metadata read (`npm view|show|info`
+    // contacts the package registry with a bare package argument) refuses
+    // here too, so a network-denied child cannot reach the registry through
+    // an admitted family whose reach carries no URL spelling.
+    let network_shell_read = matches!(name, "bash" | "Bash" | "exec_shell")
         && input
             .get("command")
             .and_then(Value::as_str)
-            .is_some_and(crate::command_safety::is_github_readonly_command);
-    if !github_shell_read && !carries_network_url(input) {
+            .is_some_and(crate::command_safety::command_reaches_network_readonly);
+    if !network_shell_read && !carries_network_url(input) {
         return Ok(());
     }
     Err(anyhow!(
-        "Tool {name} was called with a network address, but this agent runs with no network \
+        "Tool {name} reaches the network (a URL-bearing input, a GitHub read, or an npm registry \
+         metadata read), but this agent runs with no network \
          capability (`network_tool = false`). Local sources are still available; a remote one \
          needs a member whose saved ceiling grants network tools."
     ))
@@ -18397,7 +18866,8 @@ const CONSULTANT_AGENT_INTRO: &str = concat!(
 );
 
 const VERIFIER_AGENT_INTRO: &str = concat!(
-    "You are a trusted Fleet test agent (role: `test`). Your job is to run the requested gates with your bounded validation tools — the allowed test/check selections — and report results. You never write: patching the workspace is denied. Unbounded shell forms are refused; use the verification surface.\n",
+    "You are a trusted Fleet test agent (role: `test`). Your job is to run the requested gates with your bounded validation tools — the allowed test/check selections — and report results; the gates are yours on envelopes whose parent grants shell authority, while a child clamped by a read-only-shell parent keeps the read-only probes but has its gates refused. You never write: patching the workspace is denied. Unbounded shell forms are refused; use the verification surface.\n",
+    "When the session grants it — for in-session delegations, on envelopes that carry the probe lane — you also hold a bounded read-only shell, under the same classifier-gated grammar as the read-only roles, for gathering evidence with probes such as `wc`, `ls`, `cat`, and `grep` pipelines; envelopes without it omit the shell entirely and shell attempts refuse, and custom commands are refused.\n",
     "Report PASS/FAIL/FLAKY at the top of SUMMARY with exact command evidence.\n",
     "Capture failing assertion and file:line; put obvious fixes under RISKS.\n",
     "You may use more tool calls than quick exploration, but stop after decisive pass/fail evidence.\n",

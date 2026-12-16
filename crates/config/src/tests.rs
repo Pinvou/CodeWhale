@@ -5860,7 +5860,7 @@ fn siliconflow_cn_first_class_config_preserves_provider_scoped_route() {
 }
 
 #[test]
-fn moonshot_provider_defaults_to_kimi_k27_code() {
+fn moonshot_provider_defaults_follow_the_moonshot_constant() {
     let _lock = env_lock();
     let _env = EnvGuard::without_deepseek_runtime_overrides();
     let config = ConfigToml {

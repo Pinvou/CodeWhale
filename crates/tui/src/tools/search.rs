@@ -7,8 +7,8 @@ use super::file::{
     PATH_ALIASES, SEARCH_CONTENT_ALIASES, SEARCH_CONTENT_PARAMS, apply_param_aliases,
 };
 use super::spec::{
-    ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec, optional_bool, optional_str,
-    optional_u64, required_str,
+    HostPathPolicy, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
+    can_discover_path, optional_bool, optional_str, optional_u64, required_str,
 };
 use async_trait::async_trait;
 use regex::Regex;
@@ -179,12 +179,12 @@ impl ToolSpec for GrepFilesTool {
         let regex = Regex::new(&regex_pattern)
             .map_err(|e| ToolError::invalid_input(format!("Invalid regex pattern: {e}")))?;
 
-        // Resolve search path
-        let search_path = context.resolve_path(path_str)?;
+        let search_path = super::file::resolve_read_path(context, path_str, "grep_files")?;
 
         let workspace = context.workspace.clone();
         let cancel_token = context.cancel_token.clone();
         let follow_symlinks = context.follow_symlinks;
+        let host_path_policy = context.host_path_policy.clone();
 
         // The directory walk and per-file regex are synchronous blocking work.
         // Run them on a blocking worker bounded by a hard timeout so a huge tree
@@ -209,6 +209,7 @@ impl ToolSpec for GrepFilesTool {
                     &exclude_patterns,
                     cancel_token,
                     follow_symlinks,
+                    host_path_policy.as_ref(),
                     &mut |file_path| {
                         if results.len() >= max_results {
                             return Ok(WalkControl::Stop);
@@ -459,6 +460,7 @@ fn visit_files(
     exclude_patterns: &[String],
     cancel_token: Option<&CancellationToken>,
     follow_symlinks: bool,
+    host_path_policy: Option<&HostPathPolicy>,
     visit: &mut dyn FnMut(&Path) -> Result<WalkControl, ToolError>,
 ) -> Result<(), ToolError> {
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
@@ -481,6 +483,7 @@ fn visit_files(
         cancel_token,
         &mut visited_dirs,
         follow_symlinks,
+        host_path_policy,
         visit,
     )?;
     Ok(())
@@ -495,6 +498,7 @@ fn visit_files_recursive(
     cancel_token: Option<&CancellationToken>,
     visited_dirs: &mut HashSet<PathBuf>,
     follow_symlinks: bool,
+    host_path_policy: Option<&HostPathPolicy>,
     visit: &mut dyn FnMut(&Path) -> Result<WalkControl, ToolError>,
 ) -> Result<WalkControl, ToolError> {
     check_cancelled(cancel_token)?;
@@ -512,6 +516,9 @@ fn visit_files_recursive(
 
         let entry = entry.map_err(|e| ToolError::execution_failed(e.to_string()))?;
         let path = entry.path();
+        if !can_discover_path(&path, host_path_policy) {
+            continue;
+        }
         let file_type = entry.file_type().map_err(|e| {
             ToolError::execution_failed(format!(
                 "Failed to inspect file type for {}: {}",
@@ -562,25 +569,12 @@ fn visit_files_recursive(
                 cancel_token,
                 visited_dirs,
                 follow_symlinks,
+                host_path_policy,
                 visit,
             )? {
                 return Ok(WalkControl::Stop);
             }
         } else if effective_type.is_file() {
-            // Sandbox read deny-list (S1). A recursive search is not a directed
-            // read request, so a denied file is skipped rather than failing the
-            // whole search — otherwise one `.env` anywhere in the tree would
-            // make `search` useless. The skip is logged; a directed
-            // `read_file`/`read`/`read_media` on the same path still returns an
-            // explicit refusal rather than an empty result.
-            if let Err(denial) = crate::sandbox::read_guard::active().check(&path) {
-                tracing::debug!(
-                    target: "codewhale::sandbox::read_guard",
-                    requested = %denial.requested.display(),
-                    "sandbox read deny-list skipped a file during search"
-                );
-                continue;
-            }
             // Check inclusions (if any specified)
             if (include_patterns.is_empty() || should_include(&relative_str, include_patterns))
                 && let WalkControl::Stop = visit(&path)?

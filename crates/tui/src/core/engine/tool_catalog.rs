@@ -751,6 +751,32 @@ impl ToolSurfacePolicy {
         tool_allowed(self.allowed_tools.as_deref(), name)
     }
 
+    /// A fixed command catalog is not an interactive approval request. Use
+    /// only the already narrowed catalog for recovery hints; never reveal
+    /// hidden tools or silently dispatch a suggested spelling.
+    pub(super) fn unavailable_tool_error(&self, name: &str, catalog: &[Tool]) -> ToolError {
+        // run_turn temporarily moves self.catalog into its working catalog.
+        let mut names: Vec<_> = suggest_tool_names(catalog, name, 3)
+            .into_iter()
+            .filter(|candidate| self.allows_tool(candidate))
+            .collect();
+        if names.is_empty() {
+            names.extend(
+                catalog
+                    .iter()
+                    .filter(|tool| self.allows_tool(&tool.name))
+                    .take(16)
+                    .map(|tool| tool.name.clone()),
+            );
+        }
+        ToolError::not_available(format!(
+            "Tool '{name}' is not available in the current tool catalog for this command; this call was not executed. \
+             Use an exact advertised tool name and its input schema. Available names (bounded): {}. \
+             Approval mode cannot add an absent tool to this command's catalog.",
+            serde_json::to_string(&names).expect("tool names serialize")
+        ))
+    }
+
     pub(super) fn denies_tool(&self, name: &str) -> bool {
         tool_denied(self.disallowed_tools.as_deref(), name)
     }
@@ -772,22 +798,29 @@ pub(super) fn tool_denied(disallowed_tools: Option<&[String]>, tool_name: &str) 
 }
 
 pub(crate) fn tool_matches_any_rule(rules: &[String], tool_name: &str) -> bool {
+    rules.iter().any(|rule| rule_matches_tool(rule, tool_name))
+}
+
+/// Whether one deny/allow rule matches `tool_name`, with the same
+/// canonicalization [`tool_matches_any_rule`] applies across a list. Split
+/// out so callers that must tell rules apart by provenance (an operator's
+/// explicit `bash` rule vs the role clamp's automatic `Bash` rule — the
+/// strings are identical) can classify each entry.
+pub(crate) fn rule_matches_tool(rule: &str, tool_name: &str) -> bool {
     let tool_name = tool_name.to_ascii_lowercase();
-    rules.iter().any(|rule| {
-        let rule = rule.to_ascii_lowercase();
-        let (rule_body, is_prefix) = rule
-            .strip_suffix('*')
-            .map_or((rule.as_str(), false), |prefix| (prefix, true));
-        std::iter::once(tool_name.as_str())
-            .chain(policy_tool_aliases(&tool_name).iter().copied())
-            .any(|candidate| {
-                if is_prefix {
-                    candidate.starts_with(rule_body)
-                } else {
-                    candidate == rule_body
-                }
-            })
-    })
+    let rule = rule.to_ascii_lowercase();
+    let (rule_body, is_prefix) = rule
+        .strip_suffix('*')
+        .map_or((rule.as_str(), false), |prefix| (prefix, true));
+    std::iter::once(tool_name.as_str())
+        .chain(policy_tool_aliases(&tool_name).iter().copied())
+        .any(|candidate| {
+            if is_prefix {
+                candidate.starts_with(rule_body)
+            } else {
+                candidate == rule_body
+            }
+        })
 }
 
 /// Whether an explicit tool allowlist is provably limited to the native file
