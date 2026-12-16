@@ -3433,9 +3433,9 @@ impl McpPool {
             })
             .max_by_key(|server| server.len())
             .filter(|server| {
-                self.server_config(server)
-                    .as_ref()
-                    .is_some_and(allows_authenticate_tool)
+                self.server_config(server).is_some_and(|config| {
+                    config.is_enabled() && !config.host_denies_provider_access
+                })
             })
             .cloned()
     }
