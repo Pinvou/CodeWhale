@@ -7509,6 +7509,117 @@ fn make_plan_at(
 }
 
 #[tokio::test]
+async fn forkguard_active_host_tool_requires_advertisement_and_registered_identity() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolSpec};
+
+    struct HostProbe;
+
+    #[async_trait::async_trait]
+    impl ToolSpec for HostProbe {
+        fn name(&self) -> &str {
+            "host_status_fixture"
+        }
+
+        fn description(&self) -> &str {
+            "Report the current call's host tool identity"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+
+        async fn execute(&self, _: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(
+                context.has_active_host_tool(self.name()).to_string(),
+            ))
+        }
+    }
+
+    for parallel in [false, true] {
+        for (same_instance, advertised) in [(true, true), (true, false), (false, true)] {
+            let workspace = tempdir().expect("workspace");
+            let native: Arc<dyn ToolSpec> = Arc::new(HostProbe);
+            let (mut engine, _handle) = Engine::new(
+                EngineConfig {
+                    workspace: workspace.path().to_path_buf(),
+                    extra_tools: ExtraTools(vec![native.clone()]),
+                    ..EngineConfig::default()
+                },
+                &Config::default(),
+            );
+            let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(workspace.path()));
+            let tool = if same_instance {
+                native
+            } else {
+                Arc::new(HostProbe)
+            };
+            let name = tool.name().to_owned();
+            registry.register(tool);
+            let request_tools = if advertised {
+                registry.to_api_tools()
+            } else {
+                Vec::new()
+            };
+            let mut catalog = registry.to_api_tools();
+            let policy = policy_for_catalog(
+                catalog.clone(),
+                None,
+                None,
+                crate::tui::approval::ApprovalMode::Suggest,
+            );
+            let mut active = policy.active_names.clone();
+            let mut mode = AppMode::Agent;
+            let mut questions_allowed = false;
+            let count = if parallel { 2 } else { 1 };
+            let plans = (0..count)
+                .map(|index| {
+                    let mut plan = make_plan_at(index, true, parallel, false, false);
+                    plan.name.clone_from(&name);
+                    plan.input = json!({});
+                    plan
+                })
+                .collect();
+            let outcomes = engine
+                .execute_planned_tools(
+                    plans,
+                    &request_tools,
+                    "host-status-fixture-turn",
+                    "",
+                    &mut catalog,
+                    &policy,
+                    &mut active,
+                    Some(&registry),
+                    Arc::new(tokio::sync::RwLock::new(())),
+                    None,
+                    &crate::sandbox::SandboxPolicy::default(),
+                    &mut mode,
+                    &mut questions_allowed,
+                )
+                .await;
+
+            assert_eq!(outcomes.len(), count);
+            for outcome in outcomes {
+                let result = outcome
+                    .expect("host fixture outcome")
+                    .terminal
+                    .legacy_result()
+                    .expect("host fixture result");
+                assert!(result.success, "{}", result.content);
+                assert_eq!(
+                    result.content,
+                    (same_instance && advertised).to_string(),
+                    "parallel={parallel}, same_instance={same_instance}, advertised={advertised}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn tool_completion_event_marks_in_flight_cancellation_without_changing_transcript() {
     use crate::core::events::TOOL_CALL_CANCELLED_METADATA_KEY;
     use crate::tools::spec::{ToolCapability, ToolContext, ToolSpec, ToolTerminalStatus};
@@ -40015,18 +40126,36 @@ fn forkguard_engine_tool_context_propagates_inference_unrelated() {
     );
 }
 
-#[test]
-fn forkguard_host_policies_reach_the_engine_and_turn_tool_context() {
+#[tokio::test]
+async fn forkguard_host_policies_reach_the_engine_and_turn_tool_context() {
+    let workspace = tempdir().expect("workspace");
+    let mcp_config_path = workspace.path().join("mcp.json");
+    fs::write(
+        &mcp_config_path,
+        r#"{"servers":{"host_only":{"command":"fixture"},"ordinary":{"command":"fixture"}}}"#,
+    )
+    .expect("MCP config");
     let config = EngineConfig {
+        workspace: workspace.path().to_path_buf(),
+        mcp_config_path,
         host: EngineHostOptions {
-            mcp_tool_policy: Some(crate::mcp::McpToolPolicy::new(|_, _| Vec::new())),
+            mcp_tool_policy: Some(
+                crate::mcp::McpToolPolicy::new(|_, _| Vec::new())
+                    .with_provider_tool_denial(|name, _| name == "host_only"),
+            ),
             search_configured_only: true,
             ..EngineHostOptions::default()
         },
         ..EngineConfig::default()
     };
-    let (engine, _handle) = Engine::new(config, &Config::default());
-    assert!(engine.mcp_tool_policy.is_some());
+    let (mut engine, _handle) = Engine::new(config, &Config::default());
+    let pool = engine.ensure_mcp_pool().await.expect("initialize MCP pool");
+    let pool = pool.lock().await;
+    let enabled = pool.enabled_server_names();
+    assert!(enabled.iter().any(|name| name == "host_only"));
+    assert!(enabled.iter().any(|name| name == "ordinary"));
+    assert!(pool.host_denies_model_access("host_only"));
+    assert!(!pool.host_denies_model_access("ordinary"));
     assert!(
         engine
             .build_tool_context(AppMode::Agent, false)
