@@ -437,6 +437,10 @@ impl DeepSeekClient {
             let mut streamed_assistant_text = Some(String::new());
             let mut captured_reasoning = None;
             let mut mixed_replay_state = None;
+            let mut completed_reasoning_parts = Vec::new();
+            let mut completed_reasoning_bytes = 0usize;
+            let mut last_reasoning_part_indices = [None; 2];
+            let mut verified_text_tool_output = false;
             let mut saw_text_item = false;
             let mut saw_tool_call = false;
             let mut saw_unopened_tool_call = false;
@@ -539,11 +543,12 @@ impl DeepSeekClient {
                         done = true;
                         break;
                     }
-                    if codex_output.is_some()
+                    if verify_tool_batches
                         && let Some(label) = raw_line.strip_prefix("event:")
                     {
                         if frame_has_data || frame_event.is_some() {
                             codex_output = None;
+                            tool_order_is_replayable = false;
                         } else {
                             frame_event = Some(label.strip_prefix(' ').unwrap_or(label).to_owned());
                         }
@@ -553,6 +558,7 @@ impl DeepSeekClient {
                     let line = raw_line.trim();
                     if raw_line.len() != raw_line.trim_start().len() {
                         codex_output = None;
+                        tool_order_is_replayable = false;
                     }
                     if let Some(data) = extract_sse_data_value(line) {
                         if data == "[DONE]" {
@@ -564,6 +570,7 @@ impl DeepSeekClient {
                             Ok(v) => v,
                             Err(e) => {
                                 codex_output = None;
+                                tool_order_is_replayable = false;
                                 logging::warn(format!(
                                     "Failed to parse Responses SSE event: {e}"
                                 ));
@@ -577,6 +584,7 @@ impl DeepSeekClient {
                             || frame_event.as_deref().is_some_and(|name| name != event_type)
                         {
                             codex_output = None;
+                            tool_order_is_replayable = false;
                         }
                         frame_has_data = true;
                         if let Some(output) = codex_output.as_mut()
@@ -587,7 +595,7 @@ impl DeepSeekClient {
 
                         match event_type {
                             "response.output_item.added" => {
-                                if let Some(item) = event.get("item") {
+                                if let Some(item) = event.get("item").filter(|item| item.is_object()) {
                                     let item_type = item
                                         .get("type")
                                         .and_then(|v| v.as_str())
@@ -739,6 +747,8 @@ impl DeepSeekClient {
                                         }
                                         _ => tool_order_is_replayable = false,
                                     }
+                                } else {
+                                    tool_order_is_replayable = false;
                                 }
                             }
                             "response.output_text.delta" => {
@@ -795,6 +805,12 @@ impl DeepSeekClient {
                             }
                             "response.reasoning_summary_text.delta"
                             | "response.reasoning_text.delta" => {
+                                if verify_tool_batches && !record_reasoning_event(
+                                    event_type, &event, opened_output_item.as_ref(), finalized_items.len(),
+                                    &mut last_reasoning_part_indices,
+                                ) {
+                                    tool_order_is_replayable = false;
+                                }
                                 if let Some(delta_text) =
                                     event.get("delta").and_then(|d| d.as_str())
                                     && let Some(idx) = current_block_index
@@ -816,7 +832,33 @@ impl DeepSeekClient {
                                     }
                                 }
                             }
+                            "response.reasoning_summary_part.done"
+                            | "response.reasoning_summary_text.done"
+                            | "response.reasoning_text.done" => {
+                                if verify_tool_batches {
+                                    let matches_item = record_reasoning_event(
+                                        event_type, &event, opened_output_item.as_ref(), finalized_items.len(),
+                                        &mut last_reasoning_part_indices,
+                                    );
+                                    if matches_item && let Some(part) = completed_reasoning_part(event_type, &event) {
+                                        completed_reasoning_bytes = completed_reasoning_bytes.saturating_add(data.len());
+                                        if completed_reasoning_bytes <= MAX_MIXED_REPLAY_BYTES {
+                                            completed_reasoning_parts.push(part);
+                                        } else {
+                                            tool_order_is_replayable = false;
+                                        }
+                                    } else {
+                                        tool_order_is_replayable = false;
+                                    }
+                                }
+                            }
                             "response.reasoning_summary_part.added" => {
+                                if verify_tool_batches && !record_reasoning_event(
+                                    event_type, &event, opened_output_item.as_ref(), finalized_items.len(),
+                                    &mut last_reasoning_part_indices,
+                                ) {
+                                    tool_order_is_replayable = false;
+                                }
                                 // Consecutive summary parts arrive with no
                                 // separator in the text deltas, so without a
                                 // boundary they concatenate as
@@ -856,10 +898,27 @@ impl DeepSeekClient {
                                 opened_output_item = None;
                                 if verify_tool_batches {
                                     if let Some(item) = matching_item {
+                                        for (field, index) in ["summary", "content"]
+                                            .into_iter().zip(last_reasoning_part_indices)
+                                        {
+                                            if let (Some(index), Some(parts)) = (index, item.get(field)) {
+                                                tool_order_is_replayable &= parts
+                                                    .as_array().is_some_and(|parts| index < parts.len());
+                                            }
+                                        }
+                                        tool_order_is_replayable &= completed_reasoning_parts.iter().all(
+                                            |(field, index, text): &(&str, usize, String)| {
+                                                item[*field].get(*index).and_then(|part| part["text"].as_str())
+                                                    == Some(text.as_str())
+                                            }
+                                        );
                                         finalized_items.push(completed_item_fingerprint(item, is_codex));
                                     } else {
                                         tool_order_is_replayable = false;
                                     }
+                                    completed_reasoning_parts.clear();
+                                    completed_reasoning_bytes = 0;
+                                    last_reasoning_part_indices = [None; 2];
                                 }
                                 if let Some((item_id, call_id, name)) = current_tool_item.take()
                                     && verify_tool_batches
@@ -962,13 +1021,17 @@ impl DeepSeekClient {
                                     && saw_tool_call
                                     && let Some(output) = verified_output
                                     && let Some(text) = streamed_assistant_text.as_deref()
-                                    && mixed_output_matches_text(output, text, is_codex)
-                                    && let Some((index, mut state)) = captured_reasoning.take()
-                                    && let Some((_, scope, _)) = reasoning_origin.as_ref()
-                                    && let Some(proof) = scope.sign_mixed_output(&state, output)
                                 {
-                                    state.endpoint = Some(proof);
-                                    mixed_replay_state = Some((index, state));
+                                    verified_text_tool_output =
+                                        text_tool_output_matches_text(output, text, is_codex);
+                                    if mixed_output_matches_text(output, text, is_codex)
+                                        && let Some((index, mut state)) = captured_reasoning.take()
+                                        && let Some((_, scope, _)) = reasoning_origin.as_ref()
+                                        && let Some(proof) = scope.sign_mixed_output(&state, output)
+                                    {
+                                        state.endpoint = Some(proof);
+                                        mixed_replay_state = Some((index, state));
+                                    }
                                 }
                                 if let Some(resp) = event.get("response") {
                                     response_used_reasoning = resp.get("model").and_then(Value::as_str)
@@ -1004,9 +1067,7 @@ impl DeepSeekClient {
                                         yield Ok(event);
                                     }
                                 }
-                                if saw_tool_call && verified_tool_response
-                                    && output.is_none_or(Vec::is_empty)
-                                {
+                                if saw_tool_call && verified_tool_response {
                                     awaiting_terminal_frame_end = true;
                                     continue;
                                 }
@@ -1070,7 +1131,7 @@ impl DeepSeekClient {
                     yield Err(tool_continuation_unverified());
                     return;
                 }
-                if saw_text_item {
+                if saw_text_item && requires_reasoning {
                     let Some((index, state)) = mixed_replay_state else {
                         yield Err(tool_continuation_unverified());
                         return;
@@ -1081,6 +1142,9 @@ impl DeepSeekClient {
                         index,
                         delta: Delta::ReasoningStateDelta { state },
                     });
+                } else if saw_text_item && !verified_text_tool_output {
+                    yield Err(tool_continuation_unverified());
+                    return;
                 }
                 for event in buffered_tool_events {
                     yield Ok(event);
@@ -1658,7 +1722,7 @@ fn completed_item_fingerprint(item: &Value, is_codex: bool) -> String {
 }
 
 fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bool {
-    let [reasoning, message, tools @ ..] = output else {
+    let [reasoning, assistant_output @ ..] = output else {
         return false;
     };
     if reasoning["type"] != "reasoning"
@@ -1674,10 +1738,12 @@ fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bo
             ],
         )
         || !completed_item_status(reasoning)
-        || !reasoning["summary"].as_array().is_some_and(|parts| {
-            parts
-                .iter()
-                .all(|part| is_reasoning_text_part(part, "summary_text"))
+        || !reasoning.get("summary").is_none_or(|summary| {
+            summary.as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .all(|part| is_reasoning_text_part(part, "summary_text"))
+            })
         })
         || !reasoning.get("content").is_none_or(|value| {
             value.is_null()
@@ -1687,7 +1753,17 @@ fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bo
                         .all(|part| is_reasoning_text_part(part, "reasoning_text"))
                 })
         })
-        || message["type"] != "message"
+    {
+        return false;
+    }
+    text_tool_output_matches_text(assistant_output, text, is_codex)
+}
+
+fn text_tool_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bool {
+    let [message, tools @ ..] = output else {
+        return false;
+    };
+    if message["type"] != "message"
         || message["role"] != "assistant"
         || !message.as_object().is_some_and(|fields| {
             fields.iter().all(|(field, value)| {
@@ -1755,6 +1831,62 @@ fn completed_item_status(item: &Value) -> bool {
 
 fn is_reasoning_text_part(part: &Value, kind: &str) -> bool {
     part["type"] == kind && part["text"].is_string() && only_item_fields(part, &["type", "text"])
+}
+
+fn record_reasoning_event(
+    kind: &str,
+    event: &Value,
+    open_item: Option<&(String, String)>,
+    output_index: usize,
+    last_part_indices: &mut [Option<usize>; 2],
+) -> bool {
+    let Some((id, item_type)) = open_item else {
+        return false;
+    };
+    if item_type != "reasoning"
+        || !event
+            .get("item_id")
+            .is_none_or(|value| value.as_str() == Some(id.as_str()))
+        || !event.get("output_index").is_none_or(|value| {
+            value.as_u64().and_then(|index| usize::try_from(index).ok()) == Some(output_index)
+        })
+    {
+        return false;
+    }
+    let summary = kind.starts_with("response.reasoning_summary_");
+    let index_key = if summary {
+        "summary_index"
+    } else {
+        "content_index"
+    };
+    if let Some(index) = event.get(index_key) {
+        let Some(index) = index.as_u64().and_then(|index| usize::try_from(index).ok()) else {
+            return false;
+        };
+        let furthest = &mut last_part_indices[if summary { 0 } else { 1 }];
+        *furthest = Some(furthest.map_or(index, |previous| previous.max(index)));
+    }
+    match kind {
+        "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+            is_reasoning_text_part(&event["part"], "summary_text")
+        }
+        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+            event["text"].is_string()
+        }
+        _ => event["delta"].is_string(),
+    }
+}
+
+fn completed_reasoning_part(kind: &str, event: &Value) -> Option<(&'static str, usize, String)> {
+    let (field, index_key, text) = match kind {
+        "response.reasoning_summary_part.done" => {
+            ("summary", "summary_index", &event["part"]["text"])
+        }
+        "response.reasoning_summary_text.done" => ("summary", "summary_index", &event["text"]),
+        _ => ("content", "content_index", &event["text"]),
+    };
+    let index = usize::try_from(event[index_key].as_u64()?).ok()?;
+    Some((field, index, text.as_str()?.to_owned()))
 }
 
 fn replay_mixed_output(
@@ -1986,17 +2118,17 @@ fn scoped_responses_input(
                 let mut chain_dropped = false;
                 if replays_encrypted_reasoning
                     && message_has_tool_calls(msg)
+                    && (reasoning_capable_model || message_thinking_requires_replay(msg))
                     && (msg
                         .content
                         .iter()
                         .any(|block| matches!(block, ContentBlock::Text { .. }))
-                        || ((reasoning_capable_model || message_thinking_requires_replay(msg))
-                            && !message_has_replayable_reasoning(
-                                msg,
-                                reasoning_provider_tag,
-                                reasoning_endpoint_fingerprint,
-                                &request.model,
-                            )))
+                        || !message_has_replayable_reasoning(
+                            msg,
+                            reasoning_provider_tag,
+                            reasoning_endpoint_fingerprint,
+                            &request.model,
+                        ))
                 {
                     chain_dropped = true;
                     dropped_chains += 1;

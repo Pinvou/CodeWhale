@@ -72,8 +72,9 @@ The trust boundary relies on keeping the local key private and on the host
 proof accurately describing any effective credential or tenant overrides.
 
 Requests that replay opaque reasoning use the bound endpoint directly. Requests
-without replayed items may follow the normal redirect policy, but a redirected
-response cannot establish a replay proof. The verified replay pair always sends
+without replayed items first try the direct endpoint and may reopen under the
+normal redirect policy when it redirects. A redirected response cannot
+establish a replay proof. The verified replay pair always sends
 directly and overrides any redirect configuration the policy applies through
 `configure`.
 
@@ -82,13 +83,15 @@ native tool output before dispatch. It rejects a tool batch when the required
 reasoning cannot be verified or when its layout cannot be preserved on the next
 request. A completed batch with one verified encrypted reasoning item, one
 nonempty assistant text item, and subsequent native calls can replay in its
-original order. Rich text annotations and token log probabilities are outside
-this tool replay contract and cause refusal before dispatch. The stored proof
+original order. Nonempty rich text annotations and token log probabilities
+cause refusal before dispatch. The stored proof
 preserves the assistant item ID, phase and
 content parts. Replay also checks that the saved text and calls still match
 that output. The Codex route also preserves its `partial_answer` phase. Saved
-mixed batches without a matching proof contribute their
-visible text, with the unreplayable tool chain omitted. These routes refuse
+mixed batches that require opaque reasoning contribute their visible text if
+the proof cannot be verified, with the unreplayable tool chain omitted.
+Completed ordinary assistant text and native calls remain replayable when the
+route and response require no opaque reasoning. These routes refuse
 native tools on plain HTTP or when the host policy supplies no replay scope.
 Hosts can check the effective endpoint and the policy's
 `responses_replay_scope` implementation. A local scope setup failure or a

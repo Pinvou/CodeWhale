@@ -301,8 +301,11 @@ supply the output when the terminal response omits it. The client requires a
 continuous event sequence, matching response and item identities, and each
 output item to finish in index order. An explicit nonempty terminal output
 still has to match the finished items. The same echo remains required when
-custom trust roots or transport policy are configured. Interrupted or
-unverifiable tool batches are refused.
+custom headers, trust roots, or transport policy are configured. Incomplete
+tool batches never reach dispatch. An explicit provider failure can use the
+ordinary no-content retry path, which starts a new physical stream and discards
+observations from the failed stream. A time or output limit keeps its own
+diagnostic when it stops a buffered tool batch.
 The scope binding does not store request credentials, raw headers, or query values. The
 `responses-replay-key` file in the CodeWhale home is private to the local
 account. If the key cannot be read, or a session is restored without that

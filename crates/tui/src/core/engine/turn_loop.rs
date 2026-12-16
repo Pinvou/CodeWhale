@@ -2451,6 +2451,7 @@ impl Engine {
                 self.config.host.omit_legacy_context_updates,
                 self.config.host.model_history_projection.as_ref(),
             );
+            let pending_recovery_nudge = request_recovery_nudge.take();
             let mut request = prepare_primary_turn_request(PrimaryTurnRequest {
                 model: self.session.model.clone(),
                 messages: {
@@ -2464,10 +2465,10 @@ impl Engine {
                     {
                         input_context = None;
                     }
-                    // `take` is what keeps this request-scoped: the nudge is
-                    // spent here and never reaches `self.session.messages`.
-                    if let Some(nudge) = request_recovery_nudge.take() {
-                        messages.push(nudge);
+                    // Keep the nudge out of saved history and restore it if
+                    // replay overflow discards this request before dispatch.
+                    if let Some(nudge) = &pending_recovery_nudge {
+                        messages.push(nudge.clone());
                     }
                     messages
                 },
@@ -2572,11 +2573,22 @@ impl Engine {
                             "verified Responses replay exceeds input budget",
                         )
                         .await;
-                        if self.cancel_token.is_cancelled() {
+                        if self.cancel_token.is_cancelled()
+                            || !request_context::admissions_are_current(
+                                host_context.as_ref(),
+                                input_context.as_ref(),
+                                history_admission.as_ref(),
+                            )
+                            || call
+                                .request_admission
+                                .as_ref()
+                                .is_some_and(|admission| !admission.check())
+                        {
                             self.settle_steers_on_interrupt().await;
                             return (TurnOutcomeStatus::Interrupted, None);
                         }
                         if self.session.messages_revision != revision {
+                            request_recovery_nudge = pending_recovery_nudge;
                             continue;
                         }
                     }
@@ -3263,6 +3275,7 @@ impl Engine {
                 && !tool_uses.is_empty()
             {
                 let discarded = tool_uses.len();
+                clear_opaque_responses_reasoning(&mut content_blocks);
                 for tool in tool_uses.drain(..) {
                     if requires_native_tool_calls {
                         let _ = self

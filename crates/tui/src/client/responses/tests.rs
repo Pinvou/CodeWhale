@@ -2982,23 +2982,34 @@ async fn responses_validates_scoped_alias_tool_batches() {
         "type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
         "name": "fixture_tool", "status": "completed", "arguments": "{}",
     });
+    let preamble = json!({
+        "type": "message", "id": "msg_fixture", "role": "assistant",
+        "content": [{"type": "output_text", "text": "Checking the request."}],
+    });
     for (
         resolved_model,
         output_tokens,
         reasoning_tokens,
         duplicate_item,
         terminal_only,
+        includes_text,
+        corrupt_frame,
         should_refuse,
     ) in [
-        ("gateway-app", 5, 0, false, false, false),
-        ("gateway-app", 5, 3, false, false, true),
-        ("gateway-app", 0, 3, false, false, true),
-        ("gpt-5.5", 5, 0, false, false, true),
-        ("gateway-app", 5, 0, true, false, true),
-        ("gateway-app", 5, 0, false, true, true),
+        ("gateway-app", 5, 0, false, false, false, false, false),
+        ("gateway-app", 5, 0, false, false, true, false, false),
+        ("gateway-app", 5, 3, false, false, true, false, true),
+        ("gateway-app", 0, 3, false, false, false, false, true),
+        ("gpt-5.5", 5, 0, false, false, false, false, true),
+        ("gateway-app", 5, 0, true, false, false, false, true),
+        ("gateway-app", 5, 0, false, true, false, false, true),
+        ("gateway-app", 5, 0, false, false, true, true, true),
     ] {
         let server = MockServer::start().await;
         let mut output = vec![tool.clone()];
+        if includes_text {
+            output.insert(0, preamble.clone());
+        }
         if duplicate_item {
             let mut repeated = tool.clone();
             repeated["call_id"] = json!("second_call");
@@ -3008,6 +3019,11 @@ async fn responses_validates_scoped_alias_tool_batches() {
         if !terminal_only {
             for item in &output {
                 events.push(json!({"type": "response.output_item.added", "item": item}));
+                if item["type"] == "message" {
+                    events.push(json!({
+                        "type": "response.output_text.delta", "delta": "Checking the request."
+                    }));
+                }
                 events.push(json!({"type": "response.output_item.done", "item": item}));
             }
         }
@@ -3015,10 +3031,13 @@ async fn responses_validates_scoped_alias_tool_batches() {
             "status": "completed", "output": output, "model": resolved_model,
             "usage": { "output_tokens": output_tokens, "output_tokens_details": { "reasoning_tokens": reasoning_tokens } },
         }}));
-        let sse = events
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>();
+        let mut sse = String::new();
+        for (index, event) in events.iter().enumerate() {
+            if corrupt_frame && index == 0 {
+                sse.push_str("event: response.output_item.done\n");
+            }
+            sse.push_str(&format!("data: {event}\n\n"));
+        }
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
             .respond_with(
@@ -3052,7 +3071,37 @@ async fn responses_validates_scoped_alias_tool_batches() {
             let error = response.unwrap_err().downcast::<ErrorEnvelope>().unwrap();
             assert_eq!(error.code, "responses_tool_continuation_unverified");
         } else {
-            assert_eq!(response.unwrap().stop_reason.as_deref(), Some("tool_use"));
+            let response = response.unwrap();
+            assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+            if includes_text {
+                let saved = Message {
+                    role: Role::Assistant,
+                    content: response.content,
+                };
+                let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+                let result = serde_json::from_value(json!({
+                    "role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "call_fixture|fc_fixture", "content": "done"}
+                    ],
+                }))
+                .unwrap();
+                let mut follow_up = minimal_responses_request();
+                follow_up.model = "gateway-app".to_owned();
+                follow_up.messages.extend([saved, result]);
+                let replay = client.prepare_outbound_request(follow_up, true).unwrap();
+                let items = replay.body["input"].as_array().unwrap();
+                let [message, tool_call, output] = &items[items.len() - 3..] else {
+                    panic!("expected assistant message, tool call and output");
+                };
+                assert_eq!(message["content"][0]["text"], "Checking the request.");
+                assert_eq!(tool_call["type"], "function_call");
+                assert_eq!(tool_call["call_id"], "call_fixture");
+                assert_eq!(
+                    *output,
+                    json!({"type": "function_call_output", "call_id": "call_fixture", "output": "done"})
+                );
+                assert_eq!(replay.extra_mixed_replay_tokens, 0);
+            }
         }
     }
 }
@@ -3514,6 +3563,8 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
     first_part.remove("logprobs");
     let events = [
         json!({"type": "response.output_item.added", "item": {"type": "reasoning", "id": "rs_fixture"}}),
+        json!({"type": "response.reasoning_summary_text.done", "item_id": "rs_fixture", "output_index": 0,
+            "summary_index": 0, "text": reasoning["summary"][0]["text"]}),
         json!({"type": "response.output_item.done", "item": reasoning}),
         json!({"type": "response.output_item.added", "item": {"type": "message", "id": "msg_fixture", "role": "assistant"}}),
         json!({"type": "response.output_text.delta", "delta": "Checking "}),
@@ -3695,6 +3746,13 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
             false,
         ),
         ("reasoning", 0, "/summary/0/text", json!(false), false),
+        (
+            "reasoning",
+            0,
+            "/summary/0/text",
+            json!("different summary"),
+            false,
+        ),
         (
             "function_call",
             2,
@@ -3986,6 +4044,20 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
             assert_eq!(input.last().unwrap()["call_id"], "call_fixture");
         }
     }
+}
+
+#[test]
+fn mixed_output_accepts_missing_but_not_malformed_reasoning_summary() {
+    let mut output = [
+        json!({"type": "reasoning", "id": "rs_fixture", "encrypted_content": "fixture"}),
+        json!({"type": "message", "id": "msg_fixture", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Ready."}]}),
+        json!({"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+            "name": "fixture_tool", "arguments": "{}", "status": "completed"}),
+    ];
+    assert!(mixed_output_matches_text(&output, "Ready.", false));
+    output[0]["summary"] = json!({"type": "summary_text", "text": "Not an array"});
+    assert!(!mixed_output_matches_text(&output, "Ready.", false));
 }
 
 #[test]
