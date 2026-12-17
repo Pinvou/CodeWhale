@@ -2754,3 +2754,83 @@ async fn read_file_refusal_names_the_callers_spelling_not_the_symlink_target() {
         "the refusal must not reveal the symlink target's location: {message}"
     );
 }
+
+#[tokio::test]
+async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_walkers() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::models::Message;
+    use crate::tools::file_search::FileSearchTool;
+    use crate::tools::search::GrepFilesTool;
+    use crate::tools::spec::ToolSpec;
+    use crate::tools::subagent::write_subagent_transcript_artifact_for_test;
+
+    let root = tempdir().expect("workspace");
+    fs::write(root.path().join("notes.txt"), "PLAIN_WORKSPACE_MARKER").expect("write notes");
+    let messages: Vec<Message> = serde_json::from_value(json!([
+        {"role":"assistant","content":[{"type":"text","text":"TRANSCRIPT_SECRET_MARKER"}]}
+    ]))
+    .expect("messages");
+    let archive =
+        write_subagent_transcript_artifact_for_test(root.path(), "agent_private", &messages)
+            .expect("transcript");
+    let hash = archive
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .expect("hash stem")
+        .to_string();
+
+    let mut context =
+        ToolContext::new(root.path().to_path_buf()).with_state_namespace("host-session");
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {})
+            .with_protected_subagent_transcripts(root.path().to_path_buf(), "host-session".into()),
+    );
+
+    let state = ListDirTool
+        .execute(json!({"path": ".codewhale/state"}), &context)
+        .await
+        .expect("list state directory");
+    assert!(
+        !state.content.contains("subagent-transcripts"),
+        "{}",
+        state.content
+    );
+    assert!(
+        ListDirTool
+            .execute(
+                json!({"path": ".codewhale/state/subagent-transcripts"}),
+                &context,
+            )
+            .await
+            .is_err()
+    );
+
+    let names = FileSearchTool
+        .execute(json!({"query": hash.clone(), "path": "."}), &context)
+        .await
+        .expect("file search");
+    assert!(!names.content.contains(&hash), "{}", names.content);
+    let ordinary = FileSearchTool
+        .execute(json!({"query": "notes.txt", "path": "."}), &context)
+        .await
+        .expect("ordinary file search");
+    assert!(ordinary.content.contains("notes.txt"));
+
+    let grep = GrepFilesTool
+        .execute(
+            json!({"pattern": "TRANSCRIPT_SECRET_MARKER|PLAIN_WORKSPACE_MARKER", "path": "."}),
+            &context,
+        )
+        .await
+        .expect("grep");
+    assert!(
+        !grep.content.contains("TRANSCRIPT_SECRET_MARKER"),
+        "{}",
+        grep.content
+    );
+    assert!(
+        grep.content.contains("PLAIN_WORKSPACE_MARKER"),
+        "{}",
+        grep.content
+    );
+}
