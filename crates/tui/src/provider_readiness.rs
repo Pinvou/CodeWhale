@@ -405,16 +405,25 @@ fn readiness_route_request(
         // today (Custom validation is protocol-independent), pinned against
         // future drift. The ambient selection's name labels the dialect
         // warning when the table's `wire` is a typo.
-        wire_override: (kind == codewhale_config::ProviderKind::Custom)
-            .then(|| {
-                configured.and_then(|entry| {
-                    codewhale_config::provider::wire_dialect_override(
-                        config.provider.as_deref().unwrap_or("custom"),
+        wire_override: match kind {
+            codewhale_config::ProviderKind::Custom => configured.and_then(|entry| {
+                codewhale_config::provider::wire_dialect_override(
+                    config.provider.as_deref().unwrap_or("custom"),
+                    entry.wire.as_deref(),
+                )
+            }),
+            codewhale_config::ProviderKind::Minimax
+            | codewhale_config::ProviderKind::ModelstudioTokenPlan
+            | codewhale_config::ProviderKind::ModelstudioCodingPlan => configured.and_then(
+                |entry| {
+                    codewhale_config::provider::wire_dialect_prefers_anthropic(
                         entry.wire.as_deref(),
                     )
-                })
-            })
-            .flatten(),
+                    .then_some(codewhale_config::provider::WireFormat::AnthropicMessages)
+                },
+            ),
+            _ => None,
+        },
     }
 }
 
@@ -783,6 +792,38 @@ mod tests {
     /// `route_is_valid_for_model`: the wire threading must never turn into a
     /// resolution failure. Outcome-identical with the override today
     /// (validation is protocol-independent), pinned against future drift.
+    #[test]
+    fn readiness_threads_fixed_dual_wire_anthropic_dialect() {
+        let _lock = crate::test_support::lock_test_env();
+        let config: crate::config::Config = toml::from_str(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+api_key = "readiness-key"
+"#,
+        )
+        .expect("minimax wire config parses");
+        let request = readiness_route_request(
+            &config,
+            ApiProvider::Minimax,
+            codewhale_config::ProviderKind::Minimax,
+            Some("MiniMax-M3"),
+        );
+        assert_eq!(
+            request.wire_override,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+        );
+        let candidate = RouteResolver::new()
+            .resolve(&request)
+            .expect("fixed dual-wire readiness request resolves");
+        assert_eq!(
+            candidate.protocol(),
+            codewhale_config::route::RequestProtocol::AnthropicMessages
+        );
+        assert_eq!(candidate.endpoint().endpoint_key, "messages");
+    }
+
     #[test]
     fn custom_wire_tables_validate_through_the_route_resolver() {
         let _lock = crate::test_support::lock_test_env();

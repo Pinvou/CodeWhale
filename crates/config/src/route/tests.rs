@@ -1969,6 +1969,29 @@ fn custom_wire_override_mints_a_wire_true_candidate() {
     assert_eq!(chat.endpoint().endpoint_key, "chat");
 }
 
+#[test]
+fn fixed_dual_wire_families_honor_anthropic_wire_override() {
+    let resolver = RouteResolver::new();
+    for provider in [
+        ProviderKind::Minimax,
+        ProviderKind::ModelstudioTokenPlan,
+        ProviderKind::ModelstudioCodingPlan,
+    ] {
+        let resolved = resolver
+            .resolve(&RouteRequest {
+                explicit_provider: Some(provider),
+                model_selector: Some(LogicalModelRef::from("MiniMax-M3".to_string())),
+                saved_provider_model: None,
+                base_url_override: Some("https://api.minimax.io/anthropic".to_string()),
+                limit_overrides: Vec::new(),
+                wire_override: Some(RequestProtocol::AnthropicMessages),
+            })
+            .expect("fixed dual-wire route resolves");
+        assert_eq!(resolved.protocol(), RequestProtocol::AnthropicMessages);
+        assert_eq!(resolved.endpoint().endpoint_key, "messages");
+    }
+}
+
 /// The override channel is Custom-only: built-ins keep their descriptor
 /// policy even when a request carries a wire override, so a stray override
 /// cannot silently rewire a first-party route.

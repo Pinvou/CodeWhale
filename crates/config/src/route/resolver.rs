@@ -63,14 +63,14 @@ pub struct RouteRequest {
     /// for adjusting a route's effective limits: the candidate itself is
     /// immutable once minted.
     pub limit_overrides: Vec<SourcedLimitOverride>,
-    /// Explicit wire-format override for `ProviderKind::Custom` routes.
+    /// Explicit wire-format override for `Custom` and Fixed dual-wire routes
+    /// (`Minimax`, `ModelstudioTokenPlan`, `ModelstudioCodingPlan`).
     ///
-    /// The Custom descriptor's static policy is Chat Completions for backward
-    /// compatibility; a per-config `[providers.<name>] wire = "responses" |
-    /// "anthropic" | "chat"` table must mint a wire-true candidate so the
-    /// billing receipt, preflight, and the per-turn client binding all read
-    /// the same protocol. Ignored for every other kind: built-ins keep their
-    /// descriptor policy.
+    /// A per-config `[providers.<name>] wire = "responses" | "anthropic" |
+    /// "chat"` table must mint a wire-true candidate so the billing receipt,
+    /// preflight, and per-turn client binding all read the same protocol and
+    /// endpoint key as the base-URL resolver. Other built-in kinds keep their
+    /// descriptor policy and ignore stray overrides.
     pub wire_override: Option<RequestProtocol>,
 }
 
@@ -266,7 +266,7 @@ impl RouteResolver {
         // override, or a future edit to one `Custom` gate silently desyncs
         // the key from the protocol. Built-ins keep their descriptor policy
         // even if a stray override is set.
-        let wire_override = (provider_kind == ProviderKind::Custom)
+        let wire_override = crate::provider::provider_kind_accepts_wire_override(provider_kind)
             .then_some(req.wire_override)
             .flatten();
         if let Some(protocol_override) = wire_override {

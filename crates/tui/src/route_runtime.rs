@@ -493,6 +493,25 @@ pub(crate) fn resolve_route_candidate_with_context_metadata(
 /// for identity-pinned resolution that is the identity-scoped clone (whose
 /// `provider` names the pinned table), never the ambient selection — the two
 /// can name different tables on every thread/pin/restore path.
+/// Wire-format override for any route that reads a per-config `wire` key:
+/// Custom tables and the Fixed dual-wire families. The base-URL resolvers
+/// for the Fixed families already select the vendor Anthropic endpoint when
+/// `wire = "anthropic"`; the candidate protocol/endpoint key must follow the
+/// same table or `from_candidate` posts Chat payloads at an Anthropic URL.
+pub(crate) fn route_wire_override_for(config: &Config, provider: ApiProvider) -> Option<WireFormat> {
+    match provider {
+        ApiProvider::Custom => custom_wire_override_for(config),
+        ApiProvider::Minimax
+        | ApiProvider::ModelstudioTokenPlan
+        | ApiProvider::ModelstudioCodingPlan => {
+            let wire = config.provider_wire_dialect(provider);
+            codewhale_config::provider::wire_dialect_prefers_anthropic(wire)
+                .then_some(WireFormat::AnthropicMessages)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn custom_wire_override_for(config: &Config) -> Option<WireFormat> {
     // The scoped `provider` names the table this config resolves (the
     // identity-scoped clone's table on pinned paths), so the unrecognized-
@@ -846,9 +865,7 @@ pub(crate) fn resolve_runtime_route_for_identity_with_limits(
     // ambient `config` may select a different table (per-thread routing,
     // fleet pins, session restore). Reading the dialect from the ambient
     // config wired one table's protocol onto another table's endpoint.
-    let custom_wire_override = (provider == ApiProvider::Custom)
-        .then(|| custom_wire_override_for(&route_config))
-        .flatten();
+    let custom_wire_override = route_wire_override_for(&route_config, provider);
     let resolution = resolve_route_candidate_with_context_metadata_and_host_limits(
         provider,
         model_selector,
