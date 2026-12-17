@@ -290,7 +290,7 @@ pub(crate) fn schema_within_mfjs_local_budgets(schema: &Value) -> bool {
         return false;
     }
     let mut measured = 0usize;
-    serialized_len_capped(schema, MFJS_MAX_SCHEMA_BYTES, &mut measured);
+    serialized_len_capped(schema, MFJS_MAX_SCHEMA_BYTES, &mut measured, 0);
     measured <= MFJS_MAX_SCHEMA_BYTES
 }
 
@@ -1361,6 +1361,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
             &tool.input_schema,
             STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
             &mut measured,
+            0,
         );
         if measured > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES {
             tracing::debug!(
@@ -1512,6 +1513,12 @@ struct StrictGateMemoEntry {
 /// remove the memory bound.
 const STRICT_GATE_MEMO_MAX_ENTRIES: usize = 4_096;
 
+/// Recursion ceiling for [`serialized_len_capped`]. Deliberately deeper
+/// than [`MFJS_MAX_STRUCTURAL_DEPTH`] (round-14 keeps legitimate deep
+/// instance-data payloads measurable), and shallow enough that even a
+/// hostile single-child chain cannot exhaust the stack before this fires.
+const SERIALIZED_LEN_MAX_DEPTH: usize = 1_024;
+
 /// Round 40 (fresh r9 review): memoization ELIGIBILITY bound on the
 /// serialized schema — the byte-size line past which a tool skips the
 /// memo and re-pays the full gate (aligned with the xAI/MFJS document
@@ -1639,6 +1646,7 @@ fn strict_gate_memo_get(key: &str) -> Option<StrictGateMemoEntry> {
             .borrow_mut()
             .push_back((key.to_string(), entry.resident_cost, generation));
     });
+    strict_gate_memo_compact_order_if_oversized();
     Some(entry)
 }
 
@@ -1710,19 +1718,33 @@ fn strict_gate_memo_record(key: &str, entry: &StrictGateMemoEntry) {
             memo.remove(&lru);
             STRICT_GATE_MEMO_COST.with(|total| total.set(total.get().saturating_sub(lru_cost)));
         }
-        // Amortized stale-slot compaction so hits do not grow the order
-        // queue without bound.
-        if STRICT_GATE_MEMO_ORDER.with(|order| order.borrow().len())
-            > STRICT_GATE_MEMO_MAX_ENTRIES.saturating_mul(8)
-        {
-            STRICT_GATE_MEMO_ORDER.with(|order| {
-                let mut order = order.borrow_mut();
-                order.retain(|(held, _, slot_generation)| {
-                    memo.get(held)
-                        .is_some_and(|current| current.generation == *slot_generation)
-                });
+    });
+    strict_gate_memo_compact_order_if_oversized();
+}
+
+/// Amortized stale-slot compaction shared by the record and hit paths.
+///
+/// Fresh CR: the compaction used to live only at the end of
+/// [`strict_gate_memo_record`], while `prepare_tools_for_strict_mode`
+/// returns right after a [`strict_gate_memo_get`] hit — a stable, warm
+/// catalog hits on every step and never records again, so the compaction
+/// never ran and the order queue grew by one owned-`String` slot per hit
+/// per tool, unbounded across a long session and outside the entry/byte
+/// budgets. Both paths now run this same bound.
+fn strict_gate_memo_compact_order_if_oversized() {
+    let oversized = STRICT_GATE_MEMO_ORDER
+        .with(|order| order.borrow().len() > STRICT_GATE_MEMO_MAX_ENTRIES.saturating_mul(8));
+    if !oversized {
+        return;
+    }
+    STRICT_GATE_MEMO.with(|memo| {
+        let memo = memo.borrow_mut();
+        STRICT_GATE_MEMO_ORDER.with(|order| {
+            order.borrow_mut().retain(|(held, _, slot_generation)| {
+                memo.get(held)
+                    .is_some_and(|current| current.generation == *slot_generation)
             });
-        }
+        });
     });
 }
 
@@ -2089,7 +2111,7 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
     // and an over-cap document now costs O(cap), not its own size. The
     // admitted/declined split is unchanged.
     let mut measured = 0usize;
-    serialized_len_capped(parameters, XAI_REHEARSAL_MAX_SCHEMA_BYTES, &mut measured);
+    serialized_len_capped(parameters, XAI_REHEARSAL_MAX_SCHEMA_BYTES, &mut measured, 0);
     let parameters_byte_gate = measured <= XAI_REHEARSAL_MAX_SCHEMA_BYTES;
     if parameters_byte_gate
         && root_union_is_all_object_branches(parameters)
@@ -2790,7 +2812,7 @@ fn pinned_value_set(entry: &Value) -> Option<Vec<Value>> {
             // costs O(cap), not its own full size, the same line
             // `enum_members_within_judge_cap` draws.
             let mut member_len = 0usize;
-            serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+            serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len, 0);
             member_len > ENUM_PAIR_MEMBER_BYTES_CAP
         }) {
             return None;
@@ -3076,7 +3098,7 @@ fn pin_set_work(entry: &Value) -> usize {
         .and_then(Value::as_array)
         .map_or(1, |members| members.len().max(1));
     let mut bytes = 0usize;
-    serialized_len_capped(entry, XAI_REHEARSAL_MAX_SCHEMA_BYTES, &mut bytes);
+    serialized_len_capped(entry, XAI_REHEARSAL_MAX_SCHEMA_BYTES, &mut bytes, 0);
     members.max(1).max(bytes / 16).max(1)
 }
 
@@ -6178,7 +6200,7 @@ fn pinned_value_sets_disjoint(
             // conservative direction the count cap takes.
             if members.iter().any(|member| {
                 let mut member_len = 0usize;
-                serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+                serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len, 0);
                 member_len > ENUM_PAIR_MEMBER_BYTES_CAP
             }) {
                 return None;
@@ -6312,7 +6334,7 @@ fn parent_pinned_members_survive(parent: &Map<String, Value>, survivor: &Value) 
             }
             if members.iter().any(|member| {
                 let mut member_len = 0usize;
-                serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+                serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len, 0);
                 member_len > ENUM_PAIR_MEMBER_BYTES_CAP
             }) {
                 return None;
@@ -9259,7 +9281,22 @@ fn node_pins_cover_branch_with(
 /// never at risk — the `serialized.len() <= cap` filter at the call site
 /// turns the overshoot into an uncached full gate — but the cap's
 /// stated perf purpose was defeated.
-fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize) {
+fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize, depth: usize) {
+    // Fresh CR: the depth guard upstream skips annotation / `x-*` subtrees,
+    // but this estimator recurses into them with no bound of its own — a
+    // programmatic Value can nest thousands of single-element arrays under
+    // an `x-ui` key while staying under the byte cap, and the unbounded
+    // recursion here is a stack-exhaustion vector the guard was supposed to
+    // close. The cap is the estimator's OWN deep bound, deliberately above
+    // the structural depth limit: a legitimately deep `default` payload
+    // (round-14 keeps instance-data depth a byte-budget concern well past
+    // the structural limit) still measures, while a depth bomb pays the
+    // conservative over-cap charge and the caller fails closed. Cannot gate
+    // a disk write — it only prices a cache decision.
+    if depth > SERIALIZED_LEN_MAX_DEPTH {
+        *total = cap + 1;
+        return;
+    }
     if *total > cap {
         return;
     }
@@ -9289,7 +9326,7 @@ fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize) {
         Value::Array(items) => {
             *total += 2 + items.len().saturating_sub(1);
             for item in items {
-                serialized_len_capped(item, cap, total);
+                serialized_len_capped(item, cap, total, depth + 1);
                 if *total > cap {
                     return;
                 }
@@ -9311,7 +9348,7 @@ fn serialized_len_capped(value: &Value, cap: usize, total: &mut usize) {
                         .count()
                         * 6;
                 }
-                serialized_len_capped(item, cap, total);
+                serialized_len_capped(item, cap, total, depth + 1);
                 if *total > cap {
                     return;
                 }
@@ -9337,7 +9374,7 @@ fn enum_members_within_judge_cap(members: &[Value]) -> bool {
     let mut member_bytes = 0usize;
     for member in members {
         let mut member_len = 0usize;
-        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len, 0);
         member_bytes += member_len;
         if member_bytes + separators > ENUM_PAIR_MEMBER_BYTES_CAP {
             return false;
@@ -9368,7 +9405,7 @@ fn oversized_enum_disjoint_within_budget(a: &[Value], b: &[Value]) -> Option<boo
     let mut set = std::collections::HashSet::new();
     for member in a {
         let mut member_len = 0usize;
-        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len, 0);
         if member_len > ENUM_PAIR_MEMBER_BYTES_CAP {
             return None;
         }
@@ -9379,7 +9416,7 @@ fn oversized_enum_disjoint_within_budget(a: &[Value], b: &[Value]) -> Option<boo
     }
     for member in b {
         let mut member_len = 0usize;
-        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len);
+        serialized_len_capped(member, ENUM_PAIR_MEMBER_BYTES_CAP, &mut member_len, 0);
         if member_len > ENUM_PAIR_MEMBER_BYTES_CAP {
             return None;
         }
@@ -12375,6 +12412,15 @@ fn has_unresolvable_ref(
         if pointer_traverses_literal_data(pointer) {
             return true;
         }
+        // Fresh CR (extension-boundary follow-up): a pointer that descends
+        // into an unjudged annotation / `x-*` subtree resolves to data the
+        // strict walkers skip — the object gate above passes and the target
+        // never receives the strict shape review, so a rejected shape rides
+        // back in through the reference. Fail closed, same no-validator-
+        // can-expand-what-is-not-a-reviewed-schema class as the literal walk.
+        if pointer_traverses_unjudged_annotation(pointer) {
+            return true;
+        }
         // A chain that hops to the site itself or one of its ancestors is a
         // structural cycle no validator can expand: every individual chain
         // resolves and terminates (the checks above pass), but the terminal
@@ -12483,6 +12529,36 @@ fn pointer_traverses_literal_data(reference: &str) -> bool {
             continue;
         }
         if STRICT_LITERAL_KEYS.contains(&segment) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fresh CR (extension-boundary follow-up): whether a JSON pointer
+/// descends INTO an unjudged annotation / vendor-extension subtree
+/// (`#/x-ext/bad`, `#/title/…`). Those subtrees are data every strict
+/// walker skips, yet the object-ness gate on a resolved `$ref` target
+/// passes — so a gate-rejected shape parked under an extension key rode
+/// back into the live reference path unreviewed. The same role walk
+/// [`pointer_traverses_literal_data`] runs: a name-map member NAME is the
+/// author's own word (`#/properties/x-title` is a property, not the
+/// annotation), so only key-position segments count.
+fn pointer_traverses_unjudged_annotation(reference: &str) -> bool {
+    let Some(pointer) = reference.strip_prefix('#') else {
+        return false;
+    };
+    let mut inside_name_map = false;
+    for segment in pointer.split('/').skip(1) {
+        if inside_name_map {
+            inside_name_map = false;
+            continue;
+        }
+        if STRICT_NAME_MAP_KEYS.contains(&segment) {
+            inside_name_map = true;
+            continue;
+        }
+        if is_unjudged_annotation_key(segment) {
             return true;
         }
     }
@@ -41150,7 +41226,7 @@ mod strict_fixwave_r37 {
         });
         let real = serde_json::to_string(&hostile).unwrap().len();
         let mut measured = 0usize;
-        serialized_len_capped(&hostile, usize::MAX, &mut measured);
+        serialized_len_capped(&hostile, usize::MAX, &mut measured, 0);
         assert!(
             measured >= real,
             "the walker must never under-charge: measured {measured} < real {real}"
@@ -41176,7 +41252,12 @@ mod strict_fixwave_r37 {
             "precondition: the document really is over the cap ({real} bytes)"
         );
         let mut measured = 0usize;
-        serialized_len_capped(&hostile, STRICT_GATE_MEMO_MAX_SCHEMA_BYTES, &mut measured);
+        serialized_len_capped(
+            &hostile,
+            STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
+            &mut measured,
+            0,
+        );
         assert!(
             measured > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
             "the incremental walker must catch the escaped keys: measured {measured}"
@@ -48764,5 +48845,148 @@ mod p1_review_pins {
             schema["properties"]["z"].get("anyOf").is_none(),
             "shallow structure beside a deep literal example normalizes: {schema}"
         );
+    }
+}
+
+#[cfg(test)]
+mod strict_fixwave_bound_lanes {
+    //! Fresh-CR fix-wave pins: the memo hit-path queue bound, the
+    //! extension-subtree reference wall, and the depth-bounded length
+    //! estimator. Each pins one P2 from the extension-boundary follow-up
+    //! review against the resolved combination.
+    use super::*;
+    use serde_json::json;
+
+    fn bound_lane_tool(schema: Value) -> Tool {
+        Tool {
+            tool_type: None,
+            name: "bound_lane_probe".to_string(),
+            description: "bound_lane_probe".to_string(),
+            input_schema: schema,
+            allowed_callers: None,
+            defer_loading: None,
+            input_examples: None,
+            strict: None,
+            cache_control: None,
+            strict_preparer_refusal: false,
+        }
+    }
+
+    fn bound_lane_verdict(schema: Value) -> Option<bool> {
+        let mut tools = vec![bound_lane_tool(schema)];
+        let _all = prepare_tools_for_strict_mode(&mut tools);
+        tools[0].strict
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (bounded-cache regression): `strict_gate_memo_get` appends an
+    // order slot on every hit; the compaction used to live only in
+    // `strict_gate_memo_record`, so a warm catalog that hits on every
+    // step and never records again grew the queue unboundedly. After the
+    // fix both paths share the same bound.
+    // ------------------------------------------------------------------
+    #[test]
+    fn memo_queue_stays_bounded_when_hits_dominate() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"]
+        });
+        let serialized = serde_json::to_string(&schema).expect("fixture serializes");
+        let key = strict_gate_memo_key(&serialized);
+        let entry = StrictGateMemoEntry {
+            strict: true,
+            normalized: Some(json!({"type": "object"})),
+            note: None,
+            resident_cost: 64,
+            generation: 0,
+        };
+        strict_gate_memo_record(&key, &entry);
+        // Far past the compaction trigger (MAX_ENTRIES * 8): every call is
+        // a HIT — `record` runs exactly once, up front.
+        for _ in 0..(STRICT_GATE_MEMO_MAX_ENTRIES * 8 + 2_000) {
+            assert!(
+                strict_gate_memo_get(&key).is_some(),
+                "the hit must stay a hit"
+            );
+        }
+        let queued = STRICT_GATE_MEMO_ORDER.with(|order| order.borrow().len());
+        assert!(
+            queued <= STRICT_GATE_MEMO_MAX_ENTRIES.saturating_mul(8),
+            "the hit path must keep the recency queue bounded: {queued} slots"
+        );
+        assert!(
+            STRICT_GATE_MEMO.with(|memo| memo.borrow().contains_key(&key)),
+            "the single entry must survive its own hit storm"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (extension-boundary reference wall): a `$ref` that descends into
+    // an unjudged `x-*` subtree resolves to an object the strict walkers
+    // skip, so a gate-rejected shape (the `oneOf` here) rode back into
+    // the live reference path unreviewed. The reference now fails closed;
+    // a name-map member NAME spelled `x-…` keeps resolving.
+    // ------------------------------------------------------------------
+    #[test]
+    fn refs_into_extension_subtrees_fail_the_ref_walk() {
+        assert_eq!(
+            bound_lane_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "x": {"$ref": "#/x-ext/bad"}
+                },
+                "required": ["x"],
+                "x-ext": {"bad": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}
+            })),
+            Some(false),
+            "a $ref into an unjudged x-* subtree must fail the ref walk"
+        );
+
+        // Keep-side: `x-ext` as a NAME inside a name-map slot is the
+        // author's own word — that reference still resolves, and the
+        // judged copy (a clean schema) stays strict.
+        assert_eq!(
+            bound_lane_verdict(json!({
+                "type": "object",
+                "properties": {
+                    "x": {"$ref": "#/$defs/x-ext"}
+                },
+                "required": ["x"],
+                "$defs": {"x-ext": {"type": "string"}}
+            })),
+            Some(true),
+            "name-map-slot 'x-ext' over-refused"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (depth parity): the upstream guard skips annotation / `x-*`
+    // subtrees, but the length estimator recursed into them unbounded —
+    // a programmatic Value nesting thousands of single-element arrays
+    // under `x-ui` stayed under the byte cap while the recursion depth
+    // grew with the payload. Past the structural depth limit the
+    // estimator now charges over-cap instead of recursing further.
+    // ------------------------------------------------------------------
+    #[test]
+    fn deep_programmatic_nesting_under_x_keys_is_charged_over_cap() {
+        let mut deep = json!("leaf");
+        for _ in 0..(SERIALIZED_LEN_MAX_DEPTH + 500) {
+            deep = json!([deep]);
+        }
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "x-ui": deep
+        });
+        let mut measured = 0usize;
+        serialized_len_capped(&schema, STRICT_GATE_MEMO_MAX_SCHEMA_BYTES, &mut measured, 0);
+        assert!(
+            measured > STRICT_GATE_MEMO_MAX_SCHEMA_BYTES,
+            "the estimator must charge a depth-bomb subtree over-cap, got {measured}"
+        );
+        // The estimator itself must return (no stack exhaustion) — reaching
+        // this assert is the pin.
     }
 }
