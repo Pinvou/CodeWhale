@@ -33,7 +33,10 @@ use super::web::contract::{
     Recency, SearchQuery, SearchReceipt, SearchResult as NormalizedSearchResult,
 };
 use super::web::scrape::BROWSER_USER_AGENT as USER_AGENT;
-use super::web_search::{domain_matches, execute_search};
+use super::web_search::{
+    check_policy, check_search_request_admission, domain_matches, execute_search,
+    search_http_client, search_request_revoked, send_search_request,
+};
 
 // Search and open share the retrieval-path defaults from `web::contract` and
 // `web::fetch` so `web.run` cannot drift from `web_search` / `fetch_url`.
@@ -572,8 +575,18 @@ impl ToolSpec for WebRunTool {
                     })
                     .unwrap_or_default();
 
+                let search = run_image_search(&query, max_results, timeout_ms, &domains, context);
                 let (mut entries, warning) =
-                    run_image_search(&query, max_results, timeout_ms, &domains).await?;
+                    if let Some(admission) = &context.model_request_admission {
+                        tokio::select! {
+                            biased;
+                            () = admission.revoked() => return Err(search_request_revoked()),
+                            result = search => result?,
+                        }
+                    } else {
+                        search.await?
+                    };
+                check_search_request_admission(context)?;
                 entries.retain_mut(|entry| {
                     let canonical_url = entry.url.as_deref().unwrap_or(&entry.image);
                     let Some(citation) = super::web::citations::register(
@@ -711,6 +724,9 @@ impl ToolSpec for WebRunTool {
             )));
         }
 
+        if output.image_query.is_some() {
+            check_search_request_admission(context)?;
+        }
         bounded_web_run_result(&output, context)
     }
 }
@@ -930,27 +946,50 @@ async fn run_image_search(
     max_results: usize,
     timeout_ms: u64,
     domains: &[String],
+    context: &ToolContext,
 ) -> Result<(Vec<ImageResultEntry>, Option<String>), ToolError> {
-    let client = crate::tls::reqwest_client_builder()
+    check_search_request_admission(context)?;
+    if context.search_configured_only {
+        return Err(ToolError::not_available(
+            crate::localization::tr(
+                context.locale,
+                crate::localization::MessageId::ConfiguredImageSearchUnavailable,
+            )
+            .into_owned(),
+        ));
+    }
+    check_policy(context.network_policy.as_ref(), "duckduckgo.com")?;
+    let builder = crate::tls::reqwest_client_builder()
         .timeout(Duration::from_millis(timeout_ms))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| ToolError::execution_failed(format!("Failed to build HTTP client: {e}")))?;
+        .user_agent(USER_AGENT);
+    let client = if context.network_policy.is_some() {
+        // Both requests target the same fixed endpoint. Do not permit redirects
+        // outside the host that was checked against this context's policy.
+        let mut builder = builder.redirect(reqwest::redirect::Policy::none());
+        if context.model_request_admission.is_some() {
+            builder = builder.retry(reqwest::retry::never());
+        }
+        builder.build().map_err(|error| {
+            ToolError::execution_failed(format!("Failed to build HTTP client: {error}"))
+        })?
+    } else {
+        search_http_client(builder, context)?
+    };
 
     // Step 1: fetch the HTML page to obtain the `vqd` token used by the images API.
     let encoded = url_encode(query);
     let seed_url = format!("https://duckduckgo.com/?q={encoded}&iax=images&ia=images");
-    let seed_resp = client
+    let seed_request = client
         .get(&seed_url)
         .header(
             "Accept",
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         )
-        .header("Accept-Language", "en-US,en;q=0.5")
-        .send()
+        .header("Accept-Language", "en-US,en;q=0.5");
+    let seed_resp = send_search_request(seed_request, context)
         .await
-        .map_err(|e| {
-            ToolError::execution_failed(format!("Image search seed request failed: {e}"))
+        .map_err(|error| {
+            error.into_tool_error(|err| format!("Image search seed request failed: {err}"))
         })?;
 
     let seed_status = seed_resp.status();
@@ -971,13 +1010,16 @@ async fn run_image_search(
 
     // Step 2: query the DuckDuckGo images JSON endpoint.
     let api_url = format!("https://duckduckgo.com/i.js?l=us-en&o=json&q={encoded}&vqd={vqd}&p=1");
-    let api_resp = client
+    check_policy(context.network_policy.as_ref(), "duckduckgo.com")?;
+    let api_request = client
         .get(&api_url)
         .header("Accept", "application/json")
-        .header("Referer", "https://duckduckgo.com/")
-        .send()
+        .header("Referer", "https://duckduckgo.com/");
+    let api_resp = send_search_request(api_request, context)
         .await
-        .map_err(|e| ToolError::execution_failed(format!("Image search request failed: {e}")))?;
+        .map_err(|error| {
+            error.into_tool_error(|err| format!("Image search request failed: {err}"))
+        })?;
 
     let api_status = api_resp.status();
     let api_body = api_resp
@@ -2142,6 +2184,38 @@ mod tests {
             .await
             .expect_err("blocked host should fail");
         assert!(format!("{err}").contains("blocked by network policy"));
+    }
+
+    #[tokio::test]
+    async fn image_queries_require_the_image_backend_to_be_allowed() {
+        use crate::network_policy::{Decision, NetworkPolicy, NetworkPolicyDecider};
+
+        let policy = NetworkPolicy {
+            default: Decision::Deny.into(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            proxy: Vec::new(),
+            proxy_fake_ip_cidrs: Vec::new(),
+            audit: false,
+        };
+        let context = ToolContext::new(PathBuf::from("."))
+            .with_network_policy(NetworkPolicyDecider::new(policy, None));
+        let input = json!({"image_query": [{"q": "fixture", "timeout_ms": 1}]});
+        let denied = WebRunTool
+            .execute(input.clone(), &context)
+            .await
+            .expect_err("image backend should be denied by network policy");
+        assert!(denied.to_string().contains("blocked by network policy"));
+        let restricted = ToolContext::new(PathBuf::from(".")).with_configured_search_only();
+        let denied = WebRunTool
+            .execute(input, &restricted)
+            .await
+            .expect_err("the independent image backend is outside the configured search policy");
+        let expected = crate::localization::tr(
+            restricted.locale,
+            crate::localization::MessageId::ConfiguredImageSearchUnavailable,
+        );
+        assert!(denied.to_string().contains(expected.as_ref()));
     }
 
     fn ssrf_ctx() -> ToolContext {

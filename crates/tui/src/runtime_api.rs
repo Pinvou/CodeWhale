@@ -4007,6 +4007,7 @@ fn mcp_server_config_from_write_request(
         oauth: None,
         oauth_resource: req.oauth_resource.flatten(),
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     }
 }
 

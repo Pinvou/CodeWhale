@@ -119,13 +119,15 @@ impl<'a> SearchBackendChain<'a> {
     pub(crate) fn from_context(context: &'a ToolContext) -> Self {
         let selected = context.search_provider;
         let mut backends: Vec<Box<dyn SearchBackend + 'a>> = Vec::new();
-        if should_prepend_provider_native(context) {
+        if !context.search_configured_only && should_prepend_provider_native(context) {
             backends.push(Box::new(ProviderNativeSearchBackend { context }));
         }
         backends.push(Box::new(ConfiguredSearchBackend::from_provider(
             context, selected,
         )));
-        if !matches!(selected, SearchProvider::Bing | SearchProvider::DuckDuckGo) {
+        if !context.search_configured_only
+            && !matches!(selected, SearchProvider::Bing | SearchProvider::DuckDuckGo)
+        {
             // Keep the keyless tail reachable from mainland-China networks,
             // where DuckDuckGo connection failures return before its internal
             // empty/challenge fallback can run. Bing serves a keyless endpoint
@@ -446,6 +448,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn configured_search_uses_only_the_selected_backend() {
+        let mut context = ToolContext::new(std::env::temp_dir()).with_configured_search_only();
+        context.search_provider = SearchProvider::Tavily;
+        let chain = SearchBackendChain::from_context(&context);
+        assert_eq!(chain.initial_backend(), BackendId::Tavily);
+        assert_eq!(chain.backends.len(), 1);
+    }
 
     struct FakeBackend {
         id: BackendId,

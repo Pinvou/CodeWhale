@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(bawaan)",
   "ConfigDefaultReasoning": "(konfig/bawaan)",
   "ConfigUnavailable": "(tidak tersedia)",
+  "ConfiguredImageSearchUnavailable": "Pencarian gambar tidak tersedia saat pencarian dibatasi pada penyedia yang dikonfigurasi.",
   "ConfigLabelProvider": "Penyedia aktif",
   "ConfigLabelBaseUrlDeepseek": "URL API penyedia (rute DeepSeek)",
   "ConfigLabelProviderUrl": "URL API penyedia",

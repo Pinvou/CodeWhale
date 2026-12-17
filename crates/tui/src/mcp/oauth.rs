@@ -870,12 +870,17 @@ impl McpOAuthToolLogin {
     /// from discovery (rather than explicit config), restart once without
     /// scopes.
     pub async fn finish(self) -> Result<()> {
+        let stored = self.collect_credentials().await?;
+        save_oauth_tokens(&stored)
+    }
+
+    pub(crate) async fn collect_credentials(self) -> Result<StoredMcpOAuthTokens> {
         let announce = OAuthLoginAnnounce::Tool {
             open_browser: self.open_browser,
         };
         let retry_without_scopes = self.scopes_source == McpOAuthScopesSource::Discovered;
         match self.flow.finish_with_announce(announce).await {
-            Ok(()) => Ok(()),
+            Ok(tokens) => Ok(tokens),
             Err(err)
                 if retry_without_scopes && err.downcast_ref::<OAuthProviderError>().is_some() =>
             {
@@ -956,14 +961,24 @@ pub(crate) fn server_supports_oauth_login(server: &McpServerConfig) -> bool {
         && !server_has_manual_authorization(server)
 }
 
-/// Whether the shared token store already holds a usable credential for this
-/// server — i.e. a login completed in another process since the caller last
-/// checked. Used by the authenticate tool's already-authorized branch.
 pub(crate) fn has_usable_stored_tokens(name: &str, server: &McpServerConfig) -> bool {
     let Some(url) = server.url.as_deref() else {
         return false;
     };
     load_oauth_tokens(name, url)
+        .ok()
+        .flatten()
+        .is_some_and(|tokens| oauth_tokens_are_usable(&tokens))
+}
+
+/// Read the presence of usable local OAuth material for this exact name and
+/// URL without migrating the store, contacting the provider, or refreshing.
+pub fn has_usable_stored_tokens_read_only(name: &str, server: &McpServerConfig) -> bool {
+    let Some(url) = server.url.as_deref() else {
+        return false;
+    };
+    let secrets = codewhale_secrets::Secrets::auto_detect_read_only();
+    load_oauth_tokens_from(&secrets, name, url)
         .ok()
         .flatten()
         .is_some_and(|tokens| oauth_tokens_are_usable(&tokens))
@@ -1079,6 +1094,14 @@ pub(crate) fn load_oauth_tokens(
     url: &str,
 ) -> Result<Option<StoredMcpOAuthTokens>> {
     let secrets = codewhale_secrets::Secrets::auto_detect();
+    load_oauth_tokens_from(&secrets, server_name, url)
+}
+
+fn load_oauth_tokens_from(
+    secrets: &codewhale_secrets::Secrets,
+    server_name: &str,
+    url: &str,
+) -> Result<Option<StoredMcpOAuthTokens>> {
     let key = store_key(server_name, url);
     let Some(serialized) = secrets
         .get(&key)
@@ -1275,11 +1298,16 @@ impl OauthLoginFlow {
     }
 
     async fn finish(self) -> Result<()> {
-        self.finish_with_announce(OAuthLoginAnnounce::Terminal)
-            .await
+        let stored = self
+            .finish_with_announce(OAuthLoginAnnounce::Terminal)
+            .await?;
+        save_oauth_tokens(&stored)
     }
 
-    async fn finish_with_announce(mut self, announce: OAuthLoginAnnounce) -> Result<()> {
+    async fn finish_with_announce(
+        mut self,
+        announce: OAuthLoginAnnounce,
+    ) -> Result<StoredMcpOAuthTokens> {
         match announce {
             OAuthLoginAnnounce::Terminal => {
                 println!(
@@ -1354,14 +1382,13 @@ impl OauthLoginFlow {
                 .context("reading MCP OAuth credentials")?;
             let credentials =
                 credentials.ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
-            let stored = StoredMcpOAuthTokens {
+            Ok(StoredMcpOAuthTokens {
                 server_name: self.server_name.clone(),
                 url: self.server_url.clone(),
                 client_id,
                 expires_at: compute_expires_at_millis(&credentials),
                 token_response: WrappedOAuthTokenResponse(credentials),
-            };
-            save_oauth_tokens(&stored)
+            })
         }
         .await;
 

@@ -60,6 +60,7 @@ pub fn parse_mcp_command(input: &str) -> Result<ParsedMcpServer> {
                 oauth: None,
                 oauth_resource: None,
                 reviewed_plugin: None,
+                host_denies_provider_access: false,
             },
         });
     }
@@ -105,6 +106,7 @@ pub fn parse_mcp_command(input: &str) -> Result<ParsedMcpServer> {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     })
 }
@@ -341,7 +343,7 @@ impl ToolSpec for StartRuntimeMcpServer {
         let mut pool = self.pool.lock().await;
         pool.add_runtime_server_config(server_name.clone(), parsed.config)
             .map_err(ToolError::invalid_input)?;
-        let conn = match pool.get_or_connect(&server_name).await {
+        let conn = match pool.connect_model_provider(&server_name).await {
             Ok(conn) => conn,
             Err(error) => {
                 let message = connect_failure_message(&server_name, &error);
@@ -350,7 +352,7 @@ impl ToolSpec for StartRuntimeMcpServer {
             }
         };
 
-        let mcp_tools: Vec<McpTool> = conn.tools().to_vec();
+        let mcp_tools: Vec<McpTool> = conn.enabled_tools().cloned().collect();
 
         // Build tool list with fully qualified names (mcp_{server}_{tool})
         // so the LLM can call them directly without guessing the naming convention.

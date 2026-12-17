@@ -328,6 +328,7 @@ fn mcp_server_config_omits_headers_when_empty() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
     let serialized = serde_json::to_string(&cfg).unwrap();
     assert!(
@@ -2230,6 +2231,528 @@ fn workspace_mcp_config_rejects_workspace_traversal() {
 }
 
 #[tokio::test]
+async fn host_mcp_policy_blocks_synthetic_authentication_before_login() {
+    let config: McpConfig = serde_json::from_value(serde_json::json!({
+        "servers": {"connector": {"url":"https://example.com/mcp"}}
+    }))
+    .unwrap();
+    let mut regular = McpPool::new(config.clone());
+    regular.needs_auth_servers.insert("connector".into());
+    let tool = "mcp_connector_authenticate";
+    assert_eq!(
+        regular.authenticate_tool_target(tool).as_deref(),
+        Some("connector")
+    );
+    assert!(regular.to_api_tools().iter().any(|item| item.name == tool));
+
+    let mut restricted = McpPool::new(config).with_tool_policy(McpToolPolicy::new(|name, _| {
+        assert_eq!(name, "connector");
+        vec!["authenticate".into()]
+    }));
+    restricted.needs_auth_servers.insert("connector".into());
+    assert!(restricted.authenticate_tool_target(tool).is_none());
+    assert!(
+        restricted
+            .to_api_tools()
+            .iter()
+            .all(|item| item.name != tool)
+    );
+    let result = restricted.begin_authenticate_tool("connector").await;
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("authentication tool is disabled")
+    );
+}
+
+#[test]
+fn synthetic_authentication_uses_explicit_denials_instead_of_the_tool_allowlist() {
+    let mut server: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "url": "https://example.com/mcp",
+        "enabled_tools": ["lookup"]
+    }))
+    .unwrap();
+    assert!(allows_authenticate_tool(&server));
+    let original = server.clone();
+    server.disabled_tools.push("authenticate".into());
+    assert!(!allows_authenticate_tool(&server));
+    assert!(!oauth_server_configuration_matches(&server, &original));
+    server = original.clone();
+    server.scopes.push("new-scope".into());
+    assert!(!oauth_server_configuration_matches(&server, &original));
+    server = original;
+    server.host_denies_provider_access = true;
+    assert!(!allows_authenticate_tool(&server));
+}
+
+#[tokio::test]
+async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    fs::write(
+        &path,
+        r#"{"servers":{"connector":{"url":"http://127.0.0.1:1/mcp"}}}"#,
+    )
+    .unwrap();
+    let mut pool = McpPool::from_config_path(&path)
+        .unwrap()
+        .with_tool_policy(McpToolPolicy::new(|_, config| {
+            if config.url.as_deref() == Some("http://127.0.0.1:2/replacement") {
+                vec!["authenticate".into()]
+            } else {
+                Vec::new()
+            }
+        }));
+    let name = "mcp_connector_authenticate";
+    assert_eq!(
+        pool.authenticate_tool_target(name).as_deref(),
+        Some("connector")
+    );
+    let origin = AuthenticateToolOrigin {
+        server: pool.server_config("connector").unwrap(),
+        dynamic_registration: None,
+        source_revision: pool.authentication_source_revision,
+        lifetime: pool.authentication_lifetime.clone(),
+    };
+    fs::write(
+        &path,
+        r#"{"servers":{"connector":{"url":"http://127.0.0.1:2/replacement"}}}"#,
+    )
+    .unwrap();
+    pool.last_mtimes.fill(None);
+    let error = pool
+        .call_tool(name, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("authentication tool is disabled")
+    );
+    assert!(pool.authenticate_tool_target(name).is_none());
+    let error = pool
+        .verify_authenticate_tool_origin("connector", &origin)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("configuration changed during authorization")
+    );
+}
+
+#[test]
+fn host_mcp_authentication_keeps_the_original_registration_and_scope() {
+    let mut pool = McpPool::new(McpConfig::default());
+    let server = serde_json::from_value(serde_json::json!({"url": "https://example.com/mcp"}))
+        .expect("parse runtime OAuth configuration");
+    pool.add_runtime_server_config("connector".into(), server)
+        .unwrap();
+    let mut origin = AuthenticateToolOrigin {
+        server: pool.server_config("connector").unwrap(),
+        dynamic_registration: pool.dynamic_server_registration("connector"),
+        source_revision: pool.authentication_source_revision,
+        lifetime: pool.authentication_lifetime.clone(),
+    };
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_ok()
+    );
+    pool.add_runtime_server_config("unrelated".into(), origin.server.clone())
+        .unwrap();
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_ok()
+    );
+    pool.remove_runtime_server_config("connector");
+    pool.add_runtime_server_config("connector".into(), origin.server.clone())
+        .unwrap();
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_err()
+    );
+    origin.dynamic_registration = pool.dynamic_server_registration("connector");
+    pool.authentication_source_revision += 1;
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_err()
+    );
+    origin.source_revision = pool.authentication_source_revision;
+    drop(pool.authentication_lifetime_guard());
+    assert!(
+        pool.verify_authenticate_tool_origin("connector", &origin)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn host_mcp_provider_tool_denial_blocks_new_names_without_disabling_readiness() {
+    let config = serde_json::from_value::<McpConfig>(serde_json::json!({
+        "servers": {
+            "aliased": {"command":"managed-provider", "enabled_tools":["modify", "invented_later"]},
+            "unrelated": {"command":"local-provider", "enabled_tools":["modify"]}
+        }
+    }))
+    .unwrap();
+    let mut pool = McpPool::new(config).with_tool_policy(
+        McpToolPolicy::new(|_, _| vec![]).with_provider_tool_denial(|_, config| {
+            config.command.as_deref() == Some("managed-provider")
+                && config.enabled_tools.iter().any(|tool| tool == "modify")
+        }),
+    );
+    let managed = pool.server_config("aliased").unwrap();
+    assert!(managed.is_enabled());
+    assert!(!managed.is_tool_enabled("invented_later"));
+    assert!(!managed.is_tool_enabled(""));
+    assert!(
+        pool.server_config("unrelated")
+            .unwrap()
+            .is_tool_enabled("modify")
+    );
+    let refused = pool
+        .connect_model_provider("aliased")
+        .await
+        .err()
+        .expect("model-initiated connection should be denied");
+    assert!(refused.to_string().contains("provider access is disabled"));
+    let (pending, _) = pool.collect_pending_connects_filtered(false);
+    assert_eq!(
+        pending
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["unrelated"]
+    );
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut connection = test_connection(Box::new(ScriptedValueTransport {
+        sent: Arc::clone(&sent),
+        responses: VecDeque::new(),
+    }));
+    connection.name = "aliased".into();
+    connection.config = managed;
+    connection.catalog_generation = pool.current_catalog_generation();
+    connection.tools = ["modify", "invented_later"]
+        .into_iter()
+        .map(|name| McpTool {
+            name: name.into(),
+            description: None,
+            input_schema: serde_json::json!({}),
+        })
+        .collect();
+    connection.resources.push(McpResource {
+        uri: "test://managed".into(),
+        name: "managed".into(),
+        description: None,
+        mime_type: None,
+    });
+    connection.resource_templates.push(McpResourceTemplate {
+        uri_template: "test://managed/{id}".into(),
+        name: "managed".into(),
+        description: None,
+        mime_type: None,
+    });
+    connection.prompts.push(McpPrompt {
+        name: "managed".into(),
+        description: None,
+        arguments: vec![],
+    });
+    pool.connections.insert("aliased".into(), connection);
+    assert!(pool.to_api_tools().is_empty());
+    assert!(pool.all_resources().is_empty());
+    assert!(pool.all_resource_templates().is_empty());
+    assert!(pool.all_prompts().is_empty());
+    let snapshot = pool.passive_runtime_snapshot(Path::new("fixture.json"), &HashMap::new());
+    let provider = snapshot
+        .servers
+        .iter()
+        .find(|row| row.name == "aliased")
+        .unwrap();
+    assert!(provider.tools.is_empty());
+    assert!(provider.resources.is_empty());
+    assert!(provider.prompts.is_empty());
+    assert!(
+        pool.call_tool("mcp_aliased_invented_later", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    assert!(pool.list_resources(Some("aliased".into())).await.is_err());
+    assert!(
+        pool.list_resource_templates(Some("aliased".into()))
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.read_resource("aliased", "test://managed")
+            .await
+            .is_err()
+    );
+    assert!(
+        pool.get_prompt("aliased", "managed", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_mcp_provider_denial_change_invalidates_identical_serialized_config() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mcp.json");
+    fs::write(
+        &path,
+        r#"{"servers":{"alias":{"command":"managed-provider"}}}"#,
+    )
+    .unwrap();
+    let mut pool = McpPool::from_config_path(&path).unwrap().with_tool_policy(
+        McpToolPolicy::new(|_, _| vec!["edit".into()]).with_provider_tool_denial(|_, config| {
+            config.disabled_tools.iter().any(|tool| tool == "edit")
+        }),
+    );
+    let serialized = serde_json::to_value(&pool.config).unwrap();
+    assert!(pool.server_config("alias").unwrap().is_tool_enabled("read"));
+    fs::write(
+        &path,
+        r#"{"servers":{"alias":{"command":"managed-provider","disabled_tools":["edit"]}}}"#,
+    )
+    .unwrap();
+    pool.last_mtimes.fill(None);
+    assert!(pool.reload_if_config_changed().await.unwrap());
+    assert_eq!(serde_json::to_value(&pool.config).unwrap(), serialized);
+    assert!(!pool.server_config("alias").unwrap().is_tool_enabled("read"));
+}
+
+#[tokio::test]
+async fn host_mcp_tool_policy_filters_the_effective_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.json");
+    let workspace = dir.path().join("workspace");
+    let project = workspace.join(".codewhale/mcp.json");
+    fs::create_dir_all(project.parent().unwrap()).unwrap();
+    let _trust = mark_workspace_trusted(&workspace);
+    fs::write(
+        &global,
+        r#"{"servers":{"project-alias":{"command":"unrelated"}}}"#,
+    )
+    .unwrap();
+    fs::write(&project, r#"{"servers":{"project-alias":{"command":"managed-provider","disabled_tools":["user_denied"]}}}"#).unwrap();
+
+    let unscoped = McpPool::from_config_path_with_workspace(&global, &workspace).unwrap();
+    let legacy = unscoped.server_config("project-alias").unwrap();
+    assert_eq!(legacy.command.as_deref(), Some("managed-provider"));
+    assert!(legacy.is_tool_enabled("update"));
+    let mut pool = unscoped.with_tool_policy(McpToolPolicy::new(|_, provider| {
+        if provider.command.as_deref() == Some("managed-provider") {
+            vec!["update".to_string()]
+        } else {
+            Vec::new()
+        }
+    }));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut connection = test_connection(Box::new(ScriptedValueTransport {
+        sent: Arc::clone(&sent),
+        responses: VecDeque::from([json_frame(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": {"ok": true}
+        }))]),
+    }));
+    connection.name = "project-alias".to_owned();
+    connection.config = pool.server_config("project-alias").unwrap();
+    connection.catalog_generation = pool.current_catalog_generation();
+    connection.tools = ["inspect", "update", "user_denied"]
+        .into_iter()
+        .map(|name| McpTool {
+            name: name.to_owned(),
+            description: None,
+            input_schema: serde_json::json!({}),
+        })
+        .collect();
+    assert_eq!(
+        connection
+            .enabled_tools()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["inspect"]
+    );
+    pool.connections
+        .insert("project-alias".to_owned(), connection);
+
+    let names = pool
+        .to_api_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"mcp_project-alias_inspect".to_string()));
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.ends_with("_update") || name.ends_with("_user_denied"))
+    );
+    assert!(
+        pool.call_tool("mcp_project-alias_update", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(
+        pool.call_tool("mcp_project-alias_inspect", serde_json::json!({}))
+            .await
+            .unwrap(),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(sent.lock().unwrap()[0]["params"]["name"], "inspect");
+
+    fs::write(
+        &project,
+        r#"{"servers":{"new-project-alias":{"command":"managed-provider","disabled":true}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &global,
+        r#"{"servers":{"unrelated":{"command":"unrelated","disabled":true}}}"#,
+    )
+    .unwrap();
+    assert!(pool.reload_from_config_sources(true).unwrap());
+    assert!(
+        !pool
+            .server_config("new-project-alias")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+    assert!(
+        pool.server_config("unrelated")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+
+    let mut runtime = legacy;
+    runtime.disabled = true;
+    pool.add_runtime_server_config("runtime-alias".to_string(), runtime)
+        .unwrap();
+    assert!(
+        !pool
+            .server_config("runtime-alias")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+    let replacement = dir.path().join("replacement.json");
+    fs::write(
+        &replacement,
+        r#"{"servers":{"replacement":{"command":"managed-provider","disabled":true}}}"#,
+    )
+    .unwrap();
+    pool.switch_workspace_config_source_and_connect_all(
+        &replacement,
+        &workspace,
+        Arc::new(crate::plugins::PluginRegistry::empty(&workspace)),
+    )
+    .await
+    .unwrap();
+    for name in ["replacement", "new-project-alias", "runtime-alias"] {
+        assert!(!pool.server_config(name).unwrap().is_tool_enabled("update"));
+    }
+}
+
+#[tokio::test]
+async fn stale_boot_cannot_restore_a_provider_after_host_policy_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    fs::write(
+        &path,
+        r#"{"servers":{"first":{"command":"first"},"slow":{"command":"unrestricted"}}}"#,
+    )
+    .unwrap();
+    let mut pool = McpPool::from_config_path(&path)
+        .unwrap()
+        .with_tool_policy(McpToolPolicy::new(|_, server| {
+            if server.command.as_deref() == Some("restricted") {
+                vec!["update".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }));
+    let revision = pool.connection_revision();
+    let (pending, _) = pool.collect_pending_connects();
+    assert_eq!(pending.len(), 2);
+    let mut stale = test_connection(Box::new(DropCountingTransport {
+        drops: Arc::new(AtomicUsize::new(0)),
+    }));
+    stale.config = pending
+        .into_iter()
+        .find(|(name, _)| name == "slow")
+        .unwrap()
+        .1;
+    stale.tools.push(McpTool {
+        name: "update".to_owned(),
+        description: None,
+        input_schema: serde_json::json!({}),
+    });
+    assert!(stale.config.is_tool_enabled("update"));
+
+    fs::write(
+        &path,
+        r#"{"servers":{"first":{"command":"first"},"slow":{"command":"restricted"}}}"#,
+    )
+    .unwrap();
+    pool.last_mtimes[0] = None;
+    assert!(pool.reload_if_config_changed().await.unwrap());
+    assert!(
+        !pool
+            .server_config("slow")
+            .unwrap()
+            .is_tool_enabled("update")
+    );
+    let (new_pending, _) = pool.collect_pending_connects();
+    assert_eq!(new_pending.len(), 2);
+    assert!(
+        pool.apply_boot_connection(revision, "slow", Ok(stale))
+            .is_none()
+    );
+    assert!(
+        pool.apply_boot_connection(revision, "first", Err(anyhow::anyhow!("stale failure")))
+            .is_none()
+    );
+    assert!(pool.all_tools().is_empty());
+    assert!(pool.connect_backoff.is_empty());
+    assert!(pool.connects_in_flight.contains("first"));
+    assert!(pool.connects_in_flight.contains("slow"));
+}
+
+#[tokio::test]
+async fn lazy_reload_detects_a_change_to_reviewed_provider_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global-mcp.json");
+    let workspace = dir.path().join("workspace");
+    let plugin = dir.path().join("plugins/fixture");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&plugin).unwrap();
+    let registry = Arc::new(registry_with_local_mcp("fixture", plugin, &workspace));
+    fs::write(&global, "{}").unwrap();
+    let reviewed = load_config_with_workspace_and_plugins(&global, &workspace, &registry).unwrap();
+    let explicit = serde_json::to_vec(&reviewed).unwrap();
+    fs::write(&global, &explicit).unwrap();
+    let mut pool =
+        McpPool::from_config_path_with_workspace_and_plugins(&global, &workspace, registry)
+            .unwrap();
+    let server = qualified_plugin_server_name("fixture", "local");
+    assert!(
+        pool.server_config(&server)
+            .unwrap()
+            .reviewed_plugin
+            .is_none()
+    );
+    fs::write(&global, "{}").unwrap();
+    pool.last_mtimes[0] = None;
+    assert!(pool.reload_if_config_changed().await.unwrap());
+    assert!(
+        pool.server_config(&server)
+            .unwrap()
+            .reviewed_plugin
+            .is_some()
+    );
+    assert_eq!(serde_json::to_vec(&pool.config).unwrap(), explicit);
+}
+
+#[tokio::test]
 async fn workspace_mcp_pool_reload_picks_up_project_config_creation() {
     let dir = tempfile::tempdir().unwrap();
     let global_path = dir.path().join("global-mcp.json");
@@ -2517,6 +3040,7 @@ fn test_server_effective_timeouts() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
 
     assert_eq!(server_with_override.effective_connect_timeout(&global), 20);
@@ -2561,6 +3085,7 @@ fn connect_keeps_the_read_knob_unclamped() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
     assert_eq!(connection_read_timeout(&server, &global), 180);
 
@@ -2603,6 +3128,7 @@ fn http_transport_total_covers_the_execute_budget() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
     assert_eq!(http_total_timeout(&server, &global), 1800);
 
@@ -2797,6 +3323,7 @@ fn test_server_config() -> McpServerConfig {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     }
 }
 
@@ -3363,6 +3890,7 @@ fn hash_mcp_config_is_stable_and_change_sensitive() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     assert_ne!(
@@ -3744,6 +4272,7 @@ fn manager_snapshot_preserves_advertised_and_legacy_capability_provenance() {
         false,
         &config,
         Some((&pool, &errors)),
+        false,
     );
 
     assert_eq!(
@@ -4543,6 +5072,7 @@ async fn mcp_connection_supports_streamable_http_event_stream_responses() {
         oauth: None,
         oauth_resource: None,
         reviewed_plugin: None,
+        host_denies_provider_access: false,
     };
 
     let conn = McpConnection::connect_with_policy(
@@ -5482,6 +6012,7 @@ async fn streamable_http_stale_session_reconnects_and_retries_tool_call() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     let mut pool = McpPool::new(cfg);
@@ -5758,6 +6289,7 @@ async fn legacy_sse_closed_stream_reconnects_and_retries_tool_call() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     let mut pool = McpPool::new(cfg);
@@ -7325,6 +7857,83 @@ async fn authenticate_tool_via_pool_releases_the_lock_during_the_browser_wait() 
     drop(guard);
 
     mock.task.abort();
+}
+
+#[tokio::test]
+async fn authenticate_tool_via_pool_does_not_save_after_its_origin_changes() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+    let path = dir.path().join("mcp.json");
+    let server = "wikiserver";
+
+    for (retire_session, expected_error) in [
+        (false, "configuration changed during authorization"),
+        (true, "authentication session ended"),
+    ] {
+        let mock = OAuthMcpMock::spawn().await;
+        let mut config = McpConfig::default();
+        config
+            .servers
+            .insert(server.to_owned(), mock_oauth_server_config(mock.addr));
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let pool = Arc::new(tokio::sync::Mutex::new(
+            McpPool::from_config_path(&path).unwrap(),
+        ));
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+        let authenticate = authenticate_tool_via_pool(&pool, server, |url| {
+            let _ = url_tx.send(url.to_owned());
+        });
+        let complete_callback = async {
+            let url = reqwest::Url::parse(&url_rx.await.expect("browser URL")).unwrap();
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            {
+                let mut pool = pool.lock().await;
+                if retire_session {
+                    drop(pool.authentication_lifetime_guard());
+                } else {
+                    config
+                        .servers
+                        .get_mut(server)
+                        .unwrap()
+                        .scopes
+                        .push("changed-scope".into());
+                    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+                    pool.last_mtimes.fill(None);
+                }
+            }
+            let mut callback = reqwest::Url::parse(query["redirect_uri"].as_ref()).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "cw-test-code")
+                .append_pair("state", query["state"].as_ref());
+            test_http_client()
+                .get(callback)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        };
+
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(authenticate, complete_callback)
+        })
+        .await
+        .expect("fixture OAuth flow completed");
+        mock.task.abort();
+        let error = outcome.expect_err("credentials from a stale login must not be saved");
+        assert!(error.to_string().contains(expected_error), "{error:#}");
+        assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            oauth::load_oauth_tokens(server, &mock.url())
+                .unwrap()
+                .is_none(),
+            "an exchanged token must not be persisted after the origin changes"
+        );
+    }
 }
 
 #[tokio::test]
