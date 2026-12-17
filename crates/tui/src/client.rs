@@ -2419,7 +2419,12 @@ impl DeepSeekClient {
     /// they were built with. Non-Custom transports resolve by descriptor
     /// policy (`None`).
     fn pinned_wire_override(&self) -> Option<WireFormat> {
-        (self.api_provider == ApiProvider::Custom).then_some(self.wire_format)
+        let accepts_override = self.api_provider == ApiProvider::Custom
+            || self
+                .api_provider
+                .kind()
+                .is_some_and(codewhale_config::provider::provider_kind_accepts_wire_override);
+        accepts_override.then_some(self.wire_format)
     }
 
     /// Provider tag minted into captured [`OpaqueReasoningState`] and required
@@ -16188,6 +16193,79 @@ wire = "anthropic"
             WireFormat::ChatCompletions,
             "ModelAware dispatch re-derives the wire from the route candidate (round 23); the key must not flip the family answer"
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_dual_wire_minimax_route_turn_client_posts_to_the_messages_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_minimax",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok from minimax stub"}],
+                "model": "MiniMax-M3",
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env_lock = crate::test_support::lock_test_env();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+base_url = "{}/v1"
+api_key = "minimax-anthropic-key"
+"#,
+            server.uri()
+        ))
+        .expect("minimax wire table parses");
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::Minimax,
+            Some("MiniMax-M3"),
+        )
+        .expect("minimax anthropic route resolves");
+        assert_eq!(
+            route.candidate.protocol(),
+            WireFormat::AnthropicMessages,
+            "the fixed dual-wire candidate must speak Messages"
+        );
+        assert_eq!(route.candidate.endpoint().endpoint_key, "messages");
+        let client = DeepSeekClient::from_candidate(&route.config, &route.candidate)
+            .expect("per-turn client builds");
+        assert_eq!(client.wire_format, WireFormat::AnthropicMessages);
+        // Cross-model rebind must keep the pinned Messages wire rather than
+        // falling back to the static Chat policy.
+        let rebound = client
+            .rebound_for_model_protocol(Some(&route.config), "MiniMax-M2.7")
+            .expect("alternate minimax model resolves")
+            .expect("model change requires a rebound");
+        assert_eq!(rebound.wire_format, WireFormat::AnthropicMessages);
+
+        client
+            .create_message(minimal_zen_request("MiniMax-M3"))
+            .await
+            .expect("minimax Messages request should succeed");
+
+        let requests = server.received_requests().await.expect("recorded request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/v1/messages");
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok()),
+            Some("minimax-anthropic-key")
+        );
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("Messages JSON body");
+        assert_eq!(body["model"], "MiniMax-M3");
     }
 
     /// A `wire = "anthropic"` Custom table must reach a real
