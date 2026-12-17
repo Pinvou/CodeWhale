@@ -2246,7 +2246,11 @@ impl Engine {
                 );
             }
             let active_tools = active_tools_for_request(
-                &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
+                &super::tool_catalog::mode_visible_catalog_with_registry(
+                    &tool_catalog,
+                    mode,
+                    Some(&tool_policy.registry),
+                ),
                 &active_tool_names,
                 strict_tool_mode,
                 tool_schema_policy,
@@ -4524,6 +4528,17 @@ impl Engine {
                 )));
             }
 
+            let plan_mode_admitted = tool_registry
+                .and_then(|registry| registry.get(&tool_name))
+                .is_some_and(|spec| spec.plan_mode_admits_non_read_only());
+            if blocked_error.is_none()
+                && mode_blocks_unclassified_non_read_only_tool(mode, read_only, plan_mode_admitted)
+            {
+                blocked_error = Some(ToolError::permission_denied(format!(
+                    "'{tool_name}' is not available in Plan mode - switch to Work mode (`/mode work`) to run mutating or executable tools."
+                )));
+            }
+
             // #3026: a hook `ask` decision forces the approval prompt even
             // for tools the registry would auto-run. Must stay after the
             // registry-based computation above, which assigns rather than
@@ -5460,6 +5475,7 @@ impl Engine {
                             &tool_input,
                             tool_catalog,
                             *mode,
+                            Some(&tool_policy.registry),
                             active_tool_names,
                             &mut self.session.tool_activation_cache,
                             connecting_mcp_servers.as_deref(),
@@ -7430,6 +7446,18 @@ fn mode_blocks_write_capable_tool(
         ) || (McpPool::is_mcp_tool(tool_name) && !read_only))
 }
 
+/// Pinvou fork: Plan fails closed for every concrete call that is not
+/// read-only unless the registered built-in explicitly opted in. This closes
+/// arbitrary-name plugins, host extra tools, and runtime dynamic tools that
+/// the historical name/alias gate never saw.
+fn mode_blocks_unclassified_non_read_only_tool(
+    mode: AppMode,
+    read_only: bool,
+    plan_mode_admitted: bool,
+) -> bool {
+    mode == AppMode::Plan && !read_only && !plan_mode_admitted
+}
+
 /// Synthesize the tool result recorded for a tool call that never executed
 /// because the turn was cancelled mid-batch (#3216 / #2211).
 ///
@@ -7650,6 +7678,30 @@ mod pre_tool_snapshot_gate_tests {
             AppMode::Plan,
             "request_user_input",
             &json!({}),
+            false
+        ));
+    }
+
+    #[test]
+    fn plan_gate_fails_closed_for_unclassified_non_read_only_tools() {
+        assert!(mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Plan,
+            false,
+            false
+        ));
+        assert!(!mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Plan,
+            true,
+            false
+        ));
+        assert!(!mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Plan,
+            false,
+            true
+        ));
+        assert!(!mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Operate,
+            false,
             false
         ));
     }

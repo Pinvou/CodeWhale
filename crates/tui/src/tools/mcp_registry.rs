@@ -917,6 +917,10 @@ async fn sync_once(path: &Path) -> Result<(), ToolError> {
 
 #[async_trait::async_trait]
 impl ToolSpec for McpSyncRegistry {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "registry_sync"
     }
@@ -1019,6 +1023,10 @@ impl StartRegistryMcpServer {
 
 #[async_trait::async_trait]
 impl ToolSpec for StartRegistryMcpServer {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "start_registry_mcp_server"
     }

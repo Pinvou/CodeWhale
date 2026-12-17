@@ -1588,6 +1588,15 @@ pub trait ToolSpec: Send + Sync {
         self.is_read_only()
     }
 
+    /// Pinvou fork: whether Plan mode explicitly admits this built-in tool
+    /// even when its capabilities are not read-only. The default is false so
+    /// plugin, host-extra, and runtime dynamic tools fail closed; individually
+    /// reviewed built-ins opt in here (write/edit remain visible but are
+    /// stopped by the Plan write gate below dispatch).
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        false
+    }
+
     /// Returns whether this tool can be executed in parallel with others.
     fn supports_parallel(&self) -> bool {
         false
