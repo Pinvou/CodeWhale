@@ -15932,10 +15932,13 @@ async fn measure_production_mode_tool_catalogs() -> serde_json::Value {
         mode_metrics.insert(
             mode_name.to_string(),
             serde_json::json!({
-                "full": tool_catalog_surface_metrics(&super::tool_catalog::mode_visible_catalog(
-                    &build.surface.catalog,
-                    mode,
-                )),
+                "full": tool_catalog_surface_metrics(
+                    &super::tool_catalog::mode_visible_catalog_with_registry(
+                        &build.surface.catalog,
+                        mode,
+                        Some(&build.surface.registry),
+                    ),
+                ),
                 "active": tool_catalog_surface_metrics(&active),
             }),
         );

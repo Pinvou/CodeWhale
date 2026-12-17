@@ -904,6 +904,10 @@ impl CreateGoalTool {
 
 #[async_trait]
 impl ToolSpec for CreateGoalTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     // The schema uses MFJS-unsupported keywords (bounds / nested or root
     // composition), so the strict projection would drop this tool from
     // every Moonshot request. Opt into the explicit strict:false relaxed
@@ -1033,6 +1037,10 @@ impl UpdateGoalTool {
 
 #[async_trait]
 impl ToolSpec for UpdateGoalTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "update_goal"
     }

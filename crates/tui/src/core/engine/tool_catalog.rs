@@ -413,8 +413,12 @@ fn is_initially_active(tool: &Tool) -> bool {
     !tool.defer_loading.unwrap_or(false) || is_tool_search_tool(&tool.name)
 }
 
-fn live_mode_fallback(catalog: &[Tool], mode: AppMode) -> Option<String> {
-    let visible = mode_visible_catalog(catalog, mode);
+fn live_mode_fallback(
+    catalog: &[Tool],
+    mode: AppMode,
+    registry: Option<&crate::tools::ToolRegistry>,
+) -> Option<String> {
+    let visible = mode_visible_catalog_with_registry(catalog, mode, registry);
     if visible.iter().any(is_initially_active) {
         None
     } else {
@@ -762,7 +766,7 @@ impl ToolSurfacePolicy {
         let mut active_names: HashSet<String> = if live_native_tools.is_empty() {
             initial_active_tools(&catalog)
         } else {
-            initial_live_fallback = live_mode_fallback(&catalog, mode);
+            initial_live_fallback = live_mode_fallback(&catalog, mode, Some(&registry));
             catalog
                 .iter()
                 .filter(|tool| is_initially_active(tool))
@@ -773,7 +777,7 @@ impl ToolSurfacePolicy {
         active_names.extend(dynamic_active_tools.iter().map(|name| (*name).to_string()));
         active_names.retain(|name| catalog.iter().any(|tool| tool.name == *name));
         let active = active_tools_for_request(
-            &mode_visible_catalog(&catalog, mode),
+            &mode_visible_catalog_with_registry(&catalog, mode, Some(&registry)),
             &active_names,
             strict_tool_mode,
             tool_schema_policy,
@@ -841,7 +845,7 @@ impl ToolSurfacePolicy {
                 _ => {}
             }
         }
-        let next_fallback = live_mode_fallback(catalog, mode);
+        let next_fallback = live_mode_fallback(catalog, mode, Some(&self.registry));
         if *fallback != next_fallback {
             if let Some(previous) = fallback.take()
                 && !catalog
@@ -1024,7 +1028,8 @@ fn policy_tool_aliases(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// Pinvou fork: Plan omits command execution tools from the model-facing view.
+/// Pinvou fork: Plan omits command execution tools and tools that are not
+/// read-only unless a reviewed built-in explicitly opts in.
 ///
 /// A turn can switch modes while streaming. Keep the runtime catalog and
 /// activations for that transition, but use this view for model-facing requests
@@ -1033,12 +1038,32 @@ pub(super) fn mode_visible_catalog(
     catalog: &[Tool],
     mode: AppMode,
 ) -> std::borrow::Cow<'_, [Tool]> {
+    mode_visible_catalog_with_registry(catalog, mode, None)
+}
+
+pub(super) fn mode_visible_catalog_with_registry<'a>(
+    catalog: &'a [Tool],
+    mode: AppMode,
+    registry: Option<&crate::tools::ToolRegistry>,
+) -> std::borrow::Cow<'a, [Tool]> {
     if mode != AppMode::Plan {
         return std::borrow::Cow::Borrowed(catalog);
     }
     let visible = catalog
         .iter()
-        .filter(|tool| !super::turn_loop::mode_blocks_command_execution(mode, &tool.name))
+        .filter(|tool| {
+            if super::turn_loop::mode_blocks_command_execution(mode, &tool.name) {
+                return false;
+            }
+            if crate::mcp::McpPool::is_mcp_tool(&tool.name) {
+                return super::dispatch::mcp_tool_is_read_only(&tool.name);
+            }
+            registry.is_none_or(|registry| {
+                registry
+                    .get(&tool.name)
+                    .is_none_or(|spec| spec.is_read_only() || spec.plan_mode_admits_non_read_only())
+            })
+        })
         .cloned()
         .collect();
     std::borrow::Cow::Owned(visible)
@@ -1746,6 +1771,7 @@ pub(super) fn execute_tool_search(
         input,
         catalog,
         AppMode::Agent,
+        None,
         active_tools,
         None,
         None,
@@ -1772,6 +1798,7 @@ pub(crate) fn execute_tool_search_with_cache(
         input,
         catalog,
         AppMode::Agent,
+        None,
         active_tools,
         cache,
         connecting_mcp_servers,
@@ -1783,6 +1810,7 @@ pub(super) fn execute_tool_search_in_mode_with_cache(
     input: &serde_json::Value,
     catalog: &[Tool],
     mode: AppMode,
+    registry: Option<&crate::tools::ToolRegistry>,
     active_tools: &mut HashSet<String>,
     cache: &mut crate::core::session::ToolActivationCache,
     connecting_mcp_servers: Option<&[String]>,
@@ -1792,6 +1820,7 @@ pub(super) fn execute_tool_search_in_mode_with_cache(
         input,
         catalog,
         mode,
+        registry,
         active_tools,
         Some(cache),
         connecting_mcp_servers,
@@ -1803,6 +1832,7 @@ fn execute_tool_search_inner(
     input: &serde_json::Value,
     catalog: &[Tool],
     mode: AppMode,
+    registry: Option<&crate::tools::ToolRegistry>,
     active_tools: &mut HashSet<String>,
     cache: Option<&mut crate::core::session::ToolActivationCache>,
     connecting_mcp_servers: Option<&[String]>,
@@ -1825,7 +1855,7 @@ fn execute_tool_search_inner(
     )?)
     .unwrap_or(TOOL_SEARCH_DEFAULT_MAX_RESULTS)
     .clamp(1, TOOL_SEARCH_MAX_RESULTS_LIMIT);
-    let visible = mode_visible_catalog(catalog, mode);
+    let visible = mode_visible_catalog_with_registry(catalog, mode, registry);
     let mut discovered = if match_kind == "regex" {
         discover_tools_with_regex(&visible, query, max_results)?
     } else {
@@ -2096,6 +2126,7 @@ fn plan_visibility_keeps_work_catalog_available() {
         &query,
         &catalog,
         AppMode::Agent,
+        None,
         &mut active,
         &mut cache,
         None,
@@ -2106,6 +2137,7 @@ fn plan_visibility_keeps_work_catalog_available() {
         &query,
         &catalog,
         AppMode::Plan,
+        None,
         &mut active,
         &mut cache,
         None,

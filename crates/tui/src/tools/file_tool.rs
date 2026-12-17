@@ -113,6 +113,10 @@ pub struct WriteTool;
 
 #[async_trait]
 impl ToolSpec for WriteTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "write"
     }
@@ -155,6 +159,10 @@ pub struct EditTool;
 
 #[async_trait]
 impl ToolSpec for EditTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "edit"
     }

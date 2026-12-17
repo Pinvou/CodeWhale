@@ -10117,6 +10117,10 @@ fn start_requests_read_only_role(input: &Value) -> bool {
 
 #[async_trait]
 impl ToolSpec for AgentTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "agent"
     }
