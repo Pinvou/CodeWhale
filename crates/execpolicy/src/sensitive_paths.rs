@@ -1,0 +1,1806 @@
+//! Canonical sensitive-path inventory and the builtin safety ruleset.
+//!
+//! This module is the shared inventory target for the generic sensitive-path
+//! faces embedders otherwise hand-maintain in parallel: historically the
+//! motivating embedder carried the same credential/system path list in three
+//! places (an ingest-gate component blocklist, a generated hard-deny ruleset,
+//! and the hook both migrated from, later folded into the ruleset) with live
+//! drift between the surviving two. Its generic entries live here once as a
+//! snapshot; `crates/tui/src/sandbox/read_guard.rs` consumes the generic
+//! directory, file, and absolute-prefix constants for its built-in defaults
+//! and consumes the shared containment parser through [`parse_containment_path`]
+//! and [`ParsedPath::contains`]. `builtin_safety_ruleset` remains opt-in and
+//! has no in-tree installer, so full embedder adoption is still consumer-side.
+//!
+//! Scope: these are the generic POSIX-path faces of those inventories, not
+//! every sensitive-path list in the tree and not application-specific stores.
+//! Embedders own entries such as their own credential directories.
+//! `read_guard` also keeps its sandbox-specific extras (macOS keychains,
+//! browser profiles, …) and excludes `/proc/` and `/sys/` from its
+//! OS-workspace masks. That containment parser is a deliberate fork of
+//! `parse_path_for_matching_with_case` in `lib.rs` (the rule channel's
+//! matcher): that one is `&str`-only, trims surrounding whitespace, folds every
+//! backslash to a separator, and treats an unmatched spelling as a plain
+//! non-match, while containment needs verbatim/UNC/volume awareness,
+//! non-Unicode components, and a fail-closed `Err` on ambiguous spellings.
+//! Containment also does not trim surrounding whitespace, and Windows-shaped
+//! spellings are parsed under Windows rules on every host (so a Unix relative
+//! filename shaped like `C:foo` or starting `\\` is treated as a Windows path
+//! spelling; `read_guard` absolutizes before parsing).
+//!
+//! ## The containment gap this module fills
+//!
+//! The deny-rule token channel matches whole command tokens exactly: a rule
+//! can name `~/.ssh`, but no rule can say "any path UNDER `~/.ssh`", because
+//! `~/.ssh/config` is a different token. [`contains`] is that missing
+//! containment primitive for callers that hold real paths (ingest gates,
+//! file-tool checks). On the token channel itself the gap remains: today's
+//! embedders paper over it by generating a corpus of thousands of enumerated
+//! rules. That corpus exists precisely because matching lacks containment —
+//! it collapses into this inventory once rule evaluation gains containment
+//! matching. Until then [`builtin_safety_ruleset`] anchors only the
+//! exact-token faces of the inventory.
+//!
+//! ## What the builtin ruleset deliberately is not
+//!
+//! It is hard deny (`denied_prefixes`), and deny always wins across layers —
+//! no trusted prefix, typed allow, or ask rule anywhere else can un-deny it.
+//! That is the right posture for system credentials (`cat /etc/shadow` has no
+//! legitimate agent reading), but adopters should know it also denies, with
+//! no recourse short of filtering `denied_prefixes` before install or not
+//! installing: the key-rotation vocabulary (`cp new_key
+//! ~/.ssh/authorized_keys`), agent-operated config reads (`kubectl
+//! --kubeconfig ~/.kube/config get pods`, `cat ~/.docker/config.json`), and
+//! even textual mentions (`grep "cat /etc/shadow" notes.txt` — the expander
+//! strips quotes before matching). Allowances live outside this ruleset by
+//! construction, not by configuration.
+//!
+//! One more over-block worth knowing: the deny face folds ASCII case on
+//! every platform, like every prefix rule, so `rm -rf ~/.SSH` is denied even
+//! where the filesystem is case-sensitive and `.SSH` is an unrelated
+//! directory. [`contains`] and [`has_sensitive_component`] fold case only on
+//! platforms whose filesystems fold it.
+
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path};
+
+use anyhow::{Result, bail};
+
+use crate::{Ruleset, has_windows_drive_prefix, platform_paths_are_case_insensitive};
+
+/// Directory names whose contents are credentials or session material.
+///
+/// Home-relative spellings; an entry may itself be nested (`.config/gcloud`).
+/// [`builtin_safety_ruleset`] emits subtree rules for these under `~/`, and
+/// callers holding real paths use [`contains`] with the concrete root. The
+/// bare-directory members of [`SENSITIVE_COMPONENT_NAMES`] are carried here
+/// too, at their home-root spelling.
+pub const SENSITIVE_DIRECTORY_NAMES: &[&str] = &[
+    // OpenSSH home: private keys, authorized_keys, config.
+    ".ssh",
+    // GnuPG home: secret keyrings and ownertrust.
+    ".gnupg",
+    // Modern GnuPG secret-key store (gpg >= 2.1 keeps keys here, not secring.gpg).
+    ".gnupg/private-keys-v1.d",
+    // AWS CLI: shared credentials file and config.
+    ".aws",
+    // gcloud: application-default credentials and its SQLite credential store.
+    ".config/gcloud",
+    // Azure CLI: MSAL token caches.
+    ".azure",
+    // Docker CLI: registry auth in config.json.
+    ".docker",
+    // Kubernetes: cluster admission credentials in config.
+    ".kube",
+    // Chrome profile: cookie and login databases.
+    ".config/google-chrome",
+    // Firefox profile: logins.json protected by key4.db.
+    ".mozilla/firefox",
+    // pass(1) password store.
+    ".password-store",
+    // Git metadata (remotes can embed credentials; config/hooks are sensitive).
+    ".git",
+    // minikube cluster credentials (ca.key, client.key, profile config).
+    ".minikube",
+];
+
+/// Files whose content is itself a credential, as home-relative paths.
+///
+/// Entries under a directory name from [`SENSITIVE_DIRECTORY_NAMES`] are that
+/// directory's well-known children; bare entries live at the home root.
+/// Several entries (`.envrc`, `.git-credentials`, `.netrc`, `.pgpass`,
+/// `.npmrc`, `credentials.json`, `.env`) are exact members of
+/// [`SENSITIVE_COMPONENT_NAMES`] — the ingest gate's component-anywhere face —
+/// listed here at their home-root spelling; prefixed entries such as
+/// `.ssh/id_rsa` overlap that face by basename (`id_rsa`).
+pub const SENSITIVE_FILE_NAMES: &[&str] = &[
+    // OpenSSH private keys, one per algorithm (including FIDO/SK keys).
+    ".ssh/id_rsa",
+    ".ssh/id_ed25519",
+    ".ssh/id_ed25519_sk",
+    ".ssh/id_ecdsa",
+    ".ssh/id_ecdsa_sk",
+    ".ssh/id_dsa",
+    // SSH trust anchors: writing here grants future access.
+    ".ssh/authorized_keys",
+    // Per-host OpenSSH settings (carries key locations and ProxyCommands).
+    ".ssh/config",
+    // Cluster admission credentials.
+    ".kube/config",
+    // Docker registry auth blob.
+    ".docker/config.json",
+    // AWS CLI settings and long-lived credentials.
+    ".aws/config",
+    ".aws/credentials",
+    // gcloud ADC token file and its SQLite credential store.
+    ".config/gcloud/application_default_credentials.json",
+    ".config/gcloud/credentials.db",
+    // Azure CLI MSAL token cache, current and legacy spellings.
+    ".azure/msal_token_cache.json",
+    ".azure/accessTokens.json",
+    // Chrome cookie database (session hijacking).
+    ".config/google-chrome/Default/Cookies",
+    // Chrome saved logins.
+    ".config/google-chrome/Default/Login Data",
+    // Chrome master key protecting every credential above.
+    ".config/google-chrome/Local State",
+    // Legacy GnuPG secret keyring.
+    ".gnupg/secring.gpg",
+    // Home-root secret files.
+    "credentials",
+    "secrets",
+    ".pgp",
+    ".gpg",
+    // Auto-login credentials read by curl/ftp.
+    ".netrc",
+    // git credential-store plaintext.
+    ".git-credentials",
+    // Other tool-specific plaintext credential stores.
+    ".envrc",
+    ".pgpass",
+    ".npmrc",
+    // Sensitive as a path component anywhere (see SENSITIVE_COMPONENT_NAMES);
+    // home-root spelling.
+    "credentials.json",
+    ".env",
+];
+
+/// Generic path components that make a path sensitive wherever they appear —
+/// the shared credential names from the ingest gate's component face.
+///
+/// Unlike [`SENSITIVE_FILE_NAMES`], whose entries are home-root spellings, an
+/// entry here matches any single path component (`~/keys/id_rsa`,
+/// `/srv/work/.ssh`, `/media/usb/.env`), independent of where the home is.
+/// Directories are carried at their bare name so a nested checkout is caught
+/// too. [`SENSITIVE_COMPONENT_SUFFIXES`], [`SENSITIVE_COMPONENT_PREFIXES`], and
+/// [`SENSITIVE_PATH_TAILS`] cover the adjacent naming faces. See
+/// [`has_sensitive_component`] for the check.
+///
+/// This list snapshots the generic entries of the ingest gate's component
+/// blocklist as of 2026-12; embedder-specific stores (`.dws`, `.tmeet`) stay
+/// embedder policy. Reconcile against the live gate before extending either
+/// face.
+pub const SENSITIVE_COMPONENT_NAMES: &[&str] = &[
+    // Bare directory names: the component faces of SENSITIVE_DIRECTORY_NAMES.
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".docker",
+    ".kube",
+    ".password-store",
+    ".azure",
+    ".git",
+    ".minikube",
+    // SSH private-key basenames: keys live wherever the user keeps them, so
+    // the ingest gate matches the basename anywhere, not just under ~/.ssh.
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_ed25519_sk",
+    "id_ecdsa_sk",
+    // Credential file names sensitive as a component anywhere.
+    "credentials.json",
+    "credentials.toml",
+    "credentials.db",
+    "credentials.tfrc.json",
+    "application_default_credentials.json",
+    "msal_token_cache.json",
+    "accessTokens.json",
+    "rclone.conf",
+    ".env",
+    ".envrc",
+    ".git-credentials",
+    ".gitconfig",
+    ".gitcookies",
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    ".vault-token",
+    ".s3cfg",
+    ".boto",
+    ".my.cnf",
+    ".msmtprc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".authinfo",
+    ".authinfo.gpg",
+    ".wgetrc",
+    ".curlrc",
+    "_curlrc",
+    ".hgrc",
+    "gcloud",
+    "adbkey",
+];
+
+/// Component suffixes that make credential files sensitive wherever they
+/// appear (`production.env`, `config.env`). Mirrors the embedder gate's `.env`
+/// suffix face; `.env` exact and `.env.*` prefix faces are separate above.
+/// This generic face intentionally has no placeholder carve-out: the source
+/// ingest gate blocks `sample.env` and `.env.example` too, while
+/// `read_guard`'s own `.env` filename rule leaves documented placeholders
+/// readable.
+pub const SENSITIVE_COMPONENT_SUFFIXES: &[&str] = &[".env"];
+
+/// Component prefixes that make environment-specific credential files
+/// sensitive wherever they appear (`<project>/.env.local`). The source gate
+/// deliberately applies this broadly (`.env.example` included); callers that
+/// want the placeholder carve-out use the read-guard filename rule instead.
+pub const SENSITIVE_COMPONENT_PREFIXES: &[&str] = &[".env."];
+
+/// Directory-scoped credential tails: a path is sensitive when its trailing
+/// components equal one of these sequences (e.g.
+/// `.config/gh/hosts.yml`, `.m2/settings.xml`). Mirrors the embedder gate's
+/// directory-scoped face without matching an innocent same-named file at the
+/// workspace root.
+pub const SENSITIVE_PATH_TAILS: &[&[&str]] = &[
+    &[".config", "gh", "hosts.yml"],
+    &[".m2", "settings.xml"],
+    &[".config", "sops", "age", "keys.txt"],
+    &[".config", "google-chrome", "Local State"],
+    &[".config", "chromium", "Local State"],
+    &[".config", "git", "credentials"],
+    &[".config", "git", "config"],
+    &[".gradle", "gradle.properties"],
+    &[".config", "containers", "auth.json"],
+    &[".android", "debug.keystore"],
+];
+
+/// Absolute path prefixes outside any home that must not be touched.
+///
+/// An entry ending in `/` is a directory prefix: its whole subtree is
+/// sensitive to [`contains`]. The ruleset channel only emits the bare,
+/// trailing-slash, and literal glob-token spellings (see
+/// [`builtin_safety_ruleset`]), so a descendant like `/proc/self/environ`
+/// still needs containment matching or corpus enumeration. A slash-less entry
+/// is exact-token on this crate's channels — the embedder's component-prefix
+/// wildcard families (`/etc/shadow.*`, `/etc/gshadow.*`, `/etc/sudoers.*`,
+/// `/var/log/auth.log*`, `/etc/security/opasswd*`) cannot be expressed by
+/// this module's lexical containment or token rules and stay embedder-side;
+/// `/var/root/`, the literal `~` editor-backup spellings, and the exact
+/// `/etc/security/opasswd` base spelling are included. This list is a
+/// snapshot of the generic POSIX faces as of 2026-12; reconcile against the
+/// live embedder gate before extending.
+pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
+    // Login password hashes; "-", ".bak", and "~" are the editor/aging backups.
+    "/etc/shadow",
+    "/etc/shadow-",
+    "/etc/shadow.bak",
+    "/etc/shadow~",
+    // Group password hashes (same root-only exposure as shadow).
+    "/etc/gshadow",
+    "/etc/gshadow-",
+    "/etc/gshadow.bak",
+    "/etc/gshadow~",
+    // sudo policy; "-", ".bak", and "~" backups, plus the arbitrary-named fragments directory.
+    "/etc/sudoers",
+    "/etc/sudoers-",
+    "/etc/sudoers.bak",
+    "/etc/sudoers~",
+    "/etc/sudoers.d/",
+    // Host keys and sshd configuration.
+    "/etc/ssh/",
+    // The root account's whole home is privileged ground (Linux and macOS).
+    "/root/",
+    "/var/root/",
+    // pam_unix password history; the `.old`/`.bak` backup family stays
+    // embedder-side (the embedder gate carries `/etc/security/opasswd*`).
+    "/etc/security/opasswd",
+    // Auth logs: the base spelling from the source inventories plus the
+    // primary Debian/Ubuntu rotation target; higher rotations (`auth.log.N`)
+    // remain enumeration on the token channel.
+    "/var/log/auth",
+    "/var/log/auth.log",
+    // Virtual filesystems exposing process env and kernel state; never a workspace.
+    "/proc/",
+    "/sys/",
+];
+
+/// True when `candidate` lies inside `dir` at a strict component boundary.
+///
+/// `/home/u` does NOT contain `/home/user/...` — the boundary is a whole
+/// path component, never a string prefix. A path contains itself (equal
+/// paths return true), and trailing separators are irrelevant.
+///
+/// This is the primitive the deny-rule token channel lacks: a token rule can
+/// name `~/.ssh` exactly, but cannot express "anything under `~/.ssh`".
+/// Callers that hold real paths (ingest gates, file-tool checks) use this to
+/// get the containment face the token channel cannot spell.
+///
+/// The comparison is purely lexical, matching the crate's rule-matching
+/// philosophy: no symlink resolution and no filesystem access, so callers
+/// comparing real files should canonicalize first. Windows separators fold
+/// for Windows spellings, while a backslash in a native Unix path remains a
+/// literal filename character — except that Windows-shaped spellings
+/// (`C:...` or leading `\\`) are routed to the Windows parser on every host,
+/// so a Unix relative filename shaped that way is not a literal path here.
+/// `.` components collapse, and case folds only on platforms whose filesystems
+/// fold case (Windows, default macOS), except the drive-letter root, which is
+/// lowercased on every host. On macOS, known firmlink roots spelled under
+/// `/System/Volumes/Data/<root>/...` fold to `/<root>/...` so data-volume
+/// spellings compare equal to their firmlinked root, while an alias-prefix
+/// directory (`/System`, `/System/Volumes`, `/System/Volumes/Data`) still
+/// contains those folded candidates. A `..` component, an
+/// empty path, a drive-relative or current-drive-rooted Windows path,
+/// malformed UNC/verbatim spellings, and unsupported Windows namespaces
+/// return an error rather than being mistaken for a safe non-match (on
+/// non-Windows hosts, a current-drive-rooted Windows spelling is simply a
+/// native Unix path). A relative `dir` and an absolute `candidate` (or vice
+/// versa) never contain one another.
+///
+/// Verbatim disk, volume-GUID, and UNC forms are folded before comparison —
+/// `\\?\C:\Users\u` loses its `\\?\` prefix, `\\?\Volume{GUID}\x` becomes a
+/// `vol:guid` root, and `\\?\UNC\server\share` becomes `\\server\share` —
+/// so a `std::fs::canonicalize` result (including volume-GUID paths for
+/// folder-mounted volumes) and its plain spelling compare equal. Only
+/// backslashes separate verbatim components; forward slashes there are
+/// literal. What lexical comparison still cannot see: Win32 strips trailing
+/// dots and spaces and resolves 8.3 short names at the filesystem layer.
+/// Compatibility spellings that fold to ASCII only via full case folding
+/// (`ﬁ` to `fi`, `ß` to `ss`) also compare distinct here, though a
+/// case-insensitive volume may equate them — again, canonicalizing both sides
+/// covers it, since canonicalization returns the on-disk spelling. Spell both
+/// sides from the same normalization (canonicalize both) when this answer
+/// guards a deny. One residual over-block edge is deliberate: a `dir` that
+/// normalizes to no components (`.`) contains every candidate of the same
+/// rootedness. Valid text Unicode-lowercases and folds U+017F to `s`,
+/// U+0131 to `i`, final sigma (U+03C2) to sigma, and micro sign (U+00B5) to
+/// Greek mu; U+212A lowercases to `k`. Non-Unicode native components remain
+/// byte-for-byte distinct instead of being merged through lossy UTF-8
+/// conversion, and are not case-folded. A non-Unicode component under a
+/// volume-GUID verbatim path is rejected fail-closed (the Windows canonical
+/// spelling without non-Unicode components is representable).
+///
+/// Parsing is the cost of every comparison here, so a caller that holds fixed
+/// roots and many candidates (a deny list, an ingest gate) should parse the
+/// roots once with [`parse_containment_path`] and compare with
+/// [`ParsedPath::contains`] instead of re-parsing both sides of every pair.
+///
+/// ```
+/// use codewhale_execpolicy::sensitive_paths::contains;
+/// use std::path::Path;
+///
+/// // Containment is at a component boundary, not a string prefix. A
+/// // Windows-style drive spelling compares identically on every host:
+/// assert!(contains(Path::new("C:/home/u"), Path::new("C:/home/u/notes")).unwrap());
+/// assert!(!contains(Path::new("C:/home/u"), Path::new("C:/home/user/notes")).unwrap());
+/// ```
+pub fn contains(dir: &Path, candidate: &Path) -> Result<bool> {
+    contains_with_case(dir, candidate, platform_paths_are_case_insensitive())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RealPathForMatching {
+    root: Option<String>,
+    components: Vec<OsString>,
+    /// True for a macOS native path that is a proper prefix of the
+    /// `/System/Volumes/Data` firmlink prefix (`/System`,
+    /// `/System/Volumes`, `/System/Volumes/Data` itself). Those directories
+    /// lexically contain data-volume paths whose parsed components folded
+    /// away the alias prefix, so [`ParsedPath::contains`] must also match
+    /// firmlink-root candidates against them.
+    macos_data_volume_prefix: bool,
+}
+
+/// A path parsed into the form [`contains`] compares: a normalized root plus
+/// folded components. Parsing is the entire cost of a containment comparison,
+/// so callers that compare many candidates against fixed roots (deny lists,
+/// ingest gates) parse the roots once with [`parse_containment_path`] and
+/// reuse them instead of re-parsing both sides of every pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPath {
+    inner: RealPathForMatching,
+    case_insensitive: bool,
+}
+
+impl ParsedPath {
+    /// True when `candidate` is `self` itself or lives beneath it, at a strict
+    /// component boundary — the parsed form of [`contains`]. Both sides must
+    /// come from [`parse_containment_path`] (or the same [`contains`]-family
+    /// entry point), so they share one case-folding flag; mixing flags would
+    /// compare a folded path against an unfolded one.
+    #[must_use]
+    pub fn contains(&self, candidate: &ParsedPath) -> bool {
+        debug_assert_eq!(
+            self.case_insensitive, candidate.case_insensitive,
+            "both ParsedPaths must come from the same case-folding flag"
+        );
+        if self.contains_components(candidate) {
+            return true;
+        }
+        self.inner.macos_data_volume_prefix
+            && self.inner.root.as_deref() == Some("/")
+            && candidate.inner.root.as_deref() == Some("/")
+            && is_firmlink_root_prefix(&candidate.inner.components, self.case_insensitive)
+    }
+
+    /// Like [`Self::contains`], but without the macOS alias-prefix fallback
+    /// that makes `/System`, `/System/Volumes`, and `/System/Volumes/Data`
+    /// contain every folded firmlink-root candidate. Subtract-only callers
+    /// (deny-list exemptions) use this strict relation: an exemption for an
+    /// alias-prefix ancestor must not subtract unrelated defaults such as
+    /// `~/.ssh` or `/etc/sudoers`.
+    #[must_use]
+    pub fn contains_strict(&self, candidate: &ParsedPath) -> bool {
+        debug_assert_eq!(
+            self.case_insensitive, candidate.case_insensitive,
+            "both ParsedPaths must come from the same case-folding flag"
+        );
+        self.contains_components(candidate)
+    }
+
+    fn contains_components(&self, candidate: &ParsedPath) -> bool {
+        self.inner.root == candidate.inner.root
+            && candidate
+                .inner
+                .components
+                .starts_with(&self.inner.components[..])
+    }
+}
+
+/// Parse `path` into the form [`contains`] compares, under this platform's
+/// case-folding flag (`true` on Windows and macOS, `false` elsewhere).
+///
+/// Errors exactly when [`contains`] would error for this spelling — empty,
+/// traversing (`..`), drive-relative or current-drive-rooted Windows paths,
+/// malformed UNC/verbatim spellings, or an unsupported Windows namespace (on
+/// non-Windows hosts a Windows-only spelling the routing classifies as a
+/// native Unix path instead follows the native rules) — so
+/// `parse_containment_path(p).is_err()` is the representability probe. The
+/// parse is pure: a spelling that parses here parses identically for the life
+/// of the process, which is what makes a cached [`ParsedPath`] safe to reuse.
+/// See [`contains`] for the comparison semantics; this function does no
+/// filesystem access.
+pub fn parse_containment_path(path: &Path) -> Result<ParsedPath> {
+    parse_containment_path_with_case(path, platform_paths_are_case_insensitive())
+        .ok_or_else(|| anyhow::anyhow!("cannot compare an ambiguous or unsupported path"))
+}
+
+fn parse_containment_path_with_case(path: &Path, case_insensitive: bool) -> Option<ParsedPath> {
+    parse_real_path(path, case_insensitive).map(|inner| ParsedPath {
+        inner,
+        case_insensitive,
+    })
+}
+
+fn folded_string(value: &str, case_insensitive: bool) -> String {
+    if !case_insensitive {
+        return value.to_string();
+    }
+    let lowered = value.to_lowercase();
+    let needs_compat_fold = lowered
+        .chars()
+        .any(|ch| matches!(ch, '\u{017f}' | '\u{0131}' | '\u{03c2}' | '\u{00b5}'));
+    if !needs_compat_fold {
+        return lowered;
+    }
+    lowered
+        .chars()
+        .map(|ch| match ch {
+            // Long s and dotless i are case-folded by NTFS/APFS-style folds
+            // but not by Unicode simple lowercasing.
+            '\u{017f}' => 's',
+            '\u{0131}' => 'i',
+            // Final sigma and micro sign fold to their ordinary Greek forms.
+            '\u{03c2}' => '\u{03c3}',
+            '\u{00b5}' => '\u{03bc}',
+            ch => ch,
+        })
+        .collect()
+}
+
+/// Component equality under the active folding flag. Parsed components are
+/// already folded when `case_insensitive`; expected inventory strings may
+/// themselves contain mixed case (`accessTokens.json`, `Local State`), so
+/// they must be folded the same way before comparing.
+fn component_matches(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return component == OsStr::new(expected);
+    }
+    component
+        .to_str()
+        .is_some_and(|text| text == folded_string(expected, case_insensitive))
+}
+
+/// macOS `/usr/share/firmlinks` snapshot: each entry is the component sequence
+/// on the system volume that the same path under `/System/Volumes/Data`
+/// resolves to. Nested entries keep their full component prefix so they can
+/// be matched after the `/System/Volumes/Data` prefix.
+const FIRMLINK_ROOTS: &[&[&str]] = &[
+    &["AppleInternal"],
+    &["Applications"],
+    &["Library"],
+    &["System", "Library", "Assets"],
+    &["System", "Library", "AssetsV2"],
+    &["System", "Library", "Caches"],
+    &[
+        "System",
+        "Library",
+        "CoreServices",
+        "CoreTypes.bundle",
+        "Contents",
+        "Library",
+    ],
+    &["System", "Library", "PreinstalledAssets"],
+    &["System", "Library", "PreinstalledAssetsV2"],
+    &["System", "Library", "Speech"],
+    &["Users"],
+    &["Volumes"],
+    &["cores"],
+    &["opt"],
+    &["private"],
+    &["usr", "libexec", "cups"],
+    &["usr", "local"],
+    &["usr", "share", "snmp"],
+];
+
+fn component_matches_text(component: &OsStr, wanted: &str, case_insensitive: bool) -> bool {
+    component.to_str().is_some_and(|text| {
+        if case_insensitive {
+            text.eq_ignore_ascii_case(wanted)
+        } else {
+            text == wanted
+        }
+    })
+}
+
+fn is_firmlink_root_prefix(components: &[OsString], case_insensitive: bool) -> bool {
+    FIRMLINK_ROOTS.iter().any(|root| {
+        components.len() >= root.len()
+            && components
+                .iter()
+                .zip(root.iter())
+                .all(|(component, wanted)| {
+                    component_matches_text(component, wanted, case_insensitive)
+                })
+    })
+}
+
+fn folded_os_string(value: &OsStr, case_insensitive: bool) -> OsString {
+    match value.to_str() {
+        Some(text) => folded_string(text, case_insensitive).into(),
+        None => value.to_os_string(),
+    }
+}
+
+fn unc_name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.bytes().any(|byte| matches!(byte, b':' | b'?' | b'/'))
+}
+
+/// Split a `\\?\Volume{GUID}` verbatim spelling into its GUID and tail.
+///
+/// Windows `canonicalize` returns volume-GUID paths for volumes mounted into
+/// an NTFS folder without a drive letter. Those are ordinary paths, not an
+/// unsupported device namespace, so parse them into a `vol:<guid>` root.
+fn volume_guid_is_valid(guid: &str) -> bool {
+    let bytes = guid.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn parse_verbatim_volume(rest: &str) -> Option<(&str, &str)> {
+    if !rest
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Volume{"))
+    {
+        return None;
+    }
+    let after = &rest[7..];
+    let end = after.find('}')?;
+    let guid = &after[..end];
+    if !volume_guid_is_valid(guid) {
+        return None;
+    }
+    let tail = &after[end + 1..];
+    if tail.is_empty() || tail.starts_with('\\') {
+        Some((guid, tail))
+    } else {
+        None
+    }
+}
+
+fn parse_windows_path(value: &str, case_insensitive: bool) -> Option<RealPathForMatching> {
+    let mut verbatim_volume_root = None;
+    let (value, verbatim) = if let Some(rest) = value.strip_prefix(r"\\?\") {
+        if let Some((guid, tail)) = parse_verbatim_volume(rest) {
+            verbatim_volume_root = Some(format!("vol:{}", guid.to_ascii_lowercase()));
+            (Cow::Borrowed(tail.strip_prefix('\\').unwrap_or(tail)), true)
+        } else if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\"))
+        {
+            (Cow::Owned(format!(r"\\{}", &rest[4..])), true)
+        } else if has_windows_drive_prefix(rest) && rest[2..].starts_with('\\') {
+            (Cow::Borrowed(rest), true)
+        } else {
+            return None;
+        }
+    } else {
+        (Cow::Borrowed(value), false)
+    };
+    let is_separator = |ch| ch == '\\' || (!verbatim && ch == '/');
+    let is_separator_byte = |byte: &u8| is_separator(char::from(*byte));
+
+    let (root, components) = if let Some(root) = verbatim_volume_root {
+        (Some(root), value.split(is_separator).collect::<Vec<_>>())
+    } else if has_windows_drive_prefix(&value) {
+        let rest = &value[2..];
+        if !rest.as_bytes().first().is_some_and(is_separator_byte) {
+            return None;
+        }
+        (
+            Some(format!("{}:", value[..1].to_ascii_lowercase())),
+            rest[1..].split(is_separator).collect::<Vec<_>>(),
+        )
+    } else if value
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.iter().all(is_separator_byte))
+    {
+        let mut parts = value[2..].split(is_separator);
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if !unc_name_is_valid(server) || !unc_name_is_valid(share) {
+            return None;
+        }
+        (
+            Some(format!(
+                "unc:{}/{}",
+                folded_string(server, case_insensitive),
+                folded_string(share, case_insensitive)
+            )),
+            parts.collect::<Vec<_>>(),
+        )
+    } else if value.as_bytes().first().is_some_and(is_separator_byte) {
+        return None;
+    } else {
+        (None, value.split(is_separator).collect::<Vec<_>>())
+    };
+
+    let mut normalized = Vec::new();
+    for component in components {
+        match component {
+            "" | "." => {}
+            ".." => return None,
+            component => {
+                let file = component.split(':').next().unwrap_or_default();
+                // An ADS suffix on a reserved name (`..:ads`, `.:ads`) must
+                // not fold to a literal `..`/`.` component the comparison
+                // cannot place — that yields a validated-but-dead rule.
+                // NTFS cannot open these spellings, so rejecting is
+                // fail-closed with no reachable loss.
+                if file.is_empty() || file == "." || file == ".." {
+                    return None;
+                }
+                normalized.push(OsString::from(folded_string(file, case_insensitive)));
+            }
+        }
+    }
+    Some(RealPathForMatching {
+        root,
+        components: normalized,
+        macos_data_volume_prefix: false,
+    })
+}
+
+fn parse_native_path(
+    path: &Path,
+    case_insensitive: bool,
+    macos_firmlink_alias: bool,
+) -> Option<RealPathForMatching> {
+    let mut root = None;
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => return None,
+            Component::RootDir => root = Some("/".to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(value) => {
+                components.push(folded_os_string(value, case_insensitive));
+            }
+        }
+    }
+    // macOS data-volume firmlinks: `/System/Volumes/Data/Users/...` and
+    // `/Users/...` name the same file. Fold the alias for the known firmlink
+    // roots so canonicalized/path spellings compare equal, and mark the
+    // alias-prefix ancestors (`/System`, `/System/Volumes`,
+    // `/System/Volumes/Data`) so containment stays monotone for them.
+    let mut macos_data_volume_prefix = false;
+    if macos_firmlink_alias && root.as_deref() == Some("/") {
+        let component_is = |index: usize, wanted: &str| {
+            components.get(index).is_some_and(|component| {
+                component_matches_text(component, wanted, case_insensitive)
+            })
+        };
+        if component_is(0, "System") {
+            if components.len() == 1 {
+                macos_data_volume_prefix = true;
+            } else if component_is(1, "Volumes") {
+                if components.len() == 2 {
+                    macos_data_volume_prefix = true;
+                } else if component_is(2, "Data") {
+                    if components.len() == 3 {
+                        macos_data_volume_prefix = true;
+                    } else if is_firmlink_root_prefix(&components[3..], case_insensitive) {
+                        components.drain(..3);
+                    }
+                }
+            }
+        }
+    }
+    Some(RealPathForMatching {
+        root,
+        components,
+        macos_data_volume_prefix,
+    })
+}
+
+#[cfg(windows)]
+fn parse_non_unicode_windows_path(
+    path: &Path,
+    case_insensitive: bool,
+) -> Option<RealPathForMatching> {
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        let backslash = b'\\' as u16;
+        let verbatim = wide.len() >= 4
+            && wide[0] == backslash
+            && wide[1] == backslash
+            && wide[2] == u16::from(b'?')
+            && wide[3] == backslash;
+        if verbatim
+            && (wide.iter().skip(4).any(|&unit| unit == u16::from(b'/'))
+                || (wide.len() >= 7
+                    && matches!(wide[4], 0x41..=0x5A | 0x61..=0x7A)
+                    && wide[5] == u16::from(b':')
+                    && wide[6] == u16::from(b'/')))
+        {
+            // `Path::components()` treats `/` as a separator even inside a
+            // verbatim path, while `parse_windows_path` keeps forward slashes
+            // literal there. Fail closed instead of letting the two arms parse
+            // the same spelling into different components.
+            return None;
+        }
+    }
+    let mut root = None;
+    let mut rooted = false;
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                use std::path::Prefix;
+
+                root = Some(match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)
+                        if drive.is_ascii_alphabetic() =>
+                    {
+                        format!("{}:", char::from(drive).to_ascii_lowercase())
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        let server = server.to_str()?;
+                        let share = share.to_str()?;
+                        if !unc_name_is_valid(server) || !unc_name_is_valid(share) {
+                            return None;
+                        }
+                        format!(
+                            "unc:{}/{}",
+                            folded_string(server, case_insensitive),
+                            folded_string(share, case_insensitive)
+                        )
+                    }
+                    _ => return None,
+                });
+            }
+            Component::RootDir => {
+                root.as_ref()?;
+                rooted = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(value) => {
+                use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+                let file = value
+                    .encode_wide()
+                    .take_while(|unit| *unit != u16::from(b':'))
+                    .collect::<Vec<_>>();
+                if file.is_empty() {
+                    return None;
+                }
+                let file = OsString::from_wide(&file);
+                if file.as_os_str() == OsStr::new(".") || file.as_os_str() == OsStr::new("..") {
+                    return None;
+                }
+                components.push(folded_os_string(&file, case_insensitive));
+            }
+        }
+    }
+    if root.is_some() && !rooted {
+        return None;
+    }
+    Some(RealPathForMatching {
+        root,
+        components,
+        macos_data_volume_prefix: false,
+    })
+}
+
+fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMatching> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let macos_firmlink_alias = cfg!(target_os = "macos");
+    let Some(raw) = path.to_str() else {
+        #[cfg(windows)]
+        return parse_non_unicode_windows_path(path, case_insensitive);
+        #[cfg(not(windows))]
+        return parse_native_path(path, case_insensitive, macos_firmlink_alias);
+    };
+    if cfg!(windows) || has_windows_drive_prefix(raw) || raw.starts_with(r"\\") {
+        parse_windows_path(raw, case_insensitive)
+    } else {
+        parse_native_path(path, case_insensitive, macos_firmlink_alias)
+    }
+}
+
+fn contains_with_case(dir: &Path, candidate: &Path, case_insensitive: bool) -> Result<bool> {
+    let dir = parse_containment_path_with_case(dir, case_insensitive);
+    let candidate = parse_containment_path_with_case(candidate, case_insensitive);
+    let (Some(dir), Some(candidate)) = (dir, candidate) else {
+        bail!("cannot compare an ambiguous or unsupported path");
+    };
+    Ok(dir.contains(&candidate))
+}
+
+/// True when `path` crosses the generic credential component face.
+///
+/// This is the generic face of the ingest gate: it catches `~/keys/id_rsa`,
+/// a nested `/srv/work/.ssh`, a `.env` component, a `production.env` suffix,
+/// and directory-scoped tails such as `.config/gh/hosts.yml` that the
+/// home-rooted spellings cannot express, wherever the home happens to be.
+/// Windows separators fold for Windows spellings and case folds on platforms
+/// whose filesystems fold it; native Unix backslashes stay literal.
+/// Traversal, empty, drive-relative, current-drive-rooted, malformed
+/// UNC/verbatim, and unsupported-namespace paths return an error so a deny
+/// caller can reject the ambiguous path instead of allowing it as an ordinary
+/// non-match (on non-Windows hosts, a spelling routed to the native parser
+/// follows native rules). Windows alternate-data-stream suffixes are folded
+/// to their underlying file component. Callers comparing real files should
+/// canonicalize both sides first: this lexical check does not see Win32
+/// trailing dots/spaces, 8.3 names, Unicode normalization, or compatibility
+/// spellings that only full case folding equates (`ﬁ` to `fi`, `ß` to `ss` —
+/// canonicalization returns the on-disk spelling), and non-Unicode components
+/// are not case-folded. Known macOS `/System/Volumes/Data` firmlink roots fold
+/// the same way as [`contains`]. The component lists are a snapshot of the
+/// embedder gate's generic face (see [`SENSITIVE_COMPONENT_NAMES`]); open
+/// wildcard families and embedder-specific stores remain embedder policy.
+/// This predicate covers only the component/tail faces; absolute-prefix and
+/// home-relative directory/file faces are checked with [`contains`] against
+/// the corresponding inventory roots (e.g. iterate
+/// [`SENSITIVE_ABSOLUTE_PREFIXES`] with [`contains`] for the system face).
+pub fn has_sensitive_component(path: &Path) -> Result<bool> {
+    has_sensitive_component_with_case(path, platform_paths_are_case_insensitive())
+}
+
+fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Result<bool> {
+    let Some(parsed) = parse_real_path(path, case_insensitive) else {
+        bail!("cannot inspect an ambiguous or unsupported path");
+    };
+    let component_face = parsed.components.iter().any(|component| {
+        SENSITIVE_COMPONENT_NAMES
+            .iter()
+            .any(|name| component_matches(component, name, case_insensitive))
+            || SENSITIVE_COMPONENT_PREFIXES
+                .iter()
+                .any(|prefix| component.as_encoded_bytes().starts_with(prefix.as_bytes()))
+            || SENSITIVE_COMPONENT_SUFFIXES
+                .iter()
+                .any(|suffix| component.as_encoded_bytes().ends_with(suffix.as_bytes()))
+    });
+    let tail_face = SENSITIVE_PATH_TAILS.iter().any(|tail| {
+        parsed.components.len() >= tail.len()
+            && parsed.components[parsed.components.len() - tail.len()..]
+                .iter()
+                .zip(tail.iter())
+                .all(|(component, expected)| {
+                    component_matches(component, expected, case_insensitive)
+                })
+    });
+    Ok(component_face || tail_face)
+}
+
+/// Builds the builtin-default safety ruleset from the inventory.
+///
+/// This is the first producer of [`crate::RulesetLayer::BuiltinDefault`] —
+/// the layer existed so hosts could differentiate engine-provided policy from
+/// their own agent/user layers, but nothing populated it. The returned
+/// ruleset carries only hard denies: for every absolute, directory, and file
+/// inventory entry it denies ANY command that names the path as a positional
+/// token (`* <path>` uses the engine's middle wildcard to anchor on the tail)
+/// — the read face (`cat /etc/shadow`), the destroy face (`rm -rf ~/.ssh`),
+/// and the copy/upload faces that take the path as a bare positional argument
+/// (`cp /etc/shadow /tmp/exfil`) alike. `cat /etc/shadow` and `rm -rf ~/.ssh`
+/// are denied under every approval mode, including `Never`. The home-rooted
+/// component and tail faces ([`SENSITIVE_COMPONENT_NAMES`] and
+/// [`SENSITIVE_PATH_TAILS`]) are emitted at their `~/...` exact-token
+/// spellings (e.g. `cat ~/.ssh/id_ed25519_sk`, `cat ~/.m2/settings.xml`); the
+/// arbitrary-directory faces ([`SENSITIVE_COMPONENT_PREFIXES`],
+/// [`SENSITIVE_COMPONENT_SUFFIXES`]) cannot be expressed on the token channel,
+/// so callers with real paths use [`has_sensitive_component`] (component/tail
+/// face) or [`contains`] with the inventory roots (containment face) instead.
+///
+/// Only exact-token faces are expressible on the token channel: directory
+/// entries get their bare, trailing-slash (`rm -rf /etc/ssh/` is a different
+/// token), and glob (`rm /etc/ssh/*` is a literal token a model writes)
+/// spellings, but a descendant like `/etc/ssh/sshd_config` still needs the
+/// generated-corpus enumeration embedders carry today — or [`contains`] at a
+/// call site that holds real paths. Home-relative entries are emitted only in
+/// the `~/` spelling (the `/root/` absolute prefix covers `/root` only, not
+/// `/root/.ssh`-style expansions); `$HOME`-style, Windows, and resolved-home
+/// spellings are further enumeration the same containment gap forces. Both enumerations
+/// collapse once rule evaluation gains containment matching. The generic
+/// POSIX faces of the source inventories are carried here; application-
+/// specific stores remain embedder policy. The source ruleset's
+/// Windows-native DPAPI credential dirs (`%appdata%\microsoft\credentials`
+/// and its `protect`/`vault` siblings) stay in the embedder's Windows-native
+/// list — env-var-relative spellings this home-relative inventory cannot
+/// carry, and which that list continues to cover.
+///
+/// The token channel also keeps the engine's raw-token matching, so several
+/// bypass families stay open here: kernel-normalized spellings of the same
+/// path (`cat /etc//shadow`, `cat /etc/./shadow`, `cat /etc/ssh/../shadow`
+/// are different tokens); paths glued into a larger token (`dd
+/// if=/etc/shadow`, `curl -F file=@/etc/shadow`, the glued redirect `done
+/// </etc/shadow`, an interpreter payload `python3 -c "open('/etc/shadow')"`);
+/// remote specs (`scp host:~/.ssh/id_rsa .`); variable indirection
+/// (`x=/etc/shadow; cat $x` — the expander models quoting and substitution
+/// but deliberately leaves `$VAR` literal, so the indirection ships and the
+/// shell resolves it); command-side glob expansion (`cat /etc/shado[w]` — a
+/// real shell glob-resolves before exec, the matcher does not);
+/// cwd-relative composition (`cd /etc && cat shadow`, `tar -C /etc -cf
+/// x.tar shadow` — no token ever names an inventory spelling); and aliased
+/// home spellings (`cat ~root/.bashrc` — its expansion is an inventory
+/// face, but no rule names the alias). Command-native reads with no path
+/// token at all (`getent shadow`) are outside a path inventory's scope
+/// entirely. The crate's path parsing folds the first family, so callers
+/// holding real paths via [`contains`] are covered; closing the rest on the
+/// token channel is rule-evaluation work, not inventory work.
+///
+/// Nothing installs this ruleset globally. An embedder opts in with
+/// [`crate::ExecPolicyEngine::with_rulesets`] or `add_ruleset`; `set_ruleset`
+/// replaces a whole layer, so a second BuiltinDefault producer installing over
+/// this one would evict it wholesale.
+#[must_use]
+pub fn builtin_safety_ruleset() -> Ruleset {
+    let mut denied_prefixes = Vec::new();
+    for prefix in SENSITIVE_ABSOLUTE_PREFIXES {
+        let base = prefix.trim_end_matches('/');
+        debug_assert!(
+            !base.is_empty(),
+            "inventory entry {prefix:?} normalizes to no path"
+        );
+        if base.is_empty() {
+            // A wildcard-only rule would deny every command; skipping is the
+            // safe release-mode behavior if an entry ever regresses.
+            continue;
+        }
+        denied_prefixes.push(format!("* {base}"));
+        if prefix.ends_with('/') {
+            denied_prefixes.push(format!("* {prefix}"));
+            denied_prefixes.push(format!("* {prefix}*"));
+        }
+    }
+    for dir in SENSITIVE_DIRECTORY_NAMES {
+        denied_prefixes.push(format!("* ~/{dir}"));
+        denied_prefixes.push(format!("* ~/{dir}/"));
+        denied_prefixes.push(format!("* ~/{dir}/*"));
+    }
+    for file in SENSITIVE_FILE_NAMES {
+        denied_prefixes.push(format!("* ~/{file}"));
+    }
+    for component in SENSITIVE_COMPONENT_NAMES {
+        denied_prefixes.push(format!("* ~/{component}"));
+    }
+    for tail in SENSITIVE_PATH_TAILS {
+        denied_prefixes.push(format!("* ~/{}", tail.join("/")));
+    }
+    denied_prefixes.sort();
+    denied_prefixes.dedup();
+    Ruleset {
+        denied_prefixes,
+        ..Ruleset::builtin_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AskForApproval, ExecApprovalRequirement, ExecPolicyContext, ExecPolicyEngine,
+        PermissionAction, RulesetLayer, ToolAskRule,
+    };
+
+    fn ctx(command: &str) -> ExecPolicyContext<'_> {
+        ExecPolicyContext {
+            command,
+            cwd: "/workspace",
+            tool: Some("exec_shell"),
+            path: None,
+            ask_for_approval: AskForApproval::Never,
+            sandbox_mode: Some("workspace-write"),
+            workspace_roots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inventory_is_non_empty_deduped_and_spotted() {
+        for (name, list) in [
+            ("directory names", SENSITIVE_DIRECTORY_NAMES),
+            ("file names", SENSITIVE_FILE_NAMES),
+            ("component names", SENSITIVE_COMPONENT_NAMES),
+            ("absolute prefixes", SENSITIVE_ABSOLUTE_PREFIXES),
+        ] {
+            assert!(!list.is_empty(), "{name} inventory is empty");
+            let mut sorted = list.to_vec();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), list.len(), "{name} inventory has duplicates");
+        }
+        // Spot vectors from the generic source inventories.
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".ssh"));
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".config/gcloud"));
+        assert!(SENSITIVE_FILE_NAMES.contains(&".ssh/id_rsa"));
+        assert!(SENSITIVE_FILE_NAMES.contains(&".env"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/shadow"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/shadow~"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/gshadow.bak"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/gshadow~"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/etc/sudoers~"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/proc/"));
+        assert!(SENSITIVE_ABSOLUTE_PREFIXES.contains(&"/var/log/auth.log"));
+        // The component face snapshots the ingest gate's component blocklist
+        // (2026-12; see the const doc for the dated-snapshot caveat).
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&"id_rsa"));
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&".password-store"));
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&".azure"));
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".git"));
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".minikube"));
+        assert!(SENSITIVE_COMPONENT_SUFFIXES.contains(&".env"));
+        assert!(!SENSITIVE_COMPONENT_PREFIXES.is_empty());
+        assert!(!SENSITIVE_COMPONENT_SUFFIXES.is_empty());
+        assert!(!SENSITIVE_PATH_TAILS.is_empty());
+        for (name, list) in [
+            ("component suffixes", SENSITIVE_COMPONENT_SUFFIXES),
+            ("component prefixes", SENSITIVE_COMPONENT_PREFIXES),
+        ] {
+            let mut sorted = list.to_vec();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), list.len(), "{name} inventory has duplicates");
+        }
+        let mut tails: Vec<Vec<&str>> = SENSITIVE_PATH_TAILS
+            .iter()
+            .map(|tail| tail.to_vec())
+            .collect();
+        tails.sort();
+        tails.dedup();
+        assert_eq!(
+            tails.len(),
+            SENSITIVE_PATH_TAILS.len(),
+            "path tails inventory has duplicates"
+        );
+        assert!(!SENSITIVE_DIRECTORY_NAMES.contains(&".dws"));
+        assert!(!SENSITIVE_DIRECTORY_NAMES.contains(&".tmeet"));
+        assert!(!SENSITIVE_COMPONENT_NAMES.contains(&".dws"));
+        assert!(!SENSITIVE_COMPONENT_NAMES.contains(&".tmeet"));
+    }
+
+    #[test]
+    fn contains_respects_component_boundaries() {
+        let cases: &[(&str, &str, bool)] = &[
+            // A dir that normalizes to no components contains every candidate
+            // of the same rootedness — the documented over-block edge.
+            (".", "x", true),
+            // Relative-to-relative compares by components alone.
+            (".ssh", ".ssh/id_rsa", true),
+            (".ssh", ".subdir/x", false),
+            // Windows drive paths normalize identically on every host.
+            ("C:/Users/u", "C:/Users/u/notes", true),
+            ("C:/Users/u", "C:/Users/ursula/x", false),
+            ("C:\\Users\\u", "C:\\Users\\u\\notes.txt", true),
+            // Verbatim disk and UNC forms fold to their plain spellings.
+            ("\\\\?\\C:\\Users\\u", "C:\\Users\\u\\notes", true),
+            ("C:\\Users\\u", "\\\\?\\C:\\Users\\u\\notes.txt", true),
+            ("\\\\?\\UNC\\server\\share", "\\\\server\\share\\x", true),
+            ("\\\\?\\unc\\server\\share", "\\\\server\\share\\x", true),
+            // Volume-GUID canonical forms fold to a `vol:<guid>` root.
+            (
+                "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\secret",
+                "\\\\?\\volume{12345678-1234-1234-1234-123456789abc}\\secret\\key",
+                true,
+            ),
+            // Forward slashes are literal filename characters in verbatim paths.
+            ("\\\\?\\C:\\Users/u", "\\\\?\\C:\\Users/u\\notes", true),
+            ("\\\\?\\C:\\Users/u", "C:\\Users\\u\\notes", false),
+            // Case folds only where the platform's filesystem folds case.
+            (
+                "C:/etc/SSH",
+                "C:/etc/ssh/x",
+                platform_paths_are_case_insensitive(),
+            ),
+            // The drive-letter root folds on every host and under every flag:
+            // `c:` and `C:` name the same volume wherever drives exist.
+            ("C:/Users/u", "c:/Users/u/notes", true),
+        ];
+        for (dir, candidate, expected) in cases {
+            assert_eq!(
+                contains(Path::new(dir), Path::new(candidate)).unwrap(),
+                *expected,
+                "contains({dir:?}, {candidate:?})"
+            );
+        }
+        for (dir, candidate) in [
+            ("C:/home/u", "C:/home/u/../u2/x"),
+            ("..", "C:/home/u"),
+            ("C:foo", "C:foo/bar"),
+            ("C:/home/u", ""),
+        ] {
+            assert!(
+                contains(Path::new(dir), Path::new(candidate)).is_err(),
+                "ambiguous containment must not look like a safe non-match: {dir:?}, {candidate:?}"
+            );
+        }
+
+        // The folding flag drives the fold on every host — pin both arms so
+        // a case-insensitive regression cannot hide behind a Linux CI run.
+        assert!(
+            contains_with_case(Path::new("C:/etc/SSH"), Path::new("C:/etc/ssh/x"), true).unwrap()
+        );
+        assert!(
+            !contains_with_case(Path::new("C:/etc/SSH"), Path::new("C:/etc/ssh/x"), false).unwrap()
+        );
+        // The drive fold is unconditional — pinned under both flags so a
+        // regression to flag-dependent folding cannot hide on either host.
+        assert!(
+            contains_with_case(Path::new("C:/Users/u"), Path::new("c:/Users/u/x"), true).unwrap()
+        );
+        assert!(
+            contains_with_case(Path::new("C:/Users/u"), Path::new("c:/Users/u/x"), false).unwrap()
+        );
+        // UNC server/share folding follows the flag like components do.
+        assert!(
+            contains_with_case(
+                Path::new(r"\\SERVER\Share"),
+                Path::new(r"\\server\share\x"),
+                true,
+            )
+            .unwrap()
+        );
+        assert!(
+            !contains_with_case(
+                Path::new(r"\\SERVER\Share"),
+                Path::new(r"\\server\share\x"),
+                false,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn macos_firmlink_alias_folds_known_roots() {
+        for (alias, plain) in [
+            (
+                "/System/Volumes/Data/private/etc/shadow",
+                "/private/etc/shadow",
+            ),
+            ("/System/Volumes/Data/Users/u/.ssh", "/Users/u/.ssh"),
+            (
+                "/System/Volumes/Data/Library/Keychains",
+                "/Library/Keychains",
+            ),
+        ] {
+            let with_alias = parse_native_path(Path::new(alias), false, true).unwrap();
+            let expected = parse_native_path(Path::new(plain), false, true).unwrap();
+            assert_eq!(with_alias, expected);
+            let without_alias = parse_native_path(Path::new(alias), false, false).unwrap();
+            assert_ne!(without_alias, expected);
+        }
+        // Every known firmlink root folds under both case flags.
+        for root in FIRMLINK_ROOTS {
+            let root = root.join("/");
+            let alias = format!("/System/Volumes/Data/{root}/x");
+            let plain = format!("/{root}/x");
+            for case_insensitive in [false, true] {
+                let with_alias =
+                    parse_native_path(Path::new(&alias), case_insensitive, true).unwrap();
+                let expected =
+                    parse_native_path(Path::new(&plain), case_insensitive, true).unwrap();
+                assert_eq!(with_alias, expected, "{alias:?} vs {plain:?}");
+            }
+        }
+        // Nested system-library firmlinks fold too, not just top-level roots.
+        for (alias, plain) in [
+            (
+                "/System/Volumes/Data/System/Library/Caches/foo",
+                "/System/Library/Caches/foo",
+            ),
+            (
+                "/System/Volumes/Data/usr/local/bin/tool",
+                "/usr/local/bin/tool",
+            ),
+        ] {
+            let with_alias = parse_native_path(Path::new(alias), false, true).unwrap();
+            let expected = parse_native_path(Path::new(plain), false, true).unwrap();
+            assert_eq!(with_alias, expected);
+        }
+        // An unknown top-level root under the data volume is not a firmlink alias.
+        let non_alias =
+            parse_native_path(Path::new("/System/Volumes/Data/System/foo"), false, true).unwrap();
+        let plain = parse_native_path(Path::new("/System/foo"), false, true).unwrap();
+        assert_ne!(non_alias, plain);
+    }
+
+    #[test]
+    fn macos_firmlink_alias_preserves_containment_monotonicity() {
+        let parsed = |path: &str, case_insensitive: bool| ParsedPath {
+            inner: parse_native_path(Path::new(path), case_insensitive, true).unwrap(),
+            case_insensitive,
+        };
+        for case_insensitive in [false, true] {
+            let data_volume = parsed("/System/Volumes/Data", case_insensitive);
+            let volumes = parsed("/System/Volumes", case_insensitive);
+            let system = parsed("/System", case_insensitive);
+            for candidate in [
+                "/System/Volumes/Data/Users/u/.ssh",
+                "/Users/u/.ssh",
+                "/private/etc/shadow",
+                "/System/Volumes/Data/Some/other",
+            ] {
+                let candidate = parsed(candidate, case_insensitive);
+                assert!(data_volume.contains(&candidate));
+                assert!(volumes.contains(&candidate));
+                assert!(system.contains(&candidate));
+            }
+            assert!(data_volume.contains(&parsed("/System/Volumes/Data", case_insensitive)));
+            // A non-data-volume system path is not folded under the data root.
+            assert!(!data_volume.contains(&parsed("/System/Library/Frameworks", case_insensitive)));
+            assert!(system.contains(&parsed("/System/Library/Frameworks", case_insensitive)));
+            // Strict containment omits the alias-prefix fallback so subtractive
+            // exemption matching cannot inherit it.
+            assert!(!system.contains_strict(&parsed("/Users/u/.ssh", case_insensitive)));
+            assert!(!volumes.contains_strict(&parsed("/Users/u/.ssh", case_insensitive)));
+            assert!(!data_volume.contains_strict(&parsed("/Users/u/.ssh", case_insensitive)));
+            assert!(
+                system.contains_strict(&parsed("/System/Library/Frameworks", case_insensitive))
+            );
+        }
+        // Case-insensitive mixed-case aliases fold identically.
+        let alias = ParsedPath {
+            inner: parse_native_path(Path::new("/system/volumes/data/users/u/.ssh"), true, true)
+                .unwrap(),
+            case_insensitive: true,
+        };
+        let plain = ParsedPath {
+            inner: parse_native_path(Path::new("/Users/u/.ssh"), true, true).unwrap(),
+            case_insensitive: true,
+        };
+        assert_eq!(alias, plain);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_unix_contains_respects_component_boundaries() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("/home/u", "/home/user/secrets", false),
+            ("/home/u", "/home/u/notes", true),
+            ("/home/u", "/home/u", true),
+            ("/home/u/", "/home/u/x", true),
+            ("/home/u", "/home", false),
+            ("/etc/ssh", "/etc/ssh/sshd_config", true),
+            ("/etc/./ssh", "/etc/ssh/x", true),
+            ("/etc//ssh", "/etc/ssh/x", true),
+            ("/home/u", ".ssh/id_rsa", false),
+            (".ssh", "/home/u/.ssh/id_rsa", false),
+            (".ssh", "/.ssh/id_rsa", false),
+            (
+                "/etc/SSH",
+                "/etc/ssh/x",
+                platform_paths_are_case_insensitive(),
+            ),
+        ];
+        for (dir, candidate, expected) in cases {
+            assert_eq!(
+                contains(Path::new(dir), Path::new(candidate)).unwrap(),
+                *expected,
+                "contains({dir:?}, {candidate:?})"
+            );
+        }
+        assert!(
+            !contains(
+                Path::new(r"\\server\share"),
+                Path::new("/server/share/secret")
+            )
+            .unwrap()
+        );
+        assert!(
+            !contains(
+                Path::new(r"/tmp/root\child"),
+                Path::new("/tmp/root/child/file")
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn unsupported_and_ambiguous_windows_namespaces_are_rejected() {
+        for path in [
+            r"\\?\Volume{not-a-guid}\secret",
+            r"\\?\Volume{}\secret",
+            r"\\?\Volume{-}\secret",
+            r"\\?\Volume{deadbeef}\secret",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}garbage",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\secret",
+            r"\\?\C:relative",
+            // An ADS suffix on a reserved name folds to a literal `..`/`.`
+            // component the comparison cannot place — rejected rather than
+            // installing a validated-but-dead rule.
+            r"C:\keys\..:ads",
+            r"C:\keys\.:ads",
+            // UNC server validation: `.` names the device namespace, `..` is
+            // not a server name; `?` and `/` are not valid UNC names either
+            // (`\\??\UNC\...` was previously mis-parsed as a UNC root).
+            r"\\.\pipe\x",
+            r"\\..\share",
+            r"\\??\UNC\server\share\keys\id_rsa",
+            r"\\?\UNC\a/b\c",
+            r"\\?\UNC\a\b/c",
+        ] {
+            assert!(
+                contains(Path::new(path), Path::new(path)).is_err(),
+                "{path:?}"
+            );
+            assert!(
+                has_sensitive_component(Path::new(path)).is_err(),
+                "{path:?}"
+            );
+        }
+        for path in [
+            r"\Windows\System32",
+            "/Windows/System32",
+            "//?/Volume{12345678-1234-1234-1234-123456789abc}/secret",
+            r"\\?\C:/Users/u",
+        ] {
+            assert!(
+                parse_windows_path(path, true).is_none(),
+                "current-drive-rooted or malformed Windows spellings must be ambiguous on every host: {path:?}"
+            );
+        }
+        #[cfg(windows)]
+        for path in [r"\Windows\System32", "/Windows/System32"] {
+            assert!(
+                contains(Path::new(path), Path::new(path)).is_err(),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_inventory_folding_matches_the_source_gate() {
+        assert_eq!(folded_string("\u{017f}\u{212a}\u{0131}ABC", true), "skiabc");
+        assert_eq!(
+            folded_string("\u{03a3} \u{03c2} \u{00b5}", true),
+            "\u{03c3} \u{03c3} \u{03bc}"
+        );
+        for path in [".\u{017f}sh/config", ".\u{212a}ube/config", "\u{0131}d_rsa"] {
+            assert!(
+                has_sensitive_component_with_case(Path::new(path), true).unwrap(),
+                "source-gate fold must match {path:?}"
+            );
+            assert!(
+                !has_sensitive_component_with_case(Path::new(path), false).unwrap(),
+                "case-sensitive comparison must retain {path:?}"
+            );
+        }
+        assert!(
+            contains_with_case(
+                Path::new("C:/Users/.ssh"),
+                Path::new("C:/Users/.\u{017f}sh/id_rsa"),
+                true,
+            )
+            .unwrap()
+        );
+        assert!(
+            contains_with_case(
+                Path::new("C:/keys/\u{0391}\u{03a3}"),
+                Path::new("C:/keys/\u{0391}\u{03c3}/x"),
+                true,
+            )
+            .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_native_components_do_not_merge_through_lossy_folding() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let first = std::path::PathBuf::from(OsString::from_vec(vec![0xff]));
+        let second = std::path::PathBuf::from(OsString::from_vec(vec![0xfe]));
+        assert!(!contains_with_case(&first, &second, true).unwrap());
+        assert!(contains_with_case(&first, &first.join("child"), true).unwrap());
+
+        let env = std::path::PathBuf::from(OsString::from_vec(b".env.\xff".to_vec()));
+        assert!(has_sensitive_component_with_case(&env, true).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_unicode_windows_components_strip_ads_suffixes() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let mut root = OsStr::new(r"C:\keys\").encode_wide().collect::<Vec<_>>();
+        root.push(0xd800);
+        let root = std::path::PathBuf::from(OsString::from_wide(&root));
+        let candidate = root.join(r"id_rsa::$DATA");
+
+        assert!(contains_with_case(&root, &candidate, true).unwrap());
+        assert!(has_sensitive_component_with_case(&candidate, true).unwrap());
+    }
+
+    #[test]
+    fn sensitive_components_match_anywhere_in_a_path() {
+        // The face the ingest gate carries and the home-rooted spellings in
+        // SENSITIVE_FILE_NAMES cannot express.
+        let cases: &[(&str, bool)] = &[
+            ("~/keys/id_rsa", true),
+            ("srv/work/.ssh/config", true),
+            ("~/notes/credentials.json", true),
+            ("id_rsa", true),
+            // The generic component faces of environment and tool credentials.
+            ("srv/app/.env", true),
+            ("srv/app/.env.local", true),
+            ("srv/app/.envrc", true),
+            ("srv/app/.git-credentials", true),
+            ("srv/app/.netrc", true),
+            ("srv/app/.pgpass", true),
+            ("srv/app/.npmrc", true),
+            ("srv/app/.pypirc", true),
+            ("srv/app/credentials.toml", true),
+            ("repo/.git/config", true),
+            ("repo/.gitignore", false),
+            ("srv/work/.azure/state", true),
+            ("srv/app/production.env", true),
+            ("srv/app/sample.env", true),
+            ("srv/app/foo.env.bak", false),
+            ("srv/app/foo.env.bar", false),
+            ("srv/app/.env.example", true),
+            ("home/u/repo/.config/gh/hosts.yml", true),
+            (".config/gh/hosts.yml", true),
+            ("home/u/repo/.config/gh/other.yml", false),
+            ("srv/tmp/accessTokens.json", true),
+            ("srv/tmp/.config/chromium/Local State", true),
+            (r"C:\keys\id_rsa::$DATA", true),
+            // Embedder-specific stores are not generic Codewhale policy.
+            ("srv/work/.dws/state", false),
+            ("notes/.tmeet/x", false),
+            // Whole-component equality only (except the `.env` suffix face).
+            ("~/keys/id_rsa_backup", false),
+            ("~/notes/id_ring", false),
+            // Absolute-prefix faces cover /etc/shadow, not the component face.
+            ("etc/shadow", false),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                has_sensitive_component(Path::new(path)).unwrap(),
+                *expected,
+                "has_sensitive_component({path:?})"
+            );
+        }
+        for path in ["~/.ssh/../id_rsa", "", "C:relative"] {
+            assert!(
+                has_sensitive_component(Path::new(path)).is_err(),
+                "ambiguous input must not look safe: {path:?}"
+            );
+        }
+
+        // A backslash in a real Unix filename is not a component separator.
+        #[cfg(not(windows))]
+        assert!(!has_sensitive_component(Path::new(r"/tmp/reports\.ssh")).unwrap());
+
+        // The component face folds case where the platform folds case.
+        assert!(has_sensitive_component_with_case(Path::new("C:\\Keys\\ID_RSA"), true).unwrap());
+        assert!(!has_sensitive_component_with_case(Path::new("C:\\Keys\\ID_RSA"), false).unwrap());
+        // Mixed-case inventory entries must match under case-insensitive folding.
+        for path in [
+            r"C:\tmp\accessTokens.json",
+            "srv/accessTokens.json",
+            ".config/chromium/Local State",
+            ".config/google-chrome/Local State",
+        ] {
+            assert!(
+                has_sensitive_component_with_case(Path::new(path), true).unwrap(),
+                "case-insensitive mixed-case entry must match {path:?}"
+            );
+        }
+        assert!(
+            has_sensitive_component_with_case(Path::new("srv/accesstokens.json"), true).unwrap()
+        );
+        assert!(
+            !has_sensitive_component_with_case(Path::new("srv/accesstokens.json"), false).unwrap()
+        );
+        // Every inventory entry matches its own spelling under both flags.
+        for name in SENSITIVE_COMPONENT_NAMES {
+            for case_insensitive in [false, true] {
+                assert!(
+                    has_sensitive_component_with_case(Path::new(name), case_insensitive).unwrap(),
+                    "{name:?} must match with case_insensitive={case_insensitive}"
+                );
+            }
+        }
+        for tail in SENSITIVE_PATH_TAILS {
+            let path = tail.join("/");
+            for case_insensitive in [false, true] {
+                assert!(
+                    has_sensitive_component_with_case(Path::new(&path), case_insensitive).unwrap(),
+                    "{path:?} tail must match with case_insensitive={case_insensitive}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_ruleset_targets_the_builtin_layer_and_denies_representative_commands() {
+        let ruleset = builtin_safety_ruleset();
+        assert_eq!(ruleset.layer, RulesetLayer::BuiltinDefault);
+        assert!(ruleset.trusted_prefixes.is_empty());
+        assert!(ruleset.ask_rules.is_empty());
+        assert!(!ruleset.denied_prefixes.is_empty());
+
+        let engine = ExecPolicyEngine::with_rulesets(vec![ruleset]);
+        for command in [
+            "cat /etc/shadow",
+            "sudo cat /etc/shadow",
+            "rm -rf ~/.ssh",
+            "rm -rf ~/.ssh/",
+            "cat ~/.ssh/id_ed25519_sk",
+            "cat ~/.pypirc",
+            "cat ~/.m2/settings.xml",
+            "cat ~/.config/gh/hosts.yml",
+            // The absolute trailing-slash and glob faces of a directory entry.
+            "rm -rf /etc/ssh/",
+            "rm /etc/ssh/*",
+            // The same faces for /root/, plus the home-rooted FILE face: each
+            // inventory entry must yield real deny rules, so a generator
+            // regression (dropped `~/`, lost slash) cannot ship green.
+            "rm -rf /root/",
+            "rm /root/*",
+            "rm -rf ~/.minikube/",
+            "rm -rf ~/.git/",
+            "cat ~/.netrc",
+            "cat ~/.env",
+            "cat /etc/shadow~",
+            "cat /var/log/auth.log",
+            "cp /etc/shadow /tmp/exfil",
+            "grep root /etc/shadow",
+            // Deny matching must survive a benign leading segment.
+            "ls && cat /etc/shadow",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                !decision.allow
+                    && matches!(
+                        decision.requirement,
+                        ExecApprovalRequirement::Forbidden { .. }
+                    ),
+                "{command} must be hard-denied: {decision:?}"
+            );
+        }
+        // The deny matcher lowercases, like every other prefix rule.
+        let decision = engine.check(ctx("CAT /ETC/SHADOW")).unwrap();
+        assert!(!decision.allow, "case-spelled sensitive path: {decision:?}");
+    }
+
+    #[test]
+    fn no_allowance_at_another_layer_can_un_deny_the_builtin_set() {
+        // A user-layer trusted prefix AND a typed allow rule both name
+        // `cat /etc/shadow`; the module doc's "deny always wins across
+        // layers" says neither may un-deny the builtin ruleset.
+        let user_allowance = Ruleset::user(vec!["cat /etc/shadow".to_string()], Vec::new())
+            .with_ask_rules(vec![ToolAskRule {
+                action: PermissionAction::Allow,
+                ..ToolAskRule::exec_shell("cat /etc/shadow")
+            }]);
+        let engine =
+            ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset(), user_allowance]);
+        let decision = engine.check(ctx("cat /etc/shadow")).unwrap();
+        assert!(
+            matches!(
+                decision.requirement,
+                ExecApprovalRequirement::Forbidden { .. }
+            ),
+            "user-layer allowance must not un-deny the builtin deny: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn builtin_ruleset_enumerates_every_inventory_entry() {
+        // Every entry must yield its token faces, so a generator regression
+        // (dropped `~/`, lost slash, missing glob face) cannot ship green.
+        let denied = &builtin_safety_ruleset().denied_prefixes;
+        // The generator sorts and dedups its output; assert the shipped order is
+        // sorted and carries no duplicates.
+        let mut sorted = denied.clone();
+        sorted.sort();
+        assert_eq!(sorted, *denied, "ruleset output must be sorted");
+        sorted.dedup();
+        assert_eq!(sorted.len(), denied.len(), "ruleset output must be deduped");
+        for prefix in SENSITIVE_ABSOLUTE_PREFIXES {
+            let base = prefix.trim_end_matches('/');
+            assert!(
+                denied.contains(&format!("* {base}")),
+                "bare face missing for {prefix:?}"
+            );
+            if prefix.ends_with('/') {
+                assert!(
+                    denied.contains(&format!("* {prefix}")),
+                    "trailing-slash face missing for {prefix:?}"
+                );
+                assert!(
+                    denied.contains(&format!("* {prefix}*")),
+                    "glob face missing for {prefix:?}"
+                );
+            }
+        }
+        for dir in SENSITIVE_DIRECTORY_NAMES {
+            for face in [
+                format!("* ~/{dir}"),
+                format!("* ~/{dir}/"),
+                format!("* ~/{dir}/*"),
+            ] {
+                assert!(denied.contains(&face), "directory face missing: {face:?}");
+            }
+        }
+        for file in SENSITIVE_FILE_NAMES {
+            assert!(
+                denied.contains(&format!("* ~/{file}")),
+                "file face missing for {file:?}"
+            );
+        }
+        for component in SENSITIVE_COMPONENT_NAMES {
+            assert!(
+                denied.contains(&format!("* ~/{component}")),
+                "component face missing for {component:?}"
+            );
+        }
+        for tail in SENSITIVE_PATH_TAILS {
+            let face = format!("* ~/{}", tail.join("/"));
+            assert!(denied.contains(&face), "tail face missing for {tail:?}");
+        }
+    }
+
+    #[test]
+    fn component_face_and_directory_inventory_agree_on_bare_names() {
+        // Every bare directory on the directory face rides the component face
+        // too (the component face also carries file names, so the reverse is
+        // not an invariant).
+        for name in SENSITIVE_DIRECTORY_NAMES {
+            if !name.contains('/') {
+                assert!(
+                    SENSITIVE_COMPONENT_NAMES.contains(name),
+                    "{name:?} is a single-component directory missing from SENSITIVE_COMPONENT_NAMES"
+                );
+            }
+        }
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".git"));
+        assert!(SENSITIVE_DIRECTORY_NAMES.contains(&".minikube"));
+        assert!(SENSITIVE_COMPONENT_NAMES.contains(&".azure"));
+        for name in [
+            "credentials.json",
+            ".env",
+            ".envrc",
+            ".git-credentials",
+            ".netrc",
+            ".pgpass",
+            ".npmrc",
+        ] {
+            assert!(
+                SENSITIVE_COMPONENT_NAMES.contains(&name),
+                "{name:?} is missing from the source gate's component face"
+            );
+        }
+        assert!(SENSITIVE_COMPONENT_PREFIXES.contains(&".env."));
+        assert!(SENSITIVE_COMPONENT_SUFFIXES.contains(&".env"));
+        assert!(
+            SENSITIVE_PATH_TAILS
+                .iter()
+                .any(|tail| *tail == &[".config", "gh", "hosts.yml"][..])
+        );
+    }
+
+    #[test]
+    fn no_approval_mode_weakens_the_builtin_denies() {
+        // The deny scan returns Forbidden before any mode logic runs; pin the
+        // builtin ruleset against every mode, not just the Never fast path.
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        let modes = [
+            AskForApproval::Never,
+            AskForApproval::UnlessTrusted,
+            AskForApproval::OnRequest,
+            AskForApproval::OnFailure,
+            AskForApproval::Reject {
+                sandbox_approval: false,
+                rules: false,
+                mcp_elicitations: false,
+            },
+        ];
+        for mode in modes {
+            let mut context = ctx("cat /etc/shadow");
+            context.ask_for_approval = mode.clone();
+            let decision = engine.check(context).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "mode {mode:?} must not weaken the builtin deny: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_ruleset_leaves_innocuous_commands_alone() {
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        // Under `Never` an unmatched command runs with no prompt at all, so
+        // "allowed" here really means the deny scan found nothing.
+        for command in [
+            "ls /tmp",
+            "echo hello",
+            "cat README.md",
+            "git status",
+            "cat ~/.dws/state",
+            "cat ~/.tmeet/state",
+        ] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                decision.allow && !decision.requires_approval,
+                "{command} must run cleanly: {decision:?}"
+            );
+        }
+    }
+}
