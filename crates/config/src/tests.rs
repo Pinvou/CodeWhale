@@ -2605,6 +2605,57 @@ fn kimi_code_loose_route_recognition_covers_both_membership_hosts() {
 }
 
 #[test]
+fn bare_moonshot_official_hosts_share_credentials_and_model_normalization() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for base in [
+        "https://api.moonshot.ai",
+        "https://api.moonshot.ai/",
+        "https://api.moonshot.cn",
+        "HTTPS://API.MOONSHOT.AI",
+    ] {
+        assert!(
+            crate::provider_base_url_is_official(ProviderKind::Moonshot, base),
+            "bare host must be official: {base}"
+        );
+        assert!(
+            !crate::provider_preserves_custom_base_url_model(ProviderKind::Moonshot, base),
+            "bare host must share the provider model namespace: {base}"
+        );
+    }
+    for custom in [
+        "https://api.moonshot.ai/v1/preview",
+        "http://api.moonshot.ai",
+        "https://api.moonshot.ai:8443",
+        "https://api.moonshot.ai.example/v1",
+    ] {
+        assert!(
+            !crate::provider_base_url_is_official(ProviderKind::Moonshot, custom),
+            "non-official route must stay custom: {custom}"
+        );
+    }
+    assert_eq!(
+        crate::normalize_model_for_provider(ProviderKind::Moonshot, "kimi"),
+        crate::DEFAULT_MOONSHOT_MODEL
+    );
+    // Safely: ENV_LOCK serializes env mutation in tests.
+    unsafe { env::set_var("MOONSHOT_API_KEY", "ambient-moonshot-key") };
+    let mut config = ConfigToml::default();
+    config.providers.moonshot.base_url = Some("https://api.moonshot.ai".to_string());
+    let resolved = config.resolve_runtime_options_with_secrets(
+        &CliRuntimeOverrides::default(),
+        &Secrets::new(Arc::new(RecordingSecretsStore::with_value(
+            "saved-moonshot-key",
+        ))),
+    );
+    assert_eq!(
+        resolved.api_key.as_deref(),
+        Some("saved-moonshot-key"),
+        "the bare official host must keep the provider credential scope"
+    );
+}
+
+#[test]
 fn moonshot_provider_config_values_round_trip() -> Result<()> {
     let mut config = ConfigToml::default();
 

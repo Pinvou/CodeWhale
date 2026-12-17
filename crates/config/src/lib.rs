@@ -4952,7 +4952,13 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
         ProviderKind::Moonshot => {
             matches!(
                 normalized.as_str(),
-                DEFAULT_MOONSHOT_BASE_URL | MOONSHOT_CN_BASE_URL
+                DEFAULT_MOONSHOT_BASE_URL
+                    | MOONSHOT_CN_BASE_URL
+                    // Bare official Moonshot authorities are the same
+                    // first-party route: the client appends `/v1` before
+                    // dialing, matching `is_exact_moonshot_platform_route`.
+                    | "https://api.moonshot.ai"
+                    | "https://api.moonshot.cn"
             ) || moonshot_base_url_uses_kimi_code(base_url)
         }
         ProviderKind::Zai => matches!(
