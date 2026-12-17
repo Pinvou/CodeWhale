@@ -79,10 +79,11 @@ preview support pending real-device QA. See the support table in
 [docs/INSTALL.md](https://github.com/Hmbown/CodeWhale/blob/main/docs/INSTALL.md).
 
 HarmonyOS PC (`openharmony`) is treated as `linux`, so it gets the Linux
-binaries matching your CPU architecture (x64 or arm64). Linux riscv64 prebuilts
-are temporarily paused while the locked `rquickjs-sys` dependency lacks
-`riscv64gc-unknown-linux-gnu` bindings. Other platform/architecture combinations
-(FreeBSD, Linux riscv64, …) aren't shipped as prebuilts. Unsupported platforms,
+binaries matching your CPU architecture (x64 or arm64). Linux riscv64 prebuilt
+binaries are not published yet — the release pipeline builds no riscv64 target,
+but source builds work with the `rquickjs-sys` 0.15 `riscv64gc-unknown-linux-gnu`
+bindings. Other platform/architecture combinations (FreeBSD, Linux riscv64, …)
+aren't shipped as prebuilts. Unsupported platforms,
 checksum failures, and glibc compatibility problems still fail with a clear
 error pointing you at the full
 [docs/INSTALL.md](https://github.com/Hmbown/CodeWhale/blob/main/docs/INSTALL.md)
