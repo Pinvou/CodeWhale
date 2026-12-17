@@ -2025,6 +2025,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         assert!(

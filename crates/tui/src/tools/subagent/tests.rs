@@ -29067,6 +29067,7 @@ fn strict_mode_fails_the_agent_tool_closed() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }];
     let original_schema = tools[0].input_schema.clone();
     let original_description = tools[0].description.clone();

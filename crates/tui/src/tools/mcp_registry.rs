@@ -1176,6 +1176,7 @@ mod tests {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
         assert!(
             crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools),
