@@ -4712,6 +4712,16 @@ fn branch_required_would_be_pruned(branch: &Value) -> bool {
 /// Returns a short description note when root composition constraints with
 /// meaningful `required` groups are dropped.
 pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
+    // Fresh CR (depth parity round 3): the global gate must run BEFORE the
+    // structural-guard fallback below — that fallback calls
+    // strip_root_composition_shallow, whose merge recursively clones branch
+    // schemas, so a depth bomb parked in a composition branch reached the
+    // clone ahead of every bound. Refusing here ships the value verbatim;
+    // a shape that is structurally deep but globally bounded still takes
+    // the fallback lane beneath.
+    if !value_within_global_depth_limit(schema) {
+        return None;
+    }
     if !schema_within_structural_depth_limit(schema) {
         let note = schema
             .as_object()
@@ -4906,6 +4916,12 @@ fn anthropic_specific_composition_notes(
 }
 
 pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
+    // Fresh CR (depth parity round 3): same order fix as the Responses
+    // entry — the global gate precedes the structural-guard fallback whose
+    // shallow strip still clones branch schemas recursively.
+    if !value_within_global_depth_limit(schema) {
+        return None;
+    }
     if !schema_within_structural_depth_limit(schema) {
         let specific_notes = anthropic_specific_composition_notes(schema);
         let notes: Vec<String> = ["oneOf", "anyOf", "allOf"]
@@ -9418,6 +9434,29 @@ fn bounded_window_admits_multiple(
         }
     }
     if !candidate.is_finite() {
+        return None;
+    }
+    // Fresh CR (narrow-window tolerance): the tolerance is scaled to the
+    // edge magnitude with a 1.0 floor, so a window far below 1.0 (the pair
+    // 1e-18 against tolerance ~2.2e-16) is SMALLER than the slack itself —
+    // the relaxed lower-edge hop above does not advance (0 is not below a
+    // NEGATIVE lower-minus-tolerance) and strands the candidate outside
+    // the authored window (0 against [1e-18, 1e-18]). One hop forward
+    // settles the stranded case WITHOUT the slack: if even the NEXT
+    // multiple is past the upper edge, no witness exists (Some(false));
+    // if a later multiple could still land inside, the relaxed read was
+    // inconclusive and the bounded window fails closed (None). Exact
+    // edges, no slack — the same direction as the exclusive-edge refusal.
+    if candidate < lower {
+        let probe = (first + 1.0) * step;
+        let probe_inside_lower = if lower_exclusive {
+            probe > lower
+        } else {
+            probe >= lower
+        };
+        if !(probe.is_finite() && probe_inside_lower && probe <= upper) {
+            return Some(false);
+        }
         return None;
     }
     if candidate > upper + tolerance {
@@ -49597,6 +49636,109 @@ mod strict_fixwave_bound_lanes {
     // Keep-side for the OLD structural guard: a `not:` carrying the bomb is
     // counted by the position-aware walk (its depth is schema structure),
     // so that refusal predates the new gate and stays pinned separately.
+    // ------------------------------------------------------------------
+    // P2 (depth parity round 3, structural-fallback lane): a REAL schema
+    // structure deeper than the structural limit, parked in a composition
+    // branch — the guard refuses it, and the fallback's shallow strip used
+    // to clone the whole branch recursively BEFORE the global gate ran.
+    // With the gate hoisted to the entry, the wrapper refuses first and
+    // the authored shape ships verbatim.
+    // ------------------------------------------------------------------
+    #[test]
+    fn responses_wrapper_refuses_deep_schema_branches_before_the_fallback_clone() {
+        let mut deep_schema = json!({"type": "string"});
+        // Deep enough that the GLOBAL ceiling (1024) trips, not just the
+        // structural guard (64): each wrap adds ~3 structural levels, so
+        // this nests ~3100 levels — past the global gate, into the lane
+        // where the fallback's recursive clone was the last unbounded edge.
+        for _ in 0..(SERIALIZED_LEN_MAX_DEPTH + 40) {
+            deep_schema = json!({
+                "type": "object",
+                "properties": {"inner": deep_schema},
+                "required": ["inner"]
+            });
+        }
+        let schema = json!({
+            "anyOf": [
+                {"type": "object",
+                 "properties": {"p": deep_schema},
+                 "required": ["p"]},
+                {"type": "object",
+                 "properties": {"q": {"type": "string"}},
+                 "required": ["q"]}
+            ]
+        });
+        assert!(
+            !schema_within_structural_depth_limit(&schema),
+            "the fixture must be structurally over-deep (the fallback lane)"
+        );
+        let mut via_responses = schema.clone();
+        let note = sanitize_for_responses(&mut via_responses);
+        assert_eq!(
+            note, None,
+            "the global gate must refuse before the fallback"
+        );
+        assert_eq!(
+            via_responses, schema,
+            "the fallback's merge/clone must be unreachable for the refused shape"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (narrow-window tolerance): a window far below the 1.0 tolerance
+    // floor is SMALLER than the slack — `minimum: 1e-18, maximum: 1e-18,
+    // multipleOf: 0.5` is unsatisfiable (1e-18 is not a multiple of 0.5),
+    // yet the relaxed edge checks admitted the out-of-window witness 0.
+    // The witness must now lie inside the ORIGINAL window; an
+    // undecidable bounded window fails closed. A satisfiable window at a
+    // normal magnitude stays strict.
+    // ------------------------------------------------------------------
+    #[test]
+    fn unsatisfiable_sub_tolerance_window_fails_closed() {
+        let unsatisfiable = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1e-18,
+                "maximum": 1e-18,
+                "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        });
+        let mut tools = vec![bound_lane_tool(unsatisfiable)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "the unsatisfiable sub-tolerance window must fail the tool closed"
+        );
+        assert_eq!(
+            tools[0].strict,
+            Some(false),
+            "the fail-closed directive ships strict: Some(false) — relaxed, never a strict lie"
+        );
+
+        // Valid control at a normal magnitude: witnesses on the lattice
+        // inside the window keep the tool strict.
+        let satisfiable = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1.0,
+                "maximum": 1.5,
+                "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        });
+        let mut tools = vec![bound_lane_tool(satisfiable)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(all_strict, "the satisfiable control must stay strict");
+        assert_eq!(
+            tools[0].strict,
+            Some(true),
+            "the satisfiable control ships an explicit strict flag"
+        );
+    }
+
     #[test]
     fn not_scenes_still_refuse_via_the_structural_guard() {
         let schema = json!({
