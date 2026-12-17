@@ -39728,147 +39728,153 @@ fn forkguard_engine_tool_context_propagates_inference_unrelated() {
     );
 }
 
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn turn_surface_strict_tool_mode_follows_the_official_route_gate() {
+#[test]
+fn turn_surface_strict_tool_mode_follows_the_official_route_gate() {
     // The turn surface must receive the strict flag only through the
     // official-route gate. Dropping that gate would re-expose the pre-gate
     // behavior where any provider with `strict_tool_mode` on received the
     // DeepSeek reshaping and `tool_choice:"required"` on every route.
-    let _env_lock = lock_test_env();
-    let tmp = tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).expect("create isolated home");
-    let _home = EnvVarGuard::set("HOME", &home);
-    let _userprofile = EnvVarGuard::set("USERPROFILE", &home);
-    let _codewhale_home = EnvVarGuard::set("CODEWHALE_HOME", home.join(".codewhale"));
-    let workspace = tmp.path().join("workspace");
-    fs::create_dir_all(&workspace).expect("create workspace");
+    // The engine flow is wrapped in `with_artifact_home` (spillover guard
+    // acquired before any env read) instead of holding the process-wide env
+    // barrier: holding the env mutex across this engine flow inverts the
+    // spillover->env lock order the rest of the suite uses and deadlocks the
+    // parallel test run (sampled ABBA: env->spillover vs spillover->env).
+    // The explicit `Config` fixture needs no HOME discovery; the storage
+    // roots come from the `with_test_home` hooks.
+    with_artifact_home(|home| {
+        let home = home.to_path_buf();
+        let workspace = home.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let strict_api_config = Config {
+                api_key: Some("strict-gate-fixture".to_string()),
+                default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
+                strict_tool_mode: Some(true),
+                ..Config::default()
+            };
+            let (mut engine, _engine_handle) = Engine::new(
+                EngineConfig {
+                    workspace,
+                    allow_shell: true,
+                    strict_tool_mode: true,
+                    ..EngineConfig::default()
+                },
+                &strict_api_config,
+            );
+            engine.config.features.disable(Feature::Mcp);
+            let client = engine.deepseek_client.clone();
+            let locale_tag = engine.config.locale_tag.clone();
+            let role_models = engine.subagent_role_models();
+            let authority = crate::core::authority::TurnAuthority::from_effective_fields(
+                AppMode::Agent,
+                true,
+                false,
+                false,
+                crate::tui::approval::ApprovalMode::Suggest,
+            );
+            let route_with = |provider: ApiProvider, api_config: Config| TurnRouteContext {
+                provider,
+                model: DEFAULT_TEXT_MODEL.to_string(),
+                capabilities: codewhale_config::route::RouteCapabilities::default(),
+                limits: None,
+                client: client.clone(),
+                api_config: Box::new(api_config),
+                locale_tag: locale_tag.clone(),
+                role_models: role_models.clone(),
+                auto_model: false,
+                reasoning_effort: None,
+                reasoning_effort_auto: false,
+            };
 
-    let strict_api_config = Config {
-        api_key: Some("strict-gate-fixture".to_string()),
-        default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
-        strict_tool_mode: Some(true),
-        ..Config::default()
-    };
-    let (mut engine, _engine_handle) = Engine::new(
-        EngineConfig {
-            workspace,
-            allow_shell: true,
-            strict_tool_mode: true,
-            ..EngineConfig::default()
-        },
-        &strict_api_config,
-    );
-    engine.config.features.disable(Feature::Mcp);
-    let client = engine.deepseek_client.clone();
-    let locale_tag = engine.config.locale_tag.clone();
-    let role_models = engine.subagent_role_models();
-    let authority = crate::core::authority::TurnAuthority::from_effective_fields(
-        AppMode::Agent,
-        true,
-        false,
-        false,
-        crate::tui::approval::ApprovalMode::Suggest,
-    );
-    let route_with = |provider: ApiProvider, api_config: Config| TurnRouteContext {
-        provider,
-        model: DEFAULT_TEXT_MODEL.to_string(),
-        capabilities: codewhale_config::route::RouteCapabilities::default(),
-        limits: None,
-        client: client.clone(),
-        api_config: Box::new(api_config),
-        locale_tag: locale_tag.clone(),
-        role_models: role_models.clone(),
-        auto_model: false,
-        reasoning_effort: None,
-        reasoning_effort_auto: false,
-    };
+            // Family provider on the official endpoint: in scope.
+            let build = engine
+                .build_turn_tool_registry_and_catalog(
+                    &authority,
+                    &[],
+                    None,
+                    SubAgentWiring::Inert,
+                    McpAccess::PassiveSnapshot,
+                    route_with(ApiProvider::Deepseek, strict_api_config.clone()),
+                    "",
+                )
+                .await;
+            assert!(
+                build.surface.strict_tool_mode,
+                "the official family route is in scope"
+            );
 
-    // Family provider on the official endpoint: in scope.
-    let build = engine
-        .build_turn_tool_registry_and_catalog(
-            &authority,
-            &[],
-            None,
-            SubAgentWiring::Inert,
-            McpAccess::PassiveSnapshot,
-            route_with(ApiProvider::Deepseek, strict_api_config.clone()),
-            "",
-        )
-        .await;
-    assert!(
-        build.surface.strict_tool_mode,
-        "the official family route is in scope"
-    );
+            // The same family provider on a custom endpoint: the split-2 route
+            // gate is SUPERSEDED (main's raw-flag contract — the CI-tested
+            // runtime-api pin ships strict shaping + `tool_choice:"required"` on
+            // a non-DeepSeek fixture route), so the flag applies here too.
+            let custom = Config {
+                api_key: Some("strict-gate-fixture".to_string()),
+                default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
+                strict_tool_mode: Some(true),
+                providers: Some(crate::config::ProvidersConfig {
+                    deepseek: crate::config::ProviderConfig {
+                        base_url: Some("https://llm.example.com/v1".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Config::default()
+            };
+            let build = engine
+                .build_turn_tool_registry_and_catalog(
+                    &authority,
+                    &[],
+                    None,
+                    SubAgentWiring::Inert,
+                    McpAccess::PassiveSnapshot,
+                    route_with(ApiProvider::Deepseek, custom),
+                    "",
+                )
+                .await;
+            assert!(
+                build.surface.strict_tool_mode,
+                "the raw flag applies on a custom endpoint too — the route gate is superseded"
+            );
 
-    // The same family provider on a custom endpoint: the split-2 route
-    // gate is SUPERSEDED (main's raw-flag contract — the CI-tested
-    // runtime-api pin ships strict shaping + `tool_choice:"required"` on
-    // a non-DeepSeek fixture route), so the flag applies here too.
-    let custom = Config {
-        api_key: Some("strict-gate-fixture".to_string()),
-        default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
-        strict_tool_mode: Some(true),
-        providers: Some(crate::config::ProvidersConfig {
-            deepseek: crate::config::ProviderConfig {
-                base_url: Some("https://llm.example.com/v1".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        ..Config::default()
-    };
-    let build = engine
-        .build_turn_tool_registry_and_catalog(
-            &authority,
-            &[],
-            None,
-            SubAgentWiring::Inert,
-            McpAccess::PassiveSnapshot,
-            route_with(ApiProvider::Deepseek, custom),
-            "",
-        )
-        .await;
-    assert!(
-        build.surface.strict_tool_mode,
-        "the raw flag applies on a custom endpoint too — the route gate is superseded"
-    );
-
-    // An official DeepSeek URL under a non-family provider: out of scope.
-    let openai_on_official = Config {
-        api_key: Some("strict-gate-fixture".to_string()),
-        default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
-        strict_tool_mode: Some(true),
-        providers: Some(crate::config::ProvidersConfig {
-            openai: crate::config::ProviderConfig {
-                base_url: Some("https://api.deepseek.com/beta".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        ..Config::default()
-    };
-    let build = engine
-        .build_turn_tool_registry_and_catalog(
-            &authority,
-            &[],
-            None,
-            SubAgentWiring::Inert,
-            McpAccess::PassiveSnapshot,
-            route_with(ApiProvider::Openai, openai_on_official),
-            "",
-        )
-        .await;
-    assert!(
-        build.surface.strict_tool_mode,
-        "the raw flag applies regardless of provider family — the route gate is superseded"
-    );
+            // An official DeepSeek URL under a non-family provider: out of scope.
+            let openai_on_official = Config {
+                api_key: Some("strict-gate-fixture".to_string()),
+                default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
+                strict_tool_mode: Some(true),
+                providers: Some(crate::config::ProvidersConfig {
+                    openai: crate::config::ProviderConfig {
+                        base_url: Some("https://api.deepseek.com/beta".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Config::default()
+            };
+            let build = engine
+                .build_turn_tool_registry_and_catalog(
+                    &authority,
+                    &[],
+                    None,
+                    SubAgentWiring::Inert,
+                    McpAccess::PassiveSnapshot,
+                    route_with(ApiProvider::Openai, openai_on_official),
+                    "",
+                )
+                .await;
+            assert!(
+                build.surface.strict_tool_mode,
+                "the raw flag applies regardless of provider family — the route gate is superseded"
+            );
+        });
+    });
 }
 
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn strict_mode_full_catalog_census_pins_every_removal() {
+#[test]
+fn strict_mode_full_catalog_census_pins_every_removal() {
     // The strict pipeline removes every optional property from every tool
     // on an in-scope route — a capability loss the catalog pays on every
     // request. This census feeds the REAL turn-surface catalog through the
@@ -39891,313 +39897,321 @@ async fn strict_mode_full_catalog_census_pins_every_removal() {
     // schema-optional parameters on every call) are pinned by the per-tool
     // census tests beside their definitions (`update_goal`, `send_later`,
     // `agents/message`, `agents/followup`, `agent`, `Web`), not here.
-    let _env_lock = lock_test_env();
-    let tmp = tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    fs::create_dir_all(&home).expect("create isolated home");
-    let _home = EnvVarGuard::set("HOME", &home);
-    let _userprofile = EnvVarGuard::set("USERPROFILE", &home);
-    let _codewhale_home = EnvVarGuard::set("CODEWHALE_HOME", home.join(".codewhale"));
-    let workspace = tmp.path().join("workspace");
-    fs::create_dir_all(&workspace).expect("create workspace");
+    // The engine flow is wrapped in `with_artifact_home` (spillover guard
+    // acquired before any env read) instead of holding the process-wide env
+    // barrier: holding the env mutex across this engine flow inverts the
+    // spillover->env lock order the rest of the suite uses and deadlocks the
+    // parallel test run (sampled ABBA: env->spillover vs spillover->env).
+    // The explicit `Config` fixture needs no HOME discovery; the storage
+    // roots come from the `with_test_home` hooks.
+    with_artifact_home(|home| {
+        let home = home.to_path_buf();
+        let workspace = home.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let api_config = Config {
+                api_key: Some("strict-census-fixture".to_string()),
+                default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
+                strict_tool_mode: Some(true),
+                // The strict pipeline holds to the canonical beta endpoint
+                // (rounds 43-48: `strict_tool_mode_for_route` gates the DeepSeek
+                // family to DEEPSEEK_CANONICAL_BETA_URLS), so the census route
+                // must name the documented beta spelling or the surface funnel
+                // keeps every tool unstrict and the surface contract below dies.
+                providers: Some(crate::config::ProvidersConfig {
+                    deepseek: crate::config::ProviderConfig {
+                        base_url: Some("https://api.deepseek.com/beta".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Config::default()
+            };
+            let (mut engine, _engine_handle) = Engine::new(
+                EngineConfig {
+                    workspace,
+                    allow_shell: true,
+                    strict_tool_mode: true,
+                    // `remember` registers only when the engine's memory feature
+                    // is on; the census pins its context note, so the fixture
+                    // must opt in.
+                    memory_enabled: true,
+                    ..EngineConfig::default()
+                },
+                &api_config,
+            );
+            engine.config.features.disable(Feature::Mcp);
+            let client = engine.deepseek_client.clone();
+            let locale_tag = engine.config.locale_tag.clone();
+            let role_models = engine.subagent_role_models();
+            let authority = crate::core::authority::TurnAuthority::from_effective_fields(
+                AppMode::Agent,
+                true,
+                false,
+                false,
+                crate::tui::approval::ApprovalMode::Suggest,
+            );
+            let route = TurnRouteContext {
+                provider: ApiProvider::Deepseek,
+                model: DEFAULT_TEXT_MODEL.to_string(),
+                capabilities: codewhale_config::route::RouteCapabilities::default(),
+                limits: None,
+                client,
+                api_config: Box::new(api_config),
+                locale_tag,
+                role_models,
+                auto_model: false,
+                reasoning_effort: None,
+                reasoning_effort_auto: false,
+            };
+            let build = engine
+                .build_turn_tool_registry_and_catalog(
+                    &authority,
+                    &[],
+                    None,
+                    SubAgentWiring::Inert,
+                    McpAccess::PassiveSnapshot,
+                    route,
+                    "",
+                )
+                .await;
+            assert!(
+                build.surface.strict_tool_mode,
+                "the census runs on an in-scope official route"
+            );
 
-    let api_config = Config {
-        api_key: Some("strict-census-fixture".to_string()),
-        default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
-        strict_tool_mode: Some(true),
-        // The strict pipeline holds to the canonical beta endpoint
-        // (rounds 43-48: `strict_tool_mode_for_route` gates the DeepSeek
-        // family to DEEPSEEK_CANONICAL_BETA_URLS), so the census route
-        // must name the documented beta spelling or the surface funnel
-        // keeps every tool unstrict and the surface contract below dies.
-        providers: Some(crate::config::ProvidersConfig {
-            deepseek: crate::config::ProviderConfig {
-                base_url: Some("https://api.deepseek.com/beta".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        ..Config::default()
-    };
-    let (mut engine, _engine_handle) = Engine::new(
-        EngineConfig {
-            workspace,
-            allow_shell: true,
-            strict_tool_mode: true,
-            // `remember` registers only when the engine's memory feature
-            // is on; the census pins its context note, so the fixture
-            // must opt in.
-            memory_enabled: true,
-            ..EngineConfig::default()
-        },
-        &api_config,
-    );
-    engine.config.features.disable(Feature::Mcp);
-    let client = engine.deepseek_client.clone();
-    let locale_tag = engine.config.locale_tag.clone();
-    let role_models = engine.subagent_role_models();
-    let authority = crate::core::authority::TurnAuthority::from_effective_fields(
-        AppMode::Agent,
-        true,
-        false,
-        false,
-        crate::tui::approval::ApprovalMode::Suggest,
-    );
-    let route = TurnRouteContext {
-        provider: ApiProvider::Deepseek,
-        model: DEFAULT_TEXT_MODEL.to_string(),
-        capabilities: codewhale_config::route::RouteCapabilities::default(),
-        limits: None,
-        client,
-        api_config: Box::new(api_config),
-        locale_tag,
-        role_models,
-        auto_model: false,
-        reasoning_effort: None,
-        reasoning_effort_auto: false,
-    };
-    let build = engine
-        .build_turn_tool_registry_and_catalog(
-            &authority,
-            &[],
-            None,
-            SubAgentWiring::Inert,
-            McpAccess::PassiveSnapshot,
-            route,
-            "",
-        )
-        .await;
-    assert!(
-        build.surface.strict_tool_mode,
-        "the census runs on an in-scope official route"
-    );
-
-    let original: Vec<crate::models::Tool> = build.surface.catalog.clone();
-    assert!(
-        original.len() >= 10,
-        "the census needs the real catalog, got {} tools",
-        original.len()
-    );
-    let mut processed = original.clone();
-    // This assert is a direction tripwire, not a invariant of the contract:
-    // it holds because `update_goal`/`send_later`/`agent`/`Web` are on the
-    // catalog and fail closed by name (`update_goal` and `remember` hold it
-    // — goal_state always registers and this fixture opts into the memory
-    // feature). The `agents/message`/`agents/followup`
-    // list entries are defensive: those tools are model-hidden and never
-    // reach `to_api_tools`, so their names match nothing here; their
-    // contracts are pinned in subagent/coord.rs and the set pin in
-    // schema_sanitize.rs. If the catalog ever becomes fully
-    // strict-representable (or those tools leave the surface), this line
-    // inverts — update it deliberately rather than loosening it.
-    assert!(
-        !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut processed),
-        "the built-in catalog contains tools the strict pipeline fails closed \
+            let original: Vec<crate::models::Tool> = build.surface.catalog.clone();
+            assert!(
+                original.len() >= 10,
+                "the census needs the real catalog, got {} tools",
+                original.len()
+            );
+            let mut processed = original.clone();
+            // This assert is a direction tripwire, not a invariant of the contract:
+            // it holds because `update_goal`/`send_later`/`agent`/`Web` are on the
+            // catalog and fail closed by name (`update_goal` and `remember` hold it
+            // — goal_state always registers and this fixture opts into the memory
+            // feature). The `agents/message`/`agents/followup`
+            // list entries are defensive: those tools are model-hidden and never
+            // reach `to_api_tools`, so their names match nothing here; their
+            // contracts are pinned in subagent/coord.rs and the set pin in
+            // schema_sanitize.rs. If the catalog ever becomes fully
+            // strict-representable (or those tools leave the surface), this line
+            // inverts — update it deliberately rather than loosening it.
+            assert!(
+                !crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut processed),
+                "the built-in catalog contains tools the strict pipeline fails closed \
          by name (the census ran on the full surface)"
-    );
-    // Wholesale gate failure must not pass by making every check below
-    // vacuous: at minimum the context-note tools (git, lsp, bash — plus
-    // pandoc where the binary exists) ship strict.
-    let strict_count = processed
-        .iter()
-        .filter(|tool| tool.strict == Some(true))
-        .count();
-    assert!(
-        strict_count >= 5,
-        "only {strict_count} tools shipped strict — the gate is failing the \
+            );
+            // Wholesale gate failure must not pass by making every check below
+            // vacuous: at minimum the context-note tools (git, lsp, bash — plus
+            // pandoc where the binary exists) ship strict.
+            let strict_count = processed
+                .iter()
+                .filter(|tool| tool.strict == Some(true))
+                .count();
+            assert!(
+                strict_count >= 5,
+                "only {strict_count} tools shipped strict — the gate is failing the \
          catalog closed wholesale"
-    );
+            );
 
-    // The pipeline must reach the wire through the surface itself, not
-    // only through this census's manual application: `surface.active` is
-    // the exact initial `tools` field, built by the same
-    // `active_tools_for_request` funnel the per-step rebuild uses. At
-    // least one active tool carries the strict flag straight off the
-    // surface — deleting the funnel block there keeps everything below
-    // green (it applies the pipeline manually) while the wire silently
-    // loses every reshaped schema, so this assert is the pin that makes
-    // that regression red.
-    let surface_active = build
-        .surface
-        .active
-        .as_ref()
-        .expect("the initial tools field is present on a tool-bearing surface");
-    assert!(
-        !surface_active.is_empty(),
-        "the initial surface carries the active tools"
-    );
-    // Parent contract (main's funnel, rebase-adjudicated): mixed sets ship.
-    // Shapable tools carry `strict: Some(true)` straight off the surface
-    // and name-gated refusals carry the directive's explicit
-    // `Some(false)` with authored schemas — the child's all-or-nothing
-    // pristine-restore reading is superseded. The load-bearing intent
-    // (the funnel actually applied the pipeline to the surface; deleting
-    // it keeps everything below green while the wire silently loses every
-    // reshaped schema) is kept by asserting the strict stamps ARE present.
-    assert!(
-        surface_active.iter().any(|tool| tool.strict == Some(true)),
-        "the funnel must apply the strict pipeline on the surface itself — \
+            // The pipeline must reach the wire through the surface itself, not
+            // only through this census's manual application: `surface.active` is
+            // the exact initial `tools` field, built by the same
+            // `active_tools_for_request` funnel the per-step rebuild uses. At
+            // least one active tool carries the strict flag straight off the
+            // surface — deleting the funnel block there keeps everything below
+            // green (it applies the pipeline manually) while the wire silently
+            // loses every reshaped schema, so this assert is the pin that makes
+            // that regression red.
+            let surface_active = build
+                .surface
+                .active
+                .as_ref()
+                .expect("the initial tools field is present on a tool-bearing surface");
+            assert!(
+                !surface_active.is_empty(),
+                "the initial surface carries the active tools"
+            );
+            // Parent contract (main's funnel, rebase-adjudicated): mixed sets ship.
+            // Shapable tools carry `strict: Some(true)` straight off the surface
+            // and name-gated refusals carry the directive's explicit
+            // `Some(false)` with authored schemas — the child's all-or-nothing
+            // pristine-restore reading is superseded. The load-bearing intent
+            // (the funnel actually applied the pipeline to the surface; deleting
+            // it keeps everything below green while the wire silently loses every
+            // reshaped schema) is kept by asserting the strict stamps ARE present.
+            assert!(
+                surface_active.iter().any(|tool| tool.strict == Some(true)),
+                "the funnel must apply the strict pipeline on the surface itself — \
          at least one shapable tool ships strict straight off the initial \
          tools field"
-    );
-    assert!(
-        surface_active.iter().all(|tool| tool.strict.is_some()),
-        "every surface tool carries an explicit marking: Some(true) shapable, \
+            );
+            assert!(
+                surface_active.iter().all(|tool| tool.strict.is_some()),
+                "every surface tool carries an explicit marking: Some(true) shapable, \
          Some(false) directive-relaxed — no silent strict: None remains"
-    );
-    // Parent contract (mixed sets ship): directive-relaxed refusals
-    // (`Some(false)`) keep their authored schema and description verbatim;
-    // strict-shipped tools carry the reshaped schema and the removal
-    // note. The child's pristine-restore-for-everyone reading is
-    // superseded by main's funnel.
-    let authored = |name: &str| {
-        build
-            .surface
-            .catalog
-            .iter()
-            .find(|tool| tool.name == name)
-            .expect("every active tool comes from the catalog")
-    };
-    for shipped in surface_active {
-        let authored = authored(&shipped.name);
-        if shipped.strict == Some(false) {
-            assert_eq!(
-                shipped.input_schema, authored.input_schema,
-                "{}: the directive-relaxed refusal ships the authored schema",
-                shipped.name
             );
-            assert_eq!(
-                shipped.description, authored.description,
-                "{}: the directive-relaxed refusal ships the authored description",
-                shipped.name
-            );
-        } else {
-            assert_eq!(
-                shipped.strict,
-                Some(true),
-                "{}: a surface tool is either strict-shaped or directive-relaxed",
-                shipped.name
-            );
-            assert!(
-                shipped.description.contains("Strict mode:")
-                    || !strict_census_removed_any_property(
-                        &authored.input_schema,
-                        &shipped.input_schema
-                    ),
-                "{}: a shaped tool that lost parameters carries the removal note",
-                shipped.name
-            );
-        }
-    }
+            // Parent contract (mixed sets ship): directive-relaxed refusals
+            // (`Some(false)`) keep their authored schema and description verbatim;
+            // strict-shipped tools carry the reshaped schema and the removal
+            // note. The child's pristine-restore-for-everyone reading is
+            // superseded by main's funnel.
+            let authored = |name: &str| {
+                build
+                    .surface
+                    .catalog
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .expect("every active tool comes from the catalog")
+            };
+            for shipped in surface_active {
+                let authored = authored(&shipped.name);
+                if shipped.strict == Some(false) {
+                    assert_eq!(
+                        shipped.input_schema, authored.input_schema,
+                        "{}: the directive-relaxed refusal ships the authored schema",
+                        shipped.name
+                    );
+                    assert_eq!(
+                        shipped.description, authored.description,
+                        "{}: the directive-relaxed refusal ships the authored description",
+                        shipped.name
+                    );
+                } else {
+                    assert_eq!(
+                        shipped.strict,
+                        Some(true),
+                        "{}: a surface tool is either strict-shaped or directive-relaxed",
+                        shipped.name
+                    );
+                    assert!(
+                        shipped.description.contains("Strict mode:")
+                            || !strict_census_removed_any_property(
+                                &authored.input_schema,
+                                &shipped.input_schema
+                            ),
+                        "{}: a shaped tool that lost parameters carries the removal note",
+                        shipped.name
+                    );
+                }
+            }
 
-    for (before, after) in original.iter().zip(&processed) {
-        assert_eq!(
-            before.name, after.name,
-            "the census pairs original and processed entries by position"
-        );
-        if after.strict != Some(true) {
-            // Failed closed (unusable-by-name or unrepresentable): the
-            // schema must ship untouched.
-            assert_eq!(
-                before.input_schema, after.input_schema,
-                "{} failed closed and must keep its authored schema",
-                after.name
-            );
-            continue;
-        }
-        // Every strict-shipped tool that lost a parameter — at the root or
-        // nested — must carry the removal note.
-        if strict_census_removed_any_property(&before.input_schema, &after.input_schema) {
-            assert!(
-                after.description.contains("Strict mode:"),
-                "{} lost parameters without the removal note",
-                after.name
-            );
-        }
-        // No strict tool may ship an empty property set: the gate fails
-        // such roots closed, so an empty map here means the gate lost an
-        // arm.
-        if let Some(shipped_properties) = after
-            .input_schema
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-        {
-            assert!(
-                !shipped_properties.is_empty(),
-                "{} shipped strict with no parameters left — the gate lost \
+            for (before, after) in original.iter().zip(&processed) {
+                assert_eq!(
+                    before.name, after.name,
+                    "the census pairs original and processed entries by position"
+                );
+                if after.strict != Some(true) {
+                    // Failed closed (unusable-by-name or unrepresentable): the
+                    // schema must ship untouched.
+                    assert_eq!(
+                        before.input_schema, after.input_schema,
+                        "{} failed closed and must keep its authored schema",
+                        after.name
+                    );
+                    continue;
+                }
+                // Every strict-shipped tool that lost a parameter — at the root or
+                // nested — must carry the removal note.
+                if strict_census_removed_any_property(&before.input_schema, &after.input_schema) {
+                    assert!(
+                        after.description.contains("Strict mode:"),
+                        "{} lost parameters without the removal note",
+                        after.name
+                    );
+                }
+                // No strict tool may ship an empty property set: the gate fails
+                // such roots closed, so an empty map here means the gate lost an
+                // arm.
+                if let Some(shipped_properties) = after
+                    .input_schema
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    assert!(
+                        !shipped_properties.is_empty(),
+                        "{} shipped strict with no parameters left — the gate lost \
                  the empty-root arm",
-                after.name
-            );
-        }
-    }
+                        after.name
+                    );
+                }
+            }
 
-    // The context notes are pinned from the production constant itself:
-    // each entry must name a model-visible catalog tool that ships strict
-    // and renders its sentence verbatim. A key the wire never sees (like
-    // the hidden capital-B `Bash`) or a rename on either side turns this
-    // red instead of silently dropping the sentence.
-    //
-    // The key set itself is the census manifest: iterating the constant
-    // alone could not catch a DELETED entry (it would simply stop being
-    // iterated), so the names are pinned exactly — a deletion, an
-    // addition, or a rename fails here, while the sentence text still
-    // lives only in the constant.
-    assert_eq!(
-        crate::tools::schema_sanitize::STRICT_REMOVAL_CONTEXT_NOTES
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<Vec<_>>(),
-        [
-            "Git",
-            "lsp",
-            "pandoc_convert",
-            "bash",
-            "Run",
-            "task_shell_wait",
-            "read_media",
-            "todo_write",
-            "start_registry_mcp_server"
-        ],
-        "STRICT_REMOVAL_CONTEXT_NOTES drifted from the census manifest — \
+            // The context notes are pinned from the production constant itself:
+            // each entry must name a model-visible catalog tool that ships strict
+            // and renders its sentence verbatim. A key the wire never sees (like
+            // the hidden capital-B `Bash`) or a rename on either side turns this
+            // red instead of silently dropping the sentence.
+            //
+            // The key set itself is the census manifest: iterating the constant
+            // alone could not catch a DELETED entry (it would simply stop being
+            // iterated), so the names are pinned exactly — a deletion, an
+            // addition, or a rename fails here, while the sentence text still
+            // lives only in the constant.
+            assert_eq!(
+                crate::tools::schema_sanitize::STRICT_REMOVAL_CONTEXT_NOTES
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>(),
+                [
+                    "Git",
+                    "lsp",
+                    "pandoc_convert",
+                    "bash",
+                    "Run",
+                    "task_shell_wait",
+                    "read_media",
+                    "todo_write",
+                    "start_registry_mcp_server"
+                ],
+                "STRICT_REMOVAL_CONTEXT_NOTES drifted from the census manifest — \
          add the tool here AND a context-note entry in the constant, with \
          the runtime contract cited at the schema"
-    );
-    for (name, note) in crate::tools::schema_sanitize::STRICT_REMOVAL_CONTEXT_NOTES {
-        let after = match processed.iter().find(|tool| &tool.name == name) {
-            Some(tool) => tool,
-            None if *name == "pandoc_convert"
-                && crate::dependencies::resolve_pandoc().is_none() =>
-            {
-                // Registered only when the binary exists on this host;
-                // the sentence is pinned on hosts that have it.
-                continue;
-            }
-            None if *name == "start_registry_mcp_server" => {
-                // Registered only when the engine carries an MCP pool (the
-                // launcher starts cached stdio candidates through it); this
-                // pool-less fixture has none, so the sentence is pinned by
-                // the tool's own real-schema test beside its definition.
-                continue;
-            }
-            None => panic!(
-                "STRICT_REMOVAL_CONTEXT_NOTES keys {name}, but the \
+            );
+            for (name, note) in crate::tools::schema_sanitize::STRICT_REMOVAL_CONTEXT_NOTES {
+                let after = match processed.iter().find(|tool| &tool.name == name) {
+                    Some(tool) => tool,
+                    None if *name == "pandoc_convert"
+                        && crate::dependencies::resolve_pandoc().is_none() =>
+                    {
+                        // Registered only when the binary exists on this host;
+                        // the sentence is pinned on hosts that have it.
+                        continue;
+                    }
+                    None if *name == "start_registry_mcp_server" => {
+                        // Registered only when the engine carries an MCP pool (the
+                        // launcher starts cached stdio candidates through it); this
+                        // pool-less fixture has none, so the sentence is pinned by
+                        // the tool's own real-schema test beside its definition.
+                        continue;
+                    }
+                    None => panic!(
+                        "STRICT_REMOVAL_CONTEXT_NOTES keys {name}, but the \
                  model-visible catalog has no such tool — the constant is \
                  keyed to a name the wire never sees"
-            ),
-        };
-        assert_eq!(
-            after.strict,
-            Some(true),
-            "{name} carries a context note, so it must ship strict on its \
+                    ),
+                };
+                assert_eq!(
+                    after.strict,
+                    Some(true),
+                    "{name} carries a context note, so it must ship strict on its \
              real schema"
-        );
-        assert!(
-            after.description.contains(note),
-            "{name} lost runtime-required parameters — its context note must \
+                );
+                assert!(
+                    after.description.contains(note),
+                    "{name} lost runtime-required parameters — its context note must \
              render verbatim; got: {}",
-            after.description
-        );
-    }
+                    after.description
+                );
+            }
+        });
+    });
 }
 
 /// Whether the strict pipeline removed a property anywhere in the schema:

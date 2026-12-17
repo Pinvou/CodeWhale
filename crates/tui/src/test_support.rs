@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) use crate::shell_dispatcher::test_env_lock::{
     EnvScopeMembership, EnvScopeTicket, TestEnvLock, current_env_scope_generation,
     current_thread_holds_test_env_lock, env_scope_ticket, join_env_scope, lock_test_env,
-    with_test_env_lock,
+    with_test_env_lock, with_test_env_lock_if_uncontended,
 };
 
 /// Process-wide state root for unit tests that do not intentionally provide an

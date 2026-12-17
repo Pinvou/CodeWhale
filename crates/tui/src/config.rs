@@ -8698,9 +8698,15 @@ fn codewhale_env_var(
             })
             .ok_or(std::env::VarError::NotPresent)
     };
+    // `if_uncontended` on purpose: this reader runs on threads that already
+    // hold module-level fixture guards (spillover/artifact roots), so a
+    // blocking barrier acquisition here can invert against the env barrier
+    // held by a concurrent flow-running test and deadlock the parallel test
+    // run (sampled ABBA). A stale read mid-mutation is tolerable — this only
+    // resolves a variable name, it never gates a disk write.
     #[cfg(test)]
     {
-        crate::test_support::with_test_env_lock(read)
+        crate::test_support::with_test_env_lock_if_uncontended(read)
     }
     #[cfg(not(test))]
     {
