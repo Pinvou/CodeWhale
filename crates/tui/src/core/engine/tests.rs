@@ -8064,47 +8064,51 @@ fn test_tool_surface(
     )
 }
 
-#[tokio::test]
-async fn forkguard_live_native_tool_restores_its_deferred_activation() {
-    use crate::tools::spec::{ToolCapability, ToolContext, ToolSpec};
-    use std::sync::atomic::{AtomicU8, Ordering};
+struct LiveNativeTool(Arc<std::sync::atomic::AtomicU8>);
 
-    struct LiveTool(Arc<AtomicU8>);
+#[async_trait::async_trait]
+impl crate::tools::spec::ToolSpec for LiveNativeTool {
+    fn name(&self) -> &str {
+        "deferred_native_fixture"
+    }
 
-    #[async_trait::async_trait]
-    impl ToolSpec for LiveTool {
-        fn name(&self) -> &str {
-            "deferred_native_fixture"
-        }
+    fn description(&self) -> &str {
+        "Read a host fixture"
+    }
 
-        fn description(&self) -> &str {
-            "Read a host fixture"
-        }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
 
-        fn input_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
+    fn capabilities(&self) -> Vec<crate::tools::spec::ToolCapability> {
+        vec![crate::tools::spec::ToolCapability::ReadOnly]
+    }
 
-        fn capabilities(&self) -> Vec<ToolCapability> {
-            vec![ToolCapability::ReadOnly]
-        }
-
-        fn runtime_availability(&self) -> Option<bool> {
-            match self.0.load(Ordering::Relaxed) {
-                0 => None,
-                1 => Some(false),
-                _ => Some(true),
-            }
-        }
-
-        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolResult, ToolError> {
-            Ok(ToolResult::success("fixture"))
+    fn runtime_availability(&self) -> Option<bool> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
         }
     }
 
+    async fn execute(
+        &self,
+        _: Value,
+        _: &crate::tools::spec::ToolContext,
+    ) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::success("fixture"))
+    }
+}
+
+#[tokio::test]
+async fn forkguard_live_native_tool_restores_its_deferred_activation() {
+    use crate::tools::spec::{ToolContext, ToolSpec};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
     let (engine, _) = Engine::new(EngineConfig::default(), &Config::default());
     let state = Arc::new(AtomicU8::new(2));
-    let tool = Arc::new(LiveTool(Arc::clone(&state)));
+    let tool = Arc::new(LiveNativeTool(Arc::clone(&state)));
     let name = tool.name().to_owned();
     let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(PathBuf::from(".")));
     registry.register(tool);
@@ -8149,6 +8153,69 @@ async fn forkguard_live_native_tool_restores_its_deferred_activation() {
         assert_eq!(catalog.iter().any(|tool| tool.name == name), visible);
         assert_eq!(active.contains(&name), visible);
     }
+}
+
+#[tokio::test]
+async fn forkguard_live_native_tool_availability_reaches_each_turn_request() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tools::spec::{ToolContext, ToolSpec};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let workspace = tempdir().expect("workspace");
+    fs::write(workspace.path().join("fixture.txt"), "fixture").unwrap();
+    let state = Arc::new(AtomicU8::new(2));
+    let tool = Arc::new(LiveNativeTool(Arc::clone(&state)));
+    let name = tool.name().to_owned();
+    let mock = Arc::new(MockLlmClient::new(vec![]));
+    mock.push_factory({
+        let state = Arc::clone(&state);
+        let name = name.clone();
+        move |_| {
+            state.store(1, Ordering::Relaxed);
+            canned::tool_call_turn("stale-native", &name, "{}")
+        }
+    });
+    mock.push_factory(move |_| {
+        state.store(2, Ordering::Relaxed);
+        canned::tool_call_turn("read-fixture", "read", r#"{"path":"fixture.txt"}"#)
+    });
+    mock.push_turn(canned::simple_text_turn("Done."));
+
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        mock.clone(),
+    );
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(workspace.path()));
+    registry.register(tool);
+    registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+    let tools = Some(registry.to_api_tools());
+    let surface = test_tool_surface(&engine, registry, tools, AppMode::Agent);
+    let (status, error) = engine
+        .run_turn(&mut TurnContext::new(4), surface, None, None)
+        .await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+
+    let visibility: Vec<_> = mock
+        .captured_requests()
+        .iter()
+        .map(|request| {
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.name == name))
+        })
+        .collect();
+    assert_eq!(visibility, [true, false, true]);
+
+    let mut events = handle.rx_event.write().await;
+    let stale_call = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::ToolCallComplete { id, result, .. } if id == "stale-native" => Some(result),
+            _ => None,
+        })
+        .expect("the stale advertised call receives a typed result");
+    assert!(matches!(stale_call, Err(ToolError::NotAvailable { .. })));
 }
 
 #[tokio::test]

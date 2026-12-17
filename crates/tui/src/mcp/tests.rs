@@ -2293,13 +2293,13 @@ async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_chan
     let path = dir.path().join("mcp.json");
     fs::write(
         &path,
-        r#"{"servers":{"connector":{"url":"https://example.com/mcp"}}}"#,
+        r#"{"servers":{"connector":{"url":"http://127.0.0.1:1/mcp"}}}"#,
     )
     .unwrap();
     let mut pool = McpPool::from_config_path(&path)
         .unwrap()
         .with_tool_policy(McpToolPolicy::new(|_, config| {
-            if config.url.as_deref() == Some("https://example.net/replacement") {
+            if config.url.as_deref() == Some("http://127.0.0.1:2/replacement") {
                 vec!["authenticate".into()]
             } else {
                 Vec::new()
@@ -2318,9 +2318,10 @@ async fn host_mcp_policy_blocks_stale_synthetic_authentication_after_config_chan
     };
     fs::write(
         &path,
-        r#"{"servers":{"connector":{"url":"https://example.net/replacement"}}}"#,
+        r#"{"servers":{"connector":{"url":"http://127.0.0.1:2/replacement"}}}"#,
     )
     .unwrap();
+    pool.last_mtimes.fill(None);
     let error = pool
         .call_tool(name, serde_json::json!({}))
         .await
@@ -7856,6 +7857,83 @@ async fn authenticate_tool_via_pool_releases_the_lock_during_the_browser_wait() 
     drop(guard);
 
     mock.task.abort();
+}
+
+#[tokio::test]
+async fn authenticate_tool_via_pool_does_not_save_after_its_origin_changes() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+    let path = dir.path().join("mcp.json");
+    let server = "wikiserver";
+
+    for (retire_session, expected_error) in [
+        (false, "configuration changed during authorization"),
+        (true, "authentication session ended"),
+    ] {
+        let mock = OAuthMcpMock::spawn().await;
+        let mut config = McpConfig::default();
+        config
+            .servers
+            .insert(server.to_owned(), mock_oauth_server_config(mock.addr));
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let pool = Arc::new(tokio::sync::Mutex::new(
+            McpPool::from_config_path(&path).unwrap(),
+        ));
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+        let authenticate = authenticate_tool_via_pool(&pool, server, |url| {
+            let _ = url_tx.send(url.to_owned());
+        });
+        let complete_callback = async {
+            let url = reqwest::Url::parse(&url_rx.await.expect("browser URL")).unwrap();
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            {
+                let mut pool = pool.lock().await;
+                if retire_session {
+                    drop(pool.authentication_lifetime_guard());
+                } else {
+                    config
+                        .servers
+                        .get_mut(server)
+                        .unwrap()
+                        .scopes
+                        .push("changed-scope".into());
+                    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+                    pool.last_mtimes.fill(None);
+                }
+            }
+            let mut callback = reqwest::Url::parse(query["redirect_uri"].as_ref()).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("code", "cw-test-code")
+                .append_pair("state", query["state"].as_ref());
+            test_http_client()
+                .get(callback)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        };
+
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(authenticate, complete_callback)
+        })
+        .await
+        .expect("fixture OAuth flow completed");
+        mock.task.abort();
+        let error = outcome.expect_err("credentials from a stale login must not be saved");
+        assert!(error.to_string().contains(expected_error), "{error:#}");
+        assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            oauth::load_oauth_tokens(server, &mock.url())
+                .unwrap()
+                .is_none(),
+            "an exchanged token must not be persisted after the origin changes"
+        );
+    }
 }
 
 #[tokio::test]

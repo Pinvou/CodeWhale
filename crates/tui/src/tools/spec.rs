@@ -1544,9 +1544,10 @@ pub trait ToolSpec: Send + Sync {
 
     /// Opt in to live availability for a registered native tool. The engine
     /// re-reads this policy before each model request and before execution.
-    /// Return `Some` on every check after opting in. Keep the check synchronous
-    /// and free of side effects. Session authority, approval, and input
-    /// validation still apply independently.
+    /// Return `Some` on every check after opting in. Read precomputed state so
+    /// the check returns promptly without blocking, panicking, or causing side
+    /// effects. Session authority, approval, and input validation still apply
+    /// independently.
     fn runtime_availability(&self) -> Option<bool> {
         None
     }

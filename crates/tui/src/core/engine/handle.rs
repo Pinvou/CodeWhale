@@ -670,6 +670,9 @@ impl EngineHandle {
     }
 
     /// Read the current MCP catalog when the engine pool can answer immediately.
+    ///
+    /// This diagnostic reads local configuration metadata and copies the catalog
+    /// while holding the pool lock. Call it on demand or at a low polling rate.
     pub async fn get_mcp_runtime_snapshot(&self) -> Result<Option<crate::mcp::McpManagerSnapshot>> {
         let (tx, rx) = oneshot::channel();
         let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
