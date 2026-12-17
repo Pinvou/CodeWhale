@@ -1055,10 +1055,18 @@ pub(super) fn mode_visible_catalog(
 /// An explicit `strict: false` on a tool is a provider-independent opt-out
 /// from strict schema handling. Under `strict_tool_mode` the strict pass
 /// rewrites every strict-eligible schema into the strict subset and marks it
-/// `strict: true`; a relaxed tool is swapped out of that pass and restored
-/// verbatim behind its flag — on every provider, not only on Moonshot, whose
-/// Chat lane is the only one that transmits the flag. The other lanes strip
-/// it and ship the tool non-strict.
+/// `strict: true`; an authored `strict: false` tool is swapped out of that
+/// pass and restored verbatim behind its flag. A tool the preparer refuses
+/// (marked with `strict_preparer_refusal`) is returned as explicit relaxed
+/// marking beside `strict: true` siblings after being re-judged, and provider
+/// serializers omit its wire `strict` flag so it stays on the normal
+/// sanitizer lane. `ToolSchemaPolicy::Relaxed` skips strict preparation and
+/// marks every selected tool `strict: Some(false)` with its authored schema.
+/// On the wire, OpenAI-compatible Chat Completions keeps `strict: true` and
+/// strips `strict: false` (and canonical non-beta DeepSeek URLs strip the
+/// field entirely), Moonshot Chat transmits `strict: false` on its relaxed
+/// lane, Anthropic Messages emits only `strict: true`, and the OpenAI
+/// Responses serializer hardcodes `strict: false` with `tool_choice: auto`.
 pub(crate) fn active_tools_for_request(
     catalog: &[Tool],
     active: &HashSet<String>,

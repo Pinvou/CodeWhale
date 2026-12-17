@@ -288,19 +288,22 @@ pub struct Tool {
     /// - `Some(true)`: strict.
     /// - `Some(false)`: an explicit, provider-independent opt-out from strict
     ///   schema handling. No lane rewrites the schema into a strict subset or
-    ///   sends `strict: true` for it; the flag itself reaches the wire only
-    ///   where the dialect has a non-strict entry (Moonshot Chat
-    ///   Completions). A strict-preparer refusal also sets `Some(false)` and
-    ///   additionally sets `strict_preparer_refusal`, which serializers use
-    ///   to omit the wire flag and keep the normal provider sanitizer lane.
+    ///   sends `strict: true` for it. An author-declared opt-out transmits
+    ///   `strict: false` only on Moonshot's relaxed Chat Completions lane;
+    ///   generic OpenAI-compatible Chat Completions strips that value,
+    ///   Anthropic Messages omits it, and the OpenAI Responses serializer
+    ///   hardcodes `strict: false`. A strict-preparer refusal also sets
+    ///   `Some(false)` and additionally sets `strict_preparer_refusal`, which
+    ///   serializers use to omit the wire flag and keep the normal provider
+    ///   sanitizer lane.
     ///
     /// For `Some(true)` the flag itself also reaches lanes that carry it:
     /// Anthropic Messages emits `strict: true` for a `Some(true)` tool, and
     /// generic OpenAI-compatible Chat lanes keep the field for a `Some(true)`
-    /// tool (it is stripped only for `Some(false)` and when the DeepSeek
-    /// base URL has no strict entry), so a user opt-in transmits the flag to
-    /// those endpoints, not only to Moonshot (round-11 review corrects the
-    /// earlier "Moonshot-only wire" wording).
+    /// tool (it is stripped when the DeepSeek base URL has no strict entry),
+    /// so a user opt-in transmits the flag to those endpoints, not only to
+    /// Moonshot (round-11 review corrects the earlier "Moonshot-only wire"
+    /// wording).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
     /// Whether the strict preparer set `strict: Some(false)` because this
@@ -309,7 +312,12 @@ pub struct Tool {
     /// serializers keep refusals on their normal schema-sanitizer lane (e.g.
     /// the Kimi normalizer still handles a nullable object root) and only
     /// route author opt-outs through the explicit relaxed lane.
-    #[serde(skip)]
+    ///
+    /// The marker is serialized only when true: it is runtime-origin metadata
+    /// that diagnostics/persisted JSON still need to distinguish a refusal
+    /// from an author opt-out after a serde round-trip, while false keeps the
+    /// historical compact JSON shape unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_preparer_refusal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
@@ -388,5 +396,33 @@ mod tests {
             persisted.to_vec(),
             "re-saving a loaded transcript must not change a single byte",
         );
+    }
+
+    #[test]
+    fn strict_preparer_refusal_survives_serde_round_trip() {
+        let mut tool = primary_turn().tools.expect("fixture tools").remove(0);
+        tool.strict = Some(false);
+        tool.strict_preparer_refusal = true;
+
+        let serialized = serde_json::to_value(&tool).expect("serialize refusal tool");
+        assert_eq!(
+            serialized["strict_preparer_refusal"],
+            json!(true),
+            "the refusal origin must be serialized when set: {serialized}"
+        );
+        let decoded: Tool = serde_json::from_value(serialized).expect("deserialize refusal tool");
+        assert_eq!(decoded.strict, Some(false));
+        assert!(
+            decoded.strict_preparer_refusal,
+            "a refusal must round-trip as a refusal, not an author opt-out"
+        );
+
+        // False stays omitted (historical shape) and legacy JSON without the
+        // field defaults to a non-refusal.
+        let plain = serde_json::to_value(primary_turn().tools.expect("fixture tools").remove(0))
+            .expect("serialize plain tool");
+        assert!(plain.get("strict_preparer_refusal").is_none());
+        let legacy: Tool = serde_json::from_value(plain).expect("deserialize legacy tool");
+        assert!(!legacy.strict_preparer_refusal);
     }
 }

@@ -1,5 +1,5 @@
-// Fork-guard behaviour pins for the fork-retained provider-schema shaping
-// lane (docs/fork-modifications.md T11 / DeepSeek-xAI strict face).
+// Fork-guard behaviour pins for the provider-schema shaping lane
+// (DeepSeek/xAI strict face).
 //
 // WIRING: declared inside `mod tests` in `schema_sanitize.rs` as
 //
@@ -9,14 +9,12 @@
 // so `use super::*;` below reaches `mod tests`'s imports and the
 // file-scope items they re-export, without touching production code.
 //
-// Why every fn here carries the guard's behaviour-name prefix:
-// `scripts/fork-guard.sh` Layer 2 selects behaviour regressions by that
-// prefix, and the PR's 765 new tests are otherwise unreachable by the
-// filter. Each test below is result-style (it asserts an observable verdict
-// or an observable post-call document), not a source-shape probe. The
-// module name deliberately does NOT carry the prefix: the guard counts
-// distinct prefixed identifiers, and a prefixed module name would inflate
-// that count without adding a behaviour.
+// Every test fn here carries the `forkguard_` behaviour-name prefix as a
+// grouping marker for these regression pins; they run as ordinary unit
+// tests under `cargo test`. Each test below is result-style (it asserts an
+// observable verdict or an observable post-call document), not a
+// source-shape probe. The module name deliberately does NOT carry the
+// prefix so the prefix identifies test fns only.
 
 use super::*;
 use serde_json::json;

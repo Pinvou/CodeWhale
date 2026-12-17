@@ -951,6 +951,144 @@ fn set_tool_schema_policy_invalidates_only_on_change_and_preserves_first_reason(
 }
 
 #[test]
+fn set_strict_tool_mode_updates_config_api_config_and_prefix_reason() {
+    let config = Config {
+        strict_tool_mode: Some(false),
+        ..Config::default()
+    };
+    let (mut engine, _handle) = Engine::new(EngineConfig::default(), &config);
+    assert!(!engine.config.strict_tool_mode);
+    assert_eq!(engine.api_config.strict_tool_mode, Some(false));
+    engine.session.pending_prefix_change_reason = None;
+
+    engine.apply_strict_tool_mode(true);
+
+    assert!(engine.config.strict_tool_mode);
+    assert_eq!(
+        engine.api_config.strict_tool_mode,
+        Some(true),
+        "child/off-turn runtimes read api_config and must converge on the new flag"
+    );
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("tool_surface")
+    );
+
+    engine.session.pending_prefix_change_reason = None;
+    engine.apply_strict_tool_mode(true);
+    assert_eq!(
+        engine.session.pending_prefix_change_reason, None,
+        "re-applying the same flag must not invalidate an already-pinned prefix"
+    );
+
+    engine.apply_strict_tool_mode(false);
+    assert!(!engine.config.strict_tool_mode);
+    assert_eq!(engine.api_config.strict_tool_mode, Some(false));
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("tool_surface")
+    );
+}
+
+#[tokio::test]
+async fn set_strict_tool_mode_op_updates_tool_surface_and_prefix() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let config = Config {
+        api_key: Some("strict-flag-op-fixture".to_string()),
+        ..Config::default()
+    };
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn("strict turn complete"),
+        canned::simple_text_turn("relaxed turn complete"),
+    ]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let run_task = tokio::spawn(engine.run());
+
+    handle
+        .send(Op::SetStrictToolMode { enabled: true })
+        .await
+        .expect("enable strict tool mode");
+    handle
+        .send(external_user_message_op(
+            "first strict turn",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("queue strict turn");
+    wait_for_turn_complete(&handle).await;
+
+    handle
+        .send(Op::SetStrictToolMode { enabled: false })
+        .await
+        .expect("disable strict tool mode");
+    handle
+        .send(external_user_message_op(
+            "second relaxed turn",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("queue relaxed turn");
+
+    let mut repin = None;
+    {
+        let mut rx = handle.rx_event.write().await;
+        loop {
+            let event = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+                .await
+                .expect("relaxed turn event timeout")
+                .expect("engine event channel");
+            match event {
+                Event::PrefixCacheChange {
+                    changed,
+                    tools_changed,
+                    description,
+                    pin_reason,
+                    ..
+                } if changed => {
+                    repin = Some((tools_changed, description, pin_reason));
+                }
+                Event::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    }
+
+    let (tools_changed, description, pin_reason) =
+        repin.expect("disabling strict mode must emit a declared prefix re-pin");
+    assert!(tools_changed, "the changed component is the tool surface");
+    assert_eq!(pin_reason, "change:tool_surface");
+    assert!(
+        description.contains("change:tool_surface"),
+        "the re-pin must be attributed to the tool-surface op: {description}"
+    );
+
+    let requests = mock.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let first_tools = requests[0].tools.as_ref().expect("strict turn tools");
+    let second_tools = requests[1].tools.as_ref().expect("relaxed turn tools");
+    assert!(
+        first_tools.iter().any(|tool| tool.strict == Some(true)),
+        "enabling strict mode must mark strict-eligible tools on the turn surface"
+    );
+    assert!(
+        second_tools.iter().all(|tool| tool.strict != Some(true)),
+        "disabling strict mode must remove every strict marking from the turn surface"
+    );
+
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    run_task.await.expect("engine task");
+}
+
+#[test]
 fn host_explicit_relaxed_policy_survives_validated_route_install() {
     let config = goal_custom_route_config();
     let (mut engine, _handle) = Engine::new(

@@ -3485,34 +3485,38 @@ pub struct Config {
     /// When true, set `tool_choice: "required"` on the parent turn surface
     /// and opt compatible function schemas into DeepSeek strict mode. The
     /// reshaping keys on the RAW flag at every consuming surface (the
-    /// engine turn loop, the per-step rebuild, the child sub-agent, the
-    /// preview surface; the doctor's legs report by URL kind) — there is
-    /// no route-scoped gate: `strict_tool_mode_for_route` survives for its
-    /// tests only. The reshaping follows DeepSeek's strict documents and
-    /// would otherwise strip keywords other providers document (e.g.
-    /// OpenAI's `minItems`/`maxItems`), so the flag is meant for routes
-    /// whose wire can carry the strict flag: Chat-Completions routes keep
-    /// the declaration's `strict` field when it ships one (author opt-outs
-    /// and preparer refusals omit it on non-Moonshot Chat); the OpenAI
-    /// Responses serializer hardcodes `strict: false` and `tool_choice:
-    /// "auto"`, so a narrowed declaration there has no strict benefit (a
-    /// tool whose removal would strand a continuation parameter is exempt;
-    /// see the sanitizer's `STRICT_CONTINUATION_PARAMETERS`). When
-    /// enabled, optional parameters are removed from the schema (reported
-    /// in the tool description), non-numeric `const` values land on
-    /// `enum`, and `dependentRequired` tables are stripped, per the strict
-    /// contract. Schemas the strict subset cannot represent
-    /// faithfully — root alternatives, required nullables (`nullable` /
-    /// null-type union branches) — and tools the strict pipeline cannot
-    /// honor (`STRICT_UNUSABLE_TOOLS`) ship explicit relaxed marking:
-    /// `strict: Some(false)` with the authored schema verbatim, beside
-    /// `strict: true` siblings. A tool that declares `strict: false` is
-    /// exempt on every provider: it keeps its declared schema and is never
-    /// sent as strict. (`tool_choice` stays `required` on the parent turn
-    /// surface; the child sub-agent requests with `auto`, thinking-mode
-    /// chat may drop `tool_choice` entirely, and Moonshot routes refuse
-    /// forced `tool_choice` — pre-existing surfaces this field does not
-    /// change.)
+    /// engine turn loop, the per-step rebuild, the child sub-agent, and the
+    /// preview surface; the doctor reports the resolved wire and local DS4
+    /// route) — there is no route-scoped gate:
+    /// `strict_tool_mode_for_route` survives for its tests only. The
+    /// reshaping follows DeepSeek's strict documents and would otherwise
+    /// strip keywords other providers document (e.g. OpenAI's
+    /// `minItems`/`maxItems`), so the flag is meant for routes whose wire
+    /// can carry the strict flag: OpenAI-compatible Chat Completions keeps
+    /// `strict` declarations (emitting `strict: true` for prepared tools and
+    /// stripping author `strict: false`; canonical non-beta DeepSeek URLs
+    /// strip the field), preparer refusals omit the flag so they stay on
+    /// the normal sanitizer lane, Anthropic Messages emits only
+    /// `strict: true`, and the OpenAI Responses serializer hardcodes
+    /// `strict: false` and `tool_choice: "auto"`, so a narrowed declaration
+    /// there has no strict benefit (a tool whose removal would strand a
+    /// continuation parameter is exempt; see the sanitizer's
+    /// `STRICT_CONTINUATION_PARAMETERS`). When enabled, optional parameters
+    /// are removed from the schema (reported in the tool description),
+    /// non-numeric `const` values land on `enum`, and `dependentRequired`
+    /// tables are stripped, per the strict contract. Schemas the strict
+    /// subset cannot represent faithfully — root alternatives, required
+    /// nullables (`nullable` / null-type union branches) — and tools the
+    /// strict pipeline cannot honor (`STRICT_UNUSABLE_TOOLS`) ship explicit
+    /// relaxed marking (`strict: Some(false)` with the authored schema
+    /// verbatim plus the `strict_preparer_refusal` origin marker) beside
+    /// `strict: true` siblings; serializers omit the wire flag for those
+    /// refusals. A tool that declares `strict: false` is exempt on every
+    /// provider: it keeps its declared schema and is never sent as strict.
+    /// (`tool_choice` stays `required` on the parent turn surface; the child
+    /// sub-agent requests with `auto`, thinking-mode chat may drop
+    /// `tool_choice` entirely, and Moonshot routes refuse forced
+    /// `tool_choice` — pre-existing surfaces this field does not change.)
     pub strict_tool_mode: Option<bool>,
     /// Kill switch for the Moonshot relaxed tool lane (round-10 review
     /// disposition): when true, tools declaring `strict: false` lose the

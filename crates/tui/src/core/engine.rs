@@ -4348,10 +4348,7 @@ impl Engine {
                         self.apply_tool_schema_policy(policy);
                     }
                     Op::SetStrictToolMode { enabled } => {
-                        if self.config.strict_tool_mode != enabled {
-                            self.config.strict_tool_mode = enabled;
-                            self.declare_prefix_change_if_unset("tool_surface");
-                        }
+                        self.apply_strict_tool_mode(enabled);
                     }
                     Op::SetSearchProvider { provider } => {
                         self.config.search_provider = provider;
@@ -8720,6 +8717,23 @@ impl Engine {
     fn apply_tool_schema_policy(&mut self, policy: crate::config::ToolSchemaPolicy) {
         if self.config.tool_schema_policy != policy {
             self.config.tool_schema_policy = policy;
+            self.declare_prefix_change_if_unset("tool_surface");
+        }
+    }
+
+    /// Apply the strict-tool-mode flag to every runtime surface that reads it.
+    ///
+    /// The turn surface and previews read `config.strict_tool_mode`; child
+    /// sub-agents and off-turn follow-up runtimes read
+    /// `api_config.strict_tool_mode`. Updating only the former left children
+    /// and follow-ups on the launch-time value after a config reload, so both
+    /// copies move together here. Only a parent-surface change invalidates the
+    /// prefix.
+    fn apply_strict_tool_mode(&mut self, enabled: bool) {
+        let surface_changed = self.config.strict_tool_mode != enabled;
+        self.config.strict_tool_mode = enabled;
+        self.api_config.strict_tool_mode = Some(enabled);
+        if surface_changed {
             self.declare_prefix_change_if_unset("tool_surface");
         }
     }

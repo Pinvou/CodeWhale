@@ -4740,7 +4740,9 @@ async fn run_doctor(
     let strict_tool_mode = doctor_strict_tool_mode_status(config);
     let strict_icon = match strict_tool_mode.status {
         "ready" => "✓".truecolor(aqua_r, aqua_g, aqua_b),
-        "fallback_non_beta" | "custom_endpoint" => "!".truecolor(sky_r, sky_g, sky_b),
+        "fallback_non_beta" | "custom_endpoint" | "responses_wire" | "local_ds4" => {
+            "!".truecolor(sky_r, sky_g, sky_b)
+        }
         _ => "·".dimmed(),
     };
     println!(
@@ -7551,6 +7553,34 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
     }
 
     let target = doctor_api_target(config);
+    let api_provider = config.api_provider();
+    if crate::client::provider_wire_format_for_config(api_provider, Some(config))
+        == codewhale_config::provider::WireFormat::Responses
+    {
+        return DoctorStrictToolModeStatus {
+            enabled: true,
+            status: "responses_wire",
+            function_strict_sent: false,
+            message: "enabled; this route uses the OpenAI Responses wire, which sends function.strict = false and tool_choice = auto".to_string(),
+            recommended_base_url: None,
+        };
+    }
+    if api_provider == crate::config::ApiProvider::Custom
+        && crate::client::chat_shape_provider_for(
+            api_provider,
+            &target.provider,
+            &target.base_url,
+            &target.model,
+        ) == crate::config::ApiProvider::Deepseek
+    {
+        return DoctorStrictToolModeStatus {
+            enabled: true,
+            status: "local_ds4",
+            function_strict_sent: false,
+            message: "enabled for required tool choice; this local DS4 route clears function.strict from every tool".to_string(),
+            recommended_base_url: None,
+        };
+    }
     match known_deepseek_base_url_kind(&target.base_url) {
         Some(DeepSeekBaseUrlKind::Beta) => DoctorStrictToolModeStatus {
             enabled: true,
@@ -14155,6 +14185,103 @@ mod doctor_endpoint_tests {
         assert_eq!(status.status, "custom_endpoint");
         assert!(status.function_strict_sent);
         assert!(status.message.contains("custom endpoint"));
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_reports_responses_wire_as_not_sending_strict() {
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(
+            "responses-fixture".to_string(),
+            crate::config::ProviderConfig {
+                kind: Some("openai-compatible".to_string()),
+                base_url: Some("https://responses.example.test/v1".to_string()),
+                model: Some("fixture-model".to_string()),
+                api_key: Some("fixture-key".to_string()),
+                wire: Some("responses".to_string()),
+                ..crate::config::ProviderConfig::default()
+            },
+        );
+        let config = Config {
+            provider: Some("responses-fixture".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                custom,
+                ..crate::config::ProvidersConfig::default()
+            }),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert!(status.enabled);
+        assert_eq!(status.status, "responses_wire");
+        assert!(
+            !status.function_strict_sent,
+            "the Responses serializer hardcodes strict:false, so the doctor must not claim it is sent"
+        );
+        assert!(status.message.contains("Responses"));
+        assert!(status.message.contains("strict = false"));
+        assert!(status.message.contains("tool_choice = auto"));
+        assert!(status.recommended_base_url.is_none());
+        assert_eq!(
+            doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
+            false
+        );
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_reports_local_ds4_as_not_sending_strict() {
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(
+            "ds4".to_string(),
+            crate::config::ProviderConfig {
+                kind: Some("openai-compatible".to_string()),
+                base_url: Some("http://127.0.0.1:8000/v1".to_string()),
+                model: Some("deepseek-v4-flash".to_string()),
+                auth_mode: Some("none".to_string()),
+                ..crate::config::ProviderConfig::default()
+            },
+        );
+        let config = Config {
+            provider: Some("ds4".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                custom,
+                ..crate::config::ProvidersConfig::default()
+            }),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert!(status.enabled);
+        assert_eq!(status.status, "local_ds4");
+        assert!(
+            !status.function_strict_sent,
+            "local DS4 clears every tool's strict flag before serialization"
+        );
+        assert!(status.message.contains("DS4"));
+        assert!(status.message.contains("clears function.strict"));
+        assert!(status.recommended_base_url.is_none());
+        assert_eq!(
+            doctor_strict_tool_mode_report_json(&status)["function_strict_sent"],
+            false
+        );
+
+        // Discriminator: the same named route with a non-DS4 model stays on
+        // the generic custom Chat branch that actually forwards the flag.
+        let mut other_model = config.clone();
+        other_model
+            .providers
+            .as_mut()
+            .expect("providers")
+            .custom
+            .get_mut("ds4")
+            .expect("ds4 fixture")
+            .model = Some("other-model".to_string());
+        let other_status = doctor_strict_tool_mode_status(&other_model);
+        assert_eq!(other_status.status, "custom_endpoint");
+        assert!(other_status.function_strict_sent);
     }
 
     #[test]

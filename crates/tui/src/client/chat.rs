@@ -2349,6 +2349,11 @@ pub(crate) fn build_chat_wire_body_with_policy(
             omitted_tool_names.extend(duplicate_dropped);
         }
         if provider != crate::config::ApiProvider::Moonshot {
+            // Generic Chat lanes transmit `strict: true` only. Author-declared
+            // relaxed opt-outs (`strict: Some(false)`) are stripped here, and
+            // strict-preparer refusals already omitted the flag in
+            // `tool_to_chat`; both ship non-strict on the provider's normal
+            // sanitizer lane.
             for tool in &mut chat_tools {
                 if let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut)
                     && function.get("strict").and_then(Value::as_bool) == Some(false)

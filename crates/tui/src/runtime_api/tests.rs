@@ -9697,14 +9697,79 @@ async fn tool_schema_policy_config_validates_persists_and_reloads() -> Result<()
             body["tools"].as_array().cloned().context("missing tools")
         })
         .collect::<Result<Vec<_>>>()?;
-    // The auto turn reshapes strict-eligible schemas (e.g. adds
-    // additionalProperties:false / required sets); the relaxed turn keeps
-    // authored schemas. Both turn bodies are wire-identical in `strict` for
-    // `read` (preparer refusal omits the flag, relaxed strips it), so the
-    // reload effect is pinned on the tool-schema shape instead.
-    assert_ne!(
-        tool_sets[0], tool_sets[1],
-        "the reloaded relaxed policy must change the serialized tool set"
+    let tools_by_name = |tools: &[serde_json::Value]| {
+        tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool["function"]["name"]
+                        .as_str()
+                        .expect("wire tool name")
+                        .to_string(),
+                    tool["function"].clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let auto_tools = tools_by_name(&tool_sets[0]);
+    let relaxed_tools = tools_by_name(&tool_sets[1]);
+
+    // The auto turn's strict preparer refuses `read` (its offset/limit
+    // continuation parameters would be removed), so the wire omits `strict`
+    // for `read`. The reloaded relaxed policy marks every tool
+    // `strict: Some(false)`, but generic Chat Completions proxies strip that
+    // author opt-out flag (only Moonshot transmits it), so the wire omits it
+    // there too. The reload effect is therefore pinned on the strict-eligible
+    // tools: auto emits `strict: true` + reshaped schemas, relaxed emits no
+    // strict flag + the authored schemas.
+    let auto_read = auto_tools.get("read").context("auto turn missing read")?;
+    let relaxed_read = relaxed_tools
+        .get("read")
+        .context("relaxed turn missing read")?;
+    assert!(
+        auto_read.get("strict").is_none(),
+        "a preparer refusal must omit the wire strict flag: {auto_read}"
+    );
+    assert!(
+        relaxed_read.get("strict").is_none(),
+        "the relaxed policy's strict:false is stripped on generic Chat: {relaxed_read}"
+    );
+    assert!(
+        relaxed_tools
+            .values()
+            .all(|function| function.get("strict").is_none()),
+        "no relaxed turn tool may carry a wire strict flag on generic Chat: {relaxed_tools:?}"
+    );
+
+    // The auto turn reshapes strict-eligible schemas (removes optional
+    // parameters and closes object shapes), while those same tools keep the
+    // authored schema after the reload. Pin that real contract instead of a
+    // bare set inequality.
+    let auto_strict_names: Vec<_> = auto_tools
+        .iter()
+        .filter(|(_, function)| function["strict"] == json!(true))
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert!(
+        !auto_strict_names.is_empty(),
+        "the auto turn must mark at least one strict-eligible tool strict:true"
+    );
+    for name in &auto_strict_names {
+        let relaxed = relaxed_tools
+            .get(name)
+            .with_context(|| format!("relaxed turn missing strict tool {name}"))?;
+        assert!(
+            relaxed.get("strict").is_none(),
+            "the reloaded relaxed policy must drop {name}'s strict:true flag: {relaxed}"
+        );
+    }
+    assert!(
+        auto_strict_names.iter().any(|name| {
+            let auto_schema = &auto_tools[name]["parameters"];
+            let relaxed_schema = &relaxed_tools[name]["parameters"];
+            auto_schema != relaxed_schema
+        }),
+        "the auto turn must reshape at least one strict-eligible schema; auto strict tools: {auto_strict_names:?}"
     );
 
     handle.abort();
