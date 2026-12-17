@@ -80,6 +80,15 @@ pub fn sanitize(schema: &mut Value) {
     if !schema_within_structural_depth_limit(schema) {
         return;
     }
+    // Fresh CR residual: the structural guard skips annotation / x-*
+    // subtrees, and every recursive pass downstream of this entry — the
+    // negation reference collector included — needs ONE gate that has
+    // already bounded the whole document. Shipping the hostile value
+    // verbatim on refusal is the same availability-only direction the
+    // structural guard uses.
+    if !value_within_global_depth_limit(schema) {
+        return;
+    }
     let negated_definitions = negated_definition_names(schema);
     sanitize_in_instance(schema, &[], true, false, &negated_definitions);
 }
@@ -110,7 +119,7 @@ pub fn sanitize(schema: &mut Value) {
 fn negated_definition_names(root: &Value) -> HashSet<String> {
     let mut protected: HashSet<String> = HashSet::new();
     let mut pending: Vec<String> = Vec::new();
-    collect_refs_under_negation(root, false, &mut pending);
+    collect_refs_under_negation(root, false, 0, &mut pending);
     while let Some(reference) = pending.pop() {
         let Some(name) = definition_name_from_ref(&reference) else {
             continue;
@@ -120,7 +129,7 @@ fn negated_definition_names(root: &Value) -> HashSet<String> {
         }
         for map_key in ["$defs", "definitions", "$def"] {
             if let Some(body) = root.get(map_key).and_then(|map| map.get(&name)) {
-                collect_refs_under_negation(body, true, &mut pending);
+                collect_refs_under_negation(body, true, 0, &mut pending);
             }
         }
     }
@@ -150,7 +159,13 @@ fn definition_name_from_ref(reference: &str) -> Option<String> {
 /// every other schema position inherit it). Literal-keyed values (`enum`,
 /// `const`, `default`, `examples`, ...) are instance data and are skipped,
 /// and name-map keys are names rather than keywords.
-fn collect_refs_under_negation(node: &Value, negated: bool, out: &mut Vec<String>) {
+fn collect_refs_under_negation(node: &Value, negated: bool, depth: usize, out: &mut Vec<String>) {
+    // Defense in depth: the entry gate above already bounds the document,
+    // so this ceiling is unreachable through the public path — it exists so
+    // a future caller cannot reintroduce unbounded recursion.
+    if depth > SERIALIZED_LEN_MAX_DEPTH {
+        return;
+    }
     match node {
         Value::Object(obj) => {
             for (key, value) in obj {
@@ -161,7 +176,7 @@ fn collect_refs_under_negation(node: &Value, negated: bool, out: &mut Vec<String
                 } else if STRICT_LITERAL_KEYS.contains(&key.as_str()) {
                     // Instance data, not schema.
                 } else if matches!(key.as_str(), "not" | "if") {
-                    collect_refs_under_negation(value, true, out);
+                    collect_refs_under_negation(value, true, depth + 1, out);
                 } else if matches!(
                     key.as_str(),
                     "properties"
@@ -174,19 +189,19 @@ fn collect_refs_under_negation(node: &Value, negated: bool, out: &mut Vec<String
                 ) {
                     if let Some(name_map) = value.as_object() {
                         for body in name_map.values() {
-                            collect_refs_under_negation(body, negated, out);
+                            collect_refs_under_negation(body, negated, depth + 1, out);
                         }
                     } else {
-                        collect_refs_under_negation(value, negated, out);
+                        collect_refs_under_negation(value, negated, depth + 1, out);
                     }
                 } else {
-                    collect_refs_under_negation(value, negated, out);
+                    collect_refs_under_negation(value, negated, depth + 1, out);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_refs_under_negation(item, negated, out);
+                collect_refs_under_negation(item, negated, depth + 1, out);
             }
         }
         _ => {}
@@ -209,6 +224,33 @@ fn collect_refs_under_negation(node: &Value, negated: bool, out: &mut Vec<String
 /// still visit, so it must count. The four keywords therefore skip only at
 /// schema-keyword positions; values of the schema name maps
 /// ([`is_schema_name_map_keyword`]) always count.
+/// Fresh CR residual (depth parity, round 2): a position-aware structural
+/// guard cannot bound subtrees it deliberately skips, and every unbounded
+/// recursion fed from a programmatic Value (annotation bags, instance-data
+/// payloads, reference collectors) needs ONE gate that walks EVERYTHING.
+/// This is that gate: no skips, `SERIALIZED_LEN_MAX_DEPTH` ceiling, the
+/// same conservative bound the length estimator uses. The public entries
+/// run it before any recursive pass and ship the value verbatim (the same
+/// availability-only direction the structural guard uses) when it refuses.
+pub(crate) fn value_within_global_depth_limit(value: &Value) -> bool {
+    let mut pending = vec![(value, 0usize)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > SERIALIZED_LEN_MAX_DEPTH {
+            return false;
+        }
+        match node {
+            Value::Object(map) => {
+                pending.extend(map.values().map(|child| (child, depth + 1)));
+            }
+            Value::Array(items) => {
+                pending.extend(items.iter().map(|child| (child, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub(crate) fn schema_within_structural_depth_limit(schema: &Value) -> bool {
     // The bool records whether this node's keys are NAME-map keys (property
     // / definition names) rather than schema keywords.
@@ -48968,6 +49010,50 @@ mod strict_fixwave_bound_lanes {
     // grew with the payload. Past the structural depth limit the
     // estimator now charges over-cap instead of recursing further.
     // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // P2 residual (depth parity, round 2): the PUBLIC entries — `sanitize`
+    // and the Responses / Anthropic compatibility wrappers that call it —
+    // still ran the negation reference collector over a deep programmatic
+    // `x-ui` subtree before any bound applied. The global gate now runs
+    // first and ships the hostile value verbatim on refusal; reaching the
+    // asserts without a stack exhaustion is the pin.
+    // ------------------------------------------------------------------
+    #[test]
+    fn public_entries_survive_a_deep_x_ui_bomb() {
+        let mut deep = json!("leaf");
+        for _ in 0..(SERIALIZED_LEN_MAX_DEPTH + 500) {
+            deep = json!([deep]);
+        }
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "x-ui": deep,
+            "not": deep
+        });
+
+        let mut direct = schema.clone();
+        sanitize(&mut direct);
+        assert_eq!(
+            direct, schema,
+            "sanitize must ship the refused value verbatim"
+        );
+
+        let mut via_responses = schema.clone();
+        sanitize_for_responses(&mut via_responses);
+        assert!(
+            via_responses.is_object(),
+            "the Responses wrapper must survive the depth bomb"
+        );
+
+        let mut via_anthropic = schema.clone();
+        sanitize_for_anthropic_messages(&mut via_anthropic);
+        assert!(
+            via_anthropic.is_object(),
+            "the Anthropic wrapper must survive the depth bomb"
+        );
+    }
+
     #[test]
     fn deep_programmatic_nesting_under_x_keys_is_charged_over_cap() {
         let mut deep = json!("leaf");
