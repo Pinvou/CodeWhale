@@ -103,6 +103,63 @@ fn no_conflict() -> impl Fn(&str) -> Option<String> {
 
 // ── scan/extract rules ────────────────────────────────────────────────
 
+fn raw_pax_size_tarball(path: &[u8], pax_size: u64) -> Vec<u8> {
+    use std::io::Write as _;
+    fn header(name: &[u8], size: u64, entry_type: u8) -> [u8; 512] {
+        let mut header = [0_u8; 512];
+        header[..name.len()].copy_from_slice(name);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", size);
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = entry_type;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        let checksum = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        header
+    }
+    let body = format!(" size={pax_size}\n");
+    let mut length = body.len() + 1;
+    loop {
+        let record = format!("{length}{body}");
+        if record.len() == length {
+            break;
+        }
+        length = record.len();
+    }
+    let record = format!("{length}{body}");
+    let pax_header = header(b"PaxHeaders.X/entry", record.len() as u64, b'x');
+    let file_header = header(path, 0, b'0');
+    let mut tar_bytes = Vec::new();
+    tar_bytes.extend_from_slice(&pax_header);
+    tar_bytes.extend_from_slice(record.as_bytes());
+    let pad = (512 - record.len() % 512) % 512;
+    tar_bytes.extend(std::iter::repeat_n(0, pad));
+    tar_bytes.extend_from_slice(&file_header);
+    tar_bytes.extend(std::iter::repeat_n(0, 1024));
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&tar_bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn scan_rejects_a_pax_size_override_against_the_cap() {
+    let bytes = raw_pax_size_tarball(b"repo-main/plugin.toml", 10 * 1024 * 1024 * 1024);
+    let err = scan_tarball(&bytes, 512).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "PAX size override must refuse rather than rely on raw header size: {err:#}"
+    );
+}
+
 #[test]
 fn scan_rejects_path_traversal() {
     let bytes = raw_tarball(&[(
