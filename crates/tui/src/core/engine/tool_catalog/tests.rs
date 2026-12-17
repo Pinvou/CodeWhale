@@ -154,6 +154,53 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
     assert_eq!(names(&catalog), ["a_static", "z_static"]);
     assert_eq!(active, HashSet::from(["a_static".into()]));
 
+    // Hidden compatibility aliases must inherit the canonical host tool's
+    // live availability; otherwise `Bash`/`read_file` bypass an unavailable
+    // host `bash`/`read` implementation.
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::new(LiveTool("bash", ready.clone())));
+    let policy = super::ToolSurfacePolicy::new(
+        registry,
+        Some(vec![tool("bash")]),
+        AppMode::Agent,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        None,
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    assert!(
+        policy.native_tool_unavailable("Bash", &policy.catalog),
+        "hidden Bash alias must see canonical bash as unavailable"
+    );
+    ready.store(true, Ordering::SeqCst);
+    let policy = super::ToolSurfacePolicy::new(
+        {
+            let mut registry =
+                crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+            registry.register(Arc::new(LiveTool("bash", ready.clone())));
+            registry
+        },
+        Some(vec![tool("bash")]),
+        AppMode::Agent,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        None,
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    assert!(
+        !policy.native_tool_unavailable("Bash", &policy.catalog),
+        "hidden Bash alias can run while canonical bash is available"
+    );
+    ready.store(false, Ordering::SeqCst);
+
     // A live eager shell becoming available must leave Plan's ordinary
     // deferred fallback on the wire while the shell is hidden by that mode.
     let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));

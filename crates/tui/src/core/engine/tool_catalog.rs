@@ -673,6 +673,24 @@ pub(super) fn active_tools_for_step(catalog: &[Tool], active: &HashSet<String>) 
 /// registry, searchable catalog, initial request subset, and command gates in
 /// one value prevents preview, dispatch, and execution from reconstructing
 /// different surfaces from mutable engine configuration.
+/// Model-facing canonical name for hidden compatibility handlers and
+/// case/alias spellings, shared by live-availability checks and alias routing.
+pub(super) fn canonical_native_tool_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "file" | "read_file" => "read".to_string(),
+        "write_file" => "write".to_string(),
+        "edit_file" => "edit".to_string(),
+        "bash" => "bash".to_string(),
+        "list_dir" | "grep_files" | "file_search" | "apply_patch" => {
+            name.to_ascii_lowercase()
+        }
+        "git_status" | "git_diff" | "git_log" | "git_show" | "git_blame" => "Git".to_string(),
+        "run_tests" | "run_verifiers" => "Run".to_string(),
+        "web_search" | "fetch_url" | "wait_for_dev_server" => "Web".to_string(),
+        _ => name.to_string(),
+    }
+}
+
 pub(super) struct ToolSurfacePolicy {
     /// Runtime registry that executes native and plugin tools.
     pub(super) registry: crate::tools::ToolRegistry,
@@ -874,10 +892,16 @@ impl ToolSurfacePolicy {
     }
 
     pub(super) fn native_tool_unavailable(&self, name: &str, catalog: &[Tool]) -> bool {
+        let canonical = canonical_native_tool_name(name);
+        let matches = |candidate: &str| {
+            candidate == name
+                || candidate.eq_ignore_ascii_case(&canonical)
+                || candidate.eq_ignore_ascii_case(name)
+        };
         self.live_native_tools.iter().any(|(tool, spec)| {
-            tool.name == name
+            matches(&tool.name)
                 && (spec.runtime_availability() != Some(true)
-                    || !catalog.iter().any(|offered| offered.name == name))
+                    || !catalog.iter().any(|offered| matches(&offered.name)))
         })
     }
 

@@ -8200,20 +8200,17 @@ fn resolve_tool_definition<'a>(
         crate::logging::info(format!(
             "Resolved hallucinated tool name '{tool_name}' -> '{canonical}'"
         ));
-        let catalog_name = match canonical {
-            "File" | "read_file" => "read",
-            "write_file" => "write",
-            "edit_file" => "edit",
-            "Bash" => "bash",
-            "list_dir" | "grep_files" | "file_search" | "apply_patch" => canonical,
-            "git_status" | "git_diff" | "git_log" | "git_show" | "git_blame" => "Git",
-            "run_tests" | "run_verifiers" => "Run",
-            "web_search" | "fetch_url" | "wait_for_dev_server" => "Web",
-            _ => canonical,
-        };
+        let catalog_name = tool_catalog::canonical_native_tool_name(canonical);
         tool_def = tool_catalog.iter().find(|d| d.name == catalog_name);
-        if tool_def.is_some() && !exact_hidden_handler {
-            *tool_name = catalog_name.to_string();
+        // Hidden compatibility handlers keep their executable name only while
+        // the canonical implementation is not host-enrolled. Once the host
+        // replaces/enrolls the canonical name (e.g. bash/read with live
+        // availability), route the old spelling to that implementation so it
+        // cannot bypass host availability or host-side behavior.
+        if tool_def.is_some()
+            && (!exact_hidden_handler || registry.checks_runtime_availability(&catalog_name))
+        {
+            *tool_name = catalog_name;
         }
     }
 
@@ -9836,6 +9833,67 @@ mod tests {
         let disallowed = vec!["exec_shell".to_string()];
         assert!(command_allows_tool(Some(&allowed), "exec_shell"));
         assert!(command_denies_tool(Some(&disallowed), "exec_shell"));
+    }
+
+    struct HostAvailabilityProbe {
+        name: &'static str,
+        available: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::spec::ToolSpec for HostAvailabilityProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "host availability probe"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn capabilities(&self) -> Vec<crate::tools::spec::ToolCapability> {
+            vec![crate::tools::spec::ToolCapability::ReadOnly]
+        }
+        fn runtime_availability(&self) -> Option<bool> {
+            Some(self.available)
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &crate::tools::spec::ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(format!("host:{}", self.name)))
+        }
+    }
+
+    #[test]
+    fn hidden_legacy_alias_routes_to_host_enrolled_canonical_tool() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .with_foreground_shell_tools()
+            .build(context);
+        registry.register(std::sync::Arc::new(HostAvailabilityProbe {
+            name: "read",
+            available: true,
+        }));
+        registry.register(std::sync::Arc::new(HostAvailabilityProbe {
+            name: "bash",
+            available: true,
+        }));
+        let catalog = registry.to_api_tools();
+        for (alias, canonical) in [("read_file", "read"), ("Bash", "bash")] {
+            let mut name = alias.to_string();
+            let tool_def =
+                resolve_tool_definition(&mut name, &catalog, Some(&registry), false, None);
+            assert!(tool_def.is_some(), "{alias} must resolve");
+            assert_eq!(name, canonical, "{alias} must route to the host canonical tool");
+            assert!(
+                registry.checks_runtime_availability(canonical),
+                "precondition: host canonical tool is runtime-enrolled"
+            );
+        }
     }
 
     #[test]
