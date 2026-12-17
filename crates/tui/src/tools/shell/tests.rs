@@ -7176,6 +7176,43 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
     // PowerShell lanes never reach it). The cmd kind refuses the same
     // spelling through its `%` wall; the POSIX lanes read `--%` as an
     // inert literal word.
+    // PowerShell provider-qualified paths resolve through the provider
+    // namespace rather than the workspace filesystem: `env:PATH` is skipped
+    // as a nonexistent relative operand by the path walker, while PowerShell
+    // expands it (and `ls` → Get-ChildItem prints environment variables).
+    for kind in [
+        crate::shell_dispatcher::ShellKind::Pwsh,
+        crate::shell_dispatcher::ShellKind::WindowsPowerShell,
+    ] {
+        for command in [
+            "ls env:PATH",
+            "ls env:*",
+            "pwd; ls env:PATH",
+            "cat variable:foo",
+            "cat Function:Get-ChildItem",
+            "cat env:PATH | wc -c",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(&kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("provider-qualified")),
+                "{kind:?} must refuse provider path {command:?}: {reason:?}"
+            );
+        }
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, "cat C:/ws/ok.txt").is_none(),
+            "{kind:?} must keep an ordinary drive-letter path admitted"
+        );
+    }
+    for kind in [
+        crate::shell_dispatcher::ShellKind::Sh,
+        crate::shell_dispatcher::ShellKind::Bash,
+        crate::shell_dispatcher::ShellKind::Cmd,
+    ] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, "cat env:PATH").is_none(),
+            "{kind:?} does not resolve PowerShell providers"
+        );
+    }
     assert!(readonly_compound_refused_by_shell_kind(&pwsh, "pwd; cat --% %COMSPEC%").is_some());
     assert!(readonly_compound_refused_by_shell_kind(&sh, "pwd; cat --% x").is_none());
     assert!(readonly_compound_refused_by_shell_kind(&bash, "cat --% x").is_none());
