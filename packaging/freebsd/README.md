@@ -55,7 +55,7 @@ and report the `codewhale doctor` JSON in #1097.
 
 ```bash
 # on a FreeBSD 14.1 amd64 host or VM
-rustc --version  # >= 1.88
+rustc --version  # >= 1.89
 cargo install --path crates/cli --locked
 codewhale --version
 codewhale exec --auto "run pwd"

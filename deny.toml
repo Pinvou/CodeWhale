@@ -45,12 +45,12 @@ ignore = [
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
     # humantime unmaintained - transitive via cucumber (dev-only), no safe
-    # upgrade (2.4.0 is latest). Published 2026-11-17, after the fork gate's
-    # last green advisory run.
+    # upgrade (2.4.0 is latest). Advisory dated 2026-09-14 (added to the
+    # advisory DB 2026-11-17), after the fork gate's last green advisory run.
     "RUSTSEC-2026-0542",
     # chrono unmaintained - direct workspace dependency (nine crates) plus
-    # oauth2 and rmcp; migrating to jiff/time is a dedicated refactor, not a
-    # dep-sweep item. Waived until that migration lands.
+    # oauth2; rmcp 3.13 moved to jiff. Migrating to jiff/time is a dedicated
+    # refactor, not a dep-sweep item. Waived until that migration lands.
     "RUSTSEC-2026-0543",
 ]
 
@@ -63,7 +63,8 @@ ignore = [
 # warning, so the ratchet is warm but not yet blocking CI.
 # Surviving duplicates after the termwiz/termina ghost prune:
 # - sha2 0.10 vs 0.11 — blocked on oauth2 (0.10) vs the workspace (0.11)
-# - thiserror 1 vs 2 — blocked on portable-pty 0.9 via filedescriptor 0.8 (v1) vs workspace v2
+# - thiserror 1 vs 2 — blocked on portable-pty 0.9 via filedescriptor 0.8 and
+#   oauth2 5 (both v1) vs workspace v2
 # - toml 0.8 vs 1.x + toml_edit 0.22 vs 0.25 + winnow 0.7 vs 1.0 — blocked on rust-i18n 4.2 (0.8 stack) vs workspace toml 1.x
 # - fancy-regex 0.16 vs 0.20 — blocked on syntect (0.16) vs jsonschema 0.61 (0.20)
 # - windows-sys 0.59 vs 0.101 — 0.59.0 survives via fd-lock 4 (in-graph) and
@@ -72,14 +73,19 @@ ignore = [
 #   chain, the async-process/async-signal/polling family and dirs-sys. The
 #   workspace's 0.61.2 line stays out of duplicate detection because the
 #   portable-pty and rust-i18n skip-tree roots below reach an instance of it.
-# The graph is the union of shipped targets ([graph]), so it is
-# host-independent: every target-gated lock duplicate that the union reaches
-# is visible on every host and gets a versioned skip below (a skip for a
-# crate outside the graph trips unmatched-skip, and a skip for a
-# single-version crate trips unnecessary-skip). The windows_* DLL entries
-# the union sees are single-version (the rest are target-filtered), and the
-# lock-only windows-sys 0.52.0 rustls-webpki residue and the 0.42.0 entry
-# stay unreachable from the union, so none of them needs a skip.
+# - windows-link 0.101.0 vs 0.2.1 — 0.101.0 arrived with console 0.16.8's
+#   windows-sys 0.101.0; 0.2.1 is reached through the same skip-tree roots.
+# The graph is the union of shipped targets ([graph]), so resolution is
+# host-independent. cargo-deny's duplicate check omits dev-only edges by
+# default (multiple-versions-include-dev = false), and skip-tree roots hide
+# duplicates reached through portable-pty/rust-i18n/oauth2; a new duplicate
+# that is neither dev-only nor under a skip-tree root needs a versioned skip
+# below (a skip for a crate outside the graph trips unmatched-skip, and a
+# skip for a single-version crate trips unnecessary-skip). The windows_* DLL
+# entries the union sees are single-version (the rest are target-filtered);
+# the lock-only windows-sys 0.52.0 rustls-webpki residue is unreachable and
+# 0.42.0 is reached only through the dev-only rio-vt/corcovado edge, so
+# neither needs a skip.
 multiple-versions = "warn"
 wildcards = "deny"
 # Explicitly allow the surviving duplicates so `cargo deny` does not warn

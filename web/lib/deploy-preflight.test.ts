@@ -134,8 +134,8 @@ describe("web workflow deploy trigger contract", () => {
   const deployReminder = jobBlock(workflow, "deploy-reminder");
 
   it("still runs lint on pushes and pull requests", () => {
-    expect(workflow).toContain("  push:\n    branches: [master, main]");
-    expect(workflow).toContain("  pull_request:\n    branches: [master, main]");
+    expect(workflow).toContain("  push:\n    branches: [master, main, pinvou3-clean]");
+    expect(workflow).toContain("  pull_request:\n    branches: [master, main, pinvou3-clean]");
     expect(workflow).toContain("  workflow_dispatch:");
     expect(jobBlock(workflow, "lint")).not.toContain("if:");
   });

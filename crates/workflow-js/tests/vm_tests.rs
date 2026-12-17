@@ -2414,6 +2414,57 @@ async fn a_thrown_queued_job_surfaces_as_a_script_error_carrying_the_exception()
         message.contains("job boom"),
         "the queued job's exception text must reach the operator: {message}"
     );
+    assert!(
+        message.contains("Error: job boom"),
+        "the error name and message headline should be preserved: {message}"
+    );
+    assert!(
+        message.contains("at "),
+        "the exception stack should be preserved: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_less_error_from_a_queued_job_keeps_its_error_name() {
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        "queueMicrotask(() => { throw new TypeError(); });\nawait null;\nreturn 'unreachable';",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("TypeError"),
+        "message-less errors must keep their type name instead of a blank line: {message}"
+    );
+    assert!(
+        !message.contains("unhandled exception in a queued job: \n"),
+        "the headline must not be empty: {message}"
+    );
+}
+
+#[tokio::test]
+async fn non_error_throwables_from_a_queued_job_keep_their_payload() {
+    for (script, expected) in [
+        (
+            "queueMicrotask(() => { throw { message: 'obj boom' }; });\nawait null;",
+            "obj boom",
+        ),
+        ("queueMicrotask(() => { throw 42; });\nawait null;", "42"),
+        (
+            "queueMicrotask(() => { throw 'a\\uD800b'; });\nawait null;",
+            "\u{fffd}",
+        ),
+    ] {
+        let driver = Arc::new(FakeDriver::new());
+        let result = run(&driver, script, json!(null)).await;
+        let message = script_message(result);
+        assert!(
+            message.contains(expected),
+            "throwable payload {expected:?} must reach the operator: {message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2423,7 +2474,7 @@ async fn a_job_that_fails_while_the_run_awaits_the_driver_is_attributed_to_the_j
     // driver reply: this is the `async_with` JobError surface itself.
     let result = run(
         &driver,
-        "await null;\nqueueMicrotask(() => { throw new Error('pump boom'); });\nreturn await task({});",
+        "await null;\nqueueMicrotask(() => { throw new Error('pump boom'); });\nreturn await task({ description: 'pump boom' });",
         json!(null),
     )
     .await;
@@ -2498,5 +2549,39 @@ async fn cancellation_wins_over_a_pending_queued_job() {
         matches!(result, Err(WorkflowJsError::Cancelled)),
         "a cancelled run must stay Cancelled even though its pending queued job \
          fails on the way out: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_interrupting_a_busy_queued_job_stays_cancelled() {
+    let driver = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                queueMicrotask(() => { while (true) {} });
+                await null;
+                return 'unreachable';
+                "#,
+                json!(null),
+                run_driver as Arc<dyn codewhale_workflow_js::WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the busy queued job should be interrupted")
+        .expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "an interrupt-aborted queued job during cancellation must stay Cancelled: {result:?}"
     );
 }

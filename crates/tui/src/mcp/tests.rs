@@ -6626,6 +6626,7 @@ fn mcp_recovery_kind_names_real_login_and_reload_commands() {
 struct OAuthMcpMock {
     addr: std::net::SocketAddr,
     token_requests: Arc<AtomicUsize>,
+    token_request_bodies: Arc<Mutex<Vec<String>>>,
     /// When set, the provider has revoked every grant: `/mcp` 401s even with
     /// the previously accepted bearer and `/token` rejects every refresh
     /// with `invalid_grant` — a mid-session revocation.
@@ -6731,6 +6732,8 @@ impl OAuthMcpMock {
         let addr = listener.local_addr().unwrap();
         let token_requests = Arc::new(AtomicUsize::new(0));
         let server_token_requests = Arc::clone(&token_requests);
+        let token_request_bodies = Arc::new(Mutex::new(Vec::new()));
+        let server_token_request_bodies = Arc::clone(&token_request_bodies);
         let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let omit_issuer = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mismatch_issuer = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6743,6 +6746,7 @@ impl OAuthMcpMock {
                     break;
                 };
                 let token_requests = Arc::clone(&server_token_requests);
+                let server_token_request_bodies = Arc::clone(&server_token_request_bodies);
                 let revoked = Arc::clone(&server_revoked);
                 let omit_issuer = Arc::clone(&server_omit_issuer);
                 let mismatch_issuer = Arc::clone(&server_mismatch_issuer);
@@ -6811,6 +6815,10 @@ impl OAuthMcpMock {
                         .await;
                     } else if method == "POST" && path_only == "/token" {
                         token_requests.fetch_add(1, AtomicOrdering::SeqCst);
+                        server_token_request_bodies
+                            .lock()
+                            .unwrap()
+                            .push(body.clone());
                         if revoked || body.contains("refresh_token=rt-stale") {
                             write_json(
                                 &mut socket,
@@ -6877,6 +6885,7 @@ impl OAuthMcpMock {
         OAuthMcpMock {
             addr,
             token_requests,
+            token_request_bodies,
             revoked,
             omit_issuer,
             mismatch_issuer,
@@ -6899,16 +6908,38 @@ fn seed_oauth_tokens(
     refresh_token: &str,
     expires_at: Option<u64>,
 ) {
+    seed_oauth_tokens_with_scope(
+        server_name,
+        url,
+        access_token,
+        refresh_token,
+        expires_at,
+        None,
+    );
+}
+
+fn seed_oauth_tokens_with_scope(
+    server_name: &str,
+    url: &str,
+    access_token: &str,
+    refresh_token: &str,
+    expires_at: Option<u64>,
+    scope: Option<&str>,
+) {
+    let mut token_response = serde_json::json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "refresh_token": refresh_token,
+        "expires_in": 3600
+    });
+    if let Some(scope) = scope {
+        token_response["scope"] = serde_json::json!(scope);
+    }
     let tokens: oauth::StoredMcpOAuthTokens = serde_json::from_value(serde_json::json!({
         "server_name": server_name,
         "url": url,
         "client_id": "cw-test-client",
-        "token_response": {
-            "access_token": access_token,
-            "token_type": "Bearer",
-            "refresh_token": refresh_token,
-            "expires_in": 3600
-        },
+        "token_response": token_response,
         "expires_at": expires_at
     }))
     .unwrap();
@@ -7132,6 +7163,75 @@ async fn dead_refresh_grant_flips_server_to_auth_required_and_offers_login_tool(
         1,
         "one rejected refresh; no retry against an unchanged store"
     );
+
+    mock.task.abort();
+}
+
+#[tokio::test]
+async fn refresh_request_carries_the_granted_scope_across_scope_less_responses() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+
+    let mock = OAuthMcpMock::spawn().await;
+    let url = mock.url();
+    let config = mock_oauth_server_config(mock.addr);
+    seed_oauth_tokens_with_scope(
+        "wikiserver",
+        &url,
+        "cw-test-access",
+        "rt-live",
+        Some(1),
+        Some("read write"),
+    );
+
+    let mut mcp_config = McpConfig::default();
+    mcp_config.servers.insert("wikiserver".to_string(), config);
+    let mut pool = McpPool::new(mcp_config);
+    let errors = pool.connect_all().await;
+    assert!(errors.is_empty(), "refresh should succeed: {errors:?}");
+    assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 1);
+    let first_body = mock.token_request_bodies.lock().unwrap()[0].clone();
+    assert!(
+        first_body.contains("scope=read") && first_body.contains("write"),
+        "refresh must send the stored granted scope: {first_body}"
+    );
+
+    // The mock's refresh response omits `scope` (legal when unchanged). The
+    // retained grant must survive persistence so a later restart/refresh still
+    // carries it.
+    let mut stored = oauth::load_oauth_tokens("wikiserver", &url)
+        .unwrap()
+        .expect("refreshed tokens persisted");
+    assert_eq!(
+        stored.granted_scopes.as_deref(),
+        Some(&["read".to_string(), "write".to_string()][..]),
+        "granted scopes must be retained when the refresh response omits scope"
+    );
+    stored.expires_at = Some(1);
+    oauth::save_oauth_tokens(&stored).unwrap();
+
+    let mut mcp_config = McpConfig::default();
+    mcp_config.servers.insert(
+        "wikiserver".to_string(),
+        mock_oauth_server_config(mock.addr),
+    );
+    let mut pool = McpPool::new(mcp_config);
+    let errors = pool.connect_all().await;
+    assert!(
+        errors.is_empty(),
+        "second refresh should succeed: {errors:?}"
+    );
+    assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 2);
+    let bodies = mock.token_request_bodies.lock().unwrap();
+    let second_body = &bodies[1];
+    assert!(
+        second_body.contains("scope=read") && second_body.contains("write"),
+        "a refreshed scope-less response must not drop the grant: {second_body}"
+    );
+    drop(bodies);
 
     mock.task.abort();
 }

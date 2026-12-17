@@ -266,20 +266,9 @@ pub trait UnicodeWidthStr: private::Sealed {
 impl UnicodeWidthStr for str {
     #[inline]
     fn width(&self) -> usize {
-        // Patched: add 1 extra column for each enclosed-alphanumeric char
-        // (unicode-width reports them as 1; terminals render 2). The base
-        // non-CJK table keeps every other character's width untouched, so
-        // box-drawing glyphs and ellipsis do not regress. (#4479)
+        // Patched (#4479): the lookup layer reports the three circled ranges
+        // as 2 columns without double-counting emoji presentation sequences.
         lookup::str_width(self.chars())
-            + self
-                .chars()
-                .filter(|c| {
-                    matches!(c,
-                        '\u{2460}'..='\u{24FF}'
-                        | '\u{2776}'..='\u{2793}'
-                        | '\u{3248}'..='\u{324F}')
-                })
-                .count()
     }
 
     #[cfg(feature = "cjk")]
@@ -291,21 +280,10 @@ impl UnicodeWidthStr for str {
 
 /// Like [`UnicodeWidthStr::width`] but for iterators over [`char`].
 pub fn char_iter_width<S: DoubleEndedIterator<Item = char>>(s: S) -> usize {
-    // Patched (#4479): mirror `UnicodeWidthStr::width` — the enclosed
-    // alphanumerics gain their extra column here too, so the iterator API
-    // cannot bypass the override via the raw lookup path.
-    let mut overridden = 0usize;
-    let width = lookup::str_width(s.map(|c| {
-        if matches!(c,
-            '\u{2460}'..='\u{24FF}'
-            | '\u{2776}'..='\u{2793}'
-            | '\u{3248}'..='\u{324F}')
-        {
-            overridden += 1;
-        }
-        c
-    }));
-    width + overridden
+    // Patched (#4479): the override lives in the lookup layer, so every
+    // width entry point (char, str, and iterator) agrees without post-hoc
+    // counting.
+    lookup::str_width(s)
 }
 
 /// Like [`UnicodeWidthStr::width_cjk`] but for iterators over [`char`].
@@ -316,11 +294,11 @@ pub fn char_iter_width_cjk<S: DoubleEndedIterator<Item = char>>(s: S) -> usize {
 
 #[cfg(test)]
 mod override_tests {
-    use crate::{char_iter_width, UnicodeWidthStr};
+    use crate::{UnicodeWidthChar, UnicodeWidthStr, char_iter_width};
 
     #[test]
     fn char_iter_width_matches_the_overridden_str_width() {
-        // Overridden ranges: the override adds one column to the lookup's 1.
+        // Overridden ranges: the lookup layer reports 2 columns.
         for (ch, expected) in [
             ('\u{2460}', 2),
             ('\u{24B0}', 2),
@@ -336,10 +314,24 @@ mod override_tests {
                 expected,
                 "overridden character width must be {expected}",
             );
+            assert_eq!(ch.width(), Some(expected));
         }
-        // Non-overridden characters pass through untouched, and the iterator
-        // API agrees with the patched `str::width` on a mixed string.
+        // Non-overridden characters pass through untouched, and all entry
+        // points agree on a mixed string.
         assert_eq!(char_iter_width("a\u{2018}b".chars()), 3);
         assert_eq!(char_iter_width("a\u{2780}b".chars()), "a\u{2780}b".width());
+        assert_eq!("a\u{2780}b".width(), 4);
+    }
+
+    #[test]
+    fn emoji_presentation_and_zwj_sequences_are_not_double_counted() {
+        // U+24C2 is both an overridden circled letter and an emoji-capable
+        // base; VS16/ZWJ sequences already account for their width.
+        assert_eq!("\u{24C2}".width(), 2);
+        assert_eq!("\u{24C2}\u{FE0F}".width(), 2);
+        assert_eq!("🏴\u{200D}\u{24C2}\u{FE0F}".width(), 2);
+        assert_eq!(char_iter_width("\u{24C2}\u{FE0F}".chars()), 2);
+        assert_eq!(char_iter_width("🏴\u{200D}\u{24C2}\u{FE0F}".chars()), 2);
+        assert_eq!('\u{24C2}'.width(), Some(2));
     }
 }

@@ -50,24 +50,24 @@ command -v codewhale codew
 包含 Linux、macOS、Windows 的 x64/arm64 资源及 Android arm64 资源。
 资源存在不等于真机验收；下表的包管理器支持和静态构建说明仍属于 v0.9.12 源码候选版。
 
-已发布的 Codewhale 版本会为受支持的平台/架构组合提供配套的 `codewhale` 和 `codew` 预编译二进制。下表是 v0.9.12 候选版的预期矩阵；Android/Termux 为预览状态，等待真机 QA。Linux ARM64 自 v0.8.8 起可用。Linux RISC-V 预编译暂时暂停，因为发布流水线尚未构建 riscv64 目标；引擎已不再阻塞（锁定的 `rquickjs-sys` 0.15 提供 `riscv64gc-unknown-linux-gnu` 绑定），因此支持从源码构建。
+已发布的 Codewhale 版本会为受支持的平台/架构组合提供配套的 `codewhale` 和 `codew` 预编译二进制。下表是 v0.9.12 候选版的预期矩阵；Android/Termux 为预览状态，等待真机 QA。Linux ARM64 自 v0.8.8 起可用。Linux RISC-V 预编译暂时暂停，因为发布流水线尚未构建 riscv64 目标；引擎已不再阻塞（锁定的 `rquickjs-sys` 0.15 提供 `riscv64gc-unknown-linux-gnu` 绑定），因此支持从源码构建，但当前没有针对该目标的 CI 作业。
 
 | 平台 | 架构 | GitHub 发布资源 | npm install | `cargo install` |
 | ------------ | ------------ | ----------------------------------------------------- | :---------: | :-------------: |
 | Linux | x64 (x86_64) | `codewhale-linux-x64`, `codew-linux-x64` | ✅ | ✅ |
 | Linux | arm64 | `codewhale-linux-arm64`, `codew-linux-arm64` | ✅ | ✅ |
 | Android / Termux | arm64 (aarch64) | `codewhale-android-arm64.tar.gz`（v0.9.11 已发布；真机支持仍为预览） | ⚠️⁴ 预览版 | ⚠️⁴ 预览版 |
-| Linux | riscv64 | 无预编译（支持源码构建；绑定已提供） | ❌¹ | ✅³ |
+| Linux | riscv64 | 无预编译（支持源码构建；无 CI 作业；绑定已提供） | ❌¹ | ✅³ |
 | macOS | x64 | `codewhale-macos-x64`, `codew-macos-x64` | ✅ | ✅ |
 | macOS | arm64 (M 系列) | `codewhale-macos-arm64`, `codew-macos-arm64` | ✅ | ✅ |
 | Windows | x64 | `codewhale-windows-x64.exe`, `codew-windows-x64.exe` | ✅ | ✅ |
 | Windows | arm64 | `codewhale-windows-arm64.exe`, `codew-windows-arm64.exe` | ✅ | ✅ |
 | Linux x64 或 arm64 上的 musl（Alpine） | 原生架构 | 匹配的静态 Linux 资源 | ✅（静态） | ✅ |
 | 其他 Linux（其他架构上的 musl） | — | 从源码构建 | ❌¹ | ✅² |
-| FreeBSD 14+ | x64, arm64 | `cargo install codewhale-cli --locked`（无预编译；见 § FreeBSD） | ❌ | ✅² |
+| FreeBSD 14+ / OpenBSD | x64, arm64 | `cargo install codewhale-cli --locked`（无预编译；见 § FreeBSD） | ❌ | ✅² |
 
 ¹ npm 包会以明确错误退出，并引导你到这里。
-² 前提是你的工具链能编译较新的 Rust workspace；见下文[从源码构建](#7-从源码构建)。OpenBSD 在 `rquickjs-sys` 提供 OpenBSD 绑定或加入 bindgen 开关前仍无法完成源码构建。
+² 前提是你的工具链能编译较新的 Rust workspace，并为 `rquickjs-sys` bindgen 提供 `libclang`（FreeBSD 与 OpenBSD 均启用 `crates/workflow-js/Cargo.toml` 中的 bindgen 开关；两者均无 CI 探针或预编译资源）。见下文[从源码构建](#7-从源码构建)。
 ³ 前提是你的工具链能编译较新的 Rust workspace；锁定的 `rquickjs-sys` 0.15 已提供 RISC-V 绑定。
 ⁴ v0.9.12 源码候选版的 npm 包装器能识别 Android arm64，并解析匹配的 `codewhale` 和 `codew` Android 资源。npm 安装仅对 GitHub Release 已发布的、匹配的包版本有效。在 #4236 和 #4242 跟踪的真机编译、启动、审批、文件工具与更新检查完成之前，Android/Termux 路径仍为预览。
 
@@ -233,7 +233,7 @@ CNB 只发布 Linux x64；其他目标保持仅 GitHub 路径。所选来源会�
 只需要一个 Cargo 包：`codewhale-cli` 会安装 `codewhale` 命令。npm 与预编译发布版还会把 `codew` 作为同一编译运行时的便捷名称暴露出来；Cargo 不会创建该别名，所以如果你想要更短的名字，请自行定义 shell 别名。
 
 ```bash
-# 需要 Rust 1.88+（https://rustup.rs）
+# 需要 Rust 1.89+（https://rustup.rs）
 cargo install codewhale-cli --locked   # 安装 codewhale
 codewhale --version
 ```
@@ -514,7 +514,7 @@ makensis /DVERSION=<version> codewhale.nsi
 
 ## 7. 从源码构建
 
-这是面向我们不提供二进制平台的兜底方案，包括 musl 非 x64、LoongArch、FreeBSD 以及 2024 年以前的 ARM64 发行版。Linux RISC-V 源码构建使用 `rquickjs-sys` 0.15 起提供的 `riscv64gc-unknown-linux-gnu` 绑定；发布流水线仍不发布 riscv64 目标。
+这是面向我们不提供二进制平台的兜底方案，包括 musl 非 x64、LoongArch、FreeBSD 以及 2024 年以前的 ARM64 发行版。Linux RISC-V 源码构建使用 `rquickjs-sys` 0.15 起提供的 `riscv64gc-unknown-linux-gnu` 绑定；发布流水线仍不发布 riscv64 目标，也没有 CI 作业构建该目标。
 
 ### 前置条件
 
@@ -591,8 +591,10 @@ cargo build --release --target aarch64-unknown-linux-gnu -p codewhale-cli   # �
 **前置条件（Windows）**
 
 1. 安装 Visual Studio 2022 Build Tools——选择 **"使用 C++ 的桌面开发（Desktop development with C++）"** 工作负载。
-2. 安装 [Rust](https://rustup.rs) 1.88+（如果从中国大陆下载，参见上文[中国/镜像友好安装](#中国镜像友好安装)）。
+2. 安装 [Rust](https://rustup.rs) 1.89+（如果从中国大陆下载，参见上文[中国/镜像友好安装](#中国镜像友好安装)）。
 3. 安装 [Git for Windows](https://git-scm.com/download/win)（提供 `git` 和 `git-bash` 终端）。
+
+**Windows ARM64：** `aws-lc-sys` 需要汇编 ARMv8 源文件，MSVC 的 `cl.exe` 无法完成，因此源码构建需要 `clang-cl`（在 Visual Studio Build Tools 中安装 LLVM/Clang 组件，或安装适用于 Windows ARM64 的 LLVM，并确保 `clang-cl` 在 `PATH` 中）。在 ARM64 上**不要**设置 `CC=...\cl.exe`，这会禁用 `aws-lc-sys` 对 `clang-cl` 的自动选择。Windows x64 使用 MSVC 与内置的预编译 NASM 对象，不需要额外的汇编器。
 
 **推荐的终端**：Windows Terminal、`git-bash` 或 PowerShell。`cmd.exe` 可用，但缓冲区较小且 PATH 行为有限。
 

@@ -64,12 +64,15 @@ describe("declared Node engines", () => {
     const pkg = read("../package.json");
     const vitest = read("../node_modules/vitest/package.json");
     const eslint = read("../node_modules/eslint/package.json");
+    const wrangler = read("../node_modules/wrangler/package.json");
     const declared = pkg.engines?.node;
     const vitestRange = vitest.engines?.node;
     const eslintRange = eslint.engines?.node;
+    const wranglerRange = wrangler.engines?.node;
     expect(declared).toBeTypeOf("string");
     expect(vitestRange).toBeTypeOf("string");
     expect(eslintRange).toBeTypeOf("string");
+    expect(wranglerRange).toBeTypeOf("string");
 
     for (const clause of parseRange(declared as string, "package.json")) {
       expect(
@@ -79,6 +82,10 @@ describe("declared Node engines", () => {
       expect(
         accepts(eslintRange as string, clause.min, `eslint ${eslintRange}`),
         `declared floor ${clause.min.join(".")} must be inside eslint's ${eslintRange}`,
+      ).toBe(true);
+      expect(
+        accepts(wranglerRange as string, clause.min, `wrangler ${wranglerRange}`),
+        `declared floor ${clause.min.join(".")} must be inside wrangler's ${wranglerRange}`,
       ).toBe(true);
     }
 

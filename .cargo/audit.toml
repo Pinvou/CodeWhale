@@ -16,8 +16,9 @@
 # 3. Mirrored from deny.toml, which waived them during the 2026-11
 #    dependency sweeps: humantime (transitive via cucumber, a tui
 #    dev-dependency, no safe upgrade — 2.4.0 is latest) and chrono (direct
-#    workspace dependency in nine crates plus oauth2 and rmcp; migrating to
-#    jiff/time is a dedicated refactor, not a dep-sweep item). The former
+#    workspace dependency in nine crates plus oauth2; rmcp 3.13 moved to
+#    jiff; migrating to jiff/time is a dedicated refactor, not a dep-sweep
+#    item). The former
 #    starlark cluster (derivative / fxhash / paste) is gone: starlark left
 #    the lock with the 2026-08-02 execpolicy removal, so those waivers had
 #    nothing left to match.
@@ -35,7 +36,8 @@ ignore = [
     # upgrade (2.4.0 is latest). Mirrors deny.toml.
     "RUSTSEC-2026-0542",
     # chrono unmaintained - direct workspace dependency (nine crates) plus
-    # oauth2 and rmcp; migrating to jiff/time is a dedicated refactor, not a
-    # dep-sweep item. Waived until that migration lands. Mirrors deny.toml.
+    # oauth2; rmcp 3.13 moved to jiff. Migrating to jiff/time is a dedicated
+    # refactor, not a dep-sweep item. Waived until that migration lands.
+    # Mirrors deny.toml.
     "RUSTSEC-2026-0543",
 ]

@@ -72,6 +72,22 @@ require_literal \
   scripts/ohos/ohos-clang.ps1 \
   'exit $LASTEXITCODE' \
   "native linker exit-status propagation"
+require_literal \
+  scripts/ohos-env.sh \
+  'cmake_toolchain_wrapper=$ohos_script_dir/ohos/ohos-cmake-toolchain.cmake' \
+  "the POSIX CMake toolchain wrapper"
+require_literal \
+  scripts/ohos-env.sh \
+  'export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$cmake_toolchain_wrapper' \
+  "the POSIX CMAKE_TOOLCHAIN_FILE target assignment"
+require_literal \
+  scripts/ohos-env.ps1 \
+  '$cmakeToolchain = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-cmake-toolchain.cmake")' \
+  "the Windows CMake toolchain wrapper"
+require_literal \
+  scripts/ohos/ohos-cmake-toolchain.cmake \
+  'set(CMAKE_SYSTEM_NAME Linux)' \
+  "the UNIX-enabling CMake platform identification"
 
 if grep -qF -- '$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER = $clang' scripts/ohos-env.ps1; then
   echo "::error::OHOS Windows Cargo linker points directly at clang.exe instead of the target-aware wrapper." >&2

@@ -37,6 +37,12 @@ rquickjs = { workspace = true, features = ["bindgen"] }
 [target.'cfg(target_os = "netbsd")'.dependencies]
 rquickjs = { workspace = true, features = ["bindgen"] }
 
+# rquickjs does not ship pre-generated bindings for OpenBSD. Generate them at
+# build time so the documented source-build target compiles instead of trying
+# to include a nonexistent bindings file.
+[target.'cfg(target_os = "openbsd")'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
 # rquickjs does not ship pre-generated bindings for OpenHarmony. Generate them
 # against the native SDK sysroot configured by scripts/ohos-env.*.
 [target.'cfg(target_env = "ohos")'.dependencies]

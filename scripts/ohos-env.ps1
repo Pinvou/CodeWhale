@@ -22,10 +22,11 @@ $clangxx = [System.IO.Path]::Combine($sdk, "llvm", "bin", "clang++.exe")
 $ar = [System.IO.Path]::Combine($sdk, "llvm", "bin", "llvm-ar.exe")
 $libclang = [System.IO.Path]::Combine($sdk, "llvm", "bin", "libclang.dll")
 $sysroot = [System.IO.Path]::Combine($sdk, "sysroot")
-$cmakeToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")
+$cmakeSdkToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")
+$cmakeToolchain = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-cmake-toolchain.cmake")
 $linker = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-clang.cmd")
 
-$requiredFiles = @($clang, $clangxx, $ar, $libclang, $cmakeToolchain)
+$requiredFiles = @($clang, $clangxx, $ar, $libclang, $cmakeSdkToolchain, $cmakeToolchain)
 foreach ($path in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction SilentlyContinue)) {
         Stop-OhosEnv "required OpenHarmony SDK file is missing: $path"

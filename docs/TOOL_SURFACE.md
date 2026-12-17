@@ -17,7 +17,7 @@ Implementation sources:
 
 ## Default-active contract
 
-By default, Work and Operate turns start with these seven model-facing names.
+By default, Work and Operate turns start with exactly seven model-facing names.
 Plan starts with the same list without `bash`.
 Entering or leaving Plan can change the tools array and require the provider
 to rebuild the affected cache prefix. A re-pin attributed to the mode change

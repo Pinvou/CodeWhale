@@ -26,14 +26,13 @@ edition = "2021"
 rust-version = "1.66"
 
 include = [
-    "COPYRIGHT", 
-    "LICENSE-MIT", 
-    "LICENSE-APACHE", 
-    "README.md", 
-    "CARGO.toml", 
-    "src/**/*.rs", 
-    "benches/**/*.rs", 
-    "tests/**/*.rs",
+    "COPYRIGHT",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md",
+    "CARGO.toml",
+    "src/**/*.rs",
+    "benches/**/*.rs",
 ]
 
 [dependencies]

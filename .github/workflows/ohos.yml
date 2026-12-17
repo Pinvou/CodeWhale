@@ -10,6 +10,7 @@ on:
       - 'crates/**'
       - 'scripts/ohos/**'
       - 'scripts/ohos-env.sh'
+      - 'scripts/ohos-env.ps1'
       - 'scripts/release/check-ohos-deps.sh'
   pull_request:
     branches: [main, master]
@@ -20,6 +21,7 @@ on:
       - 'crates/**'
       - 'scripts/ohos/**'
       - 'scripts/ohos-env.sh'
+      - 'scripts/ohos-env.ps1'
       - 'scripts/release/check-ohos-deps.sh'
   schedule:
     - cron: '47 7 * * 1'
@@ -40,9 +42,9 @@ env:
 
 jobs:
   cargo-check:
-    name: cargo check (aarch64-unknown-linux-ohos)
+    name: cargo build (aarch64-unknown-linux-ohos)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust target
@@ -60,7 +62,7 @@ jobs:
           components: native
           cache: true
           mirror: true
-      - name: Check Codewhale TUI with the real SDK/sysroot
+      - name: Build and link Codewhale TUI with the real SDK/sysroot
         shell: bash
         env:
           OHOS_NATIVE_SDK: ${{ steps.ohos-sdk.outputs.ohos_sdk_native }}
@@ -69,4 +71,4 @@ jobs:
           test -x "${OHOS_NATIVE_SDK}/llvm/bin/clang"
           test -d "${OHOS_NATIVE_SDK}/sysroot"
           . ./scripts/ohos-env.sh
-          cargo check --target aarch64-unknown-linux-ohos -p codewhale-tui --locked
+          cargo build --target aarch64-unknown-linux-ohos -p codewhale-tui --locked

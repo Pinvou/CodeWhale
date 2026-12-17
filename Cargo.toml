@@ -38,9 +38,9 @@ edition = "2024"
 # toolchain fails on the lock itself no matter what this workspace declares.
 # The former "hold aes at 0.9.2 to keep 1.88" stance is no longer
 # load-bearing for the MSRV (the lock resolves aes 0.9.4 through
-# secret-service/keyring, which itself requires 1.89); going back down
-# requires the whole locked graph to drop every 1.89-requiring crate, not
-# just this declaration.
+# secret-service/keyring, and aes 0.9.4 itself declares rust-version 1.89);
+# going back down requires the whole locked graph to drop every 1.89-requiring
+# crate, not just this declaration.
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Hmbown/CodeWhale"
@@ -65,7 +65,7 @@ encoding_rs = "0.8"
 # exercises it under dev-dependencies); keep the jsonschema/referencing/
 # jsonschema-regex stack aligned (syntect still carries its own fancy-regex
 # 0.16 line, documented in deny.toml).
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.61", default-features = false, features = ["idna"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
 # NOT "parallel": the Workflow VM stays single-threaded and bridges to the
 # multi-thread engine over channels (see crates/workflow-js).
@@ -128,9 +128,13 @@ codegen-units = 1
 # under-measures them on CJK terminals and cell offsets drift. (#4479)
 [patch.crates-io]
 # The vendored directory carries pristine 0.2.3 plus the #4479 override at
-# its three call points (`UnicodeWidthChar::width`, `UnicodeWidthStr::width`
-# and `char_iter_width`); its manifest additionally drops pristine's
-# `[[test]]` target — the upstream suite asserts the unpatched widths of the
-# overridden ranges (and one case needs `tests/emoji-test.txt`, which the
-# 0.2.3 tarball does not ship), so it fails by design under the override.
+# the char-width entry point and the lookup layer used by `str::width` /
+# `char_iter_width` (so emoji presentation/ZWJ sequences are not
+# double-counted); its manifest additionally drops pristine's `[[test]]`
+# target — the upstream suite asserts the unpatched widths of the overridden
+# ranges (and one case needs `tests/emoji-test.txt`, which the 0.2.3 tarball
+# does not ship), so it fails by design under the override.
 unicode-width = { path = "patches/unicode-width-0.2.3" }
+# `patches/unicode-width-0.2.2/` is retained unchanged as a compatibility path
+# for the parent Pinvou workspaces, which still declare that path and version
+# until their coordinated submodule bump migrates them to 0.2.3.

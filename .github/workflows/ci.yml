@@ -31,6 +31,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -Dwarnings
+  # Pin the macOS runtime floor for C/asm dependencies instead of inheriting
+  # the runner SDK's minimum.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
   # Test threads share a process and tokio/async frames run deep; the default
   # 2 MiB stack overflowed sporadically in runtime_api::tests::start_turn_*
   # under load and aborted the whole lib suite (signal 6). 8 MiB is the

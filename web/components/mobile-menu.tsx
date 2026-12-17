@@ -131,9 +131,9 @@ export function MobileMenu({
     // Tailwind's xl boundary hides the compact controls. Close immediately
     // when a live resize crosses it so an invisible sheet cannot retain the
     // body's scroll lock.
-    // Match Tailwind's `xl` breakpoint (80rem), not a fixed 1280px: the CSS
-    // boundary scales with the root font size, so a hardcoded px query would
-    // close the sheet while the desktop nav is still hidden at larger text.
+    // Match Tailwind's `xl` breakpoint (80rem), not a fixed 1280px: CSS
+    // media-query `rem` follows the browser's initial font size, so a
+    // hardcoded px query can disagree with the stylesheet's breakpoint.
     const desktop = window.matchMedia("(min-width: 80rem)");
     const onDesktop = (event: MediaQueryListEvent | MediaQueryList) => {
       if (event.matches) closeImmediately();

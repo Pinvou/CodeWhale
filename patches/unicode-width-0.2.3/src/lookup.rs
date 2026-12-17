@@ -331,6 +331,19 @@ pub(crate) fn width_in_generic<const IS_CJK: bool>(
         }
 
         let ret = lookup_width_generic::<IS_CJK>(c);
+        // Patched (#4479): the circled ranges are East Asian Ambiguous and
+        // render as 2 columns in CJK terminals. Override them here, at the
+        // point where no sequence/ligature rule has decided this character,
+        // so emoji presentation/ZWJ sequences that already account for the
+        // width are not double-counted. width_cjk is left untouched.
+        if !IS_CJK
+            && matches!(
+                c,
+                '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{3248}'..='\u{324F}'
+            )
+        {
+            return (2, ret.1);
+        }
         (ret.0 as i8, ret.1)
     }
 }

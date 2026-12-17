@@ -238,19 +238,25 @@ fn html_to_markdown_with_base_url(
                 else {
                     return handlers.fallback(element);
                 };
-                let content = handlers
-                    .walk_children(element.node, element.context)
-                    .content;
-                let trailing = &content[content.trim_end().len()..];
+                let content = handlers.walk_children_content(
+                    element.node,
+                    htmd::element_handler::Context {
+                        kind: htmd::element_handler::ContextKind::Inline,
+                        ..element.context
+                    },
+                );
+                let content = if element.context.literal {
+                    std::borrow::Cow::Borrowed(content.as_str())
+                } else {
+                    encode_line_endings(&content)
+                };
                 let destination = escape_link_destination(&destination);
                 let title = element
                     .node
                     .attr("title")
-                    .map(|title| {
-                        escape_link_title(&title.split_whitespace().collect::<Vec<_>>().join(" "))
-                    })
+                    .map(|title| escape_link_title(&title))
                     .map_or_else(String::new, |title| format!(" \"{title}\""));
-                Some(format!("[{}]({destination}{title}){trailing}", content.trim()).into())
+                Some(format!("[{content}]({destination}{title})").into())
             },
         )
         .build()
@@ -302,6 +308,23 @@ fn escape_link_destination(destination: &str) -> String {
         escaped.push('>');
     }
     escaped
+}
+
+/// Encode line endings as character references, matching htmd 0.7's built-in
+/// anchor handler so relative and absolute links emit the same Markdown.
+fn encode_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\r', '\n']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut encoded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\r' => encoded.push_str("&#13;"),
+            '\n' => encoded.push_str("&#10;"),
+            _ => encoded.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(encoded)
 }
 
 /// Match htmd 0.7's quoted link-title escaping: backslashes and ampersands
@@ -941,6 +964,38 @@ mod tests {
             markdown.contains(r#"[Go](https://example.com/x?a=1\&copy;=2 "a\\ b \& c")"#),
             "{markdown}"
         );
+    }
+
+    #[test]
+    fn relative_links_match_the_built_in_anchor_handler() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let cases = [
+            (
+                r#"<a href="{href}" title="a  b">Go</a>"#,
+                r#"<a href="{href}" title="a  b">Go</a>"#,
+            ),
+            (
+                r#"<a href="{href}">  spaced  </a> tail"#,
+                r#"<a href="{href}">  spaced  </a> tail"#,
+            ),
+            (
+                r#"<a href="{href}"><ul><li>one</li><li>two</li></ul></a>"#,
+                r#"<a href="{href}"><ul><li>one</li><li>two</li></ul></a>"#,
+            ),
+            (
+                r#"<a href="{href}" title="line&#10;break">Go</a>"#,
+                r#"<a href="{href}" title="line&#10;break">Go</a>"#,
+            ),
+        ];
+        for (relative, absolute) in cases {
+            let relative_html = relative.replace("{href}", "/x");
+            let absolute_html = absolute.replace("{href}", "https://example.com/x");
+            let relative_md =
+                html_to_markdown_with_base_url(&relative_html, &base).expect("relative markdown");
+            let absolute_md =
+                html_to_markdown_with_base_url(&absolute_html, &base).expect("absolute markdown");
+            assert_eq!(relative_md, absolute_md, "html: {relative_html}");
+        }
     }
 
     #[tokio::test]

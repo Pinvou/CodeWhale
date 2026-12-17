@@ -7,9 +7,9 @@ This page covers Codewhale on HarmonyOS PC and OpenHarmony cross-build setups.
 | Target | Codewhale tier | CI coverage | Distribution |
 | --- | --- | --- | --- |
 | HarmonyOS PC with a glibc-compatible userspace | Tier 1 Linux ARM64 runtime | Covered by the Linux ARM64 release build | GitHub release binaries; npm secondary |
-| `aarch64-unknown-linux-ohos` (OpenHarmony) | Tier 2 cross-build target | `codewhale-tui` is checked with a real OpenHarmony native SDK/sysroot | Build from source; no prebuilt release asset |
+| `aarch64-unknown-linux-ohos` (OpenHarmony) | Tier 2 cross-build target | `codewhale-tui` is built and linked with a real OpenHarmony native SDK/sysroot | Build from source; no prebuilt release asset |
 
-Tier 2 means every relevant source change is compile-checked, but maintainers do
+Tier 2 means every relevant source change is compile- and link-checked, but maintainers do
 not promise a release binary or full device-level runtime testing. The CI job
 uses the published OpenHarmony 6.1 native SDK; it deliberately fails if the SDK,
 Clang, or sysroot is unavailable rather than substituting host headers or a stub
@@ -43,10 +43,13 @@ The repository does not check in machine-specific SDK paths. Set
 contains `llvm/bin`, `sysroot`, and `build/cmake/ohos.toolchain.cmake`.
 
 The host also needs a `cmake` executable on `PATH`: `aws-lc-sys` does not
-support its cc builder for `target_env=ohos` and falls back to CMake. The
-common toolchain sets `CMAKE_SYSTEM_NAME=OHOS`; verify the final link with a
-real SDK build, since CMake may leave `UNIX` unset and skip some aarch64
-assembly sources that `aws-lc` expects on `__aarch64__`/`__linux__` targets.
+support its cc builder for `target_env=ohos` and falls back to CMake. The setup
+scripts point `CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos` at
+`scripts/ohos/ohos-cmake-toolchain.cmake`, which includes the SDK's toolchain
+and identifies the system as Linux so CMake sets `UNIX`; without that, CMake
+leaves `UNIX` unset for `CMAKE_SYSTEM_NAME=OHOS` and skips aarch64 assembly
+sources that `aws-lc` expects on `__aarch64__`/`__linux__` targets. The CI job
+runs a final `cargo build` link with the real SDK/sysroot to keep this honest.
 
 On Windows PowerShell:
 

@@ -153,6 +153,30 @@ pub struct StoredMcpOAuthTokens {
     pub token_response: WrappedOAuthTokenResponse,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Scopes granted by the token response, retained across a refresh whose
+    /// response omits `scope` (legal per RFC 6749 when unchanged) so the next
+    /// refresh still sends the grant to providers that require it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_scopes: Option<Vec<String>>,
+}
+
+fn token_response_scopes(response: &OAuthTokenResponse) -> Option<Vec<String>> {
+    let scopes: Vec<String> = response
+        .scopes()
+        .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
+        .unwrap_or_default();
+    (!scopes.is_empty()).then_some(scopes)
+}
+
+fn refresh_scopes_for(tokens: &StoredMcpOAuthTokens) -> Vec<String> {
+    token_response_scopes(&tokens.token_response.0)
+        .or_else(|| {
+            tokens
+                .granted_scopes
+                .clone()
+                .filter(|scopes| !scopes.is_empty())
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,13 +302,10 @@ async fn manager_from_stored_tokens(
     };
     // rmcp 3.13 omits `scope` on refresh unless the manager is given the
     // granted scopes explicitly; providers such as Azure AD v2 require it.
-    // Earlier rmcp versions always sent the original grant.
-    let refresh_scopes: Vec<String> = tokens
-        .token_response
-        .0
-        .scopes()
-        .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
-        .unwrap_or_default();
+    // Earlier rmcp versions always sent the recorded grant. Prefer the
+    // token response's scopes, falling back to scopes retained from an
+    // earlier response that omitted `scope`.
+    let refresh_scopes = refresh_scopes_for(tokens);
     if !refresh_scopes.is_empty() {
         manager.set_refresh_scopes(refresh_scopes);
     }
@@ -552,6 +573,7 @@ impl McpOAuthRuntime {
         };
 
         let new_response = WrappedOAuthTokenResponse(credentials.clone());
+        let response_scopes = token_response_scopes(&credentials);
         let mut last = self.inner.last_tokens.lock().await;
         let same_token = last
             .as_ref()
@@ -562,12 +584,19 @@ impl McpOAuthRuntime {
         } else {
             compute_expires_at_millis(&credentials)
         };
+        let granted_scopes = response_scopes.or_else(|| {
+            last.as_ref().and_then(|previous| {
+                token_response_scopes(&previous.token_response.0)
+                    .or_else(|| previous.granted_scopes.clone())
+            })
+        });
         let stored = StoredMcpOAuthTokens {
             server_name: self.inner.server_name.clone(),
             url: self.inner.url.clone(),
             client_id,
             token_response: new_response,
             expires_at,
+            granted_scopes,
         };
         if last.as_ref() != Some(&stored) {
             save_oauth_tokens(&stored)?;
@@ -1395,12 +1424,14 @@ impl OauthLoginFlow {
                 .context("reading MCP OAuth credentials")?;
             let credentials =
                 credentials.ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
+            let granted_scopes = token_response_scopes(&credentials);
             Ok(StoredMcpOAuthTokens {
                 server_name: self.server_name.clone(),
                 url: self.server_url.clone(),
                 client_id,
                 expires_at: compute_expires_at_millis(&credentials),
                 token_response: WrappedOAuthTokenResponse(credentials),
+                granted_scopes,
             })
         }
         .await;

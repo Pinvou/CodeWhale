@@ -2,9 +2,9 @@ name: Web Frontend
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, pinvou3-clean]
   pull_request:
-    branches: [master, main]
+    branches: [master, main, pinvou3-clean]
   workflow_dispatch:
 
 permissions:

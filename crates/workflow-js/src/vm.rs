@@ -360,15 +360,16 @@ async fn run_in_vm(
             // aborts the pending pump, so a cancelled run usually fails its
             // last queued job on the way out.
             if cancel.is_cancelled() {
-                return Err(WorkflowJsError::Cancelled);
+                Err(WorkflowJsError::Cancelled)
+            } else {
+                let message = context
+                    .async_with(async |ctx| job_exception_message(&ctx, job_err))
+                    .await
+                    .unwrap_or_else(|_| JOB_ERROR_FALLBACK.to_string());
+                Err(WorkflowJsError::Script(format!(
+                    "unhandled exception in a queued job: {message}"
+                )))
             }
-            let message = context
-                .async_with(async |ctx| job_exception_message(&ctx, job_err))
-                .await
-                .unwrap_or_else(|_| JOB_ERROR_FALLBACK.to_string());
-            return Err(WorkflowJsError::Script(format!(
-                "unhandled exception in a queued job: {message}"
-            )));
         }
     };
     drop(context);
@@ -534,28 +535,55 @@ fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError 
 const JOB_ERROR_FALLBACK: &str = "a queued job threw an exception";
 
 /// Recover the thrown exception behind a failed pending job while the
-/// context is still alive. Error objects render as `message` plus their
-/// stack, plain strings verbatim; anything else (and any recovery failure)
-/// keeps the neutral fallback text.
+/// context is still alive. Error objects render as `Name: message` (or the
+/// name alone for a message-less error) plus their stack; strings verbatim;
+/// other objects via a string `message` property; primitives through JS string
+/// coercion. Only an unavailable value or an unrecoverable object falls back
+/// to the neutral text.
 fn job_exception_message(ctx: &Ctx<'_>, job_err: JobError) -> String {
     let Ok(value) = job_err.into_value(ctx) else {
         return JOB_ERROR_FALLBACK.to_string();
     };
     if value.is_object() {
-        // Error objects: lead with the message, keep the stack when present.
-        if let Some(exception) = value.into_object().and_then(Exception::from_object) {
-            let message = exception.message().unwrap_or_else(|| "Error".to_string());
-            return match exception.stack() {
-                Some(stack) if !stack.is_empty() => format!("{message}\n{stack}"),
-                _ => message,
+        let Some(object) = value.into_object() else {
+            return JOB_ERROR_FALLBACK.to_string();
+        };
+        if let Some(exception) = Exception::from_object(object.clone()) {
+            let name = exception
+                .as_object()
+                .get::<_, Option<rquickjs::Coerced<String>>>("name")
+                .ok()
+                .flatten()
+                .map(|name| name.0)
+                .filter(|name| !name.is_empty());
+            let message = exception.message().unwrap_or_default();
+            let message = message.trim();
+            let headline = match (name.as_deref(), message.is_empty()) {
+                (Some(name), true) => name.to_string(),
+                (Some(name), false) if message != name => format!("{name}: {message}"),
+                (_, false) => message.to_string(),
+                (None, true) => "Error".to_string(),
             };
+            return match exception.stack() {
+                Some(stack) if !stack.is_empty() => format!("{headline}\n{stack}"),
+                _ => headline,
+            };
+        }
+        if let Ok(Some(message)) = object.get::<_, Option<rquickjs::Coerced<String>>>("message") {
+            let message = message.0;
+            if !message.is_empty() {
+                return message;
+            }
         }
         return JOB_ERROR_FALLBACK.to_string();
     }
-    if let Some(text) = value.into_string()
+    if let Some(text) = value.clone().into_string()
         && let Ok(text) = text.to_string_lossy()
     {
         return text;
+    }
+    if let Ok(text) = value.get::<rquickjs::Coerced<String>>() {
+        return text.0;
     }
     JOB_ERROR_FALLBACK.to_string()
 }

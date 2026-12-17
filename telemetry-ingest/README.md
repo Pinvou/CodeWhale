@@ -56,7 +56,7 @@ context if the deployed network cannot satisfy the invariant. Local fetch
 mocks do not prove edge behavior. See [Cloudflare's header behavior](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip-in-worker-subrequests).
 
 The cross-repository CWC contract is generated, not independently authored:
-`node scripts/export-product-schema.mjs` (Node 22.19+) exports
+`node scripts/export-product-schema.mjs` (Node `^22.19.0`, `^24.0.0`, or `>=26.0.0`; the same range as `package.json` `engines`) exports
 `schema/cwc-product-v3.schema.json` from this validator's constants. The v2
 artifact remains available for existing clients. It accepts
 only `web-app` / `desktop`, one closed `product_usage` event, and the fixed

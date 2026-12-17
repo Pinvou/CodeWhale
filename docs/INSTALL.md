@@ -107,27 +107,27 @@ Android/Termux is preview pending real-device QA. Linux ARM64 is available from
 v0.8.8 onward. Linux RISC-V prebuilts are paused because the release pipeline
 builds no riscv64 target; the engine is no longer the blocker (the locked
 `rquickjs-sys` 0.15 ships `riscv64gc-unknown-linux-gnu` bindings), so source
-builds are supported (no prebuilt asset is published yet).
+builds are supported (no prebuilt asset or CI leg is published yet).
 
 | Platform | Architecture | GitHub release asset | npm install | `cargo install` |
 | ------------ | ------------ | ----------------------------------------------------- | :---------: | :-------------: |
 | Linux | x64 (x86_64) | `codewhale-linux-x64`, `codew-linux-x64` | ✅ | ✅ |
 | Linux | arm64 | `codewhale-linux-arm64`, `codew-linux-arm64` | ✅ | ✅ |
 | Android / Termux | arm64 (aarch64) | `codewhale-android-arm64.tar.gz` (published in v0.9.11; device support is preview) | ⚠️⁴ preview | ⚠️⁴ preview |
-| Linux | riscv64 | no prebuilt (source build works; bindings shipped) | ❌¹ | ✅³ |
+| Linux | riscv64 | no prebuilt (source build supported; no CI leg; bindings shipped) | ❌¹ | ✅³ |
 | macOS | x64 | `codewhale-macos-x64`, `codew-macos-x64` | ✅ | ✅ |
 | macOS | arm64 (M-series) | `codewhale-macos-arm64`, `codew-macos-arm64` | ✅ | ✅ |
 | Windows | x64 | `codewhale-windows-x64.exe`, `codew-windows-x64.exe` | ✅ | ✅ |
 | Windows | arm64 | `codewhale-windows-arm64.exe`, `codew-windows-arm64.exe` | ✅ | ✅ |
 | Linux x64 or arm64 on musl (Alpine) | native arch | matching static Linux asset | ✅ (static) | ✅ |
 | Other Linux (musl on other arches) | — | build from source | ❌¹ | ✅² |
-| FreeBSD 14+ | x64, arm64 | `cargo install codewhale-cli --locked` (no prebuilt; see § FreeBSD) | ❌ | ✅² |
+| FreeBSD 14+ / OpenBSD | x64, arm64 | `cargo install codewhale-cli --locked` (no prebuilt; see § FreeBSD) | ❌ | ✅² |
 
 ¹ The npm package will exit with a clear error and point you here.
-² Provided your toolchain can compile a recent Rust workspace; see
-  [Build from source](#7-build-from-source) below. OpenBSD still needs an
-  `rquickjs-sys` OpenBSD binding or a bindgen gate before source builds can
-  complete.
+² Provided your toolchain can compile a recent Rust workspace and has
+  `libclang` for `rquickjs-sys` bindgen (FreeBSD and OpenBSD both activate the
+  bindgen gate in `crates/workflow-js/Cargo.toml`; neither has a CI probe or a
+  prebuilt asset). See [Build from source](#7-build-from-source) below.
 ³ Provided your toolchain can compile a recent Rust workspace; the locked
   `rquickjs-sys` 0.15 ships the RISC-V bindings. See [Build from source](#7-build-from-source) below.
 ⁴ The v0.9.12 source-candidate npm wrapper recognizes Android arm64 and resolves
@@ -370,7 +370,7 @@ not create that alias, so define a shell alias yourself if you want the shorter
 name.
 
 ```bash
-# Requires Rust 1.88+ (https://rustup.rs)
+# Requires Rust 1.89+ (https://rustup.rs)
 cargo install codewhale-cli --locked   # installs `codewhale`
 codewhale --version
 ```
@@ -717,7 +717,8 @@ commands.
 This is the catch-all for platforms we don't ship, including musl non-x64,
 LoongArch, FreeBSD, and pre-2024 ARM64 distros. Linux RISC-V source builds
 use the `riscv64gc-unknown-linux-gnu` bindings shipped since `rquickjs-sys`
-0.15; the release pipeline still publishes no riscv64 target.
+0.15; the release pipeline still publishes no riscv64 target and no CI job
+builds that target.
 
 ### Prerequisites
 
