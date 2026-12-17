@@ -1858,6 +1858,23 @@ pub fn wire_dialect_prefers_anthropic(wire: Option<&str>) -> bool {
     )
 }
 
+/// Whether a provider kind honors a per-config `wire` dialect override.
+///
+/// `Custom` tables gain the three-way dialect switch, and the Fixed
+/// dual-wire families (MiniMax, Model Studio Token/Coding Plan) select their
+/// vendor Anthropic endpoint from the same key. Other built-ins keep their
+/// descriptor policy and ignore stray overrides.
+#[must_use]
+pub fn provider_kind_accepts_wire_override(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::Custom
+            | ProviderKind::Minimax
+            | ProviderKind::ModelstudioTokenPlan
+            | ProviderKind::ModelstudioCodingPlan
+    )
+}
+
 /// Whether a per-config `wire` dialect string names the OpenAI Responses
 /// endpoint. See [`wire_dialect_prefers_anthropic`] for the sharing contract.
 #[must_use]
