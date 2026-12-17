@@ -1135,7 +1135,8 @@ fn collapse_whitespace(value: &str) -> String {
 /// dots). Any other character breaks the run, so punctuation between
 /// unrelated numbers does not accumulate: `2024-02-01` bridges to 8
 /// digits, and a comma-separated list stays flat.
-const DIGIT_RUN_SEPARATORS: [char; 6] = [' ', '-', '－', '–', '—', '.'];
+const DIGIT_RUN_SEPARATORS: [char; 10] =
+    [' ', '-', '－', '–', '—', '.', '(', ')', '/', '+'];
 
 fn has_digit_run(value: &str, min_run: usize) -> bool {
     let mut run = 0;
@@ -1184,7 +1185,11 @@ fn looks_like_email(value: &str) -> bool {
             let Some((left, right)) = token.split_once('@') else {
                 return false;
             };
-            !left.is_empty() && right.contains('.') && right.len() >= 3
+            let last_label = right.rsplit('.').next().unwrap_or("");
+            !left.is_empty()
+                && right.contains('.')
+                && right.len() >= 3
+                && last_label.chars().any(|ch| ch.is_ascii_alphabetic())
         })
 }
 
