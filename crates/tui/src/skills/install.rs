@@ -1224,6 +1224,7 @@ fn stage_tarball(bytes: &[u8], skills_dir: &Path, max_size: u64) -> Result<Stage
     })
 }
 
+#[derive(Debug)]
 struct TarballScan {
     /// Skill name from SKILL.md frontmatter.
     skill_name: String,
@@ -1268,13 +1269,12 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             has_claude_plugin_manifest = true;
         }
 
-        // Track total size against `max_size` (uncompressed). We honor `header
-        // .size` rather than streaming-read every file; tar archives are
-        // self-describing so this is reliable for non-malicious inputs and
-        // catches the gzip-bomb case.
-        if let Ok(size) = header.size() {
-            total_size = add_entry_size(total_size, size, max_size)?;
-        }
+        // Track total size against `max_size` (uncompressed). Use the
+        // entry's effective size (PAX/GNU extended headers override the raw
+        // ustar header), taking the max with the raw header so a tiny
+        // malformed header cannot hide a huge PAX size.
+        let declared_size = entry.size().max(header.size().unwrap_or(0));
+        total_size = add_entry_size(total_size, declared_size, max_size)?;
 
         // Detect prefix from the first entry. GitHub archives wrap everything
         // in `<repo>-<branch>/`; direct tarballs may have no prefix. We treat
@@ -1312,9 +1312,13 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             if let Some(candidate) = skill_md_candidate(&stripped) {
                 skill_md_candidate_count += 1;
                 let mut buf = Vec::new();
-                entry
+                let mut limited = (&mut entry).take(declared_size.saturating_add(1));
+                limited
                     .read_to_end(&mut buf)
                     .context("failed to read SKILL.md from archive")?;
+                if buf.len() as u64 > declared_size {
+                    return Err(InstallError::OversizedTarball { limit: max_size }.into());
+                }
                 // Prefer the most explicit match: repo-root SKILL.md first,
                 // then known skill-directory layouts, then a single nested
                 // `<name>/SKILL.md` repository.
@@ -1488,12 +1492,22 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                 fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create dir {}", parent.display()))?;
             }
-            // Read into a buffer so we can enforce `max_size`. Files inside
-            // a SKILL bundle are small; copying through a buffer is fine.
+            let declared_size = entry.size().max(header.size().unwrap_or(0));
+            let remaining = max_size.saturating_sub(total_size);
+            if declared_size > remaining {
+                return Err(InstallError::OversizedTarball { limit: max_size }.into());
+            }
+            // Read into a buffer so we can enforce `max_size`; bound the read
+            // by the declared size (+1 to detect a lying header) so a hostile
+            // PAX/ustar mismatch cannot allocate an unbounded buffer.
             let mut buf = Vec::new();
-            entry
+            let mut limited = (&mut entry).take(declared_size.saturating_add(1));
+            limited
                 .read_to_end(&mut buf)
                 .with_context(|| format!("failed to read {}", path.display()))?;
+            if buf.len() as u64 > declared_size {
+                return Err(InstallError::OversizedTarball { limit: max_size }.into());
+            }
             total_size = add_entry_size(total_size, buf.len() as u64, max_size)?;
             let mut out = fs::OpenOptions::new()
                 .create_new(true)
@@ -1810,6 +1824,74 @@ mod tests {
         ] {
             assert!(!entry_type_is_link(other), "{other:?} must not be a link");
         }
+    }
+
+
+fn raw_pax_size_tarball(path: &[u8], pax_size: u64) -> Vec<u8> {
+    use std::io::Write as _;
+    fn header(name: &[u8], size: u64, entry_type: u8) -> [u8; 512] {
+        let mut header = [0_u8; 512];
+        header[..name.len()].copy_from_slice(name);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", size);
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = entry_type;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        let checksum = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        header
+    }
+    let body = format!(" size={pax_size}\n");
+    let mut length = body.len() + 1;
+    loop {
+        let record = format!("{length}{body}");
+        if record.len() == length {
+            break;
+        }
+        length = record.len();
+    }
+    let record = format!("{length}{body}");
+    let pax_header = header(b"PaxHeaders.X/entry", record.len() as u64, b'x');
+    let file_header = header(path, 0, b'0');
+    let mut tar_bytes = Vec::new();
+    tar_bytes.extend_from_slice(&pax_header);
+    tar_bytes.extend_from_slice(record.as_bytes());
+    let pad = (512 - record.len() % 512) % 512;
+    tar_bytes.extend(std::iter::repeat_n(0, pad));
+    tar_bytes.extend_from_slice(&file_header);
+    tar_bytes.extend(std::iter::repeat_n(0, 1024));
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&tar_bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn raw_pax_size_override_is_rejected_against_the_cap() {
+        let bytes = raw_pax_size_tarball(b"repo-main/SKILL.md", 10 * 1024 * 1024 * 1024);
+        let err = scan_tarball(&bytes, 512).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<InstallError>(), Some(InstallError::OversizedTarball { .. })),
+            "a PAX size override must be caught by the scan cap, got: {err:#}"
+        );
+        let scan = TarballScan {
+            skill_name: "demo".to_string(),
+            prefix: "repo-main".to_string(),
+            skill_root: String::new(),
+        };
+        let dest = std::env::temp_dir().join(format!("pax-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let err = extract_into(&scan, &bytes, &dest, 512).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<InstallError>(), Some(InstallError::OversizedTarball { .. })),
+            "extraction must also reject the PAX size override, got: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]

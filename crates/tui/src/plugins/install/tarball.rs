@@ -75,10 +75,9 @@ pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
         if !is_safe_path(&path) {
             return Err(PluginInstallError::PathTraversal(path_str).into());
         }
-        if let Ok(size) = header.size() {
-            total_size = add_entry_size(total_size, size, max_size)
-                .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
-        }
+        let declared_size = entry.size().max(header.size().unwrap_or(0));
+        total_size = add_entry_size(total_size, declared_size, max_size)
+            .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
         if header.entry_type().is_file()
             && path.file_name().is_some_and(|name| {
                 name == std::ffi::OsStr::new(crate::plugins::agent_plugin::PLUGIN_JSON_NAME)
@@ -175,10 +174,19 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                 fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create dir {}", parent.display()))?;
             }
+            let declared_size = entry.size().max(header.size().unwrap_or(0));
+            let remaining = max_size.saturating_sub(total_size);
+            if declared_size > remaining {
+                return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
+            }
             let mut buf = Vec::new();
-            entry
+            let mut limited = (&mut entry).take(declared_size.saturating_add(1));
+            limited
                 .read_to_end(&mut buf)
                 .with_context(|| format!("failed to read {}", path.display()))?;
+            if buf.len() as u64 > declared_size {
+                return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
+            }
             total_size = add_entry_size(total_size, buf.len() as u64, max_size)
                 .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
             let mut out = fs::OpenOptions::new()
