@@ -4565,6 +4565,14 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
     if !schema_within_structural_depth_limit(schema) {
         return None;
     }
+    // Fresh CR residual: the structural guard skips annotation / x-* subtrees,
+    // and the merge below clones branch property schemas — a depth bomb parked
+    // in a composition branch must stop processing HERE, not after the
+    // internal sanitize's own (stateless) depth refusal. Returning None is
+    // the same contract as the structural-guard refusal above.
+    if !value_within_global_depth_limit(schema) {
+        return None;
+    }
     let dependent_note = drop_dependent_keywords(schema);
     // The composition note is computed on the AUTHORED shape — the group
     // labels must name the parameter groups the model was offered, and
@@ -4697,6 +4705,13 @@ const STRICT_CONTINUATION_PARAMETERS: [&str; 6] = [
 /// Returns the same style of description note as [`sanitize_for_responses`].
 pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
     if !schema_within_structural_depth_limit(schema) {
+        return None;
+    }
+    // Fresh CR residual: same as the Responses entry — the merge below
+    // clones branch property schemas, so a depth bomb parked in a
+    // composition branch must stop processing here. Returning None is
+    // the same contract as the structural-guard refusal above.
+    if !value_within_global_depth_limit(schema) {
         return None;
     }
     // The specific required-group sentences for the composition keywords
@@ -49018,40 +49033,97 @@ mod strict_fixwave_bound_lanes {
     // first and ships the hostile value verbatim on refusal; reaching the
     // asserts without a stack exhaustion is the pin.
     // ------------------------------------------------------------------
-    #[test]
-    fn public_entries_survive_a_deep_x_ui_bomb() {
+    fn depth_bomb() -> Value {
         let mut deep = json!("leaf");
         for _ in 0..(SERIALIZED_LEN_MAX_DEPTH + 500) {
             deep = json!([deep]);
         }
+        deep
+    }
+
+    // x-ui ONLY — no `not:` sibling, so the OLD structural guard (which
+    // counts `not:` depth) cannot be what passes this test: only the new
+    // whole-document gate refusal, shipping the value verbatim, can.
+    #[test]
+    fn sanitize_ships_a_depth_bomb_verbatim() {
         let schema = json!({
             "type": "object",
             "properties": {"p": {"type": "string"}},
             "required": ["p"],
-            "x-ui": deep,
-            "not": deep
+            "x-ui": depth_bomb()
         });
-
         let mut direct = schema.clone();
         sanitize(&mut direct);
         assert_eq!(
             direct, schema,
             "sanitize must ship the refused value verbatim"
         );
+    }
 
+    // The wrapper-covering shape the review asked for: the deep x-ui sits
+    // INSIDE a root composition branch, so the wrapper's merge pass would
+    // clone the bomb and rewrite the root (`anyOf` removed, `type` forced)
+    // if it kept processing after the internal sanitize's refusal. The
+    // wrapper must refuse INSTEAD — None with the authored shape intact.
+    #[test]
+    fn responses_wrapper_refuses_depth_bomb_before_merge() {
+        let schema = json!({
+            "anyOf": [
+                {"type": "object",
+                 "properties": {"p": {"type": "string", "x-ui": depth_bomb()}},
+                 "required": ["p"]},
+                {"type": "object",
+                 "properties": {"q": {"type": "string"}},
+                 "required": ["q"]}
+            ]
+        });
         let mut via_responses = schema.clone();
-        sanitize_for_responses(&mut via_responses);
-        assert!(
-            via_responses.is_object(),
-            "the Responses wrapper must survive the depth bomb"
+        let note = sanitize_for_responses(&mut via_responses);
+        assert_eq!(note, None, "a depth refusal must short-circuit the wrapper");
+        assert_eq!(
+            via_responses, schema,
+            "the wrapper must not merge, clone, or rewrite the refused shape"
         );
+    }
 
+    #[test]
+    fn anthropic_wrapper_refuses_depth_bomb_before_merge() {
+        let schema = json!({
+            "anyOf": [
+                {"type": "object",
+                 "properties": {"p": {"type": "string", "x-ui": depth_bomb()}},
+                 "required": ["p"]},
+                {"type": "object",
+                 "properties": {"q": {"type": "string"}},
+                 "required": ["q"]}
+            ]
+        });
         let mut via_anthropic = schema.clone();
-        sanitize_for_anthropic_messages(&mut via_anthropic);
-        assert!(
-            via_anthropic.is_object(),
-            "the Anthropic wrapper must survive the depth bomb"
+        let note = sanitize_for_anthropic_messages(&mut via_anthropic);
+        assert_eq!(note, None, "a depth refusal must short-circuit the wrapper");
+        assert_eq!(
+            via_anthropic, schema,
+            "the wrapper must not merge, clone, or rewrite the refused shape"
         );
+    }
+
+    // Keep-side for the OLD structural guard: a `not:` carrying the bomb is
+    // counted by the position-aware walk (its depth is schema structure),
+    // so that refusal predates the new gate and stays pinned separately.
+    #[test]
+    fn not_scenes_still_refuse_via_the_structural_guard() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"p": {"type": "string"}},
+            "required": ["p"],
+            "not": depth_bomb()
+        });
+        assert!(
+            !schema_within_structural_depth_limit(&schema),
+            "the structural guard counts not: subtrees and refuses first"
+        );
+        let mut via_responses = schema.clone();
+        assert_eq!(sanitize_for_responses(&mut via_responses), None);
     }
 
     #[test]
