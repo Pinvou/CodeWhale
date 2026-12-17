@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(Standard)",
   "ConfigDefaultReasoning": "(Konfig/Standard)",
   "ConfigUnavailable": "(nicht verfügbar)",
+  "ConfiguredImageSearchUnavailable": "Die Bildersuche ist nicht verfügbar, wenn die Suche auf den konfigurierten Anbieter beschränkt ist.",
   "ConfigLabelProvider": "Aktiver Provider",
   "ConfigLabelBaseUrlDeepseek": "Provider-API-URL (DeepSeek-Route)",
   "ConfigLabelProviderUrl": "Provider-API-URL",

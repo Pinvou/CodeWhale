@@ -26,6 +26,182 @@ fn tool(name: &str) -> Tool {
     }
 }
 
+#[tokio::test]
+async fn forkguard_live_native_availability_preserves_static_denials() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LiveTool(&'static str, Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl ToolSpec for LiveTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "availability fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+        fn runtime_availability(&self) -> Option<bool> {
+            Some(self.1.load(Ordering::SeqCst))
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    for name in ["live_tool", "denied_tool", "outside_command"] {
+        registry.register(Arc::new(LiveTool(name, ready.clone())));
+    }
+    let mut deferred_first = tool("a_static");
+    let mut deferred_last = tool("z_static");
+    deferred_first.defer_loading = Some(true);
+    deferred_last.defer_loading = Some(true);
+    let mut policy = super::ToolSurfacePolicy::new(
+        registry,
+        Some(vec![
+            deferred_first,
+            tool("live_tool"),
+            deferred_last,
+            tool("denied_tool"),
+            tool("outside_command"),
+        ]),
+        AppMode::Agent,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        Some(vec![
+            "a_static".into(),
+            "live_tool".into(),
+            "z_static".into(),
+            "denied_tool".into(),
+        ]),
+        Some(vec!["denied_tool".into()]),
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let mut catalog = std::mem::take(&mut policy.catalog);
+    let mut active = std::mem::take(&mut policy.active_names);
+    let mut fallback = policy.initial_live_fallback.take();
+    let cache = ToolActivationCache::default();
+    let names = |catalog: &[Tool]| {
+        catalog
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&catalog), ["a_static", "z_static"]);
+    assert_eq!(active, HashSet::from(["a_static".into()]));
+    assert!(
+        policy
+            .registry
+            .execute_full("live_tool", json!({}))
+            .await
+            .is_err()
+    );
+    ready.store(true, Ordering::SeqCst);
+    assert!(policy.refresh_native_tools(
+        &mut catalog,
+        &mut active,
+        &cache,
+        AppMode::Agent,
+        &mut fallback
+    ));
+    assert_eq!(names(&catalog), ["a_static", "live_tool", "z_static"]);
+    assert_eq!(active, HashSet::from(["live_tool".into()]));
+    assert!(policy.denies_tool("denied_tool"));
+    assert!(!policy.passes_allow_list("outside_command"));
+    assert!(!policy.native_tool_unavailable("live_tool", &catalog));
+    assert_eq!(
+        policy
+            .registry
+            .execute_full("live_tool", json!({}))
+            .await
+            .unwrap()
+            .content,
+        "executed"
+    );
+    ready.store(false, Ordering::SeqCst);
+    assert!(policy.native_tool_unavailable("live_tool", &catalog));
+    assert!(
+        policy
+            .registry
+            .execute_full("live_tool", json!({}))
+            .await
+            .is_err()
+    );
+    assert!(policy.refresh_native_tools(
+        &mut catalog,
+        &mut active,
+        &cache,
+        AppMode::Agent,
+        &mut fallback
+    ));
+    assert_eq!(names(&catalog), ["a_static", "z_static"]);
+    assert_eq!(active, HashSet::from(["a_static".into()]));
+
+    // A live eager shell becoming available must leave Plan's ordinary
+    // deferred fallback on the wire while the shell is hidden by that mode.
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::new(LiveTool("bash", ready.clone())));
+    let mut deferred = tool("a_static");
+    deferred.defer_loading = Some(true);
+    let mut policy = super::ToolSurfacePolicy::new(
+        registry,
+        Some(vec![deferred, tool("bash")]),
+        AppMode::Plan,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        Some(vec!["a_static".into(), "bash".into()]),
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let mut catalog = std::mem::take(&mut policy.catalog);
+    let mut active = std::mem::take(&mut policy.active_names);
+    let mut fallback = policy.initial_live_fallback.take();
+    ready.store(true, Ordering::SeqCst);
+    assert!(policy.refresh_native_tools(
+        &mut catalog,
+        &mut active,
+        &cache,
+        AppMode::Plan,
+        &mut fallback
+    ));
+    let plan = super::mode_visible_catalog(&catalog, AppMode::Plan);
+    assert_eq!(
+        names(&super::active_tools_for_step(&plan, &active)),
+        ["a_static"]
+    );
+    assert!(!policy.refresh_native_tools(
+        &mut catalog,
+        &mut active,
+        &cache,
+        AppMode::Agent,
+        &mut fallback
+    ));
+    assert_eq!(
+        names(&super::active_tools_for_step(&catalog, &active)),
+        ["bash"]
+    );
+}
+
 #[test]
 fn forkguard_preserved_output_activates_only_available_retrieval_schema() {
     use crate::tools::spec::ToolResult;

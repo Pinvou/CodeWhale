@@ -523,6 +523,15 @@ pub enum Op {
         >,
     },
 
+    /// Observe the existing MCP pool without starting it or waiting for boot.
+    GetMcpRuntimeSnapshot {
+        tx: std::sync::Arc<
+            std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<Option<crate::mcp::McpManagerSnapshot>>>,
+            >,
+        >,
+    },
+
     /// Populate the engine-owned MCP pool once at UI boot and return a
     /// snapshot from that exact pool. This is not a config reload and never
     /// constructs a UI-owned discovery pool. Optional servers never block

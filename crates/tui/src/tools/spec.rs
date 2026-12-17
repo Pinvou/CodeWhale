@@ -626,6 +626,7 @@ pub struct ToolExecutionState {
     /// jobs can be attributed in UI surfaces.
     pub owner_agent_id: Option<String>,
     pub owner_agent_name: Option<String>,
+    pub(crate) active_host_tools: Option<Arc<std::collections::HashSet<String>>>,
     /// Tool call and engine turn that created long-running work through this
     /// context. Hosts use these stable identities to reconcile later updates
     /// with the originating transcript position.
@@ -761,6 +762,8 @@ pub struct ToolExecutionState {
     /// the host's attached-inference observer (mirrors
     /// `Config::runtime_thread_inference_unrelated`).
     pub runtime_thread_inference_unrelated: bool,
+    pub(crate) search_configured_only: bool,
+    pub(crate) locale: crate::localization::Locale,
     /// Opaque client for the active route's documented first-party search
     /// tool. It owns provider authentication internally and is attached only
     /// when the exact route capability says server-side search is supported.
@@ -793,6 +796,14 @@ impl std::ops::DerefMut for ToolContext {
 }
 
 impl ToolContext {
+    /// Limit explicit search to the configured provider. Native-provider search,
+    /// fallback providers and HTTP redirects are disabled for this context.
+    #[must_use]
+    pub fn with_configured_search_only(mut self) -> Self {
+        self.search_configured_only = true;
+        self
+    }
+
     /// Create an inert context for a registry that intentionally has no tools.
     ///
     /// Empty paths are deliberate: isolated Runtime Chat must not retain the
@@ -841,6 +852,7 @@ impl ToolContext {
                 file_read_tracker: new_shared_file_read_tracker(),
                 owner_agent_id: None,
                 owner_agent_name: None,
+                active_host_tools: None,
                 origin_tool_call_id: None,
                 origin_turn_id: None,
                 tool_authority,
@@ -882,6 +894,8 @@ impl ToolContext {
                 model_history_projection: None,
                 omit_legacy_context_updates: false,
                 runtime_thread_inference_unrelated: false,
+                search_configured_only: false,
+                locale: crate::localization::resolve_locale("auto"),
                 provider_native_search: None,
                 route_capabilities: codewhale_config::route::RouteCapabilities::default(),
                 workshop_vars: None,
@@ -966,6 +980,14 @@ impl ToolContext {
     pub(crate) fn with_origin_turn_id(mut self, turn_id: impl Into<String>) -> Self {
         self.origin_turn_id = Some(turn_id.into());
         self
+    }
+
+    /// Whether this host-injected native tool was in the model request for
+    /// this call. Plugin replacements and tools outside the active schema are omitted.
+    pub fn has_active_host_tool(&self, name: &str) -> bool {
+        self.active_host_tools
+            .as_ref()
+            .is_some_and(|tools| tools.contains(name))
     }
 
     /// Bind long-running work to the tool call that created it.
@@ -1519,6 +1541,16 @@ pub trait ToolSpec: Send + Sync {
 
     /// Returns the capabilities this tool has.
     fn capabilities(&self) -> Vec<ToolCapability>;
+
+    /// Opt in to live availability for a registered native tool. The engine
+    /// re-reads this policy before each model request and before execution.
+    /// Return `Some` on every check after opting in. Read precomputed state so
+    /// the check returns promptly without blocking, panicking, or causing side
+    /// effects. Session authority, approval, and input validation still apply
+    /// independently.
+    fn runtime_availability(&self) -> Option<bool> {
+        None
+    }
 
     /// Returns the approval requirement for this tool.
     fn approval_requirement(&self) -> ApprovalRequirement {

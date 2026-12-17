@@ -16,7 +16,7 @@
 //! What is deliberately stripped at this boundary:
 //!
 //! - `mpsc` / `oneshot` reply channels (`GetSessionSnapshot`,
-//!   `GetProviderRuntimeStatus`, `BootstrapMcp`, `RetryMcpServer`,
+//!   `GetProviderRuntimeStatus`, `GetMcpRuntimeSnapshot`, `BootstrapMcp`, `RetryMcpServer`,
 //!   `ReloadMcp`). Over the wire the reply is an `EventMsg` or a response
 //!   frame, not a channel.
 //! - `Arc<HookExecutor>` on `SendMessage`: hooks are host configuration, not
@@ -394,6 +394,8 @@ pub enum Op {
     GetSessionSnapshot,
     /// Request provider concurrency state; the reply travels out-of-band.
     GetProviderRuntimeStatus,
+    /// Read the live MCP pool without starting or refreshing it.
+    GetMcpRuntimeSnapshot,
     /// Populate the engine-owned MCP pool once at boot; reply out-of-band.
     BootstrapMcp,
     RetryMcpServer {
@@ -463,6 +465,7 @@ pub const OP_KINDS: &[&str] = &[
     "get_session_snapshot",
     "get_provider_runtime_status",
     "bootstrap_mcp",
+    "get_mcp_runtime_snapshot",
     "retry_mcp_server",
     "reload_mcp",
     "purge_context",
@@ -508,6 +511,7 @@ impl Op {
             Self::GetSessionSnapshot => "get_session_snapshot",
             Self::GetProviderRuntimeStatus => "get_provider_runtime_status",
             Self::BootstrapMcp => "bootstrap_mcp",
+            Self::GetMcpRuntimeSnapshot => "get_mcp_runtime_snapshot",
             Self::RetryMcpServer { .. } => "retry_mcp_server",
             Self::ReloadMcp { .. } => "reload_mcp",
             Self::PurgeContext => "purge_context",
@@ -693,6 +697,7 @@ mod tests {
             Op::GetSessionSnapshot,
             Op::GetProviderRuntimeStatus,
             Op::BootstrapMcp,
+            Op::GetMcpRuntimeSnapshot,
             Op::RetryMcpServer { name: "fs".into() },
             Op::ReloadMcp {
                 config_path: PathBuf::from("/tmp/mcp.json"),

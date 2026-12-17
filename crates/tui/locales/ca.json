@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(per defecte)",
   "ConfigDefaultReasoning": "(config/per defecte)",
   "ConfigUnavailable": "(no disponible)",
+  "ConfiguredImageSearchUnavailable": "La cerca d’imatges no està disponible quan la cerca es limita al proveïdor configurat.",
   "ConfigLabelProvider": "Proveïdor actiu",
   "ConfigLabelBaseUrlDeepseek": "URL de l'API del proveïdor (ruta DeepSeek)",
   "ConfigLabelProviderUrl": "URL de l'API del proveïdor",

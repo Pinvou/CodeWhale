@@ -5,7 +5,7 @@
 //! tool suggestions, and the small set of built-in advanced tools that are not
 //! registered by the normal runtime tool registry.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -396,7 +396,7 @@ pub(crate) fn ensure_advanced_tooling(
 pub(crate) fn initial_active_tools(catalog: &[Tool]) -> HashSet<String> {
     let mut active = HashSet::new();
     for tool in catalog {
-        if !tool.defer_loading.unwrap_or(false) || is_tool_search_tool(&tool.name) {
+        if is_initially_active(tool) {
             active.insert(tool.name.clone());
         }
     }
@@ -407,6 +407,19 @@ pub(crate) fn initial_active_tools(catalog: &[Tool]) -> HashSet<String> {
         active.insert(first.name.clone());
     }
     active
+}
+
+fn is_initially_active(tool: &Tool) -> bool {
+    !tool.defer_loading.unwrap_or(false) || is_tool_search_tool(&tool.name)
+}
+
+fn live_mode_fallback(catalog: &[Tool], mode: AppMode) -> Option<String> {
+    let visible = mode_visible_catalog(catalog, mode);
+    if visible.iter().any(is_initially_active) {
+        None
+    } else {
+        visible.first().map(|tool| tool.name.clone())
+    }
 }
 
 /// Remove names the bounded toolbox dropped — unavailable entries and
@@ -674,6 +687,10 @@ pub(super) struct ToolSurfacePolicy {
     pub(super) tool_schema_policy: crate::config::ToolSchemaPolicy,
     allowed_tools: Option<Vec<String>>,
     disallowed_tools: Option<Vec<String>>,
+    live_native_tools: Vec<(Tool, std::sync::Arc<dyn crate::tools::spec::ToolSpec>)>,
+    initial_catalog_order: HashMap<String, usize>,
+    dynamic_active_tools: Vec<&'static str>,
+    pub(super) initial_live_fallback: Option<String>,
     /// Hard per-turn cap on admitted tool calls (#4415). The turn loop copies
     /// this limit into its own admission counter at turn start; `None` means
     /// unlimited (the default), which keeps the admission gate inert.
@@ -714,7 +731,45 @@ impl ToolSurfacePolicy {
             catalog.retain(|tool| tool.name != REQUEST_USER_INPUT_NAME);
         }
 
-        let mut active_names = initial_active_tools(&catalog);
+        let mut live_native_tools = Vec::new();
+        let mut unavailable = HashSet::new();
+        for tool in &catalog {
+            let Some(spec) = registry.get(&tool.name) else {
+                continue;
+            };
+            if !registry.checks_runtime_availability(&tool.name) {
+                continue;
+            }
+            let available = spec.runtime_availability() == Some(true);
+            live_native_tools.push((tool.clone(), spec));
+            if !available {
+                unavailable.insert(tool.name.clone());
+            }
+        }
+        let initial_catalog_order = if live_native_tools.is_empty() {
+            HashMap::new()
+        } else {
+            catalog
+                .iter()
+                .enumerate()
+                .map(|(index, tool)| (tool.name.clone(), index))
+                .collect()
+        };
+        if !unavailable.is_empty() {
+            catalog.retain(|tool| !unavailable.contains(&tool.name));
+        }
+        let mut initial_live_fallback = None;
+        let mut active_names: HashSet<String> = if live_native_tools.is_empty() {
+            initial_active_tools(&catalog)
+        } else {
+            initial_live_fallback = live_mode_fallback(&catalog, mode);
+            catalog
+                .iter()
+                .filter(|tool| is_initially_active(tool))
+                .map(|tool| tool.name.clone())
+                .chain(initial_live_fallback.iter().cloned())
+                .collect()
+        };
         active_names.extend(dynamic_active_tools.iter().map(|name| (*name).to_string()));
         active_names.retain(|name| catalog.iter().any(|tool| tool.name == *name));
         let active = active_tools_for_request(
@@ -734,9 +789,110 @@ impl ToolSurfacePolicy {
             tool_schema_policy,
             allowed_tools,
             disallowed_tools,
+            live_native_tools,
+            initial_catalog_order,
+            dynamic_active_tools: dynamic_active_tools.to_vec(),
+            initial_live_fallback,
             max_tool_calls,
             questions_allowed,
         }
+    }
+
+    /// Update only tools which opted in at registry construction. Their
+    /// definitions already passed the turn's static allow and deny rules.
+    pub(super) fn refresh_native_tools(
+        &self,
+        catalog: &mut Vec<Tool>,
+        active: &mut HashSet<String>,
+        cache: &ToolActivationCache,
+        mode: AppMode,
+        fallback: &mut Option<String>,
+    ) -> bool {
+        if self.live_native_tools.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (tool, spec) in &self.live_native_tools {
+            let existing = catalog.iter().position(|entry| entry.name == tool.name);
+            match (spec.runtime_availability() == Some(true), existing) {
+                (false, Some(index)) => {
+                    catalog.remove(index);
+                    active.remove(&tool.name);
+                    changed = true;
+                }
+                (true, None) => {
+                    // Preserve the slot a fresh turn would give this tool.
+                    // A different order alone is enough to invalidate the prefix.
+                    let slot = self.initial_catalog_order[&tool.name];
+                    let index = catalog
+                        .iter()
+                        .position(|entry| {
+                            self.initial_catalog_order
+                                .get(&entry.name)
+                                .is_none_or(|&position| position > slot)
+                        })
+                        .unwrap_or(catalog.len());
+                    catalog.insert(index, tool.clone());
+                    if cache.names().any(|name| name == tool.name) {
+                        active.insert(tool.name.clone());
+                    }
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        let next_fallback = live_mode_fallback(catalog, mode);
+        if *fallback != next_fallback {
+            if let Some(previous) = fallback.take()
+                && !catalog
+                    .iter()
+                    .any(|tool| tool.name == previous && is_initially_active(tool))
+                && !self.dynamic_active_tools.contains(&previous.as_str())
+                && !cache.names().any(|name| name == previous)
+            {
+                active.remove(&previous);
+            }
+            active.extend(next_fallback.iter().cloned());
+            *fallback = next_fallback;
+        }
+        if changed {
+            active.extend(
+                catalog
+                    .iter()
+                    .filter(|tool| is_initially_active(tool))
+                    .map(|tool| tool.name.clone()),
+            );
+            active.extend(
+                self.dynamic_active_tools
+                    .iter()
+                    .copied()
+                    .filter(|&name| catalog.iter().any(|tool| tool.name == name))
+                    .map(str::to_owned),
+            );
+        }
+        changed
+    }
+
+    pub(super) fn native_tool_unavailable(&self, name: &str, catalog: &[Tool]) -> bool {
+        self.live_native_tools.iter().any(|(tool, spec)| {
+            tool.name == name
+                && (spec.runtime_availability() != Some(true)
+                    || !catalog.iter().any(|offered| offered.name == name))
+        })
+    }
+
+    pub(super) fn live_native_definitions(&self) -> impl Iterator<Item = Tool> + '_ {
+        self.live_native_tools.iter().map(|(tool, _)| tool.clone())
+    }
+
+    pub(super) fn live_native_wire_names(&self, tools: Option<&[Tool]>) -> HashSet<String> {
+        self.live_native_tools
+            .iter()
+            .filter(|(tool, _)| {
+                tools.is_some_and(|tools| tools.iter().any(|active| active.name == tool.name))
+            })
+            .map(|(tool, _)| tool.name.clone())
+            .collect()
     }
 
     /// One spelling of the build's allow/deny narrowing, shared by the
@@ -882,18 +1038,7 @@ pub(super) fn mode_visible_catalog(
     }
     let visible = catalog
         .iter()
-        .filter(|tool| {
-            !is_shell_tool_name(&tool.name)
-                && !super::turn_loop::mode_blocks_command_execution(mode, &tool.name)
-                && !matches!(
-                    tool.name.as_str(),
-                    "terminal/run"
-                        | "terminal/send"
-                        | "terminal/wait"
-                        | "terminal/cancel"
-                        | "terminal/reset"
-                )
-        })
+        .filter(|tool| !super::turn_loop::mode_blocks_command_execution(mode, &tool.name))
         .cloned()
         .collect();
     std::borrow::Cow::Owned(visible)

@@ -1636,12 +1636,16 @@ impl Engine {
         let tool_schema_policy = tool_policy.tool_schema_policy;
         let mut tool_catalog = std::mem::take(&mut tool_policy.catalog);
         let mut active_tool_names = std::mem::take(&mut tool_policy.active_names);
+        let mut live_native_fallback = tool_policy.initial_live_fallback.take();
         // A note parked by an earlier turn that never reached a tool result
         // (an interrupted turn, a panic) would misattribute its evictions to
         // this turn's first result; drop it before revalidating. SyncSession
         // already clears it at the conversation edge — this covers the
         // same-conversation case.
         self.session.pending_toolbox_eviction_notes.clear();
+        self.session
+            .tool_activation_cache
+            .set_live_native_definitions(tool_policy.live_native_definitions());
         // Search activations belong to the conversation, not just the user
         // turn. Revalidate names against the runtime catalog before applying
         // request visibility; entries lost to registry or policy changes disappear.
@@ -2226,12 +2230,39 @@ impl Engine {
             // helper that seeded this turn and that `/preview-request`
             // reports, so a deferred tool activated mid-turn is reflected
             // identically in both places.
+            #[cfg(feature = "benchmark-eval-controls")]
+            let refresh_native_tools = !benchmark_tool_budget_fused;
+            #[cfg(not(feature = "benchmark-eval-controls"))]
+            let refresh_native_tools = true;
+            if refresh_native_tools {
+                // Live availability hides a tool from this wire request. An
+                // existing activation can still be used if the tool returns.
+                tool_policy.refresh_native_tools(
+                    &mut tool_catalog,
+                    &mut active_tool_names,
+                    &self.session.tool_activation_cache,
+                    mode,
+                    &mut live_native_fallback,
+                );
+            }
             let active_tools = active_tools_for_request(
                 &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
                 &active_tool_names,
                 strict_tool_mode,
                 tool_schema_policy,
             );
+            let live_names = tool_policy.live_native_wire_names(active_tools.as_deref());
+            if live_names != self.session.live_native_wire_names {
+                self.session.live_native_wire_names = live_names;
+                if self
+                    .session
+                    .prefix_stability
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.pinned_fingerprint().is_some())
+                {
+                    self.declare_prefix_change_if_unset("tool_surface");
+                }
+            }
 
             // Resolve `auto` reasoning_effort to a concrete tier (#663).
             let effective_reasoning_effort = resolve_auto_effort(
@@ -3919,6 +3950,7 @@ impl Engine {
             let outcomes = self
                 .execute_planned_tools(
                     plans,
+                    current_tools,
                     &turn.id,
                     &current_text_visible,
                     &mut tool_catalog,
@@ -4263,6 +4295,14 @@ impl Engine {
                 blocked_error = Some(ToolError::permission_denied(format!(
                     "Tool '{tool_name}' does not allow caller '{}'",
                     caller_type_for_tool_use(tool_caller.as_ref())
+                )));
+            }
+
+            if blocked_error.is_none()
+                && tool_policy.native_tool_unavailable(&tool_name, tool_catalog)
+            {
+                blocked_error = Some(ToolError::not_available(format!(
+                    "Tool '{tool_name}' is currently unavailable"
                 )));
             }
 
@@ -4880,6 +4920,7 @@ impl Engine {
     pub(super) async fn execute_planned_tools(
         &mut self,
         plans: Vec<ToolExecutionPlan>,
+        request_tools: &[crate::models::Tool],
         origin_turn_id: &str,
         current_text_visible: &str,
         tool_catalog: &mut Vec<crate::models::Tool>,
@@ -4892,6 +4933,22 @@ impl Engine {
         mode: &mut AppMode,
         questions_allowed: &mut bool,
     ) -> Vec<Option<ToolExecOutcome>> {
+        let active_host_tools = tool_registry.map(|registry| {
+            Arc::new(
+                self.config
+                    .extra_tools
+                    .0
+                    .iter()
+                    .filter(|tool| {
+                        request_tools.iter().any(|entry| entry.name == tool.name())
+                            && registry
+                                .get(tool.name())
+                                .is_some_and(|actual| Arc::ptr_eq(tool, &actual))
+                    })
+                    .map(|tool| tool.name().to_owned())
+                    .collect(),
+            )
+        });
         // --- Intent summary for write tools (#2381) ---
         // When the model invokes write tools, extract its preceding text
         // as an "intent summary" so the approval view can show *why* the
@@ -5029,9 +5086,11 @@ impl Engine {
                 continue;
             }
 
-            let batch_tool_context = self
-                .live_tool_context(tool_registry)
-                .map(|context| context.with_origin_turn_id(origin_turn_id));
+            let batch_tool_context = self.live_tool_context(tool_registry).map(|context| {
+                let mut context = context.with_origin_turn_id(origin_turn_id);
+                context.active_host_tools = active_host_tools.clone();
+                context
+            });
 
             if parallel_allowed {
                 let parallel_plan_receipts: Vec<_> = plans
@@ -7334,6 +7393,13 @@ pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> b
                 | "exec_shell_interact"
                 | "exec_wait"
                 | "exec_interact"
+                | "task_shell_start"
+                | "task_shell_wait"
+                | "terminal/run"
+                | "terminal/send"
+                | "terminal/wait"
+                | "terminal/cancel"
+                | "terminal/reset"
                 | CODE_EXECUTION_TOOL_NAME
                 | JS_EXECUTION_TOOL_NAME
         )

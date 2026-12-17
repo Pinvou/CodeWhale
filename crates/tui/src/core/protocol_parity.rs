@@ -1146,6 +1146,7 @@ pub fn op_to_protocol(op: &Op) -> wire_op::Op {
         // Reply channels never cross the wire: the answer is a frame.
         Op::GetSessionSnapshot { tx: _ } => wire_op::Op::GetSessionSnapshot,
         Op::GetProviderRuntimeStatus { tx: _ } => wire_op::Op::GetProviderRuntimeStatus,
+        Op::GetMcpRuntimeSnapshot { tx: _ } => wire_op::Op::GetMcpRuntimeSnapshot,
         Op::BootstrapMcp { tx: _ } => wire_op::Op::BootstrapMcp,
         Op::RetryMcpServer { name, tx: _ } => wire_op::Op::RetryMcpServer { name: name.clone() },
         Op::ReloadMcp { config_path, tx: _ } => wire_op::Op::ReloadMcp {
@@ -1454,6 +1455,9 @@ mod tests {
                 tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             },
             Op::BootstrapMcp {
+                tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
+            Op::GetMcpRuntimeSnapshot {
                 tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             },
             Op::RetryMcpServer {

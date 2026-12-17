@@ -45,7 +45,7 @@ pub(crate) const TOOL_ACTIVATION_CACHE_MAX_SCHEMA_BYTES: usize = usize::MAX / 2;
 /// bounds (see the constants above), so in-fork the cache is unbounded and
 /// upstream's 8-name/16KiB LRU eviction never fires.
 ///
-/// Only names are retained. Every turn revalidates them against its runtime
+/// Activations are retained by name. Every turn revalidates them against its runtime
 /// catalog, so entries removed by a disconnected server, changed allow/deny
 /// rule, or registry change are dropped. A model-facing filter alone leaves
 /// an activation cached when its runtime entry remains eligible.
@@ -53,6 +53,9 @@ pub(crate) const TOOL_ACTIVATION_CACHE_MAX_SCHEMA_BYTES: usize = usize::MAX / 2;
 pub(crate) struct ToolActivationCache {
     /// Least-recently used at the front, most-recently used at the back.
     names: VecDeque<String>,
+    /// Static-policy-approved definitions whose live availability can hide
+    /// them from the turn catalog temporarily. Replaced at each turn start.
+    live_native_definitions: Vec<crate::models::Tool>,
 }
 
 /// Why `revalidate` dropped a cached activation as unavailable. The cause
@@ -182,6 +185,14 @@ impl ToolActivationCache {
     /// process-local, but it must still be conversation-local.
     pub(crate) fn clear(&mut self) {
         self.names.clear();
+        self.live_native_definitions.clear();
+    }
+
+    pub(crate) fn set_live_native_definitions(
+        &mut self,
+        tools: impl Iterator<Item = crate::models::Tool>,
+    ) {
+        self.live_native_definitions = tools.collect();
     }
 
     fn catalog_tool<'a>(
@@ -210,7 +221,10 @@ impl ToolActivationCache {
     fn total_serialized_bytes(&self, catalog: &[crate::models::Tool]) -> usize {
         self.names
             .iter()
-            .filter_map(|name| Self::catalog_tool(catalog, name))
+            .filter_map(|name| {
+                Self::catalog_tool(catalog, name)
+                    .or_else(|| Self::catalog_tool(&self.live_native_definitions, name))
+            })
             .map(Self::serialized_bytes)
             .fold(0usize, usize::saturating_add)
     }
@@ -252,7 +266,11 @@ impl ToolActivationCache {
     pub(crate) fn revalidate(&mut self, catalog: &[crate::models::Tool]) -> ToolActivationRemovals {
         let mut removals = ToolActivationRemovals::default();
         self.names.retain(|name| {
-            let Some(tool) = catalog.iter().find(|tool| tool.name == *name) else {
+            let Some(tool) = catalog
+                .iter()
+                .chain(&self.live_native_definitions)
+                .find(|tool| tool.name == *name)
+            else {
                 removals.stale.push(ToolActivationStale {
                     name: name.clone(),
                     cause: ToolActivationStaleCause::CatalogShrink,
@@ -477,6 +495,8 @@ pub struct Session {
     /// Deferred tools explicitly discovered during this conversation. Names
     /// are revalidated against the live catalog before each request.
     pub(super) tool_activation_cache: ToolActivationCache,
+    /// Live native names sent in the last request, including across turns.
+    pub(super) live_native_wire_names: std::collections::HashSet<String>,
 
     /// Monotonic counter bumped on every direct mutation of `messages`.
     /// Consumed by the engine token-estimate cache
@@ -571,6 +591,7 @@ impl Session {
             prefix_stability: None,
             frozen_prefix: None,
             tool_activation_cache: ToolActivationCache::default(),
+            live_native_wire_names: Default::default(),
             messages_revision: 0,
             latest_parent_input_tokens: None,
         }
@@ -755,6 +776,28 @@ mod tests {
         assert!(names.contains(&"tool_1"));
         assert_eq!(names.last().copied(), Some("tool_8"));
     }
+    #[test]
+    fn temporary_native_unavailability_preserves_only_existing_activations() {
+        let live = [deferred_tool("live", 8), deferred_tool("hidden", 8)];
+        let ordinary = [deferred_tool("ordinary", 8)];
+        let mut cache = ToolActivationCache::default();
+        cache.activate(&live, &["live".to_string()]);
+        cache.set_live_native_definitions(live.into_iter());
+
+        let delta = cache.activate(&ordinary, &["ordinary".to_string(), "hidden".to_string()]);
+        assert_eq!(delta.rejected, ["hidden"]);
+        assert_eq!(cache.names().collect::<Vec<_>>(), ["live", "ordinary"]);
+
+        cache.set_live_native_definitions(std::iter::empty());
+        assert_eq!(
+            cache
+                .revalidate(&ordinary)
+                .dropped_names()
+                .collect::<Vec<_>>(),
+            ["live"]
+        );
+    }
+
     #[test]
     fn revalidate_classifies_catalog_shrink_and_eager_removals() {
         let catalog = vec![
