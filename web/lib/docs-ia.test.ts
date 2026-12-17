@@ -175,7 +175,7 @@ describe("navigation parity and accessibility", () => {
     expect(mobileMenu).toContain("document.body");
     expect(mobileMenu).toContain("element.inert = true");
     expect(mobileMenu).toContain('if (e.key !== "Tab") return');
-    expect(mobileMenu).toContain('window.matchMedia("(min-width: 1280px)")');
+    expect(mobileMenu).toContain('window.matchMedia("(min-width: 80rem)")');
     expect(mobileMenu).toContain("if (event.matches) closeImmediately()");
     // Locale and docs-route handlers are shared so a regional tag cannot
     // nest (`/ja/pt-BR/...`) or hide the theme control on `/pt-BR/docs`.

@@ -84,8 +84,10 @@ describe("declared Node engines", () => {
 
     // Regression pins for the drift this guards (review 6027839559):
     // eslint 10's floor on the 22.x line is 22.13, not vitest's 22.12.
-    expect(accepts(declared as string, [22, 12, 9], "declared")).toBe(false);
-    expect(accepts(declared as string, [22, 13, 0], "declared")).toBe(true);
+    // The 2026-12 dependency refresh lifted the declared floor to 22.19
+    // because wrangler 4.173 declares >=22.19.0 for its toolchain.
+    expect(accepts(declared as string, [22, 18, 9], "declared")).toBe(false);
+    expect(accepts(declared as string, [22, 19, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [24, 1, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [26, 0, 0], "declared")).toBe(true);
   });

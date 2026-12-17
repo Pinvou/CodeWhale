@@ -30,9 +30,12 @@ export const CHANGELOG: ChangelogRelease[] = [
       {
         "heading": "Fixed",
         "items": [
+          "Base-URL route security: the loopback/host extraction behind the plaintext-HTTP admission now reads the authority the request actually dials. http://evil.com\\@localhost (WHATWG ends the authority at a backslash) and http://x#@localhost (WHATWG ends it at ?/#) previously had that extraction answer \"localhost\" while the wire dialed the attacker's host — a wrong answer every consumer of the predicate inherits (the keyless self-hosted rule, secret-store scoping) — and…",
+          "The per-config wire = \"anthropic\" key and the endpoint it selects no longer disagree: every dual-protocol family table (Minimax, Modelstudio Token/Coding Plan) reads the key from its own config table on both sides — the endpoint resolver and the dispatch wire — so a Coding Plan session can no longer answer the Token Plan table (or vice versa) and dispatch chat into its own Anthropic endpoint. On ModelAware kinds (Deepseek, OpencodeZen) the key is inert end to end: dispatch…",
+          "Keyless Bing search hardened against two silent failure modes: mainland cn-edge result collapse for multi-token CJK queries (detected and retried at most once with ensearch=1 on the international index, recorded in the receipt — including a retry that fired but did not improve the answer; the retry's answer is adopted when non-empty, without a relevance re-check) and HTTP-200 bot-challenge interstitials (now an actionable error instead of a silent \"no results\" on the direct…",
           "API-backed [search] providers now visibly degrade directly to the keyless Bing tail instead of routing through DuckDuckGo when unavailable: DuckDuckGo is unreachable from mainland-China networks (DNS poisoning plus SNI reset), while Bing serves its global and China endpoints without a key. The all-backends-down guidance names every keyed provider (tavily, bocha, metaso, baidu, volcengine, sofya) and the keyless routes (firecrawl, bing), and the web_search tool description no…"
         ],
-        "itemCount": 1
+        "itemCount": 4
       }
     ]
   },
