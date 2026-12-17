@@ -593,8 +593,13 @@ impl HostPathPolicy {
     }
 }
 
-pub(super) fn can_discover_path(path: &Path, policy: Option<&HostPathPolicy>) -> bool {
+pub(super) fn can_discover_path(
+    path: &Path,
+    policy: Option<&HostPathPolicy>,
+    protected_transcripts: Option<&crate::tools::subagent::ProtectedTranscripts>,
+) -> bool {
     policy.is_none_or(|policy| policy.allows_discovered_path(path))
+        && protected_transcripts.is_none_or(|transcripts| !transcripts.protects(path))
         && crate::sandbox::read_guard::active().check(path).is_ok()
 }
 
@@ -796,6 +801,17 @@ impl std::ops::DerefMut for ToolContext {
 }
 
 impl ToolContext {
+    /// Raw sub-agent transcript protection attached by the host projection,
+    /// shared by direct path resolution and directory/file-search walkers.
+    pub(crate) fn protected_subagent_transcripts(
+        &self,
+    ) -> Option<crate::tools::subagent::ProtectedTranscripts> {
+        self.model_history_projection
+            .as_ref()?
+            .subagent_transcripts
+            .clone()
+    }
+
     /// Limit explicit search to the configured provider. Native-provider search,
     /// fallback providers and HTTP redirects are disabled for this context.
     #[must_use]
