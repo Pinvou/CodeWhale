@@ -9789,6 +9789,51 @@ fn resolve_inline_ref_target<'a>(document: &'a Value, reference: &str) -> Option
     }
 }
 
+/// Whether a schema keyword constrains values of this concrete JSON type.
+/// Used when expanding a type array into `anyOf` branches so type-applicable
+/// siblings move into the branch they apply to instead of being left as
+/// invalid union siblings.
+fn kimi_keyword_applies_to_type(keyword: &str, schema_type: &str) -> bool {
+    match schema_type {
+        "object" => matches!(
+            keyword,
+            "properties"
+                | "required"
+                | "additionalProperties"
+                | "patternProperties"
+                | "dependentSchemas"
+                | "dependentRequired"
+                | "propertyNames"
+                | "minProperties"
+                | "maxProperties"
+                | "unevaluatedProperties"
+        ),
+        "array" => matches!(
+            keyword,
+            "items"
+                | "prefixItems"
+                | "additionalItems"
+                | "minItems"
+                | "maxItems"
+                | "uniqueItems"
+                | "contains"
+                | "minContains"
+                | "maxContains"
+                | "unevaluatedItems"
+        ),
+        "string" => matches!(keyword, "minLength" | "maxLength" | "pattern" | "format"),
+        "number" | "integer" => matches!(
+            keyword,
+            "minimum"
+                | "maximum"
+                | "exclusiveMinimum"
+                | "exclusiveMaximum"
+                | "multipleOf"
+        ),
+        _ => false,
+    }
+}
+
 fn normalize_kimi_compatibility(
     schema: &mut Value,
     is_root: bool,
@@ -9834,16 +9879,54 @@ fn normalize_kimi_compatibility(
         {
             return Err(KimiParameterSchemaError::InvalidKeywordValue);
         }
-        let mut branches: Vec<Value> = names
-            .into_iter()
-            .map(|name| serde_json::json!({"type": name}))
+        let mut branches_with_names: Vec<(String, Value)> = names
+            .iter()
+            .map(|name| ((*name).to_string(), serde_json::json!({"type": name})))
             .collect();
         if is_root {
-            branches.retain(|branch| branch["type"] == "object");
-            if branches.is_empty() {
+            branches_with_names.retain(|(name, _)| name == "object");
+            if branches_with_names.is_empty() {
                 return Err(KimiParameterSchemaError::RootMustBeObject);
             }
         }
+        // Type-applicable siblings (properties/required on object, items on
+        // array, ...) belong on the matching branch: leaving them beside the
+        // expanded anyOf made the union-sibling whitelist reject every
+        // nullable object/array property with InvalidKeywordValue. Keywords
+        // that match no surviving branch stay on the node and keep the old
+        // fail-closed verdict.
+        let sibling_keys: Vec<String> = obj
+            .keys()
+            .filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "type" | "description" | "default" | "enum" | "$defs" | "anyOf"
+                        | "oneOf" | "allOf" | "$ref" | "const"
+                )
+            })
+            .cloned()
+            .collect();
+        for key in sibling_keys {
+            let Some(value) = obj.get(&key).cloned() else {
+                continue;
+            };
+            let mut applied = false;
+            for (name, branch) in &mut branches_with_names {
+                if kimi_keyword_applies_to_type(&key, name)
+                    && let Some(branch_obj) = branch.as_object_mut()
+                {
+                    branch_obj.insert(key.clone(), value.clone());
+                    applied = true;
+                }
+            }
+            if applied {
+                obj.remove(&key);
+            }
+        }
+        let branches: Vec<Value> = branches_with_names
+            .into_iter()
+            .map(|(_, branch)| branch)
+            .collect();
         obj.shift_remove("type");
         obj.insert("anyOf".to_string(), Value::Array(branches));
     }
@@ -16654,6 +16737,60 @@ mod review_wave_tests {
             landed.get("nullable").is_none(),
             "the root nullable marker drops exactly, like the root nullable arm"
         );
+    }
+
+    #[test]
+    fn nullable_type_array_properties_and_items_project_onto_matching_branches() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"]
+                },
+                "tags": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"}
+                }
+            },
+            "required": ["config", "tags"]
+        }))
+        .expect("nullable object/array properties must ship with their type-specific siblings");
+        assert_eq!(
+            wire["properties"]["config"],
+            json!({
+                "anyOf": [
+                    {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+                    {"type": "null"}
+                ]
+            })
+        );
+        assert_eq!(
+            wire["properties"]["tags"],
+            json!({
+                "anyOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_inapplicable_sibling_still_fails_closed() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "properties": {"x": {"type": "string"}},
+                    "minLength": 1
+                }
+            }
+        }))
+        .expect_err("a keyword matching no surviving branch must keep the fail-closed verdict");
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
     }
 
     #[test]
