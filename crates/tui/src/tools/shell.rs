@@ -5252,6 +5252,39 @@ fn readonly_spawn_env_overrides() -> Vec<(&'static str, String)> {
     overrides
 }
 
+fn is_powershell_provider_qualified_path(token: &str) -> bool {
+    let token = token.trim_matches(['(', ')', '"', '\'', '`']);
+    let Some((provider, rest)) = token.split_once(':') else {
+        return false;
+    };
+    if provider.is_empty() || rest.starts_with("//") {
+        return false;
+    }
+    // A single drive letter with a path (`C:/ws/...`) is a filesystem path,
+    // not a provider drive. A bare `x:` without a following slash is also a
+    // PowerShell path-derived syntax, not an ordinary filename.
+    if provider.len() == 1 && provider.as_bytes()[0].is_ascii_alphabetic() {
+        return !(rest.starts_with('\\') || rest.starts_with('/'));
+    }
+    // Provider names are identifier-shaped (env, variable, function, hklm,
+    // ...). Scheme/option tokens such as `https:` or `--opt=value:` keep
+    // their non-identifier characters and stay out of this wall.
+    provider
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+fn command_has_powershell_provider_path(command: &str) -> bool {
+    match shlex::split(command) {
+        Some(tokens) => tokens
+            .iter()
+            .any(|token| is_powershell_provider_qualified_path(token)),
+        None => command
+            .split_whitespace()
+            .any(is_powershell_provider_qualified_path),
+    }
+}
+
 fn readonly_compound_refused_by_shell_kind(
     kind: &crate::shell_dispatcher::ShellKind,
     command: &str,
@@ -5347,6 +5380,17 @@ fn readonly_compound_refused_by_shell_kind(
     if matches!(kind, crate::shell_dispatcher::ShellKind::Cmd) && command.contains('\'') {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] cmd.exe passes apostrophes through verbatim (the child's argv keeps them), while the read-only gate's tokenizer reads a quoted piece as one word, so a compound probe like `cat 'file name'` would run with argv words the gate never judged (any occurrence refuses, fail-closed); quote with double quotes instead, or run the single command through the direct lane.",
+        );
+    }
+    // PowerShell provider-qualified paths (`env:PATH`, `env:*`,
+    // `variable:…`, function/registry drives): the read-only gate's path
+    // walker treats them as literal relative names and skips unknown ones,
+    // while PowerShell's provider resolver expands them (Get-ChildItem via
+    // the `ls` alias prints environment variables). Refuse every non-drive
+    // `name:` operand on both PowerShell kinds, including glob spellings.
+    if kind.is_powershell() && command_has_powershell_provider_path(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell provider-qualified paths (for example `env:PATH` or `env:*`) are resolved by the PowerShell provider, not the workspace filesystem, so a read-only probe could read environment variables or other provider content the gate never judged; run the probe without provider-qualified paths.",
         );
     }
     // PowerShell's `--%` stop-parsing token hands the REST of the line to
