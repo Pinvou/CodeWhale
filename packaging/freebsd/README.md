@@ -8,7 +8,7 @@ FreeBSD has no prebuilt GitHub Release asset. The npm wrapper intentionally fail
 `Unsupported platform: freebsd` and points to the Cargo path. Build from source:
 
 ```bash
-pkg install -y rust pkgconf git  # or: pkg install -y lang/rust devel/pkgconf devel/git
+pkg install -y rust pkgconf git llvm   # or: pkg install -y lang/rust devel/pkgconf devel/git devel/llvm
 cargo install codewhale-cli --locked   # provides `codewhale`
 codewhale --version
 codewhale doctor
@@ -22,11 +22,13 @@ installed `codewhale-tui` from ports or Cargo, run
 
 Linux `libdbus-1` / `pkg-config` build deps are not needed on FreeBSD for the default
 feature set; the `rquickjs` FreeBSD bindings are generated at build time via `bindgen`
-(see `crates/tui/build.rs` and the `1582ba965`/`5eb0385e8` FreeBSD bindgen fix).
+(the FreeBSD bindgen gate lives in `crates/workflow-js/Cargo.toml`; `libclang`
+from LLVM is required). `aws-lc-sys` uses its cc builder with universal bindings
+on FreeBSD, so CMake is not required.
 
 ## Target validation
 
-- Rust tier-2 target `x86_64-unknown-freebsd` is validated in CI via `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked` on the `release/0.9.5` branch.
+- No CI workflow currently runs the `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked` probe; validate changes on a FreeBSD 14+ host or VM.
 - `aarch64-unknown-freebsd` cross-check is tracked for future hardware.
 - The release matrix in `.github/workflows/release-artifacts.yml` remains 7×1 (Linux musl x64, Linux gnu arm64, Android arm64, macOS x64/arm64, Windows x64/arm64). FreeBSD is a source-build target — no prebuilt asset, no matrix bloat, but the row in `docs/INSTALL.md` is authoritative.
 

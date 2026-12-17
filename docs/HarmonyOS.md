@@ -42,6 +42,12 @@ The repository does not check in machine-specific SDK paths. Set
 `OHOS_NATIVE_SDK` to the OpenHarmony native SDK directory, the directory that
 contains `llvm/bin`, `sysroot`, and `build/cmake/ohos.toolchain.cmake`.
 
+The host also needs a `cmake` executable on `PATH`: `aws-lc-sys` does not
+support its cc builder for `target_env=ohos` and falls back to CMake. The
+common toolchain sets `CMAKE_SYSTEM_NAME=OHOS`; verify the final link with a
+real SDK build, since CMake may leave `UNIX` unset and skip some aarch64
+assembly sources that `aws-lc` expects on `__aarch64__`/`__linux__` targets.
+
 On Windows PowerShell:
 
 ```powershell
