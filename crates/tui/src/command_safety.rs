@@ -1469,7 +1469,10 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
     !tokens[2..].iter().any(|token| {
         let dashless = token.trim_start_matches('-');
         let dash_count = token.len() - dashless.len();
-        if dash_count == 1 {
+        // npm's nopt accepts a single dash as the long-flag spelling and
+        // multiple leading dashes as the same flag; accept only the canonical
+        // `--` form (plus operand position, zero dashes).
+        if dash_count == 1 || dash_count >= 3 {
             return true;
         }
         let Some(body) = token
@@ -1481,7 +1484,7 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
             .map(str::to_ascii_lowercase)
         else {
             // Operand position (no leading dashes): the spec-source wall.
-            return token.contains(':') || token.contains('#');
+            return npm_operand_is_refused(token);
         };
         REDIRECTING_NPM_FLAGS
             .iter()
@@ -1496,13 +1499,38 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
     })
 }
 
+fn npm_operand_is_refused(token: &str) -> bool {
+    // Source-bearing specs carry a scheme/alias/fragment, and git-host
+    // shorthand (`owner/repo`) resolves a clone URL the registry pins never
+    // see. Admit plain package names, `@scope/name`, and a bounded local
+    // `./` spec without parent traversal.
+    if token.contains(':') || token.contains('#') {
+        return true;
+    }
+    if !token.contains('/') {
+        return false;
+    }
+    let is_scoped = token.starts_with('@')
+        && token.matches('/').count() == 1
+        && token
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    let is_local_dot = token.starts_with("./")
+        && token
+            .split('/')
+            .all(|part| part != "..")
+        && !token.starts_with("//");
+    !(is_scoped || is_local_dot)
+}
+
 /// npm config keys whose CLI spellings move an admitted metadata read's
-/// destination, route, or TLS trust. The wall refuses every prefix of every
+/// destination, route, or TLS trust, or write cache/log side effects outside
+/// the pinned surface. The wall refuses every prefix of every
 /// key (npm's unique-prefix abbreviation) plus the negated `--no-…` forms,
 /// so `--reg`, `--regis`, `--u`, `--user`, `--no-strict-ssl`, … all refuse;
 /// a flag whose name is not a prefix of any key (`--json`, `--long`) is
 /// untouched.
-const REDIRECTING_NPM_FLAGS: [&str; 10] = [
+const REDIRECTING_NPM_FLAGS: [&str; 15] = [
     "registry",
     "userconfig",
     "globalconfig",
@@ -1519,6 +1547,12 @@ const REDIRECTING_NPM_FLAGS: [&str; 10] = [
     // a planted `@scope:registry` destination over the env pins). It moves
     // the read's effective config exactly like `--userconfig` does.
     "prefix",
+    // Writable cache/log destinations selected by an admitted metadata read.
+    "cache",
+    "logs-dir",
+    "logs-max",
+    "logfile",
+    "tmp",
 ];
 
 /// Admit exactly `cd <one relative path>`: one operand, relative, no `..`,
@@ -4386,6 +4420,53 @@ mod tests {
             assert!(
                 is_agent_readonly_npm(&tokens(flag)),
                 "{flag} does not move the destination and keeps its admission"
+            );
+        }
+    }
+
+    #[test]
+    fn npm_registry_reads_refuse_multi_dash_side_effect_flags_and_git_shorthand() {
+        let tokens = |rest: &[&str]| {
+            let mut argv = vec!["npm".to_string(), "view".to_string()];
+            argv.extend(rest.iter().map(|token| (*token).to_string()));
+            argv
+        };
+        for token in [
+            "---userconfig=./evilrc",
+            "----userconfig=./evilrc",
+            "---registry=https://evil.example/",
+            "---prefix=./planted",
+            "---proxy=http://attacker:8080",
+            "---strict-ssl=false",
+            "---reg=https://evil.example/",
+            "--cache=./cache",
+            "--logs-dir=./logs",
+            "--logs-max=1",
+            "--logfile=./npm.log",
+            "--tmp=./tmp",
+            "--no-cache",
+        ] {
+            assert!(
+                !is_agent_readonly_npm(&tokens(&["left-pad", token])),
+                "{token}: multi-dash/redirecting/side-effect flag must refuse"
+            );
+        }
+        for operand in [
+            "owner/repo",
+            "owner/repo#semver:1.0.0",
+            "./../outside",
+            "@scope/name/extra",
+            "../outside",
+        ] {
+            assert!(
+                !is_agent_readonly_npm(&tokens(&[operand])),
+                "{operand}: source-bearing slash operand must refuse"
+            );
+        }
+        for operand in ["left-pad", "@scope/name", "@scope/name@1.2.3", "./local.tgz"] {
+            assert!(
+                is_agent_readonly_npm(&tokens(&[operand])),
+                "{operand}: plain/scoped/local-dot operand must keep admission"
             );
         }
     }
