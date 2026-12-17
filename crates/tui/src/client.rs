@@ -2282,9 +2282,12 @@ impl DeepSeekClient {
                 })
             }
         };
-        let http_client = build_client(false, None)?;
+        // Route-level admission (host-installed ModelHttpPolicy) must guard
+        // redirects on the base clients too, not only the per-call guarded
+        // twins: otherwise a 307/308 after revocation can resend the body.
+        let http_client = build_client(false, model_request_admission.as_ref())?;
         // Keep an HTTP/1.1 twin for stream-header fallback when H2 stalls.
-        let http1_client = build_client(true, None)?;
+        let http1_client = build_client(true, model_request_admission.as_ref())?;
         let guarded_http_clients: GuardedHttpClients = Arc::new(move |admission| {
             Ok((
                 build_client(false, Some(admission))?,
@@ -3763,6 +3766,9 @@ impl DeepSeekClient {
     /// model, capabilities, or pricing, per the #3385 contract.
     pub async fn fetch_catalog_delta(&self) -> Result<ProviderCatalogDelta, CatalogRefreshError> {
         let url = api_url(&self.base_url, "models");
+        if self.check_model_request_admission().is_err() {
+            return Err(CatalogRefreshError::Network);
+        }
         // A catalog refresh is non-fatal and must produce a *typed* outcome, so
         // it issues a single request and maps the raw status. This intentionally
         // does NOT route through `send_with_retry` like `list_models` does: that
@@ -3770,13 +3776,20 @@ impl DeepSeekClient {
         // non-retryable auth failures, neither of which suits a typed refresh.
         // Auth headers are baked into `http_client` (the key is used but never
         // persisted into the delta or cache).
-        let response = self
+        let request = self
             .http_client
             .get(&url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
-            .await
-            .map_err(|_| CatalogRefreshError::Network)?;
+            .send();
+        let response = if let Some(admission) = &self.model_request_admission {
+            tokio::select! {
+                biased;
+                () = admission.revoked() => return Err(CatalogRefreshError::Network),
+                response = request => response.map_err(|_| CatalogRefreshError::Network)?,
+            }
+        } else {
+            request.await.map_err(|_| CatalogRefreshError::Network)?
+        };
 
         let status = response.status();
         if !status.is_success() {
@@ -5321,6 +5334,12 @@ impl DeepSeekClient {
             return Ok(Box::pin(async_stream::stream! {
                 let _binding = binding;
                 loop {
+                    // Closure-only admission can flip without cancelling the
+                    // token; re-check per event as well as awaiting the token.
+                    if !admission.check() {
+                        yield Err(Self::model_request_revoked().into());
+                        break;
+                    }
                     tokio::select! {
                         biased;
                         () = admission.revoked() => {
@@ -5328,7 +5347,13 @@ impl DeepSeekClient {
                             break;
                         }
                         event = stream.next() => match event {
-                            Some(event) => yield event,
+                            Some(event) => {
+                                if !admission.check() {
+                                    yield Err(Self::model_request_revoked().into());
+                                    break;
+                                }
+                                yield event;
+                            }
                             None => break,
                         },
                     }
@@ -5373,14 +5398,25 @@ impl LlmClient for DeepSeekClient {
             self.mark_request_success().await;
             return Ok(true);
         }
+        if let Err(error) = self.check_model_request_admission() {
+            return Err(error.into());
+        }
         let health_url = api_url(&self.base_url, "models");
         self.wait_for_rate_limit().await;
-        let response = self
+        let request = self
             .http_client
             .get(health_url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
-            .await;
+            .send();
+        let response = if let Some(admission) = &self.model_request_admission {
+            tokio::select! {
+                biased;
+                () = admission.revoked() => return Err(Self::model_request_revoked().into()),
+                response = request => response,
+            }
+        } else {
+            request.await
+        };
         match response {
             Ok(resp) if resp.status().is_success() => {
                 // Consume the response body so the connection can be returned to the pool.

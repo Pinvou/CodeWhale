@@ -239,6 +239,96 @@ async fn forkguard_host_request_admission_checks_each_model_dispatch() {
 }
 
 #[tokio::test]
+async fn route_level_admission_guards_redirects_on_the_base_client() {
+    use wiremock::matchers::path;
+
+    let server = MockServer::start().await;
+    let current = Arc::new(AtomicBool::new(true));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with({
+            let current = current.clone();
+            move |_: &wiremock::Request| {
+                current.store(false, Ordering::SeqCst);
+                ResponseTemplate::new(307).insert_header("Location", "/approved")
+            }
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/approved"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let admission = ModelRequestAdmission::new(
+        {
+            let current = current.clone();
+            move || current.load(Ordering::SeqCst)
+        },
+        CancellationToken::new(),
+    );
+    let client = DeepSeekClient::new(&Config {
+        provider: Some("deepseek".into()),
+        api_key: Some("owned-fixture-key".into()),
+        base_url: Some(format!("{}/v1", server.uri())),
+        model_http_policy: Some(Arc::new(AdmissionPolicy(admission))),
+        ..Config::default()
+    })
+    .unwrap();
+    let response = client
+        .http_client
+        .post(format!("{}/v1/chat/completions", server.uri()))
+        .body("fixture")
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::TEMPORARY_REDIRECT,
+        "revocation at the redirect must stop the follow, not resend the body"
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/approved")
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn route_level_admission_guards_direct_models_reads() {
+    let server = MockServer::start().await;
+    let current = Arc::new(AtomicBool::new(false));
+    let admission = ModelRequestAdmission::new(
+        {
+            let current = current.clone();
+            move || current.load(Ordering::SeqCst)
+        },
+        CancellationToken::new(),
+    );
+    let client = DeepSeekClient::new(&Config {
+        provider: Some("deepseek".into()),
+        api_key: Some("owned-fixture-key".into()),
+        base_url: Some(format!("{}/v1", server.uri())),
+        model_http_policy: Some(Arc::new(AdmissionPolicy(admission))),
+        ..Config::default()
+    })
+    .unwrap();
+    assert!(client.health_check().await.is_err());
+    assert!(client.fetch_catalog_delta().await.is_err());
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "revoked direct /models reads must not dial the provider"
+    );
+}
+
+#[tokio::test]
 async fn forkguard_prepared_input_admission_guards_redirect_and_stream_reopen() {
     use wiremock::matchers::path;
 
