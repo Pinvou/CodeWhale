@@ -8504,8 +8504,9 @@ pub(super) fn turn_tool_choice(
 /// `strict_tool_mode` expecting forced tool use. `None` on every turn that
 /// kept its semantics: a tool-less turn, a non-strict turn, and every route
 /// that can still express `required` (including the Moonshot K3/K3.1 rows).
-/// `Some` names the resolved provider/route/model so the user can tell why —
-/// the base URL is safe to print, credentials are never part of this.
+/// `Some` names the resolved provider/route/model so the user can tell why;
+/// the URL goes through [`crate::client::redact_url_for_display`] so userinfo
+/// or sensitive query parameters can never leak into the status/log channel.
 pub(super) fn forced_tool_choice_downgrade_diagnostic(
     has_tools: bool,
     strict_tool_mode: bool,
@@ -8521,9 +8522,20 @@ pub(super) fn forced_tool_choice_downgrade_diagnostic(
     {
         return None;
     }
-    Some(format!(
-        "strict_tool_mode is on, but route {provider:?} {base_url} (model {model}) cannot express a forced tool_choice; sending the unforced default for this turn"
+    Some(format_forced_tool_choice_downgrade_diagnostic(
+        provider, base_url, model,
     ))
+}
+
+fn format_forced_tool_choice_downgrade_diagnostic(
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+) -> String {
+    let display_base_url = crate::client::redact_url_for_display(base_url);
+    format!(
+        "strict_tool_mode is on, but route {provider:?} {display_base_url} (model {model}) cannot express a forced tool_choice; sending the unforced default for this turn"
+    )
 }
 
 fn is_turn_metadata_text(text: &str) -> bool {
@@ -8823,6 +8835,24 @@ mod tests {
             source.contains("if restricted {"),
             "the helpers must keep a restricted branch"
         );
+    }
+
+    #[test]
+    fn downgrade_diagnostic_redacts_url_userinfo_and_sensitive_query_values() {
+        let secret = "secret-token-abc123";
+        let message = format_forced_tool_choice_downgrade_diagnostic(
+            crate::config::ApiProvider::Moonshot,
+            &format!("https://user:{secret}@api.moonshot.ai/v1?api_key=sk-live-xyz&x=1"),
+            "kimi-k2.6",
+        );
+        assert!(message.contains("api.moonshot.ai"), "{message}");
+        assert!(message.contains("kimi-k2.6"), "{message}");
+        for forbidden in [secret, "sk-live-xyz", "user:"] {
+            assert!(
+                !message.contains(forbidden),
+                "diagnostic leaked `{forbidden}`: {message}"
+            );
+        }
     }
 
     /// Wiring pin for the strict-tool-mode downgrade diagnostic.
