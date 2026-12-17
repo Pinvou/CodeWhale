@@ -1178,3 +1178,143 @@ fn synthesized_interpreter_tool_schemas_pass_the_moonshot_strict_gate() {
         "tool_search schema must keep its provable object root"
     );
 }
+
+#[tokio::test]
+async fn plan_hides_and_blocks_unreviewed_plugin_extra_and_dynamic_tools() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
+    use std::sync::Arc;
+
+    struct CapabilityTool {
+        name: &'static str,
+        capabilities: Vec<ToolCapability>,
+        plan_mode_admitted: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSpec for CapabilityTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "capability fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            self.capabilities.clone()
+        }
+        fn plan_mode_admits_non_read_only(&self) -> bool {
+            self.plan_mode_admitted
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::new(CapabilityTool {
+        name: "plugin_exec",
+        capabilities: vec![
+            ToolCapability::ExecutesCode,
+            ToolCapability::RequiresApproval,
+        ],
+        plan_mode_admitted: false,
+    }));
+    registry.register(Arc::new(CapabilityTool {
+        name: "extra_write",
+        capabilities: vec![ToolCapability::WritesFiles],
+        plan_mode_admitted: false,
+    }));
+    registry.register(Arc::new(CapabilityTool {
+        name: "dynamic_like",
+        capabilities: Vec::new(),
+        plan_mode_admitted: false,
+    }));
+    registry.register(Arc::new(CapabilityTool {
+        name: "extra_read",
+        capabilities: vec![ToolCapability::ReadOnly],
+        plan_mode_admitted: false,
+    }));
+    registry.register(Arc::new(CapabilityTool {
+        name: "write",
+        capabilities: vec![ToolCapability::WritesFiles],
+        plan_mode_admitted: true,
+    }));
+
+    let mut catalog = vec![
+        tool("plugin_exec"),
+        tool("extra_write"),
+        tool("dynamic_like"),
+        tool("extra_read"),
+        tool("write"),
+    ];
+    for entry in &mut catalog {
+        entry.defer_loading = Some(true);
+    }
+    let mut active = HashSet::from([
+        "plugin_exec".to_string(),
+        "extra_write".to_string(),
+        "dynamic_like".to_string(),
+        "extra_read".to_string(),
+        "write".to_string(),
+    ]);
+    let names = |tools: &[crate::models::Tool]| {
+        tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let visible =
+        super::mode_visible_catalog_with_registry(&catalog, AppMode::Plan, Some(&registry));
+    assert_eq!(names(&visible), ["extra_read", "write"]);
+    let plan_request = super::active_tools_for_request(
+        &visible,
+        &active,
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("visible plan tools");
+    assert_eq!(names(&plan_request), ["extra_read", "write"]);
+
+    let mut cache = ToolActivationCache::default();
+    let search = super::execute_tool_search_in_mode_with_cache(
+        super::TOOL_SEARCH_NAME,
+        &json!({"query": "plugin_exec|extra_write|dynamic_like|extra_read|write", "match": "regex"}),
+        &catalog,
+        AppMode::Plan,
+        Some(&registry),
+        &mut active,
+        &mut cache,
+        None,
+    )
+    .expect("plan search");
+    let rendered = serde_json::to_string(&search).expect("serialize search");
+    assert!(!rendered.contains("plugin_exec"), "{rendered}");
+    assert!(!rendered.contains("extra_write"), "{rendered}");
+    assert!(!rendered.contains("dynamic_like"), "{rendered}");
+    assert!(rendered.contains("extra_read"), "{rendered}");
+
+    // Native write remains advertised in Plan but the Plan write gate still
+    // stops it at dispatch; unreviewed executable tools have no exception.
+    assert!(
+        registry
+            .get("plugin_exec")
+            .is_some_and(|spec| !spec.plan_mode_admits_non_read_only())
+    );
+    assert!(
+        registry
+            .get("extra_write")
+            .is_some_and(|spec| !spec.plan_mode_admits_non_read_only())
+    );
+    assert!(
+        registry
+            .get("write")
+            .is_some_and(|spec| spec.plan_mode_admits_non_read_only())
+    );
+}

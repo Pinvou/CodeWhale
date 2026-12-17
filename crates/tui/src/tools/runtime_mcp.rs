@@ -219,6 +219,10 @@ impl StartRuntimeMcpServer {
 
 #[async_trait::async_trait]
 impl ToolSpec for StartRuntimeMcpServer {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "start_mcp_server"
     }

@@ -987,6 +987,10 @@ fn parse_workflow_action(input: &Value) -> Result<WorkflowAction, ToolError> {
 
 #[async_trait]
 impl ToolSpec for WorkflowTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        true
+    }
+
     // The schema uses MFJS-unsupported keywords, so the strict projection
     // would drop this tool from every Moonshot request. Opt into the
     // explicit strict:false relaxed lane: the original schema ships

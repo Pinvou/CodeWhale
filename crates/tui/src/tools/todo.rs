@@ -252,6 +252,12 @@ impl TodoWriteTool {
 
 #[async_trait]
 impl ToolSpec for TodoWriteTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Mutates only the caller-owned progress list; Plan keeps it visible
+        // exactly like Work does (is_read_only_for also treats it bounded).
+        true
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
