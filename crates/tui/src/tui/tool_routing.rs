@@ -608,7 +608,14 @@ fn visible_tool_output(content: &str) -> Option<String> {
 /// narrowing it dropped exactly those codes — the hook saw no exit code at all
 /// for the crashes it most wanted to catch.
 pub(crate) fn reported_tool_exit_code(result: &Result<ToolResult, ToolError>) -> Option<i64> {
-    let metadata = result.as_ref().ok()?.metadata.as_ref()?;
+    // Failed process-backed tools (e.g. contract bash non-zero exit) attach
+    // their structured facts to ToolError::ExecutionFailed; read metadata
+    // from both result arms so tool_call_after/on_error exit_code conditions
+    // and DEEPSEEK_TOOL_EXIT_CODE see the real code.
+    let metadata = match result.as_ref() {
+        Ok(tool_result) => tool_result.metadata.as_ref(),
+        Err(error) => error.metadata(),
+    }?;
     let code = metadata.get("exit_code")?;
     if code.is_null() {
         return None;
@@ -2251,6 +2258,46 @@ mod tests {
         assert_eq!(errors, vec![id]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn failed_tool_error_metadata_drives_exit_code_hook_condition() {
+        use crate::hooks::{Hook, HookCondition, HookEvent, HookExecutor, HooksConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let after_log = dir.path().join("exit-code.log");
+        let script = format!(
+            "printf '%s\n' \"$DEEPSEEK_TOOL_EXIT_CODE\" >> {}",
+            after_log.display()
+        );
+
+        let mut app = crate::test_support::test_app_with_options(
+            crate::test_support::test_tui_options(dir.path()),
+        );
+        app.workspace = dir.path().to_path_buf();
+        app.hooks = HookExecutor::new(
+            HooksConfig {
+                enabled: true,
+                hooks: vec![Hook::new(HookEvent::ToolCallAfter, &script)
+                    .with_name("exit-7")
+                    .with_condition(HookCondition::ExitCode { code: 7 })],
+                ..HooksConfig::default()
+            },
+            dir.path().to_path_buf(),
+        );
+
+        let id = "call_failed_exit_7";
+        app.ignored_tool_calls.insert(id.to_string());
+        let failed: Result<ToolResult, ToolError> =
+            Err(ToolError::execution_failed_with_metadata(
+                "shell exited with status 7",
+                json!({ "exit_code": 7, "status": "Failed" }),
+            ));
+        handle_tool_call_complete(&mut app, id, "exec_shell", &failed);
+
+        let lines = hook_log_lines_eventually(&after_log, 1);
+        assert_eq!(lines, vec!["7"]);
+    }
+
     #[test]
     fn adaptive_evidence_late_foreign_and_duplicate_completions_are_ignored() {
         let result = Ok(ToolResult::success("bounded").with_metadata(json!({
@@ -2510,6 +2557,18 @@ mod tests {
         let errored: Result<ToolResult, ToolError> =
             Err(ToolError::execution_failed("no such tool"));
         assert_eq!(super::reported_tool_exit_code(&errored), None);
+
+        // A failed process-backed tool attaches metadata to ToolError; the
+        // hook path must read the real exit code from it.
+        let failed_with_metadata: Result<ToolResult, ToolError> =
+            Err(ToolError::execution_failed_with_metadata(
+                "shell exited with status 7",
+                serde_json::json!({ "exit_code": 7, "status": "Failed" }),
+            ));
+        assert_eq!(
+            super::reported_tool_exit_code(&failed_with_metadata),
+            Some(7)
+        );
     }
 
     // === #5472 finding 3: retained tool outputs are bounded ===
