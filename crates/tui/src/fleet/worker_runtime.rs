@@ -1490,6 +1490,12 @@ pub fn apply_exec_hardening(
             rule,
         );
     }
+    if !exec.disallowed_tools.is_empty() {
+        // The operator ledger is materialized and will be persisted with the
+        // launch spec; stamping it lets a reload trust an (eventually) empty
+        // explicit set without re-promoting clamp-owned entries.
+        spec.runtime_profile.explicit_denies_persisted = true;
+    }
 
     // Append system prompt
     if !exec.append_system_prompt.is_empty() {
@@ -4721,6 +4727,10 @@ mod tests {
             hardened.runtime_profile.explicit_denied_tools,
             vec!["exec_shell".to_string(), "terminal/*".to_string()],
             "operator exec denies must keep their explicit provenance"
+        );
+        assert!(
+            hardened.runtime_profile.explicit_denies_persisted,
+            "the hardened operator ledger is persisted and must be stamped as such"
         );
     }
 

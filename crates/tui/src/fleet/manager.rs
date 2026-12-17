@@ -2397,6 +2397,18 @@ fn validate_registered_launch_spec(
     // must otherwise match a fresh derivation from this exact leased task.
     let mut registered_identity = registered.clone();
     let mut expected_identity = expected.clone();
+    // Legacy pre-upgrade specs omitted explicit_denied_tools: migrate the
+    // ambiguous deny ledger for comparison (and persist it via the normal
+    // record save) instead of rejecting an otherwise identical durable run.
+    registered_identity.runtime_profile = registered_identity
+        .runtime_profile
+        .with_ambiguous_denies_treated_explicit();
+    if let Some(manifest) = registered_identity.launch_manifest.as_mut() {
+        manifest.profile = manifest
+            .profile
+            .clone()
+            .with_ambiguous_denies_treated_explicit();
+    }
     registered_identity.objective.clear();
     expected_identity.objective.clear();
     if let Some(manifest) = registered_identity.launch_manifest.as_mut() {
@@ -3167,6 +3179,30 @@ mod tests {
         corrupt.objective.push_str("\n\narbitrary stale prompt");
         corrupt.launch_manifest.as_mut().unwrap().prompt = corrupt.objective.clone();
         assert!(validate_registered_launch_spec(&corrupt, &task_b).is_err());
+    }
+
+    #[test]
+    fn legacy_launch_spec_without_explicit_denied_tools_resumes() {
+        let tmp = TempDir::new().unwrap();
+        let exec = codewhale_config::FleetExecConfig {
+            disallowed_tools: vec!["exec_shell".to_string(), "terminal/*".to_string()],
+            ..Default::default()
+        };
+        let expected = worker_runtime::apply_exec_hardening(
+            read_only_launch_spec(tmp.path(), "task-legacy", 1),
+            &exec,
+        );
+        let mut json = serde_json::to_value(&expected).expect("serialize spec");
+        let profile = json
+            .get_mut("runtime_profile")
+            .and_then(|value| value.as_object_mut())
+            .expect("runtime profile object");
+        profile.remove("explicit_denied_tools");
+        profile.remove("explicit_denies_persisted");
+        let legacy: AgentWorkerSpec = serde_json::from_value(json).expect("legacy spec");
+        assert!(legacy.runtime_profile.explicit_denied_tools.is_empty());
+        validate_registered_launch_spec(&legacy, &expected)
+            .expect("legacy spec with ambiguous deny provenance must resume");
     }
 
     #[test]

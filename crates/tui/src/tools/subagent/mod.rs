@@ -1463,6 +1463,20 @@ fn normalize_worker_record(mut record: AgentWorkerRecord) -> AgentWorkerRecord {
     if record.spec.runtime_profile == WorkerRuntimeProfile::default() {
         record.spec.runtime_profile = worker_profile_from_spec(&record.spec);
     }
+    // Legacy persisted specs (pre-dual-ledger) lack explicit_denied_tools:
+    // conservatively promote their ambiguous denied_tools into the explicit
+    // ledger so a reloaded launch spec matches the freshly hardened expected
+    // spec (and the resumed runtime never lets a carve-out lift an old deny).
+    record.spec.runtime_profile = record
+        .spec
+        .runtime_profile
+        .with_ambiguous_denies_treated_explicit();
+    if let Some(manifest) = record.spec.launch_manifest.as_mut() {
+        manifest.profile = manifest
+            .profile
+            .clone()
+            .with_ambiguous_denies_treated_explicit();
+    }
     let run_id = agent_worker_run_id(&record.spec);
     if record.actor_kind.is_empty() {
         record.actor_kind = default_subagent_actor_kind();
