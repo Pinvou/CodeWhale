@@ -418,11 +418,11 @@ pub(super) fn parse_completed_tool_input_for_provider(
 
 /// Bound the raw-arguments excerpt carried in error text.
 ///
-/// The `raw_arguments` sentinel keeps the full payload for replay, but the
-/// human- and model-facing error message must not: a hostile or broken
-/// multi-megabyte argument stream would otherwise double its memory in the
-/// error string and flood the model's context on every subsequent turn
-/// (review 6061318874).
+/// The `raw_arguments` sentinel keeps small payloads verbatim (and a bounded
+/// prefix for oversized ones), and the human- and model-facing error message
+/// must stay bounded too: a hostile or broken multi-megabyte argument stream
+/// would otherwise double its memory in the error string and flood the
+/// model's context on every subsequent turn (review 6061318874).
 pub(crate) fn bounded_raw_arguments_excerpt(buffer: &str) -> String {
     const MAX_EXCERPT_BYTES: usize = 512;
     if buffer.len() <= MAX_EXCERPT_BYTES {
@@ -525,13 +525,37 @@ fn schema_declares_type(schema: &serde_json::Value, expected: &str) -> bool {
     }
 }
 
+/// Cap carried by the malformed-arguments sentinel persisted in assistant
+/// history and replayed on every later request. A broken/hostile provider can
+/// stream multi-megabyte arguments; keeping the full buffer here duplicates it
+/// into the session transcript, the live `ToolCallStarted` event, and every
+/// subsequent provider request. In-bound payloads stay verbatim so small
+/// recovery replays keep re-parsing the original text; oversized payloads
+/// keep a deterministic prefix plus a truncation receipt.
+const MAX_MALFORMED_TOOL_ARGUMENTS_SENTINEL_BYTES: usize = 4 * 1024;
+
+fn bounded_malformed_tool_arguments_payload(buffer: &str) -> String {
+    if buffer.len() <= MAX_MALFORMED_TOOL_ARGUMENTS_SENTINEL_BYTES {
+        return buffer.to_string();
+    }
+    let mut end = MAX_MALFORMED_TOOL_ARGUMENTS_SENTINEL_BYTES;
+    while !buffer.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}…[truncated: {} bytes total]",
+        &buffer[..end],
+        buffer.len()
+    )
+}
+
 /// The shared malformed-arguments sentinel (`raw_arguments`). `pub(crate)`
 /// so the blocking response decoder can represent one malformed Moonshot
 /// call through the same per-tool shape instead of failing the whole
 /// response (review 4689524205); the engine remains the only consumer that
 /// turns it into a tool error.
 pub(crate) fn malformed_tool_arguments_input(buffer: &str) -> serde_json::Value {
-    json!({ "raw_arguments": buffer })
+    json!({ "raw_arguments": bounded_malformed_tool_arguments_payload(buffer) })
 }
 
 pub(super) fn malformed_tool_arguments_error(buffer: &str) -> String {
@@ -785,6 +809,36 @@ mod schema_json_container_tests {
                 .unwrap(),
             json!([])
         );
+    }
+
+    #[test]
+    fn malformed_arguments_sentinel_bounds_oversized_payloads() {
+        let small = "{\"path\":\"README.md\"";
+        assert_eq!(
+            malformed_tool_arguments_input(small),
+            json!({ "raw_arguments": small })
+        );
+
+        let large = format!("{}{}", "a".repeat(4096), "z".repeat(8192));
+        let value = malformed_tool_arguments_input(&large);
+        let payload = value["raw_arguments"].as_str().expect("string payload");
+        assert_eq!(
+            payload,
+            format!(
+                "{}…[truncated: {} bytes total]",
+                "a".repeat(4096),
+                large.len()
+            )
+        );
+        assert!(payload.len() < large.len());
+
+        let multibyte = "🦀".repeat(2000);
+        let value = malformed_tool_arguments_input(&multibyte);
+        let payload = value["raw_arguments"].as_str().expect("string payload");
+        assert!(std::str::from_utf8(payload.as_bytes()).is_ok());
+        assert!(!payload.contains('\u{FFFD}'));
+        assert!(payload.ends_with("bytes total]"));
+        assert!(payload.len() < multibyte.len());
     }
 
     #[test]
