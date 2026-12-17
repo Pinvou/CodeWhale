@@ -189,7 +189,7 @@ fn extract_html(url: &str, html: &str) -> Result<ExtractedDocument, ToolError> {
     let original_title = html_title(html);
 
     // Readability-based extraction was removed to consolidate the HTML
-    // pipeline onto a single stack (htmd 0.5 + html5ever 0.38). The
+    // pipeline onto a single stack (htmd 0.7 + html5ever 0.40). The
     // previous dual-stack (readability 0.3 / html5ever 0.26 + htmd / 0.38)
     // compiled two incompatible html5ever/markup5ever trees. The fallback
     // main-content regex retains the meaningful-content signal used by the
@@ -230,30 +230,24 @@ fn html_to_markdown_with_base_url(
     htmd::HtmlToMarkdown::builder()
         .add_handler(
             vec!["a"],
-            move |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element<'_>| {
-                let href = element.attrs.iter().find_map(|attr| {
-                    (attr.name.local.as_ref() == "href").then(|| attr.value.to_string())
-                });
+            move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
+                let href = element.node.attr("href").map(|value| value.to_string());
                 let Some(destination) = href
                     .as_deref()
                     .and_then(|href| resolve_relative_http_href(&base_url, href))
                 else {
                     return handlers.fallback(element);
                 };
-                let content = handlers.walk_children(element.node).content;
+                let content = handlers
+                    .walk_children(element.node, element.context)
+                    .content;
                 let trailing = &content[content.trim_end().len()..];
-                let destination = destination.replace('(', "\\(").replace(')', "\\)");
+                let destination = escape_link_destination(&destination);
                 let title = element
-                    .attrs
-                    .iter()
-                    .find_map(|attr| {
-                        (attr.name.local.as_ref() == "title").then(|| {
-                            attr.value
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .replace('"', "\\\"")
-                        })
+                    .node
+                    .attr("title")
+                    .map(|title| {
+                        escape_link_title(&title.split_whitespace().collect::<Vec<_>>().join(" "))
                     })
                     .map_or_else(String::new, |title| format!(" \"{title}\""));
                 Some(format!("[{}]({destination}{title}){trailing}", content.trim()).into())
@@ -261,6 +255,70 @@ fn html_to_markdown_with_base_url(
         )
         .build()
         .convert(html)
+}
+
+/// Match htmd 0.7's CommonMark link-destination escaping so relative links
+/// and the built-in fallback emit the same Markdown for the same value.
+fn escape_link_destination(destination: &str) -> String {
+    if destination.is_empty() {
+        return "<>".to_string();
+    }
+    let bytes = destination.as_bytes();
+    let mut needs_brackets = bytes[0] == b'<';
+    let mut needs_escape = needs_brackets;
+    if !needs_brackets {
+        for &b in bytes {
+            if b == b' ' || (b.is_ascii_control() && b != b'\r' && b != b'\n') {
+                needs_brackets = true;
+                needs_escape = true;
+                break;
+            }
+            if matches!(b, b'\\' | b'&' | b'(' | b')' | b'\r' | b'\n') {
+                needs_escape = true;
+            }
+        }
+    }
+    if !needs_escape {
+        return destination.to_string();
+    }
+    let mut escaped = String::with_capacity(destination.len() + usize::from(needs_brackets) * 2);
+    if needs_brackets {
+        escaped.push('<');
+    }
+    for ch in destination.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '&' => escaped.push_str("\\&"),
+            '(' => escaped.push_str("\\("),
+            ')' => escaped.push_str("\\)"),
+            '<' if needs_brackets => escaped.push_str("\\<"),
+            '>' if needs_brackets => escaped.push_str("\\>"),
+            '\r' => escaped.push_str("&#13;"),
+            '\n' => escaped.push_str("&#10;"),
+            _ => escaped.push(ch),
+        }
+    }
+    if needs_brackets {
+        escaped.push('>');
+    }
+    escaped
+}
+
+/// Match htmd 0.7's quoted link-title escaping: backslashes and ampersands
+/// must not escape/decoded their way out of the title.
+fn escape_link_title(title: &str) -> String {
+    let mut escaped = String::with_capacity(title.len());
+    for ch in title.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '&' => escaped.push_str("\\&"),
+            '\r' => escaped.push_str("&#13;"),
+            '\n' => escaped.push_str("&#10;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn resolve_relative_http_href(base_url: &reqwest::Url, href: &str) -> Option<String> {
@@ -871,6 +929,18 @@ mod tests {
         }
         let file = reqwest::Url::parse("file:///tmp/page").expect("file URL");
         assert!(resolve_relative_http_href(&file, "proof").is_none());
+    }
+
+    #[test]
+    fn relative_links_escape_destinations_and_titles_like_htmd() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let html = r#"<article><a href="/x?a=1&amp;copy;=2" title="a\ b &amp; c">Go</a></article>"#;
+        let markdown = html_to_markdown_with_base_url(html, &base).expect("markdown conversion");
+
+        assert!(
+            markdown.contains(r#"[Go](https://example.com/x?a=1\&copy;=2 "a\\ b \& c")"#),
+            "{markdown}"
+        );
     }
 
     #[tokio::test]

@@ -311,7 +311,7 @@ mod tests {
     #[tokio::test]
     async fn open_returns_first_attempt_response_on_dual_policy() {
         let server = ok_server().await;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::new();
         let attempts = Arc::new(AtomicUsize::new(0));
         let response = open_sse_response(
@@ -336,7 +336,7 @@ mod tests {
     #[tokio::test]
     async fn header_stall_on_dual_policy_retries_exactly_once_on_h1() {
         let server = ok_server().await;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::new();
         let attempts = Arc::new(AtomicUsize::new(0));
         let response = open_sse_response(
@@ -373,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn transport_error_before_headers_retries_exactly_once_on_h1() {
         let server = ok_server().await;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::new();
         let attempts = Arc::new(AtomicUsize::new(0));
         let response = open_sse_response(

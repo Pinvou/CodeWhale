@@ -272,10 +272,23 @@ async fn manager_from_stored_tokens(
         .await
         .context("installing stored MCP OAuth credentials")?;
 
-    match state {
-        OAuthState::Authorized(manager) | OAuthState::Unauthorized(manager) => Ok(manager),
+    let mut manager = match state {
+        OAuthState::Authorized(manager) | OAuthState::Unauthorized(manager) => manager,
         _ => bail!("unexpected MCP OAuth state while preparing stored credentials"),
+    };
+    // rmcp 3.13 omits `scope` on refresh unless the manager is given the
+    // granted scopes explicitly; providers such as Azure AD v2 require it.
+    // Earlier rmcp versions always sent the original grant.
+    let refresh_scopes: Vec<String> = tokens
+        .token_response
+        .0
+        .scopes()
+        .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
+        .unwrap_or_default();
+    if !refresh_scopes.is_empty() {
+        manager.set_refresh_scopes(refresh_scopes);
     }
+    Ok(manager)
 }
 
 impl McpOAuthRuntime {
