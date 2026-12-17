@@ -1092,7 +1092,10 @@ pub(crate) fn active_tools_for_request(
             let explicit_non_strict: Vec<Option<Value>> = tools
                 .iter_mut()
                 .map(|tool| {
-                    (tool.strict == Some(false)).then(|| {
+                    // Only an authored opt-out is restored verbatim; a tool
+                    // carrying the preparer-refusal marker is re-judged by
+                    // the funnel instead of being misclassified as authored.
+                    (tool.strict == Some(false) && !tool.strict_preparer_refusal).then(|| {
                         std::mem::replace(&mut tool.input_schema, json!({"type": "object"}))
                     })
                 })

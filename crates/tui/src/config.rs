@@ -988,20 +988,9 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
     }
 }
 
-/// Whether the route is an official DeepSeek-family endpoint — the only place
-/// the DeepSeek strict tool pipeline may act on the wire.
-///
-/// The pipeline (`prepare_tools_for_strict_mode` plus
-/// `tool_choice: "required"`) encodes DeepSeek's beta strict contract: every
-/// property required, `additionalProperties: false`, optional properties
-/// removed, `minItems`/`maxItems`/`minLength`/`maxLength`/`dependentRequired`
-/// stripped, and schemas carrying undocumented `nullable`/null-type union
-/// shapes left non-strict. Applied
-/// anywhere else it would strip keywords the other provider's documents
-/// explicitly support (OpenAI, for one, documents `minItems`/`maxItems`) and
-/// remove optional properties no other provider's contract asks to remove.
-/// Provider typing plus the official host keeps a misconfigured
-/// `provider`/`base_url` entry from receiving DeepSeek-only reshaping.
+/// Whether the route is an official DeepSeek-family endpoint. This helper is
+/// retained for the legacy route-gate tests; the shipped strict pipeline
+/// keys on the raw `strict_tool_mode` flag at every consuming surface.
 ///
 /// Source: the DeepSeek strict function-calling contract, "`strict` Mode
 /// (Beta)" (<https://api-docs.deepseek.com/guides/tool_calls/>, fetched
@@ -1122,22 +1111,10 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
     official_host("https://api.deepseek.com")
 }
 
-/// Whether the DeepSeek strict tool pipeline (schema reshaping plus
-/// `tool_choice: "required"`) acts on a route: the user flag AND the
-/// official-route gate. The engine turn-surface build, the child sub-agent
-/// surface, and the doctor are all meant to answer through this one
-/// predicate — at this layer the predicate and its pins land first, and
-/// their call sites land with this stack's engine, subagent, and doctor
-/// layers — so there is no second
-/// composition to drift. The surfaces still choose their own
-/// ARGUMENTS: the engine feeds the session provider with the resolved
-/// route's URL, the child feeds its own config's provider and URL (the
-/// per-turn children receive the route-scoped config, off-turn follow-ups
-/// the engine session config), the doctor the launch identity. Every
-/// divergence so far fails closed (an out-of-scope judgment only ever
-/// strips reshaping or downgrades `tool_choice`), and the doctor's route
-/// report names which surface it answered from — but "the surfaces can
-/// never disagree" holds for the predicate, not for the arguments.
+/// Legacy route-gate predicate retained for its tests only: production
+/// surfaces key on the raw `strict_tool_mode` flag (see the config field
+/// doc and `tool_catalog::active_tools_for_request`). The predicate still
+/// composes the flag with the official DeepSeek-family route check.
 pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
     flag && route_is_official_deepseek_family(provider, base_url)
 }
@@ -3514,17 +3491,17 @@ pub struct Config {
     /// tests only. The reshaping follows DeepSeek's strict documents and
     /// would otherwise strip keywords other providers document (e.g.
     /// OpenAI's `minItems`/`maxItems`), so the flag is meant for routes
-    /// whose wire can carry the strict flag: on Chat-Completions routes
-    /// the declaration ships with its `strict` flag; on a route whose wire
-    /// hardcodes `strict: false` (the OpenAI Responses serializer) the
-    /// narrowed declaration still ships WITHOUT a strict flag — a
-    /// narrowing with no strict benefit this contract accepts explicitly
-    /// (a tool whose removal would strand a continuation parameter is
-    /// exempt; see the sanitizer's `STRICT_CONTINUATION_PARAMETERS`). On
-    /// gated routes optional parameters are removed from the schema
-    /// (reported in the tool description), non-numeric `const` values land
-    /// on `enum`, and `dependentRequired` tables are stripped, per the
-    /// strict contract. Schemas the strict subset cannot represent
+    /// whose wire can carry the strict flag: Chat-Completions routes keep
+    /// the declaration's `strict` field when it ships one (author opt-outs
+    /// and preparer refusals omit it on non-Moonshot Chat); the OpenAI
+    /// Responses serializer hardcodes `strict: false` and `tool_choice:
+    /// "auto"`, so a narrowed declaration there has no strict benefit (a
+    /// tool whose removal would strand a continuation parameter is exempt;
+    /// see the sanitizer's `STRICT_CONTINUATION_PARAMETERS`). When
+    /// enabled, optional parameters are removed from the schema (reported
+    /// in the tool description), non-numeric `const` values land on
+    /// `enum`, and `dependentRequired` tables are stripped, per the strict
+    /// contract. Schemas the strict subset cannot represent
     /// faithfully — root alternatives, required nullables (`nullable` /
     /// null-type union branches) — and tools the strict pipeline cannot
     /// honor (`STRICT_UNUSABLE_TOOLS`) ship explicit relaxed marking:

@@ -4347,6 +4347,12 @@ impl Engine {
                     Op::SetToolSchemaPolicy { policy } => {
                         self.apply_tool_schema_policy(policy);
                     }
+                    Op::SetStrictToolMode { enabled } => {
+                        if self.config.strict_tool_mode != enabled {
+                            self.config.strict_tool_mode = enabled;
+                            self.declare_prefix_change_if_unset("tool_surface");
+                        }
+                    }
                     Op::SetSearchProvider { provider } => {
                         self.config.search_provider = provider;
                     }

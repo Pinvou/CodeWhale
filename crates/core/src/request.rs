@@ -290,7 +290,9 @@ pub struct Tool {
     ///   schema handling. No lane rewrites the schema into a strict subset or
     ///   sends `strict: true` for it; the flag itself reaches the wire only
     ///   where the dialect has a non-strict entry (Moonshot Chat
-    ///   Completions).
+    ///   Completions). A strict-preparer refusal also sets `Some(false)` and
+    ///   additionally sets `strict_preparer_refusal`, which serializers use
+    ///   to omit the wire flag and keep the normal provider sanitizer lane.
     ///
     /// For `Some(true)` the flag itself also reaches lanes that carry it:
     /// Anthropic Messages emits `strict: true` for a `Some(true)` tool, and

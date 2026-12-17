@@ -9689,25 +9689,23 @@ async fn tool_schema_policy_config_validates_persists_and_reloads() -> Result<()
 
     let requests = provider.received_requests().await.unwrap_or_default();
     assert_eq!(requests.len(), 2);
-    let strict_values = requests
+    let tool_sets = requests
         .iter()
         .map(|request| {
             let body: serde_json::Value = serde_json::from_slice(&request.body)?;
             assert_eq!(body["tool_choice"], json!("required"));
-            let tools = body["tools"].as_array().context("missing tools")?;
-            let probe = tools
-                .iter()
-                .find(|tool| tool["function"]["name"] == "read")
-                .context("missing read tool")?;
-            Ok::<Option<bool>, anyhow::Error>(probe["function"]["strict"].as_bool())
+            body["tools"].as_array().cloned().context("missing tools")
         })
         .collect::<Result<Vec<_>>>()?;
-    // Split-2 contract: the read tool's optional pagination pair makes it
-    // strict-INELIGIBLE (the removal contract would take parameters the
-    // runtime demands), so the directive marks it relaxed on the first
-    // turn; the wire omits `strict: false`, so the probe reads None. The
-    // second turn is the relaxed policy: same None on the wire.
-    assert_eq!(strict_values, vec![None, None]);
+    // The auto turn reshapes strict-eligible schemas (e.g. adds
+    // additionalProperties:false / required sets); the relaxed turn keeps
+    // authored schemas. Both turn bodies are wire-identical in `strict` for
+    // `read` (preparer refusal omits the flag, relaxed strips it), so the
+    // reload effect is pinned on the tool-schema shape instead.
+    assert_ne!(
+        tool_sets[0], tool_sets[1],
+        "the reloaded relaxed policy must change the serialized tool set"
+    );
 
     handle.abort();
     Ok(())

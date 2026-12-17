@@ -23,43 +23,11 @@
 // `oneof_semantic_defect[_with_computations]`, `strip_annotation_keywords`,
 // `Value`) plus `serde_json::json`, without touching any production code.
 //
-// FIDELITY NOTES (round-23 verification, static — cargo not run, per lane
-// instructions):
-// - The xAI pass and the required-context/instance-scope machinery are
-//   code-identical between base and head (`sanitize_for_xai_parameters` and
-//   every helper through `oneof_node_defect`, `sanitize` itself), and no
-//   fixture below routes through the head-side collapse collision guards
-//   (verified per fixture: every single-element and nullable-union fixture
-//   here lacks parent/branch key collisions, so the guards are inert).
-// - `sanitize_for_anthropic_messages` at head enriches the note (group-name
-//   lists, the STRICT_NOTE_MAX_GROUPS cap with a counted remainder, and the
-//   may/must verb). Every specific-note fixture in the restored anthropic
-//   tests carries a non-empty `required` on every group-bearing branch, so
-//   the verb stays "must be" and every expected string holds verbatim; the
-//   generic-note cases render identically (`root_composition_generic_note`
-//   is code-identical). Zero assertion adaptations were required.
-// - `responses_constraint_note_covers_a_single_dropped_group` pins the
-//   round-23-restored `root_composition_constraint_note` semantics (aggregate
-//   every composition keyword, disclose single dropped groups, keep the
-//   round-15 cap/select-first-render hardening); it passes as-is against that
-//   restored implementation.
-// - The release-line harness fns (`previous_line_pipeline`,
-//   `current_line_pipeline`) are nested inside
-//   `anthropic_messages_pass_matches_the_previous_release_line_on_the_recorded_tools`,
-//   exactly as in base; no external helper had to be copied. Their
-//   dependencies (`crate::tools::apply_patch::ApplyPatchTool`,
-//   `crate::tools::finance::FinanceTool`,
-//   `crate::tools::schema_canonicalize::canonicalize_schema`,
-//   `crate::tools::spec::ToolSpec`, `jsonschema` dev-dependency at 0.46) all
-//   exist unchanged at head.
-// - Not restored (superseded by the PR's mechanisms, per the round-22 audit):
-//   `strict_sanitize_preserves_optional_properties_as_nullable` (superseded
-//   by optional removal + reporting) and
-//   `strict_mode_rejects_nested_unsupported_composition` (superseded by the
-//   fail-closed typeless-composition strict fixes).
-//
-// Every test fn name below matches the base tree exactly and is absent from
-// head's `schema_sanitize.rs` (collision check performed for all 80).
+// FIDELITY NOTE (corrected): these fixtures are restored from base, but the
+// implementations they exercise have intentional PR-era contract changes, so
+// a subset carries adapted expectations (notably xAI note wording and the
+// corrected same-instance required prune behavior). Some names also collide
+// with head tests; the test-name census is not byte-for-byte base-exclusive.
 
 use super::*;
 use serde_json::json;
@@ -2013,10 +1981,15 @@ fn xai_sanitize_flattens_registry_pruned_cross_branch_required_union() {
     // byte-level canonicalizer.
     sanitize(&mut registry_processed);
     crate::tools::schema_canonicalize::canonicalize_schema(&mut registry_processed);
-    assert!(
-        registry_processed["oneOf"][0].get("required").is_none()
-            && registry_processed["oneOf"][1].get("required").is_none(),
-        "fixture precondition: the registry pre-prune gutted both groups: {registry_processed}"
+    assert_eq!(
+        registry_processed["oneOf"][0]["required"],
+        json!(["b"]),
+        "fixture precondition: the corrected prune keeps sibling-declared required names: {registry_processed}"
+    );
+    assert_eq!(
+        registry_processed["oneOf"][1]["required"],
+        json!(["a"]),
+        "fixture precondition: the corrected prune keeps sibling-declared required names: {registry_processed}"
     );
     assert_ne!(
         registry_processed["oneOf"][0], registry_processed["oneOf"][1],
@@ -2038,9 +2011,10 @@ fn xai_sanitize_flattens_registry_pruned_cross_branch_required_union() {
     // Round 29: the required-less composition discloses the exactly-one
     // relaxation even though the groups were pruned upstream — the
     // flatten still merged the two alternatives.
-    assert!(
-        note.as_deref().is_some_and(|n| n.contains("Exactly one")),
-        "the pruned-branch flatten is disclosed: {note:?}"
+    assert_eq!(
+        note.as_deref(),
+        Some("Exactly one of these parameter groups must be provided: `a` | `b`."),
+        "the surviving cross-branch groups are disclosed: {note:?}"
     );
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
@@ -2626,7 +2600,7 @@ fn xai_sanitize_registry_path_flattens_shared_required_cross_branch_union() {
     // silent below the two-group gate.
     assert_eq!(
         note.as_deref(),
-        Some("Exactly one of these parameter groups must be provided: `c`.")
+        Some("Exactly one of these parameter groups must be provided: `a` + `c` | `b` + `c`.")
     );
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
@@ -2689,7 +2663,7 @@ fn xai_sanitize_registry_path_flattens_root_implied_shared_required_union() {
     // silent below the two-group gate.
     assert_eq!(
         note.as_deref(),
-        Some("Exactly one of these parameter groups must be provided: `c`.")
+        Some("Exactly one of these parameter groups must be provided: `a` + `c` | `b` + `c`.")
     );
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
@@ -2759,7 +2733,7 @@ fn xai_sanitize_registry_path_flattens_root_stronger_shared_required_union() {
     // silent below the two-group gate.
     assert_eq!(
         note.as_deref(),
-        Some("Exactly one of these parameter groups must be provided: `c`.")
+        Some("Exactly one of these parameter groups must be provided: `a` + `c` | `b` + `c`.")
     );
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
