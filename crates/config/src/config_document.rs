@@ -22,6 +22,34 @@ pub fn mutate_config_document<T, F>(path: &Path, mutate: F) -> Result<T>
 where
     F: FnOnce(&mut toml_edit::DocumentMut) -> Result<T>,
 {
+    mutate_config_document_capture(path, mutate).map(|(result, _)| result)
+}
+
+/// The exact document bytes around one locked config mutation.
+///
+/// `before` is what the lock observed before applying the mutation; `after`
+/// is what the mutation left on disk (`None` when the file is absent).
+/// Capturing both in the same critical section lets a caller that must roll
+/// back later restore the true preimage — including unrelated updates
+/// committed before the lock — while CASing against its own postimage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMutationVersions {
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Like [`mutate_config_document`], but also returns the exact preimage and
+/// postimage bytes captured while the shared write lock is still held.
+/// Callers that must later CAS a rollback against "the version I wrote" use
+/// this instead of rereading the file after the lock is released, which
+/// another writer could interleave.
+pub fn mutate_config_document_capture<T, F>(
+    path: &Path,
+    mutate: F,
+) -> Result<(T, ConfigMutationVersions)>
+where
+    F: FnOnce(&mut toml_edit::DocumentMut) -> Result<T>,
+{
     with_config_write_lock(path, |path| {
         let original = read_optional_config(path)?;
         let mut document = match original.as_deref() {
@@ -39,10 +67,22 @@ where
         let result = mutate(&mut document)?;
         let body = document.to_string();
         if original.as_deref() == Some(body.as_str()) || (original.is_none() && body.is_empty()) {
-            return Ok(result);
+            return Ok((
+                result,
+                ConfigMutationVersions {
+                    before: original.clone(),
+                    after: original,
+                },
+            ));
         }
         persist_locked(path, original.as_deref(), body.as_bytes())?;
-        Ok(result)
+        Ok((
+            result,
+            ConfigMutationVersions {
+                before: original,
+                after: Some(body),
+            },
+        ))
     })
 }
 
@@ -114,6 +154,23 @@ pub fn replace_config_document_if_unchanged(
             );
         }
         persist_locked(path, current.as_deref(), body.as_bytes())
+    })
+}
+
+/// Remove the full config document only when its on-disk bytes still equal
+/// `expected`. Used to roll back a config file that did not exist before a
+/// failed transaction without deleting a concurrent writer's file.
+pub fn remove_config_document_if_unchanged(path: &Path, expected: &str) -> Result<()> {
+    with_config_write_lock(path, |path| {
+        let current = read_optional_config(path)?;
+        if current.as_deref() != Some(expected) {
+            bail!(
+                "config changed after it was written; leaving the newer {} in place",
+                crate::quote_os_path(path)
+            );
+        }
+        fs::remove_file(path)
+            .with_context(|| format!("failed to remove config at {}", crate::quote_os_path(path)))
     })
 }
 

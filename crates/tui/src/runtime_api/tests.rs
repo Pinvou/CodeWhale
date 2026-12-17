@@ -9902,6 +9902,834 @@ async fn switch_provider_rejects_unknown_provider_id() -> Result<()> {
 }
 
 #[tokio::test]
+async fn switch_provider_forwards_foreign_model_on_custom_endpoint() -> Result<()> {
+    // A custom DeepSeek-compatible endpoint owns its model-id namespace: the
+    // switch route must accept a foreign id and persist it verbatim into the
+    // root `default_text_model` (the field the dispatcher forwards). Pin for
+    // the custom branch of the switch gate — without it, hardcoding the
+    // verdict to the official gate regresses silently.
+    let root = std::env::temp_dir().join(format!("codewhale-switch-custom-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "volcengine"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+
+[providers.volcengine]
+api_key = "ark-test"
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+model = "glm-2"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    // Switch TO deepseek on the custom root endpoint with a foreign model.
+    let (status, body) = post_switch_provider(
+        &client,
+        &addr,
+        "deepseek",
+        &serde_json::json!({ "model": "kimi-k2.5" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "custom endpoint owns the namespace, body: {body}"
+    );
+
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "foreign id must be persisted verbatim into root default_text_model. \
+         Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_provider_keeps_official_deepseek_strict_for_foreign_model() -> Result<()> {
+    // Control for the custom-endpoint forwarding above: the official
+    // DeepSeek endpoint keeps the provider-owned gate.
+    let root = std::env::temp_dir().join(format!("codewhale-switch-official-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "volcengine"
+api_key = "test-key"
+
+[providers.volcengine]
+api_key = "ark-test"
+base_url = "https://ark.cn-beijing.volces.com/api/plan/v3"
+model = "glm-2"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_switch_provider(
+        &client,
+        &addr,
+        "deepseek",
+        &serde_json::json!({ "model": "kimi-k2.5" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_model_forwards_foreign_id_on_custom_endpoint() -> Result<()> {
+    // Same namespace rule for `set_config "model"` on the active route: the
+    // foreign id is accepted verbatim and lands in root `default_text_model`
+    // (the Deepseek/CN persistence target for that key).
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-custom-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "deepseek"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "custom endpoint owns the namespace, body: {body}"
+    );
+
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "foreign id must be persisted verbatim. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_model_keeps_official_deepseek_strict() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-official-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        "provider = \"deepseek\"\napi_key = \"test-key\"\n",
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_follows_the_deepseek_dispatch_endpoint() -> Result<()> {
+    // `default_model` and `model` write the SAME root `default_text_model`
+    // field for Deepseek/DeepseekCN, so their verdicts must not diverge: on
+    // a custom DeepSeek endpoint both accept the foreign id verbatim, on the
+    // official endpoint both keep the provider-owned gate.
+    let custom_root =
+        std::env::temp_dir().join(format!("codewhale-setdefault-custom-{}", Uuid::new_v4()));
+    fs::create_dir_all(&custom_root)?;
+    let custom_config = custom_root.join("custom-config.toml");
+    fs::write(
+        &custom_config,
+        r#"provider = "deepseek"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(custom_config.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "default_model follows the custom endpoint like the model key, body: {body}"
+    );
+    let persisted = fs::read_to_string(&custom_config)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "foreign id must be persisted verbatim. Actual config:\n{persisted}"
+    );
+    handle.abort();
+
+    // Control: official DeepSeek keeps the provider-owned gate.
+    let official_root =
+        std::env::temp_dir().join(format!("codewhale-setdefault-official-{}", Uuid::new_v4()));
+    fs::create_dir_all(&official_root)?;
+    let official_config = official_root.join("custom-config.toml");
+    fs::write(
+        &official_config,
+        "provider = \"deepseek\"\napi_key = \"test-key\"\n",
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(official_config.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "official DeepSeek must reject foreign ids, body: {body}"
+    );
+
+    // The rejection must happen before any persistence: the root field the
+    // next load validates stays untouched.
+    let persisted = fs::read_to_string(&official_config)?;
+    assert!(
+        !persisted.contains("default_text_model"),
+        "a rejected default_model write must not persist. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_follows_the_active_zai_route_over_stale_root_base_url()
+-> Result<()> {
+    // `default_model` is the active provider's model key (it persists into
+    // the provider's own table for Z.ai, root `default_text_model` only for
+    // Deepseek/DeepseekCN). With `zai` active and a stale legacy root
+    // `base_url` naming a DeepSeek-compatible custom host, judging the id
+    // on the DeepSeek route (the historical mirror) accepts anything the
+    // custom host might serve — including a DeepSeek-family id the official
+    // Z.ai route cannot execute. The verdict must come from the active
+    // route: Z.ai's own gate rejects DeepSeek-family ids, and both model
+    // keys agree on every id because they judge the same route.
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-zai-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "zai"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+default_text_model = "GLM-5.2"
+
+[providers.zai]
+api_key = "zai-test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    // A DeepSeek-family id is foreign to the active Z.ai route: rejected,
+    // and the shared root field keeps its servable value.
+    let (status, body) =
+        post_set_config(&client, &addr, "default_model", "deepseek-v4-pro", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "default_model must be judged on the active Z.ai route, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"GLM-5.2\""),
+        "a rejected default_model write must leave the root field untouched. \
+         Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("deepseek-v4-pro"),
+        "the rejected id must not appear anywhere in the persisted config. \
+         Actual config:\n{persisted}"
+    );
+
+    // Two-key consistency: the "model" key judges the same active route,
+    // so the same id gets the same verdict from both keys.
+    let (status, body) = post_set_config(&client, &addr, "model", "deepseek-v4-pro", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the model key must reject the same foreign id, body: {body}"
+    );
+
+    // The Z.ai route's own pass-through posture is provider-owned: an id
+    // its catalog gate cannot prove foreign is accepted by BOTH keys
+    // identically (the model key has always behaved this way for zai).
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "both keys share the active route's provider-owned verdict, body: {body}"
+    );
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "both keys share the active route's provider-owned verdict, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_model_and_default_model_agree_on_the_deepseek_cn_route() -> Result<()> {
+    // DeepseekCN persists both model keys to the SHARED root
+    // `default_text_model` field, but its route resolves its OWN endpoint
+    // (here a `[providers.deepseek_cn]` table base_url; the legacy root
+    // `base_url` is the other reachable shape). Judging `default_model` on
+    // the Deepseek route while `model` judges the active CN route gave the
+    // same id opposite verdicts on the same field; both keys must judge
+    // the active route.
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-cn-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "deepseek-cn"
+api_key = "test-key"
+
+[providers.deepseek_cn]
+api_key = "cn-test-key"
+base_url = "https://llm.example.com/v1"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    // The active CN route dispatches to the custom table endpoint, which
+    // owns its model-id namespace: the foreign id is accepted verbatim.
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "default_model must follow the active DeepseekCN route, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("default_text_model = \"kimi-k2.5\""),
+        "the accepted id must be persisted verbatim into the shared root field. \
+         Actual config:\n{persisted}"
+    );
+
+    // The "model" key writes the same field through the same route: the
+    // verdicts must agree.
+    let (status, body) = post_set_config(&client, &addr, "model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the model key must agree with default_model on the CN route, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_rejects_foreign_ids_for_opencode_go_before_persistence()
+-> Result<()> {
+    // `default_model` writes the active provider's model field. OpenCode Go
+    // serves a closed Chat Completions roster on every endpoint
+    // (`endpoint_owns_model_ids` is false even for custom hosts), so a
+    // foreign id must be rejected BEFORE persistence — accepting it through
+    // the DeepSeek-route mirror would persist a route the resolver refuses
+    // until the TOML is hand-edited.
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-ogo-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "opencode-go"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "kimi-k2.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the closed OpencodeGo roster must reject foreign ids for the active \
+         provider, body: {body}"
+    );
+
+    // Nothing may be persisted: the root field the next load validates
+    // stays untouched.
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        !persisted.contains("kimi-k2.5"),
+        "a rejected default_model write must not persist. Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("default_text_model"),
+        "the root default_text_model field must stay untouched. Actual config:\n{persisted}"
+    );
+
+    // Control: the closed roster itself is still accepted and persists.
+    let (status, body) = post_set_config(&client, &addr, "default_model", "grok-4.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the OpencodeGo roster must stay writable through default_model, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("model = \"grok-4.5\""),
+        "the roster id must be persisted into the provider-scoped table. \
+         Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("default_text_model"),
+        "a non-DeepSeek provider default must not enter the shared root field. \
+         Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_default_model_stays_provider_scoped_and_bare_switch_succeeds() -> Result<()> {
+    // A provider-specific default must land in that provider's own model
+    // field, not the shared root `default_text_model`: saving GLM-5.2 while
+    // Z.ai is active used to poison a later bare switch to official DeepSeek
+    // (root validation rejected GLM on reload, leaving the saved provider
+    // invalid for the next startup).
+    let root = std::env::temp_dir().join(format!("codewhale-setdefault-switch-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "zai"
+
+[providers.zai]
+api_key = "zai-test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "default_model", "GLM-5.2", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "Z.ai default_model must be accepted, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("model = \"GLM-5.2\""),
+        "Z.ai default must persist in its provider table. Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("default_text_model"),
+        "Z.ai default must not enter the shared root field. Actual config:\n{persisted}"
+    );
+
+    // A bare switch to official DeepSeek without a model override must load
+    // cleanly: the shared root field is not polluted by the Z.ai default.
+    let (status, body) =
+        post_switch_provider(&client, &addr, "deepseek", &serde_json::json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "bare switch after a Z.ai default must reload cleanly, body: {body}"
+    );
+    assert_eq!(body["provider"].as_str(), Some("deepseek"));
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("provider = \"deepseek\""),
+        "the switch must persist the new provider. Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("default_text_model"),
+        "the shared root field must remain untouched. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_provider_rolls_back_when_reloaded_config_rejects_root_default() -> Result<()> {
+    // Legacy configs can still carry a shared root `default_text_model` that
+    // is valid for the active provider but not for the target. A bare switch
+    // that fails validation must leave the previous on-disk provider intact
+    // instead of persisting an unloadable combination for the next startup.
+    let root = std::env::temp_dir().join(format!("codewhale-switch-rollback-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    let original = r#"provider = "zai"
+default_text_model = "GLM-5.2"
+
+[providers.zai]
+api_key = "zai-test-key"
+model = "GLM-5.2"
+
+[providers.deepseek]
+api_key = "deepseek-test-key"
+model = "deepseek-v4-pro"
+"#;
+    fs::write(&config_file, original)?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) =
+        post_switch_provider(&client, &addr, "deepseek", &serde_json::json!({})).await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the stale Z.ai root default must reject the switch, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("provider = \"zai\"")
+            && persisted.contains("default_text_model = \"GLM-5.2\""),
+        "a rejected switch must restore the prior on-disk config. Actual config:\n{persisted}"
+    );
+    assert!(
+        !persisted.contains("provider = \"deepseek\""),
+        "the rejected provider must not remain persisted. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[test]
+fn switch_snapshot_restores_true_preimage_and_cas_guards_later_writes() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("codewhale-snapshot-cas-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+
+    // Absent original: the locked mutation captures before/after. A peer
+    // creation after the switch's write must not be deleted by rollback.
+    let created = root.join("created.toml");
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&created), "switch", None)?;
+    let snapshot = switch_config_snapshot(path, versions);
+    fs::write(&created, "provider = \"concurrent\"")?;
+    let conflict = restore_config_snapshot(snapshot)
+        .expect_err("a concurrent write must skip rollback and report the conflict");
+    assert!(conflict.contains("changed concurrently"), "{conflict}");
+    assert_eq!(fs::read_to_string(&created)?, "provider = \"concurrent\"");
+
+    // Control: an unchanged switch-created file is removed on rollback.
+    let removed = root.join("removed.toml");
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&removed), "switch", None)?;
+    let snapshot = switch_config_snapshot(path, versions);
+    restore_config_snapshot(snapshot).expect("unchanged own write restores to absent");
+    assert!(!removed.exists());
+
+    // Existing original with a peer update committed BEFORE the switch's
+    // locked mutation: rollback restores the locked preimage, preserving the
+    // unrelated update instead of reverting to a pre-lock stale snapshot.
+    let pre_locked = root.join("pre-locked.toml");
+    let original = "provider = \"original\"\nreasoning_effort = \"low\"\n";
+    let peer_update = "provider = \"original\"\nreasoning_effort = \"high\"\n";
+    fs::write(&pre_locked, original)?;
+    fs::write(&pre_locked, peer_update)?;
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&pre_locked), "switch", None)?;
+    assert_eq!(
+        versions.before.as_deref(),
+        Some(peer_update),
+        "the preimage must be the version observed under the lock"
+    );
+    assert!(
+        versions
+            .after
+            .as_deref()
+            .is_some_and(|after| after.contains("provider = \"switch\"")
+                && after.contains("reasoning_effort = \"high\"")),
+        "postimage should combine our write with the pre-lock update: {:?}",
+        versions.after
+    );
+    let snapshot = switch_config_snapshot(path, versions);
+    restore_config_snapshot(snapshot).expect("rollback restores the true pre-lock preimage");
+    assert_eq!(
+        fs::read_to_string(&pre_locked)?,
+        peer_update,
+        "rollback must preserve unrelated updates committed before the lock"
+    );
+
+    // Originally-absent file created by a peer BEFORE the locked mutation:
+    // the preimage is that peer document, so rollback restores it rather than
+    // removing the file and the peer's update.
+    let created_before = root.join("created-before.toml");
+    let peer_created = "provider = \"peer\"\nreasoning_effort = \"high\"\n";
+    fs::write(&created_before, peer_created)?;
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&created_before), "switch", None)?;
+    assert_eq!(versions.before.as_deref(), Some(peer_created));
+    let snapshot = switch_config_snapshot(path, versions);
+    restore_config_snapshot(snapshot).expect("rollback restores the peer-created preimage");
+    assert_eq!(fs::read_to_string(&created_before)?, peer_created);
+
+    // Existing original: a concurrent write during the async reload must be
+    // preserved (CAS expected is the switch's own written version).
+    let existing = root.join("existing.toml");
+    fs::write(&existing, "provider = \"original\"")?;
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&existing), "switch", None)?;
+    let snapshot = switch_config_snapshot(path, versions);
+    fs::write(&existing, "provider = \"concurrent\"")?;
+    let conflict = restore_config_snapshot(snapshot)
+        .expect_err("a concurrent write must skip rollback and report the conflict");
+    assert!(conflict.contains("changed concurrently"), "{conflict}");
+    assert_eq!(fs::read_to_string(&existing)?, "provider = \"concurrent\"");
+
+    // Control: an unchanged switch-written existing file restores original.
+    let restored = root.join("restored.toml");
+    fs::write(&restored, "provider = \"original\"")?;
+    let (path, versions) =
+        crate::config_persistence::persist_provider_switch(Some(&restored), "switch", None)?;
+    let snapshot = switch_config_snapshot(path, versions);
+    restore_config_snapshot(snapshot).expect("unchanged own write restores the snapshot");
+    assert_eq!(fs::read_to_string(&restored)?, "provider = \"original\"");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_rejects_kimi_code_claude_alias_before_persist_and_valid_model_reloads()
+-> Result<()> {
+    // The generic Moonshot normalization passes a Claude-Code-style alias
+    // like `k3[1m]` through, but Config::validate rejects it on the Kimi Code
+    // membership route. set_config must run that endpoint-aware check before
+    // persisting so a successful response can never save a model the next
+    // config load refuses.
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-kimi-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    let original = r#"provider = "moonshot"
+
+[providers.moonshot]
+api_key = "moonshot-test-key"
+base_url = "https://api.kimi.com/coding/v1"
+model = "k3"
+"#;
+    fs::write(&config_file, original)?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    for persist in [false, true] {
+        let (status, body) =
+            post_set_config(&client, &addr, "default_model", "k3[1m]", persist).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the Kimi Code Claude alias must be rejected before persistence (persist={persist}), body: {body}"
+        );
+    }
+    let persisted = fs::read_to_string(&config_file)?;
+    assert_eq!(
+        persisted, original,
+        "a rejected default_model must leave config.toml untouched"
+    );
+    let loaded = crate::config::Config::load(Some(config_file.clone()), None)?;
+    assert_eq!(loaded.default_model(), "k3");
+
+    // Positive control: a valid Kimi Code membership id persists and the
+    // saved config reloads through Config::load.
+    let (status, body) = post_set_config(&client, &addr, "default_model", "k3.1-pro", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a valid Kimi Code membership id must persist, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("model = \"k3.1-pro\""),
+        "valid Kimi Code model must land in the provider table. Actual config:\n{persisted}"
+    );
+    let loaded = crate::config::Config::load(Some(config_file.clone()), None)?;
+    assert_eq!(loaded.default_model(), "k3.1-pro");
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_opencode_zen_applies_resolver_catalog_rule_on_custom_endpoint() -> Result<()> {
+    // OpenCode Zen keeps the resolver's catalog-match rule even when the
+    // gateway base URL is custom. Unknown ids must be rejected before
+    // persistence; catalog ids still succeed.
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-zen-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "opencode_zen"
+base_url = "https://zen-gateway.example.test/v1"
+api_key = "test-key"
+
+[providers.opencode_zen]
+api_key = "zen-test-key"
+base_url = "https://zen-gateway.example.test/v1"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let (status, body) = post_set_config(&client, &addr, "model", "unknown-model", true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "custom Zen gateway must still require a catalog match, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        !persisted.contains("unknown-model"),
+        "a resolver-rejected Zen id must not persist. Actual config:\n{persisted}"
+    );
+
+    let (status, body) = post_set_config(&client, &addr, "model", "gpt-5.5", true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a catalog-backed Zen id must still be accepted, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        persisted.contains("model = \"gpt-5.5\""),
+        "the accepted Zen id must persist. Actual config:\n{persisted}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_config_custom_model_id_rejects_empty_and_overlong_ids() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("codewhale-setmodel-len-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_file = root.join("custom-config.toml");
+    fs::write(
+        &config_file,
+        r#"provider = "deepseek"
+base_url = "https://llm.example.com/v1"
+api_key = "test-key"
+"#,
+    )?;
+
+    let Some((addr, _runtime_threads, handle)) =
+        spawn_test_server_with_config_path(config_file.clone()).await?
+    else {
+        return Ok(());
+    };
+    let client = crate::tls::reqwest_client();
+
+    let overlong = "m".repeat(crate::config::MAX_CUSTOM_MODEL_ID_BYTES + 1);
+    let (status, body) = post_set_config(&client, &addr, "model", &overlong, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an overlong custom model id must be rejected at admission, body: {body}"
+    );
+    let persisted = fs::read_to_string(&config_file)?;
+    assert!(
+        !persisted.contains(&overlong),
+        "the rejected id must not persist. Actual config:\n{persisted}"
+    );
+
+    let at_cap = "m".repeat(crate::config::MAX_CUSTOM_MODEL_ID_BYTES);
+    let (status, body) = post_set_config(&client, &addr, "model", &at_cap, true).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an id at the length cap must be accepted, body: {body}"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn switch_provider_rejects_legacy_deepseek_cn_alias() -> Result<()> {
     // The legacy `deepseek-cn` alias has no ProviderKind metadata; the
     // GUI must use `deepseek` instead. Same guard as list_provider_models.

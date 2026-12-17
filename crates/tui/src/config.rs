@@ -948,10 +948,22 @@ pub fn normalize_model_name(model: &str) -> Option<String> {
     None
 }
 
+/// Maximum byte length of a custom-endpoint model id.
+///
+/// Custom endpoints own their model-id namespace, but the admission path must
+/// still fit the bounded child-route receipt (`CHILD_ROUTE_RECEIPT_MAX_BYTES`)
+/// and every other identifier envelope: a raw id longer than this is rejected
+/// before persistence/admission instead of passing the route gate and failing
+/// child launch later.
+pub(crate) const MAX_CUSTOM_MODEL_ID_BYTES: usize = 128;
+
 #[must_use]
 pub(crate) fn normalize_custom_model_id(model: &str) -> Option<String> {
     let trimmed = model.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CUSTOM_MODEL_ID_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
         None
     } else {
         Some(trimmed.to_string())
@@ -1151,6 +1163,8 @@ pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &
 ///    permissive.
 /// 3. OpenCode Go accepts only models documented for its Chat Completions
 ///    endpoint; models served only over Anthropic Messages are rejected.
+/// 4. OpenCode Zen resolves only ids the route resolver's catalog admits
+///    (`require_catalog_match`), even on a custom base URL.
 ///
 /// Returns `Ok(())` for any tuple we cannot confidently reject (the provider
 /// API remains the final authority for those).
@@ -1176,6 +1190,30 @@ pub fn validate_route(provider: ApiProvider, model: &str) -> Result<(), String> 
                 OPENCODE_GO_CHAT_MODELS.join(", ")
             ))
         };
+    }
+
+    if provider == ApiProvider::OpencodeZen {
+        // The route resolver requires a catalog match for this model-aware
+        // provider even on custom endpoints (`require_catalog_match`). Apply
+        // that same rule before a model id can be persisted or admitted, so
+        // an id the resolver would reject cannot be saved and only fail later
+        // at route resolution.
+        use codewhale_config::route::{LogicalModelRef, RouteRequest, RouteResolver};
+        static OPENCODE_ZEN_RESOLVER: std::sync::OnceLock<RouteResolver> =
+            std::sync::OnceLock::new();
+        let resolved = OPENCODE_ZEN_RESOLVER
+            .get_or_init(RouteResolver::new)
+            .resolve(&RouteRequest {
+                explicit_provider: Some(codewhale_config::ProviderKind::OpencodeZen),
+                model_selector: Some(LogicalModelRef::from(trimmed)),
+                saved_provider_model: None,
+                base_url_override: None,
+                limit_overrides: Vec::new(),
+                wire_override: None,
+            });
+        return resolved.map(|_| ()).map_err(|error| {
+            format!("Model '{trimmed}' is not available through OpenCode Zen: {error}")
+        });
     }
 
     // Providers whose model id is passed through verbatim (OpenAI-compatible,
@@ -10399,6 +10437,36 @@ pub(crate) fn provider_route_is_keyless_self_hosted(provider: ApiProvider, base_
 
 fn provider_preserves_custom_base_url_model(provider: ApiProvider, base_url: &str) -> bool {
     base_url_is_custom_for_provider(provider, base_url)
+}
+
+/// Whether `base_url` is an endpoint that owns its own model-id namespace, so
+/// a namespace gate may forward a raw id instead of rejecting one it cannot
+/// prove belongs to `provider`.
+///
+/// Mirrors `codewhale_config`'s `resolve_runtime_options_with_secrets` and the
+/// route resolver's closed/model-aware rules: OpenCode Go publishes one roster
+/// across two wire protocols and is deliberately bound to Chat Completions, so
+/// a custom base URL must never reopen generic pass-through for its
+/// Messages-only ids; OpenCode Zen keeps requiring a catalog match on custom
+/// endpoints too (`require_catalog_match` for model-aware providers), and
+/// `validate_route` enforces that same rule. Every other provider handled here
+/// passes raw ids through once its endpoint is outside the official family.
+///
+/// Callers must pass the URL the request is actually dispatched to — see
+/// `route_runtime::dispatch_endpoint_owns_model_ids`, which resolves it. A
+/// configured URL can name a host the request never reaches.
+pub(crate) fn endpoint_owns_model_ids(provider: ApiProvider, base_url: &str) -> bool {
+    if matches!(provider, ApiProvider::OpencodeGo | ApiProvider::OpencodeZen) {
+        return false;
+    }
+    // An empty `base_url` is no provider's official endpoint, so it counts as
+    // custom and owns the namespace here. Intentional and currently harmless:
+    // a real route always resolves to a concrete URL, so an empty string at a
+    // call site is corruption, and the official-leg controls (the role-model
+    // official strictness test and the official-endpoint fleet/subagent
+    // controls) fail when a call site substitutes one — flipping an official
+    // endpoint to this custom verdict is what those tests catch.
+    provider_preserves_custom_base_url_model(provider, base_url)
 }
 
 fn moonshot_base_url_uses_kimi_code(base_url: &str) -> bool {

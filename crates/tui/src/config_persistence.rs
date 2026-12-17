@@ -27,6 +27,18 @@ where
     codewhale_config::mutate_config_document(path, mutate)
 }
 
+/// Like [`mutate_config_document`], but returns the exact preimage and
+/// postimage bytes the locked mutation observed/left on disk.
+pub(crate) fn mutate_config_document_capture<F>(
+    path: &Path,
+    mutate: F,
+) -> anyhow::Result<codewhale_config::ConfigMutationVersions>
+where
+    F: FnOnce(&mut toml_edit::DocumentMut) -> anyhow::Result<()>,
+{
+    codewhale_config::mutate_config_document_capture(path, mutate).map(|((), versions)| versions)
+}
+
 /// Atomically replace `path` with `body` via a same-directory temp file and
 /// rename. On Unix the file lands with 0o600 permissions: config.toml can
 /// hold API keys, so this matches `ConfigStore::save` and the auth save path.
@@ -282,6 +294,54 @@ pub(crate) fn persist_provider_model_key(
         set_document_value(doc, &["providers", &provider_key, "model"], value)
     })?;
     Ok(path)
+}
+
+/// Persist the provider key and optional model key in one locked config
+/// transaction, returning the exact preimage and postimage bytes from that
+/// critical section.
+///
+/// Both keys are written under a single acquisition of the shared config lock
+/// so another writer cannot interleave between them, and both versions are
+/// captured inside it. A rollback can therefore restore the true preimage the
+/// mutation observed (preserving unrelated updates committed before the lock)
+/// while CASing against the switch's own postimage.
+pub(crate) fn persist_provider_switch(
+    config_path: Option<&Path>,
+    provider_identity: &str,
+    model: Option<(ApiProvider, &str)>,
+) -> anyhow::Result<(PathBuf, codewhale_config::ConfigMutationVersions)> {
+    let model_segments: Option<Vec<String>> = match model {
+        None => None,
+        Some((ApiProvider::Deepseek | ApiProvider::DeepseekCN, _)) => {
+            Some(vec!["default_text_model".to_string()])
+        }
+        Some((provider, _)) => {
+            let provider_key = if provider == ApiProvider::Custom {
+                normalize_custom_provider_id(provider_identity)?
+            } else {
+                provider
+                    .metadata()
+                    .context("provider config metadata")?
+                    .provider_config_key()
+                    .to_string()
+            };
+            Some(vec![
+                "providers".to_string(),
+                provider_key,
+                "model".to_string(),
+            ])
+        }
+    };
+    let path = config_toml_path(config_path)?;
+    let versions = mutate_config_document_capture(&path, |doc| {
+        set_document_value(doc, &["provider"], provider_identity)?;
+        if let (Some(segments), Some((_, value))) = (&model_segments, model) {
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            set_document_value(doc, &segments, value)?;
+        }
+        Ok(())
+    })?;
+    Ok((path, versions))
 }
 
 fn provider_base_url_table_key(provider: ApiProvider) -> anyhow::Result<&'static str> {

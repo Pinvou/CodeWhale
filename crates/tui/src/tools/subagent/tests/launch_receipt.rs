@@ -7,10 +7,22 @@ fn consultant_runtime(
     workspace: &std::path::Path,
     manager: SharedSubAgentManager,
 ) -> SubAgentRuntime {
+    consultant_runtime_with_deepseek_endpoint(workspace, manager, Some("http://127.0.0.1:9/v1"))
+}
+
+/// `deepseek_base_url` of `None` keeps the official DeepSeek endpoint, so the
+/// provider-owned model gates still apply; a URL makes it a custom
+/// DeepSeek-compatible endpoint whose model-id namespace the spawn gates
+/// forward verbatim.
+fn consultant_runtime_with_deepseek_endpoint(
+    workspace: &std::path::Path,
+    manager: SharedSubAgentManager,
+    deepseek_base_url: Option<&str>,
+) -> SubAgentRuntime {
     let providers = crate::config::ProvidersConfig {
         deepseek: crate::config::ProviderConfig {
             api_key: Some("deepseek-test-key".to_string()),
-            base_url: Some("http://127.0.0.1:9/v1".to_string()),
+            base_url: deepseek_base_url.map(str::to_string),
             ..Default::default()
         },
         openai_codex: crate::config::ProviderConfig {
@@ -193,14 +205,18 @@ async fn issue_5305_explicit_profile_matches_type_resolution_and_conflicts_refus
 
 #[tokio::test]
 async fn issue_5305_unbuildable_route_refuses_before_worktree_admission() {
-    // An explicit model the session provider cannot serve fails model
-    // resolution before any worktree is admitted.
+    // On the official DeepSeek endpoint, an explicit model the provider
+    // cannot serve fails model resolution before any worktree is admitted.
+    // (On a custom DeepSeek-compatible endpoint the namespace belongs to the
+    // endpoint and the id is forwarded verbatim — pinned by
+    // `ensure_subagent_model_for_provider_forwards_foreign_ids_on_custom_
+    // endpoints` — so the ordering pin needs the official gate.)
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let manager = new_shared_subagent_manager(workspace.path().to_path_buf(), 1);
     let context = ToolContext::new(workspace.path().to_path_buf());
     let tool = AgentTool::new(
         manager.clone(),
-        consultant_runtime(workspace.path(), manager.clone()),
+        consultant_runtime_with_deepseek_endpoint(workspace.path(), manager.clone(), None),
     );
     let worktree = workspace.path().join("must-not-exist");
     let err = tool
@@ -277,6 +293,188 @@ fn issue_5305_builtin_inheritance_and_redaction_are_bounded() {
             "receipt leaked {forbidden}: {encoded}"
         );
     }
+}
+
+#[test]
+fn issue_5305_receipt_fits_long_profile_and_versioned_model_identifiers() {
+    // A valid configured profile plus a 53-character versioned model id
+    // serialized to 460 bytes under the former 448-byte ceiling. The budget
+    // now covers every identifier combination the spawn gates admit (custom
+    // model ids are capped by `MAX_CUSTOM_MODEL_ID_BYTES`, profile selectors
+    // by `validate_roster_selector`).
+    let profile_id = "configured-profile-with-a-valid-identifier-and-a-version-suffix-0001";
+    let mut fleet = codewhale_config::FleetConfigToml::default();
+    fleet.profiles.insert(
+        profile_id.to_string(),
+        codewhale_config::FleetProfile {
+            slot: codewhale_config::FleetSlot::Custom(profile_id.to_string()),
+            role: codewhale_config::FleetRole {
+                name: profile_id.to_string(),
+                description: None,
+                instructions: None,
+            },
+            ..codewhale_config::FleetProfile::default()
+        },
+    );
+    let host_profile = crate::fleet::profile::AgentProfile {
+        id: profile_id.to_string(),
+        display_name: None,
+        description: None,
+        requires: Vec::new(),
+        profile: fleet.profiles.get(profile_id).expect("profile").clone(),
+        source: PathBuf::from("config"),
+        origin: crate::fleet::roster::ProfileOrigin::Config,
+        plugin_authority: None,
+    };
+    let model_id = "v".repeat(53);
+    let request = parse_spawn_request(&json!({
+        "prompt": "x",
+        "type": "consultant",
+        "profile": profile_id
+    }))
+    .expect("request");
+    let requested_route = RequestedChildRoute {
+        requested_type: "consultant".to_string(),
+        requested_profile: Some(profile_id.to_string()),
+        requested_reasoning: "inherit".to_string(),
+    };
+    let runtime = stub_runtime();
+    let receipt = mint_child_route_receipt(
+        &requested_route,
+        &request,
+        &runtime,
+        model_id.clone(),
+        "agent_profile.model",
+        Some(&host_profile),
+    )
+    .expect("supported identifiers must fit the receipt budget");
+    let encoded = serde_json::to_string(&receipt).expect("receipt json");
+    assert!(
+        encoded.len() > 448,
+        "fixture must exceed the former 448-byte ceiling, got {}",
+        encoded.len()
+    );
+    assert!(
+        encoded.len() <= CHILD_ROUTE_RECEIPT_MAX_BYTES,
+        "receipt must fit the bounded budget, got {} > {}",
+        encoded.len(),
+        CHILD_ROUTE_RECEIPT_MAX_BYTES
+    );
+    assert!(
+        encoded.contains(&model_id),
+        "full model id stays on the receipt"
+    );
+    assert_eq!(receipt.model_id, model_id);
+}
+
+#[test]
+fn issue_5305_receipt_fits_max_legal_selector_and_model_identifiers() {
+    // Selectors stay bounded at 128 Unicode characters (up to 512 UTF-8
+    // bytes) and custom model ids at 128 UTF-8 bytes; the receipt budget must
+    // cover the maximum legal input even under worst-case JSON escaping (all
+    // quotes double). Both profile ids and the model id are populated here,
+    // the configuration that used to serialize past the old 1024-byte budget.
+    let profile_id = "\"".repeat(128);
+    assert_eq!(profile_id.len(), 128);
+    let model_id = "\"".repeat(crate::config::MAX_CUSTOM_MODEL_ID_BYTES);
+    assert_eq!(model_id.len(), crate::config::MAX_CUSTOM_MODEL_ID_BYTES);
+    assert!(
+        crate::config::normalize_custom_model_id(&model_id).is_some(),
+        "the quote-heavy model id is legal at the byte cap"
+    );
+    let request = parse_spawn_request(&json!({
+        "prompt": "x",
+        "type": "consultant",
+        "profile": profile_id
+    }))
+    .expect("128-byte selector is legal");
+    assert_eq!(request.profile.as_deref(), Some(profile_id.as_str()));
+    let host_profile = crate::fleet::profile::AgentProfile {
+        id: profile_id.clone(),
+        display_name: None,
+        description: None,
+        requires: Vec::new(),
+        profile: codewhale_config::FleetProfile::default(),
+        source: PathBuf::from("config"),
+        origin: crate::fleet::roster::ProfileOrigin::Config,
+        plugin_authority: None,
+    };
+    let requested_route = RequestedChildRoute {
+        requested_type: "consultant".to_string(),
+        requested_profile: Some(profile_id),
+        requested_reasoning: "inherit".to_string(),
+    };
+    let runtime = stub_runtime();
+    let receipt = mint_child_route_receipt(
+        &requested_route,
+        &request,
+        &runtime,
+        model_id,
+        "agent_profile.model",
+        Some(&host_profile),
+    )
+    .expect("maximum legal identifiers must fit the receipt budget");
+    let encoded = serde_json::to_string(&receipt).expect("receipt json");
+    assert!(
+        encoded.len() > 1024,
+        "fixture must exceed the former 1024-byte budget, got {}",
+        encoded.len()
+    );
+    assert!(
+        encoded.len() <= CHILD_ROUTE_RECEIPT_MAX_BYTES,
+        "maximum legal receipt {} exceeds the {}-byte budget",
+        encoded.len(),
+        CHILD_ROUTE_RECEIPT_MAX_BYTES
+    );
+}
+
+#[test]
+fn issue_5305_receipt_fits_max_legal_unicode_selector_identifiers() {
+    // 128 four-byte characters (512 UTF-8 bytes) are legal selectors under
+    // the character-based contract and must fit the bounded receipt budget.
+    let profile_id = "\u{1F600}".repeat(128);
+    assert_eq!(profile_id.chars().count(), 128);
+    assert_eq!(profile_id.len(), 512);
+    let model_id = "\u{1F600}".repeat(32);
+    assert_eq!(model_id.len(), crate::config::MAX_CUSTOM_MODEL_ID_BYTES);
+    let request = parse_spawn_request(&json!({
+        "prompt": "x",
+        "type": "consultant",
+        "profile": profile_id
+    }))
+    .expect("128-character selector is legal");
+    let host_profile = crate::fleet::profile::AgentProfile {
+        id: profile_id.clone(),
+        display_name: None,
+        description: None,
+        requires: Vec::new(),
+        profile: codewhale_config::FleetProfile::default(),
+        source: PathBuf::from("config"),
+        origin: crate::fleet::roster::ProfileOrigin::Config,
+        plugin_authority: None,
+    };
+    let requested_route = RequestedChildRoute {
+        requested_type: "consultant".to_string(),
+        requested_profile: Some(profile_id),
+        requested_reasoning: "inherit".to_string(),
+    };
+    let runtime = stub_runtime();
+    let receipt = mint_child_route_receipt(
+        &requested_route,
+        &request,
+        &runtime,
+        model_id,
+        "agent_profile.model",
+        Some(&host_profile),
+    )
+    .expect("maximum legal unicode identifiers must fit the receipt budget");
+    let encoded = serde_json::to_string(&receipt).expect("receipt json");
+    assert!(
+        encoded.len() <= CHILD_ROUTE_RECEIPT_MAX_BYTES,
+        "maximum legal unicode receipt {} exceeds the {}-byte budget",
+        encoded.len(),
+        CHILD_ROUTE_RECEIPT_MAX_BYTES
+    );
 }
 
 #[tokio::test]

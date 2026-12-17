@@ -6560,6 +6560,92 @@ struct SwitchProviderResponse {
     persisted: bool,
 }
 
+/// Snapshot of the config file around one provider-switch transaction.
+///
+/// `before` and `written` are both captured by the switch's single locked
+/// mutation (`persist_provider_switch`): `before` is the true preimage the
+/// lock observed (including unrelated updates committed before the lock), and
+/// `written` is the exact postimage this switch left on disk. Rollback
+/// restores `before` only while the file still equals `written`, preserving
+/// both pre-lock peer updates and later concurrent writes.
+struct SwitchConfigSnapshot {
+    path: std::path::PathBuf,
+    before: Option<String>,
+    written: Option<String>,
+}
+
+fn switch_config_snapshot(
+    path: std::path::PathBuf,
+    versions: codewhale_config::ConfigMutationVersions,
+) -> Option<SwitchConfigSnapshot> {
+    Some(SwitchConfigSnapshot {
+        path,
+        before: versions.before,
+        written: versions.after,
+    })
+}
+
+/// Restore the pre-switch config only if nobody changed the file after this
+/// switch wrote it. Returns a conflict description when the rollback is
+/// skipped, so the caller can report the concurrent change explicitly.
+fn restore_config_snapshot(snapshot: Option<SwitchConfigSnapshot>) -> Result<(), String> {
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    let Some(written) = snapshot.written.as_deref() else {
+        return Ok(());
+    };
+    if snapshot.before.as_deref() == Some(written) {
+        return Ok(());
+    }
+    let current = std::fs::read_to_string(&snapshot.path).ok();
+    match snapshot.before.as_deref() {
+        Some(before) => {
+            if current.as_deref() == Some(before) {
+                return Ok(());
+            }
+            if current.as_deref() != Some(written) {
+                return Err(
+                    "config changed concurrently during the failed switch; left the newer on-disk config in place"
+                        .to_string(),
+                );
+            }
+            codewhale_config::replace_config_document_if_unchanged(
+                &snapshot.path,
+                Some(written),
+                before,
+            )
+            .map_err(|error| format!("could not restore the pre-switch config: {error}"))
+        }
+        None => {
+            if current.is_none() {
+                return Ok(());
+            }
+            if current.as_deref() != Some(written) {
+                return Err(
+                    "config changed concurrently during the failed switch; left the newer on-disk config in place"
+                        .to_string(),
+                );
+            }
+            codewhale_config::remove_config_document_if_unchanged(&snapshot.path, written).map_err(
+                |error| {
+                    format!("could not remove the config created by the failed switch: {error}")
+                },
+            )
+        }
+    }
+}
+
+fn switch_error_with_rollback(error: ApiError, snapshot: Option<SwitchConfigSnapshot>) -> ApiError {
+    match restore_config_snapshot(snapshot) {
+        Ok(()) => error,
+        Err(conflict) => ApiError {
+            status: error.status,
+            message: format!("{}; {conflict}", error.message),
+        },
+    }
+}
+
 /// `POST /v1/providers/{id}/switch` — switch the active provider, optionally
 /// overriding the model.
 ///
@@ -6578,6 +6664,7 @@ struct SwitchProviderResponse {
 ///    selected.
 ///
 /// Persistence mirrors `switch_provider` (ui.rs:9390-9410):
+///
 /// - `provider` is always persisted (root `provider` key).
 /// - `model` is persisted **only** when `model_override.is_some()`, via
 ///   `persist_provider_model_key` (writes `[providers.<id>].model`, or the
@@ -6608,7 +6695,21 @@ async fn switch_provider(
     // because the active route is about to change.
     let model_override: Option<String> = match req.model.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(raw) => Some(normalize_runtime_config_model(target, raw)?),
+        Some(raw) => {
+            let (endpoint_owns_model_ids, target_base_url) = {
+                let config = state.config.read();
+                (
+                    crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, target),
+                    crate::route_runtime::dispatch_base_url_for(&config, target),
+                )
+            };
+            Some(normalize_runtime_config_model(
+                target,
+                endpoint_owns_model_ids,
+                &target_base_url,
+                raw,
+            )?)
+        }
     };
 
     // Resolve the target provider identity *before* mutating config, so
@@ -6623,26 +6724,44 @@ async fn switch_provider(
     // model arg) MUST NOT write a `model` key, otherwise the user's
     // per-provider `[providers.<id>].model` config gets overwritten with
     // whatever the runtime resolves as the default.
-    config_persistence::persist_root_string_key(
+    //
+    // Snapshot the on-disk config first: if the prospective combination
+    // fails validation on reload (e.g. a legacy shared root
+    // `default_text_model` that the new provider cannot serve), restore the
+    // snapshot so a rejected switch never leaves the saved provider/model
+    // combination invalid for the next startup.
+    let mut config_snapshot: Option<SwitchConfigSnapshot> = None;
+    match config_persistence::persist_provider_switch(
         state.config_path.as_deref(),
-        "provider",
         &provider_identity,
-    )
-    .map_err(|e| ApiError::internal(format!("Failed to persist provider: {e}")))?;
+        model_override.as_deref().map(|model| (target, model)),
+    ) {
+        Ok((path, versions)) => config_snapshot = switch_config_snapshot(path, versions),
+        Err(e) => {
+            return Err(switch_error_with_rollback(
+                ApiError::internal(format!("Failed to persist provider switch: {e}")),
+                config_snapshot,
+            ));
+        }
+    }
 
     if let Some(ref model) = model_override {
-        config_persistence::persist_provider_model_key(
-            state.config_path.as_deref(),
-            target,
-            &provider_identity,
-            model,
-        )
-        .map_err(|e| ApiError::internal(format!("Failed to persist model: {e}")))?;
-
         // Mirror the TUI's Settings update (ui.rs:9398-9406): record the
         // provider→model mapping, and for DeepSeek also pin the global
         // `default_model`. Failures here are non-fatal — the config.toml
         // write above is the source of truth.
+        //
+        // The `default_model` pin is deliberately NOT endpoint-aware: on a
+        // custom DeepSeek endpoint the forwarded id can be a foreign one the
+        // settings slot rejects (`Settings::set` → `normalize_default_model`
+        // → `normalize_model_name`, a DeepSeek-family gate), so the pin
+        // silently keeps its stale value — display/startup-default drift
+        // only, because the settings load path re-normalizes the same way
+        // and the per-provider map above still records the real id. The
+        // settings slot must stay a DeepSeek-family startup default: it is
+        // consumed at startup with no endpoint context, so forwarding a
+        // verbatim foreign id here would seed a route the next launch
+        // cannot execute.
         let _ = crate::settings::Settings::transact(|settings| {
             settings.set_model_for_provider(target.as_str(), model);
             if matches!(target, ApiProvider::Deepseek | ApiProvider::DeepseekCN) {
@@ -6657,14 +6776,23 @@ async fn switch_provider(
     // swap in the new config. A failure here means an active thread's
     // route is invalid under the new provider — surface it so the GUI can
     // tell the user to fix their config.
-    let mut reloaded = Config::load(state.config_path.clone(), state.config_profile.as_deref())
-        .map_err(|e| ApiError::internal(format!("Failed to reload config: {e}")))?;
+    let mut reloaded =
+        match Config::load(state.config_path.clone(), state.config_profile.as_deref()) {
+            Ok(reloaded) => reloaded,
+            Err(e) => {
+                return Err(switch_error_with_rollback(
+                    ApiError::internal(format!("Failed to reload config: {e}")),
+                    config_snapshot,
+                ));
+            }
+        };
     state.host_model_http_policies.apply_to(&mut reloaded);
-    state
-        .runtime_threads
-        .reload_config(reloaded.clone())
-        .await
-        .map_err(|err| ApiError::bad_request(format!("Config reload rejected: {err}")))?;
+    if let Err(err) = state.runtime_threads.reload_config(reloaded.clone()).await {
+        return Err(switch_error_with_rollback(
+            ApiError::bad_request(format!("Config reload rejected: {err}")),
+            config_snapshot,
+        ));
+    }
     {
         let mut config = state.config.write();
         *config = reloaded;
@@ -6860,11 +6988,34 @@ async fn set_config(
         (provider, config.provider_identity_for(provider))
     };
     match key.as_str() {
-        "model" => {
-            value = normalize_runtime_config_model(active_route.0, &value)?;
-        }
-        "default_model" => {
-            value = normalize_runtime_config_model(ApiProvider::Deepseek, &value)?;
+        // Both model keys share one verdict, computed lazily inside the arm:
+        // the dispatch resolution clones the config and resolves identity
+        // under the read lock, and unrelated keys must not pay for it.
+        //
+        // Both model keys judge (and persist) on the active provider's
+        // dispatch endpoint. `persist_provider_model_key` stores first-party
+        // DeepSeek's value in root `default_text_model` and every other
+        // provider's value in its own `[providers.<name>].model` table, so a
+        // provider-specific default never lands in the shared root field a
+        // later provider switch re-validates (Z.ai GLM-5.2 saved into root
+        // used to brick a subsequent bare switch to official DeepSeek). For
+        // a Deepseek active this is byte-identical to the historical mirror;
+        // for every other active provider the value lands in that provider's
+        // own table and cannot seed another provider's route.
+        "model" | "default_model" => {
+            let (endpoint_owns_model_ids, base_url) = {
+                let config = state.config.read();
+                (
+                    crate::route_runtime::dispatch_endpoint_owns_model_ids(&config, active_route.0),
+                    crate::route_runtime::dispatch_base_url_for(&config, active_route.0),
+                )
+            };
+            value = normalize_runtime_config_model(
+                active_route.0,
+                endpoint_owns_model_ids,
+                &base_url,
+                &value,
+            )?;
         }
         "tool_schema_policy" => {
             value = crate::config::ToolSchemaPolicy::parse(&value)
@@ -6890,15 +7041,15 @@ async fn set_config(
     if persist {
         let config_path = state.config_path.as_deref();
         let result: anyhow::Result<PathBuf> = match key.as_str() {
-            "model" => config_persistence::persist_provider_model_key(
+            // `default_model` is the legacy GUI spelling of the active
+            // provider's model; it must land in the same provider-scoped
+            // field as `model` (root `default_text_model` only for
+            // Deepseek/DeepseekCN) so a Z.ai default cannot poison a later
+            // bare switch to DeepSeek via the shared root field.
+            "model" | "default_model" => config_persistence::persist_provider_model_key(
                 config_path,
                 active_route.0,
                 &active_route.1,
-                &value,
-            ),
-            "default_model" => config_persistence::persist_root_string_key(
-                config_path,
-                "default_text_model",
                 &value,
             ),
             "reasoning_effort" => {
@@ -7080,18 +7231,55 @@ async fn set_config(
     }))
 }
 
-fn normalize_runtime_config_model(provider: ApiProvider, value: &str) -> Result<String, ApiError> {
+fn normalize_runtime_config_model(
+    provider: ApiProvider,
+    endpoint_owns_model_ids: bool,
+    base_url: &str,
+    value: &str,
+) -> Result<String, ApiError> {
     let value = value.trim();
-    validate_route(provider, value).map_err(ApiError::bad_request)?;
+    // `validate_route` accepts `auto` outright, so hoisting the shortcut
+    // above the gate below changes nothing for it.
     if value.eq_ignore_ascii_case("auto") {
         return Ok("auto".to_string());
     }
-    normalize_model_name_for_provider(provider, value).ok_or_else(|| {
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: accept the raw id
+    // verbatim instead of rejecting an id this route cannot prove foreign.
+    // Official endpoints keep the provider-owned gate below, and the closed
+    // Chat-Completions rosters stay closed — see
+    // `config::endpoint_owns_model_ids`. Callers must derive the flag from
+    // `route_runtime::dispatch_endpoint_owns_model_ids`, never from
+    // `Config::base_url_for_route`.
+    if endpoint_owns_model_ids {
+        let normalized = crate::config::normalize_custom_model_id(value).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters; naming the official catalog here would point the
+            // operator at a list this endpoint does not serve (the subagent
+            // gate uses the same wording).
+            ApiError::bad_request(format!(
+                "Invalid model '{value}' for provider '{}': the id must not be blank, longer than {} bytes, or contain control characters.",
+                provider.as_str(),
+                crate::config::MAX_CUSTOM_MODEL_ID_BYTES
+            ))
+        })?;
+        crate::config::validate_kimi_code_api_model_id(provider, base_url, &normalized)
+            .map_err(ApiError::bad_request)?;
+        return Ok(normalized);
+    }
+    validate_route(provider, value).map_err(ApiError::bad_request)?;
+    let normalized = normalize_model_name_for_provider(provider, value).ok_or_else(|| {
         ApiError::bad_request(format!(
             "Invalid model '{value}' for provider '{}'.",
             provider.as_str()
         ))
-    })
+    })?;
+    // Official Kimi Code / Moonshot direct routes reject cross-route and
+    // Claude-alias ids at Config::validate; run that endpoint-aware check
+    // before persisting so a saved model never fails the next config load.
+    crate::config::validate_kimi_code_api_model_id(provider, base_url, &normalized)
+        .map_err(ApiError::bad_request)?;
+    Ok(normalized)
 }
 
 async fn reload_config(
