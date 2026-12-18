@@ -7737,7 +7737,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let context = ToolContext::new(temp.path());
         let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
-        let _ = run_scrape_search_with_endpoints(
+        let result = run_scrape_search_with_endpoints(
             SearchProvider::Bing,
             &query,
             deadline_ms(5_000),
@@ -7748,6 +7748,23 @@ mod tests {
             },
         )
         .await;
+        let error = result.expect_err("a cross-origin redirect must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("HTTP 302"),
+            "blocked redirect should surface the redirect status: {message}"
+        );
+        let origin_requests = origin.received_requests().await.unwrap_or_default();
+        assert!(
+            !origin_requests.is_empty(),
+            "the original origin must have been contacted"
+        );
+        assert!(
+            origin_requests
+                .iter()
+                .all(|request| request.url.path() == "/entry"),
+            "only the original entry URL may be requested"
+        );
         assert!(
             target
                 .received_requests()
@@ -7756,5 +7773,50 @@ mod tests {
                 .is_empty(),
             "a search redirect to a different origin must not be followed"
         );
+    }
+
+    #[tokio::test]
+    async fn forkguard_search_redirects_follow_same_origin_without_admission() {
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/results"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/results"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ol><li class="b_algo"><h2><a href="https://example.invalid/fixture">Fixture</a></h2></li></ol>"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(temp.path());
+        assert!(
+            context.model_request_admission.is_none(),
+            "this test exercises the no-admission redirect policy"
+        );
+        let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
+        let outcome = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(5_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/entry", server.uri()),
+                allow_bing_fallback: None,
+            },
+        )
+        .await
+        .expect("same-origin redirect must still be followed");
+        assert_eq!(outcome.results.len(), 1);
+        server.verify().await;
     }
 }
