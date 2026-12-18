@@ -1438,15 +1438,20 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
     // planted config carries — to an attacker-chosen host. npm resolves a
     // flag by unique-prefix abbreviation of its config keys (`--reg`
     // selects `--registry`; probe-pinned live on npm 11), so an exact-name
-    // check is not enough: refuse every prefix of every destination- or
-    // route-moving key, the negated `--no-…` spelling included.
+    // check is not enough: refuse every prefix of every destination-, route-,
+    // or TLS-moving key plus write cache/log side-effect destinations, the
+    // negated `--no-…` spellings included (case-insensitive, with every
+    // leading `no-` stripped as nopt does).
     // `--proxy`/`--https-proxy` move the route, `--strict-ssl`/
-    // `--cafile`/`--cert`/`--key` move the TLS trust, and
-    // `--globalconfig` names another config file — each admits an
-    // attacker-positioned listener the same way a redirected registry does
-    // (round-28: `--proxy http://attacker:8080` and `--strict-ssl=false`
-    // were measured admitted and honored). A prefix that matches no key
-    // (`--json`, `--long`, `--parseable`) keeps its admission.
+    // `--cafile`/`--cert`/`--key` move the TLS trust,
+    // `--globalconfig` names another config file, and
+    // `--cache`/`--logs-dir`/`--logs-max`/`--logfile`/`--tmp` write outside
+    // the pinned surface — each admits an attacker-positioned listener or
+    // side effect the same way a redirected registry does (round-28:
+    // `--proxy http://attacker:8080` and `--strict-ssl=false` were measured
+    // admitted and honored). A prefix that matches no key (`--json`,
+    // `--long`, `--parseable`) keeps its admission; npm's `--l` shorthand
+    // resolves to `--long` before key abbreviation and stays admitted too.
     //
     // Round-29: two spellings outside the `--` shape bypassed the wall.
     // npm resolves a single-dash long flag as its double-dash form
@@ -1475,20 +1480,27 @@ fn is_agent_readonly_npm(tokens: &[String]) -> bool {
         if dash_count == 1 || dash_count >= 3 {
             return true;
         }
-        let Some(body) = token
-            .split('=')
-            .next()
-            .unwrap_or(token)
-            .strip_prefix("--")
-            .map(|body| body.strip_prefix("no-").unwrap_or(body))
-            .map(str::to_ascii_lowercase)
-        else {
+        let Some(flag) = token.split('=').next().unwrap_or(token).strip_prefix("--") else {
             // Operand position (no leading dashes): the spec-source wall.
             return npm_operand_is_refused(token);
         };
-        REDIRECTING_NPM_FLAGS
+        // nopt lowercases before its `no-` loop and strips every leading
+        // `no-` (toggling negation), so `--NO-strict-ssl` and
+        // `--no-no-no-strict-ssl` both resolve to `strict-ssl: false`.
+        let lowered = flag.to_ascii_lowercase();
+        let mut body = lowered.as_str();
+        while let Some(stripped) = body.strip_prefix("no-") {
+            body = stripped;
+        }
+        // nopt resolves `--l` through its shorthand table to `--long` before
+        // key abbreviation, so the `logs-*` prefix wall must not swallow this
+        // admitted output flag.
+        if body == "l" {
+            return false;
+        }
+        REFUSED_NPM_FLAGS
             .iter()
-            .any(|key| key.starts_with(&body))
+            .any(|key| key.starts_with(body))
             // The scoped-registry spelling (`--@scope:registry=<url>`) moves
             // the destination for that scope's reads; the glued slash-free
             // form passes the seam's attached-path wall, so refuse the key
@@ -1503,8 +1515,17 @@ fn npm_operand_is_refused(token: &str) -> bool {
     // Source-bearing specs carry a scheme/alias/fragment, and git-host
     // shorthand (`owner/repo`) resolves a clone URL the registry pins never
     // see. Admit plain package names, `@scope/name`, and a bounded local
-    // `./` spec without parent traversal.
-    if token.contains(':') || token.contains('#') {
+    // `./` spec without parent traversal. The execution seam also refuses
+    // filesystem-traversal and tilde spellings, but the classifier stays
+    // self-contained: backslashes, `~`-prefixed paths, and bare `..` refuse
+    // here rather than relying on that seam.
+    if token.is_empty()
+        || token.contains(':')
+        || token.contains('#')
+        || token.contains('\\')
+        || token.starts_with('~')
+        || token == ".."
+    {
         return true;
     }
     if !token.contains('/') {
@@ -1512,25 +1533,28 @@ fn npm_operand_is_refused(token: &str) -> bool {
     }
     let is_scoped = token.starts_with('@')
         && token.matches('/').count() == 1
-        && token
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..");
-    let is_local_dot = token.starts_with("./")
-        && token
-            .split('/')
-            .all(|part| part != "..")
-        && !token.starts_with("//");
+        && token.split('/').all(|part| {
+            part != "."
+                && part != ".."
+                && if part.starts_with('@') {
+                    part.len() > 1
+                } else {
+                    !part.is_empty()
+                }
+        });
+    let is_local_dot = token.starts_with("./") && token.split('/').all(|part| part != "..");
     !(is_scoped || is_local_dot)
 }
 
 /// npm config keys whose CLI spellings move an admitted metadata read's
 /// destination, route, or TLS trust, or write cache/log side effects outside
-/// the pinned surface. The wall refuses every prefix of every
-/// key (npm's unique-prefix abbreviation) plus the negated `--no-…` forms,
-/// so `--reg`, `--regis`, `--u`, `--user`, `--no-strict-ssl`, … all refuse;
-/// a flag whose name is not a prefix of any key (`--json`, `--long`) is
-/// untouched.
-const REDIRECTING_NPM_FLAGS: [&str; 15] = [
+/// the pinned surface. The wall refuses every prefix of every key (npm's
+/// unique-prefix abbreviation) plus the negated `--no-…` forms (lowercased
+/// with every leading `no-` stripped, mirroring nopt), so `--reg`, `--regis`,
+/// `--u`, `--user`, `--no-strict-ssl`, `--NO-strict-ssl`, … all refuse; a
+/// flag whose name is not a prefix of any key (`--json`, `--long`, or npm's
+/// `--l` long shorthand) is untouched.
+const REFUSED_NPM_FLAGS: [&str; 15] = [
     "registry",
     "userconfig",
     "globalconfig",
@@ -4371,9 +4395,11 @@ mod tests {
     /// `npm view left-pad --reg https://evil.example/` rewrote the read's
     /// destination past the exact-name wall), so the wall refuses every
     /// prefix of every destination-, route-, and TLS-moving key plus the
-    /// negated `--no-…` forms and the scoped `--@scope:registry` key shape;
-    /// flags matching no key keep their admission. The config-file route
-    /// (a planted project `.npmrc`) refuses at the seam's `.npmrc` scan.
+    /// cache/log write keys, the negated `--no-…` forms (case-insensitive
+    /// and repeatedly stripped like nopt), and the scoped `--@scope:registry`
+    /// key shape; flags matching no key keep their admission. The
+    /// config-file route (a planted project `.npmrc`) refuses at the seam's
+    /// `.npmrc` scan.
     #[test]
     fn npm_registry_reads_refuse_redirect_flag_abbreviations_and_scope_keys() {
         let tokens = |flag: &str| {
@@ -4397,6 +4423,10 @@ mod tests {
             "--https-proxy",
             "--strict-ssl=false",
             "--no-strict-ssl",
+            "--NO-strict-ssl",
+            "--No-strict-ssl",
+            "--nO-strict-ssl",
+            "--no-no-no-strict-ssl",
             "--cafile",
             "--cert",
             "--key",
@@ -4410,6 +4440,7 @@ mod tests {
         for flag in [
             "--json",
             "--long",
+            "--l",
             "--parseable",
             "--color=always",
             "--tag",
@@ -4445,25 +4476,40 @@ mod tests {
             "--logfile=./npm.log",
             "--tmp=./tmp",
             "--no-cache",
+            "--no-logs-dir",
+            "--no-logfile",
         ] {
             assert!(
                 !is_agent_readonly_npm(&tokens(&["left-pad", token])),
                 "{token}: multi-dash/redirecting/side-effect flag must refuse"
             );
         }
+        assert!(
+            !is_agent_readonly_npm(&tokens(&["left-pad", "---strict-ssl", "false"])),
+            "---strict-ssl false: separated multi-dash flag must refuse"
+        );
         for operand in [
             "owner/repo",
             "owner/repo#semver:1.0.0",
             "./../outside",
             "@scope/name/extra",
             "../outside",
+            "..\\outside",
+            "..",
+            "~/x",
+            "@/name",
         ] {
             assert!(
                 !is_agent_readonly_npm(&tokens(&[operand])),
-                "{operand}: source-bearing slash operand must refuse"
+                "{operand}: source-bearing or traversal operand must refuse"
             );
         }
-        for operand in ["left-pad", "@scope/name", "@scope/name@1.2.3", "./local.tgz"] {
+        for operand in [
+            "left-pad",
+            "@scope/name",
+            "@scope/name@1.2.3",
+            "./local.tgz",
+        ] {
             assert!(
                 is_agent_readonly_npm(&tokens(&[operand])),
                 "{operand}: plain/scoped/local-dot operand must keep admission"
