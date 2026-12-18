@@ -147,6 +147,7 @@ async fn turn_provider_clock_both_parallel_collectors_charge_active_siblings() {
                     let outcomes = engine
                         .execute_planned_tools(
                             plans,
+                            &[],
                             "clock-turn",
                             "",
                             &mut catalog,

@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(默认)",
   "ConfigDefaultReasoning": "(配置/默认)",
   "ConfigUnavailable": "(不可用)",
+  "ConfiguredImageSearchUnavailable": "搜索仅限于已配置的服务时，图片搜索不可用。",
   "ConfigLabelProvider": "当前提供商",
   "ConfigLabelBaseUrlDeepseek": "提供商 API 地址（DeepSeek 路由）",
   "ConfigLabelProviderUrl": "提供商 API 地址",

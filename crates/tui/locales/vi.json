@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(mặc định)",
   "ConfigDefaultReasoning": "(cấu hình/mặc định)",
   "ConfigUnavailable": "(không khả dụng)",
+  "ConfiguredImageSearchUnavailable": "Không thể tìm kiếm hình ảnh khi tìm kiếm bị giới hạn ở nhà cung cấp đã cấu hình.",
   "ConfigLabelProvider": "Nhà cung cấp đang dùng",
   "ConfigLabelBaseUrlDeepseek": "URL API nhà cung cấp (tuyến DeepSeek)",
   "ConfigLabelProviderUrl": "URL API nhà cung cấp",

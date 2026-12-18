@@ -302,6 +302,14 @@ impl std::fmt::Debug for ExtraTools {
 /// standalone operation without a host or a separate configuration file.
 #[derive(Debug, Clone, Default)]
 pub struct EngineHostOptions {
+    /// These names belong to the embedding host. Local plugins and replacement
+    /// overrides cannot claim them, even on a restricted turn without the tool.
+    pub reserved_native_tool_names: Vec<String>,
+    /// Host-denied MCP catalog and execution access, including when a different
+    /// engine launcher also installs primary request or authoritative routing.
+    pub mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
+    /// Restrict explicit searches to the configured backend for this engine.
+    pub search_configured_only: bool,
     /// Optional request-only reference for the latest non-tool input, including
     /// host-initiated turns. It does not change the pinned prefix or history.
     pub primary_request_input_context: Option<PrimaryRequestInputContext>,
@@ -792,9 +800,16 @@ struct SteerControlState {
     session_epoch: u64,
     next_turn_generation: u64,
     active_turn_generation: Option<u64>,
+    active_turn_id: Option<String>,
     drop_through_generation: u64,
-    unsettled: HashMap<String, SteerTarget>,
+    unsettled: HashMap<String, RegisteredSteer>,
     withdrawn: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RegisteredSteer {
+    target: SteerTarget,
+    turn_bound: bool,
 }
 
 /// Best-effort terminal settlement for abrupt engine drops. Keeping this in a
@@ -824,6 +839,7 @@ impl Default for SteerControlState {
             session_epoch: 1,
             next_turn_generation: 0,
             active_turn_generation: None,
+            active_turn_id: None,
             drop_through_generation: 0,
             unsettled: HashMap::new(),
             withdrawn: HashSet::new(),
@@ -840,21 +856,34 @@ enum SteerSettlement {
 }
 
 impl SteerControlState {
-    fn begin_turn(&mut self) -> SteerTarget {
+    fn begin_turn(&mut self, turn_id: &str) -> SteerTarget {
         self.next_turn_generation = self.next_turn_generation.saturating_add(1);
         self.active_turn_generation = Some(self.next_turn_generation);
+        self.active_turn_id = Some(turn_id.to_owned());
         SteerTarget {
             session_epoch: self.session_epoch,
             turn_generation: self.next_turn_generation,
         }
     }
 
-    fn finish_turn(&mut self, target: SteerTarget) {
+    fn finish_turn(&mut self, target: SteerTarget) -> Vec<String> {
         if target.session_epoch == self.session_epoch
             && self.active_turn_generation == Some(target.turn_generation)
         {
             self.active_turn_generation = None;
+            self.active_turn_id = None;
         }
+        let mut dropped = Vec::new();
+        self.unsettled.retain(|id, steer| {
+            if steer.turn_bound && steer.target == target {
+                dropped.push(id.clone());
+                self.withdrawn.remove(id);
+                false
+            } else {
+                true
+            }
+        });
+        dropped
     }
 
     fn active_target(&self) -> Result<SteerTarget, &'static str> {
@@ -870,11 +899,17 @@ impl SteerControlState {
         })
     }
 
-    fn register(&mut self, id: String, target: SteerTarget) -> Result<(), &'static str> {
+    fn register(
+        &mut self,
+        id: String,
+        target: SteerTarget,
+        turn_bound: bool,
+    ) -> Result<(), &'static str> {
         if self.active_target()? != target {
             return Err("steer target changed while waiting for channel capacity");
         }
-        self.unsettled.insert(id, target);
+        self.unsettled
+            .insert(id, RegisteredSteer { target, turn_bound });
         Ok(())
     }
 
@@ -893,21 +928,22 @@ impl SteerControlState {
     }
 
     fn is_deliverable(&self, steer: &SteerMessage) -> bool {
-        self.unsettled.get(&steer.id) == Some(&steer.target)
-            && steer.target.session_epoch == self.session_epoch
+        self.unsettled.get(&steer.id).is_some_and(|item| {
+            item.target == steer.target
+                && (!item.turn_bound
+                    || self.active_turn_generation == Some(steer.target.turn_generation))
+        }) && steer.target.session_epoch == self.session_epoch
             && steer.target.turn_generation > self.drop_through_generation
             && !self.withdrawn.contains(&steer.id)
     }
 
     fn settle(&mut self, steer: &SteerMessage, content_is_empty: bool) -> SteerSettlement {
-        let Some(registered_target) = self.unsettled.get(&steer.id).copied() else {
+        // A queued frame can outlive its registration when a bound turn ends.
+        // It cannot settle a later registration with the same correlation ID.
+        if self.unsettled.get(&steer.id).map(|item| item.target) != Some(steer.target) {
             return SteerSettlement::Ignore;
-        };
-        let should_drop = registered_target != steer.target
-            || steer.target.session_epoch != self.session_epoch
-            || steer.target.turn_generation <= self.drop_through_generation
-            || self.withdrawn.contains(&steer.id)
-            || content_is_empty;
+        }
+        let should_drop = content_is_empty || !self.is_deliverable(steer);
         self.abandon(&steer.id);
         if should_drop {
             SteerSettlement::Drop
@@ -928,6 +964,7 @@ impl SteerControlState {
             let generation = self
                 .unsettled
                 .values()
+                .map(|steer| steer.target)
                 .filter(|target| target.session_epoch == self.session_epoch)
                 .map(|target| target.turn_generation)
                 .chain(self.active_turn_generation)
@@ -941,7 +978,8 @@ impl SteerControlState {
     fn take_stopped(&mut self) -> Vec<String> {
         let drop_through = self.drop_through_generation;
         let mut dropped = Vec::new();
-        self.unsettled.retain(|id, target| {
+        self.unsettled.retain(|id, item| {
+            let target = item.target;
             let keep =
                 target.session_epoch == self.session_epoch && target.turn_generation > drop_through;
             if !keep {
@@ -958,6 +996,7 @@ impl SteerControlState {
     fn retire_session(&mut self) -> Vec<String> {
         self.session_epoch = self.session_epoch.saturating_add(1);
         self.active_turn_generation = None;
+        self.active_turn_id = None;
         self.drop_through_generation = 0;
         self.withdrawn.clear();
         self.unsettled.drain().map(|(id, _)| id).collect()
@@ -1246,6 +1285,8 @@ pub struct Engine {
     /// transient `ToolContext` (#4475).
     file_read_tracker: SharedFileReadTracker,
     mcp_pool: Option<Arc<AsyncMutex<McpPool>>>,
+    mcp_authentication_lifetime: Option<tokio_util::sync::DropGuard>,
+    mcp_tool_policy: Option<crate::mcp::McpToolPolicy>,
     /// Last connection diagnosis for each configured MCP server.
     ///
     /// Failed transports are intentionally absent from `McpPool::connections`,
@@ -1263,6 +1304,7 @@ pub struct Engine {
     /// cleanup is conditional on this exact value so an older pass can never
     /// clear a newer receiver.
     mcp_boot_generation: Option<u64>,
+    mcp_boot_pool: Option<(std::sync::Weak<AsyncMutex<McpPool>>, u64)>,
     /// Monotonic generation for engine-authored MCP session snapshots. Boot
     /// task updates retain their spawn generation so later passes can reject
     /// only genuinely stale work.
@@ -2546,6 +2588,7 @@ impl Engine {
         // `run_turn` restarts it per turn; this initial value only matters
         // for hosts that inspect the engine before the first turn.
         let turn_wall_clock_budget = config.turn_wall_clock;
+        let mcp_tool_policy = config.host.mcp_tool_policy.clone();
         let engine = Engine {
             config,
             active_turn_tool_security,
@@ -2565,11 +2608,14 @@ impl Engine {
             shell_manager,
             file_read_tracker,
             mcp_pool: None,
+            mcp_authentication_lifetime: None,
+            mcp_tool_policy,
             mcp_connection_errors: HashMap::new(),
             mcp_boot_in_flight: false,
             mcp_boot_rx: None,
             mcp_boot_done: None,
             mcp_boot_generation: None,
+            mcp_boot_pool: None,
             mcp_event_generation: 0,
             mcp_boot_briefing_generation: None,
             mcp_boot_briefing_servers: Vec::new(),
@@ -3148,7 +3194,10 @@ impl Engine {
         // Runtime-added MCP servers are conversation capabilities even when
         // both conversations use the same workspace. Configured servers can
         // reconnect lazily after the new session is installed.
+        self.invalidate_mcp_boot_for_workspace_change();
         self.mcp_pool = None;
+        self.mcp_connection_errors.clear();
+        self.session.live_native_wire_names.clear();
         self.session.id = next_session_id;
         Some(previous_session_id)
     }
@@ -4085,6 +4134,13 @@ impl Engine {
                             let _ = tx.send(status);
                         }
                     }
+                    Op::GetMcpRuntimeSnapshot { tx } => {
+                        if let Some(tx) = tx.lock().ok().and_then(|mut guard| guard.take())
+                            && !tx.is_closed()
+                        {
+                            let _ = tx.send(self.passive_mcp_runtime_snapshot());
+                        }
+                    }
                     Op::BootstrapMcp { tx } => {
                         if self.control_plane_restricted {
                             let result =
@@ -4313,6 +4369,7 @@ impl Engine {
     }
 
     async fn shutdown_mcp_pool(&mut self) {
+        self.mcp_authentication_lifetime.take();
         // Boot owns the same pool in a background task. Drain it before the
         // shutdown pass so a late handshake cannot insert a live transport
         // after shutdown_all (or outlive the engine's op-channel closure).
@@ -4340,18 +4397,36 @@ impl Engine {
         self.config.runtime_services.active_thread_id.is_some()
     }
 
-    fn begin_steer_turn(&self) -> SteerTarget {
+    fn begin_steer_turn(&self, turn_id: &str) -> SteerTarget {
         self.steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_turn()
+            .begin_turn(turn_id)
     }
 
-    fn finish_steer_turn(&self, target: SteerTarget) {
-        self.steer_control
+    async fn finish_steer_turn(&mut self, target: SteerTarget) {
+        let dropped = self
+            .steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .finish_turn(target);
+        if !dropped.is_empty() {
+            let is_retired =
+                |steer: &SteerMessage| steer.target == target && dropped.contains(&steer.id);
+            self.pending_steers.retain(|steer| !is_retired(steer));
+            // A bound sender publishes under the control lock. Its retired
+            // frames are already buffered; clear them before the idle boundary.
+            // Keep the relative order of other frames for the next drain.
+            for _ in 0..self.rx_steer.len() {
+                let Ok(steer) = self.rx_steer.try_recv() else {
+                    break;
+                };
+                if !is_retired(&steer) {
+                    self.pending_steers.push(steer);
+                }
+            }
+            self.emit_dropped_steers(dropped).await;
+        }
     }
 
     async fn emit_dropped_steers(&self, ids: Vec<String>) {
@@ -5617,11 +5692,19 @@ impl Engine {
                 todo_list,
                 plan_state,
             )
-            .with_dynamic_tools(if self.active_turn_tool_security.is_some() {
-                &[]
-            } else {
-                dynamic_tools
-            });
+            .with_dynamic_tools_matching(
+                if self.active_turn_tool_security.is_some() {
+                    &[]
+                } else {
+                    dynamic_tools
+                },
+                |name| {
+                    !tool_catalog::tool_matches_any_rule(
+                        &self.config.host.reserved_native_tool_names,
+                        name,
+                    )
+                },
+            );
 
         let subagents_available = self.active_turn_tool_security.is_none()
             && self.config.subagents_enabled
@@ -5805,8 +5888,11 @@ impl Engine {
         // Load plugin tools from the user's tools directory and apply any
         // config.toml overrides. Explicit overrides win over auto-discovered
         // scripts with the same tool name.
-        let plugin_tool_names =
-            configure_plugin_tools(&mut tool_registry, self.config.tools.as_ref());
+        let plugin_tool_names = configure_plugin_tools(
+            &mut tool_registry,
+            self.config.tools.as_ref(),
+            &self.config.host.reserved_native_tool_names,
+        );
 
         let mcp_state = if self.active_turn_tool_security.is_none()
             && self.config.features.enabled(Feature::Mcp)
@@ -6098,7 +6184,7 @@ impl Engine {
 
         // Publish the destination before TurnStarted so hosts can reserve a
         // steer against this exact turn generation.
-        let steer_target = self.begin_steer_turn();
+        let steer_target = self.begin_steer_turn(&turn.id);
         self.turn_counter = self.turn_counter.saturating_add(1);
         let turn_started_at = chrono::Utc::now();
         // Mint the route receipt from the client that `install_resolved_runtime_route`
@@ -6252,6 +6338,7 @@ impl Engine {
         let snapshot_prompt_post = content.clone();
 
         if self.model_client.is_none() {
+            self.finish_steer_turn(steer_target).await;
             let mut error = self
                 .deepseek_client_error
                 .clone()
@@ -6282,7 +6369,6 @@ impl Engine {
                 error: Some(message),
             };
             self.reconcile_non_completed_goal_turn(&outcome).await;
-            self.finish_steer_turn(steer_target);
             return outcome;
         }
 
@@ -6562,10 +6648,9 @@ impl Engine {
                 )
             }
         };
-        // Close admission before terminal bookkeeping or event awaits. Inputs
-        // already accepted remain queued unless a stop/session boundary
-        // retired them.
-        self.finish_steer_turn(steer_target);
+        // Close admission before terminal bookkeeping or event awaits.
+        // Pending turn-bound inputs drop here; legacy inputs remain queued.
+        self.finish_steer_turn(steer_target).await;
 
         // Update session usage
         self.session.total_usage.add(&turn.usage);
@@ -7652,6 +7737,8 @@ impl Engine {
         ctx.search_provider = self.config.search_provider;
         ctx.search_api_key = self.config.search_api_key.clone();
         ctx.search_base_url = self.config.search_base_url.clone();
+        ctx.search_configured_only = self.config.host.search_configured_only;
+        ctx.locale = crate::localization::resolve_locale(&self.config.locale_tag);
         ctx.tool_result_read_policy = self.config.host.tool_result_read_policy;
         ctx.host_path_policy = self.config.host.host_path_policy.clone();
         ctx.model_history_projection = self.config.host.model_history_projection.clone();
@@ -7808,6 +7895,9 @@ impl Engine {
         if let Some(decider) = self.config.network_policy.as_ref() {
             pool = pool.with_network_policy(decider.clone());
         }
+        if let Some(policy) = &self.mcp_tool_policy {
+            pool = pool.with_tool_policy(policy.clone());
+        }
         // The self-serve login tool honors the same pre-registered redirect
         // overrides `/mcp login` uses, or providers with pinned callback
         // URIs reject its ephemeral loopback.
@@ -7815,6 +7905,7 @@ impl Engine {
             self.config.mcp_oauth_callback_port,
             self.config.mcp_oauth_callback_url.clone(),
         );
+        self.mcp_authentication_lifetime = Some(pool.authentication_lifetime_guard());
         let pool = Arc::new(AsyncMutex::new(pool));
         self.mcp_pool = Some(Arc::clone(&pool));
         Ok(pool)
@@ -7882,6 +7973,19 @@ impl Engine {
         ))
     }
 
+    fn passive_mcp_runtime_snapshot(&self) -> Option<crate::mcp::McpManagerSnapshot> {
+        if self.control_plane_restricted || self.mcp_boot_in_flight {
+            return None;
+        }
+        let pool = self.mcp_pool.as_ref()?.try_lock().ok()?;
+        Some(
+            pool.passive_runtime_snapshot(
+                &self.session.mcp_config_path,
+                &self.mcp_connection_errors,
+            ),
+        )
+    }
+
     /// Enabled servers that have delivered no searchable tools yet and carry
     /// no diagnosis, from the pool's own live truth: a server counts as
     /// answered once its tools are exposed (`catalog_authorized`, the
@@ -7899,7 +8003,8 @@ impl Engine {
         pool.enabled_server_names()
             .into_iter()
             .filter(|name| {
-                !searchable.contains(name.as_str())
+                !pool.host_denies_model_access(name)
+                    && !searchable.contains(name.as_str())
                     && !diagnosed.contains(name)
                     && !errors.contains_key(name)
             })
@@ -7929,6 +8034,7 @@ impl Engine {
             return false;
         }
         self.mcp_boot_generation = None;
+        self.mcp_boot_pool = None;
         self.mcp_boot_in_flight = false;
         self.mcp_boot_rx = None;
         self.mcp_boot_done = None;
@@ -7947,7 +8053,9 @@ impl Engine {
     /// same-named server recovering later must not announce a briefing the
     /// new history never saw.
     fn invalidate_mcp_boot_for_workspace_change(&mut self) {
+        self.mcp_authentication_lifetime.take();
         self.mcp_boot_generation = None;
+        self.mcp_boot_pool = None;
         self.mcp_boot_in_flight = false;
         self.mcp_boot_rx = None;
         self.mcp_boot_done = None;
@@ -7973,28 +8081,45 @@ impl Engine {
     /// append-only history growth, so the KV-cache prefix only extends. Every
     /// boot-finish seam that calls this runs while the engine is idle, so the
     /// briefing is never appended mid-tool-loop.
-    async fn maybe_inject_mcp_boot_briefing(&mut self, generation: u64) {
+    fn record_mcp_boot_briefing(
+        &mut self,
+        generation: u64,
+        mut failures: Vec<(String, String)>,
+    ) -> bool {
         if self.api_config.runtime_chat_isolated || self.mcp_connection_errors.is_empty() {
-            return;
+            return false;
+        }
+        if failures.is_empty() {
+            return false;
         }
         if self.mcp_boot_briefing_generation == Some(generation) {
             // This boot pass already briefed. Skip only while the briefing
             // still covers every current failure; a stale subset (restored
             // from history mid-boot, or narrowed by later recoveries) must
             // be re-announced so the delta is not silently unbriefed.
-            if self.briefing_covers_current_failures(&self.mcp_boot_briefing_servers) {
-                return;
+            if failures
+                .iter()
+                .all(|(name, _)| self.mcp_boot_briefing_servers.contains(name))
+            {
+                return false;
             }
         }
         self.mcp_boot_briefing_generation = Some(generation);
-        let mut failures: Vec<(String, String)> =
-            self.mcp_connection_errors.clone().into_iter().collect();
         failures.sort_by(|left, right| left.0.cmp(&right.0));
         self.mcp_boot_briefing_servers = failures.iter().map(|(name, _)| name.clone()).collect();
-        self.add_session_message(crate::runtime_handoff::mcp_boot_failure_briefing_message(
-            &failures,
-        ))
-        .await;
+        self.session
+            .add_message(crate::runtime_handoff::mcp_boot_failure_briefing_message(
+                &failures,
+            ));
+        true
+    }
+
+    async fn maybe_inject_mcp_boot_briefing(&mut self, generation: u64) {
+        if let Some(failures) = self.model_mcp_boot_failures()
+            && self.record_mcp_boot_briefing(generation, failures)
+        {
+            self.emit_session_updated().await;
+        }
     }
 
     /// Append the corrective notice for briefed servers that reconnected, so a
@@ -8097,9 +8222,25 @@ impl Engine {
     /// adjusted for servers the history reports as recovered), so the
     /// conversation needs no new briefing for them.
     fn briefing_covers_current_failures(&self, briefed: &[String]) -> bool {
+        self.model_mcp_boot_failures()
+            .is_some_and(|failures| failures.iter().all(|(name, _)| briefed.contains(name)))
+    }
+
+    fn model_mcp_boot_failures(&self) -> Option<Vec<(String, String)>> {
+        let pool = if self.mcp_tool_policy.is_some() {
+            Some(self.mcp_pool.as_ref()?.try_lock().ok()?)
+        } else {
+            None
+        };
+        Some(self.model_mcp_boot_failures_for_pool(pool.as_deref()))
+    }
+
+    fn model_mcp_boot_failures_for_pool(&self, pool: Option<&McpPool>) -> Vec<(String, String)> {
         self.mcp_connection_errors
-            .keys()
-            .all(|name| briefed.contains(name))
+            .iter()
+            .filter(|(name, _)| pool.is_none_or(|pool| !pool.host_denies_model_access(name)))
+            .map(|(name, error)| (name.clone(), error.clone()))
+            .collect()
     }
 
     async fn emit_mcp_session_boot(&self, generation: u64, finished: bool) {
@@ -8126,50 +8267,94 @@ impl Engine {
         });
     }
 
+    fn mcp_boot_uses_current_config(&self, locked_pool: Option<&McpPool>) -> bool {
+        let Some((boot_pool, revision)) = &self.mcp_boot_pool else {
+            return true;
+        };
+        let Some(pool) = &self.mcp_pool else {
+            return false;
+        };
+        std::ptr::eq(boot_pool.as_ptr(), Arc::as_ptr(pool))
+            && locked_pool.is_some_and(|locked| locked.connection_revision() == *revision)
+    }
+
     async fn apply_mcp_boot_update(&mut self, update: McpBootUpdate) {
-        match update {
+        self.consume_mcp_boot_update(update, true).await;
+    }
+
+    async fn consume_mcp_boot_update(&mut self, update: McpBootUpdate, notify: bool) {
+        let (generation, authority_errors, connection_errors, connecting) = match update {
             McpBootUpdate::Progress {
                 generation,
                 authority_errors,
                 connection_errors,
                 connecting,
-            } => {
-                if self.mcp_boot_generation != Some(generation) {
-                    return;
-                }
-                if generation < self.mcp_event_generation {
-                    return;
-                }
-                self.mcp_event_generation = generation;
-                self.replace_mcp_boot_errors(&authority_errors, connection_errors);
-                if let Ok(snapshot) = self.mcp_session_snapshot().await {
-                    let _ = self.tx_event.try_send(Event::McpSessionBoot {
-                        generation,
-                        snapshot,
-                        connecting,
-                        finished: false,
-                    });
-                }
-            }
+            } => (
+                generation,
+                authority_errors,
+                connection_errors,
+                Some(connecting),
+            ),
             McpBootUpdate::Finished {
                 generation,
                 authority_errors,
                 connection_errors,
-            } => {
-                if self.mcp_boot_generation != Some(generation) {
-                    return;
-                }
-                if generation < self.mcp_event_generation {
-                    self.finish_mcp_boot_generation(generation);
-                    return;
-                }
-                self.mcp_event_generation = generation;
-                self.replace_mcp_boot_errors(&authority_errors, connection_errors);
+            } => (generation, authority_errors, connection_errors, None),
+        };
+        let finished = connecting.is_none();
+        if self.mcp_boot_generation != Some(generation) {
+            return;
+        }
+        if generation < self.mcp_event_generation {
+            if finished {
                 self.finish_mcp_boot_generation(generation);
-                self.declare_prefix_change_if_unset("mcp-session-boot");
-                self.emit_mcp_session_boot(generation, true).await;
-                self.maybe_inject_mcp_boot_briefing(generation).await;
             }
+            return;
+        }
+        // Capture the manager view and commit any briefing against the same
+        // configuration revision. Do not await event delivery with this lock.
+        let pool = match self.mcp_pool.clone() {
+            Some(pool) => Some(pool.lock_owned().await),
+            None => None,
+        };
+        let current = self.mcp_boot_uses_current_config(pool.as_deref());
+        if current {
+            self.mcp_event_generation = generation;
+            self.replace_mcp_boot_errors(&authority_errors, connection_errors);
+        } else if finished {
+            self.mcp_connection_errors.clear();
+        } else {
+            return;
+        }
+        let recorded = if finished {
+            self.finish_mcp_boot_generation(generation);
+            self.declare_prefix_change_if_unset("mcp-session-boot");
+            current
+                && self.record_mcp_boot_briefing(
+                    generation,
+                    self.model_mcp_boot_failures_for_pool(pool.as_deref()),
+                )
+        } else {
+            false
+        };
+        if notify && let Some(pool) = pool.as_ref() {
+            let snapshot = pool.manager_snapshot(
+                &self.session.mcp_config_path,
+                false,
+                &self.mcp_connection_errors,
+            );
+            if !finished || !snapshot.servers.is_empty() {
+                let _ = self.tx_event.try_send(Event::McpSessionBoot {
+                    generation,
+                    snapshot,
+                    connecting: connecting.unwrap_or_default(),
+                    finished,
+                });
+            }
+        }
+        drop(pool);
+        if recorded {
+            self.emit_session_updated().await;
         }
     }
 
@@ -8179,43 +8364,10 @@ impl Engine {
             return;
         };
         while let Ok(update) = rx.try_recv() {
-            // Apply without emitting until the last queued update so the UI
-            // sees one settled receipt rather than a burst.
-            match update {
-                McpBootUpdate::Progress {
-                    generation,
-                    authority_errors,
-                    connection_errors,
-                    connecting: _,
-                } => {
-                    if self.mcp_boot_generation != Some(generation) {
-                        continue;
-                    }
-                    if generation < self.mcp_event_generation {
-                        continue;
-                    }
-                    self.mcp_event_generation = generation;
-                    self.replace_mcp_boot_errors(&authority_errors, connection_errors);
-                }
-                McpBootUpdate::Finished {
-                    generation,
-                    authority_errors,
-                    connection_errors,
-                } => {
-                    if self.mcp_boot_generation != Some(generation) {
-                        continue;
-                    }
-                    if generation < self.mcp_event_generation {
-                        self.finish_mcp_boot_generation(generation);
-                        break;
-                    }
-                    self.mcp_event_generation = generation;
-                    self.replace_mcp_boot_errors(&authority_errors, connection_errors);
-                    self.finish_mcp_boot_generation(generation);
-                    self.declare_prefix_change_if_unset("mcp-session-boot");
-                    self.maybe_inject_mcp_boot_briefing(generation).await;
-                    break;
-                }
+            // The caller reports its settled snapshot after the drain.
+            self.consume_mcp_boot_update(update, false).await;
+            if self.mcp_boot_generation != receiver_generation {
+                break;
             }
         }
         if self.mcp_boot_in_flight && self.mcp_boot_generation == receiver_generation {
@@ -8253,7 +8405,7 @@ impl Engine {
             }
         };
 
-        let (pending, auth_errors, timeouts, network_policy, catalog_generation) = {
+        let (pending, auth_errors, timeouts, network_policy, catalog_generation, revision) = {
             let mut pool = pool.lock().await;
             if let Err(error) = pool.reload_if_config_changed().await {
                 tracing::debug!(
@@ -8268,6 +8420,7 @@ impl Engine {
                 pool.connect_timeouts(),
                 pool.cloned_network_policy(),
                 pool.current_catalog_generation(),
+                pool.connection_revision(),
             )
         };
 
@@ -8282,6 +8435,7 @@ impl Engine {
         if pending.is_empty() {
             self.mcp_boot_in_flight = false;
             self.mcp_boot_generation = None;
+            self.mcp_boot_pool = None;
             self.emit_mcp_session_boot(generation, true).await;
             self.maybe_inject_mcp_boot_briefing(generation).await;
             return;
@@ -8289,6 +8443,7 @@ impl Engine {
 
         self.mcp_boot_in_flight = true;
         self.mcp_boot_generation = Some(generation);
+        self.mcp_boot_pool = Some((Arc::downgrade(&pool), revision));
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         self.mcp_boot_rx = Some(progress_rx);
@@ -8325,13 +8480,13 @@ impl Engine {
                     remaining.retain(|pending_name| pending_name != &name);
                     {
                         let mut pool = pool_for_task.lock().await;
-                        match result {
-                            Ok(connection) => pool.store_ready_connection(name, connection),
-                            Err(error) => {
-                                pool.note_connect_failure(&name, &error);
+                        match pool.apply_boot_connection(revision, &name, result) {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
                                 connection_errors
                                     .insert(name, crate::mcp::format_mcp_error_for_display(&error));
                             }
+                            None => break,
                         }
                     }
                     let _ = progress_tx.send(McpBootUpdate::Progress {
@@ -8342,10 +8497,14 @@ impl Engine {
                     });
                 }
                 let mut required = Vec::new();
-                {
+                let still_current = {
                     let pool = pool_for_task.lock().await;
-                    pool.push_required_server_errors(&mut required);
-                }
+                    let current = pool.connection_revision() == revision;
+                    if current {
+                        pool.push_required_server_errors(&mut required);
+                    }
+                    current
+                };
                 for (name, error) in required {
                     connection_errors
                         .entry(name)
@@ -8353,8 +8512,16 @@ impl Engine {
                 }
                 let _ = progress_tx.send(McpBootUpdate::Finished {
                     generation,
-                    authority_errors,
-                    connection_errors,
+                    authority_errors: if still_current {
+                        authority_errors
+                    } else {
+                        Arc::default()
+                    },
+                    connection_errors: if still_current {
+                        connection_errors
+                    } else {
+                        HashMap::new()
+                    },
                 });
                 let _ = done_tx.send(true);
             },
@@ -8873,6 +9040,7 @@ fn plugin_tools_dir(tools_config: Option<&crate::config::ToolsConfig>) -> PathBu
 fn configure_plugin_tools(
     tool_registry: &mut crate::tools::ToolRegistry,
     tools_config: Option<&crate::config::ToolsConfig>,
+    reserved_names: &[String],
 ) -> std::collections::HashSet<String> {
     let names_before: std::collections::HashSet<String> = tool_registry
         .names()
@@ -8881,12 +9049,15 @@ fn configure_plugin_tools(
         .collect();
 
     let plugin_dir = plugin_tools_dir(tools_config);
-    tool_registry.load_plugins(&plugin_dir);
+    let reserved = |name: &str| tool_catalog::tool_matches_any_rule(reserved_names, name);
+    tool_registry.load_plugins_matching(&plugin_dir, |name| !reserved(name));
 
     if let Some(tools_config) = tools_config
         && let Some(ref overrides) = tools_config.overrides
     {
-        tool_registry.apply_overrides(overrides, &plugin_dir);
+        tool_registry.apply_overrides_matching(overrides, &plugin_dir, |name, entry| {
+            !reserved(name) || matches!(entry, crate::config::ToolOverride::Disabled)
+        });
     }
 
     let names_after: std::collections::HashSet<String> = tool_registry
@@ -9325,6 +9496,16 @@ pub fn spawn_engine(config: EngineConfig, api_config: &Config) -> EngineHandle {
     spawn_engine_loop(engine, handle)
 }
 
+/// Spawn an embedded engine with host-enforced denials for its MCP tools.
+pub fn spawn_engine_with_mcp_tool_policy(
+    mut config: EngineConfig,
+    api_config: &Config,
+    policy: crate::mcp::McpToolPolicy,
+) -> EngineHandle {
+    config.host.mcp_tool_policy = Some(policy);
+    spawn_engine(config, api_config)
+}
+
 /// Spawn an ordinary engine with a host contribution evaluated for each
 /// primary model request. Secondary operations such as compaction and local
 /// preview continue to use just the conversation and their own inputs.
@@ -9487,7 +9668,7 @@ pub(crate) fn mock_engine_handle() -> MockEngineHandle {
     )));
     let compaction_cancellation = Arc::new(StdMutex::new(CompactionCancellationState::default()));
     let mut steer_control_state = SteerControlState::default();
-    steer_control_state.begin_turn();
+    steer_control_state.begin_turn("test-turn");
     let handle = EngineHandle {
         run_completion: None,
         idle_retirement: None,
@@ -9886,6 +10067,11 @@ mod tool_setup;
 pub(crate) mod turn_budget;
 pub(crate) mod turn_loop;
 pub(crate) use token_estimate_cache::TokenEstimateCache;
+
+/// Match the same names, aliases, and prefixes used for engine tool admission.
+pub fn tool_matches_any_rule(rules: &[String], tool_name: &str) -> bool {
+    tool_catalog::tool_matches_any_rule(rules, tool_name)
+}
 
 pub(super) const MAX_PARALLEL_SHELL_EXEC: usize = 4;
 

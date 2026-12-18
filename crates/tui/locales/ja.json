@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(デフォルト)",
   "ConfigDefaultReasoning": "(設定/デフォルト)",
   "ConfigUnavailable": "(利用不可)",
+  "ConfiguredImageSearchUnavailable": "検索先が設定済みのプロバイダーに制限されている場合、画像検索は利用できません。",
   "ConfigLabelProvider": "現在のプロバイダ",
   "ConfigLabelBaseUrlDeepseek": "プロバイダ API URL（DeepSeek ルート）",
   "ConfigLabelProviderUrl": "プロバイダ API URL",

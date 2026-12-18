@@ -653,6 +653,7 @@
   "ConfigPreviewLabel": "預覽: ",
   "ConfigHintExternalCredentials": "該提供者可讀取的憑證檔案、存取層級，以及如何撤銷。",
   "ConfigUnavailable": "(無法使用)",
+  "ConfiguredImageSearchUnavailable": "搜尋僅限於已設定的服務時，圖片搜尋無法使用。",
   "CoordinationActiveClaims": "{count} 個活躍聲明",
   "CoordinationActiveHotPathsHeading": "活動熱點路徑",
   "CoordinationBytes": "{count} 字節",

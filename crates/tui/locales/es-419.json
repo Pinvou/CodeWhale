@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(predeterminado)",
   "ConfigDefaultReasoning": "(config/predeterminado)",
   "ConfigUnavailable": "(no disponible)",
+  "ConfiguredImageSearchUnavailable": "La búsqueda de imágenes no está disponible si la búsqueda se restringe al proveedor configurado.",
   "ConfigLabelProvider": "Proveedor activo",
   "ConfigLabelBaseUrlDeepseek": "URL de API del proveedor (ruta DeepSeek)",
   "ConfigLabelProviderUrl": "URL de API del proveedor",

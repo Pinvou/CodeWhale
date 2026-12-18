@@ -231,6 +231,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forkguard_idle_shutdown_after_bound_steer_drops_preserves_legacy_work() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut engine, handle) = fixture(home.path());
+        engine.install_turn_cancel_token("original");
+        let original = engine.begin_steer_turn("original");
+        let first = handle.steer("first carryover").await.unwrap();
+        let reference = uuid::Uuid::new_v4();
+        handle
+            .try_steer_turn("original", reference, "bound input".into())
+            .unwrap();
+        let second = handle.steer("second carryover").await.unwrap();
+
+        engine.finish_steer_turn(original).await;
+        {
+            let mut events = handle.rx_event.write().await;
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Event::SteerDropped { steer_id } if steer_id == reference.to_string()
+            ));
+        }
+        assert!(!engine.can_retire_without_losing_work());
+
+        engine.install_turn_cancel_token("successor");
+        let successor = engine.begin_steer_turn("successor");
+        let pending = std::mem::take(&mut engine.pending_steers);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|steer| steer.id.as_str())
+                .collect::<Vec<_>>(),
+            [first.as_str(), second.as_str()]
+        );
+        for steer in pending {
+            assert!(engine.inject_steer(steer).await);
+        }
+        engine.finish_steer_turn(successor).await;
+        {
+            let mut events = handle.rx_event.write().await;
+            while events.try_recv().is_ok() {}
+        }
+        let (ready, receipt) = tokio::sync::oneshot::channel();
+        let (commit, committed) = tokio::sync::oneshot::channel();
+        let (commit_ack, ack) = tokio::sync::oneshot::channel();
+        commit.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                engine.accept_idle_shutdown(IdleRetirement {
+                    ready,
+                    commit: committed,
+                    commit_ack,
+                })
+            )
+            .await
+            .unwrap()
+        );
+        assert!(receipt.await.unwrap());
+        ack.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn forkguard_idle_shutdown_does_not_overtake_accepted_operations() {
         let home = tempfile::tempdir().unwrap();
         let (mut engine, handle) = fixture(home.path());

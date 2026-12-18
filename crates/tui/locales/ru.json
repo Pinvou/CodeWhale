@@ -248,6 +248,7 @@
   "ConfigDefaultValue": "(по умолчанию)",
   "ConfigDefaultReasoning": "(конфиг/по умолчанию)",
   "ConfigUnavailable": "(недоступно)",
+  "ConfiguredImageSearchUnavailable": "Поиск по изображениям недоступен, если поиск ограничен настроенным поставщиком.",
   "ConfigLabelProvider": "Текущий провайдер",
   "ConfigLabelBaseUrlDeepseek": "URL API провайдера (маршрут DeepSeek)",
   "ConfigLabelProviderUrl": "URL API провайдера",

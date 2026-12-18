@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::approval::{ApprovalDecision, UserInputDecision};
 use super::{
     CancelMode, CancelReason, EngineHandle, EngineRunCompletion, LiveRuntimeAuthority, Op,
-    ReservedSteer, RuntimePermissionAuthority, SteerWithdrawal, UserInputResponse,
+    ReservedSteer, RuntimePermissionAuthority, SteerMessage, SteerWithdrawal, UserInputResponse,
 };
 
 /// Bound on waiting for the engine to acknowledge an approval decision.
@@ -324,7 +324,7 @@ impl EngineHandle {
         self.steer_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(id.clone(), target)
+            .register(id.clone(), target, false)
             .map_err(anyhow::Error::msg)?;
         Ok(ReservedSteer {
             permit: Some(permit),
@@ -604,6 +604,49 @@ impl EngineHandle {
         Ok(self.reserve_steer().await?.send(content.into()))
     }
 
+    /// Submit additional input only to the exact displayed turn. A full
+    /// channel, closing turn or stale identity leaves the mailbox untouched.
+    /// Input still pending at the target's terminal boundary is dropped.
+    /// Use a fresh correlation UUID for each submission.
+    pub fn try_steer_turn(
+        &self,
+        turn_id: &str,
+        correlation: uuid::Uuid,
+        content: String,
+    ) -> Result<()> {
+        anyhow::ensure!(!content.trim().is_empty(), "empty steer content");
+        let permit = self.tx_steer.try_reserve()?;
+        let slot = self
+            .cancel_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self
+            .steer_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(
+            slot.turn_id.as_deref() == Some(turn_id)
+                && control.active_turn_id.as_deref() == Some(turn_id)
+                && !slot.token.is_cancelled(),
+            "steer target is no longer active",
+        );
+        let target = control.active_target().map_err(anyhow::Error::msg)?;
+        let id = correlation.to_string();
+        anyhow::ensure!(
+            !control.unsettled.contains_key(&id),
+            "steer id already queued"
+        );
+        control
+            .register(id.clone(), target, true)
+            .map_err(anyhow::Error::msg)?;
+        permit.send(SteerMessage {
+            id,
+            target,
+            content,
+        });
+        Ok(())
+    }
+
     /// Request a snapshot of the current session state.
     /// Returns the snapshot directly via a oneshot channel, avoiding
     /// competition with the SSE event stream on the mpsc receiver.
@@ -624,6 +667,18 @@ impl EngineHandle {
         self.send(Op::GetProviderRuntimeStatus { tx }).await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("Engine dropped provider runtime status oneshot"))
+    }
+
+    /// Read the current MCP catalog when the engine pool can answer immediately.
+    ///
+    /// This diagnostic reads local configuration metadata and copies the catalog
+    /// while holding the pool lock. Call it on demand or at a low polling rate.
+    pub async fn get_mcp_runtime_snapshot(&self) -> Result<Option<crate::mcp::McpManagerSnapshot>> {
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        self.send(Op::GetMcpRuntimeSnapshot { tx }).await?;
+        rx.await
+            .map_err(|_| anyhow!("Engine dropped MCP runtime snapshot oneshot"))
     }
 
     /// Run the bounded initial connection pass on the engine-owned MCP pool.

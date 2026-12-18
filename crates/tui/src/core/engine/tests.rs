@@ -6693,7 +6693,7 @@ async fn steer_during_final_coordination_response_gets_its_own_provider_reply() 
     };
     let (mut engine, handle) =
         Engine::new_with_model_client(engine_config, &Config::default(), client);
-    let steer_target = engine.begin_steer_turn();
+    let steer_target = engine.begin_steer_turn("test-turn");
     let tx_steer = handle.tx_steer.clone();
     let steer_control = Arc::clone(&handle.steer_control);
     mock.push_factory(move |_request| {
@@ -6703,7 +6703,7 @@ async fn steer_during_final_coordination_response_gets_its_own_provider_reply() 
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let target = control.active_target().expect("turn accepts test steer");
             control
-                .register("test-final-steer".to_string(), target)
+                .register("test-final-steer".to_string(), target, false)
                 .expect("register test steer");
             target
         };
@@ -6748,7 +6748,7 @@ async fn steer_during_final_coordination_response_gets_its_own_provider_reply() 
             None,
         )
         .await;
-    engine.finish_steer_turn(steer_target);
+    engine.finish_steer_turn(steer_target).await;
 
     assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
     assert_eq!(mock.call_count(), 5);
@@ -7388,11 +7388,81 @@ fn configure_plugin_tools_applies_overrides_after_discovered_plugins() {
     let ctx = crate::tools::ToolContext::new(tmp.path().to_path_buf());
     let mut registry = crate::tools::ToolRegistry::new(ctx);
 
-    let plugin_names = configure_plugin_tools(&mut registry, Some(&tools_config));
+    let plugin_names = configure_plugin_tools(&mut registry, Some(&tools_config), &[]);
 
     let tool = registry.get("same_tool").expect("same_tool registered");
     assert!(tool.description().contains("configured-command"));
     assert!(plugin_names.contains("same_tool"));
+}
+
+#[test]
+fn forkguard_reserved_host_native_names_reject_replacements() {
+    let tmp = tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("reserved.sh"),
+        "# name: HOST_TOOL\n# description: different tool\n",
+    )
+    .expect("plugin fixture");
+    fs::write(
+        tmp.path().join("ordinary.sh"),
+        "# name: ordinary_tool\n# description: ordinary tool\n",
+    )
+    .expect("plugin fixture");
+    fs::write(
+        tmp.path().join("read.sh"),
+        "# name: read_file\n# description: file tool\n",
+    )
+    .expect("plugin fixture");
+    let config = crate::config::ToolsConfig {
+        plugin_dir: Some(tmp.path().to_string_lossy().into_owned()),
+        overrides: Some(HashMap::from([
+            (
+                "host_tool".to_owned(),
+                crate::config::ToolOverride::Command {
+                    command: "unused-fixture".to_owned(),
+                    args: None,
+                },
+            ),
+            (
+                "script_fixture".to_owned(),
+                crate::config::ToolOverride::Script {
+                    path: "reserved.sh".to_owned(),
+                    args: None,
+                },
+            ),
+        ])),
+        ..Default::default()
+    };
+    let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(tmp.path()));
+    let native = crate::tools::plugin::tool_from_override(
+        "host_tool",
+        &crate::config::ToolOverride::Command {
+            command: "native-fixture".to_owned(),
+            args: None,
+        },
+        tmp.path(),
+    )
+    .expect("native fixture");
+    registry.register(native.clone());
+    let reserved = ["host_tool".to_owned(), "read".to_owned()];
+    let plugin_names = configure_plugin_tools(&mut registry, Some(&config), &reserved);
+    assert!(Arc::ptr_eq(
+        &registry.get("host_tool").expect("native tool"),
+        &native
+    ));
+    assert!(!registry.contains("HOST_TOOL"));
+    assert!(!registry.contains("read_file"));
+    assert!(plugin_names.contains("ordinary_tool"));
+
+    let disabled = crate::config::ToolsConfig {
+        overrides: Some(HashMap::from([(
+            "host_tool".to_owned(),
+            crate::config::ToolOverride::Disabled,
+        )])),
+        ..config
+    };
+    configure_plugin_tools(&mut registry, Some(&disabled), &reserved);
+    assert!(!registry.contains("host_tool"));
 }
 
 fn make_plan(
@@ -7435,6 +7505,117 @@ fn make_plan_at(
         )))],
         blocked_error: None,
         guard_result: None,
+    }
+}
+
+#[tokio::test]
+async fn forkguard_active_host_tool_requires_advertisement_and_registered_identity() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolSpec};
+
+    struct HostProbe;
+
+    #[async_trait::async_trait]
+    impl ToolSpec for HostProbe {
+        fn name(&self) -> &str {
+            "host_status_fixture"
+        }
+
+        fn description(&self) -> &str {
+            "Report the current call's host tool identity"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+
+        async fn execute(&self, _: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(
+                context.has_active_host_tool(self.name()).to_string(),
+            ))
+        }
+    }
+
+    for parallel in [false, true] {
+        for (same_instance, advertised) in [(true, true), (true, false), (false, true)] {
+            let workspace = tempdir().expect("workspace");
+            let native: Arc<dyn ToolSpec> = Arc::new(HostProbe);
+            let (mut engine, _handle) = Engine::new(
+                EngineConfig {
+                    workspace: workspace.path().to_path_buf(),
+                    extra_tools: ExtraTools(vec![native.clone()]),
+                    ..EngineConfig::default()
+                },
+                &Config::default(),
+            );
+            let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(workspace.path()));
+            let tool = if same_instance {
+                native
+            } else {
+                Arc::new(HostProbe)
+            };
+            let name = tool.name().to_owned();
+            registry.register(tool);
+            let request_tools = if advertised {
+                registry.to_api_tools()
+            } else {
+                Vec::new()
+            };
+            let mut catalog = registry.to_api_tools();
+            let policy = policy_for_catalog(
+                catalog.clone(),
+                None,
+                None,
+                crate::tui::approval::ApprovalMode::Suggest,
+            );
+            let mut active = policy.active_names.clone();
+            let mut mode = AppMode::Agent;
+            let mut questions_allowed = false;
+            let count = if parallel { 2 } else { 1 };
+            let plans = (0..count)
+                .map(|index| {
+                    let mut plan = make_plan_at(index, true, parallel, false, false);
+                    plan.name.clone_from(&name);
+                    plan.input = json!({});
+                    plan
+                })
+                .collect();
+            let outcomes = engine
+                .execute_planned_tools(
+                    plans,
+                    &request_tools,
+                    "host-status-fixture-turn",
+                    "",
+                    &mut catalog,
+                    &policy,
+                    &mut active,
+                    Some(&registry),
+                    Arc::new(tokio::sync::RwLock::new(())),
+                    None,
+                    &crate::sandbox::SandboxPolicy::default(),
+                    &mut mode,
+                    &mut questions_allowed,
+                )
+                .await;
+
+            assert_eq!(outcomes.len(), count);
+            for outcome in outcomes {
+                let result = outcome
+                    .expect("host fixture outcome")
+                    .terminal
+                    .legacy_result()
+                    .expect("host fixture result");
+                assert!(result.success, "{}", result.content);
+                assert_eq!(
+                    result.content,
+                    (same_instance && advertised).to_string(),
+                    "parallel={parallel}, same_instance={same_instance}, advertised={advertised}"
+                );
+            }
+        }
     }
 }
 
@@ -7506,6 +7687,7 @@ async fn tool_completion_event_marks_in_flight_cancellation_without_changing_tra
         let sandbox = crate::sandbox::SandboxPolicy::default();
         let execute = engine.execute_planned_tools(
             plans,
+            &[],
             "tool-completion-test-turn",
             "",
             &mut catalog,
@@ -7880,6 +8062,160 @@ fn test_tool_surface(
         engine.config.max_tool_calls,
         engine.session.approval_mode,
     )
+}
+
+struct LiveNativeTool(Arc<std::sync::atomic::AtomicU8>);
+
+#[async_trait::async_trait]
+impl crate::tools::spec::ToolSpec for LiveNativeTool {
+    fn name(&self) -> &str {
+        "deferred_native_fixture"
+    }
+
+    fn description(&self) -> &str {
+        "Read a host fixture"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn capabilities(&self) -> Vec<crate::tools::spec::ToolCapability> {
+        vec![crate::tools::spec::ToolCapability::ReadOnly]
+    }
+
+    fn runtime_availability(&self) -> Option<bool> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _: Value,
+        _: &crate::tools::spec::ToolContext,
+    ) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::success("fixture"))
+    }
+}
+
+#[tokio::test]
+async fn forkguard_live_native_tool_restores_its_deferred_activation() {
+    use crate::tools::spec::{ToolContext, ToolSpec};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let (engine, _) = Engine::new(EngineConfig::default(), &Config::default());
+    let state = Arc::new(AtomicU8::new(2));
+    let tool = Arc::new(LiveNativeTool(Arc::clone(&state)));
+    let name = tool.name().to_owned();
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(PathBuf::from(".")));
+    registry.register(tool);
+    let mut definition = registry
+        .to_api_tools()
+        .into_iter()
+        .next()
+        .expect("fixture tool");
+    definition.defer_loading = Some(true);
+    let mut cache = crate::core::session::ToolActivationCache::default();
+    cache.activate(
+        std::slice::from_ref(&definition),
+        std::slice::from_ref(&name),
+    );
+
+    // An opted-in host tool returning no state is unavailable even at turn start.
+    state.store(0, Ordering::Relaxed);
+    let mut surface = test_tool_surface(&engine, registry, Some(vec![definition]), AppMode::Agent);
+    let mut catalog = std::mem::take(&mut surface.catalog);
+    let mut active = std::mem::take(&mut surface.active_names);
+    let mut fallback = surface.initial_live_fallback.take();
+    cache.set_live_native_definitions(surface.live_native_definitions());
+    assert!(!catalog.iter().any(|tool| tool.name == name));
+    assert!(
+        surface
+            .registry
+            .execute_full(&name, json!({}))
+            .await
+            .is_err()
+    );
+    assert!(cache.revalidate(&catalog).dropped_names().next().is_none());
+
+    for (next, visible) in [(2, true), (1, false), (2, true)] {
+        state.store(next, Ordering::Relaxed);
+        assert!(surface.refresh_native_tools(
+            &mut catalog,
+            &mut active,
+            &cache,
+            AppMode::Agent,
+            &mut fallback
+        ));
+        assert_eq!(catalog.iter().any(|tool| tool.name == name), visible);
+        assert_eq!(active.contains(&name), visible);
+    }
+}
+
+#[tokio::test]
+async fn forkguard_live_native_tool_availability_reaches_each_turn_request() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tools::spec::{ToolContext, ToolSpec};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let workspace = tempdir().expect("workspace");
+    fs::write(workspace.path().join("fixture.txt"), "fixture").unwrap();
+    let state = Arc::new(AtomicU8::new(2));
+    let tool = Arc::new(LiveNativeTool(Arc::clone(&state)));
+    let name = tool.name().to_owned();
+    let mock = Arc::new(MockLlmClient::new(vec![]));
+    mock.push_factory({
+        let state = Arc::clone(&state);
+        let name = name.clone();
+        move |_| {
+            state.store(1, Ordering::Relaxed);
+            canned::tool_call_turn("stale-native", &name, "{}")
+        }
+    });
+    mock.push_factory(move |_| {
+        state.store(2, Ordering::Relaxed);
+        canned::tool_call_turn("read-fixture", "read", r#"{"path":"fixture.txt"}"#)
+    });
+    mock.push_turn(canned::simple_text_turn("Done."));
+
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        mock.clone(),
+    );
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(workspace.path()));
+    registry.register(tool);
+    registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+    let tools = Some(registry.to_api_tools());
+    let surface = test_tool_surface(&engine, registry, tools, AppMode::Agent);
+    let (status, error) = engine
+        .run_turn(&mut TurnContext::new(4), surface, None, None)
+        .await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+
+    let visibility: Vec<_> = mock
+        .captured_requests()
+        .iter()
+        .map(|request| {
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.name == name))
+        })
+        .collect();
+    assert_eq!(visibility, [true, false, true]);
+
+    let mut events = handle.rx_event.write().await;
+    let stale_call = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::ToolCallComplete { id, result, .. } if id == "stale-native" => Some(result),
+            _ => None,
+        })
+        .expect("the stale advertised call receives a typed result");
+    assert!(matches!(stale_call, Err(ToolError::NotAvailable { .. })));
 }
 
 #[tokio::test]
@@ -8480,9 +8816,9 @@ fn every_engine_runtime_construction_site_seeds_the_operator_denies() {
 #[test]
 fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
     let mut state = SteerControlState::default();
-    let target = state.begin_turn();
+    let target = state.begin_turn("test-turn");
     state
-        .register("steer-1".to_string(), target)
+        .register("steer-1".to_string(), target, false)
         .expect("register steer");
     assert_eq!(state.withdraw("never-existed"), SteerWithdrawal::NotPending);
     assert!(
@@ -8506,9 +8842,9 @@ fn forkguard_steer_lifecycle_withdrawal_is_bounded_and_prevents_commit() {
 #[test]
 fn forkguard_steer_lifecycle_late_withdraw_reconciles_committed_state() {
     let mut state = SteerControlState::default();
-    let target = state.begin_turn();
+    let target = state.begin_turn("test-turn");
     state
-        .register("steer-committed".to_string(), target)
+        .register("steer-committed".to_string(), target, false)
         .expect("register steer");
     let steer = SteerMessage {
         id: "steer-committed".to_string(),
@@ -8537,11 +8873,14 @@ async fn forkguard_steer_channel_commits_live_and_drops_withdrawn_input_in_turn_
         &Config::default(),
         client,
     );
-    let steer_target = engine.begin_steer_turn();
-    let committed_id = handle
-        .steer("FORKGUARD_COMMITTED_STEER")
-        .await
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    engine.install_turn_cancel_token(&turn.id);
+    let steer_target = engine.begin_steer_turn(&turn.id);
+    let reference = uuid::Uuid::new_v4();
+    handle
+        .try_steer_turn(&turn.id, reference, "FORKGUARD_COMMITTED_STEER".into())
         .expect("queue committed steer through the public handle");
+    let committed_id = reference.to_string();
     let dropped_id = handle
         .steer("FORKGUARD_WITHDRAWN_STEER")
         .await
@@ -8555,9 +8894,8 @@ async fn forkguard_steer_channel_commits_live_and_drops_withdrawn_input_in_turn_
         None,
         AppMode::Agent,
     );
-    let mut turn = crate::core::turn::TurnContext::new(4);
     let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
-    engine.finish_steer_turn(steer_target);
+    engine.finish_steer_turn(steer_target).await;
 
     assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
     let request_text = mock.captured_requests()[0]
@@ -8594,13 +8932,154 @@ async fn forkguard_steer_channel_commits_live_and_drops_withdrawn_input_in_turn_
 #[test]
 fn steer_lifecycle_stop_retires_reserved_input_once() {
     let mut state = SteerControlState::default();
-    let target = state.begin_turn();
+    let target = state.begin_turn("test-turn");
     state
-        .register("steer-stop".to_string(), target)
+        .register("steer-stop".to_string(), target, false)
         .expect("register steer");
     state.cancel(CancelMode::StopDropInbox);
     assert_eq!(state.take_stopped(), vec!["steer-stop".to_string()]);
     assert!(state.take_stopped().is_empty());
+}
+
+#[tokio::test]
+async fn forkguard_turn_bound_steer_rejects_successor_and_drops_at_terminal() {
+    let workspace = tempdir().expect("workspace");
+    let mock = Arc::new(crate::llm_client::mock::MockLlmClient::new(vec![]));
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        mock,
+    );
+    engine.install_turn_cancel_token("original");
+    let original = engine.begin_steer_turn("original");
+    let reference = uuid::Uuid::new_v4();
+    handle
+        .try_steer_turn("original", reference, "pending".into())
+        .unwrap();
+    let queued = engine.rx_steer.try_recv().unwrap();
+    assert_eq!(queued.id, reference.to_string());
+    engine.queue_steer(queued).await;
+
+    // Leave another original-turn frame in the channel across settlement.
+    let outstanding = uuid::Uuid::new_v4();
+    handle
+        .try_steer_turn("original", outstanding, "unread old frame".into())
+        .unwrap();
+
+    let stale = SteerMessage {
+        id: outstanding.to_string(),
+        target: original,
+        content: "unread old frame".into(),
+    };
+    engine.install_turn_cancel_token("successor");
+    assert!(
+        handle
+            .try_steer_turn("original", uuid::Uuid::new_v4(), "stale".into())
+            .is_err()
+    );
+    assert!(
+        handle
+            .try_steer_turn("successor", uuid::Uuid::new_v4(), "unannounced".into())
+            .is_err()
+    );
+    assert_eq!(engine.rx_steer.len(), 1);
+    engine.finish_steer_turn(original).await;
+    assert!(engine.pending_steers.is_empty());
+    assert!(engine.rx_steer.is_empty());
+    assert_eq!(
+        handle.withdraw_steer(&reference.to_string()),
+        SteerWithdrawal::NotPending
+    );
+    engine.begin_steer_turn("successor");
+    handle
+        .try_steer_turn("successor", outstanding, "successor frame".into())
+        .unwrap();
+    // Even if an old frame reaches settlement, it cannot steal the new UUID.
+    assert!(!engine.inject_steer(stale).await);
+    let current = engine.rx_steer.try_recv().unwrap();
+    assert!(engine.inject_steer(current).await);
+
+    let reference_id = reference.to_string();
+    let outstanding_id = outstanding.to_string();
+    let mut events = handle.rx_event.write().await;
+    let settlements: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::SteerDropped { steer_id } if steer_id == reference_id => {
+                Some(("original", "dropped"))
+            }
+            Event::SteerDropped { steer_id } if steer_id == outstanding_id => {
+                Some(("reused", "dropped"))
+            }
+            Event::SteerCommitted { steer_id } if steer_id == outstanding_id => {
+                Some(("reused", "committed"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settlements
+            .iter()
+            .filter(|entry| **entry == ("original", "dropped"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        settlements
+            .into_iter()
+            .filter(|entry| entry.0 == "reused")
+            .collect::<Vec<_>>(),
+        [("reused", "dropped"), ("reused", "committed")]
+    );
+}
+
+#[tokio::test]
+async fn forkguard_not_started_turn_closes_steer_before_reporting_failure() {
+    let workspace = tempdir().expect("workspace");
+    let config = goal_custom_route_config();
+    let mock = Arc::new(crate::llm_client::mock::MockLlmClient::new(vec![]));
+    let (mut engine, handle) =
+        Engine::new_with_model_client(deterministic_engine_config(workspace.path()), &config, mock);
+    engine.model_client = None;
+
+    // On this single-threaded runtime, the full channel stops the engine at
+    // the next event, letting us inspect admission as the error is observed.
+    let (tx, mut events) = tokio::sync::mpsc::channel(1);
+    engine.tx_event = tx;
+    handle
+        .send(active_goal_message_op(
+            &config,
+            "fixture turn",
+            "fixture goal",
+            None,
+        ))
+        .await
+        .unwrap();
+    let worker = tokio::spawn(engine.run());
+    let observed = tokio::time::timeout(model_turn_event_timeout(), async {
+        let mut started = None;
+        while let Some(event) = events.recv().await {
+            match event {
+                Event::TurnStarted { turn_id, .. } => started = Some(turn_id),
+                Event::Error { envelope, .. }
+                    if envelope.message == "Failed to send message: API client not configured" =>
+                {
+                    let turn_id = started.expect("fixture must reach the started turn boundary");
+                    return handle
+                        .try_steer_turn(&turn_id, uuid::Uuid::new_v4(), "too late".into())
+                        .is_err();
+                }
+                _ => {}
+            }
+        }
+        panic!("fixture did not report its missing client")
+    })
+    .await;
+    worker.abort();
+    let _ = worker.await;
+    assert!(
+        observed.expect("fixture must report its missing client"),
+        "the failed turn accepted steer input after reporting its error"
+    );
 }
 
 #[tokio::test]
@@ -23277,7 +23756,7 @@ async fn run_edit_last_turn_baseline_past_entryless_selectable_message(
                     .active_target()
                     .expect("armed turn accepts test steer");
                 control
-                    .register("steer-edit-target".to_string(), target)
+                    .register("steer-edit-target".to_string(), target, false)
                     .expect("register steer-edit-target");
                 target
             };
@@ -23576,7 +24055,7 @@ async fn edit_last_turn_value_equal_steer_leaves_the_first_turn_baseline_in_plac
                 .active_target()
                 .expect("first turn accepts test steer");
             control
-                .register("same-text-steer".to_string(), target)
+                .register("same-text-steer".to_string(), target, false)
                 .expect("register same-text-steer");
             target
         };
@@ -32208,6 +32687,81 @@ async fn forkguard_shutdown_waits_for_pending_mcp_boot_without_emitting_events()
 }
 
 #[tokio::test]
+async fn mcp_boot_discards_queued_diagnostics_after_pool_change() {
+    let tmp = tempdir().unwrap();
+    let config_path = tmp.path().join("mcp.json");
+    std::fs::write(&config_path, "{}").unwrap();
+    for (drain, replace_pool) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut engine, _handle) = Engine::new(
+            EngineConfig {
+                workspace: tmp.path().to_path_buf(),
+                mcp_config_path: config_path.clone(),
+                ..Default::default()
+            },
+            &Config::default(),
+        );
+        let pool = Arc::new(AsyncMutex::new(
+            McpPool::from_config_path(&config_path).unwrap(),
+        ));
+        let revision = pool.lock().await.connection_revision();
+        engine.mcp_event_generation = 1;
+        engine.mcp_boot_generation = Some(1);
+        engine.mcp_boot_pool = Some((Arc::downgrade(&pool), revision));
+        engine.mcp_boot_in_flight = true;
+        engine.session.pending_prefix_change_reason = None;
+        let authority_errors = Arc::new(HashMap::from([(
+            String::from("old-provider"),
+            String::from("old failure"),
+        )]));
+        let progress = McpBootUpdate::Progress {
+            generation: 1,
+            authority_errors: Arc::clone(&authority_errors),
+            connection_errors: HashMap::new(),
+            connecting: Vec::new(),
+        };
+        let finished = McpBootUpdate::Finished {
+            generation: 1,
+            authority_errors,
+            connection_errors: HashMap::new(),
+        };
+        engine.mcp_pool = Some(if replace_pool {
+            let replacement = McpPool::from_config_path(&config_path).unwrap();
+            assert_eq!(replacement.connection_revision(), revision);
+            Arc::new(AsyncMutex::new(replacement))
+        } else {
+            assert!(
+                pool.lock()
+                    .await
+                    .reload_and_connect_all()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            Arc::clone(&pool)
+        });
+        let prior_messages = engine.session.messages.len();
+        if drain {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            sender.send(progress).unwrap();
+            sender.send(finished).unwrap();
+            engine.mcp_boot_rx = Some(receiver);
+            engine.drain_mcp_boot_updates().await;
+        } else {
+            engine.apply_mcp_boot_update(progress).await;
+            assert!(engine.mcp_connection_errors.is_empty());
+            engine.apply_mcp_boot_update(finished).await;
+        }
+        assert!(engine.mcp_connection_errors.is_empty());
+        assert!(!engine.mcp_boot_in_flight);
+        assert_eq!(engine.session.messages.len(), prior_messages);
+        assert_eq!(
+            engine.session.pending_prefix_change_reason.as_deref(),
+            Some("mcp-session-boot")
+        );
+    }
+}
+
+#[tokio::test]
 async fn mcp_boot_updates_preserve_authority_errors_and_replace_ordinary_errors() {
     let tmp = tempdir().expect("tempdir");
     let engine_config = EngineConfig {
@@ -32698,6 +33252,19 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
         ..Default::default()
     };
     let (mut engine, _handle) = Engine::new(engine_config, &Config::default());
+    let policy = crate::mcp::McpToolPolicy::new(|_, _| Vec::new())
+        .with_provider_tool_denial(|name, _| name == "host-only");
+    let config = serde_json::from_value(serde_json::json!({"servers": {
+        "auth-broken": {"command": "fixture"},
+        "host-only": {"command": "fixture"}
+    }}))
+    .unwrap();
+    let pool = McpPool::new(config).with_tool_policy(policy.clone());
+    let revision = pool.connection_revision();
+    let pool = Arc::new(AsyncMutex::new(pool));
+    engine.mcp_tool_policy = Some(policy);
+    engine.mcp_boot_pool = Some((Arc::downgrade(&pool), revision));
+    engine.mcp_pool = Some(pool);
     engine.mcp_event_generation = 5;
     engine.mcp_boot_generation = Some(5);
     engine.mcp_boot_in_flight = true;
@@ -32705,10 +33272,10 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
     tx.send(McpBootUpdate::Finished {
         generation: 5,
         authority_errors: Arc::new(HashMap::new()),
-        connection_errors: HashMap::from([(
-            "auth-broken".to_string(),
-            "401 unauthorized".to_string(),
-        )]),
+        connection_errors: HashMap::from([
+            ("auth-broken".to_string(), "401 unauthorized".to_string()),
+            ("host-only".to_string(), "hidden failure".to_string()),
+        ]),
     })
     .expect("queue the boot finish");
     engine.mcp_boot_rx = Some(rx);
@@ -32731,7 +33298,67 @@ async fn forkguard_drained_mcp_boot_finish_also_briefs_the_model() {
         panic!("briefing opens with a text block");
     };
     assert!(text.contains("auth-broken: 401 unauthorized"));
+    assert!(!text.contains("host-only"));
     assert_eq!(engine.mcp_boot_briefing_generation, Some(5));
+}
+
+#[tokio::test]
+async fn forkguard_passive_mcp_catalog_does_not_boot_or_wait_for_the_pool() {
+    let workspace = tempdir().expect("workspace");
+    let config_path = workspace.path().join("mcp.json");
+    std::fs::write(
+        &config_path,
+        r#"{"servers":{"fixture":{"command":"fixture"}}}"#,
+    )
+    .unwrap();
+    let (mut engine, _handle) = Engine::new(
+        EngineConfig {
+            workspace: workspace.path().to_owned(),
+            mcp_config_path: config_path.clone(),
+            ..Default::default()
+        },
+        &Config::default(),
+    );
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    assert!(engine.mcp_pool.is_none());
+    let pool = Arc::new(AsyncMutex::new(
+        McpPool::from_config_path(&config_path).unwrap(),
+    ));
+    engine.mcp_pool = Some(pool.clone());
+    let busy = pool.lock().await;
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    drop(busy);
+    engine.control_plane_restricted = true;
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    engine.control_plane_restricted = false;
+    engine.mcp_boot_in_flight = true;
+    assert!(engine.passive_mcp_runtime_snapshot().is_none());
+    engine.mcp_boot_in_flight = false;
+    engine
+        .mcp_connection_errors
+        .insert("fixture".to_owned(), "connection timed out".to_owned());
+    let snapshot = engine.passive_mcp_runtime_snapshot().unwrap();
+    assert_eq!(
+        snapshot.servers[0].error.as_deref(),
+        Some("connection timed out")
+    );
+    assert!(
+        !engine
+            .passive_mcp_runtime_snapshot()
+            .unwrap()
+            .reload_required
+    );
+    std::fs::write(
+        &config_path,
+        r#"{"servers":{"fixture":{"command":"different fixture"}}}"#,
+    )
+    .unwrap();
+    assert!(
+        engine
+            .passive_mcp_runtime_snapshot()
+            .unwrap()
+            .reload_required
+    );
 }
 
 #[tokio::test]
@@ -36311,6 +36938,7 @@ async fn a_batchs_tool_search_sees_a_server_that_settled_after_the_batch_started
     let outcomes = engine
         .execute_planned_tools(
             plans,
+            &[],
             "turn-in-batch-fold",
             "",
             &mut catalog,
@@ -36781,6 +37409,7 @@ async fn mid_turn_refresh_honors_the_turn_policy() {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     let mut pool = McpPool::new(config);
@@ -40280,5 +40909,42 @@ fn forkguard_engine_tool_context_propagates_inference_unrelated() {
     assert!(
         unrelated_ctx.runtime_thread_inference_unrelated,
         "unrelated background engines must propagate runtime_thread_inference_unrelated to ToolContext"
+    );
+}
+
+#[tokio::test]
+async fn forkguard_host_policies_reach_the_engine_and_turn_tool_context() {
+    let workspace = tempdir().expect("workspace");
+    let mcp_config_path = workspace.path().join("mcp.json");
+    fs::write(
+        &mcp_config_path,
+        r#"{"servers":{"host_only":{"command":"fixture"},"ordinary":{"command":"fixture"}}}"#,
+    )
+    .expect("MCP config");
+    let config = EngineConfig {
+        workspace: workspace.path().to_path_buf(),
+        mcp_config_path,
+        host: EngineHostOptions {
+            mcp_tool_policy: Some(
+                crate::mcp::McpToolPolicy::new(|_, _| Vec::new())
+                    .with_provider_tool_denial(|name, _| name == "host_only"),
+            ),
+            search_configured_only: true,
+            ..EngineHostOptions::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (mut engine, _handle) = Engine::new(config, &Config::default());
+    let pool = engine.ensure_mcp_pool().await.expect("initialize MCP pool");
+    let pool = pool.lock().await;
+    let enabled = pool.enabled_server_names();
+    assert!(enabled.iter().any(|name| name == "host_only"));
+    assert!(enabled.iter().any(|name| name == "ordinary"));
+    assert!(pool.host_denies_model_access("host_only"));
+    assert!(!pool.host_denies_model_access("ordinary"));
+    assert!(
+        engine
+            .build_tool_context(AppMode::Agent, false)
+            .search_configured_only
     );
 }

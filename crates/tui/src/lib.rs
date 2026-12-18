@@ -3579,6 +3579,7 @@ fn mcp_template_json() -> Result<String> {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         },
     );
     serde_json::to_string_pretty(&cfg)
@@ -9878,6 +9879,7 @@ async fn run_mcp_command(
                 }),
                 oauth_resource,
                 reviewed_plugin: None,
+                host_denies_provider_access: false,
             };
             let can_suggest_oauth = added_server.url.is_some()
                 && added_server.bearer_token_env_var.is_none()
@@ -10037,6 +10039,7 @@ async fn run_mcp_command(
                     oauth: None,
                     oauth_resource: None,
                     reviewed_plugin: None,
+                    host_denies_provider_access: false,
                 },
             );
             save_mcp_config(&config_path, &cfg)?;
@@ -18771,6 +18774,7 @@ mod doctor_mcp_tests {
             oauth: None,
             oauth_resource: None,
             reviewed_plugin: None,
+            host_denies_provider_access: false,
         }
     }
 

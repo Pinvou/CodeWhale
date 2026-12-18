@@ -184,6 +184,7 @@ fn assert_dispatch_output(case: DispatchCase, chars: usize, needs_recovery: bool
                     Duration::from_secs(15),
                     engine.execute_planned_tools(
                         plans,
+                        &[],
                         "recovery-turn",
                         "",
                         &mut catalog,

@@ -550,13 +550,16 @@ pub struct ChildRouteReceipt {
     pub requested_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_origin: Option<String>,
     pub canonical_role: String,
     pub provider_id: String,
     pub model_id: String,
     pub route_source: String,
     pub requested_reasoning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_reasoning: Option<String>,
     pub runtime_version: String,
     pub runtime_build_sha: String,
@@ -11464,7 +11467,23 @@ async fn spawn_subagent_from_input(
 
     Ok((result, spawn_metadata))
 }
-const CHILD_ROUTE_RECEIPT_MAX_BYTES: usize = 448;
+/// Byte ceiling for one serialized child-route receipt.
+///
+/// The record is a bounded admission receipt, but it must fit every
+/// identifier combination the spawn gates admit. Custom model ids are capped
+/// at `MAX_CUSTOM_MODEL_ID_BYTES` (128 bytes) by `normalize_custom_model_id`,
+/// while profile selectors stay on their original character contract:
+/// `validate_roster_selector` admits up to 128 Unicode characters
+/// (`MAX_ROSTER_SELECTOR_CHARS`), which serialize to at most 512 UTF-8 bytes
+/// (four-byte characters); JSON escaping can double a quote/backslash build
+/// but those are one byte each, so 512 bytes is the per-selector maximum.
+/// The receipt embeds two selectors (`requested_profile`,
+/// `resolved_profile_id`) at 512 bytes each, a 128-byte `model_id` whose
+/// escaping can reach 256 bytes, and ~400 bytes of fixed keys and small
+/// fields: 2 × 512 + 256 + 400 ≈ 1,680 bytes, inside 2048. A valid profile
+/// with a 53-character versioned model id serialized to 460 bytes under the
+/// former 448-byte ceiling.
+const CHILD_ROUTE_RECEIPT_MAX_BYTES: usize = 2048;
 
 fn assemble_spawn_prompt(request: &SpawnRequest, resident: Option<&ResidentContext>) -> String {
     let prompt = match resident {
@@ -15326,15 +15345,20 @@ fn validate_role_name(value: &str) -> Result<String, ToolError> {
     validate_roster_selector(value, "role")
 }
 
+/// Character ceiling for a roster selector (profile/role). The admitted
+/// identifier contract stays character-based so existing non-ASCII profile ids
+/// remain valid; 128 characters can serialize to at most 512 UTF-8 bytes, and
+/// `CHILD_ROUTE_RECEIPT_MAX_BYTES` budgets for that worst case.
+const MAX_ROSTER_SELECTOR_CHARS: usize = 128;
+
 fn validate_roster_selector(value: &str, field: &str) -> Result<String, ToolError> {
-    const MAX_SELECTOR_CHARS: usize = 128;
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(format!("{field} cannot be blank")));
     }
-    if trimmed.chars().count() > MAX_SELECTOR_CHARS {
+    if trimmed.chars().count() > MAX_ROSTER_SELECTOR_CHARS {
         return Err(ToolError::invalid_input(format!(
-            "{field} must be at most {MAX_SELECTOR_CHARS} characters"
+            "{field} must be at most {MAX_ROSTER_SELECTOR_CHARS} characters"
         )));
     }
     if trimmed.chars().any(char::is_control) {
@@ -15586,8 +15610,12 @@ fn resolve_spawn_model_selection(
     request: &SpawnRequest,
 ) -> Result<SpawnModelSelection, ToolError> {
     if let Some(model) = request.model.as_deref() {
-        let model =
-            normalize_requested_subagent_model(model, "model", runtime.client.api_provider())?;
+        let model = normalize_requested_subagent_model(
+            model,
+            "model",
+            runtime.client.api_provider(),
+            runtime.client.base_url(),
+        )?;
         return Ok(SpawnModelSelection {
             model_route: ModelRoute::Fixed(model),
             source: SpawnRouteSource::TaskModel,
@@ -15766,10 +15794,31 @@ pub(crate) fn normalize_requested_subagent_model(
     value: &str,
     field: &str,
     provider: crate::config::ApiProvider,
+    base_url: &str,
 ) -> Result<String, ToolError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError::invalid_input(format!("{field} cannot be blank")));
+    }
+    // A custom/non-official endpoint owns its model-id namespace, exactly as
+    // `/model` and the app-server resolver treat it: this gate must not reject
+    // an id the route it dispatches to cannot prove foreign. Official
+    // endpoints keep the provider-owned gate below, and the closed
+    // Chat-Completions rosters stay closed — see
+    // `config::endpoint_owns_model_ids`. `base_url` must be the URL the child
+    // is actually dispatched to (`runtime.client.base_url()`), never a
+    // configured URL the request never reaches.
+    if crate::config::endpoint_owns_model_ids(provider, base_url) {
+        return crate::config::normalize_custom_model_id(trimmed).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters, so naming the official catalog here would point the
+            // operator at a list this endpoint does not serve.
+            ToolError::invalid_input(format!(
+                "Invalid {field} '{trimmed}' for provider {}: the id must not be blank, longer than {} bytes, or contain control characters",
+                provider_name_for_error(provider),
+                crate::config::MAX_CUSTOM_MODEL_ID_BYTES
+            ))
+        });
     }
     // #3018: Use provider-aware validation so non-DeepSeek providers can
     // accept their own model IDs instead of failing with "Expected a
@@ -15838,6 +15887,7 @@ pub(crate) fn configured_model_for_role_or_type(
                 model,
                 &format!("subagents.{key}.model"),
                 runtime.client.api_provider(),
+                runtime.client.base_url(),
             )
             .map(Some);
         }
@@ -15954,12 +16004,33 @@ fn operator_model_for_subagent(runtime: &SubAgentRuntime) -> String {
 /// Reject or remap a resolved sub-agent model so it matches the runtime
 /// provider before spawn. Explicit fixed pins fail fast; inherit/faster/auto
 /// fall back to the operator route instead of cross-wiring namespaces.
+///
+/// A custom/non-official endpoint owns its model-id namespace, exactly as the
+/// admission gates upstream (`normalize_requested_subagent_model`,
+/// `runtime_api`, fleet preflight) now treat it: this final pre-spawn check
+/// must not reject — or silently remap — an id the route it dispatches to
+/// cannot prove foreign. `runtime.client.base_url()` is the URL the child
+/// actually dispatches to. Official endpoints keep the provider-owned gate
+/// below, and the closed Chat-Completions rosters stay closed — see
+/// `config::endpoint_owns_model_ids`.
 pub(crate) fn ensure_subagent_model_for_provider(
     runtime: &SubAgentRuntime,
     model_route: &ModelRoute,
     model: String,
 ) -> Result<String, ToolError> {
     let provider = runtime.client.api_provider();
+    if crate::config::endpoint_owns_model_ids(provider, runtime.client.base_url()) {
+        return crate::config::normalize_custom_model_id(&model).ok_or_else(|| {
+            // On a custom endpoint the only rejections are blank and control
+            // characters, so naming the official catalog here would point the
+            // operator at a list this endpoint does not serve.
+            ToolError::invalid_input(format!(
+                "Model '{model}' is not a valid id for provider {}: the id must not be blank, longer than {} bytes, or contain control characters",
+                provider_name_for_error(provider),
+                crate::config::MAX_CUSTOM_MODEL_ID_BYTES
+            ))
+        });
+    }
     if crate::config::validate_route(provider, &model).is_ok() {
         return Ok(model);
     }
