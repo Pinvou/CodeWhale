@@ -389,9 +389,22 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// conversion, and are not case-folded. A non-Unicode component under a
 /// volume-GUID verbatim path is rejected fail-closed (the Windows canonical
 /// spelling without non-Unicode components is representable). A spelling
-/// padded with leading blanks in front of a Windows drive or UNC shape is
-/// rejected fail-closed: Win32 normalization may skip the blanks, so the
-/// spelling is ambiguous rather than a literal relative name.
+/// padded with leading blanks in front of a Windows drive, UNC, or
+/// current-drive-rooted (`\\x`) shape is rejected fail-closed: some sources
+/// report Win32 normalization skips the blanks before path classification
+/// (unverified from a POSIX host — Wine and ReactOS classify the raw
+/// spelling, blanks included), so the padded spelling is treated as
+/// ambiguous rather than a literal relative name. That rejection is
+/// deliberate fail-closed hardening, not a verified bypass.
+///
+/// On Windows, a drive-rooted rule also does not see alternate-volume
+/// spellings of the same files: an admin-share or mapped-drive alias
+/// (`\\\\localhost\\c$\\Users\\u\\...`, `\\\\?\\UNC\\localhost\\c$\\...`,
+/// or a `subst`/mapped drive letter for `C:`) parses to a different root
+/// (`unc:localhost/c$`, `z:`), so containment never matches while the OS
+/// opens the same file. Keep rule roots and candidate roots on the same
+/// volume — canonicalizing both sides yields the on-disk spelling — and
+/// treat alias roots as their own family when authoring deny roots.
 ///
 /// Parsing is the cost of every comparison here, so a caller that holds fixed
 /// roots and many candidates (a deny list, an ingest gate) should parse the
@@ -564,6 +577,12 @@ fn component_matches(component: &OsStr, expected: &str, case_insensitive: bool) 
         .is_some_and(|text| text == folded_string(expected, case_insensitive))
 }
 
+/// The non-Unicode arm compares `expected` bytes verbatim on purpose: the
+/// inventory's only prefix/suffix entries (`".env."`, `".env"`) are pure
+/// ASCII fold-identities, so folding cannot change them. Fold `expected`
+/// here too if a mixed-case prefix or suffix is ever added, or the
+/// non-Unicode channel would silently become case-sensitive while the
+/// UTF-8 channel folds.
 fn component_starts_with(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
     match component.to_str() {
         Some(text) if case_insensitive => text.starts_with(&folded_string(expected, true)),
@@ -574,6 +593,7 @@ fn component_starts_with(component: &OsStr, expected: &str, case_insensitive: bo
     }
 }
 
+/// See [`component_starts_with`] for the verbatim non-Unicode arm note.
 fn component_ends_with(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
     match component.to_str() {
         Some(text) if case_insensitive => text.ends_with(&folded_string(expected, true)),
@@ -586,6 +606,14 @@ fn component_ends_with(component: &OsStr, expected: &str, case_insensitive: bool
 /// on the system volume that the same path under `/System/Volumes/Data`
 /// resolves to. Nested entries keep their full component prefix so they can
 /// be matched after the `/System/Volumes/Data` prefix.
+///
+/// Verified entry-by-entry against the shipping macOS 26.4 table (`/pkg` is
+/// 26.4's addition, the first table change since Catalina). Re-verify on each
+/// new macOS release: a root missing from this snapshot fails open for
+/// `/System/Volumes/Data/<root>/...` spellings of that root, and a Linux CI
+/// run cannot catch the drift on its own (the iteration test derives both
+/// sides from this table; the length pin in the fold test makes table growth
+/// at least deliberate).
 const FIRMLINK_ROOTS: &[&[&str]] = &[
     &["AppleInternal"],
     &["Applications"],
@@ -883,22 +911,23 @@ fn parse_non_unicode_windows_path(
         let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
         let backslash = b'\\' as u16;
         // Same ambiguity as the UTF-8 arm: leading blanks before a Windows
-        // drive/UNC shape are Win32-normalized away on one side of the
-        // comparison only. Fail closed instead of comparing a relative
-        // component list the OS may resolve as an absolute Windows path.
+        // drive, UNC, or rooted shape are reported to be Win32-normalized
+        // away on one side of the comparison only (unverified from a POSIX
+        // host). Fail closed instead of comparing a relative component list
+        // the OS may resolve as an absolute Windows path.
         let trimmed_offset = wide
             .iter()
             .position(|unit| *unit != u16::from(b' ') && *unit != u16::from(b'\t'))
             .unwrap_or(wide.len());
         let trimmed = &wide[trimmed_offset..];
         // `u16` has no ASCII classification methods; use the same range
-        // pattern as the verbatim check below.
+        // pattern as the verbatim check below. A single leading backslash
+        // covers both UNC (`\\...`) and current-drive-rooted (`\...`) shape.
         let has_drive_shape = trimmed.len() >= 2
             && matches!(trimmed[0], 0x41..=0x5A | 0x61..=0x7A)
             && trimmed[1] == u16::from(b':');
-        let has_unc_shape =
-            trimmed.len() >= 2 && trimmed[0] == backslash && trimmed[1] == backslash;
-        if trimmed_offset > 0 && (has_drive_shape || has_unc_shape) {
+        let has_backslash_shape = trimmed.first() == Some(&backslash);
+        if trimmed_offset > 0 && (has_drive_shape || has_backslash_shape) {
             return None;
         }
         let verbatim = wide.len() >= 4
@@ -996,19 +1025,22 @@ fn bytes_have_windows_shape(bytes: &[u8]) -> bool {
 }
 
 /// True when `raw` begins with ASCII whitespace that pads a Windows-shaped
-/// drive or UNC spelling.
+/// drive, UNC, or current-drive-rooted spelling.
 ///
-/// Win32 path normalization is reported to skip leading blanks before its
-/// drive/UNC classification, so `" C:\keys\id_rsa"` may open `C:\keys\id_rsa`
+/// Some sources report Win32 path normalization skips leading blanks before
+/// its path classification, so `" C:\keys\id_rsa"` may open `C:\keys\id_rsa`
 /// on Windows while this module's byte scan routes it to the native relative
 /// branch — exactly the safe-looking non-match the fail-closed posture
-/// forbids. A leading-blank spelling whose trimmed form has drive or UNC
-/// shape is therefore ambiguous, not representable; an ordinary native
+/// forbids. The reported behavior could not be verified from a POSIX host
+/// (Wine and ReactOS classify the raw spelling, blanks included), so the
+/// rejection is deliberate fail-closed hardening rather than a confirmed
+/// bypass: a leading-blank spelling whose trimmed form has drive, UNC, or
+/// rooted (`\x`) shape is ambiguous, not representable. An ordinary native
 /// relative name (`" notes.md"`, no Windows shape after the blanks) is
 /// unaffected.
 fn leading_whitespace_windows_shape(raw: &str) -> bool {
     let trimmed = raw.trim_start_matches([' ', '\t']);
-    trimmed.len() != raw.len() && (has_windows_drive_prefix(trimmed) || trimmed.starts_with(r"\\"))
+    trimmed.len() != raw.len() && (has_windows_drive_prefix(trimmed) || trimmed.starts_with('\\'))
 }
 
 /// Byte-level twin of [`leading_whitespace_windows_shape`] for OsStr values
@@ -1022,7 +1054,7 @@ fn os_str_leading_whitespace_windows_shape(value: &OsStr) -> bool {
     else {
         return false;
     };
-    offset > 0 && bytes_have_windows_shape(&bytes[offset..])
+    offset > 0 && (bytes_have_windows_shape(&bytes[offset..]) || bytes[offset] == b'\\')
 }
 
 fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMatching> {
@@ -1428,17 +1460,21 @@ mod tests {
 
     #[test]
     fn leading_whitespace_windows_spelling_fails_closed() {
-        // Win32 normalization is reported to skip leading blanks before its
-        // drive/UNC classification, so a blank-padded Windows spelling must
-        // not compare as an innocuous relative name while the OS opens the
-        // padded-into Windows path. The trimmed shape is ambiguous, not
-        // representable (review round 4).
+        // Win32 normalization is REPORTED to skip leading blanks before its
+        // path classification (unverified from a POSIX host; Wine and
+        // ReactOS classify the raw spelling), so a blank-padded Windows
+        // spelling must not compare as an innocuous relative name while the
+        // OS may open the padded-into Windows path. The trimmed shape is
+        // ambiguous, not representable — drive, UNC, and current-drive-rooted
+        // shapes alike (review round 4; rooted shape added in round 5).
         for padded in [
             r" C:\keys\id_rsa",
             "\tC:\\keys\\id_rsa",
             r" C:keys",
             r" \\server\share\x",
             r" \\?\C:\Users\u",
+            r" \keys\id_rsa",
+            " \\.ssh/id_rsa",
         ] {
             assert!(
                 parse_containment_path(Path::new(padded)).is_err(),
@@ -1456,7 +1492,135 @@ mod tests {
     }
 
     #[test]
+    fn share_less_unc_spelling_fails_closed() {
+        // `\\`, `\\server`, and `\\server\` name no share; the UNC validator
+        // requires a non-empty server and share, so all three are ambiguous
+        // spellings rather than relative names that start with backslashes.
+        for spelling in [r"\\", r"\\server", r"\\server\"] {
+            assert!(
+                parse_containment_path(Path::new(spelling)).is_err(),
+                "share-less UNC spelling must fail closed: {spelling:?}"
+            );
+        }
+    }
+
+    /// The wide-char twin of `leading_whitespace_windows_spelling_fails_closed`:
+    /// fork CI's Linux leg cannot execute it, but the Windows cross-check
+    /// compiles it and it runs on any Windows host.
+    #[cfg(windows)]
+    fn wide(text: &str) -> std::path::PathBuf {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        // A lone surrogate makes the OsStr deliberately not UTF-8-valid, so
+        // `parse_real_path` routes to the wide-char channel instead of the
+        // UTF-8 one.
+        let mut units: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+        units.push(0xD800);
+        std::ffi::OsString::from_wide(&units).into()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn wide_char_blank_padded_windows_spelling_fails_closed() {
+        for padded in [
+            wide(r" C:\keys\id_rsa"),
+            wide("\tC:\\keys\\id_rsa"),
+            wide(r" C:keys"),
+            wide(r" \\server\share\x"),
+            wide(r" \\?\C:\Users\u"),
+            wide(r" \keys\id_rsa"),
+        ] {
+            assert!(
+                parse_containment_path(&padded).is_err(),
+                "blank-padded wide Windows spelling must fail closed"
+            );
+        }
+        assert!(parse_containment_path(&wide(" notes.md")).is_ok());
+    }
+
+    /// The wide-char twin of the verbatim forward-slash rejection: `/` inside
+    /// a `\\?\` spelling must fail closed instead of splitting differently
+    /// between the `Path::components()` and verbatim parsers.
+    #[test]
+    #[cfg(windows)]
+    fn wide_char_verbatim_forward_slash_fails_closed() {
+        assert!(parse_containment_path(&wide(r"\\?\C:\Users\u\x")).is_ok());
+        assert!(parse_containment_path(&wide(r"\\?\C:/Users/u")).is_err());
+    }
+
+    /// The containment parser is a deliberate fork of the rule channel's
+    /// `parse_path_for_matching_with_case` (see the module docs): that one
+    /// trims surrounding whitespace and folds every backslash, this module
+    /// keeps spellings verbatim and fails closed on ambiguity. On the
+    /// spelling subset that is unambiguous for both, root classification and
+    /// component structure must agree under both case flags — hardening one
+    /// parser should not silently strand the other. The deliberate
+    /// divergences (trimming, backslash folding, UNC handling, blank-padded
+    /// and `..` rejection) are out of scope; test inputs are ASCII-lowercase
+    /// so the fold tables cannot diverge on them either.
+    #[test]
+    fn containment_fork_agrees_with_rule_parser_on_shared_spellings() {
+        for (spelling, root, components) in [
+            ("/etc/shadow", Some("/"), &["etc", "shadow"][..]),
+            ("foo/bar", None, &["foo", "bar"][..]),
+            (
+                "c:\\users\\u\\.ssh\\id_rsa",
+                Some("c:"),
+                &["users", "u", ".ssh", "id_rsa"][..],
+            ),
+        ] {
+            for case_insensitive in [false, true] {
+                let rule = crate::parse_path_for_matching_with_case(spelling, case_insensitive)
+                    .unwrap_or_else(|| panic!("rule parser rejected {spelling:?}"));
+                let contained = parse_containment_path(Path::new(spelling)).unwrap_or_else(|err| {
+                    panic!("containment parser rejected {spelling:?}: {err}")
+                });
+                assert_eq!(
+                    rule.root.as_deref(),
+                    root,
+                    "rule-parser root class for {spelling:?} (case_insensitive={case_insensitive})"
+                );
+                assert_eq!(
+                    contained.inner.root.as_deref(),
+                    root,
+                    "containment root class for {spelling:?} (case_insensitive={case_insensitive})"
+                );
+                let contained_components: Vec<_> = contained
+                    .inner
+                    .components
+                    .iter()
+                    .map(|component| component.to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(
+                    rule.components, components,
+                    "rule-parser components for {spelling:?} (case_insensitive={case_insensitive})"
+                );
+                assert_eq!(
+                    contained_components, components,
+                    "containment components for {spelling:?} (case_insensitive={case_insensitive})"
+                );
+            }
+        }
+        // Shared rejection classes: both parsers refuse the empty spelling,
+        // traversing components, and drive-relative Windows spellings.
+        for rejected in ["", "../x", "a/../b", "C:foo"] {
+            assert!(
+                crate::parse_path_for_matching_with_case(rejected, true).is_none(),
+                "rule parser must reject {rejected:?}"
+            );
+            assert!(
+                parse_containment_path(Path::new(rejected)).is_err(),
+                "containment parser must reject {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn macos_firmlink_alias_folds_known_roots() {
+        // Pin the snapshot size so a macOS release adding a firmlink has to
+        // update this table deliberately: the generic loop below derives both
+        // sides from the table and cannot catch a missing entry by itself.
+        assert_eq!(FIRMLINK_ROOTS.len(), 19);
         for (alias, plain) in [
             (
                 "/System/Volumes/Data/private/etc/shadow",
@@ -1467,6 +1631,9 @@ mod tests {
                 "/System/Volumes/Data/Library/Keychains",
                 "/Library/Keychains",
             ),
+            // The macOS 26.4 addition, named so its removal is a named
+            // failure rather than silent coverage loss.
+            ("/System/Volumes/Data/pkg/etc", "/pkg/etc"),
         ] {
             let with_alias = parse_native_path(Path::new(alias), false, true).unwrap();
             let expected = parse_native_path(Path::new(plain), false, true).unwrap();
@@ -1670,6 +1837,18 @@ mod tests {
                 "case-sensitive comparison must retain {path:?}"
             );
         }
+        // U+0130 (İ) lowercases to `i` plus U+0307, so it compares DISTINCT
+        // from `i`/`I` even under the fold flag — stricter than NTFS, never
+        // looser.
+        assert_ne!(folded_string("\u{0130}", true), "i");
+        assert!(
+            !contains_with_case(
+                Path::new("C:/keys/id_rsa"),
+                Path::new("C:/keys/\u{0130}d_rsa"),
+                true,
+            )
+            .unwrap()
+        );
         assert!(
             contains_with_case(
                 Path::new("C:/Users/.ssh"),

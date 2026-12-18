@@ -1966,11 +1966,21 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     the read deny-list. When the active home is `/root` (Linux) or `/var/root` /
     `/private/var/root` (macOS), that home is not installed as a machine-wide
     rule so its workspace stays readable (its credential stores are still
-    covered by the home entries). Windows has no machine-wide defaults and
-    relies on its home directories.
-    Ordinary source, `Cargo.toml`, `~/.gitconfig`, `~/.cargo`, and `~/.npm` stay
-    readable so builds and tests still work. Set `false` to restore the
-    pre-0.9.12 full-disk-read behavior.
+    covered by the home entries — except under a hostile harness environment
+    that points `HOME` *inside* a machine rule, e.g. `HOME=/root/.ssh`, where
+    the home-derived faces land one level too deep; controlling the harness
+    environment exceeds this module's threat model and the face is disclosed
+    in the read-guard source). Windows has no machine-wide defaults and relies
+    on its home directories; those home rules are drive-rooted, so
+    alternate-volume spellings of the same files (`\\localhost\c$\…` admin
+    share, `\\?\UNC\…`, or a mapped/`subst` drive letter) parse to a different
+    root and are not matched — a disclosed lexical limit of the shared
+    containment parser.
+    Ordinary source, `Cargo.toml`, `~/.gitconfig`, and the package-manager
+    directories `~/.cargo` and `~/.npm` stay readable so builds and tests
+    still work; only the credential files inside them (`~/.cargo/credentials`,
+    `~/.cargo/credentials.toml`, and `~/.npmrc`) are denied. Set `false` to
+    restore the pre-0.9.12 full-disk-read behavior.
   - `sandbox_denied_read_paths` (list of paths): additional denied subpaths.
     `~` expands. These can never be exempted.
   - `sandbox_read_denylist_exempt` (list of paths): subtract a path from the
