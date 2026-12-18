@@ -531,9 +531,17 @@ fn line_leading_export_default(source: &str) -> Option<usize> {
 
 fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError {
     if cancel.is_cancelled() {
+        return WorkflowJsError::Cancelled;
+    }
+    // Rendering the exception runs user getters (`message`/`stack`), the same
+    // re-entrancy boundary as the queued-job path below: a cancel landing
+    // mid-render must win over the script-error classification, so re-check
+    // after extraction before classifying.
+    let rendered = err.to_string();
+    if cancel.is_cancelled() {
         WorkflowJsError::Cancelled
     } else {
-        WorkflowJsError::Script(err.to_string())
+        WorkflowJsError::Script(rendered)
     }
 }
 
@@ -541,6 +549,9 @@ fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError 
 /// so lone surrogates become U+FFFD instead of discarding the whole message.
 /// Object properties that are null/undefined are filtered out by
 /// `object_property_lossy_string`'s `Option<Value>` read before reaching this.
+/// Note that the `ToString` coercion itself can invoke user `toString`/
+/// `valueOf` getters — callers must hold the same cancellation boundary as
+/// property reads (re-check the cancel flag after extraction).
 fn value_to_lossy_string<'js>(value: Value<'js>) -> Option<String> {
     let coerced = value
         .get::<rquickjs::Coerced<rquickjs::String<'js>>>()

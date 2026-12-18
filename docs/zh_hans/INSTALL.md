@@ -50,7 +50,7 @@ command -v codewhale codew
 包含 Linux、macOS、Windows 的 x64/arm64 资源及 Android arm64 资源。
 资源存在不等于真机验收；下表的包管理器支持和静态构建说明仍属于 v0.9.12 源码候选版。
 
-已发布的 Codewhale 版本会为受支持的平台/架构组合提供配套的 `codewhale` 和 `codew` 预编译二进制。下表是 v0.9.12 候选版的预期矩阵；Android/Termux 为预览状态，等待真机 QA。Linux ARM64 自 v0.8.8 起可用。Linux RISC-V 预编译暂时暂停，因为发布流水线尚未构建 riscv64 目标；引擎已不再阻塞（锁定的 `rquickjs-sys` 0.15 提供 `riscv64gc-unknown-linux-gnu` 绑定），因此支持从源码构建，但当前没有针对该目标的 CI 作业。
+已发布的 Codewhale 版本会为受支持的平台/架构组合提供配套的 `codewhale` 和 `codew` 预编译二进制。下表是 v0.9.12 候选版的预期矩阵；Android/Termux 为预览状态，等待真机 QA。Linux ARM64 自 v0.8.8 起可用。Linux RISC-V 预编译已暂停，因为发布流水线尚未构建 riscv64 目标；引擎已不再阻塞（锁定的 `rquickjs-sys` 0.15 提供 `riscv64gc-unknown-linux-gnu` 绑定），因此支持从源码构建，但当前没有针对该目标的 CI 作业。
 
 | 平台 | 架构 | GitHub 发布资源 | npm install | `cargo install` |
 | ------------ | ------------ | ----------------------------------------------------- | :---------: | :-------------: |

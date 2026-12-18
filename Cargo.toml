@@ -146,7 +146,8 @@ codegen-units = 1
 # `char_iter_width` (so emoji presentation/ZWJ sequences are not
 # double-counted). Its upstream integration suite is restored with only the
 # two intentional override expectations in `ambiguous_line_break` adjusted;
-# `tests/emoji-test.txt` comes from the retained 0.2.2 test data. CI runs
+# `tests/emoji-test.txt` is upstream v0.2.3's own Emoji 18.0 fixture (the
+# crate tarball omits it; fetched from the unicode-rs v0.2.3 tag). CI runs
 # `cargo test -p unicode-width` alongside the workspace tests because this is
 # a path-patched dependency outside the workspace members.
 unicode-width = { path = "patches/unicode-width-0.2.3" }

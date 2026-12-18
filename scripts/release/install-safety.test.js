@@ -242,11 +242,25 @@ test("archive: glibc preflight reports the musl-static guidance for too-old host
   const mainAt = lines.findIndex((line) => line.startsWith('case "$BIN_DIR" in'));
   assert.ok(mainAt > 0, "release installer layout changed; update this harness");
   const preamble = lines.slice(0, mainAt).join("\n");
+  // Pin the detected host so the too-old branch is deterministic on any
+  // machine (macOS/Windows dev boxes, musl containers): fake `uname` reports
+  // Linux and fake `getconf` reports glibc 2.39, which loses to the
+  // fixture's GLIBC_99.9 requirement. The exported bypass vars are dropped
+  // here too (same cleanup as fixture() above) so a developer's environment
+  // cannot silence the fixture.
+  const fakeHostBin = path.join(root, "fake-host");
+  fs.mkdirSync(fakeHostBin);
+  executable(path.join(fakeHostBin, "uname"), '#!/bin/sh\necho Linux\n');
+  executable(path.join(fakeHostBin, "getconf"), '#!/bin/sh\necho "glibc 2.39"\n');
   function preflight(extraEnv, target) {
+    const env = { ...process.env, PATH: `${fakeHostBin}:${process.env.PATH}` };
+    for (const key of ["CODEWHALE_SKIP_GLIBC_CHECK", "DEEPSEEK_TUI_SKIP_GLIBC_CHECK", "DEEPSEEK_SKIP_GLIBC_CHECK"]) {
+      delete env[key];
+    }
     return spawnSync(
       "bash",
       ["-c", `${preamble}\npreflight_glibc '${target}'`],
-      { env: { ...process.env, ...extraEnv }, encoding: "utf8", timeout: 10000 },
+      { env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 10000 },
     );
   }
 

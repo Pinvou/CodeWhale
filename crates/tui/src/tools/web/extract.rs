@@ -1048,6 +1048,29 @@ b</a></code></pre>"#,
     }
 
     #[test]
+    fn svg_dual_title_uses_the_last_attribute_like_htmd() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let cases = [
+            (
+                r#"<svg><a xlink:title="first" title="second" href="/b">Go</a></svg>"#,
+                "[Go](https://example.com/b \"second\")",
+            ),
+            (
+                r#"<svg><a title="first" xlink:title="second" href="/b">Go</a></svg>"#,
+                "[Go](https://example.com/b \"second\")",
+            ),
+        ];
+        for (html, expected) in cases {
+            let markdown =
+                html_to_markdown_with_base_url(html, &base).expect("markdown conversion");
+            assert!(
+                markdown.contains(expected),
+                "html={html} markdown={markdown}"
+            );
+        }
+    }
+
+    #[test]
     fn non_http_and_missing_hrefs_match_the_built_in_handler() {
         let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
         let builtin = htmd::HtmlToMarkdown::new();

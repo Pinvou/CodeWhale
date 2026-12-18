@@ -2598,6 +2598,25 @@ async fn lone_surrogate_error_messages_are_decoded_lossily() {
 }
 
 #[tokio::test]
+async fn unrecoverable_payload_surfaces_the_job_error_fallback() {
+    // `{}` is a non-Error object with no usable `message`, so neither the
+    // name nor the payload path can recover anything: the operator must see
+    // the JobError fallback Display rather than an empty headline.
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        r#"queueMicrotask(() => { throw {}; }); await null;"#,
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("a queued job threw an exception"),
+        "unrecoverable payload must fall back to the JobError Display: {message}"
+    );
+}
+
+#[tokio::test]
 async fn cancellation_wins_over_a_pending_queued_job() {
     let driver = Arc::new(FakeDriver::new());
     // Both the run's closure and its queued job park on driver calls that

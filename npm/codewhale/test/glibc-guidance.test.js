@@ -36,4 +36,7 @@ test("website installer keeps its own static-musl guidance for older releases", 
   );
   assert.match(text, /static musl builds/);
   assert.match(text, /GNU libc builds/);
+  // The floor is templated here: `required="2.39"` rendered into
+  // "require glibc $required or newer".
+  assert.match(text, /required="2\.39"/);
 });

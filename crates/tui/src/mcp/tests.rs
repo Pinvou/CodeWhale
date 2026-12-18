@@ -7627,14 +7627,11 @@ async fn in_session_refresh_scopes_follow_a_scope_qualified_refresh_response() {
         Some(""),
     );
     let config = mock_oauth_server_config(mock.addr);
-    let runtime = oauth::McpOAuthRuntime::from_server_config(
-        "wikiserver",
-        &config,
-        Default::default(),
-    )
-    .await
-    .unwrap()
-    .expect("stored tokens build a runtime");
+    let runtime =
+        oauth::McpOAuthRuntime::from_server_config("wikiserver", &config, Default::default())
+            .await
+            .unwrap()
+            .expect("stored tokens build a runtime");
 
     // Refresh #1 runs with an empty grant (no scope parameter); the mock
     // answers with a scope-qualified response, which persist_if_needed must

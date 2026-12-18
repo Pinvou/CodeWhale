@@ -70,8 +70,7 @@ impl Endpoint {
             assert!(
                 matches!(
                     version,
-                    Some(rustls::ProtocolVersion::TLSv1_2)
-                        | Some(rustls::ProtocolVersion::TLSv1_3)
+                    Some(rustls::ProtocolVersion::TLSv1_2) | Some(rustls::ProtocolVersion::TLSv1_3)
                 ),
                 "expected TLS 1.2 or 1.3, got {version:?}"
             );

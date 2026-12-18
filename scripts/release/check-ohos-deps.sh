@@ -153,14 +153,19 @@ if command -v pwsh >/dev/null 2>&1; then
   : > "$ohos_pwsh_sdk/sysroot/.keep"
   : > "$ohos_pwsh_sdk/build/cmake/ohos.toolchain.cmake"
   ohos_pwsh_rc=0
-  (cd "$ohos_pwsh_parent" && OHOS_NATIVE_SDK="ps sdk with spaces" OHOS_PWSH_SCRIPT="$repo_root/scripts/ohos-env.ps1" pwsh -NoProfile -Command '
-. $env:OHOS_PWSH_SCRIPT
+  (cd "$ohos_pwsh_parent" && OHOS_NATIVE_SDK="ps sdk with spaces" \
+    OHOS_PWSH_EXPECT_SDK="$ohos_pwsh_sdk" \
+    OHOS_PWSH_SCRIPT="$repo_root/scripts/ohos-env.ps1" pwsh -NoProfile -Command '
+. "$env:OHOS_PWSH_SCRIPT"
 if ($env:CMAKE_GENERATOR -ne "Ninja") { exit 2 }
 $toolchain = $env:CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos
 if (-not $toolchain) { exit 3 }
-if (-not [System.IO.Path]::IsPathRooted($toolchain)) { exit 4 }
+# Exact canonical equality (implies rooted): a rooted-but-wrong absolute
+# path must fail, not pass. The dot-source is quoted so a spaced checkout
+# path stays one argument.
+if ($toolchain -ne (Join-Path $env:OHOS_PWSH_EXPECT_SDK "build/cmake/ohos.toolchain.cmake")) { exit 4 }
 if ((Split-Path -Leaf $toolchain) -ne "ohos.toolchain.cmake") { exit 5 }
-if (-not [System.IO.Path]::IsPathRooted($env:OHOS_NATIVE_SDK)) { exit 6 }
+if ($env:OHOS_NATIVE_SDK -ne $env:OHOS_PWSH_EXPECT_SDK) { exit 6 }
 $linker = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER
 if (-not $linker -or -not (Split-Path -Leaf $linker).StartsWith("ohos-clang")) { exit 7 }
 exit 0

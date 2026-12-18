@@ -61,7 +61,7 @@ jobs:
           # This is the only cross-target build lane; keep its artifacts out
           # of the host-target caches ci.yml seeds.
           prefix-key: ohos-aarch64-unknown-linux-ohos
-          save-if: ${{ github.ref == 'refs/heads/pinvou3-clean' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/pinvou3-clean' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
       - name: Install OpenHarmony native SDK
         id: ohos-sdk
         # Pin the action: it downloads a published OpenHarmony SDK and verifies

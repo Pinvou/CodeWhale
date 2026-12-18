@@ -174,6 +174,17 @@ assert.match(
 assert.match(nightlyArmStaticSmoke, /readelf -l "\$\{bin_path\}"/);
 assert.match(nightlyArmStaticSmoke, /grep -Fq 'INTERP'/);
 assert.match(nightlyArmStaticSmoke, /"\$\{bin_path\}" --version/);
+// Windows ARM64 legs must keep calling the shared clang-cl discovery script
+// (aws-lc-sys needs a clang-cl driver there); a refactor that drops the step
+// fails this pin instead of the next nightly/release run.
+const nightlyClangCl = namedStep(nightly, "Ensure clang-cl for Windows ARM64 assembly");
+assert.match(nightlyClangCl, /matrix\.target == 'aarch64-pc-windows-msvc'/);
+assert.match(nightlyClangCl, /shell: pwsh/);
+assert.match(nightlyClangCl, /run: \.\/\.github\/scripts\/ensure-clang-cl\.ps1/);
+const artifactsClangCl = namedStep(artifacts, "Ensure clang-cl for Windows ARM64 assembly");
+assert.match(artifactsClangCl, /matrix\.target == 'aarch64-pc-windows-msvc'/);
+assert.match(artifactsClangCl, /shell: pwsh/);
+assert.match(artifactsClangCl, /run: \.\/\.github\/scripts\/ensure-clang-cl\.ps1/);
 assert.doesNotMatch(nightly, /codewhale-tui/);
 assert.doesNotMatch(nightly, /target\/[^\n]*\/codew(?:\.exe)?/);
 assert.match(nightly, /cp "\$\{bin_path\}" "\$\{dir\}\/\$\{artifact\}"/);

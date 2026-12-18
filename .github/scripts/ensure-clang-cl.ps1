@@ -45,7 +45,9 @@ foreach ($root in $programFiles) {
 if (${env:ProgramFiles(x86)}) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere) {
-        $installPaths = & $vswhere -all -products * -requires VC.Llvm.Clang -property installationPath 2>$null
+        # vswhere -requires matches full catalog component IDs exactly; the
+        # short form "VC.Llvm.Clang" matches nothing.
+        $installPaths = & $vswhere -all -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath 2>$null
         foreach ($installPath in $installPaths) {
             if (-not $installPath) { continue }
             foreach ($arch in @("ARM64", "x64")) {
@@ -61,7 +63,9 @@ foreach ($candidate in ($candidates | Where-Object { $_ -and (Test-Path -Literal
     $target = Get-ClangClTarget $candidate
     if ($target) {
         $inspected += "$candidate [$target]"
-        if ($target -match '(?i)aarch64|arm64') {
+        # Anchor the triple so an ARM64EC-default driver ("arm64ec-pc-
+        # windows-msvc") is rejected: it cannot build classic ARM64 asm.
+        if ($target -match '(?i)^(aarch64|arm64)-') {
             $selected = $candidate
             break
         }

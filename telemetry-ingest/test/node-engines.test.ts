@@ -72,6 +72,7 @@ describe("declared Node engines", () => {
       ).toBe(true);
     }
     expect(accepts(declared as string, [22, 18, 9], "declared")).toBe(false);
+    expect(accepts(declared as string, [21, 9, 9], "declared")).toBe(false);
     expect(accepts(declared as string, [22, 19, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [23, 0, 0], "declared")).toBe(false);
     expect(accepts(declared as string, [24, 0, 0], "declared")).toBe(true);
@@ -80,5 +81,28 @@ describe("declared Node engines", () => {
     expect(accepts(declared as string, [26, 0, 0], "declared")).toBe(true);
     expect(() => parseClause("~22.19.0", "test")).toThrow(/unsupported engines clause/);
     expect(() => parseClause("22.x", "test")).toThrow(/unsupported engines clause/);
+  });
+
+  it("keeps its parser grammar in lockstep with the web copy", () => {
+    // The engines parsers are independent copies (separate deployable
+    // packages, so no shared module); pin the grammar literals in both
+    // sources so one copy cannot silently drift from the other — the same
+    // drift-guard pattern as npm/codewhale's glibc-guidance test.
+    const webSource = readFileSync(
+      new URL("../../web/lib/node-engines.test.ts", import.meta.url),
+      "utf8",
+    );
+    const telemetrySource = readFileSync(
+      new URL("node-engines.test.ts", import.meta.url),
+      "utf8",
+    );
+    const grammarLiterals = [
+      "/^\\^(\\d+)\\.(\\d+)\\.(\\d+)$/",
+      "/^>=(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?$/",
+    ];
+    for (const literal of grammarLiterals) {
+      expect(webSource).toContain(literal);
+      expect(telemetrySource).toContain(literal);
+    }
   });
 });
