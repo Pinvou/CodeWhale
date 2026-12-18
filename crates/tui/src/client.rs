@@ -2282,9 +2282,12 @@ impl DeepSeekClient {
                 })
             }
         };
-        let http_client = build_client(false, None)?;
+        // Route-level admission (host-installed ModelHttpPolicy) must guard
+        // redirects on the base clients too, not only the per-call guarded
+        // twins: otherwise a 307/308 after revocation can resend the body.
+        let http_client = build_client(false, model_request_admission.as_ref())?;
         // Keep an HTTP/1.1 twin for stream-header fallback when H2 stalls.
-        let http1_client = build_client(true, None)?;
+        let http1_client = build_client(true, model_request_admission.as_ref())?;
         let guarded_http_clients: GuardedHttpClients = Arc::new(move |admission| {
             Ok((
                 build_client(false, Some(admission))?,
@@ -3763,6 +3766,9 @@ impl DeepSeekClient {
     /// model, capabilities, or pricing, per the #3385 contract.
     pub async fn fetch_catalog_delta(&self) -> Result<ProviderCatalogDelta, CatalogRefreshError> {
         let url = api_url(&self.base_url, "models");
+        if self.check_model_request_admission().is_err() {
+            return Err(CatalogRefreshError::Network);
+        }
         // A catalog refresh is non-fatal and must produce a *typed* outcome, so
         // it issues a single request and maps the raw status. This intentionally
         // does NOT route through `send_with_retry` like `list_models` does: that
@@ -3770,12 +3776,19 @@ impl DeepSeekClient {
         // non-retryable auth failures, neither of which suits a typed refresh.
         // Auth headers are baked into `http_client` (the key is used but never
         // persisted into the delta or cache).
-        let response = self
+        let request = self
             .http_client
             .get(&url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
+            .send();
+        let response = self
+            .await_guarded_model_request(request)
             .await
+            .map_err(|_| CatalogRefreshError::Network)?
+            .map_err(|_| CatalogRefreshError::Network)?;
+        // Closure-only revocation can flip without cancelling the token; reject
+        // a response that arrived after the host withdrew admission.
+        self.check_model_request_admission()
             .map_err(|_| CatalogRefreshError::Network)?;
 
         let status = response.status();
@@ -3801,11 +3814,17 @@ impl DeepSeekClient {
         }
         let mut response = response;
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| CatalogRefreshError::Network)?
-        {
+        loop {
+            self.check_model_request_admission()
+                .map_err(|_| CatalogRefreshError::Network)?;
+            let chunk = self
+                .await_guarded_model_request(response.chunk())
+                .await
+                .map_err(|_| CatalogRefreshError::Network)?
+                .map_err(|_| CatalogRefreshError::Network)?;
+            let Some(chunk) = chunk else { break };
+            self.check_model_request_admission()
+                .map_err(|_| CatalogRefreshError::Network)?;
             if body.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
                 return Err(CatalogRefreshError::InvalidResponse);
             }
@@ -4160,22 +4179,14 @@ impl DeepSeekClient {
             return;
         }
         let health_url = api_url(&self.base_url, "models");
-        if self.check_model_request_admission().is_err() {
-            return;
-        }
         let probe = self
             .http_client
             .get(health_url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
             .send();
-        let probe = if let Some(admission) = &self.model_request_admission {
-            tokio::select! {
-                biased;
-                () = admission.revoked() => return,
-                response = probe => response,
-            }
-        } else {
-            probe.await
+        let probe = match self.await_guarded_model_request(probe).await {
+            Ok(probe) => probe,
+            Err(_) => return,
         };
         match probe {
             Ok(resp) if resp.status().is_success() => {
@@ -4275,6 +4286,29 @@ impl DeepSeekClient {
             return Err(Self::model_request_revoked());
         }
         Ok(())
+    }
+
+    /// Check route admission immediately before a single model HTTP attempt and
+    /// abort the attempt if the revocation token fires while it is in flight.
+    /// Closure-only revocation does not cancel the token, so callers still
+    /// re-check admission after the attempt resolves.
+    async fn await_guarded_model_request<F, T>(
+        &self,
+        request: F,
+    ) -> std::result::Result<T, LlmError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        self.check_model_request_admission()?;
+        if let Some(admission) = &self.model_request_admission {
+            tokio::select! {
+                biased;
+                () = admission.revoked() => Err(Self::model_request_revoked()),
+                result = request => Ok(result),
+            }
+        } else {
+            Ok(request.await)
+        }
     }
 
     async fn remember_retry_minimum(&self, error: &LlmError) -> std::result::Result<(), LlmError> {
@@ -4941,6 +4975,9 @@ impl DeepSeekClient {
                 let call = self.for_operation(operation_id);
                 let _permit = call.acquire_provider_request_permit().await;
                 let response = call.send_json_with_retry(url, body).await?;
+                // Post-response admission recheck (see perform_message).
+                self.check_model_request_admission()
+                    .map_err(anyhow::Error::new)?;
                 response
                     .json()
                     .await
@@ -5258,11 +5295,16 @@ impl DeepSeekClient {
         if let Some(warning) = Self::blocking_tool_projection_warning(&prepared) {
             logging::warn(warning);
         }
-        match prepared.dialect {
+        let response = match prepared.dialect {
             WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
             WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
             WireDialect::ChatCompletions => self.create_message_chat(&prepared, cacheable).await,
-        }
+        }?;
+        // Post-response admission recheck, mirroring the stream and
+        // direct-read guards: a response that landed after a closure-only
+        // revocation is refused instead of consumed.
+        self.check_model_request_admission()?;
+        Ok(response)
     }
 
     async fn perform_message_stream(
@@ -5321,6 +5363,12 @@ impl DeepSeekClient {
             return Ok(Box::pin(async_stream::stream! {
                 let _binding = binding;
                 loop {
+                    // Closure-only admission can flip without cancelling the
+                    // token; re-check per event as well as awaiting the token.
+                    if !admission.check() {
+                        yield Err(Self::model_request_revoked().into());
+                        break;
+                    }
                     tokio::select! {
                         biased;
                         () = admission.revoked() => {
@@ -5328,7 +5376,13 @@ impl DeepSeekClient {
                             break;
                         }
                         event = stream.next() => match event {
-                            Some(event) => yield event,
+                            Some(event) => {
+                                if !admission.check() {
+                                    yield Err(Self::model_request_revoked().into());
+                                    break;
+                                }
+                                yield event;
+                            }
                             None => break,
                         },
                     }
@@ -5375,16 +5429,24 @@ impl LlmClient for DeepSeekClient {
         }
         let health_url = api_url(&self.base_url, "models");
         self.wait_for_rate_limit().await;
-        let response = self
+        // Admission can be withdrawn while the rate-limit wait sleeps; check
+        // after throttling and before the HTTP attempt, as the trait requires.
+        let request = self
             .http_client
             .get(health_url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
-            .await;
+            .send();
+        let response = self.await_guarded_model_request(request).await?;
+        // Closure-only revocation can flip while the request is in flight;
+        // reject the result before reporting success or updating health.
+        self.check_model_request_admission()?;
         match response {
             Ok(resp) if resp.status().is_success() => {
                 // Consume the response body so the connection can be returned to the pool.
                 let _ = resp.text().await;
+                // Re-check after the body read so a revocation during the body
+                // cannot be reported as a healthy connection.
+                self.check_model_request_admission()?;
                 self.mark_request_success().await;
                 Ok(true)
             }
