@@ -9459,9 +9459,12 @@ fn real_upper_edge(obj: &Map<String, Value>) -> Option<(f64, bool)> {
 /// The exact decimal (mantissa, exponent-of-ten) spelled by `x`'s shortest
 /// round-trip representation — the authored intent an external tool parses
 /// back out of the literal. A shortest round-trip spelling carries at most
-/// 17 significant digits, so stripping the integer part's trailing zeros
-/// (pure magnitude, folded into the exponent) keeps every finite `f64`
-/// representable — `1e300` parses as (1, 300), never an overflow.
+/// 17 significant digits. The integer part's trailing zeros are stripped
+/// (folded into the exponent) ONLY when the spelling has no fractional
+/// part — there they are pure magnitude and `1e300` parses as (1, 300)
+/// without overflowing; beside a fraction they are interior significant
+/// digits of the assembled value (stripping them would read `10.5` as 15),
+/// and a fractional spelling never exceeds 17 significant digits anyway.
 fn shortest_decimal_parts(x: f64) -> Option<(i128, i32)> {
     if !x.is_finite() {
         return None;
@@ -9477,9 +9480,11 @@ fn shortest_decimal_parts(x: f64) -> Option<(i128, i32)> {
     };
     let mut int_part = int_raw;
     let mut stripped_exp: i32 = 0;
-    while int_part.len() > 1 && int_part.ends_with('0') {
-        int_part = &int_part[..int_part.len() - 1];
-        stripped_exp += 1;
+    if frac_part.is_empty() {
+        while int_part.len() > 1 && int_part.ends_with('0') {
+            int_part = &int_part[..int_part.len() - 1];
+            stripped_exp += 1;
+        }
     }
     if int_part.is_empty() && frac_part.is_empty() {
         return None;
@@ -50209,6 +50214,92 @@ mod strict_fixwave_bound_lanes {
         let mut tools = vec![bound_lane_tool(satisfiable_control)];
         let all_strict = prepare_tools_for_strict_mode(&mut tools);
         assert!(all_strict, "the exact satisfiable singleton stays strict");
+        assert_eq!(tools[0].strict, Some(true));
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (integer-part zero stripping beside a fraction, round 7): the
+    // round-6 overflow guard stripped the integer part's trailing zeros
+    // UNCONDITIONALLY, so a fractional spelling like `10.5` parsed as
+    // (15, 0) — 15, not (105, -1) — and the unsatisfiable singleton
+    // [10.5] x 2.5 (105 % 25 == 5 on the common scale) came back
+    // Some(true). The strip now applies only when the spelling carries no
+    // fractional part; there the zeros are pure magnitude (1e300 -> (1,
+    // 300)), while a fractional spelling never exceeds 17 significant
+    // digits and needs no strip at all.
+    // ------------------------------------------------------------------
+    #[test]
+    fn fractional_spellings_with_trailing_integer_zeros_keep_their_value() {
+        assert_eq!(
+            shortest_decimal_parts(10.5),
+            Some((105, -1)),
+            "10.5 is 105*10^-1, not 15"
+        );
+        assert_eq!(
+            shortest_decimal_parts(20.25),
+            Some((2025, -2)),
+            "20.25 is 2025*10^-2, not 22.5"
+        );
+        assert_eq!(
+            shortest_decimal_parts(-10.5),
+            Some((-105, -1)),
+            "the negative twin keeps its digits too"
+        );
+        assert_eq!(
+            shortest_decimal_parts(100.5),
+            Some((1005, -1)),
+            "two stripped zeros were two lost digits before the fix"
+        );
+        // Pure-integer spellings keep the magnitude-only strip.
+        assert_eq!(shortest_decimal_parts(1e17), Some((1, 17)));
+        assert_eq!(shortest_decimal_parts(1e300), Some((1, 300)));
+    }
+
+    #[test]
+    fn int_trailing_zero_fraction_singleton_refuses_beside_its_control() {
+        assert_eq!(
+            bounded_window_admits_multiple(10.5, false, 10.5, false, 2.5),
+            Some(false),
+            "105 % 25 == 5 on the common scale; no multiple of 2.5 is 10.5"
+        );
+        let off_scale = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 10.5,
+                "maximum": 10.5,
+                "multipleOf": 2.5
+            }},
+            "required": ["n"]
+        });
+        let mut tools = vec![bound_lane_tool(off_scale)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "the mis-parsed singleton must fail the tool closed"
+        );
+        assert_eq!(tools[0].strict, Some(false));
+
+        // Satisfiable control: 10.5 = 21 * 0.5 decimal-exactly, same
+        // spelling, opposite verdict.
+        let satisfiable_control = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 10.5,
+                "maximum": 10.5,
+                "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        });
+        assert_eq!(
+            bounded_window_admits_multiple(10.5, false, 10.5, false, 0.5),
+            Some(true),
+            "10.5 = 21 * 0.5 on the common scale stays a witness"
+        );
+        let mut tools = vec![bound_lane_tool(satisfiable_control)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(all_strict, "the satisfiable control stays strict");
         assert_eq!(tools[0].strict, Some(true));
     }
 
