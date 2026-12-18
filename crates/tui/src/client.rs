@@ -4975,6 +4975,9 @@ impl DeepSeekClient {
                 let call = self.for_operation(operation_id);
                 let _permit = call.acquire_provider_request_permit().await;
                 let response = call.send_json_with_retry(url, body).await?;
+                // Post-response admission recheck (see perform_message).
+                self.check_model_request_admission()
+                    .map_err(anyhow::Error::new)?;
                 response
                     .json()
                     .await
@@ -5292,11 +5295,16 @@ impl DeepSeekClient {
         if let Some(warning) = Self::blocking_tool_projection_warning(&prepared) {
             logging::warn(warning);
         }
-        match prepared.dialect {
+        let response = match prepared.dialect {
             WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
             WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
             WireDialect::ChatCompletions => self.create_message_chat(&prepared, cacheable).await,
-        }
+        }?;
+        // Post-response admission recheck, mirroring the stream and
+        // direct-read guards: a response that landed after a closure-only
+        // revocation is refused instead of consumed.
+        self.check_model_request_admission()?;
+        Ok(response)
     }
 
     async fn perform_message_stream(
