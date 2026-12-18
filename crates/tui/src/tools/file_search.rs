@@ -137,7 +137,7 @@ async fn search_files_async(
     timeout: Duration,
     follow_symlinks: bool,
     host_path_policy: Option<HostPathPolicy>,
-    protected_transcripts: Option<crate::tools::subagent::ProtectedTranscripts>,
+    protected_transcripts: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 ) -> Result<Vec<FileSearchMatch>, ToolError> {
     run_blocking_file_search(timeout, cancel_token, move |walk_cancel| {
         search_files(
@@ -282,7 +282,7 @@ fn search_files(
     cancel_token: Option<&CancellationToken>,
     follow_symlinks: bool,
     host_path_policy: Option<HostPathPolicy>,
-    protected_transcripts: Option<crate::tools::subagent::ProtectedTranscripts>,
+    protected_transcripts: Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 ) -> Result<Vec<FileSearchMatch>, ToolError> {
     check_cancelled(cancel_token)?;
 
@@ -305,7 +305,7 @@ fn search_files(
             can_discover_path(
                 entry.path(),
                 host_path_policy.as_ref(),
-                protected_transcripts.as_ref(),
+                protected_transcripts.as_deref(),
             )
         });
     let walker = builder.build();

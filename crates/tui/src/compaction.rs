@@ -86,7 +86,8 @@ pub struct ModelHistoryProjection {
     request: Option<std::sync::Arc<RequestHistoryProjection>>,
     legacy_resume_prompt: Option<std::sync::Arc<ResumePromptProjection>>,
     receipt_version: Option<u64>,
-    pub(crate) subagent_transcripts: Option<crate::tools::subagent::ProtectedTranscripts>,
+    pub(crate) subagent_transcripts:
+        Option<std::sync::Arc<crate::tools::subagent::ProtectedTranscripts>>,
 }
 
 type MessageProjection = dyn Fn(&mut [Message]) + Send + Sync;
@@ -164,9 +165,8 @@ impl ModelHistoryProjection {
         state_root: PathBuf,
         owner_session_id: String,
     ) -> Self {
-        self.subagent_transcripts = Some(crate::tools::subagent::ProtectedTranscripts::new(
-            state_root,
-            owner_session_id,
+        self.subagent_transcripts = Some(std::sync::Arc::new(
+            crate::tools::subagent::ProtectedTranscripts::new(state_root, owner_session_id),
         ));
         self
     }

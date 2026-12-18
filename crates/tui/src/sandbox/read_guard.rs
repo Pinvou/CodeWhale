@@ -318,19 +318,35 @@ impl ReadDenylist {
             return Ok(());
         }
 
-        let literal = absolutize(requested);
         let resolved = canonicalize_best_effort(requested);
-        let via_symlink = resolved != literal;
+        self.check_with_resolved(requested, &resolved)
+    }
+
+    /// Check a path whose canonical target was already resolved by
+    /// [`canonicalize_for_check`]. Discovery gates consult more than one
+    /// deny-list per entry; sharing one resolution avoids repeating the
+    /// realpath syscalls for the same path while keeping symlink checks exact.
+    pub(crate) fn check_with_resolved(
+        &self,
+        requested: &Path,
+        resolved: &Path,
+    ) -> Result<(), ReadDenial> {
+        if self.is_empty() {
+            return Ok(());
+        }
+
+        let literal = absolutize(requested);
+        let via_symlink = resolved != literal.as_path();
 
         let mut default_denial = None;
-        for candidate in [&literal, &resolved] {
+        for candidate in [literal.as_path(), resolved] {
             if default_denial.is_none() && self.deny_env_files && is_env_file(candidate) {
                 default_denial = Some(ReadDenial {
                     requested: requested.to_path_buf(),
                     rule: DenyRule::FileName {
                         label: "environment files (`.env`, `.env.<name>`)",
                     },
-                    via_symlink: via_symlink && candidate == &resolved,
+                    via_symlink: via_symlink && candidate == resolved,
                 });
             }
             for rule in &self.subtrees {
@@ -350,7 +366,7 @@ impl ReadDenylist {
                     let denial = ReadDenial {
                         requested: requested.to_path_buf(),
                         rule: rule.clone(),
-                        via_symlink: via_symlink && candidate == &resolved,
+                        via_symlink: via_symlink && candidate == resolved,
                     };
                     // A configured match controls the guidance even when a
                     // built-in rule also covers one spelling of the path.
@@ -669,6 +685,11 @@ fn absolutize_raw(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     }
+}
+
+/// Resolve a path once for sharing across multiple deny-list checks.
+pub(crate) fn canonicalize_for_check(path: &Path) -> PathBuf {
+    canonicalize_best_effort(path)
 }
 
 /// Resolve symlinks as far as the filesystem allows.
