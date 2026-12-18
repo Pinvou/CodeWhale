@@ -5123,6 +5123,59 @@ fn built_in_provider_custom_endpoint_never_reuses_global_credentials() -> Result
 }
 
 #[test]
+fn wire_selected_fixed_dual_wire_endpoint_is_official_and_uses_ambient_credentials() -> Result<()> {
+    let _lock = lock_test_env();
+    let temp_root = tempfile::tempdir()?;
+    let _guard = EnvGuard::new(temp_root.path());
+    let _minimax_key = EnvVarGuard::set("MINIMAX_API_KEY", "minimax-wire-env-key");
+    let _minimax_base = EnvVarGuard::remove("MINIMAX_BASE_URL");
+    let _minimax_anthropic_base = EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+
+    let config: Config = toml::from_str(
+        r#"
+provider = "minimax"
+
+[providers.minimax]
+wire = "anthropic"
+"#,
+    )?;
+    assert_eq!(
+        config.deepseek_base_url(),
+        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+    );
+    assert!(!config.provider_uses_custom_endpoint(ApiProvider::Minimax));
+    assert!(!config.should_skip_secret_store_for_provider(ApiProvider::Minimax));
+    assert_eq!(config.deepseek_api_key()?, "minimax-wire-env-key");
+    let resolution = resolve_credential_source(&config, ApiProvider::Minimax);
+    assert!(
+        matches!(
+            resolution.source,
+            crate::credentials::CredentialSource::AmbientEnv { .. }
+        ),
+        "wire-selected Anthropic endpoint must resolve ambient env credentials"
+    );
+
+    let _modelstudio_key = EnvVarGuard::set("MODELSTUDIO_API_KEY", "modelstudio-wire-env-key");
+    let _dashscope_key = EnvVarGuard::remove("DASHSCOPE_API_KEY");
+    let modelstudio: Config = toml::from_str(
+        r#"
+provider = "modelstudio-token-plan"
+
+[providers.modelstudio_token_plan]
+wire = "anthropic"
+"#,
+    )?;
+    assert_eq!(
+        modelstudio.deepseek_base_url(),
+        MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL
+    );
+    assert!(!modelstudio.provider_uses_custom_endpoint(ApiProvider::ModelstudioTokenPlan));
+    assert!(!modelstudio.should_skip_secret_store_for_provider(ApiProvider::ModelstudioTokenPlan));
+    assert_eq!(modelstudio.deepseek_api_key()?, "modelstudio-wire-env-key");
+    Ok(())
+}
+
+#[test]
 fn custom_endpoint_accepts_route_bound_api_key_env_and_reports_ready() -> Result<()> {
     let _lock = lock_test_env();
     let temp_root = tempfile::tempdir()?;
@@ -11748,6 +11801,31 @@ fn provider_capability_minimax_direct_models_use_api_docs_shape() {
             RequestPayloadMode::ChatCompletions
         );
     }
+}
+
+#[test]
+fn provider_capability_with_wire_mirrors_fixed_dual_wire_overrides() {
+    let anthropic = provider_capability_with_wire(
+        ApiProvider::Minimax,
+        DEFAULT_MINIMAX_MODEL,
+        Some("anthropic"),
+    );
+    assert_eq!(
+        anthropic.request_payload_mode,
+        RequestPayloadMode::AnthropicMessages
+    );
+    let responses = provider_capability_with_wire(
+        ApiProvider::Minimax,
+        DEFAULT_MINIMAX_MODEL,
+        Some("responses"),
+    );
+    assert_eq!(
+        responses.request_payload_mode,
+        RequestPayloadMode::ChatCompletions,
+        "fixed families ignore non-Anthropic overrides"
+    );
+    let custom = provider_capability_with_wire(ApiProvider::Custom, "gpt-6-sol", Some("responses"));
+    assert_eq!(custom.request_payload_mode, RequestPayloadMode::Responses);
 }
 
 #[test]
