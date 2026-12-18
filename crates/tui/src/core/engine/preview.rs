@@ -324,10 +324,10 @@ impl Engine {
         // turn", which is the failure mode this command exists to avoid.
         let tools = match build.mcp.server_count() {
             Some(mcp_server_count) => {
-                let visible_catalog = super::tool_catalog::mode_visible_catalog_with_registry(
+                let visible_catalog = super::tool_catalog::mode_visible_catalog(
                     &surface.catalog,
                     surface.mode,
-                    Some(&surface.registry),
+                    &surface.registry,
                 );
                 Availability::Exact(ToolSurfaceFacts {
                     catalog_tool_count: visible_catalog.len(),
