@@ -7176,43 +7176,6 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
     // PowerShell lanes never reach it). The cmd kind refuses the same
     // spelling through its `%` wall; the POSIX lanes read `--%` as an
     // inert literal word.
-    // PowerShell provider-qualified paths resolve through the provider
-    // namespace rather than the workspace filesystem: `env:PATH` is skipped
-    // as a nonexistent relative operand by the path walker, while PowerShell
-    // expands it (and `ls` → Get-ChildItem prints environment variables).
-    for kind in [
-        crate::shell_dispatcher::ShellKind::Pwsh,
-        crate::shell_dispatcher::ShellKind::WindowsPowerShell,
-    ] {
-        for command in [
-            "ls env:PATH",
-            "ls env:*",
-            "pwd; ls env:PATH",
-            "cat variable:foo",
-            "cat Function:Get-ChildItem",
-            "cat env:PATH | wc -c",
-        ] {
-            let reason = readonly_compound_refused_by_shell_kind(&kind, command);
-            assert!(
-                reason.is_some_and(|reason| reason.contains("provider-qualified")),
-                "{kind:?} must refuse provider path {command:?}: {reason:?}"
-            );
-        }
-        assert!(
-            readonly_compound_refused_by_shell_kind(&kind, "cat C:/ws/ok.txt").is_none(),
-            "{kind:?} must keep an ordinary drive-letter path admitted"
-        );
-    }
-    for kind in [
-        crate::shell_dispatcher::ShellKind::Sh,
-        crate::shell_dispatcher::ShellKind::Bash,
-        crate::shell_dispatcher::ShellKind::Cmd,
-    ] {
-        assert!(
-            readonly_compound_refused_by_shell_kind(&kind, "cat env:PATH").is_none(),
-            "{kind:?} does not resolve PowerShell providers"
-        );
-    }
     assert!(readonly_compound_refused_by_shell_kind(&pwsh, "pwd; cat --% %COMSPEC%").is_some());
     assert!(readonly_compound_refused_by_shell_kind(&sh, "pwd; cat --% x").is_none());
     assert!(readonly_compound_refused_by_shell_kind(&bash, "cat --% x").is_none());
@@ -7283,6 +7246,114 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
         "pwd; wc -c f"
     );
 }
+
+/// PowerShell provider-qualified paths resolve through the provider
+/// namespace rather than the workspace filesystem: `env:PATH` is skipped as
+/// a nonexistent relative operand by the path walker, while PowerShell
+/// expands it (and `ls` → Get-ChildItem prints environment variables). The
+/// provider wall is narrow enough to keep valid colon operands, drive-letter
+/// paths and URL schemes admitted, and refuses Unicode smart-quote spellings
+/// whose tokenization diverges from the gate's tokenizer.
+#[test]
+fn readonly_shell_lane_powershell_provider_paths() {
+    use crate::shell_dispatcher::ShellKind;
+    let powershell_kinds = [ShellKind::Pwsh, ShellKind::WindowsPowerShell];
+    for kind in &powershell_kinds {
+        for command in [
+            "ls env:PATH",
+            "ls env:*",
+            "pwd; ls env:PATH",
+            "cat variable:foo",
+            "cat Function:Get-ChildItem",
+            "cat env:PATH | wc -c",
+            "cat env:",
+            "cat Env:/PATH",
+            "cat Environment:PATH",
+            "cat Alias:ls",
+            "cat HKLM:Software",
+            "cat HKCU:Software",
+            "cat Cert:CurrentUser",
+            "cat Certificate:CurrentUser",
+            "cat WSMan:localhost",
+            "cat Registry::HKEY_LOCAL_MACHINE",
+            "cat env://PATH",
+            "cat env://*",
+            "cat env:///PATH",
+            "cat \"env:PATH\"",
+            "cat 'env:*'",
+            "cat \"env:\"PATH",
+            "cat -Path:env:PATH",
+            "cat -Path:env://PATH",
+            "cat -Path:\"env:PATH\"",
+            "cat -Path:'env:PATH'",
+            "cat -Path:C:",
+            "cat C:",
+            "cat C:foo",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("provider-qualified")),
+                "{kind:?} must refuse provider path {command:?}: {reason:?}"
+            );
+        }
+        for command in [
+            "pwd; ls \u{201C}env:PATH\u{201D}",
+            "pwd; ls \u{2018}env:PATH\u{2019}",
+            "ls \u{201C}env:*\u{201D}",
+            "ls \u{2018}env:*\u{2019}",
+            "ls \u{201C}env:\u{201D}PATH",
+            "ls \u{2018}env:\u{2019}PATH",
+            "ls \u{201D}env:PATH\u{201C}",
+            "ls \u{201A}env:PATH\u{201B}",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("smart quote")),
+                "{kind:?} must refuse smart-quoted path {command:?}: {reason:?}"
+            );
+        }
+        for command in [
+            "cat C:/ws/ok.txt",
+            "pwd; cat C:/ws/ok.txt | wc -c",
+            "git show HEAD:README.md",
+            "git show HEAD:README.md | head",
+            "gh pr list --search is:open | head",
+            "cat -Encoding:utf8 f.txt | wc -c",
+            "cat -Path:C:/ws/ok.txt",
+            "cat --foo:bar",
+            "cat http:foo",
+            "cat urn:isbn",
+            "cat http://example.com/x",
+            "cat https://example.com/x | head",
+            "cat ssh://example.com/x",
+            "cat file:///C:/ws/ok.txt",
+        ] {
+            assert!(
+                readonly_compound_refused_by_shell_kind(kind, command).is_none(),
+                "{kind:?} must keep ordinary colon operand {command:?} admitted"
+            );
+        }
+        assert!(
+            !readonly_token_is_powershell_provider_path("C:/ws/ok.txt"),
+            "{kind:?} provider wall must admit an ordinary forward-slash drive path"
+        );
+        assert!(
+            !readonly_token_is_powershell_provider_path("C:\\ws\\ok.txt"),
+            "{kind:?} provider wall must admit a backslash drive path (the backslash wall handles it)"
+        );
+    }
+    for kind in [ShellKind::Sh, ShellKind::Bash, ShellKind::Cmd] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, "cat env:PATH").is_none(),
+            "{kind:?} does not resolve PowerShell providers"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, "ls \u{201C}env:PATH\u{201D}").is_none(),
+            "{kind:?} reads smart quotes literally rather than as PowerShell delimiters"
+        );
+    }
+}
+
 /// The compound lane executes the `$SHELL` binary itself, and the lane's
 /// own program rules distrust workspace binaries — the direct lane
 /// resolves programs through the sanitized PATH, while `$SHELL` is taken

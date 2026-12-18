@@ -5252,36 +5252,102 @@ fn readonly_spawn_env_overrides() -> Vec<(&'static str, String)> {
     overrides
 }
 
-fn is_powershell_provider_qualified_path(token: &str) -> bool {
+fn contains_powershell_smart_quote(command: &str) -> bool {
+    command.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{2018}'
+                | '\u{2019}'
+                | '\u{201A}'
+                | '\u{201B}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{201E}'
+                | '\u{201F}'
+        )
+    })
+}
+
+/// Whether one token spells a PowerShell provider/drive-qualified path.
+///
+/// The token is matched after trimming outer ASCII quotes (and the
+/// classifier-rejected parens/backtick):
+/// - `-Parameter:value` tokens re-check `value`, so `-Path:env:PATH` refuses
+///   while `-Encoding:utf8` and `-Path:C:/ws` stay admitted;
+/// - a single drive letter with `/` or `\` (`C:/ws/...`, `C:\...`) is an
+///   ordinary filesystem path, while a bare `C:` or drive-relative `C:foo`
+///   fails closed;
+/// - recognized PowerShell provider/drive names (`env`, `environment`,
+///   `variable`, `function`, `alias`, `hklm`, `hkcu`, `registry`, `cert`,
+///   `certificate`, `wsman`, ...) refuse case-insensitively, including glob
+///   and redundant-separator spellings (`env:*`, `env://PATH`);
+/// - only real URL schemes with `//` (`http://`, `https://`, `ssh://`,
+///   `git://`, ...) are exempted. Ordinary colon operands such as
+///   `HEAD:README.md`, `is:open`, `--foo:bar`, `http:foo`, and `urn:isbn`
+///   are not provider names and stay admitted.
+fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     let token = token.trim_matches(['(', ')', '"', '\'', '`']);
+    if token.is_empty() {
+        return false;
+    }
+    // PowerShell parameter-colon syntax (`-Path:env:PATH`): judge the suffix
+    // after the first `:` as a standalone path spelling.
+    if let Some(argument) = token
+        .strip_prefix('-')
+        .and_then(|parameter| parameter.split_once(':'))
+        .map(|(_, argument)| argument)
+    {
+        return readonly_token_is_powershell_provider_path(argument);
+    }
     let Some((provider, rest)) = token.split_once(':') else {
         return false;
     };
-    if provider.is_empty() || rest.starts_with("//") {
+    if provider.is_empty() {
         return false;
     }
-    // A single drive letter with a path (`C:/ws/...`) is a filesystem path,
-    // not a provider drive. A bare `x:` without a following slash is also a
-    // PowerShell path-derived syntax, not an ordinary filename.
     if provider.len() == 1 && provider.as_bytes()[0].is_ascii_alphabetic() {
         return !(rest.starts_with('\\') || rest.starts_with('/'));
     }
-    // Provider names are identifier-shaped (env, variable, function, hklm,
-    // ...). Scheme/option tokens such as `https:` or `--opt=value:` keep
-    // their non-identifier characters and stay out of this wall.
-    provider
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    let provider = provider.to_ascii_lowercase();
+    if rest.starts_with("//")
+        && matches!(
+            provider.as_str(),
+            "http" | "https" | "ssh" | "git" | "ftp" | "ftps" | "file"
+        )
+    {
+        return false;
+    }
+    matches!(
+        provider.as_str(),
+        "alias"
+            | "cert"
+            | "certificate"
+            | "env"
+            | "environment"
+            | "filesystem"
+            | "function"
+            | "hkcc"
+            | "hkcr"
+            | "hkcu"
+            | "hklm"
+            | "hku"
+            | "registry"
+            | "variable"
+            | "wsman"
+    )
 }
 
-fn command_has_powershell_provider_path(command: &str) -> bool {
+fn readonly_command_has_powershell_provider_path(command: &str) -> bool {
+    if !command.contains(':') {
+        return false;
+    }
     match shlex::split(command) {
         Some(tokens) => tokens
             .iter()
-            .any(|token| is_powershell_provider_qualified_path(token)),
+            .any(|token| readonly_token_is_powershell_provider_path(token)),
         None => command
             .split_whitespace()
-            .any(is_powershell_provider_qualified_path),
+            .any(readonly_token_is_powershell_provider_path),
     }
 }
 
@@ -5382,13 +5448,28 @@ fn readonly_compound_refused_by_shell_kind(
             "[shell.readonly.sequence.unsupported_shell] cmd.exe passes apostrophes through verbatim (the child's argv keeps them), while the read-only gate's tokenizer reads a quoted piece as one word, so a compound probe like `cat 'file name'` would run with argv words the gate never judged (any occurrence refuses, fail-closed); quote with double quotes instead, or run the single command through the direct lane.",
         );
     }
+    // PowerShell treats Unicode smart quotes (U+2018/U+2019, U+201C/U+201D and
+    // the other quote-like members of the same set the file tools normalize)
+    // as quote delimiters, while the read-only gate's tokenizer and
+    // classifier read them as ordinary bytes: `ls “env:PATH”`, `ls ‘env:*’`
+    // and concatenated `“env:”PATH` judge words PowerShell resolves as
+    // provider paths. Refuse any occurrence on both PowerShell kinds,
+    // fail-closed; POSIX shells read the characters literally and stay clean.
+    if kind.is_powershell() && contains_powershell_smart_quote(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell treats Unicode smart quotes as quote delimiters while the read-only gate's tokenizer reads them as ordinary characters, so a read-only probe containing one could resolve operands or provider paths the gate never judged (any occurrence refuses, fail-closed); spell quotes with ASCII `'` or `\"` or remove them.",
+        );
+    }
     // PowerShell provider-qualified paths (`env:PATH`, `env:*`,
     // `variable:…`, function/registry drives): the read-only gate's path
     // walker treats them as literal relative names and skips unknown ones,
     // while PowerShell's provider resolver expands them (Get-ChildItem via
-    // the `ls` alias prints environment variables). Refuse every non-drive
-    // `name:` operand on both PowerShell kinds, including glob spellings.
-    if kind.is_powershell() && command_has_powershell_provider_path(command) {
+    // the `ls` alias prints environment variables). Refuse recognized
+    // provider/drive names (case-insensitive) plus parameter-colon values
+    // (`-Path:env:PATH`) on both PowerShell kinds, including glob and
+    // redundant-separator spellings; ordinary colon operands and ordinary
+    // drive-letter paths stay admitted.
+    if kind.is_powershell() && readonly_command_has_powershell_provider_path(command) {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] PowerShell provider-qualified paths (for example `env:PATH` or `env:*`) are resolved by the PowerShell provider, not the workspace filesystem, so a read-only probe could read environment variables or other provider content the gate never judged; run the probe without provider-qualified paths.",
         );
