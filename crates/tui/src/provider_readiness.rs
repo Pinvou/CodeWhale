@@ -55,7 +55,6 @@ pub(crate) fn route_identity_for_model(
     provider: ApiProvider,
     model: &str,
 ) -> ProviderRouteIdentity {
-    let configured = config.provider_config_for(provider);
     let provider_id = if provider == ApiProvider::Custom {
         config
             .provider
@@ -69,25 +68,13 @@ pub(crate) fn route_identity_for_model(
     let endpoint = if provider == config.api_provider() {
         config.deepseek_base_url()
     } else {
-        configured
-            .and_then(|entry| entry.base_url.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| {
-                if provider == ApiProvider::Moonshot
-                    && configured.is_some_and(|entry| {
-                        entry
-                            .auth_mode
-                            .as_deref()
-                            .is_some_and(crate::config::auth_mode_uses_kimi_imported_token)
-                    })
-                {
-                    crate::config::DEFAULT_KIMI_CODE_BASE_URL
-                } else {
-                    provider.default_base_url()
-                }
-            })
-            .to_string()
+        // Derive the identity endpoint from exactly what the readiness probe
+        // below dials (wire- and env-aware). The raw table/default derivation
+        // this replaces ignored the wire override, so a mid-session wire
+        // toggle matched health evidence recorded against the other endpoint.
+        // `base_url_for_route` keeps the Kimi imported-token default for
+        // Moonshot, preserving the special case handled here before.
+        config.base_url_for_route(provider)
     }
     .trim_end_matches('/')
     .to_string();

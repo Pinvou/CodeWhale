@@ -3115,6 +3115,30 @@ pub async fn verify_provider_api_key(
         // way; accept the key optimistically (same as health_check).
         return Ok(());
     }
+    // A wire-selected dual-wire route (`[providers.minimax|modelstudio-*]
+    // wire = "anthropic"`, detected by the vendor anthropic URL) speaks
+    // Messages only. Probing it with this function's OpenAI-shaped /models
+    // request and chat auth headers would misrepresent the route, so accept
+    // the key optimistically like the skip-list providers - real
+    // verification happens on dispatch through the wire-bound client.
+    let wire_selected_messages_route = matches!(
+        provider,
+        ApiProvider::Minimax
+            | ApiProvider::ModelstudioTokenPlan
+            | ApiProvider::ModelstudioCodingPlan
+    ) && (codewhale_config::provider::is_exact_https_route(
+        base_url,
+        "api.minimax.io",
+        "anthropic",
+    ) || codewhale_config::provider::is_exact_https_route(
+        base_url,
+        "api.minimaxi.com",
+        "anthropic",
+    )
+        || codewhale_config::provider::is_modelstudio_anthropic_base_url(base_url));
+    if wire_selected_messages_route {
+        return Ok(());
+    }
     let headers = build_default_headers(
         api_key,
         &Default::default(),
