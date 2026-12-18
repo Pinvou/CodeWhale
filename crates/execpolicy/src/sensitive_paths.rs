@@ -15,9 +15,11 @@
 //! Scope: these are the generic POSIX-path faces of those inventories, not
 //! every sensitive-path list in the tree and not application-specific stores.
 //! Embedders own entries such as their own credential directories.
-//! `read_guard` also keeps its sandbox-specific extras (macOS keychains,
-//! browser profiles, …) and excludes `/proc/` and `/sys/` from its
-//! OS-workspace masks. That containment parser is a deliberate fork of
+//! `read_guard` also keeps its extra defaults — home-rooted generic faces not
+//! expressed by the directory/file/absolute-prefix constants, plus
+//! sandbox-specific stores such as macOS keychains and browser profiles — and
+//! excludes `/proc/` and `/sys/` from its OS-workspace masks. That
+//! containment parser is a deliberate fork of
 //! `parse_path_for_matching_with_case` in `lib.rs` (the rule channel's
 //! matcher): that one is `&str`-only, trims surrounding whitespace, folds every
 //! backslash to a separator, and treats an unmatched spelling as a plain
@@ -72,7 +74,8 @@ use crate::{Ruleset, has_windows_drive_prefix, platform_paths_are_case_insensiti
 /// Directory names whose contents are credentials or session material.
 ///
 /// Home-relative spellings; an entry may itself be nested (`.config/gcloud`).
-/// [`builtin_safety_ruleset`] emits subtree rules for these under `~/`, and
+/// [`builtin_safety_ruleset`] emits exact-token rules for these under `~/`
+/// (bare, trailing-slash, and literal glob-token spellings), and
 /// callers holding real paths use [`contains`] with the concrete root. The
 /// bare-directory members of [`SENSITIVE_COMPONENT_NAMES`] are carried here
 /// too, at their home-root spelling.
@@ -87,6 +90,9 @@ pub const SENSITIVE_DIRECTORY_NAMES: &[&str] = &[
     ".aws",
     // gcloud: application-default credentials and its SQLite credential store.
     ".config/gcloud",
+    // gcloud as a bare directory name (source gate carries it as a component
+    // too; the directory face keeps `~/gcloud` alongside the standard config).
+    "gcloud",
     // Azure CLI: MSAL token caches.
     ".azure",
     // Docker CLI: registry auth in config.json.
@@ -178,9 +184,9 @@ pub const SENSITIVE_FILE_NAMES: &[&str] = &[
 /// [`has_sensitive_component`] for the check.
 ///
 /// This list snapshots the generic entries of the ingest gate's component
-/// blocklist as of 2026-12; embedder-specific stores (`.dws`, `.tmeet`) stay
-/// embedder policy. Reconcile against the live gate before extending either
-/// face.
+/// blocklist as of 2026-12; embedder-specific stores from the generated
+/// hard-deny ruleset (`.dws`, `.tmeet`) stay embedder policy. Reconcile
+/// against the live gate before extending either face.
 pub const SENSITIVE_COMPONENT_NAMES: &[&str] = &[
     // Bare directory names: the component faces of SENSITIVE_DIRECTORY_NAMES.
     ".ssh",
@@ -403,6 +409,12 @@ struct RealPathForMatching {
     /// away the alias prefix, so [`ParsedPath::contains`] must also match
     /// firmlink-root candidates against them.
     macos_data_volume_prefix: bool,
+    /// For a macOS data-volume path that is an unfurled proper ancestor of one
+    /// or more firmlink roots (e.g. `/System/Volumes/Data/System/Library` or
+    /// `/System/Volumes/Data/usr`), the `/System/Volumes/Data`-relative
+    /// components such as `["system", "library"]`. Its folded descendants
+    /// start with a firmlink root extending this prefix.
+    macos_data_volume_ancestor: Option<Vec<OsString>>,
 }
 
 /// A path parsed into the form [`contains`] compares: a normalized root plus
@@ -431,10 +443,24 @@ impl ParsedPath {
         if self.contains_components(candidate) {
             return true;
         }
-        self.inner.macos_data_volume_prefix
-            && self.inner.root.as_deref() == Some("/")
-            && candidate.inner.root.as_deref() == Some("/")
+        if self.inner.root.as_deref() != Some("/") || candidate.inner.root.as_deref() != Some("/") {
+            return false;
+        }
+        if self.inner.macos_data_volume_prefix
             && is_firmlink_root_prefix(&candidate.inner.components, self.case_insensitive)
+        {
+            return true;
+        }
+        self.inner
+            .macos_data_volume_ancestor
+            .as_deref()
+            .is_some_and(|prefix| {
+                firmlink_root_descends_from_prefix(
+                    prefix,
+                    &candidate.inner.components,
+                    self.case_insensitive,
+                )
+            })
     }
 
     /// Like [`Self::contains`], but without the macOS alias-prefix fallback
@@ -525,6 +551,24 @@ fn component_matches(component: &OsStr, expected: &str, case_insensitive: bool) 
         .is_some_and(|text| text == folded_string(expected, case_insensitive))
 }
 
+fn component_starts_with(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
+    match component.to_str() {
+        Some(text) if case_insensitive => text.starts_with(&folded_string(expected, true)),
+        Some(text) => text.starts_with(expected),
+        None => component
+            .as_encoded_bytes()
+            .starts_with(expected.as_bytes()),
+    }
+}
+
+fn component_ends_with(component: &OsStr, expected: &str, case_insensitive: bool) -> bool {
+    match component.to_str() {
+        Some(text) if case_insensitive => text.ends_with(&folded_string(expected, true)),
+        Some(text) => text.ends_with(expected),
+        None => component.as_encoded_bytes().ends_with(expected.as_bytes()),
+    }
+}
+
 /// macOS `/usr/share/firmlinks` snapshot: each entry is the component sequence
 /// on the system volume that the same path under `/System/Volumes/Data`
 /// resolves to. Nested entries keep their full component prefix so they can
@@ -571,6 +615,46 @@ fn is_firmlink_root_prefix(components: &[OsString], case_insensitive: bool) -> b
     FIRMLINK_ROOTS.iter().any(|root| {
         components.len() >= root.len()
             && components
+                .iter()
+                .zip(root.iter())
+                .all(|(component, wanted)| {
+                    component_matches_text(component, wanted, case_insensitive)
+                })
+    })
+}
+
+/// True when `components` is a non-empty proper prefix of at least one known
+/// firmlink root (`/System/Volumes/Data/System/Library` for
+/// `System/Library/Caches`, or `/System/Volumes/Data/usr` for `usr/local`).
+fn is_firmlink_root_ancestor_prefix(components: &[OsString], case_insensitive: bool) -> bool {
+    !components.is_empty()
+        && FIRMLINK_ROOTS.iter().any(|root| {
+            components.len() < root.len()
+                && components
+                    .iter()
+                    .zip(root.iter())
+                    .all(|(component, wanted)| {
+                        component_matches_text(component, wanted, case_insensitive)
+                    })
+        })
+}
+
+/// True when a folded `candidate` lies under a firmlink root that extends the
+/// data-volume ancestor `prefix` — the fallback for unfurled data-volume
+/// parents such as `/System/Volumes/Data/System/Library` that contain folded
+/// descendants like `/System/Library/Caches/x`.
+fn firmlink_root_descends_from_prefix(
+    prefix: &[OsString],
+    candidate: &[OsString],
+    case_insensitive: bool,
+) -> bool {
+    FIRMLINK_ROOTS.iter().any(|root| {
+        root.len() > prefix.len()
+            && prefix.iter().zip(root.iter()).all(|(component, wanted)| {
+                component_matches_text(component, wanted, case_insensitive)
+            })
+            && candidate.len() >= root.len()
+            && candidate
                 .iter()
                 .zip(root.iter())
                 .all(|(component, wanted)| {
@@ -713,6 +797,7 @@ fn parse_windows_path(value: &str, case_insensitive: bool) -> Option<RealPathFor
         root,
         components: normalized,
         macos_data_volume_prefix: false,
+        macos_data_volume_ancestor: None,
     })
 }
 
@@ -740,6 +825,7 @@ fn parse_native_path(
     // alias-prefix ancestors (`/System`, `/System/Volumes`,
     // `/System/Volumes/Data`) so containment stays monotone for them.
     let mut macos_data_volume_prefix = false;
+    let mut macos_data_volume_ancestor = None;
     if macos_firmlink_alias && root.as_deref() == Some("/") {
         let component_is = |index: usize, wanted: &str| {
             components.get(index).is_some_and(|component| {
@@ -757,6 +843,8 @@ fn parse_native_path(
                         macos_data_volume_prefix = true;
                     } else if is_firmlink_root_prefix(&components[3..], case_insensitive) {
                         components.drain(..3);
+                    } else if is_firmlink_root_ancestor_prefix(&components[3..], case_insensitive) {
+                        macos_data_volume_ancestor = Some(components[3..].to_vec());
                     }
                 }
             }
@@ -766,6 +854,7 @@ fn parse_native_path(
         root,
         components,
         macos_data_volume_prefix,
+        macos_data_volume_ancestor,
     })
 }
 
@@ -858,7 +947,15 @@ fn parse_non_unicode_windows_path(
         root,
         components,
         macos_data_volume_prefix: false,
+        macos_data_volume_ancestor: None,
     })
+}
+
+#[cfg(not(windows))]
+fn os_str_has_windows_shape(value: &OsStr) -> bool {
+    let bytes = value.as_encoded_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
 }
 
 fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMatching> {
@@ -870,7 +967,16 @@ fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMat
         #[cfg(windows)]
         return parse_non_unicode_windows_path(path, case_insensitive);
         #[cfg(not(windows))]
-        return parse_native_path(path, case_insensitive, macos_firmlink_alias);
+        {
+            // A Windows-shaped spelling whose bytes are not valid UTF-8 cannot
+            // go through the Windows parser on a Unix host; reject it
+            // fail-closed instead of silently reinterpreting it as a native
+            // relative path.
+            if os_str_has_windows_shape(path.as_os_str()) {
+                return None;
+            }
+            return parse_native_path(path, case_insensitive, macos_firmlink_alias);
+        }
     };
     if cfg!(windows) || has_windows_drive_prefix(raw) || raw.starts_with(r"\\") {
         parse_windows_path(raw, case_insensitive)
@@ -928,10 +1034,10 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
             .any(|name| component_matches(component, name, case_insensitive))
             || SENSITIVE_COMPONENT_PREFIXES
                 .iter()
-                .any(|prefix| component.as_encoded_bytes().starts_with(prefix.as_bytes()))
+                .any(|prefix| component_starts_with(component, prefix, case_insensitive))
             || SENSITIVE_COMPONENT_SUFFIXES
                 .iter()
-                .any(|suffix| component.as_encoded_bytes().ends_with(suffix.as_bytes()))
+                .any(|suffix| component_ends_with(component, suffix, case_insensitive))
     });
     let tail_face = SENSITIVE_PATH_TAILS.iter().any(|tail| {
         parsed.components.len() >= tail.len()
@@ -1421,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_inventory_folding_matches_the_source_gate() {
+    fn unicode_inventory_folding_covers_platform_folds() {
         assert_eq!(folded_string("\u{017f}\u{212a}\u{0131}ABC", true), "skiabc");
         assert_eq!(
             folded_string("\u{03a3} \u{03c2} \u{00b5}", true),
@@ -1602,6 +1708,7 @@ mod tests {
             "cat ~/.pypirc",
             "cat ~/.m2/settings.xml",
             "cat ~/.config/gh/hosts.yml",
+            "cat \"~/.config/google-chrome/Default/Login Data\"",
             // The absolute trailing-slash and glob faces of a directory entry.
             "rm -rf /etc/ssh/",
             "rm /etc/ssh/*",
@@ -1800,6 +1907,92 @@ mod tests {
             assert!(
                 decision.allow && !decision.requires_approval,
                 "{command} must run cleanly: {decision:?}"
+            );
+        }
+    }
+    #[test]
+    fn macos_firmlink_alias_ancestors_contain_folded_descendants() {
+        let parsed = |path: &str, case_insensitive: bool| ParsedPath {
+            inner: parse_native_path(Path::new(path), case_insensitive, true).unwrap(),
+            case_insensitive,
+        };
+        for case_insensitive in [false, true] {
+            for (ancestor, descendant) in [
+                (
+                    "/System/Volumes/Data/System/Library",
+                    "/System/Volumes/Data/System/Library/Caches/x",
+                ),
+                (
+                    "/System/Volumes/Data/System/Library",
+                    "/System/Library/AssetsV2/x",
+                ),
+                ("/System/Volumes/Data/System", "/System/Library/Caches/x"),
+                ("/System/Volumes/Data/usr", "/usr/local/bin/x"),
+                (
+                    "/System/Volumes/Data/usr",
+                    "/System/Volumes/Data/usr/local/bin/x",
+                ),
+                (
+                    "/System/Volumes/Data/System/Library/CoreServices",
+                    "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/x",
+                ),
+            ] {
+                assert!(
+                    parsed(ancestor, case_insensitive)
+                        .contains(&parsed(descendant, case_insensitive)),
+                    "{ancestor} must contain {descendant} (case_insensitive={case_insensitive})"
+                );
+            }
+            // An unfurled data-volume ancestor does not claim non-firmlink
+            // system-volume siblings.
+            assert!(
+                !parsed("/System/Volumes/Data/System/Library", case_insensitive)
+                    .contains(&parsed("/System/Library/Frameworks", case_insensitive))
+            );
+            assert!(
+                !parsed("/System/Volumes/Data/System/Library", case_insensitive)
+                    .contains(&parsed("/usr/local/bin/x", case_insensitive))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_windows_shaped_paths_fail_closed_on_unix() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+        for raw in [
+            b"C:foo\xff".to_vec(),
+            b"C:/keys/\xff".to_vec(),
+            b"\\\\server\\share\xff".to_vec(),
+            b"\\\\?\\C:\\Users\\\xff".to_vec(),
+        ] {
+            let path = PathBuf::from(OsString::from_vec(raw));
+            assert!(
+                parse_containment_path(&path).is_err(),
+                "non-UTF-8 Windows-shaped path must fail closed: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_prefix_and_suffix_faces_fold_expected_case() {
+        for (path, expected) in [
+            ("keys/.ENV.local", true),
+            ("keys/production.env", true),
+            ("keys/production.ENV", true),
+        ] {
+            assert_eq!(
+                has_sensitive_component_with_case(Path::new(path), true).unwrap(),
+                expected,
+                "case-insensitive fold must match {path:?}"
+            );
+        }
+        for path in ["keys/.ENV.local", "keys/production.ENV"] {
+            assert!(
+                !has_sensitive_component_with_case(Path::new(path), false).unwrap(),
+                "case-sensitive comparison must retain {path:?}"
             );
         }
     }
