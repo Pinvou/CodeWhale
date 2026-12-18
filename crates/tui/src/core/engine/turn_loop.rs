@@ -6462,8 +6462,8 @@ impl Engine {
         // content-block delta delivered to the consumer).
         let mut any_content_received = false;
         let mut transparent_stream_retries = 0u32;
-        // `stream_start` is reset on a transparent retry so the wall-clock
-        // budget restarts with the fresh stream.
+        // Reset the metrics clock and the configured deadline when a transparent
+        // retry opens a fresh stream.
         let mut stream_start = Instant::now();
         // First content-bearing event of this model call, for TTFT.
         let mut first_token_at: Option<Instant> = None;
@@ -6486,16 +6486,22 @@ impl Engine {
         let max_duration = self.config.stream_max_duration;
         let max_duration_secs = max_duration.as_secs();
         let max_content_bytes = self.config.stream_max_content_bytes;
+        let mut stream_deadline = tokio::time::sleep(max_duration).deadline();
 
         // Process stream events
         loop {
-            let poll_outcome = tokio::select! {
+            let idle_deadline = tokio::time::sleep(chunk_timeout).deadline();
+            let next_deadline = idle_deadline.min(stream_deadline);
+            // None here means the duration deadline expired without an event.
+            let event_result = tokio::select! {
                 biased;
-                _ = self.cancel_token.cancelled() => None,
-                result = tokio::time::timeout(chunk_timeout, stream.next()) => {
+                _ = self.cancel_token.cancelled() => break,
+                result = tokio::time::timeout_at(next_deadline, stream.next()) => {
                     match result {
                         Ok(Some(event_result)) => Some(event_result),
-                        Ok(None) => None, // stream ended normally
+                        Ok(None) if !saw_message_stop && tokio::time::Instant::now() >= stream_deadline => None,
+                        Ok(None) => break, // stream ended normally
+                        Err(_) if stream_deadline <= idle_deadline => None,
                         Err(_) if prepared_stream.responses_tool_seen() => {
                             Some(Err(crate::client::responses::tool_continuation_unverified()))
                         }
@@ -6505,24 +6511,22 @@ impl Engine {
                             }
                             .into_envelope();
                             crate::logging::warn(&envelope.message);
-                            // A stall is a stream error like any other:
-                            // count it so the nothing-streamed retry can
-                            // fire, and record it so an unrecovered stall
-                            // fails the turn with the real reason instead
-                            // of ending "Completed" over a frozen block.
+                            // Preserve the existing no-content retry and record the
+                            // stall as the failure if recovery cannot reopen it.
                             stream_errors = stream_errors.saturating_add(1);
                             stream_error.get_or_insert_with(|| TurnFailure::model(envelope.message.clone()));
                             let _ = self.tx_event.send(Event::error(envelope)).await;
-                            None
+                            break;
                         }
                     }
                 }
             };
-            let Some(event_result) = poll_outcome else {
-                break;
-            };
-            while let Ok(steer) = self.rx_steer.try_recv() {
-                self.queue_steer(steer).await;
+            // A deadline without an event must not promote unconsumed steer
+            // messages into a continuation of the timed-out response.
+            if event_result.is_some() {
+                while let Ok(steer) = self.rx_steer.try_recv() {
+                    self.queue_steer(steer).await;
+                }
             }
 
             if self.cancel_token.is_cancelled() {
@@ -6530,7 +6534,7 @@ impl Engine {
             }
 
             // Preserve terminal refusal even when the same poll also crosses a stream cap.
-            if let Err(error) = &event_result
+            if let Some(Err(error)) = &event_result
                 && let Some(envelope) = error.downcast_ref::<ErrorEnvelope>()
                 && envelope.code == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
             {
@@ -6553,23 +6557,24 @@ impl Engine {
                 break;
             }
 
-            let stream_cap = if stream_start.elapsed() > max_duration {
-                Some(StreamError::DurationLimit {
-                    limit_secs: max_duration_secs,
-                })
-            } else if stream_content_bytes > max_content_bytes {
-                Some(StreamError::Overflow {
-                    limit_bytes: max_content_bytes,
-                })
-            } else {
-                None
-            };
+            let stream_cap =
+                if event_result.is_none() || tokio::time::Instant::now() >= stream_deadline {
+                    Some(StreamError::DurationLimit {
+                        limit_secs: max_duration_secs,
+                    })
+                } else if stream_content_bytes > max_content_bytes {
+                    Some(StreamError::Overflow {
+                        limit_bytes: max_content_bytes,
+                    })
+                } else {
+                    None
+                };
             if let Some(cap) = stream_cap {
                 tool_continuation_refused |= prepared_stream.responses_tool_seen();
                 if prepared_stream.requires_native_tool_calls
-                    && let Ok(StreamEvent::MessageDelta {
+                    && let Some(Ok(StreamEvent::MessageDelta {
                         usage: Some(delta), ..
-                    }) = &event_result
+                    })) = &event_result
                 {
                     usage_reported |= usage_has_reported_data(delta);
                     merge_stream_usage(&mut usage, delta.clone());
@@ -6581,6 +6586,9 @@ impl Engine {
                 break;
             }
 
+            let Some(event_result) = event_result else {
+                break;
+            };
             let event = match event_result {
                 Ok(e) => {
                     last_progress_mono = Instant::now();
@@ -6650,6 +6658,7 @@ impl Engine {
                             Ok(fresh) => {
                                 stream = fresh;
                                 stream_start = Instant::now();
+                                stream_deadline = tokio::time::sleep(max_duration).deadline();
                                 // Roll back the error counter — this one
                                 // didn't surface to the user.
                                 stream_errors = stream_errors.saturating_sub(1);

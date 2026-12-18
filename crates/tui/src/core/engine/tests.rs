@@ -34513,7 +34513,12 @@ impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
         if self.stall_after_buffered_tool
             && let Some(seen) = self.buffered_tool.clone()
         {
-            return Ok(Box::pin(stream.chain(futures_util::stream::once(
+            // The canned stream appends a stop for otherwise unfinished input.
+            // A real Responses adapter still buffering a tool has not sent it.
+            let incomplete = stream.take_while(|event| {
+                std::future::ready(!matches!(event, Ok(StreamEvent::MessageStop)))
+            });
+            return Ok(Box::pin(incomplete.chain(futures_util::stream::once(
                 async move {
                     seen.store(true, std::sync::atomic::Ordering::Release);
                     std::future::pending().await
@@ -34545,33 +34550,66 @@ impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
 async fn responses_engine_event_deadline_refuses_a_buffered_native_batch() {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
-    let workspace = tempdir().expect("workspace");
-    let model = Arc::new(MockLlmClient::new(vec![
-        vec![canned::message_start("buffered_batch")],
-        canned::simple_text_turn("Unexpected retry."),
-    ]));
-    let client = Arc::new(VerifiedResponsesFixture {
-        model: model.clone(),
-        first_stream_error: std::sync::Mutex::new(None),
-        extra_mixed_replay_tokens: 0,
-        replay_marker: None,
-        buffered_tool: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
-        stall_after_buffered_tool: true,
-    });
-    let mut config = deterministic_engine_config(workspace.path());
-    config.stream_chunk_timeout = Duration::from_secs(1);
-    let (mut engine, _handle) = Engine::new_with_model_client(config, &Config::default(), client);
-    let registry = crate::tools::ToolRegistryBuilder::new()
-        .with_file_tools()
-        .build(crate::tools::ToolContext::new(workspace.path().to_owned()));
-    let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
-    let (status, error) = engine
-        .run_turn(&mut TurnContext::new(4), surface, None, None)
-        .await;
+    for (idle_secs, total_secs, expected_code) in [
+        (
+            1,
+            30,
+            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+        ),
+        (30, 1, "stream_duration_limit"),
+        (1, 1, "stream_duration_limit"),
+    ] {
+        let workspace = tempdir().expect("workspace");
+        let model = Arc::new(MockLlmClient::new(vec![
+            vec![canned::message_start("buffered_batch")],
+            canned::simple_text_turn("Unexpected retry."),
+        ]));
+        let tool_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client = Arc::new(VerifiedResponsesFixture {
+            model: model.clone(),
+            first_stream_error: std::sync::Mutex::new(None),
+            extra_mixed_replay_tokens: 0,
+            replay_marker: None,
+            buffered_tool: Some(tool_seen.clone()),
+            stall_after_buffered_tool: true,
+        });
+        let mut config = deterministic_engine_config(workspace.path());
+        config.stream_chunk_timeout = Duration::from_secs(idle_secs);
+        config.stream_max_duration = Duration::from_secs(total_secs);
+        let (mut engine, handle) =
+            Engine::new_with_model_client(config, &Config::default(), client);
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(crate::tools::ToolContext::new(workspace.path().to_owned()));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let started = tokio::time::Instant::now();
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(4), surface, None, None)
+            .await;
 
-    assert_eq!(status, TurnOutcomeStatus::Failed);
-    assert!(error.unwrap().contains("could not verify"));
-    assert_eq!(model.call_count(), 1);
+        assert_eq!(status, TurnOutcomeStatus::Failed);
+        assert!(tool_seen.load(std::sync::atomic::Ordering::Acquire));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(idle_secs.min(total_secs)));
+        if total_secs < idle_secs {
+            assert!(
+                elapsed < Duration::from_secs(idle_secs),
+                "duration limit did not stop the silent stream before its idle timeout"
+            );
+        }
+        let mut events = handle.rx_event.write().await;
+        let failures: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::Error { envelope, .. } => Some(envelope),
+                Event::ToolCallStarted { .. } => panic!("buffered tool was dispatched"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].code, expected_code);
+        assert_eq!(error.as_deref(), Some(failures[0].message.as_str()));
+        assert_eq!(model.call_count(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
