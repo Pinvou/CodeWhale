@@ -129,8 +129,14 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
 fn gather_project_context(workspace: &Path) -> String {
     let mut ctx = String::new();
 
+    // The composed context ships to the model, so the tree walk must honor
+    // the discovery boundary. This command layer holds no host projection,
+    // but the transcript state subtree is at a fixed location; the tool
+    // walks enforce the full denylist via the projection.
+    let transcript_free = |path: &Path| !crate::utils::is_state_transcript_path(path);
+
     // Project type summary (from existing utility).
-    let summary = crate::utils::summarize_project(workspace);
+    let summary = crate::utils::summarize_project_filtered(workspace, transcript_free);
     ctx.push_str("## Project Summary\n\n");
     ctx.push_str(&summary);
     ctx.push_str("\n\n");
@@ -187,7 +193,7 @@ fn gather_project_context(workspace: &Path) -> String {
     }
 
     // Directory tree (from existing utility).
-    let tree = crate::utils::project_tree(workspace, 3, false);
+    let tree = crate::utils::project_tree_filtered(workspace, 3, false, transcript_free);
     ctx.push_str("## Directory Structure (depth 3)\n\n```\n");
     ctx.push_str(&tree);
     ctx.push_str("\n```\n\n");

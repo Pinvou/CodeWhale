@@ -263,6 +263,17 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
         }
     }
 
+    // A scoped `git status` from inside the protected transcript directory
+    // would reveal the directory name through the collapsed untracked entry
+    // (`?? subagent-transcripts/`) - the same discovery class the walks hide.
+    if let Some(transcripts) = context.protected_subagent_transcripts()
+        && transcripts.protects(&working_dir)
+    {
+        return Err(ToolError::permission_denied(
+            "The raw sub-agent transcript is reserved for the host.",
+        ));
+    }
+
     if !working_dir.exists() {
         return Err(ToolError::invalid_input(format!(
             "Working directory does not exist: {}",
