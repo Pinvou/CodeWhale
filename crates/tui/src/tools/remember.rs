@@ -35,6 +35,14 @@ pub struct RememberTool;
 
 #[async_trait]
 impl ToolSpec for RememberTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Plan is where the model learns durable user preferences and
+        // conventions to propose; `remember` was visible and dispatchable in
+        // Plan at base and writes only to the user-owned, auto-approved
+        // memory store, never workspace files or commands.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "remember"
     }

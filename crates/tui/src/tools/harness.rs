@@ -49,6 +49,14 @@ fn parse_kind(input: &Value) -> Result<HarnessEntryKind, ToolError> {
 
 #[async_trait]
 impl ToolSpec for HarnessTool {
+    fn plan_mode_catalog_visible(&self) -> bool {
+        // Per-action family: `overview` is a Plan-admitted read-only
+        // inspection, while refine/remove stay denied at dispatch. Catalog
+        // visibility is static so a mid-turn Work→Plan switch keeps the
+        // read-only action discoverable.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "harness"
     }

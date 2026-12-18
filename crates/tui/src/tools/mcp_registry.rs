@@ -918,6 +918,8 @@ async fn sync_once(path: &Path) -> Result<(), ToolError> {
 #[async_trait::async_trait]
 impl ToolSpec for McpSyncRegistry {
     fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Read-only Registry metadata discovery and local snapshot refresh;
+        // Plan guidance uses it to find capabilities without executing them.
         true
     }
 
@@ -1024,6 +1026,9 @@ impl StartRegistryMcpServer {
 #[async_trait::async_trait]
 impl ToolSpec for StartRegistryMcpServer {
     fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Reviewed MCP discovery/start surface kept Plan-visible at base so
+        // Plan can inspect a server's tools; host approval policy still gates
+        // the call independently.
         true
     }
 

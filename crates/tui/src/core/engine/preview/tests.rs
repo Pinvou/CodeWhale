@@ -2771,3 +2771,42 @@ async fn pending_runtime_injections_make_the_body_unavailable_without_consuming_
         manifest.to_json()
     );
 }
+
+/// Preview's exact Plan tool facts count the registry-filtered Plan view:
+/// an unreviewed runtime dynamic tool is omitted from the advertised catalog
+/// exactly as dispatch would fail closed on it.
+#[tokio::test]
+async fn preview_plan_tool_facts_exclude_unreviewed_dynamic_tools() {
+    let config = deepseek_config();
+    let identity = deepseek_identity();
+    let (mut engine, _handle, _tmp) = preview_engine(&config);
+    engine.config.features.disable(Feature::Mcp);
+    let baseline_planned = plan(&config, &identity, false, "plan the change").await;
+    let mut baseline_inputs = inputs(false, Some(baseline_planned), "plan the change");
+    baseline_inputs.mode = AppMode::Plan;
+    let baseline = engine.build_request_manifest(baseline_inputs).await;
+    let baseline_tools = baseline.tools.exact().expect("exact Plan tool facts");
+
+    let dynamic_planned = plan(&config, &identity, false, "plan the change").await;
+    let mut dynamic_inputs = inputs(false, Some(dynamic_planned), "plan the change");
+    dynamic_inputs.mode = AppMode::Plan;
+    dynamic_inputs.dynamic_tools = vec![codewhale_protocol::runtime::DynamicToolSpec {
+        namespace: None,
+        name: "demo_mutating_dynamic".to_string(),
+        description: "unreviewed dynamic fixture".to_string(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        defer_loading: false,
+    }];
+    let dynamic = engine.build_request_manifest(dynamic_inputs).await;
+    let dynamic_tools = dynamic.tools.exact().expect("exact Plan tool facts");
+
+    assert_eq!(
+        dynamic_tools.catalog_tool_count, baseline_tools.catalog_tool_count,
+        "unreviewed dynamic tools must not inflate the Plan preview catalog"
+    );
+    assert_eq!(
+        dynamic_tools.active_tool_count, baseline_tools.active_tool_count,
+        "unreviewed dynamic tools must not enter the Plan preview active head"
+    );
+    assert!(!dynamic.to_json().contains("demo_mutating_dynamic"));
+}

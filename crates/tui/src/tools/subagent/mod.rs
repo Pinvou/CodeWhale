@@ -10137,6 +10137,9 @@ fn start_requests_read_only_role(input: &Value) -> bool {
 #[async_trait]
 impl ToolSpec for AgentTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Plan is the delegation/research mode: `agent` launches scoped
+        // children whose own Plan/shell/write authority is enforced by their
+        // runtime, and `agent` was visible and dispatchable in Plan at base.
         true
     }
 
