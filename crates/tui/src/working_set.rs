@@ -995,6 +995,10 @@ impl WorkingSetEntry {
     }
 }
 
+/// Optional discovery boundary for working-set entries: `false` hides the
+/// path from recording, the system-prompt block, and cache-maximal contents.
+pub type WorkingSetDiscoveryBoundary = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// Repo-aware working-set state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkingSet {
@@ -1004,6 +1008,11 @@ pub struct WorkingSet {
     pub turn: u64,
     /// Path entries keyed by workspace-relative path.
     pub entries: HashMap<String, WorkingSetEntry>,
+    /// Discovery boundary installed by the engine from the host transcript
+    /// projection. `None` in projection-less processes (the historical
+    /// behavior): every stat-verified path is eligible.
+    #[serde(skip, default)]
+    pub discovery_filter: Option<WorkingSetDiscoveryBoundary>,
 }
 
 impl WorkingSet {
@@ -1077,7 +1086,19 @@ impl WorkingSet {
             .sorted_for_prompt()
             .into_iter()
             .filter_map(|entry| {
-                let metadata = fs::metadata(workspace.join(&entry.path)).ok()?;
+                let absolute = workspace.join(&entry.path);
+                // Discovery boundary: a protected transcript path must not be
+                // listed into the prompt (and, in cache-maximal mode, must
+                // never be materialized as resident content) even when the
+                // text that seeded the entry came from a by-design receipt.
+                if self
+                    .discovery_filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter(&absolute))
+                {
+                    return None;
+                }
+                let metadata = fs::metadata(absolute).ok()?;
                 Some((entry, metadata.is_dir()))
             })
             .take(self.config.max_prompt_entries)
@@ -1231,6 +1252,13 @@ impl WorkingSet {
             else {
                 continue;
             };
+            if self
+                .discovery_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(&workspace.join(&rel)))
+            {
+                continue;
+            }
             self.record_path(rel, exists, is_dir, source);
         }
 
@@ -1674,6 +1702,61 @@ mod tests {
         ws.observe_tool_call("read_file", &input, None, tmp.path());
 
         assert!(ws.entries.contains_key("Cargo.toml"));
+    }
+
+    #[test]
+    fn discovery_boundary_hides_paths_from_recording_and_prompt() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        let archive_file = state.join("abc123.jsonl");
+        fs::write(&archive_file, "secret marker").expect("write");
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"").expect("write");
+
+        let boundary: WorkingSetDiscoveryBoundary =
+            std::sync::Arc::new(|path: &Path| !crate::utils::is_state_transcript_path(path));
+
+        // Ingestion: a receipt-echoed transcript path is not recorded.
+        let mut ws = WorkingSet::default();
+        ws.observe_tool_call(
+            "read_file",
+            &serde_json::json!({ "path": ".codewhale/state/subagent-transcripts/abc123.jsonl" }),
+            None,
+            tmp.path(),
+        );
+        assert!(
+            !ws.entries
+                .keys()
+                .any(|key| key.contains("subagent-transcripts")),
+            "hidden paths must not be recorded: {:?}",
+            ws.entries.keys().collect::<Vec<_>>()
+        );
+
+        // Recording stays off even if an entry predates the filter install
+        // (e.g. a resumed session): rendering must still hide it, in the
+        // path list and in cache-maximal contents alike.
+        ws.discovery_filter = Some(boundary);
+        ws.record_path(
+            ".codewhale/state/subagent-transcripts/abc123.jsonl".to_string(),
+            true,
+            false,
+            WorkingSetSource::ToolOutput,
+        );
+        ws.observe_tool_call(
+            "read_file",
+            &serde_json::json!({ "path": "Cargo.toml" }),
+            None,
+            tmp.path(),
+        );
+        let block = ws
+            .summary_block(tmp.path())
+            .expect("ordinary entries still render");
+        assert!(block.contains("Cargo.toml"));
+        assert!(
+            !block.contains("subagent-transcripts"),
+            "hidden path must not reach the prompt: {block}"
+        );
+        assert!(!block.contains("secret marker"));
     }
 
     #[test]
