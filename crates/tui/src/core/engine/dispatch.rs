@@ -416,23 +416,31 @@ pub(super) fn parse_completed_tool_input_for_provider(
     Ok(value)
 }
 
+/// Longest prefix of `buffer` that fits in `max_bytes` without splitting a
+/// UTF-8 character. Falls back toward byte 0 (at most three bytes of backoff)
+/// so callers can slice `buffer[..prefix.len()]` without panicking.
+fn char_boundary_prefix(buffer: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(buffer.len());
+    while !buffer.is_char_boundary(end) {
+        end -= 1;
+    }
+    &buffer[..end]
+}
+
 /// Bound the raw-arguments excerpt carried in error text.
 ///
-/// The `raw_arguments` sentinel keeps the full payload for replay, but the
-/// human- and model-facing error message must not: a hostile or broken
-/// multi-megabyte argument stream would otherwise double its memory in the
-/// error string and flood the model's context on every subsequent turn
-/// (review 6061318874).
+/// The `raw_arguments` sentinel keeps small payloads verbatim (and a bounded
+/// prefix for oversized ones), and the human- and model-facing error message
+/// must stay bounded too: a hostile or broken multi-megabyte argument stream
+/// would otherwise double its memory in the error string and flood the
+/// model's context on every subsequent turn (review 6061318874).
 pub(crate) fn bounded_raw_arguments_excerpt(buffer: &str) -> String {
     const MAX_EXCERPT_BYTES: usize = 512;
     if buffer.len() <= MAX_EXCERPT_BYTES {
         return format!("{buffer:?}");
     }
-    let mut end = MAX_EXCERPT_BYTES;
-    while !buffer.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{:?}… ({} bytes total)", &buffer[..end], buffer.len())
+    let prefix = char_boundary_prefix(buffer, MAX_EXCERPT_BYTES);
+    format!("{prefix:?}… ({} bytes total)", buffer.len())
 }
 
 pub(super) fn parse_tool_input(buffer: &str) -> Option<serde_json::Value> {
@@ -525,13 +533,37 @@ fn schema_declares_type(schema: &serde_json::Value, expected: &str) -> bool {
     }
 }
 
+/// 4 KiB prefix cap for the malformed-arguments sentinel persisted in
+/// assistant history and replayed on every later request. A broken/hostile
+/// provider can stream multi-megabyte arguments; keeping the full buffer here
+/// duplicates it into the session transcript, the live `ToolCallStarted`
+/// event, and every subsequent provider request. In-bound payloads stay
+/// verbatim so small recovery replays keep re-parsing the original text;
+/// oversized payloads keep at most this 4 KiB prefix (backed off to a char
+/// boundary) plus the truncation receipt, so the stored payload is slightly
+/// larger than 4 KiB when truncated.
+const MAX_MALFORMED_TOOL_ARGUMENTS_PREFIX_BYTES: usize = 4 * 1024;
+
+fn bounded_malformed_tool_arguments_payload(buffer: &str) -> String {
+    if buffer.len() <= MAX_MALFORMED_TOOL_ARGUMENTS_PREFIX_BYTES {
+        return buffer.to_string();
+    }
+    let prefix = char_boundary_prefix(buffer, MAX_MALFORMED_TOOL_ARGUMENTS_PREFIX_BYTES);
+    format!("{prefix}…[truncated: {} bytes total]", buffer.len())
+}
+
 /// The shared malformed-arguments sentinel (`raw_arguments`). `pub(crate)`
 /// so the blocking response decoder can represent one malformed Moonshot
 /// call through the same per-tool shape instead of failing the whole
 /// response (review 4689524205); the engine remains the only consumer that
 /// turns it into a tool error.
+///
+/// Payloads of at most 4 KiB are carried verbatim; oversized payloads are
+/// bounded to a 4 KiB char-boundary prefix plus a truncation receipt so a
+/// hostile multi-megabyte buffer cannot enter assistant history, replay, or
+/// checkpoints at full size.
 pub(crate) fn malformed_tool_arguments_input(buffer: &str) -> serde_json::Value {
-    json!({ "raw_arguments": buffer })
+    json!({ "raw_arguments": bounded_malformed_tool_arguments_payload(buffer) })
 }
 
 pub(super) fn malformed_tool_arguments_error(buffer: &str) -> String {
@@ -784,6 +816,83 @@ mod schema_json_container_tests {
             parse_completed_tool_input_for_provider(crate::config::ApiProvider::Openai, "[]")
                 .unwrap(),
             json!([])
+        );
+    }
+
+    #[test]
+    fn malformed_arguments_sentinel_bounds_oversized_payloads() {
+        let small = "{\"path\":\"README.md\"";
+        assert_eq!(
+            malformed_tool_arguments_input(small),
+            json!({ "raw_arguments": small })
+        );
+
+        let large = format!("{}{}", "a".repeat(4096), "z".repeat(8192));
+        let value = malformed_tool_arguments_input(&large);
+        let payload = value["raw_arguments"].as_str().expect("string payload");
+        assert_eq!(
+            payload,
+            format!(
+                "{}…[truncated: {} bytes total]",
+                "a".repeat(4096),
+                large.len()
+            )
+        );
+        assert!(payload.len() < large.len());
+
+        // Exactly 4096 bytes stays verbatim (no receipt).
+        let exact = "a".repeat(4096);
+        assert_eq!(
+            malformed_tool_arguments_input(&exact),
+            json!({ "raw_arguments": exact })
+        );
+        // One byte over truncates at the 4096-byte prefix.
+        let over = "a".repeat(4097);
+        assert_eq!(
+            malformed_tool_arguments_input(&over),
+            json!({
+                "raw_arguments": format!(
+                    "{}…[truncated: 4097 bytes total]",
+                    "a".repeat(4096)
+                )
+            })
+        );
+
+        // 4-byte aligned multibyte: 2000 crabs = 8000 bytes; byte 4096 is a
+        // char boundary (1024 whole crabs).
+        let multibyte = "🦀".repeat(2000);
+        assert_eq!(
+            malformed_tool_arguments_input(&multibyte),
+            json!({
+                "raw_arguments": format!(
+                    "{}…[truncated: 8000 bytes total]",
+                    "🦀".repeat(1024)
+                )
+            })
+        );
+        // Exactly 4096 bytes of multibyte stays verbatim.
+        let exact_multibyte = "🦀".repeat(1024);
+        assert_eq!(exact_multibyte.len(), 4096);
+        assert_eq!(
+            malformed_tool_arguments_input(&exact_multibyte),
+            json!({ "raw_arguments": exact_multibyte })
+        );
+
+        // Non-aligned multibyte: "a" + 2000 crabs = 8001 bytes. Byte 4096
+        // falls inside the 1024th crab (starts at 4093), so the prefix must
+        // back off to the char boundary at 4093 ("a" + 1023 crabs).
+        let unaligned = format!("a{}", "🦀".repeat(2000));
+        assert_eq!(unaligned.len(), 8001);
+        assert!(!unaligned.is_char_boundary(4096));
+        let expected_prefix = format!("a{}", "🦀".repeat(1023));
+        assert_eq!(expected_prefix.len(), 4093);
+        assert_eq!(
+            malformed_tool_arguments_input(&unaligned),
+            json!({
+                "raw_arguments": format!(
+                    "{expected_prefix}…[truncated: 8001 bytes total]"
+                )
+            })
         );
     }
 
