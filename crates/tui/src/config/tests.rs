@@ -14512,3 +14512,33 @@ fn strict_tool_mode_for_route_excludes_non_chat_wires() {
         None,
     ));
 }
+
+#[test]
+fn minimax_m3_messages_gate_covers_the_wire_selected_route() {
+    use crate::config::is_exact_minimax_anthropic_m3_route;
+
+    // The wire-selected route (provider "minimax" + wire "anthropic") lands
+    // on the vendor anthropic URL and speaks the same M3 dialect as the
+    // legacy MinimaxAnthropic kind; the chat default URL is a different
+    // dialect and stays excluded.
+    assert!(is_exact_minimax_anthropic_m3_route(
+        ApiProvider::MinimaxAnthropic,
+        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        DEFAULT_MINIMAX_MODEL,
+    ));
+    assert!(is_exact_minimax_anthropic_m3_route(
+        ApiProvider::Minimax,
+        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        DEFAULT_MINIMAX_MODEL,
+    ));
+    assert!(!is_exact_minimax_anthropic_m3_route(
+        ApiProvider::Minimax,
+        DEFAULT_MINIMAX_BASE_URL,
+        DEFAULT_MINIMAX_MODEL,
+    ));
+    assert!(!is_exact_minimax_anthropic_m3_route(
+        ApiProvider::Minimax,
+        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        "MiniMax-M2.7",
+    ));
+}

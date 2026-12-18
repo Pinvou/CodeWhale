@@ -10829,19 +10829,32 @@ pub(crate) fn is_exact_minimax_m3_route(
 
 /// Whether a route is exactly MiniMax-M3 on a first-party Anthropic-compatible
 /// Messages endpoint. The wire supports adaptive/disabled thinking, but no
-/// distinct effort tier.
+/// distinct effort tier. Both identities that land on that endpoint qualify:
+/// the legacy `MinimaxAnthropic` kind and the wire-selected route
+/// (`provider = "minimax"` + `wire = "anthropic"`, introduced when the route
+/// resolver started honoring the Fixed dual-wire override).
 #[must_use]
 pub(crate) fn is_exact_minimax_anthropic_m3_route(
     provider: ApiProvider,
     base_url: &str,
     model: &str,
 ) -> bool {
-    provider == ApiProvider::MinimaxAnthropic
+    let first_party_anthropic_url = (provider == ApiProvider::MinimaxAnthropic
         && codewhale_config::provider::is_exact_minimax_anthropic_route(
             codewhale_config::ProviderKind::MinimaxAnthropic,
             base_url,
-        )
-        && model.trim().eq_ignore_ascii_case(DEFAULT_MINIMAX_MODEL)
+        ))
+        || (provider == ApiProvider::Minimax
+            && (codewhale_config::provider::is_exact_https_route(
+                base_url,
+                "api.minimax.io",
+                "anthropic",
+            ) || codewhale_config::provider::is_exact_https_route(
+                base_url,
+                "api.minimaxi.com",
+                "anthropic",
+            )));
+    first_party_anthropic_url && model.trim().eq_ignore_ascii_case(DEFAULT_MINIMAX_MODEL)
 }
 
 #[must_use]

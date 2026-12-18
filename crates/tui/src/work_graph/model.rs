@@ -181,6 +181,31 @@ pub(crate) fn constrained_effective_reasoning_for_route(
     }
 
     if provider == ApiProvider::Minimax {
+        // A wire-selected Minimax route (provider "minimax" +
+        // wire = "anthropic") carries the vendor anthropic URL as its endpoint
+        // identity and speaks the same M3 Messages dialect as the legacy
+        // MinimaxAnthropic kind; gate it by that URL instead of the identity.
+        if codewhale_config::provider::is_exact_https_route(
+            endpoint_identity,
+            "api.minimax.io",
+            "anthropic",
+        ) || codewhale_config::provider::is_exact_https_route(
+            endpoint_identity,
+            "api.minimaxi.com",
+            "anthropic",
+        ) {
+            if crate::config::is_exact_minimax_anthropic_m3_route(
+                provider,
+                endpoint_identity,
+                model,
+            ) {
+                return Some(match requested {
+                    Off | Auto => requested,
+                    _ => ThinkingEnabledGranularityUnavailable,
+                });
+            }
+            return Some(Unavailable);
+        }
         if crate::config::is_exact_minimax_m3_route(provider, endpoint_identity, model) {
             return Some(match requested {
                 Off | Auto => requested,
