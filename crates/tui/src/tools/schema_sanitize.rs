@@ -16936,6 +16936,72 @@ mod review_wave_tests {
     }
 
     #[test]
+    fn nullable_type_array_three_members_route_keywords_per_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": ["object", "array", "null"],
+                    "properties": {"x": {"type": "string"}},
+                    "items": {"type": "string"}
+                }
+            }
+        }))
+        .expect("a three-member type array projects each keyword to its own surviving branch");
+        assert_eq!(
+            wire["properties"]["value"],
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}}
+                    },
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_nested_inside_projected_properties_reenters_the_expansion() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "outer": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "inner": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("a nullable union nested inside a projected properties value expands the same way");
+        assert_eq!(
+            wire["properties"]["outer"],
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "inner": {
+                                "anyOf": [
+                                    {"type": "array", "items": {"type": "string"}},
+                                    {"type": "null"}
+                                ]
+                            }
+                        }
+                    },
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
     fn root_type_array_with_a_live_extra_member_fails_closed() {
         let err = strict_lane(json!({
             "type": ["object", "string"],
