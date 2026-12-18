@@ -282,15 +282,17 @@ html[lang="ko"] h3 {
 }
 
 @media (max-width: 640px) {
-  h1 .font-cjk {
-    display: inline-block;
-    font-size: clamp(1.6rem, 7.5vw, 2.2rem);
-    overflow-wrap: anywhere;
+  @layer base {
+    h1 .font-cjk {
+      display: inline-block;
+      font-size: clamp(1.6rem, 7.5vw, 2.2rem);
+      overflow-wrap: anywhere;
+    }
+    /* Keep headings inside the viewport without inserting awkward English hyphens. */
+    h1, h2 { hyphens: auto; }
+    html[lang="en"] h1,
+    html[lang="en"] h2 { hyphens: none; }
   }
-  /* Keep headings inside the viewport without inserting awkward English hyphens. */
-  h1, h2 { hyphens: auto; }
-  html[lang="en"] h1,
-  html[lang="en"] h2 { hyphens: none; }
 }
 
 /* ---------- structural primitives ---------- */

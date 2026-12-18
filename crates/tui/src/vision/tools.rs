@@ -1255,3 +1255,7 @@ mod tests {
         assert!(!receipts[3].headers.contains_key("x-pinvou-context-id"));
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod transport_tests;

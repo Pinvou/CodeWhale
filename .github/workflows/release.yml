@@ -176,6 +176,8 @@ jobs:
           # ci.yml's "Run tests" step. Without it this gate runs the deep
           # engine/runtime futures on a stack that never ships.
           RUST_MIN_STACK: '16777216'
+      - name: Vendored unicode-width patch tests
+        run: cargo test -p unicode-width --locked
       - name: Protocol schema parity
         run: cargo test -p codewhale-protocol --test parity_protocol --locked
       - name: State persistence parity

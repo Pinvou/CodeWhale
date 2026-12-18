@@ -69,15 +69,16 @@ ignore = [
 # - fancy-regex 0.16 vs 0.20 — blocked on syntect (0.16) vs jsonschema 0.61 (0.20)
 # - windows-sys 0.59 vs 0.101 — 0.59.0 survives via fd-lock 4 (in-graph) and
 #   teletypewriter 0.5.32 (dev-only, via the rio-vt long-running-test
-#   harness), both cfg(windows); 0.101.0 arrived with the newer anstream /
-#   anstyle-wincon / console / async-signal / polling bumps in this refresh.
+#   harness), both cfg(windows); 0.101.0 arrived with the newer anstyle-query /
+#   anstyle-wincon / async-signal / dirs-sys / polling bumps in this refresh.
 #   The workspace's 0.61.2 line stays out of duplicate detection because the
 #   portable-pty and rust-i18n skip-tree roots below reach an instance of it.
-# - windows-link 0.101.0 vs 0.2.1 — 0.101.0 arrived with console 0.16.8's
+# - windows-link 0.101.0 vs 0.2.1 — 0.101.0 arrived with console 0.16.8 and
 #   windows-sys 0.101.0; 0.2.1 is reached through the same skip-tree roots.
-# - getrandom 0.2/0.3/0.4 and base64 0.22/0.23 — hidden by the oauth2 skip-tree
-#   root below (base64 0.22 and getrandom 0.2/0.3 come through oauth2 and its
-#   wasm-only edges).
+# - getrandom 0.2/0.3/0.4 and base64 0.22/0.23 — oauth2's skip-tree root below
+#   hides getrandom 0.2 and base64 0.22; getrandom 0.3 is wasm32-only via
+#   jsonschema and outside the [graph] target union; getrandom 0.4/base64 0.23
+#   are the surviving versions.
 # The graph is the union of shipped targets ([graph]), so resolution is
 # host-independent. cargo-deny's duplicate check omits dev-only edges by
 # default (multiple-versions-include-dev = false), and skip-tree roots hide
@@ -86,10 +87,11 @@ ignore = [
 # below (a skip for a crate outside the graph trips unmatched-skip, and a
 # skip for a single-version crate trips unnecessary-skip). The windows_* DLL
 # entries the union sees are single-version (the rest are target-filtered);
-# the lock-only windows-sys 0.52.0 / ring 0.17.14 / untrusted 0.7.1 residue
-# from rustls-webpki's weak optional edges is unreachable, and 0.42.0 is
-# reached only through the dev-only rio-vt/corcovado edge, so neither needs a
-# skip.
+# the lock-only windows-sys 0.52.0 / ring 0.17.14 residue from rustls-webpki's
+# weak optional ring edge is unreachable, as is x509-parser 0.18.1 /
+# untrusted 0.7.1 from rcgen's weak x509-parser edge plus aws-lc-rs's optional
+# ring-io/ring-sig-verify untrusted dependency; 0.42.0 is reached only through
+# the dev-only rio-vt/corcovado edge, so none needs a skip.
 multiple-versions = "warn"
 wildcards = "deny"
 # Explicitly allow the surviving duplicates so `cargo deny` does not warn

@@ -1,13 +1,63 @@
 //! End-to-end tests for the Workflow JS runtime against a fake driver.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use codewhale_workflow_js::testing::{FakeDriver, FakeReply};
 use codewhale_workflow_js::{
-    ProgressEvent, WORKFLOW_LIFETIME_CAP, WorkflowJsError, WorkflowRunCancel, WorkflowVm,
+    BudgetSnapshot, DriverError, ProgressEvent, SpawnedTask, TaskRequest, WORKFLOW_LIFETIME_CAP,
+    WorkflowDriver, WorkflowJsError, WorkflowRunCancel, WorkflowVm,
 };
 use serde_json::json;
+
+/// Cancel the run synchronously when the script emits a specific log line.
+/// Used to prove cancellation lands before diagnostic getters run.
+struct CancelOnLogDriver {
+    inner: Arc<FakeDriver>,
+    cancel: WorkflowRunCancel,
+    trigger: &'static str,
+    fired: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl WorkflowDriver for CancelOnLogDriver {
+    async fn spawn_task(&self, request: TaskRequest) -> Result<SpawnedTask, DriverError> {
+        self.inner.spawn_task(request).await
+    }
+
+    fn cancel_all(&self) {
+        self.inner.cancel_all();
+    }
+
+    fn budget(&self) -> BudgetSnapshot {
+        self.inner.budget()
+    }
+
+    fn progress(&self, event: ProgressEvent) {
+        if matches!(&event, ProgressEvent::Log { message } if message == self.trigger)
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            self.cancel.cancel();
+        }
+        self.inner.progress(event);
+    }
+}
+
+async fn wait_for_log(driver: &Arc<FakeDriver>, message: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if driver.events().iter().any(
+                |event| matches!(event, ProgressEvent::Log { message: seen } if seen == message),
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected log event {message:?}"));
+}
 
 async fn run(
     driver: &Arc<FakeDriver>,
@@ -2506,6 +2556,28 @@ async fn a_string_thrown_from_a_queued_job_is_reported_verbatim() {
 }
 
 #[tokio::test]
+async fn null_and_undefined_queued_job_throws_stringify() {
+    for (script, expected) in [
+        (
+            r#"queueMicrotask(() => { throw null; }); await null;"#,
+            "null",
+        ),
+        (
+            r#"queueMicrotask(() => { throw undefined; }); await null;"#,
+            "undefined",
+        ),
+    ] {
+        let driver = Arc::new(FakeDriver::new());
+        let result = run(&driver, script, json!(null)).await;
+        let message = script_message(result);
+        assert!(
+            message.contains(expected),
+            "primitive throw should stringify as {expected}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn lone_surrogate_error_messages_are_decoded_lossily() {
     for script in [
         r#"queueMicrotask(() => { throw new Error('a\uD800b'); }); await null;"#,
@@ -2572,6 +2644,45 @@ async fn cancellation_wins_over_a_pending_queued_job() {
     );
 }
 
+#[tokio::test]
+async fn cancellation_before_extraction_skips_diagnostic_getters() {
+    let inner = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let driver = Arc::new(CancelOnLogDriver {
+        inner: inner.clone(),
+        cancel: cancel.clone(),
+        trigger: "cancel-before-throw",
+        fired: AtomicBool::new(false),
+    });
+    let result = WorkflowVm::new()
+        .run_script_with_cancel(
+            r#"
+            queueMicrotask(() => {
+                log('cancel-before-throw');
+                throw { get message() { log('extracted'); return 'boom'; } };
+            });
+            await null;
+            return 'unreachable';
+            "#,
+            json!(null),
+            driver as Arc<dyn WorkflowDriver>,
+            cancel,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancelled run must stay Cancelled: {result:?}"
+    );
+    assert!(
+        !inner
+            .events()
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::Log { message } if message == "extracted")),
+        "cancellation must win before diagnostic getters run: {:?}",
+        inner.events()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_during_queued_job_exception_extraction_stays_cancelled() {
     let driver = Arc::new(FakeDriver::new());
@@ -2583,19 +2694,19 @@ async fn cancellation_during_queued_job_exception_extraction_stays_cancelled() {
             .run_script_with_cancel(
                 r#"
                 queueMicrotask(() => {
-                    throw { get message() { while (true) {} } };
+                    throw { get message() { log('getter-started'); while (true) {} } };
                 });
                 await null;
                 return 'unreachable';
                 "#,
                 json!(null),
-                run_driver as Arc<dyn codewhale_workflow_js::WorkflowDriver>,
+                run_driver as Arc<dyn WorkflowDriver>,
                 run_cancel,
             )
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_log(&driver, "getter-started").await;
     cancel.cancel();
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle)
@@ -2618,18 +2729,18 @@ async fn cancellation_interrupting_a_busy_queued_job_stays_cancelled() {
         WorkflowVm::new()
             .run_script_with_cancel(
                 r#"
-                queueMicrotask(() => { while (true) {} });
+                queueMicrotask(() => { log('job-started'); while (true) {} });
                 await null;
                 return 'unreachable';
                 "#,
                 json!(null),
-                run_driver as Arc<dyn codewhale_workflow_js::WorkflowDriver>,
+                run_driver as Arc<dyn WorkflowDriver>,
                 run_cancel,
             )
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_log(&driver, "job-started").await;
     cancel.cancel();
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle)

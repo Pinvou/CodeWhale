@@ -194,9 +194,10 @@ mod tests {
 
     #[test]
     fn validates_idn_email_and_hostname_formats() {
-        // jsonschema 0.61 gates IDN format validators behind its non-default
-        // `idna` feature; enabling it keeps Draft-07 `format` assertions
-        // rejecting invalid IDN values instead of silently ignoring them.
+        // jsonschema 0.61 gates IDN format validators behind its `idna`
+        // feature; the workspace disables default features, so it must be
+        // enabled explicitly to keep Draft-07 `format` assertions rejecting
+        // invalid IDN values instead of silently ignoring them.
         let validator = compile_schema(&json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
             "type": "object",
@@ -213,8 +214,13 @@ mod tests {
                 r#"{"email":"not-an-email","host":"example.com"}"#,
                 "idn-email",
             ),
+            (r#"{"email":"a@-.gr","host":"example.com"}"#, "idn-email"),
             (
                 r#"{"email":"user@example.com","host":"-bad-.com"}"#,
+                "idn-hostname",
+            ),
+            (
+                r#"{"email":"user@example.com","host":"-実例"}"#,
                 "idn-hostname",
             ),
         ] {

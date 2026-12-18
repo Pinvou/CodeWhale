@@ -231,7 +231,16 @@ fn html_to_markdown_with_base_url(
         .add_handler(
             vec!["a"],
             move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
-                let href = element.node.attr("href").map(|value| value.to_string());
+                // htmd's built-in anchor handler keeps the last matching
+                // href/title attribute; SVG <a> can expose both href and
+                // xlink:href with local name "href", so iteration order matters.
+                let href = element
+                    .node
+                    .attrs()
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| *name == "href")
+                    .map(|(_, value)| value.to_string());
                 let Some(destination) = href
                     .as_deref()
                     .and_then(|href| resolve_relative_http_href(&base_url, href))
@@ -253,8 +262,11 @@ fn html_to_markdown_with_base_url(
                 let destination = escape_link_destination(&destination);
                 let title = element
                     .node
-                    .attr("title")
-                    .map(|title| escape_link_title(&title))
+                    .attrs()
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| *name == "title")
+                    .map(|(_, title)| escape_link_title(title))
                     .map_or_else(String::new, |title| format!(" \"{title}\""));
                 Some(format!("[{content}]({destination}{title})").into())
             },
@@ -1009,6 +1021,29 @@ b</a></code></pre>"#,
             let absolute_md =
                 html_to_markdown_with_base_url(&absolute_html, &base).expect("absolute markdown");
             assert_eq!(relative_md, absolute_md, "html: {relative_html}");
+        }
+    }
+
+    #[test]
+    fn svg_dual_href_xlink_uses_the_last_attribute_like_htmd() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let cases = [
+            (
+                r#"<svg><a xlink:href="/b" href="https://a.example/">Go</a></svg>"#,
+                "[Go](https://a.example/)",
+            ),
+            (
+                r#"<svg><a href="/a" xlink:href="/b">Go</a></svg>"#,
+                "[Go](https://example.com/b)",
+            ),
+        ];
+        for (html, expected) in cases {
+            let markdown =
+                html_to_markdown_with_base_url(html, &base).expect("markdown conversion");
+            assert!(
+                markdown.contains(expected),
+                "html={html} markdown={markdown}"
+            );
         }
     }
 

@@ -2444,7 +2444,7 @@ pub struct ShellManager {
     default_workspace: PathBuf,
     sandbox_manager: SandboxManager,
     sandbox_policy: ExecutionSandboxPolicy,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_env = "ohos")))]
     terminal_scope: Option<Arc<super::terminal_session::TerminalScope>>,
     foreground_background_requested: bool,
     /// Directory for lowercase-`bash` complete-output spill files
@@ -2491,7 +2491,7 @@ impl ShellManager {
             default_workspace: workspace,
             sandbox_manager: SandboxManager::new(),
             sandbox_policy: ExecutionSandboxPolicy::default(),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_env = "ohos")))]
             terminal_scope: None,
             foreground_background_requested: false,
             output_spill_dir: None,
@@ -2745,12 +2745,12 @@ impl ShellManager {
         self.sandbox_manager.set_denied_read_subpaths(paths);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_env = "ohos")))]
     pub(crate) fn prepare_persistent_terminal(&self, spec: &CommandSpec) -> ExecEnv {
         self.sandbox_manager.prepare(spec)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_env = "ohos")))]
     pub(crate) fn terminal_scope(&self) -> Option<Arc<super::terminal_session::TerminalScope>> {
         self.terminal_scope.clone()
     }
@@ -2758,7 +2758,7 @@ impl ShellManager {
     /// Retire the host-owned interactive PTYs without affecting Bash jobs or
     /// terminals managed by other sessions.
     pub fn close_owned_terminals(&self) -> Result<()> {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_env = "ohos")))]
         if let Some(scope) = self.terminal_scope.as_ref() {
             scope.close().map_err(anyhow::Error::msg)?;
         }
@@ -4638,14 +4638,14 @@ pub fn new_owned_terminal_shell_manager(
     authorize: impl Fn() -> bool + Send + Sync + 'static,
 ) -> SharedShellManager {
     let mut manager = ShellManager::new(workspace);
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_env = "ohos")))]
     {
         manager.terminal_scope = Some(Arc::new(super::terminal_session::TerminalScope::new(
             session_id,
             Arc::new(authorize),
         )));
     }
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(target_env = "ohos"))))]
     let _ = (&mut manager, session_id, authorize);
     Arc::new(Mutex::new(manager))
 }

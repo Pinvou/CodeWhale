@@ -304,7 +304,7 @@ pub fn char_iter_width_cjk<S: DoubleEndedIterator<Item = char>>(s: S) -> usize {
 
 #[cfg(test)]
 mod override_tests {
-    use crate::{UnicodeWidthChar, UnicodeWidthStr, char_iter_width};
+    use crate::{char_iter_width, UnicodeWidthChar, UnicodeWidthStr};
 
     #[test]
     fn char_iter_width_matches_the_overridden_str_width() {

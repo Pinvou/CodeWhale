@@ -74,8 +74,11 @@ describe("declared Node engines", () => {
     expect(accepts(declared as string, [22, 18, 9], "declared")).toBe(false);
     expect(accepts(declared as string, [22, 19, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [23, 0, 0], "declared")).toBe(false);
+    expect(accepts(declared as string, [24, 0, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [24, 1, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [25, 0, 0], "declared")).toBe(false);
     expect(accepts(declared as string, [26, 0, 0], "declared")).toBe(true);
+    expect(() => parseClause("~22.19.0", "test")).toThrow(/unsupported engines clause/);
+    expect(() => parseClause("22.x", "test")).toThrow(/unsupported engines clause/);
   });
 });

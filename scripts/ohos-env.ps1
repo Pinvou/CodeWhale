@@ -1,5 +1,13 @@
 $ErrorActionPreference = "Stop"
 
+# On Windows, cmake-rs passes no -G for a non-Windows target such as OHOS, so
+# CMake would fall back to its host default (Visual Studio generators), which
+# do not drive the OHOS SDK toolchain. Default to Ninja unless the caller
+# already chose a generator.
+if ([string]::IsNullOrWhiteSpace($env:CMAKE_GENERATOR)) {
+    $env:CMAKE_GENERATOR = "Ninja"
+}
+
 function Stop-OhosEnv {
     param([string]$Message)
 

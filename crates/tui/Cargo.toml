@@ -47,8 +47,10 @@ codewhale-workflow = { path = "../workflow", version = "0.9.12" }
 codewhale-workflow-js = { path = "../workflow-js", version = "0.9.12" }
 async-stream = "0.3.6"
 async-trait.workspace = true
-# 0.23's default enables the optional `simd-unsafe` module; match 0.22's
-# scalar build by opting into only `std`.
+# Keep the direct feature list minimal (`std` only). Workspace feature
+# unification still enables base64's default `simd-unsafe` through reqwest /
+# hyper-util / plist / serde-saphyr; CodeWhale calls only scalar presets
+# (STANDARD, URL_SAFE_NO_PAD) via GeneralPurpose.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 axum.workspace = true
 clap.workspace = true

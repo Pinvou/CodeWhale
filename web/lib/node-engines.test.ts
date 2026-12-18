@@ -65,14 +65,17 @@ describe("declared Node engines", () => {
     const vitest = read("../node_modules/vitest/package.json");
     const eslint = read("../node_modules/eslint/package.json");
     const wrangler = read("../node_modules/wrangler/package.json");
+    const next = read("../node_modules/next/package.json");
     const declared = pkg.engines?.node;
     const vitestRange = vitest.engines?.node;
     const eslintRange = eslint.engines?.node;
     const wranglerRange = wrangler.engines?.node;
+    const nextRange = next.engines?.node;
     expect(declared).toBeTypeOf("string");
     expect(vitestRange).toBeTypeOf("string");
     expect(eslintRange).toBeTypeOf("string");
     expect(wranglerRange).toBeTypeOf("string");
+    expect(nextRange).toBeTypeOf("string");
 
     for (const clause of parseRange(declared as string, "package.json")) {
       expect(
@@ -87,6 +90,10 @@ describe("declared Node engines", () => {
         accepts(wranglerRange as string, clause.min, `wrangler ${wranglerRange}`),
         `declared floor ${clause.min.join(".")} must be inside wrangler's ${wranglerRange}`,
       ).toBe(true);
+      expect(
+        accepts(nextRange as string, clause.min, `next ${nextRange}`),
+        `declared floor ${clause.min.join(".")} must be inside next's ${nextRange}`,
+      ).toBe(true);
     }
 
     // Regression pins for the drift this guards (review 6027839559):
@@ -96,8 +103,11 @@ describe("declared Node engines", () => {
     expect(accepts(declared as string, [22, 18, 9], "declared")).toBe(false);
     expect(accepts(declared as string, [22, 19, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [23, 0, 0], "declared")).toBe(false);
+    expect(accepts(declared as string, [24, 0, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [24, 1, 0], "declared")).toBe(true);
     expect(accepts(declared as string, [25, 0, 0], "declared")).toBe(false);
     expect(accepts(declared as string, [26, 0, 0], "declared")).toBe(true);
+    expect(() => parseClause("~22.19.0", "test")).toThrow(/unsupported engines clause/);
+    expect(() => parseClause("22.x", "test")).toThrow(/unsupported engines clause/);
   });
 });

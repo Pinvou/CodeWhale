@@ -8,6 +8,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/**'
+      - 'patches/**'
       - 'scripts/ohos/**'
       - 'scripts/ohos-env.sh'
       - 'scripts/ohos-env.ps1'
@@ -19,6 +20,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/**'
+      - 'patches/**'
       - 'scripts/ohos/**'
       - 'scripts/ohos-env.sh'
       - 'scripts/ohos-env.ps1'
@@ -31,8 +33,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ohos-${{ github.event.pull_request.number || github.ref }}
-  # Same as ci.yml: cancel superseded PR heads only; never cancel main pushes.
+  # Same as ci.yml: PRs share a head group; pushes/dispatch are keyed by SHA so
+  # a queued run cannot cancel a pending push run in the same ref group.
+  group: ${{ github.event_name == 'pull_request' && format('ohos-pr-{0}', github.event.pull_request.number) || format('ohos-{0}-{1}', github.workflow, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

@@ -65,6 +65,11 @@ jobs:
         # Path-patched dependency outside the workspace members; nextest never
         # runs its unit or restored upstream integration tests otherwise.
         run: cargo test -p unicode-width --locked
+      - name: Test npm wrapper and installer scripts
+        run: |
+          node --test npm/codewhale/test/*.test.js
+          node --test scripts/release/install-safety.test.js
+          node .github/scripts/release-workflows.test.js
       - name: Check lockfile drift
         run: git diff --exit-code -- Cargo.lock
 

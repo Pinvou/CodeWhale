@@ -182,8 +182,9 @@ Three properties this relies on:
   waits out a stalled multi-megabyte asset download, and no timeout is doing the
   choosing.
 - **Manifest and binary come from the same source.** CNB builds its own
-  artifacts from the tagged source (musl-static, not GitHub's glibc build), so
-  the two manifests describe different bytes and are not interchangeable. The
+  artifacts from the tagged source (musl-static built independently, not the
+  GitHub release build), so the two manifests describe different bytes and are
+  not interchangeable. The
   winning source supplies both, and a checksum mismatch fails the update rather
   than falling back to the loser.
 - **Selection never changes which release is installed.** The tag still comes

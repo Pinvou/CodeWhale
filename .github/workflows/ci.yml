@@ -197,7 +197,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
       - name: Check version drift
         # Checks 7 and 12 audit the previous-tag..HEAD commit range, not this
         # tree, so a receipt another merge forgot reddens every open PR. They
@@ -223,6 +223,8 @@ jobs:
           node .github/scripts/release-workflows.test.js
           node --test scripts/release/assemble-release-assets.test.js
           node --test scripts/release/ensure-release-assets-absent.test.js
+          node --test npm/codewhale/test/*.test.js
+          node --test scripts/release/install-safety.test.js
       - name: Run runtime web client tests
         # crates/tui/tests/runtime_web_client.test.mjs exercises the embedded
         # web client's event/snapshot state machine; it ran nowhere before.

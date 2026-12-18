@@ -362,10 +362,11 @@ async fn run_in_vm(
             if cancel.is_cancelled() {
                 Err(WorkflowJsError::Cancelled)
             } else {
+                let fallback = job_err.to_string();
                 let message = context
                     .async_with(async |ctx| job_exception_message(&ctx, job_err))
                     .await
-                    .unwrap_or_else(|_| "a queued job threw an exception".to_string());
+                    .unwrap_or(fallback);
                 // Extracting name/message/stack runs user getters while the
                 // context is alive; cancellation may arrive during one of them
                 // and abort it, so re-check before classifying the failure.
@@ -538,10 +539,9 @@ fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError 
 
 /// Convert a JS value through `ToString` semantics and decode WTF-8 lossily,
 /// so lone surrogates become U+FFFD instead of discarding the whole message.
+/// Object properties that are null/undefined are filtered out by
+/// `object_property_lossy_string`'s `Option<Value>` read before reaching this.
 fn value_to_lossy_string<'js>(value: Value<'js>) -> Option<String> {
-    if value.is_null() || value.is_undefined() {
-        return None;
-    }
     let coerced = value
         .get::<rquickjs::Coerced<rquickjs::String<'js>>>()
         .ok()?;

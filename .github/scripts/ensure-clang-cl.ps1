@@ -14,7 +14,7 @@ foreach ($root in $programFiles) {
     $candidates += (Join-Path $root "LLVM\bin\clang-cl.exe")
     $vsRoot = Join-Path $root "Microsoft Visual Studio"
     if (Test-Path -LiteralPath $vsRoot) {
-        foreach ($year in @("2022", "2019")) {
+        foreach ($year in @("18", "2022", "2019")) {
             foreach ($edition in @("Enterprise", "Professional", "Community", "BuildTools")) {
                 foreach ($arch in @("ARM64", "x64")) {
                     $candidates += (Join-Path $vsRoot "$year\$edition\VC\Tools\Llvm\$arch\bin\clang-cl.exe")
@@ -24,12 +24,15 @@ foreach ($root in $programFiles) {
     }
 }
 
-$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-if (Test-Path -LiteralPath $vswhere) {
-    $installPath = & $vswhere -latest -products * -property installationPath 2>$null | Select-Object -First 1
-    if ($installPath) {
-        foreach ($arch in @("ARM64", "x64")) {
-            $candidates += (Join-Path $installPath "VC\Tools\Llvm\$arch\bin\clang-cl.exe")
+if (${env:ProgramFiles(x86)}) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+        $installPaths = & $vswhere -all -products * -property installationPath 2>$null
+        foreach ($installPath in $installPaths) {
+            if (-not $installPath) { continue }
+            foreach ($arch in @("ARM64", "x64")) {
+                $candidates += (Join-Path $installPath "VC\Tools\Llvm\$arch\bin\clang-cl.exe")
+            }
         }
     }
 }
@@ -40,7 +43,7 @@ if (-not $clangClPath) {
 }
 
 $binDir = Split-Path -Parent $clangClPath
-if (($env:PATH -split ';') -notcontains $binDir) {
+if ($env:GITHUB_PATH -and (($env:PATH -split ';') -notcontains $binDir)) {
     $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 }
 & $clangClPath --version
