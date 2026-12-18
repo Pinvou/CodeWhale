@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use codewhale_config::provider::{WireFormat, wire_dialect_override};
+use codewhale_config::provider::WireFormat;
 use codewhale_config::route::{
     LimitField, LogicalModelRef, OverrideSource, ReadyRouteCandidate, RouteLimits, RouteRequest,
     RouteResolver, SourcedLimitOverride, WireModelId,
@@ -452,12 +452,14 @@ pub(crate) fn resolve_unpinned_model_candidate(
 /// while fresh; this prevents generic Moonshot or stale metadata from being
 /// inherited by a membership-plan route.
 ///
-/// `custom_wire_override` must carry the dialect of the same table that
-/// supplied `base_url_override` when `provider` is
-/// [`ApiProvider::Custom`] — pass [`custom_wire_override_for`] on the config
-/// the base URL came from. A `None` here resolves a Custom route under the
-/// static Chat policy, which is only correct for callers that never consume
-/// `candidate.protocol()`.
+/// `custom_wire_override` must carry the wire override of the same table that
+/// supplied `base_url_override` — pass [`route_wire_override_for`] on the
+/// config the base URL came from. That covers `Custom` tables and the Fixed
+/// dual-wire families whose `wire = "anthropic"` also selects their vendor
+/// Anthropic endpoint. A `None` here resolves a `Custom` route under the
+/// static Chat policy and a Fixed dual-wire route under its descriptor policy,
+/// which is only correct for callers that never consume `candidate.protocol()`
+/// or `candidate.endpoint()`.
 pub(crate) fn resolve_route_candidate_with_context_metadata(
     provider: ApiProvider,
     model_selector: Option<&str>,
@@ -479,6 +481,35 @@ pub(crate) fn resolve_route_candidate_with_context_metadata(
     )
 }
 
+/// Wire-format override for any route that reads a per-config `wire` key:
+/// `Custom` tables and the Fixed dual-wire families (`Minimax`,
+/// `ModelstudioTokenPlan`, `ModelstudioCodingPlan`). The base-URL resolvers
+/// for the Fixed families already select the vendor Anthropic endpoint when
+/// `wire = "anthropic"`; the candidate protocol/endpoint key must follow the
+/// same table or `from_candidate` posts Chat payloads at an Anthropic URL.
+///
+/// The shared config-level mapping owns the kind list and the accepted
+/// dialect per kind, so this cannot drift from the resolver, readiness, or
+/// client binding. Callers must pass the config that actually scopes the
+/// route's endpoint: for identity-pinned resolution that is the
+/// identity-scoped clone (whose `provider` names the pinned table), never the
+/// ambient selection — the two can name different tables on every
+/// thread/pin/restore path.
+pub(crate) fn route_wire_override_for(
+    config: &Config,
+    provider: ApiProvider,
+) -> Option<WireFormat> {
+    if provider == ApiProvider::Custom {
+        return custom_wire_override_for(config);
+    }
+    let kind = provider.kind()?;
+    codewhale_config::provider::provider_wire_override_for(
+        kind,
+        provider.as_str(),
+        config.provider_wire_dialect(provider),
+    )
+}
+
 /// Wire-format override a `Custom` route's named table asks for via its
 /// per-config `wire = "responses" | "anthropic" | "chat"` dialect.
 ///
@@ -493,31 +524,15 @@ pub(crate) fn resolve_route_candidate_with_context_metadata(
 /// for identity-pinned resolution that is the identity-scoped clone (whose
 /// `provider` names the pinned table), never the ambient selection — the two
 /// can name different tables on every thread/pin/restore path.
-/// Wire-format override for any route that reads a per-config `wire` key:
-/// Custom tables and the Fixed dual-wire families. The base-URL resolvers
-/// for the Fixed families already select the vendor Anthropic endpoint when
-/// `wire = "anthropic"`; the candidate protocol/endpoint key must follow the
-/// same table or `from_candidate` posts Chat payloads at an Anthropic URL.
-pub(crate) fn route_wire_override_for(config: &Config, provider: ApiProvider) -> Option<WireFormat> {
-    match provider {
-        ApiProvider::Custom => custom_wire_override_for(config),
-        ApiProvider::Minimax
-        | ApiProvider::ModelstudioTokenPlan
-        | ApiProvider::ModelstudioCodingPlan => {
-            let wire = config.provider_wire_dialect(provider);
-            codewhale_config::provider::wire_dialect_prefers_anthropic(wire)
-                .then_some(WireFormat::AnthropicMessages)
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn custom_wire_override_for(config: &Config) -> Option<WireFormat> {
     // The scoped `provider` names the table this config resolves (the
     // identity-scoped clone's table on pinned paths), so the unrecognized-
     // dialect warning points at the right table.
-    let table = config.provider.as_deref().unwrap_or("custom");
-    wire_dialect_override(table, config.provider_wire_dialect(ApiProvider::Custom))
+    codewhale_config::provider::provider_wire_override_for(
+        ApiProvider::Custom.kind()?,
+        config.provider.as_deref().unwrap_or("custom"),
+        config.provider_wire_dialect(ApiProvider::Custom),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

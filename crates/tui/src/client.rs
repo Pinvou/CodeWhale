@@ -20,9 +20,7 @@ use codewhale_config::catalog::{
     CatalogOffering, CatalogRefreshError, CatalogSnapshot, CatalogSource, CatalogStatus,
     ProviderCatalogCache, ProviderCatalogDelta, base_url_fingerprint, now_unix,
 };
-use codewhale_config::provider::{
-    WireFormat, wire_dialect_prefers_anthropic, wire_dialect_prefers_responses,
-};
+use codewhale_config::provider::{WireFormat, wire_dialect_prefers_anthropic};
 use codewhale_config::route::{
     LogicalModelRef, ReadyRouteCandidate, RouteLimits, RouteRequest, RouteResolver,
 };
@@ -2414,17 +2412,24 @@ impl DeepSeekClient {
     }
 
     /// The wire override that pins this transport's own endpoint on internal
-    /// re-resolutions: Custom clients are endpoint-scoped, so a fresh
-    /// config-aware resolution must reproduce — never downgrade — the wire
-    /// they were built with. Non-Custom transports resolve by descriptor
-    /// policy (`None`).
+    /// re-resolutions: clients for kinds that honor a per-config `wire` dialect
+    /// (`Custom` and the Fixed dual-wire families) are endpoint/wire-scoped,
+    /// so a fresh config-aware resolution must reproduce — never downgrade —
+    /// the wire they were built with. Other kinds resolve by descriptor policy
+    /// (`None`).
     fn pinned_wire_override(&self) -> Option<WireFormat> {
-        let accepts_override = self.api_provider == ApiProvider::Custom
-            || self
-                .api_provider
-                .kind()
-                .is_some_and(codewhale_config::provider::provider_kind_accepts_wire_override);
-        accepts_override.then_some(self.wire_format)
+        let kind = self.api_provider.kind()?;
+        let table = if self.api_provider == ApiProvider::Custom {
+            self.provider_identity.as_str()
+        } else {
+            self.api_provider.as_str()
+        };
+        let wire = match self.wire_format {
+            WireFormat::ChatCompletions => "chat",
+            WireFormat::Responses => "responses",
+            WireFormat::AnthropicMessages => "anthropic",
+        };
+        codewhale_config::provider::provider_wire_override_for(kind, table, Some(wire))
     }
 
     /// Provider tag minted into captured [`OpaqueReasoningState`] and required
@@ -2999,10 +3004,9 @@ fn provider_default_wire_format(api_provider: ApiProvider) -> WireFormat {
 /// flip strands DeepSeek's forced chat endpoint key on the vendor
 /// Anthropic route — chat payloads on a Messages-only host). Keying the
 /// function on the table the resolver reads keeps construction on the
-/// dialect the endpoint was selected for; the doctor call site lands with
-/// the doctor layer, and `provider_capability_with_wire` (which applies
-/// the key to Custom only) does not yet mirror the built-in override. The
-/// Custom half of the override is unchanged and honored.
+/// dialect the endpoint was selected for; the shared config mapping
+/// (`provider_wire_override_for`) owns the accepted overrides, and
+/// `provider_capability_with_wire` consumes the same mapping.
 pub(crate) fn provider_wire_format_for_config(
     api_provider: ApiProvider,
     config: Option<&crate::config::Config>,
@@ -3013,6 +3017,23 @@ pub(crate) fn provider_wire_format_for_config(
     // TokenPlan, so a catalog-keyed read split the Coding Plan dialect from
     // the endpoint its resolver selected (round 2).
     let wire = config.and_then(|cfg| cfg.provider_wire_dialect(api_provider));
+    // The shared config mapping owns the kind list and accepted dialect per
+    // kind: Custom supports responses/anthropic/chat and the Fixed dual-wire
+    // families accept only anthropic. This keeps dispatch construction on the
+    // same dialect the route resolver and endpoint resolver select.
+    let wire_table = if api_provider == ApiProvider::Custom {
+        config
+            .and_then(|cfg| cfg.provider.as_deref())
+            .unwrap_or("custom")
+    } else {
+        api_provider.as_str()
+    };
+    if let Some(kind) = api_provider.kind()
+        && let Some(override_wire) =
+            codewhale_config::provider::provider_wire_override_for(kind, wire_table, wire)
+    {
+        return override_wire;
+    }
     // The wire key selects the Anthropic dialect exactly where it also
     // selects the endpoint: the Fixed(ChatCompletions) families, whose
     // resolvers read the same key from the same table. ModelAware kinds are
@@ -3043,22 +3064,6 @@ pub(crate) fn provider_wire_format_for_config(
         )
     {
         return WireFormat::AnthropicMessages;
-    }
-
-    // Custom providers honor `wire = "anthropic"` / `wire = "responses"` explicitly.
-    // The static `Custom::wire_policy()` remains `Chat` as a safe default; the
-    // per-config override lives here (and in `provider_capability`) so existing
-    // `[providers.<name>]` tables gain the three-way switch without changing the
-    // provider registry trait. Supported aliases:
-    //   anthropic: "anthropic" | "messages" | "claude" | "anthropic-messages" | ...
-    //   responses: "responses" | "responses-api" | "openai-responses" | "openai_responses" | ...
-    if api_provider == ApiProvider::Custom {
-        if wire_dialect_prefers_anthropic(wire) {
-            return WireFormat::AnthropicMessages;
-        }
-        if wire_dialect_prefers_responses(wire) {
-            return WireFormat::Responses;
-        }
     }
 
     api_provider
@@ -16248,6 +16253,13 @@ api_key = "minimax-anthropic-key"
             .expect("alternate minimax model resolves")
             .expect("model change requires a rebound");
         assert_eq!(rebound.wire_format, WireFormat::AnthropicMessages);
+        // Per-request routing on a different model must re-resolve through
+        // the same pinned Messages wire instead of short-circuiting to the
+        // static Chat policy.
+        let (routed, _) = client
+            .bind_request_to_protocol(minimal_zen_request("MiniMax-M2.7"))
+            .expect("cross-model request routing keeps the pinned Messages wire");
+        assert_eq!(routed.model, "MiniMax-M2.7");
 
         client
             .create_message(minimal_zen_request("MiniMax-M3"))
