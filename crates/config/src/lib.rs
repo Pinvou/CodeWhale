@@ -4957,6 +4957,9 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
                     // Bare official Moonshot authorities are the same
                     // first-party route: the client appends `/v1` before
                     // dialing, matching `is_exact_moonshot_platform_route`.
+                    // The literals mirror the authority list there; unlike
+                    // that exact gate, this matcher deliberately rejects
+                    // surrounding whitespace (see the comment above).
                     | "https://api.moonshot.ai"
                     | "https://api.moonshot.cn"
             ) || moonshot_base_url_uses_kimi_code(base_url)

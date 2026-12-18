@@ -2611,7 +2611,9 @@ fn bare_moonshot_official_hosts_share_credentials_and_model_normalization() {
     for base in [
         "https://api.moonshot.ai",
         "https://api.moonshot.ai/",
+        "https://api.moonshot.ai///",
         "https://api.moonshot.cn",
+        "https://api.moonshot.cn/",
         "HTTPS://API.MOONSHOT.AI",
     ] {
         assert!(
@@ -2626,33 +2628,71 @@ fn bare_moonshot_official_hosts_share_credentials_and_model_normalization() {
     for custom in [
         "https://api.moonshot.ai/v1/preview",
         "http://api.moonshot.ai",
+        "https://api.moonshot.ai:443",
         "https://api.moonshot.ai:8443",
         "https://api.moonshot.ai.example/v1",
+        "https://user@api.moonshot.ai",
+        "https://user:pass@api.moonshot.ai",
+        "https://api.moonshot.ai?preview=1",
+        "https://api.moonshot.ai#fragment",
+        "https://api.moonshot.ai/v1?preview=1",
+        "https://api.moonshot.ai/v1#fragment",
     ] {
         assert!(
             !crate::provider_base_url_is_official(ProviderKind::Moonshot, custom),
             "non-official route must stay custom: {custom}"
         );
     }
-    assert_eq!(
-        crate::normalize_model_for_provider(ProviderKind::Moonshot, "kimi"),
-        crate::DEFAULT_MOONSHOT_MODEL
-    );
     // Safely: ENV_LOCK serializes env mutation in tests.
     unsafe { env::set_var("MOONSHOT_API_KEY", "ambient-moonshot-key") };
-    let mut config = ConfigToml::default();
+
+    // Official bare host: provider credentials come from the Moonshot slot
+    // and the alias resolves through `normalize_model_for_provider`.
+    let store = Arc::new(RecordingSecretsStore::with_entries(&[(
+        "moonshot",
+        "saved-moonshot-key",
+    )]));
+    let secrets = Secrets::new(store.clone());
+    let mut config = ConfigToml {
+        provider: ProviderKind::Moonshot,
+        ..ConfigToml::default()
+    };
     config.providers.moonshot.base_url = Some("https://api.moonshot.ai".to_string());
-    let resolved = config.resolve_runtime_options_with_secrets(
-        &CliRuntimeOverrides::default(),
-        &Secrets::new(Arc::new(RecordingSecretsStore::with_value(
-            "saved-moonshot-key",
-        ))),
-    );
+    config.providers.moonshot.model = Some("kimi".to_string());
+    let resolved =
+        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(resolved.provider, ProviderKind::Moonshot);
+    assert_eq!(resolved.base_url, "https://api.moonshot.ai");
+    assert_eq!(resolved.api_key.as_deref(), Some("saved-moonshot-key"));
+    assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Keyring));
+    assert_eq!(resolved.model, crate::DEFAULT_MOONSHOT_MODEL);
+    assert_eq!(store.gets.lock().unwrap().as_slice(), ["moonshot"]);
+
+    // Custom boundary route: keeps the raw model id and never consumes the
+    // stored or ambient Moonshot credential.
+    let custom_store = Arc::new(RecordingSecretsStore::with_entries(&[(
+        "moonshot",
+        "must-not-be-read",
+    )]));
+    let custom_secrets = Secrets::new(custom_store.clone());
+    let mut custom_config = ConfigToml {
+        provider: ProviderKind::Moonshot,
+        ..ConfigToml::default()
+    };
+    custom_config.providers.moonshot.base_url =
+        Some("https://api.moonshot.ai/v1/preview".to_string());
+    custom_config.providers.moonshot.model = Some("kimi".to_string());
+    let custom_resolved = custom_config
+        .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &custom_secrets);
+    assert_eq!(custom_resolved.provider, ProviderKind::Moonshot);
     assert_eq!(
-        resolved.api_key.as_deref(),
-        Some("saved-moonshot-key"),
-        "the bare official host must keep the provider credential scope"
+        custom_resolved.base_url,
+        "https://api.moonshot.ai/v1/preview"
     );
+    assert_eq!(custom_resolved.model, "kimi");
+    assert_eq!(custom_resolved.api_key, None);
+    assert_eq!(custom_resolved.api_key_source, None);
+    assert!(custom_store.gets.lock().unwrap().is_empty());
 }
 
 #[test]
