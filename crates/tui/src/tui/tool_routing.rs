@@ -601,8 +601,11 @@ fn visible_tool_output(content: &str) -> Option<String> {
 /// Read the process exit code a tool reported, when it reported one.
 ///
 /// Only process-backed tools (`exec_shell`, task runners) carry one, and only
-/// a real, integer-valued `exit_code` counts. Everything else stays `None` so
-/// an `exit_code` condition never matches on a fabricated value.
+/// a real, integer-valued `exit_code` counts. Metadata is read from both
+/// `Ok(ToolResult)` and `Err(ToolError::ExecutionFailed)` because failed
+/// process-backed tools attach their structured facts to the error. Everything
+/// else stays `None` so an `exit_code` condition never matches on a fabricated
+/// value.
 /// Reported as `i64`, not `i32`: a Windows crash code such as `3221225477`
 /// (`0xC0000005`) is a real value the shell tool records in its metadata, and
 /// narrowing it dropped exactly those codes — the hook saw no exit code at all
@@ -2265,10 +2268,13 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let after_log = dir.path().join("exit-code.log");
-        let script = format!(
-            "printf '%s\n' \"$DEEPSEEK_TOOL_EXIT_CODE\" >> {}",
-            after_log.display()
-        );
+        let error_log = dir.path().join("exit-code-error.log");
+        let script = |path: &std::path::Path| {
+            format!(
+                "printf '%s\\n' \"$DEEPSEEK_TOOL_EXIT_CODE\" >> {}",
+                path.display()
+            )
+        };
 
         let mut app = crate::test_support::test_app_with_options(
             crate::test_support::test_tui_options(dir.path()),
@@ -2277,9 +2283,14 @@ mod tests {
         app.hooks = HookExecutor::new(
             HooksConfig {
                 enabled: true,
-                hooks: vec![Hook::new(HookEvent::ToolCallAfter, &script)
-                    .with_name("exit-7")
-                    .with_condition(HookCondition::ExitCode { code: 7 })],
+                hooks: vec![
+                    Hook::new(HookEvent::ToolCallAfter, &script(&after_log))
+                        .with_name("exit-7-after")
+                        .with_condition(HookCondition::ExitCode { code: 7 }),
+                    Hook::new(HookEvent::OnError, &script(&error_log))
+                        .with_name("exit-7-error")
+                        .with_condition(HookCondition::ExitCode { code: 7 }),
+                ],
                 ..HooksConfig::default()
             },
             dir.path().to_path_buf(),
@@ -2287,15 +2298,16 @@ mod tests {
 
         let id = "call_failed_exit_7";
         app.ignored_tool_calls.insert(id.to_string());
-        let failed: Result<ToolResult, ToolError> =
-            Err(ToolError::execution_failed_with_metadata(
-                "shell exited with status 7",
-                json!({ "exit_code": 7, "status": "Failed" }),
-            ));
+        let failed: Result<ToolResult, ToolError> = Err(ToolError::execution_failed_with_metadata(
+            "shell exited with status 7",
+            json!({ "exit_code": 7, "status": "Failed" }),
+        ));
         handle_tool_call_complete(&mut app, id, "exec_shell", &failed);
 
-        let lines = hook_log_lines_eventually(&after_log, 1);
-        assert_eq!(lines, vec!["7"]);
+        let after_lines = hook_log_lines_eventually(&after_log, 1);
+        let error_lines = hook_log_lines_eventually(&error_log, 1);
+        assert_eq!(after_lines, vec!["7"]);
+        assert_eq!(error_lines, vec!["7"]);
     }
 
     #[test]
@@ -2569,6 +2581,29 @@ mod tests {
             super::reported_tool_exit_code(&failed_with_metadata),
             Some(7)
         );
+
+        // Non-integer, null, or missing error metadata stays `None` just like
+        // the success arm.
+        let errored_null_code: Result<ToolResult, ToolError> =
+            Err(ToolError::execution_failed_with_metadata(
+                "shell failed",
+                serde_json::json!({ "exit_code": serde_json::Value::Null }),
+            ));
+        assert_eq!(super::reported_tool_exit_code(&errored_null_code), None);
+
+        let errored_string_code: Result<ToolResult, ToolError> =
+            Err(ToolError::execution_failed_with_metadata(
+                "shell failed",
+                serde_json::json!({ "exit_code": "7" }),
+            ));
+        assert_eq!(super::reported_tool_exit_code(&errored_string_code), None);
+
+        let errored_missing_code: Result<ToolResult, ToolError> =
+            Err(ToolError::execution_failed_with_metadata(
+                "shell failed",
+                serde_json::json!({ "status": "Failed" }),
+            ));
+        assert_eq!(super::reported_tool_exit_code(&errored_missing_code), None);
     }
 
     // === #5472 finding 3: retained tool outputs are bounded ===
