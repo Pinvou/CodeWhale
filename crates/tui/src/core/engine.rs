@@ -2295,6 +2295,31 @@ impl Engine {
     }
 
     /// Create a new engine with the given configuration
+    /// Install the working-set discovery boundary from the host transcript
+    /// projection. The always-on system-prompt pipeline (working-set path
+    /// list and cache-maximal resident contents) reads the same workspace
+    /// files the tool walks do; without this boundary a protected transcript
+    /// path seeded by a by-design receipt would be re-injected into the
+    /// prompt (and, in cache-maximal mode, have its raw bytes materialized)
+    /// even though every tool walk and direct read refuses it.
+    fn install_working_set_discovery_boundary(
+        session: &mut crate::core::session::Session,
+        config: &EngineConfig,
+    ) {
+        let Some(transcripts) = config
+            .host
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.clone())
+        else {
+            return;
+        };
+        session.working_set.discovery_filter =
+            Some(std::sync::Arc::new(move |path: &std::path::Path| {
+                !transcripts.protects(path)
+            }));
+    }
+
     pub fn new(mut config: EngineConfig, api_config: &Config) -> (Self, EngineHandle) {
         crate::tls::ensure_rustls_crypto_provider();
 
@@ -2406,6 +2431,7 @@ impl Engine {
         config.workspace_roots =
             codewhale_core::normalize_workspace_roots(&config.workspace, &config.workspace_roots);
         session.workspace_roots = config.workspace_roots.clone();
+        Self::install_working_set_discovery_boundary(&mut session, &config);
         // Set up stable system prompt with project context (default to agent mode).
         // Per-turn working-set metadata is injected into the latest user
         // message at request time so file churn does not rewrite this prefix.

@@ -121,6 +121,37 @@ pub fn is_key_file(path: &Path) -> bool {
 /// the system prompt routes through `ProjectContext::as_system_block` first
 /// and only falls back here when no project-context document exists.
 #[must_use]
+/// Whether `path` lies under the well-known sub-agent transcript state
+/// directory (`<state_root>/.codewhale/state/subagent-transcripts`).
+///
+/// Callers without access to the host's transcript projection (the `/init`
+/// prompt builder, UI discovery) use this static boundary: the directory name
+/// and location are fixed by the sub-agent runtime, so excluding the subtree
+/// here honors the same discovery boundary the projection enforces on the
+/// tool walks.
+#[must_use]
+pub fn is_state_transcript_path(path: &Path) -> bool {
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        if component.as_os_str() != std::ffi::OsStr::new(".codewhale") {
+            continue;
+        }
+        if components.next().as_ref().and_then(|c| Some(c.as_os_str()))
+            != Some(std::ffi::OsStr::new("state"))
+        {
+            continue;
+        }
+        if components
+            .next()
+            .is_some_and(|c| c.as_os_str() == std::ffi::OsStr::new("subagent-transcripts"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[must_use]
 pub fn summarize_project(root: &Path) -> String {
     summarize_project_filtered(root, |_| true)
 }
