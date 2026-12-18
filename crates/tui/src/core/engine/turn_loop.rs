@@ -1646,6 +1646,7 @@ impl Engine {
         // that owes work never finishes silently.
         let mut final_report_sent = false;
         let mut context_recovery_attempts = 0u8;
+        let mut last_replay_recovery: Option<(usize, bool)> = None;
         let mut image_rejection_recovered = false;
         let mut tool_policy = tool_policy;
         let mut mode = tool_policy.mode;
@@ -1962,12 +1963,15 @@ impl Engine {
                 billed_input_tokens =
                     billed_input_tokens.map(|billed| billed.saturating_sub(tokens as u64));
             }
-            let prepared = if crate::compaction::compaction_pressure_reached_with_billed(
-                &self.session.messages,
-                self.session.system_prompt.as_ref(),
-                &auto_compaction_config,
-                billed_input_tokens,
-            ) {
+            // Measure the result of replay recovery before considering any
+            // other automatic compaction on the same model step.
+            let prepared = if last_replay_recovery.is_none()
+                && crate::compaction::compaction_pressure_reached_with_billed(
+                    &self.session.messages,
+                    self.session.system_prompt.as_ref(),
+                    &auto_compaction_config,
+                    billed_input_tokens,
+                ) {
                 Some(self.prepare_compaction_envelope(auto_compaction_config))
             } else {
                 None
@@ -2217,9 +2221,11 @@ impl Engine {
                     "resolved route context budget"
                 );
                 if triggered {
-                    if context_recovery_attempts >= MAX_CONTEXT_RECOVERY_ATTEMPTS {
+                    if context_recovery_attempts >= MAX_CONTEXT_RECOVERY_ATTEMPTS
+                        || last_replay_recovery.is_some_and(|(_, recovered)| !recovered)
+                    {
                         let message = format!(
-                            "Context remains above model limit after {MAX_CONTEXT_RECOVERY_ATTEMPTS} recovery attempts \
+                            "Context remains above model limit after {context_recovery_attempts} recovery attempts \
                          (~{estimated_input} token estimate, ~{input_budget} budget). Please run /compact or /clear."
                         );
                         turn_error = Some(TurnFailure::runtime(message.clone()));
@@ -2231,7 +2237,7 @@ impl Engine {
                     }
 
                     if self
-                        .recover_context_overflow(client.as_ref(), "preflight token budget")
+                        .recover_context_overflow(client.as_ref(), "preflight token budget", 0)
                         .await
                     {
                         context_recovery_attempts = context_recovery_attempts.saturating_add(1);
@@ -2596,14 +2602,18 @@ impl Engine {
                 if with_replay > input_budget {
                     if estimated_input <= input_budget
                         && context_recovery_attempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
+                        && last_replay_recovery
+                            .is_none_or(|(before, recovered)| recovered && with_replay < before)
                     {
                         let revision = self.session.messages_revision;
                         context_recovery_attempts = context_recovery_attempts.saturating_add(1);
-                        self.recover_context_overflow(
-                            client.as_ref(),
-                            "verified Responses replay exceeds input budget",
-                        )
-                        .await;
+                        let recovered = self
+                            .recover_context_overflow(
+                                client.as_ref(),
+                                "verified Responses replay exceeds input budget",
+                                host_input.saturating_add(extra_replay_tokens),
+                            )
+                            .await;
                         if self.cancel_token.is_cancelled()
                             || !request_context::admissions_are_current(
                                 host_context.as_ref(),
@@ -2618,7 +2628,12 @@ impl Engine {
                             self.settle_steers_on_interrupt().await;
                             return (TurnOutcomeStatus::Interrupted, None);
                         }
-                        if self.session.messages_revision != revision {
+                        if recovered || self.session.messages_revision != revision {
+                            // A changed history may no longer carry the replay
+                            // bytes reserved for compaction. Reprepare once to
+                            // measure it, even when the old target was missed.
+                            // A failed pass cannot authorize another paid pass.
+                            last_replay_recovery = Some((with_replay, recovered));
                             request_recovery_nudge = pending_recovery_nudge;
                             continue;
                         }
@@ -2635,6 +2650,7 @@ impl Engine {
                     return TurnFailure::runtime(message).finish(turn);
                 }
             }
+            last_replay_recovery = None;
             let prepared_stream = preparation.as_ref().ok().map(|(call, _)| call.clone());
             let operation_id = match preparation.as_ref().ok() {
                 Some((_, identity)) => {
@@ -2731,6 +2747,7 @@ impl Engine {
                             .recover_context_overflow(
                                 client.as_ref(),
                                 "provider context-length rejection",
+                                0,
                             )
                             .await
                     {
@@ -3224,20 +3241,25 @@ impl Engine {
                         })
                         .await;
                 }
-                turn_error = Some(TurnFailure::model(message.clone()));
                 native_tool_batch_refused = true;
-                let _ = self
-                    .tx_event
-                    .send(Event::error(ErrorEnvelope::new(
-                        crate::error_taxonomy::ErrorCategory::Tool,
-                        crate::error_taxonomy::ErrorSeverity::Error,
-                        false,
-                        crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
-                        message,
-                    )))
-                    .await;
+                if !stream_error_present && !tool_continuation_refused {
+                    turn_error.get_or_insert_with(|| TurnFailure::model(message.clone()));
+                    let _ = self
+                        .tx_event
+                        .send(Event::error(ErrorEnvelope::new(
+                            crate::error_taxonomy::ErrorCategory::Tool,
+                            crate::error_taxonomy::ErrorSeverity::Error,
+                            false,
+                            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+                            message,
+                        )))
+                        .await;
+                }
             }
             if requires_native_tool_calls
+                && !stream_error_present
+                && !tool_continuation_refused
+                && !native_tool_batch_refused
                 && tool_uses.is_empty()
                 && (has_text_tool_markers || has_repl_block)
             {
@@ -6531,8 +6553,18 @@ impl Engine {
                 break;
             }
 
-            // Guard: max wall-clock duration
-            if stream_start.elapsed() > max_duration {
+            let stream_cap = if stream_start.elapsed() > max_duration {
+                Some(StreamError::DurationLimit {
+                    limit_secs: max_duration_secs,
+                })
+            } else if stream_content_bytes > max_content_bytes {
+                Some(StreamError::Overflow {
+                    limit_bytes: max_content_bytes,
+                })
+            } else {
+                None
+            };
+            if let Some(cap) = stream_cap {
                 tool_continuation_refused |= prepared_stream.responses_tool_seen();
                 if prepared_stream.requires_native_tool_calls
                     && let Ok(StreamEvent::MessageDelta {
@@ -6542,23 +6574,7 @@ impl Engine {
                     usage_reported |= usage_has_reported_data(delta);
                     merge_stream_usage(&mut usage, delta.clone());
                 }
-                let envelope = StreamError::DurationLimit {
-                    limit_secs: max_duration_secs,
-                }
-                .into_envelope();
-                crate::logging::warn(&envelope.message);
-                stream_error.get_or_insert_with(|| TurnFailure::runtime(envelope.message.clone()));
-                let _ = self.tx_event.send(Event::error(envelope)).await;
-                break;
-            }
-
-            // Guard: max accumulated content bytes
-            if stream_content_bytes > max_content_bytes {
-                tool_continuation_refused |= prepared_stream.responses_tool_seen();
-                let envelope = StreamError::Overflow {
-                    limit_bytes: max_content_bytes,
-                }
-                .into_envelope();
+                let envelope = cap.into_envelope();
                 crate::logging::warn(&envelope.message);
                 stream_error.get_or_insert_with(|| TurnFailure::runtime(envelope.message.clone()));
                 let _ = self.tx_event.send(Event::error(envelope)).await;

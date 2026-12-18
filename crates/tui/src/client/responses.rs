@@ -447,6 +447,7 @@ impl DeepSeekClient {
             let mut call_ids = HashSet::new();
             let mut output_item_ids = HashSet::new();
             let mut buffered_tool_events = Vec::new();
+            const MAX_BUFFERED_TOOL_BYTES: usize = 16 * 1024 * 1024;
             let mut tool_buffer_start = None;
 
             // Once a tool appears, retain its stream segment until the
@@ -473,7 +474,7 @@ impl DeepSeekClient {
                             bytes_received += chunk.len();
                             last_chunk_at = std::time::Instant::now();
                             buffer.extend_from_slice(&chunk);
-                            if tool_buffer_start.is_some_and(|start| bytes_received - start > 16 * 1024 * 1024) {
+                            if tool_buffer_start.is_some_and(|start| bytes_received - start > MAX_BUFFERED_TOOL_BYTES) {
                                 yield Err(tool_continuation_unverified());
                                 return;
                             }
@@ -509,6 +510,7 @@ impl DeepSeekClient {
 
                 // Process complete SSE lines, and the unterminated tail at stream end.
                 loop {
+                    let line_start = bytes_received - buffer.len();
                     let raw_line = match next_raw_sse_line(&mut buffer, ended) {
                         Ok(Some(line)) => line,
                         Ok(None) => break,
@@ -634,7 +636,11 @@ impl DeepSeekClient {
                                                 tool_order_is_replayable = false;
                                             }
                                             if verify_tool_batches && !saw_tool_call {
-                                                tool_buffer_start = Some(bytes_received.saturating_sub(buffer.len() + line.len()));
+                                                if bytes_received - line_start > MAX_BUFFERED_TOOL_BYTES {
+                                                    yield Err(tool_continuation_unverified());
+                                                    return;
+                                                }
+                                                tool_buffer_start = Some(line_start);
                                             }
                                             let call_id = item
                                                 .get("call_id")
@@ -1052,6 +1058,14 @@ impl DeepSeekClient {
                                             usage: Some(usage),
                                         });
                                     }
+                                    if defer_tool_response && event_type == "response.incomplete" {
+                                        let reason = match string_at(resp, "/incomplete_details/reason") {
+                                            Some("max_output_tokens" | "max_tokens") => "max_output_tokens",
+                                            Some("content_filter") => "content_filter",
+                                            _ => "unknown",
+                                        };
+                                        tracing::warn!(reason, "Responses provider ended an incomplete native tool batch");
+                                    }
                                     let stop_reason = responses_stop_reason(resp, saw_tool_call);
                                     if let Some(event) = buffer_tool_event(
                                         defer_tool_response,
@@ -1092,6 +1106,11 @@ impl DeepSeekClient {
 
                 if ended {
                     break;
+                }
+                if !done && tool_buffer_start.is_some() {
+                    // The engine can observe transport progress without receiving
+                    // tool arguments or treating the response as dispatchable.
+                    yield Ok(StreamEvent::Ping);
                 }
             }
 
@@ -1693,9 +1712,37 @@ fn verified_completed_output<'a>(
 
 fn completed_item_fingerprint(item: &Value, is_codex: bool) -> String {
     let mut canonical = item.clone();
-    // Empty text metadata carries no replay content. Only the comparison
-    // is normalized. The proof still seals the original terminal output.
-    if canonical["type"] == "message" && canonical["role"] == "assistant" {
+    let is_reasoning = item["type"] == "reasoning";
+    let is_assistant = item["type"] == "message" && item["role"] == "assistant";
+    // Remove only optional representations with identical meaning. The
+    // replay proof still seals the original terminal output.
+    if let Some(fields) = canonical.as_object_mut() {
+        if (is_reasoning || is_assistant || item["type"] == "function_call")
+            && fields
+                .get("status")
+                .is_some_and(|status| status == "completed")
+        {
+            fields.remove("status");
+        }
+        if is_assistant && fields.get("phase").is_some_and(Value::is_null) {
+            fields.remove("phase");
+        }
+        if is_reasoning {
+            if fields
+                .get("summary")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                fields.remove("summary");
+            }
+            if fields.get("content").is_some_and(|content| {
+                content.is_null() || content.as_array().is_some_and(Vec::is_empty)
+            }) {
+                fields.remove("content");
+            }
+        }
+    }
+    if is_assistant {
         if is_codex && let Some(message) = canonical.as_object_mut() {
             message.retain(|field, value| !is_null_codex_assistant_metadata(field, value));
         }

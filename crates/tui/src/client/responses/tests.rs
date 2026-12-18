@@ -3811,6 +3811,56 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
     }
 }
 
+#[test]
+fn responses_terminal_echo_matches_optional_completed_metadata() {
+    let items = [
+        json!({"type":"reasoning","id":"rs_fixture","encrypted_content":"fixture"}),
+        json!({"type":"message","id":"msg_fixture","role":"assistant",
+            "content":[{"type":"output_text","text":"Ready."}]}),
+        json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture",
+            "name":"fixture_tool","arguments":"{}","status":"completed"}),
+    ];
+    let mut terminal = items.clone();
+    terminal[0]["status"] = json!("completed");
+    terminal[0]["content"] = Value::Null;
+    terminal[0]["summary"] = json!([]);
+    terminal[1]["status"] = json!("completed");
+    terminal[1]["phase"] = Value::Null;
+    terminal[2].as_object_mut().unwrap().remove("status");
+
+    for is_codex in [false, true] {
+        let fingerprints: Vec<_> = items
+            .iter()
+            .map(|item| completed_item_fingerprint(item, is_codex))
+            .collect();
+        let output = json!(terminal);
+        assert_eq!(
+            verified_completed_output(Some(&output), &fingerprints, is_codex, None),
+            output.as_array().map(Vec::as_slice)
+        );
+        for (index, field, value) in [
+            (0, "encrypted_content", json!("different")),
+            (
+                0,
+                "summary",
+                json!([{"type":"summary_text","text":"Different"}]),
+            ),
+            (1, "phase", json!("final_answer")),
+            (2, "status", json!("in_progress")),
+            (2, "arguments", json!("{\"value\":1}")),
+        ] {
+            let mut different = terminal.clone();
+            different[index][field] = value;
+            let different = json!(different);
+            assert!(
+                verified_completed_output(Some(&different), &fingerprints, is_codex, None)
+                    .is_none(),
+                "{field} carries meaningful data"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn codex_replays_partial_answer_before_native_tool_continuation() {
     const PREAMBLE: &str = "I have one result.";
@@ -4430,6 +4480,15 @@ async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch()
                 ..
             })
         )));
+        if failure == "idle" {
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Ok(StreamEvent::Ping))),
+                saw_tool,
+                "a buffered tool frame is transport progress, but never a tool event",
+            );
+        }
         let error = events.last().expect("stream events").as_ref().unwrap_err();
         assert_eq!(
             error
