@@ -1245,7 +1245,7 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
         bytes,
         max_size,
         || InstallError::OversizedTarball { limit: max_size }.into(),
-        |archive| {
+        |archive, metadata_allowance| {
             let mut total_size: u64 = 0;
             let mut prefix: Option<String> = None;
             let mut skill_md_relative: Option<(SkillMdCandidate, Vec<u8>)> = None;
@@ -1258,6 +1258,7 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let mut entry = entry.context("failed to read tar entry")?;
+                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
                 let path = entry
@@ -1437,7 +1438,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
         bytes,
         max_size,
         || InstallError::OversizedTarball { limit: max_size }.into(),
-        |archive| {
+        |archive, metadata_allowance| {
             let mut total_size: u64 = 0;
 
             for entry in archive
@@ -1445,6 +1446,7 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let mut entry = entry.context("failed to read tar entry")?;
+                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
                 let path = entry
@@ -1639,21 +1641,33 @@ fn decompressed_stream_cap(max_size: u64) -> u64 {
     max_size.saturating_add(TAR_METADATA_ALLOWANCE_BYTES)
 }
 
-/// `Read` adapter that fails once a decompressed stream exceeds `limit` bytes
-/// and records the overrun in a shared flag.
+/// `Read` adapter that fails once a decompressed stream exceeds
+/// `limit + extra` bytes and records the overrun in a shared flag. `extra` is
+/// a shared cell the owning pass grows as it yields entries (see
+/// `ENTRY_METADATA_ALLOWANCE_STEP`), so header/padding overhead scales with
+/// the archive's entry count instead of a fixed allowance that could
+/// false-reject legitimate near-cap bundles.
 pub(crate) struct LimitedReader<R> {
     inner: R,
     limit: u64,
+    extra: Rc<Cell<u64>>,
     read: u64,
     exceeded: Rc<Cell<bool>>,
 }
+
+/// Per-yielded-entry growth of the decompressed-stream allowance: a 512-byte
+/// header plus data padding, with headroom for a PAX/GNU extension record.
+pub(crate) const ENTRY_METADATA_ALLOWANCE_STEP: u64 = 1024;
 
 impl<R: Read> Read for LimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let remaining = self.limit.saturating_sub(self.read);
+        let remaining = self
+            .limit
+            .saturating_add(self.extra.get())
+            .saturating_sub(self.read);
         if remaining == 0 {
             // Probe a byte so a stream ending exactly at the cap is EOF rather
             // than an overrun.
@@ -1662,8 +1676,7 @@ impl<R: Read> Read for LimitedReader<R> {
                 Ok(0) => Ok(0),
                 Ok(_) => {
                     self.exceeded.set(true);
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    Err(std::io::Error::other(
                         "decompressed archive exceeds its allowed size",
                     ))
                 }
@@ -1678,9 +1691,12 @@ impl<R: Read> Read for LimitedReader<R> {
 }
 
 /// Run `process` over a gzip-decoded tar archive whose decompressed stream is
-/// capped at `max_size + TAR_METADATA_ALLOWANCE_BYTES`. If the cap trips,
-/// `oversized` supplies the caller's existing oversized error instead of a
-/// generic I/O error.
+/// capped at `max_size + TAR_METADATA_ALLOWANCE_BYTES`, plus a per-entry
+/// metadata allowance the pass grows by `ENTRY_METADATA_ALLOWANCE_STEP` for
+/// every yielded entry (headers, padding, and PAX/GNU extension records scale
+/// with the entry count). If the cap trips, `oversized` supplies the caller's
+/// existing oversized error instead of a generic I/O error. The second
+/// closure argument is that shared allowance cell.
 pub(crate) fn with_bounded_tar_archive<'a, T, F>(
     bytes: &'a [u8],
     max_size: u64,
@@ -1688,17 +1704,23 @@ pub(crate) fn with_bounded_tar_archive<'a, T, F>(
     process: F,
 ) -> Result<T>
 where
-    F: FnOnce(&mut tar::Archive<LimitedReader<GzDecoder<Cursor<&'a [u8]>>>>) -> Result<T>,
+    F: FnOnce(
+        &mut tar::Archive<LimitedReader<GzDecoder<Cursor<&'a [u8]>>>>,
+        &Cell<u64>,
+    ) -> Result<T>,
 {
     let exceeded = Rc::new(Cell::new(false));
+    let metadata_allowance = Cell::new(0_u64);
     let reader = LimitedReader {
         inner: GzDecoder::new(Cursor::new(bytes)),
         limit: decompressed_stream_cap(max_size),
+        extra: Rc::new(Cell::new(0)),
         read: 0,
         exceeded: Rc::clone(&exceeded),
     };
     let mut archive = tar::Archive::new(reader);
-    process(&mut archive).map_err(|error| if exceeded.get() { oversized() } else { error })
+    process(&mut archive, &metadata_allowance)
+        .map_err(|error| if exceeded.get() { oversized() } else { error })
 }
 
 fn skill_target_path(name: &str, skills_dir: &Path) -> Result<PathBuf> {
@@ -1880,6 +1902,43 @@ pub(crate) mod test_fixtures {
         tar_bytes.extend(std::iter::repeat_n(0, pad));
         tar_bytes.extend_from_slice(&file_header);
         tar_bytes.extend(std::iter::repeat_n(0, 1024));
+        gzip(&tar_bytes)
+    }
+
+    /// Discriminating fixture for the extract-side pre-check: the PAX
+    /// extension declares `pax_size` (above the caller's cap) while the raw
+    /// ustar header claims 0, and the archive carries only `body_len` actual
+    /// body bytes followed by a truncated `tail`-byte end region. At the head,
+    /// `read_entry_bounded` refuses on `declared > remaining` before any read;
+    /// the pre-#218 extractor read first and only then charged `buf.len()`,
+    /// so with an actual body under the cap it accepted the entry (the
+    /// trailing marker bytes it also swallowed still fit the budget).
+    pub(crate) fn raw_pax_size_tarball_truncated_body(
+        path: &[u8],
+        pax_size: u64,
+        body_len: usize,
+        tail: usize,
+    ) -> Vec<u8> {
+        let record_body = format!(" size={pax_size}\n");
+        let mut length = record_body.len() + 1;
+        loop {
+            let record = format!("{length}{record_body}");
+            if record.len() == length {
+                break;
+            }
+            length = record.len();
+        }
+        let record = format!("{length}{record_body}");
+        let pax_header = raw_ustar_header(b"PaxHeaders.X/entry", record.len() as u64, b'x');
+        let file_header = raw_ustar_header(path, 0, b'0');
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(&pax_header);
+        tar_bytes.extend_from_slice(record.as_bytes());
+        let pad = (512 - record.len() % 512) % 512;
+        tar_bytes.extend(std::iter::repeat_n(0, pad));
+        tar_bytes.extend_from_slice(&file_header);
+        tar_bytes.extend(std::iter::repeat_n(b'A', body_len));
+        tar_bytes.extend(std::iter::repeat_n(0, tail));
         gzip(&tar_bytes)
     }
 
