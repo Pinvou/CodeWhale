@@ -1493,7 +1493,10 @@ pub fn apply_exec_hardening(
     if !exec.disallowed_tools.is_empty() {
         // The operator ledger is materialized and will be persisted with the
         // launch spec; stamping it lets a reload trust an (eventually) empty
-        // explicit set without re-promoting clamp-owned entries.
+        // explicit set without re-promoting clamp-owned entries. Only the
+        // runtime profile is stamped: `launch_manifest.profile` was
+        // snapshotted before hardening by the spec builder, so it keeps that
+        // pre-hardening view (the deny-ledger migration handles either copy).
         spec.runtime_profile.explicit_denies_persisted = true;
     }
 

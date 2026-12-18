@@ -643,6 +643,19 @@ pub struct AgentWorkerSpec {
     pub launch_manifest: Option<ChildLaunchManifest>,
 }
 
+impl AgentWorkerSpec {
+    /// Conservatively migrate ambiguous deny provenance on this spec (and
+    /// its snapshotted launch-manifest profile) so pre-dual-ledger records and
+    /// base-format records with an unstamped explicit ledger compare equal to
+    /// a freshly hardened expected spec. Idempotent.
+    pub(crate) fn migrate_ambiguous_deny_ledgers(&mut self) {
+        self.runtime_profile.treat_ambiguous_denies_as_explicit();
+        if let Some(manifest) = self.launch_manifest.as_mut() {
+            manifest.profile.treat_ambiguous_denies_as_explicit();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRunFollowUpDelivery {
     pub delivered: bool,
@@ -1463,20 +1476,12 @@ fn normalize_worker_record(mut record: AgentWorkerRecord) -> AgentWorkerRecord {
     if record.spec.runtime_profile == WorkerRuntimeProfile::default() {
         record.spec.runtime_profile = worker_profile_from_spec(&record.spec);
     }
-    // Legacy persisted specs (pre-dual-ledger) lack explicit_denied_tools:
-    // conservatively promote their ambiguous denied_tools into the explicit
-    // ledger so a reloaded launch spec matches the freshly hardened expected
+    // Legacy persisted specs (pre-dual-ledger) lack explicit_denied_tools, and
+    // base-format specs persisted an unstamped explicit ledger: conservatively
+    // migrate both the runtime profile and the snapshotted launch-manifest
+    // profile so a reloaded launch spec matches the freshly hardened expected
     // spec (and the resumed runtime never lets a carve-out lift an old deny).
-    record.spec.runtime_profile = record
-        .spec
-        .runtime_profile
-        .with_ambiguous_denies_treated_explicit();
-    if let Some(manifest) = record.spec.launch_manifest.as_mut() {
-        manifest.profile = manifest
-            .profile
-            .clone()
-            .with_ambiguous_denies_treated_explicit();
-    }
+    record.spec.migrate_ambiguous_deny_ledgers();
     let run_id = agent_worker_run_id(&record.spec);
     if record.actor_kind.is_empty() {
         record.actor_kind = default_subagent_actor_kind();

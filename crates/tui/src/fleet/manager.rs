@@ -2397,18 +2397,11 @@ fn validate_registered_launch_spec(
     // must otherwise match a fresh derivation from this exact leased task.
     let mut registered_identity = registered.clone();
     let mut expected_identity = expected.clone();
-    // Legacy pre-upgrade specs omitted explicit_denied_tools: migrate the
-    // ambiguous deny ledger for comparison (and persist it via the normal
-    // record save) instead of rejecting an otherwise identical durable run.
-    registered_identity.runtime_profile = registered_identity
-        .runtime_profile
-        .with_ambiguous_denies_treated_explicit();
-    if let Some(manifest) = registered_identity.launch_manifest.as_mut() {
-        manifest.profile = manifest
-            .profile
-            .clone()
-            .with_ambiguous_denies_treated_explicit();
-    }
+    // Legacy pre-upgrade specs omitted explicit_denied_tools, and base-format
+    // specs persisted it without the stamp: migrate the ambiguous deny ledger
+    // on this comparison clone instead of rejecting an otherwise identical
+    // durable run. Persistence happens on the load/save path, not here.
+    registered_identity.migrate_ambiguous_deny_ledgers();
     registered_identity.objective.clear();
     expected_identity.objective.clear();
     if let Some(manifest) = registered_identity.launch_manifest.as_mut() {
@@ -3203,6 +3196,36 @@ mod tests {
         assert!(legacy.runtime_profile.explicit_denied_tools.is_empty());
         validate_registered_launch_spec(&legacy, &expected)
             .expect("legacy spec with ambiguous deny provenance must resume");
+    }
+
+    #[test]
+    fn base_format_launch_spec_with_unstamped_explicit_denies_resumes() {
+        let tmp = TempDir::new().unwrap();
+        let exec = codewhale_config::FleetExecConfig {
+            disallowed_tools: vec!["exec_shell".to_string(), "terminal/*".to_string()],
+            ..Default::default()
+        };
+        let expected = worker_runtime::apply_exec_hardening(
+            read_only_launch_spec(tmp.path(), "task-base-format", 1),
+            &exec,
+        );
+        let mut json = serde_json::to_value(&expected).expect("serialize spec");
+        let profile = json
+            .get_mut("runtime_profile")
+            .and_then(|value| value.as_object_mut())
+            .expect("runtime profile object");
+        // Base a4ece58d9e booked operator denies into explicit_denied_tools
+        // but never stamped the ledger: remove ONLY the stamp so the record
+        // matches that base-format serialization.
+        profile.remove("explicit_denies_persisted");
+        let base_format: AgentWorkerSpec = serde_json::from_value(json).expect("base-format spec");
+        assert_eq!(
+            base_format.runtime_profile.explicit_denied_tools,
+            vec!["exec_shell".to_string(), "terminal/*".to_string()]
+        );
+        assert!(!base_format.runtime_profile.explicit_denies_persisted);
+        validate_registered_launch_spec(&base_format, &expected)
+            .expect("base-format spec with an unstamped explicit ledger must resume");
     }
 
     #[test]
