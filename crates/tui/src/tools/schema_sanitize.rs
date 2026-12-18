@@ -9409,30 +9409,32 @@ fn bounded_window_admits_multiple(
     if !first.is_finite() {
         return None;
     }
-    // Fresh CR (narrow-window tolerance, round 2): the previous edges were
-    // compared against a tolerance scaled to the magnitude with a 1.0
-    // floor. That floor drowned windows far below 1.0 — against tolerance
-    // ~2.2e-16, the pair [1e-18, 1e-18] admitted the out-of-window witness
-    // 0, and the NEGATIVE twin [-1e-18, -1e-18] admitted it the same way —
-    // while a naive exact comparison then broke the opposite case: the
-    // ordinary multiplication rounding `3 * 0.3 = 0.8999999999999999`
-    // against [0.9, 0.9] was misread as unsatisfiable. Both are fixed by
-    // judging a NEIGHBORHOOD of lattice indices (first-1 .. first+2) with
-    // EXACT window edges, no slack at all:
-    //   - a candidate exactly inside the window is the witness (the
-    //     0.8999999999999999 rounding is absorbed by also probing first-1,
-    //     whose product 0.6 is not needed — first-1..first+1 spans the
-    //     rounded-down product and the neighbors decide the direction);
-    //   - if every probed candidate lies ABOVE the upper edge, no multiple
-    //     of `step` can enter the window (later indices only climb) —
-    //     provably unsatisfiable, Some(false);
-    //   - anything else (candidates still below the lower edge, or mixed
-    //     across it) is genuinely undecidable at this precision, and an
-    //     undecidable BOUNDED window fails closed (None) — the module's
-    //     unjudgeable direction. The 1e-18 / -1e-18 twins land here (their
-    //     neighborhood {-0.5, 0, 0.5} straddles the window), which is the
-    //     conservative verdict both reviews require.
-    let mut first_candidate = None;
+    // Narrow-window rounds 2-4. Round 2's magnitude tolerance had a 1.0
+    // floor that drowned windows far below 1.0 ([1e-18, 1e-18] admitted
+    // the out-of-window witness 0), while a naive exact comparison broke
+    // the opposite case: the ordinary multiplication rounding
+    // `3 * 0.3 = 0.8999999999999999` against [0.9, 0.9] was misread as
+    // unsatisfiable. Round 3 judged a NEIGHBORHOOD of lattice indices
+    // (first-1 .. first+2) but shared ONE edge slack across both edges,
+    // scaled by the largest of candidate/lower/upper — two fresh
+    // counter-examples (round 4): the cross-magnitude window
+    // [1e-18, 1] x 1.5 let that shared slack, amplified by the upper
+    // bound 1, accept the out-of-window candidate 0 as a witness, and
+    // the singleton [1.0000000000000002] x 0.5 accepted the EXACT
+    // lattice point 1.0 that sits one ulp below the boundary. Both are
+    // fixed by splitting the slack along the only line that separates
+    // the two failure families:
+    //   - an EXACT product (`index.mul_add(step, -candidate) == 0.0`
+    //     proves no bit was lost forming this candidate) gets NO slack:
+    //     the candidate is the true value of index * step, so exact
+    //     window comparisons decide it — 1.0 < 1.0000000000000002 is a
+    //     genuine miss, and no far edge can inflate anything;
+    //   - an INEXACT product (rounding demonstrably occurred) leans on
+    //     a slack scaled to the LOCAL edge it is judged against —
+    //     `3 * 0.3` lands 1.1e-16 below 0.9 and is absorbed, while the
+    //     same candidate against a far upper bound can no longer borrow
+    //     that bound's magnitude (the shared max let [2.15, 1e17] x 0.3
+    //     admit 2.0999999999999996 through a slack of ~22).
     for offset in 0..4_i32 {
         let index = first - 1.0 + offset as f64;
         if !index.is_finite() {
@@ -9442,25 +9444,30 @@ fn bounded_window_admits_multiple(
         if !candidate.is_finite() {
             continue;
         }
-        // Multiplication rounding absorbs ONE ulp at the EDGE magnitude
-        // (`3 * 0.3` lands 1.1e-16 below 0.9), while a candidate at a
-        // genuinely different magnitude (0 against a 1e-18 window) is
-        // still miles outside — the slack scales with the window, not
-        // with a 1.0 floor.
-        let edge_slack = f64::EPSILON * candidate.abs().max(lower.abs()).max(upper.abs());
-        let inside_lower = if lower_exclusive {
-            candidate > lower + edge_slack
+        let exact_product = index.mul_add(step, -candidate) == 0.0;
+        let slack_lower = if exact_product {
+            0.0
         } else {
-            candidate >= lower - edge_slack
+            f64::EPSILON * candidate.abs().max(lower.abs())
+        };
+        let slack_upper = if exact_product {
+            0.0
+        } else {
+            f64::EPSILON * candidate.abs().max(upper.abs())
+        };
+        let inside_lower = if lower_exclusive {
+            candidate > lower + slack_lower
+        } else {
+            candidate >= lower - slack_lower
         };
         let inside_upper = if upper_exclusive {
-            candidate < upper - edge_slack
+            candidate < upper - slack_upper
         } else {
-            candidate <= upper + edge_slack
+            candidate <= upper + slack_upper
         };
         if inside_lower && inside_upper {
-            // A candidate EXACTLY inside the authored window: the lattice
-            // check alone decides admission (a rounded product is refused
+            // A candidate inside the authored window: the lattice check
+            // alone decides admission (a rounded product is refused
             // rather than accepted as an out-of-lattice witness).
             let remainder = (candidate % step).abs();
             let on_lattice =
@@ -9470,18 +9477,14 @@ fn bounded_window_admits_multiple(
             }
             continue;
         }
-        if first_candidate.is_none() {
-            first_candidate = Some(candidate);
-        }
     }
     // The neighborhood spans first-1 .. first+2 around `ceil(lower / step)`,
     // and the `-1e-12` slack plus that radius covers every integer index
     // whose product could land inside the window (a giant step maps the
     // whole window between two adjacent indices; a tiny step puts the
-    // real-valued index far past the +2 rim). With no exact-inside
-    // candidate among them, the window is PROVABLY empty of lattice
-    // points — not an undecidable read.
-    let _ = first_candidate;
+    // real-valued index far past the +2 rim). With no inside candidate
+    // among them, the window is PROVABLY empty of lattice points — not an
+    // undecidable read.
     Some(false)
 }
 
@@ -49765,6 +49768,103 @@ mod strict_fixwave_bound_lanes {
             Some(true),
             "the satisfiable control ships an explicit strict flag"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (shared edge slack, round 4): the round-3 neighborhood let ONE
+    // slack — scaled by the largest of candidate/lower/upper — serve both
+    // edges of every candidate, so a far edge lent its magnitude to a
+    // near miss, and an EXACT lattice product leaned on slack it never
+    // needed. Two counter-examples, same root cause:
+    //   - [1e-18, 1] x 1.5: no multiple of 1.5 exists in the window
+    //     (0 < 1e-18, 1.5 > 1), but the upper bound 1 inflated the shared
+    //     slack to ~2.2e-16 and candidate 0 slipped through the lower
+    //     edge;
+    //   - [1.0000000000000002] x 0.5: every boundary here is exactly
+    //     representable, 0.5 x 2 = 1.0 is an EXACT product, and 1.0 is
+    //     still one ulp below the singleton — only a slack could admit
+    //     it, and no rounding justifies one.
+    // The fix gates the slack on proven multiplication rounding
+    // (`index.mul_add(step, -candidate)` nonzero) and scales what slack
+    // remains to the LOCAL edge being judged, never the far edge.
+    // ------------------------------------------------------------------
+    #[test]
+    fn cross_magnitude_window_refuses_the_out_of_window_zero_candidate() {
+        let cross_magnitude = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1e-18,
+                "maximum": 1.0,
+                "multipleOf": 1.5
+            }},
+            "required": ["n"]
+        });
+        assert_eq!(
+            bounded_window_admits_multiple(1e-18, false, 1.0, false, 1.5),
+            Some(false),
+            "no multiple of 1.5 lies in [1e-18, 1]; the far upper edge must not lend slack"
+        );
+        let mut tools = vec![bound_lane_tool(cross_magnitude)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "the unsatisfiable cross-magnitude window must fail the tool closed"
+        );
+        assert_eq!(tools[0].strict, Some(false));
+
+        // Satisfiable cross-magnitude control: 0.5 is a multiple inside
+        // [1e-18, 1] and an exact product — the window keeps shipping.
+        let satisfiable_wide = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1e-18,
+                "maximum": 1.0,
+                "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        });
+        let mut tools = vec![bound_lane_tool(satisfiable_wide)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            all_strict,
+            "a cross-magnitude window with a real witness stays strict"
+        );
+        assert_eq!(tools[0].strict, Some(true));
+    }
+
+    #[test]
+    fn exact_binary_grid_singleton_refuses_the_one_ulp_below_neighbor() {
+        let singleton = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 1.0000000000000002_f64,
+                "maximum": 1.0000000000000002_f64,
+                "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        });
+        assert_eq!(
+            bounded_window_admits_multiple(
+                1.0000000000000002_f64,
+                false,
+                1.0000000000000002_f64,
+                false,
+                0.5
+            ),
+            Some(false),
+            "2 * 0.5 = 1.0 is an exact product one ulp below the singleton; \
+             an exact product gets no slack"
+        );
+        let mut tools = vec![bound_lane_tool(singleton)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "the exact-grid singleton must fail the tool closed"
+        );
+        assert_eq!(tools[0].strict, Some(false));
     }
 
     #[test]
