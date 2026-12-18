@@ -448,6 +448,7 @@ impl DeepSeekClient {
             let mut output_item_ids = HashSet::new();
             let mut buffered_tool_events = Vec::new();
             const MAX_BUFFERED_TOOL_BYTES: usize = 16 * 1024 * 1024;
+            const MAX_SSE_BUFFER_BYTES: usize = MAX_BUFFERED_TOOL_BYTES;
             let mut tool_buffer_start = None;
 
             // Once a tool appears, retain its stream segment until the
@@ -471,13 +472,23 @@ impl DeepSeekClient {
                 if !ended {
                     match tokio::time::timeout(stream_idle_timeout, byte_stream.next()).await {
                         Ok(Some(Ok(chunk))) => {
-                            bytes_received += chunk.len();
-                            last_chunk_at = std::time::Instant::now();
-                            buffer.extend_from_slice(&chunk);
-                            if tool_buffer_start.is_some_and(|start| bytes_received - start > MAX_BUFFERED_TOOL_BYTES) {
+                            let received = bytes_received.saturating_add(chunk.len());
+                            if tool_buffer_start.is_some_and(|start| received - start > MAX_BUFFERED_TOOL_BYTES) {
                                 yield Err(tool_continuation_unverified());
                                 return;
                             }
+                            if buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+                                let error = if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call) {
+                                    tool_continuation_unverified()
+                                } else {
+                                    anyhow::anyhow!("Responses SSE buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes")
+                                };
+                                yield Err(error);
+                                return;
+                            }
+                            bytes_received = received;
+                            last_chunk_at = std::time::Instant::now();
+                            buffer.extend_from_slice(&chunk);
                         }
                         Ok(Some(Err(e))) => {
                             // A buffered native batch is already a response. Refuse it

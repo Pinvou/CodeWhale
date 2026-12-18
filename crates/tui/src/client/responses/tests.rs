@@ -4580,6 +4580,54 @@ async fn responses_premature_stream_close_fails_instead_of_completing() {
     );
 }
 
+#[tokio::test]
+async fn responses_stream_rejects_an_over_budget_receive_buffer() {
+    let server = MockServer::start().await;
+    // An oversized diagnostic line must not accumulate without a bound or
+    // be mistaken for a successfully completed response.
+    let sse_body = format!(": {}\n\ndata: [DONE]\n\n", "x".repeat(16 * 1024 * 1024));
+    Mock::given(method("POST"))
+        .and(path(CODEX_RESPONSES_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&server)
+        .await;
+    let client = {
+        let _env_lock = crate::test_support::lock_test_env();
+        let _codex_token =
+            crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-token");
+        let _legacy_codex_token = crate::test_support::EnvVarGuard::remove("CODEX_ACCESS_TOKEN");
+        DeepSeekClient::new(&test_codex_config(&server)).unwrap()
+    };
+    let mut stream = client
+        .handle_responses_stream(
+            &client
+                .prepare_outbound_request(minimal_responses_request(), true)
+                .expect("responses request prepares"),
+        )
+        .await
+        .expect("bounded fixture stream opens");
+    let mut saw_stop = false;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::MessageStop) => saw_stop = true,
+                Err(error) => return Some(error),
+                Ok(_) => {}
+            }
+        }
+        None
+    })
+    .await
+    .expect("the receive buffer limit terminates the fixture")
+    .expect("the oversized response reports an error");
+    assert!(!saw_stop);
+    assert!(format!("{error:#}").contains("Responses SSE buffer exceeded"));
+}
+
 // Companion pin for the premature-close gate: the bare OpenAI-style
 // `data: [DONE]` sentinel IS a legitimate terminal marker on its own (the
 // gate's error text names it, and the sibling test pins the mirrored
