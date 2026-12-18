@@ -5291,14 +5291,20 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
         return false;
     }
     // PowerShell parameter-colon syntax (`-Path:env:PATH`): judge the suffix
-    // after the first `:` as a standalone path spelling.
-    if let Some(argument) = token
-        .strip_prefix('-')
-        .and_then(|parameter| parameter.split_once(':'))
-        .map(|(_, argument)| argument)
-    {
-        return readonly_token_is_powershell_provider_path(argument);
+    // after each leading `-parameter:` layer as a standalone path spelling.
+    // Iterated rather than recursed: a hostile `-a:-a:-a:...` token is bounded
+    // by the 64 KiB command cap, and a recursive descent once grew ~22k stack
+    // frames against the spawned-thread stack limit. The loop preserves the
+    // recursive semantics exactly (innermost suffix wins; an empty suffix
+    // stops).
+    let mut candidate = token;
+    while let Some(stripped) = candidate.strip_prefix('-') {
+        match stripped.split_once(':') {
+            Some((_, argument)) if !argument.is_empty() => candidate = argument,
+            _ => break,
+        }
     }
+    let token = candidate;
     let Some((provider, rest)) = token.split_once(':') else {
         return false;
     };
@@ -5332,6 +5338,10 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
             | "hklm"
             | "hku"
             | "registry"
+            // `Temp:` is a default PSDrive on Windows PowerShell 5.1 ($env:TEMP)
+            // and PowerShell 7 (/tmp); it resolves outside the workspace like
+            // the hive drives do.
+            | "temp"
             | "variable"
             | "wsman"
     )

@@ -7276,6 +7276,11 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat Certificate:CurrentUser",
             "cat WSMan:localhost",
             "cat Registry::HKEY_LOCAL_MACHINE",
+            // `Temp:` is a default PSDrive (Windows PowerShell 5.1: $env:TEMP,
+            // PowerShell 7: /tmp); it resolves outside the workspace like the
+            // hive drives and must refuse alongside them.
+            "cat Temp:settings.json",
+            "ls Temp:*",
             "cat env://PATH",
             "cat env://*",
             "cat env:///PATH",
