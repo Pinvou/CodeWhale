@@ -4524,7 +4524,7 @@ impl Engine {
                 && mode_blocks_write_capable_tool(mode, &tool_name, &tool_input, read_only)
             {
                 blocked_error = Some(ToolError::permission_denied(format!(
-                    "'{tool_name}' is not available in Plan mode - switch to Work mode (`/mode work`) to modify files or run write-capable tools."
+                    "'{tool_name}' is not available in Plan mode — switch to Work mode (`/mode work`) to modify files or run write-capable tools."
                 )));
             }
 

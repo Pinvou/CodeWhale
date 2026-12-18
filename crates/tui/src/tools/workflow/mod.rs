@@ -989,8 +989,11 @@ fn parse_workflow_action(input: &Value) -> Result<WorkflowAction, ToolError> {
 impl ToolSpec for WorkflowTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
         // Reviewed workflow orchestration surface: Plan uses it for bounded
-        // read-only fan-out while every child/tool call keeps its own mode
-        // authority and approval gate.
+        // read-only fan-out. Every child spawn derives through the Plan
+        // Planner ceiling (read-only permissions, no shell), and `verify`
+        // completion gates are withheld in Plan (they would run shell) - see
+        // run_workflow_vm. No child or gate executes outside its own approval
+        // gate while in Plan.
         true
     }
 
@@ -1983,7 +1986,17 @@ async fn run_workflow_vm(
         .ok()
         .and_then(|guard| guard.get(&run_id).map(|record| record.verify_on_complete))
         .unwrap_or(false);
-    if status == WorkflowRunStatus::Completed && verify_on_complete {
+    // Completion gates shell out (`cargo check` runs build scripts), so they
+    // are withheld in Plan mode: the Plan capability admission covers workflow
+    // orchestration and child spawns, not gate shell execution. The run still
+    // completes; `verification` stays unset and the omission is logged.
+    let completion_gates_withheld = driver.runtime.parent_mode == crate::tui::app::AppMode::Plan;
+    if completion_gates_withheld && verify_on_complete {
+        tracing::warn!(
+            run_id = %run_id,
+            "workflow verify=true completion gates withheld in Plan mode"
+        );
+    } else if status == WorkflowRunStatus::Completed && verify_on_complete {
         match run_workflow_completion_gates(&context).await {
             Ok(verification) => {
                 if let Ok(mut runs_guard) = state.runs.lock()
