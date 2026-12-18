@@ -2637,6 +2637,13 @@ fn bare_moonshot_official_hosts_share_credentials_and_model_normalization() {
         "https://api.moonshot.ai#fragment",
         "https://api.moonshot.ai/v1?preview=1",
         "https://api.moonshot.ai/v1#fragment",
+        // The official matcher deliberately does NOT trim surrounding
+        // whitespace (unlike is_exact_moonshot_platform_route), so a padded
+        // URL that fails to dial must stay custom and keep credentials off.
+        " https://api.moonshot.ai",
+        "https://api.moonshot.ai ",
+        "  https://api.moonshot.ai  ",
+        " https://api.moonshot.ai/v1",
     ] {
         assert!(
             !crate::provider_base_url_is_official(ProviderKind::Moonshot, custom),
