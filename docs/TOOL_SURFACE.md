@@ -264,6 +264,14 @@ registry ownership signal, so it is treated as the built-in implementation;
 hidden compatibility routing requires the host tool to enroll via
 `runtime_availability`.
 
+Enrollment is keyed by the canonical lowercase spellings (`bash`, `read`,
+`write`, `edit`, ...). A host tool enrolled under a legacy or differently-cased
+name (for example `Bash` or `read_file`) owns only its exact spelling; other
+spelling variants keep canonicalizing to the lowercase built-in and are
+availability-gated against the lowercase identity, so a host that wants the
+compatibility surface to honor its availability must enroll the canonical
+names (it may additionally register its own spelling as a distinct tool).
+
 Specialized native families such as `Git`, `Run`, and `Web` are not aliases for
 the lowercase core. They remain real, policy-filtered deferred tools and are
 loaded through `tool_search` when needed.
