@@ -36,6 +36,12 @@
 //!   of what *was* read.
 //! - **Reads by MCP servers and other child processes** that Codewhale did not
 //!   itself wrap.
+//! - **Windows alternate-volume spellings.** A home rule rooted at `C:\…` does
+//!   not match the same file via an admin-share, UNC, or mapped-drive alias
+//!   (`\\localhost\c$\Users\…`, `\\?\UNC\localhost\c$\…`, a `subst`/mapped
+//!   drive letter): the alias parses to a different root, so containment never
+//!   matches while the OS opens the same file. Pre-existing, and shared with
+//!   the containment parser's documented lexical limits.
 //!
 //! Treat it as a seatbelt, and keep the real controls (least-privilege
 //! credentials, short-lived tokens, approval prompts) doing the real work.
@@ -699,11 +705,15 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
     out
 }
 
-// User-facing labels parallel the shared inventory: an entry added to
-// SENSITIVE_DIRECTORY_NAMES / SENSITIVE_FILE_NAMES later falls back to the
-// generic "sensitive credential path" label until it is added to these maps
-// (and to `system_credential_label` below). Extend the label maps whenever
-// the shared inventory grows a face the read guard installs.
+// User-facing labels parallel the shared inventory: an entry not listed in
+// these maps falls back to the generic "sensitive credential path" label
+// (and `system_credential_label` does the same for machine rules) — the
+// denial still fires, only the message is generic. Note the fallback is not
+// just for future entries: most of SENSITIVE_FILE_NAMES (the per-file faces
+// under `.ssh`/`.kube`/`.aws`/browser profiles and friends) deliberately
+// uses the generic label today, since the covering directory rule already
+// names the store. Extend the label maps whenever the shared inventory grows
+// a face the read guard installs and whose store deserves its own message.
 fn shared_home_label(rel: &str) -> &'static str {
     match rel {
         ".ssh" => "SSH keys and known-hosts (~/.ssh)",
@@ -743,11 +753,19 @@ fn shared_home_label(rel: &str) -> &'static str {
 // current-drive-rooted `C:\etc\shadow` rule, so the old Windows list only
 // guarded accidental drive-root paths; Windows now relies on the home defaults
 // instead — this crate carries no Windows-native AppData credential inventory.)
+/// Shared-inventory absolute prefixes the read guard deliberately does NOT
+/// install as machine-wide rules: hiding virtual filesystems would break
+/// ordinary shell/tool use. Kept next to the machine-rule derivation (and
+/// reused by the coverage test) so a new exclusion lands in exactly one
+/// place; the component/tail faces still cover them for
+/// `has_sensitive_component` callers.
+const EXCLUDED_MACHINE_PREFIXES: [&str; 2] = ["/proc/", "/sys/"];
+
 #[cfg(not(windows))]
 fn posix_machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
     SENSITIVE_ABSOLUTE_PREFIXES
         .iter()
-        .filter(|prefix| !matches!(**prefix, "/proc/" | "/sys/"))
+        .filter(|prefix| !EXCLUDED_MACHINE_PREFIXES.contains(&**prefix))
         .map(|prefix| (PathBuf::from(prefix), system_credential_label(prefix)))
         .collect()
 }
@@ -887,33 +905,36 @@ fn absolutize_raw(path: &Path) -> PathBuf {
 /// (each surviving `..` included) to the deepest ancestor that *does* exist,
 /// canonicalize that — resolving any symlinks, with the OS applying any `..`
 /// components above it in the secure order — and re-append the remaining
-/// components verbatim. A dropped `..` can only leave the candidate *deeper*
-/// inside an already-resolved ancestor, which subtree matching still denies;
-/// the old lexical-first fold popped symlinks out of existence instead.
+/// components verbatim. The re-appended suffix comes from `components()`, not
+/// `file_name()`: `file_name()` returns `None` for a `..`-terminated path, so
+/// a `file_name()` walk would silently drop a surviving `..` and fabricate a
+/// sibling of the resolved ancestor. A surviving `..` instead fails
+/// `parse_containment_path` and the read is denied as `Unverifiable` — the
+/// spelling cannot be resolved, so nothing about it is compared. The old
+/// lexical-first fold popped symlinks out of existence instead.
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     let absolute = absolutize_raw(path);
     if let Ok(resolved) = std::fs::canonicalize(&absolute) {
         return resolved;
     }
 
+    let components: Vec<_> = absolute.components().collect();
     let mut suffix: Vec<OsString> = Vec::new();
-    let mut cursor = absolute.as_path();
-    loop {
-        let Some(parent) = cursor.parent() else {
-            return absolute;
-        };
-        if let Some(name) = cursor.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(resolved) = std::fs::canonicalize(parent) {
+    for take in (1..components.len()).rev() {
+        // Collect the whole remainder below the candidate ancestor before
+        // testing it, so the suffix stays in original order with any `..`
+        // components intact.
+        suffix.push(components[take].as_os_str().to_os_string());
+        let parent: PathBuf = components[..take].iter().collect();
+        if let Ok(resolved) = std::fs::canonicalize(&parent) {
             let mut out = resolved;
-            for name in suffix.iter().rev() {
+            for name in &suffix {
                 out.push(name);
             }
             return out;
         }
-        cursor = parent;
     }
+    absolute
 }
 
 /// Case-fold when — and only when — the platform's default filesystem is
@@ -1470,6 +1491,38 @@ mod tests {
             .expect_err("the raw-ancestor walk must resolve the symlink before `..`");
     }
 
+    /// A `..` spelling whose popped ancestor is missing survives best-effort
+    /// canonicalization verbatim — the raw-ancestor walk re-appends the `..`
+    /// component — so the containment parser refuses it and the read is
+    /// denied as `Unverifiable` instead of comparing a fabricated sibling of
+    /// the resolved ancestor (review round 5: the walk must collect the
+    /// suffix via `components()`, not `file_name()`, which returns `None`
+    /// for a `..`-terminated path and would have allowed exactly this
+    /// spelling as the fabricated `…/missing1/x`).
+    #[test]
+    fn dot_dot_surviving_canonicalization_is_refused_as_unverifiable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let list = ReadDenylist::build(true, &[], &[]);
+        let unresolvable = tmp.path().join("missing1").join("..").join("x");
+        let denial = list
+            .check(&unresolvable)
+            .expect_err("an unresolvable `..` spelling must be refused, not allowed");
+        assert!(
+            matches!(denial.rule, DenyRule::Unverifiable),
+            "expected an Unverifiable denial, got {:?}",
+            denial.rule
+        );
+        // Ordinary traversal through an existing directory still resolves
+        // cleanly (`existing/..` pops to the temp dir), so the refusal is
+        // scoped to spellings whose `..` cannot pop.
+        let resolvable = tmp.path().join("existing").join("..").join("leaf");
+        std::fs::create_dir_all(tmp.path().join("existing")).expect("mkdir");
+        assert!(
+            list.check(&resolvable).is_ok(),
+            "resolvable `..` through an existing directory must stay readable"
+        );
+    }
+
     /// A chain of symlinks (link → link → secret) must be followed to the
     /// final target, not just one hop. Integrator defeat attempt: indirection
     /// depth is not a bypass.
@@ -1750,7 +1803,7 @@ mod tests {
         // read-guard defaults.
         #[cfg(not(windows))]
         for prefix in codewhale_execpolicy::sensitive_paths::SENSITIVE_ABSOLUTE_PREFIXES {
-            if matches!(*prefix, "/proc/" | "/sys/") {
+            if EXCLUDED_MACHINE_PREFIXES.contains(prefix) {
                 continue;
             }
             // Production skips a machine-wide rule that would contain the
