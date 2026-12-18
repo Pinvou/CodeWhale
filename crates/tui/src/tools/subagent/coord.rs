@@ -185,6 +185,13 @@ impl AgentsMessageTool {
 
 #[async_trait]
 impl ToolSpec for AgentsMessageTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Hidden transcript-replay alias for `AgentTool`'s `message` action;
+        // delegate to the same implementation and keep Plan replay parity
+        // with `agent`, which opts in.
+        true
+    }
+
     fn model_visible(&self) -> bool {
         // #5462: `agent` is the sole model-facing sub-agent surface. These
         // narrow tools stay registered and executable by name so a persisted
@@ -319,6 +326,13 @@ impl AgentsFollowupTool {
 
 #[async_trait]
 impl ToolSpec for AgentsFollowupTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Hidden transcript-replay alias for `AgentTool`'s `followup`
+        // action; delegate to the same implementation and keep Plan replay
+        // parity with `agent`, which opts in.
+        true
+    }
+
     fn model_visible(&self) -> bool {
         // #5462: `agent` is the sole model-facing sub-agent surface. These
         // narrow tools stay registered and executable by name so a persisted
@@ -500,6 +514,13 @@ impl AgentsInterruptTool {
 
 #[async_trait]
 impl ToolSpec for AgentsInterruptTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Hidden transcript-replay alias for `AgentTool`'s `interrupt`
+        // action; delegate to the same implementation and keep Plan replay
+        // parity with `agent`, which opts in.
+        true
+    }
+
     fn model_visible(&self) -> bool {
         // #5462: `agent` is the sole model-facing sub-agent surface. These
         // narrow tools stay registered and executable by name so a persisted
@@ -1080,6 +1101,13 @@ impl AgentsCoordinateTool {
 
 #[async_trait]
 impl ToolSpec for AgentsCoordinateTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Hidden transcript-replay alias reached by `AgentTool`'s `claim`
+        // action; coordinates session-scoped ledger/claims alongside `agent`
+        // and must replay in Plan with the same admission.
+        true
+    }
+
     fn model_visible(&self) -> bool {
         // #5462: `agent` is the sole model-facing sub-agent surface. These
         // narrow tools stay registered and executable by name so a persisted

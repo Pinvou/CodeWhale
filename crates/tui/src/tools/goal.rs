@@ -905,6 +905,8 @@ impl CreateGoalTool {
 #[async_trait]
 impl ToolSpec for CreateGoalTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Bounded session-owned goal state, like todo_write; Plan creates the
+        // objective it is planning against and was admitted at base.
         true
     }
 
@@ -1038,6 +1040,8 @@ impl UpdateGoalTool {
 #[async_trait]
 impl ToolSpec for UpdateGoalTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Bounded session-owned goal state; Plan pauses or blocks goals on
+        // unresolved input and was admitted at base.
         true
     }
 

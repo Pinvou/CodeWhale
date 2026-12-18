@@ -2246,10 +2246,10 @@ impl Engine {
                 );
             }
             let active_tools = active_tools_for_request(
-                &super::tool_catalog::mode_visible_catalog_with_registry(
+                &super::tool_catalog::mode_visible_catalog(
                     &tool_catalog,
                     mode,
-                    Some(&tool_policy.registry),
+                    &tool_policy.registry,
                 ),
                 &active_tool_names,
                 strict_tool_mode,
@@ -4523,7 +4523,7 @@ impl Engine {
                 && mode_blocks_unclassified_non_read_only_tool(mode, read_only, plan_mode_admitted)
             {
                 blocked_error = Some(ToolError::permission_denied(format!(
-                    "'{tool_name}' is not available in Plan mode - switch to Work mode (`/mode work`) to run mutating or executable tools."
+                    "'{tool_name}' is not available in Plan mode — switch to Work mode (`/mode work`) to run mutating or executable tools."
                 )));
             }
 
@@ -5463,7 +5463,7 @@ impl Engine {
                             &tool_input,
                             tool_catalog,
                             *mode,
-                            Some(&tool_policy.registry),
+                            &tool_policy.registry,
                             active_tool_names,
                             &mut self.session.tool_activation_cache,
                             connecting_mcp_servers.as_deref(),
@@ -7421,6 +7421,12 @@ pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> b
         )
 }
 
+/// Pinvou fork: legacy Plan write gate for the file-write family (including
+/// hidden replay spellings `write_file`, `edit_file`, and `apply_patch`) and
+/// mutating MCP tools. Reviewed built-ins that opt into Plan visibility keep
+/// catalog visibility through `plan_mode_catalog_visible` and are denied here
+/// or by the fail-closed admission gate below rather than by opting into
+/// non-read-only admission.
 fn mode_blocks_write_capable_tool(
     mode: AppMode,
     tool_name: &str,
@@ -7435,9 +7441,10 @@ fn mode_blocks_write_capable_tool(
 }
 
 /// Pinvou fork: Plan fails closed for every concrete call that is not
-/// read-only unless the registered built-in explicitly opted in. This closes
-/// arbitrary-name plugins, host extra tools, and runtime dynamic tools that
-/// the historical name/alias gate never saw.
+/// read-only unless the registered built-in explicitly opted into non-read-only
+/// admission. This closes arbitrary-name plugins, host extra tools, and
+/// runtime dynamic tools that the historical name/alias gate never saw and is
+/// defense in depth for file-write aliases whose registry spec did not opt in.
 fn mode_blocks_unclassified_non_read_only_tool(
     mode: AppMode,
     read_only: bool,

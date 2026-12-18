@@ -988,6 +988,9 @@ fn parse_workflow_action(input: &Value) -> Result<WorkflowAction, ToolError> {
 #[async_trait]
 impl ToolSpec for WorkflowTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Reviewed workflow orchestration surface: Plan uses it for bounded
+        // read-only fan-out while every child/tool call keeps its own mode
+        // authority and approval gate.
         true
     }
 
