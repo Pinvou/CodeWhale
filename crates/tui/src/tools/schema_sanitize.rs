@@ -9391,6 +9391,123 @@ fn real_upper_edge(obj: &Map<String, Value>) -> Option<(f64, bool)> {
     }
 }
 
+/// The exact decimal (mantissa, exponent-of-ten) spelled by `x`'s shortest
+/// round-trip representation — the authored intent an external tool parses
+/// back out of the literal. `None` when the digits do not fit `i128`
+/// (giant magnitudes fall back to the binary neighborhood below).
+fn shortest_decimal_parts(x: f64) -> Option<(i128, i32)> {
+    if !x.is_finite() {
+        return None;
+    }
+    let text = format!("{x}"); // Rust Display: shortest round-trip, plain notation
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.as_str()),
+    };
+    let (int_part, frac_part) = match digits.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (digits, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let mut mantissa: i128 = 0;
+    let mut exponent: i32 = 0;
+    for c in int_part.chars() {
+        let d = c.to_digit(10)? as i128;
+        mantissa = mantissa.checked_mul(10)?.checked_add(d)?;
+    }
+    for c in frac_part.chars() {
+        let d = c.to_digit(10)? as i128;
+        mantissa = mantissa.checked_mul(10)?.checked_add(d)?;
+        exponent -= 1;
+    }
+    // Trailing zeros carry no information; strip them so even `1e300`
+    // reduces to (1, 300) and stays representable.
+    while exponent < 0 && mantissa != 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        exponent += 1;
+    }
+    Some((if neg { -mantissa } else { mantissa }, exponent))
+}
+
+fn pow10_i128(n: u32) -> Option<i128> {
+    let mut acc: i128 = 1;
+    for _ in 0..n {
+        acc = acc.checked_mul(10)?;
+    }
+    Some(acc)
+}
+
+/// Scale `mantissa × 10^exp` up to `target` (which must not exceed `exp`).
+fn align_scale_to_exponent(mantissa: i128, exp: i32, target: i32) -> Option<i128> {
+    if exp < target {
+        return None;
+    }
+    mantissa.checked_mul(pow10_i128((exp - target) as u32)?)
+}
+
+/// Exact ceil/floor for a positive divisor (Rust integer division truncates
+/// toward zero, so the negative-numerator cases need the correction).
+fn decimal_ceil_div(numer: i128, denom: i128) -> i128 {
+    if numer % denom == 0 {
+        numer / denom
+    } else if numer > 0 {
+        numer / denom + 1
+    } else {
+        numer / denom
+    }
+}
+
+fn decimal_floor_div(numer: i128, denom: i128) -> i128 {
+    if numer % denom == 0 {
+        numer / denom
+    } else if numer > 0 {
+        numer / denom
+    } else {
+        numer / denom - 1
+    }
+}
+
+/// Exact-arithmetic arbitration of the lattice question on the COMMON
+/// DECIMAL SCALE: each literal's shortest round-trip decimal is the spelling
+/// an author (or tool) reads back, so the witness test is whether some
+/// integer `k` satisfies `k × step_decimal` inside the window decimal-exactly.
+/// `None` means the magnitudes escape `i128` decimal arithmetic and the
+/// binary-neighborhood fallback decides; `Some(verdict)` is exact — the
+/// minimal candidate index either satisfies the upper edge or every larger
+/// index overshoots it (products climb monotonically for positive steps).
+fn decimal_window_admits_multiple(
+    lower: f64,
+    lower_exclusive: bool,
+    upper: f64,
+    upper_exclusive: bool,
+    step: f64,
+) -> Option<Option<bool>> {
+    let (lower_m, lower_e) = shortest_decimal_parts(lower)?;
+    let (upper_m, upper_e) = shortest_decimal_parts(upper)?;
+    let (step_m, step_e) = shortest_decimal_parts(step)?;
+    let common = lower_e.min(upper_e).min(step_e);
+    let l = align_scale_to_exponent(lower_m, lower_e, common)?;
+    let u = align_scale_to_exponent(upper_m, upper_e, common)?;
+    let s = align_scale_to_exponent(step_m, step_e, common)?;
+    if s <= 0 {
+        return None;
+    }
+    let first_index = if lower_exclusive {
+        decimal_floor_div(l, s).checked_add(1)?
+    } else {
+        decimal_ceil_div(l, s)
+    };
+    let witness = first_index.checked_mul(s)?;
+    let admitted = if upper_exclusive {
+        witness < u
+    } else {
+        witness <= u
+    };
+    Some(Some(admitted))
+}
+
 fn bounded_window_admits_multiple(
     lower: f64,
     lower_exclusive: bool,
@@ -9404,37 +9521,49 @@ fn bounded_window_admits_multiple(
     if lower > upper {
         return Some(false);
     }
+    // Round 5: when every literal's shortest round-trip decimal fits an
+    // i128, the question is decided EXACTLY on the common decimal scale —
+    // the spelling the author reads back — with no slack at all. That is
+    // the only frame that separates the two singleton families: the
+    // legitimate rounding control [0.9, 0.9] x 0.3 admits because
+    // 3 * 0.3 == 0.9 decimal-exactly, while the unsatisfiable
+    // [0.9000000000000001] x 0.3 refuses because 9000000000000001 %
+    // 3000000000000000 == 1 — yet both render as candidates within one
+    // local ulp of the boundary, so no binary-precision test (the round-4
+    // proven-rounding slack included: a nonzero fma remainder proves the
+    // candidate was rounded, not that the authored singleton is the
+    // legitimate lattice point to absorb, and `lower - slack` itself
+    // rounded onto the candidate) can tell them apart without the
+    // authored scale.
+    if let Some(verdict) =
+        decimal_window_admits_multiple(lower, lower_exclusive, upper, upper_exclusive, step)
+    {
+        return verdict;
+    }
+    // Fallback for magnitudes beyond exact i128 decimal arithmetic
+    // (giant steps like 1e300): the round-2-4 binary neighborhood with
+    // the proven-rounding-gated slack. History: round 2's magnitude
+    // tolerance had a 1.0 floor that drowned windows far below 1.0
+    // ([1e-18, 1e-18] admitted the out-of-window witness 0), while a
+    // naive exact comparison broke the opposite case — the ordinary
+    // multiplication rounding `3 * 0.3 = 0.8999999999999999` against
+    // [0.9, 0.9] was misread as unsatisfiable. Round 3 judged a
+    // NEIGHBORHOOD of lattice indices (first-1 .. first+2) but shared
+    // ONE edge slack scaled by the largest of candidate/lower/upper —
+    // the cross-magnitude window [1e-18, 1] x 1.5 let that shared slack,
+    // amplified by the upper bound 1, accept the out-of-window candidate
+    // 0, and the singleton [1.0000000000000002] x 0.5 accepted the EXACT
+    // lattice point 1.0 one ulp below the boundary. Round 4 split the
+    // slack along the only line that separates those failure families:
+    //   - an EXACT product (`index.mul_add(step, -candidate) == 0.0`
+    //     proves no bit was lost forming this candidate) gets NO slack;
+    //   - an INEXACT product leans on a slack scaled to the LOCAL edge
+    //     it is judged against, never the far edge.
     let step_tolerance = step.abs() * 1e-9;
     let first = (lower / step - 1e-12).ceil();
     if !first.is_finite() {
         return None;
     }
-    // Narrow-window rounds 2-4. Round 2's magnitude tolerance had a 1.0
-    // floor that drowned windows far below 1.0 ([1e-18, 1e-18] admitted
-    // the out-of-window witness 0), while a naive exact comparison broke
-    // the opposite case: the ordinary multiplication rounding
-    // `3 * 0.3 = 0.8999999999999999` against [0.9, 0.9] was misread as
-    // unsatisfiable. Round 3 judged a NEIGHBORHOOD of lattice indices
-    // (first-1 .. first+2) but shared ONE edge slack across both edges,
-    // scaled by the largest of candidate/lower/upper — two fresh
-    // counter-examples (round 4): the cross-magnitude window
-    // [1e-18, 1] x 1.5 let that shared slack, amplified by the upper
-    // bound 1, accept the out-of-window candidate 0 as a witness, and
-    // the singleton [1.0000000000000002] x 0.5 accepted the EXACT
-    // lattice point 1.0 that sits one ulp below the boundary. Both are
-    // fixed by splitting the slack along the only line that separates
-    // the two failure families:
-    //   - an EXACT product (`index.mul_add(step, -candidate) == 0.0`
-    //     proves no bit was lost forming this candidate) gets NO slack:
-    //     the candidate is the true value of index * step, so exact
-    //     window comparisons decide it — 1.0 < 1.0000000000000002 is a
-    //     genuine miss, and no far edge can inflate anything;
-    //   - an INEXACT product (rounding demonstrably occurred) leans on
-    //     a slack scaled to the LOCAL edge it is judged against —
-    //     `3 * 0.3` lands 1.1e-16 below 0.9 and is absorbed, while the
-    //     same candidate against a far upper bound can no longer borrow
-    //     that bound's magnitude (the shared max let [2.15, 1e17] x 0.3
-    //     admit 2.0999999999999996 through a slack of ~22).
     for offset in 0..4_i32 {
         let index = first - 1.0 + offset as f64;
         if !index.is_finite() {
@@ -49865,6 +49994,109 @@ mod strict_fixwave_bound_lanes {
             "the exact-grid singleton must fail the tool closed"
         );
         assert_eq!(tools[0].strict, Some(false));
+    }
+
+    // ------------------------------------------------------------------
+    // P2 (inexact-product residual, round 5): the round-4 proven-rounding
+    // slack still absorbed an AUTHORED singleton sitting one ulp ABOVE the
+    // legitimate lattice point. [0.9000000000000001] x 0.3 is
+    // unsatisfiable on the common decimal scale (9000000000000001 %
+    // 3000000000000000 == 1), yet its candidate 0.8999999999999999 is a
+    // rounded product whose nonzero fma remainder opened the slack — and
+    // `lower - slack` itself rounded onto the candidate, so the inclusive
+    // check passed. A nonzero fma remainder proves the candidate was
+    // rounded; it does not prove the authored singleton is the legitimate
+    // 0.9/0.3-style witness to absorb. The fix arbitrates exactly on the
+    // shortest round-trip decimal scale (3 * 0.3 == 0.9 admits; the
+    // off-scale singleton refuses), with no slack at all.
+    // ------------------------------------------------------------------
+    #[test]
+    fn authored_singleton_off_the_decimal_scale_refuses_beside_its_rounding_control() {
+        let off_scale = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 0.9000000000000001_f64,
+                "maximum": 0.9000000000000001_f64,
+                "multipleOf": 0.3
+            }},
+            "required": ["n"]
+        });
+        assert_eq!(
+            bounded_window_admits_multiple(
+                0.9000000000000001_f64,
+                false,
+                0.9000000000000001_f64,
+                false,
+                0.3
+            ),
+            Some(false),
+            "no integer multiple of 0.3 equals 0.9000000000000001 on the \
+             decimal scale; the rounded candidate must not be absorbed"
+        );
+        let mut tools = vec![bound_lane_tool(off_scale)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "the off-scale singleton must fail the tool closed"
+        );
+        assert_eq!(tools[0].strict, Some(false));
+
+        // The legitimate rounding control sits ONE ulp below and must keep
+        // shipping: 3 * 0.3 == 0.9 decimal-exactly. Same step, same
+        // neighborhood, opposite verdicts — the decimal scale is what
+        // separates them.
+        let keep_side = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 0.9,
+                "maximum": 0.9,
+                "multipleOf": 0.3
+            }},
+            "required": ["n"]
+        });
+        assert_eq!(
+            bounded_window_admits_multiple(0.9, false, 0.9, false, 0.3),
+            Some(true),
+            "3 * 0.3 == 0.9 on the decimal scale stays a witness"
+        );
+        let mut tools = vec![bound_lane_tool(keep_side)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(all_strict, "the legitimate rounding control stays strict");
+        assert_eq!(tools[0].strict, Some(true));
+    }
+
+    #[test]
+    fn decimal_scale_surfaces_decide_without_slack() {
+        // Giant magnitudes escape exact i128 decimal arithmetic and fall
+        // back to the binary neighborhood — the verdicts must survive.
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 2.0, false, 1e300),
+            Some(false),
+            "giant-step fallback stays provably empty"
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(1.0, false, 2.0, false, 0.01),
+            Some(true),
+            "the fine-step witness is now exact (k=100), not neighborhood-probed"
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(2.15, false, 1e17, false, 0.3),
+            Some(true),
+            "k=8 (2.4) is the decimal witness; the inexact near-miss below the \
+             lower edge no longer leans on any slack"
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(1e-18, false, 1.0, false, 1.5),
+            Some(false),
+            "the round-4 cross-magnitude refusal holds on the decimal scale"
+        );
+        assert_eq!(
+            bounded_window_admits_multiple(0.85, false, 0.9, true, 0.3),
+            Some(false),
+            "an exclusive upper edge excludes the rounded 0.9 rendering"
+        );
     }
 
     #[test]
