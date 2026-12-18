@@ -9327,6 +9327,12 @@ impl ProtectedTranscripts {
         self.raw_paths.check(path).is_err()
     }
 
+    /// Protection check using a canonical target already resolved for this
+    /// path, so callers checking several deny-lists resolve it only once.
+    pub(crate) fn protects_with_resolved(&self, path: &Path, resolved: &Path) -> bool {
+        self.raw_paths.check_with_resolved(path, resolved).is_err()
+    }
+
     pub(super) fn belongs_to_session(&self, session_id: &str) -> bool {
         self.owner_session_id == session_id
     }
@@ -9346,7 +9352,7 @@ fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts
         .model_history_projection
         .as_ref()?
         .subagent_transcripts
-        .as_ref()?;
+        .as_deref()?;
     scope
         .belongs_to_session(&context.state_namespace)
         .then_some(scope)

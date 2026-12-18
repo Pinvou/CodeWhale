@@ -211,7 +211,7 @@ impl ToolSpec for GrepFilesTool {
                     cancel_token,
                     follow_symlinks,
                     host_path_policy.as_ref(),
-                    protected_transcripts.as_ref(),
+                    protected_transcripts.as_deref(),
                     &mut |file_path| {
                         if results.len() >= max_results {
                             return Ok(WalkControl::Stop);
@@ -470,6 +470,9 @@ fn visit_files(
     check_cancelled(cancel_token)?;
 
     if root.is_file() {
+        if !can_discover_path(root, host_path_policy, protected_transcripts) {
+            return Ok(());
+        }
         visit(root)?;
         return Ok(());
     }
