@@ -9789,51 +9789,6 @@ fn resolve_inline_ref_target<'a>(document: &'a Value, reference: &str) -> Option
     }
 }
 
-/// Whether a schema keyword constrains values of this concrete JSON type.
-/// Used when expanding a type array into `anyOf` branches so type-applicable
-/// siblings move into the branch they apply to instead of being left as
-/// invalid union siblings.
-fn kimi_keyword_applies_to_type(keyword: &str, schema_type: &str) -> bool {
-    match schema_type {
-        "object" => matches!(
-            keyword,
-            "properties"
-                | "required"
-                | "additionalProperties"
-                | "patternProperties"
-                | "dependentSchemas"
-                | "dependentRequired"
-                | "propertyNames"
-                | "minProperties"
-                | "maxProperties"
-                | "unevaluatedProperties"
-        ),
-        "array" => matches!(
-            keyword,
-            "items"
-                | "prefixItems"
-                | "additionalItems"
-                | "minItems"
-                | "maxItems"
-                | "uniqueItems"
-                | "contains"
-                | "minContains"
-                | "maxContains"
-                | "unevaluatedItems"
-        ),
-        "string" => matches!(keyword, "minLength" | "maxLength" | "pattern" | "format"),
-        "number" | "integer" => matches!(
-            keyword,
-            "minimum"
-                | "maximum"
-                | "exclusiveMinimum"
-                | "exclusiveMaximum"
-                | "multipleOf"
-        ),
-        _ => false,
-    }
-}
-
 fn normalize_kimi_compatibility(
     schema: &mut Value,
     is_root: bool,
@@ -9872,61 +9827,96 @@ fn normalize_kimi_compatibility(
         && !obj.contains_key("const")
         && !in_typed_union_branch
     {
-        let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
-        if names.len() != types.len()
-            || names.is_empty()
-            || !names.iter().all(|name| is_mfjs_concrete_type(name))
-        {
+        // JSON Schema `type` arrays are sets: duplicates are invalid and
+        // must not multiply branches (each branch deep-clones its projected
+        // siblings, so an uncapped duplicate array was a clone-amplification
+        // vector bounded only by the document byte budget). Deduplicate
+        // preserving first-seen order and reject non-string/non-concrete
+        // members fail-closed.
+        let mut names: Vec<&str> = Vec::with_capacity(types.len().min(8));
+        for schema_type in types {
+            let Some(name) = schema_type.as_str() else {
+                return Err(KimiParameterSchemaError::InvalidKeywordValue);
+            };
+            if !is_mfjs_concrete_type(name) {
+                return Err(KimiParameterSchemaError::InvalidKeywordValue);
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
             return Err(KimiParameterSchemaError::InvalidKeywordValue);
         }
-        let mut branches_with_names: Vec<(String, Value)> = names
+        // The distinct concrete types number at most seven, so this can only
+        // trip if the concrete-type set ever outgrows the validator's cap;
+        // keep the explicit guard beside the branch construction it bounds.
+        if names.len() > MFJS_MAX_ANY_OF_ITEMS {
+            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+        }
+        let mut branches: Vec<Value> = names
             .iter()
-            .map(|name| ((*name).to_string(), serde_json::json!({"type": name})))
+            .map(|name| serde_json::json!({"type": name}))
             .collect();
         if is_root {
-            branches_with_names.retain(|(name, _)| name == "object");
-            if branches_with_names.is_empty() {
+            branches.retain(|branch| branch.get("type").and_then(Value::as_str) == Some("object"));
+            if branches.is_empty() {
                 return Err(KimiParameterSchemaError::RootMustBeObject);
             }
         }
-        // Type-applicable siblings (properties/required on object, items on
-        // array, ...) belong on the matching branch: leaving them beside the
-        // expanded anyOf made the union-sibling whitelist reject every
-        // nullable object/array property with InvalidKeywordValue. Keywords
-        // that match no surviving branch stay on the node and keep the old
-        // fail-closed verdict.
+        // MFJS-supported type-specific siblings (properties/required/
+        // additionalProperties on object, items on array) belong on the
+        // matching branch: leaving them beside the expanded anyOf made the
+        // union-sibling whitelist reject nullable object/array properties
+        // whose type-specific siblings triggered it with InvalidKeywordValue
+        // (bare nullable unions already shipped). The projection predicate is
+        // the validator's own per-type placement rule
+        // (`mfjs_keyword_allowed_for_type`), so only keywords the strict lane
+        // would accept on that branch move and everything else stays on the
+        // node to keep the base fail-closed verdict and error classification.
         let sibling_keys: Vec<String> = obj
             .keys()
             .filter(|key| {
                 !matches!(
                     key.as_str(),
-                    "type" | "description" | "default" | "enum" | "$defs" | "anyOf"
-                        | "oneOf" | "allOf" | "$ref" | "const"
+                    "type"
+                        | "description"
+                        | "default"
+                        | "enum"
+                        | "$defs"
+                        | "anyOf"
+                        | "oneOf"
+                        | "allOf"
+                        | "$ref"
+                        | "const"
                 )
             })
             .cloned()
             .collect();
         for key in sibling_keys {
-            let Some(value) = obj.get(&key).cloned() else {
+            let admits = |branch: &Value| {
+                branch
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| mfjs_keyword_allowed_for_type(&key, name, false))
+            };
+            // Check applicability before cloning: a keyword no surviving
+            // branch supports stays untouched on the node (fail-closed).
+            if !branches.iter().any(&admits) {
+                continue;
+            }
+            let Some(value) = obj.remove(&key) else {
                 continue;
             };
-            let mut applied = false;
-            for (name, branch) in &mut branches_with_names {
-                if kimi_keyword_applies_to_type(&key, name)
-                    && let Some(branch_obj) = branch.as_object_mut()
-                {
-                    branch_obj.insert(key.clone(), value.clone());
-                    applied = true;
+            for branch in &mut branches {
+                if admits(branch) {
+                    branch
+                        .as_object_mut()
+                        .expect("expanded branches are objects")
+                        .insert(key.clone(), value.clone());
                 }
             }
-            if applied {
-                obj.remove(&key);
-            }
         }
-        let branches: Vec<Value> = branches_with_names
-            .into_iter()
-            .map(|(_, branch)| branch)
-            .collect();
         obj.shift_remove("type");
         obj.insert("anyOf".to_string(), Value::Array(branches));
     }
@@ -16791,6 +16781,158 @@ mod review_wave_tests {
         }))
         .expect_err("a keyword matching no surviving branch must keep the fail-closed verdict");
         assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn nullable_type_array_reversed_order_preserves_first_seen_branch_order() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["null", "object"],
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "additionalProperties": false
+                }
+            }
+        }))
+        .expect("reversed type-array order must ship with the same projection");
+        assert_eq!(
+            wire["properties"]["config"],
+            json!({
+                "anyOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_multi_branch_projects_each_keyword_to_its_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": ["object", "array"],
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "items": {"type": "string"}
+                }
+            }
+        }))
+        .expect("an object/array union projects object keywords to the object branch and items to the array branch");
+        assert_eq!(
+            wire["properties"]["value"],
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"]
+                    },
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_additional_properties_projects_onto_the_object_branch() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "additionalProperties": false
+                }
+            }
+        }))
+        .expect(
+            "additionalProperties is an MFJS object keyword and projects onto the object branch",
+        );
+        assert_eq!(
+            wire["properties"]["config"],
+            json!({
+                "anyOf": [
+                    {"type": "object", "additionalProperties": false},
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_unsupported_scalar_keyword_keeps_base_error_variant() {
+        let scalar = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": ["string", "null"],
+                    "minLength": 1
+                }
+            }
+        }))
+        .expect_err("minLength is not MFJS-supported on a string branch and must stay fail-closed");
+        assert_eq!(scalar, KimiParameterSchemaError::InvalidKeywordValue);
+
+        let object = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "minProperties": 1
+                }
+            }
+        }))
+        .expect_err(
+            "minProperties is not MFJS-supported on an object branch and must stay fail-closed",
+        );
+        assert_eq!(object, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn nullable_type_array_duplicate_members_do_not_amplify_branches() {
+        let mut types = vec![json!("object"); 550];
+        types.push(json!("null"));
+        let properties: serde_json::Map<String, Value> = (0..512)
+            .map(|index| (format!("field_{index}"), json!({"type": "string"})))
+            .collect();
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": types,
+                    "properties": properties
+                }
+            }
+        }))
+        .expect("550 duplicate object members collapse to the two-member set");
+        let payload = &wire["properties"]["payload"];
+        let branches = payload["anyOf"]
+            .as_array()
+            .expect("the deduplicated type array expands to anyOf branches");
+        assert_eq!(
+            branches.len(),
+            2,
+            "duplicate type members must not amplify branches"
+        );
+        assert_eq!(
+            branches[0]["type"],
+            json!("object"),
+            "first-seen order is preserved"
+        );
+        assert_eq!(
+            branches[0]["properties"].as_object().map(|map| map.len()),
+            Some(512),
+            "the large properties payload is cloned only onto the single matching branch"
+        );
+        assert_eq!(branches[1], json!({"type": "null"}));
     }
 
     #[test]
