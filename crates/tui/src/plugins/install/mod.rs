@@ -6,6 +6,7 @@
 //! [`crate::skills::install`]: the download, network-gating, safety checks,
 //! and marker machinery are *reused* from there (`fetch_tarball`,
 //! `is_safe_path`, `entry_type_is_link`, `add_entry_size`,
+//! `effective_entry_size`, `read_entry_bounded`, `with_bounded_tar_archive`,
 //! `validate_skill_name_segment`, `write_installed_from_v2`,
 //! `INSTALLED_FROM_MARKER`), while the scan/extract step is plugin-shaped (a
 //! bundle is rooted at the single supported plugin manifest in the tree, not
