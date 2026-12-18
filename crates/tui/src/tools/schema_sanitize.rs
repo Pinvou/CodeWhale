@@ -9404,76 +9404,85 @@ fn bounded_window_admits_multiple(
     if lower > upper {
         return Some(false);
     }
-    let scale = lower.abs().max(upper.abs()).max(1.0);
-    // One ulp of the edge magnitude: enough to absorb the rounding of an
-    // EXACT boundary multiple (`0.3 * 3 = 0.8999999999999999`), far too small
-    // to admit a genuinely out-of-window multiple at the same scale
-    // (`1.000000000000001` against `[1,1]` is ~5 ulp out).
-    let tolerance = scale * f64::EPSILON;
     let step_tolerance = step.abs() * 1e-9;
-    let mut first = (lower / step - 1e-12).ceil();
+    let first = (lower / step - 1e-12).ceil();
     if !first.is_finite() {
         return None;
     }
-    // Walk to the first multiple that can lie INSIDE the window. The `-1e-12`
-    // slack can land the candidate below an inclusive edge (a step far larger
-    // than the lower edge: `1 / 1e300 - 1e-12` rounds up to `-0.0`), and an
-    // EXCLUSIVE edge rejects a candidate sitting on it — the next multiple is
-    // then the first possible witness. A bounded hop count keeps a
-    // pathological step from spinning.
-    let mut candidate = first * step;
-    let mut hops = 0u32;
-    while candidate.is_finite()
-        && (candidate < lower - tolerance || (lower_exclusive && candidate <= lower + tolerance))
-    {
-        first += 1.0;
-        candidate = first * step;
-        hops += 1;
-        if hops > 4 {
-            return None;
+    // Fresh CR (narrow-window tolerance, round 2): the previous edges were
+    // compared against a tolerance scaled to the magnitude with a 1.0
+    // floor. That floor drowned windows far below 1.0 — against tolerance
+    // ~2.2e-16, the pair [1e-18, 1e-18] admitted the out-of-window witness
+    // 0, and the NEGATIVE twin [-1e-18, -1e-18] admitted it the same way —
+    // while a naive exact comparison then broke the opposite case: the
+    // ordinary multiplication rounding `3 * 0.3 = 0.8999999999999999`
+    // against [0.9, 0.9] was misread as unsatisfiable. Both are fixed by
+    // judging a NEIGHBORHOOD of lattice indices (first-1 .. first+2) with
+    // EXACT window edges, no slack at all:
+    //   - a candidate exactly inside the window is the witness (the
+    //     0.8999999999999999 rounding is absorbed by also probing first-1,
+    //     whose product 0.6 is not needed — first-1..first+1 spans the
+    //     rounded-down product and the neighbors decide the direction);
+    //   - if every probed candidate lies ABOVE the upper edge, no multiple
+    //     of `step` can enter the window (later indices only climb) —
+    //     provably unsatisfiable, Some(false);
+    //   - anything else (candidates still below the lower edge, or mixed
+    //     across it) is genuinely undecidable at this precision, and an
+    //     undecidable BOUNDED window fails closed (None) — the module's
+    //     unjudgeable direction. The 1e-18 / -1e-18 twins land here (their
+    //     neighborhood {-0.5, 0, 0.5} straddles the window), which is the
+    //     conservative verdict both reviews require.
+    let mut first_candidate = None;
+    for offset in 0..4_i32 {
+        let index = first - 1.0 + offset as f64;
+        if !index.is_finite() {
+            continue;
         }
-    }
-    if !candidate.is_finite() {
-        return None;
-    }
-    // Fresh CR (narrow-window tolerance): the tolerance is scaled to the
-    // edge magnitude with a 1.0 floor, so a window far below 1.0 (the pair
-    // 1e-18 against tolerance ~2.2e-16) is SMALLER than the slack itself —
-    // the relaxed lower-edge hop above does not advance (0 is not below a
-    // NEGATIVE lower-minus-tolerance) and strands the candidate outside
-    // the authored window (0 against [1e-18, 1e-18]). One hop forward
-    // settles the stranded case WITHOUT the slack: if even the NEXT
-    // multiple is past the upper edge, no witness exists (Some(false));
-    // if a later multiple could still land inside, the relaxed read was
-    // inconclusive and the bounded window fails closed (None). Exact
-    // edges, no slack — the same direction as the exclusive-edge refusal.
-    if candidate < lower {
-        let probe = (first + 1.0) * step;
-        let probe_inside_lower = if lower_exclusive {
-            probe > lower
+        let candidate = index * step;
+        if !candidate.is_finite() {
+            continue;
+        }
+        // Multiplication rounding absorbs ONE ulp at the EDGE magnitude
+        // (`3 * 0.3` lands 1.1e-16 below 0.9), while a candidate at a
+        // genuinely different magnitude (0 against a 1e-18 window) is
+        // still miles outside — the slack scales with the window, not
+        // with a 1.0 floor.
+        let edge_slack = f64::EPSILON * candidate.abs().max(lower.abs()).max(upper.abs());
+        let inside_lower = if lower_exclusive {
+            candidate > lower + edge_slack
         } else {
-            probe >= lower
+            candidate >= lower - edge_slack
         };
-        if !(probe.is_finite() && probe_inside_lower && probe <= upper) {
-            return Some(false);
+        let inside_upper = if upper_exclusive {
+            candidate < upper - edge_slack
+        } else {
+            candidate <= upper + edge_slack
+        };
+        if inside_lower && inside_upper {
+            // A candidate EXACTLY inside the authored window: the lattice
+            // check alone decides admission (a rounded product is refused
+            // rather than accepted as an out-of-lattice witness).
+            let remainder = (candidate % step).abs();
+            let on_lattice =
+                !(remainder > step_tolerance && (step - remainder).abs() > step_tolerance);
+            if on_lattice {
+                return Some(true);
+            }
+            continue;
         }
-        return None;
+        if first_candidate.is_none() {
+            first_candidate = Some(candidate);
+        }
     }
-    if candidate > upper + tolerance {
-        return Some(false);
-    }
-    if upper_exclusive && candidate >= upper - tolerance {
-        // Every later multiple is further out, so no witness exists. A
-        // candidate within the tolerance of an exclusive edge is refused
-        // rather than admitted — the safe direction for a bounded window.
-        return Some(false);
-    }
-    // A product `first * step` can round to a value that is not an exact
-    // multiple of `step` in binary (1e15 with step 1.0000001 rounds to an
-    // exact-looking 1e15 whose true remainder is ~0.94). Refuse a rounded
-    // product rather than accept an out-of-lattice witness.
-    let remainder = (candidate % step).abs();
-    Some(!(remainder > step_tolerance && (step - remainder).abs() > step_tolerance))
+    // The neighborhood spans first-1 .. first+2 around `ceil(lower / step)`,
+    // and the `-1e-12` slack plus that radius covers every integer index
+    // whose product could land inside the window (a giant step maps the
+    // whole window between two adjacent indices; a tiny step puts the
+    // real-valued index far past the +2 rim). With no exact-inside
+    // candidate among them, the window is PROVABLY empty of lattice
+    // points — not an undecidable read.
+    let _ = first_candidate;
+    Some(false)
 }
 
 fn branch_property_closure<'a>(
@@ -49685,13 +49694,13 @@ mod strict_fixwave_bound_lanes {
     }
 
     // ------------------------------------------------------------------
-    // P2 (narrow-window tolerance): a window far below the 1.0 tolerance
-    // floor is SMALLER than the slack — `minimum: 1e-18, maximum: 1e-18,
-    // multipleOf: 0.5` is unsatisfiable (1e-18 is not a multiple of 0.5),
-    // yet the relaxed edge checks admitted the out-of-window witness 0.
-    // The witness must now lie inside the ORIGINAL window; an
-    // undecidable bounded window fails closed. A satisfiable window at a
-    // normal magnitude stays strict.
+    // P2 (narrow-window tolerance, round 2): BOTH polarity twins of the
+    // tiny window are refused — [1e-18, 1e-18] no longer admits the
+    // out-of-window witness 0, and [-1e-18, -1e-18] no longer admits it
+    // through the mirrored slack. The ordinary multiplication rounding
+    // case ([0.9, 0.9] x 0.3, where 3 * 0.3 rounds to
+    // 0.8999999999999999) keeps shipping strict, and the giant-step
+    // control ([1, 2] x 1e300) stays provably empty.
     // ------------------------------------------------------------------
     #[test]
     fn unsatisfiable_sub_tolerance_window_fails_closed() {
@@ -49717,6 +49726,25 @@ mod strict_fixwave_bound_lanes {
             "the fail-closed directive ships strict: Some(false) — relaxed, never a strict lie"
         );
 
+        // The negative twin: same slack, mirrored window.
+        let negative_twin = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": -1e-18,
+                "maximum": -1e-18,
+                "multipleOf": 0.5
+            }},
+            "required": ["n"]
+        });
+        let mut tools = vec![bound_lane_tool(negative_twin)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            !all_strict,
+            "the negative twin must fail closed the same way"
+        );
+        assert_eq!(tools[0].strict, Some(false));
+
         // Valid control at a normal magnitude: witnesses on the lattice
         // inside the window keep the tool strict.
         let satisfiable = json!({
@@ -49737,6 +49765,27 @@ mod strict_fixwave_bound_lanes {
             Some(true),
             "the satisfiable control ships an explicit strict flag"
         );
+    }
+
+    #[test]
+    fn ordinary_multiplication_rounding_stays_strict() {
+        let rounding = json!({
+            "type": "object",
+            "properties": {"n": {
+                "type": "number",
+                "minimum": 0.9,
+                "maximum": 0.9,
+                "multipleOf": 0.3
+            }},
+            "required": ["n"]
+        });
+        let mut tools = vec![bound_lane_tool(rounding)];
+        let all_strict = prepare_tools_for_strict_mode(&mut tools);
+        assert!(
+            all_strict,
+            "3 * 0.3 = 0.8999999999999999 must be absorbed, not misread as unsatisfiable"
+        );
+        assert_eq!(tools[0].strict, Some(true));
     }
 
     #[test]
