@@ -1952,17 +1952,20 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
   - `sandbox_read_denylist_defaults` (bool, default `true`): apply the built-in
     credential-store set — `~/.ssh`, `~/.gnupg`, `~/.pgp`, `~/.gpg`,
     `~/.password-store`, `~/.minikube`, `~/.git`, cloud credential directories
-    (`~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, …), `~/.netrc`,
+    (`~/.aws`, `~/.config/gcloud`, `~/gcloud`, `~/.azure`, `~/.kube`, …), `~/.netrc`,
     `~/.npmrc`, `~/.git-credentials`, `~/credentials`, `~/secrets`,
     `~/credentials.json`, `~/.envrc`, macOS keychains, browser profiles,
     Codewhale's own secret stores, and `.env` files (but not `.env.example`
     and friends). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
     `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers`, `/etc/ssh`,
     `/root`, `/var/root`, `/var/log/auth`, `/var/log/auth.log`, …) are included
-    too; when the active home is `/root` (Linux) or `/var/root` (macOS), that
-    home is not installed as a machine-wide rule so its workspace stays
-    readable (its credential stores are still covered by the home entries).
-    Windows has no machine-wide defaults and relies on its home directories.
+    too; open-ended wildcard families such as `/etc/shadow.*`,
+    `/etc/sudoers.*`, `/var/log/auth.log*` and `/etc/security/opasswd*` remain
+    embedder-side. When the active home is `/root` (Linux) or `/var/root` /
+    `/private/var/root` (macOS), that home is not installed as a machine-wide
+    rule so its workspace stays readable (its credential stores are still
+    covered by the home entries). Windows has no machine-wide defaults and
+    relies on its home directories.
     Ordinary source, `Cargo.toml`, `~/.gitconfig`, `~/.cargo`, and `~/.npm` stay
     readable so builds and tests still work. Set `false` to restore the
     pre-0.9.12 full-disk-read behavior.

@@ -550,8 +550,9 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
     };
     let h = |rel: &str| home.join(rel);
 
-    // The generic inventory is the single source for the shared home faces;
-    // read_guard-specific credential stores are appended below.
+    // The generic directory/file inventory is the single source for the shared
+    // home faces; home-rooted generic extras not expressed by those constants
+    // and read-guard-specific credential stores are appended below.
     let mut out = Vec::new();
     for dir in SENSITIVE_DIRECTORY_NAMES {
         // read_guard deliberately denies only `~/.docker/config.json`, not
@@ -661,13 +662,14 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
         ]);
     }
 
-    let home_normalized = normalize_lexically(&home);
     for (path, label) in machine_wide_denied_subtrees() {
         // When the process runs as root (containers, CI), `/root` (Linux) or
         // `/var/root` (macOS) is the active home. Installing that machine-wide
-        // rule would deny the entire workspace; the home-relative entries
-        // above already cover its credential stores.
-        if home_normalized.starts_with(normalize_lexically(&path)) {
+        // rule would deny the entire workspace. Compare both literal and
+        // canonicalized spellings: on macOS `/var/root` canonicalizes to
+        // `/private/var/root`, and an active home spelled canonically must
+        // still skip the rule (and its resolved spelling).
+        if machine_rule_contains_home(&path, &home) {
             continue;
         }
         out.push((path, label));
@@ -896,6 +898,31 @@ fn fold_case_str(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// True when a machine-wide rule path contains the active home under any
+/// literal or canonicalized spelling. Used to keep the active root home (and
+/// any home beneath `/root` or `/var/root`) readable; comparing resolved
+/// spellings handles macOS `/private/var/root` and symlinked homes.
+fn machine_rule_contains_home(rule: &Path, home: &Path) -> bool {
+    let home_literal = normalize_lexically(home);
+    let mut homes = vec![home_literal.clone()];
+    if let Some(resolved) = resolved_spelling(&home_literal) {
+        homes.push(resolved);
+    }
+    let rule_literal = normalize_lexically(rule);
+    let mut rules = vec![rule_literal.clone()];
+    if let Some(resolved) = resolved_spelling(&rule_literal) {
+        rules.push(resolved);
+    }
+    rules.iter().any(|rule| {
+        let Ok(rule_parsed) = parse_containment_path(rule) else {
+            return false;
+        };
+        homes.iter().any(|home| {
+            parse_containment_path(home).is_ok_and(|home_parsed| rule_parsed.contains(&home_parsed))
+        })
+    })
 }
 
 /// The literal spelling a configured deny-root or exemption entry installs as:
@@ -1684,6 +1711,12 @@ mod tests {
             if matches!(*prefix, "/proc/" | "/sys/") {
                 continue;
             }
+            // Production skips a machine-wide rule that would contain the
+            // active home (e.g. `/root` when tests run as root); the home
+            // entries still cover its credential stores.
+            if machine_rule_contains_home(Path::new(prefix), &home) {
+                continue;
+            }
             assert!(
                 list.check(Path::new(prefix)).is_err(),
                 "read_guard defaults must cover generic inventory absolute prefix {prefix:?}"
@@ -1915,5 +1948,34 @@ mod tests {
         fn unwrap_err_or_panic(self, message: &str) {
             assert!(self.is_err(), "{message}");
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn machine_rule_skip_matches_symlinked_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("root");
+        let work = real_root.join("work");
+        std::fs::create_dir_all(&work).expect("create root/work");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real_root, &alias).expect("symlink");
+        assert!(machine_rule_contains_home(&real_root, &work));
+        assert!(machine_rule_contains_home(&real_root, &real_root));
+        assert!(machine_rule_contains_home(&real_root, &alias.join("work")));
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).expect("create other");
+        assert!(!machine_rule_contains_home(&other, &work));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn machine_rule_skip_matches_canonical_var_root_home() {
+        assert!(machine_rule_contains_home(
+            Path::new("/var/root/"),
+            Path::new("/private/var/root")
+        ));
+        assert!(machine_rule_contains_home(
+            Path::new("/var/root/"),
+            Path::new("/var/root")
+        ));
     }
 }

@@ -5432,12 +5432,14 @@ impl Config {
         );
     }
 
-    /// Validate that critical config fields are present.
+    /// Whether the exempt-list validation applies to the selected profile:
+    /// built-in defaults are active and the list is non-empty.
     fn sandbox_exempt_validation_active(&self) -> bool {
         self.sandbox_read_denylist_defaults.unwrap_or(true)
             && !self.sandbox_read_denylist_exempt.is_empty()
     }
 
+    /// Validate that critical config fields are present.
     pub fn validate(&self) -> Result<()> {
         if self
             .provider
