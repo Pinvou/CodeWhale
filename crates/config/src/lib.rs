@@ -3399,14 +3399,16 @@ impl ConfigToml {
         // selection resolves — a typo warning that points at `relay_a` while
         // the degraded dialect came from `[providers.custom]` would send the
         // user to the wrong table.
-        let custom_table_label = if provider == ProviderKind::Custom
-            && matches!(provider_source, ProviderSource::Config)
-        {
-            self.named_custom_provider_id()
-                .unwrap_or("custom")
-                .to_string()
+        let route_wire_table = if provider == ProviderKind::Custom {
+            if matches!(provider_source, ProviderSource::Config) {
+                self.named_custom_provider_id()
+                    .unwrap_or("custom")
+                    .to_string()
+            } else {
+                "custom".to_string()
+            }
         } else {
-            "custom".to_string()
+            provider.as_str().to_string()
         };
         let route = crate::route::RouteResolver::new()
             .resolve(&crate::route::RouteRequest {
@@ -3415,17 +3417,15 @@ impl ConfigToml {
                 saved_provider_model: None,
                 base_url_override: Some(base_url.clone()),
                 limit_overrides: Vec::new(),
-                // provider_cfg above is the active custom table (named or
-                // legacy); its dialect is the same fact the tui route layer
-                // threads, so this receipt cannot disagree with the turn.
-                wire_override: (provider == ProviderKind::Custom)
-                    .then(|| {
-                        provider::wire_dialect_override(
-                            &custom_table_label,
-                            provider_cfg.wire.as_deref(),
-                        )
-                    })
-                    .flatten(),
+                // provider_cfg above supplies the endpoint and the active
+                // table's `wire`; use the shared kind mapping (Custom plus
+                // Fixed dual-wire families) so this receipt cannot disagree
+                // with the tui route layer or the per-turn client.
+                wire_override: provider::provider_wire_override_for(
+                    provider,
+                    &route_wire_table,
+                    provider_cfg.wire.as_deref(),
+                ),
             })
             .ok();
 
@@ -4651,23 +4651,6 @@ fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
     provider::wire_dialect_prefers_anthropic(wire)
 }
 
-fn modelstudio_mode_is_coding_plan(kind: ProviderKind, mode: Option<&str>) -> bool {
-    if matches!(
-        kind,
-        ProviderKind::ModelstudioCodingPlan | ProviderKind::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
-    let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    let normalized = raw.to_ascii_lowercase().replace(['_', ' '], "-");
-    matches!(
-        normalized.as_str(),
-        "coding-plan" | "coding" | "codingplan" | "dashscope-coding" | "code"
-    )
-}
-
 fn is_modelstudio_family(kind: ProviderKind) -> bool {
     matches!(
         kind,
@@ -4687,14 +4670,9 @@ fn resolve_modelstudio_base_url(
     if let Some(url) = configured.filter(|value| !value.trim().is_empty()) {
         return url;
     }
-    let coding = modelstudio_mode_is_coding_plan(kind, mode);
-    let anthropic = wire_prefers_anthropic(kind, wire);
-    match (coding, anthropic) {
-        (true, true) => MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL.to_string(),
-        (true, false) => DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL.to_string(),
-        (false, true) => MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL.to_string(),
-        (false, false) => DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string(),
-    }
+    provider::fixed_dual_wire_default_base_url(kind, mode, wire)
+        .unwrap_or(DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL)
+        .to_string()
 }
 
 fn resolve_minimax_base_url(
@@ -4705,11 +4683,9 @@ fn resolve_minimax_base_url(
     if let Some(url) = configured.filter(|value| !value.trim().is_empty()) {
         return url;
     }
-    if wire_prefers_anthropic(kind, wire) {
-        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string()
-    } else {
-        DEFAULT_MINIMAX_BASE_URL.to_string()
-    }
+    provider::fixed_dual_wire_default_base_url(kind, None, wire)
+        .unwrap_or(DEFAULT_MINIMAX_BASE_URL)
+        .to_string()
 }
 
 fn resolve_deepseek_base_url(
@@ -5011,6 +4987,20 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
             "https://api.edenai.run/v3" | "https://api.eu.edenai.run/v3"
         ),
         ProviderKind::Concentrate => normalized == DEFAULT_CONCENTRATE_BASE_URL,
+        ProviderKind::Minimax => {
+            matches!(
+                normalized.as_str(),
+                DEFAULT_MINIMAX_BASE_URL | DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+            )
+        }
+        ProviderKind::ModelstudioTokenPlan => matches!(
+            normalized.as_str(),
+            DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL | MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL
+        ),
+        ProviderKind::ModelstudioCodingPlan => matches!(
+            normalized.as_str(),
+            DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL | MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
+        ),
         // Custom routes have no Codewhale-owned official endpoint. The
         // descriptor URL is a schema placeholder, never a credential scope.
         ProviderKind::Custom => false,
