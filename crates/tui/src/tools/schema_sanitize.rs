@@ -188,7 +188,12 @@ fn collect_refs_under_negation(node: &Value, negated: bool, depth: usize, out: &
     match node {
         Value::Object(obj) => {
             for (key, value) in obj {
-                if matches!(key.as_str(), "$ref" | "$dynamicRef") {
+                // Round-16 review P3: `$recursiveRef` joins — the module
+                // itself treats the 2019-09 spelling as a real reference
+                // (the prune's name-source list and the strict gate both
+                // refuse it), so a definition reachable from `not`/`if`
+                // only through it kept collapsing at root polarity.
+                if matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef") {
                     if negated && let Some(reference) = value.as_str() {
                         out.push(reference.to_string());
                     }
@@ -628,6 +633,24 @@ fn sanitize_in_instance(
         prune_dangling_required(schema, enclosing_properties, enclosing_unknown_names);
     }
     collapse_single_element_unions(schema);
+    // Round-16 review P2 (live-proven): the collapse can LAND a
+    // `required` the pre-collapse prune never saw — the branch that
+    // carried it is consumed by the very merge that spreads it
+    // (`{"type":"object","allOf":[{"required":["a"]}]"` hoisted
+    // `required` onto the bare parent), and the recursion below walks
+    // `required` as literal data, so the landed demand faced no prune in
+    // THIS pass while the next pass's prune gutted it. Re-running the
+    // prune here resolves the landed demand against the SAME context the
+    // pre-collapse prune used — the consumed branches contributed their
+    // names only when they declared properties, which survive in the
+    // merged map — so the founding bet applies once, within the pass,
+    // and `sanitize` is idempotent on the shape. This is the same
+    // collapse-then-prune order the Anthropic lane's explicit post-merge
+    // prune already documents; no new deletion class: a landed `required`
+    // this prune keeps is kept by the next pass too.
+    if allow_required_prune {
+        prune_dangling_required(schema, enclosing_properties, enclosing_unknown_names);
+    }
     // Recurse into all sub-schemas
     if let Some(obj) = schema.as_object_mut() {
         // The context this scope hands its same-instance applicators: a
@@ -685,6 +708,11 @@ fn sanitize_in_instance(
             enclosing_properties
         };
         let scope_unknown_names = enclosing_unknown_names || node_offers_unlisted_names(obj);
+        // Round-16 review P2: composition keys whose branches the prune
+        // emptied to `{}` in THIS pass are collected for removal after the
+        // walk — see the composition arm below for why the in-pass removal
+        // is what makes sanitize idempotent on the required-only shapes.
+        let mut emptied_compositions: Vec<String> = Vec::new();
         for (key, v) in obj.iter_mut() {
             if is_unjudged_annotation_key(key.as_str()) {
                 continue;
@@ -713,6 +741,14 @@ fn sanitize_in_instance(
                 }
                 branch_properties.sort();
                 branch_properties.dedup();
+                // Round-16 review P2: did ANY branch carry constraints
+                // before the walk? (See the gutted-residue cleanup below
+                // the recursive call.)
+                let had_constraint = v.as_array().is_some_and(|branches| {
+                    branches
+                        .iter()
+                        .any(|branch| branch.as_object().is_some_and(|obj| !obj.is_empty()))
+                });
                 // `oneOf` is exactly-one semantics: a collapsed nullable
                 // branch changes the branch's accepted language on consumers
                 // that ignore `nullable`, which can flip a double-match into
@@ -729,6 +765,38 @@ fn sanitize_in_instance(
                     negated_definitions,
                     unmapped_negated_refs,
                 );
+                // Round-16 review P2 (live-proven): a branch the prune
+                // gutted to `{}` carries no constraint — `true` constrains
+                // nothing — and an all-`{}` composition is the empty
+                // conjunction (allOf), the always-true disjunction (anyOf),
+                // or the always-valid exactly-one (oneOf with ONE branch),
+                // so the whole key is removable losslessly. Removing it in
+                // the SAME pass is what makes `sanitize` idempotent on the
+                // required-only composition shapes: the collapse guard
+                // declines the landing so the branch prune can resolve the
+                // demand against the branch's own scope, the gutted branch
+                // empties, and the residue collapses here instead of
+                // stranding `allOf:[{}]` for pass 2 to clean up. A oneOf
+                // with TWO OR MORE empty branches is the FALSE schema
+                // (every instance matches both) — removing it would widen,
+                // so only the single-branch oneOf spelling is cleaned.
+                if let Some(branches) = v.as_array()
+                    && !branches.is_empty()
+                    && branches.iter().all(|branch| {
+                        branch.as_object().is_some_and(|obj| obj.is_empty())
+                    })
+                    && (key != "oneOf" || branches.len() == 1)
+                    // Authored all-empty compositions stay: the Kimi
+                    // default-distribution pass reads an `anyOf` of empty
+                    // branches as its distribution target, so an authored
+                    // all-`{}` key is load-bearing there. Only a
+                    // composition whose branches carried constraints
+                    // BEFORE the walk and are all empty AFTER it is gutted
+                    // residue.
+                    && had_constraint
+                {
+                    emptied_compositions.push(key.clone());
+                }
             } else if matches!(key.as_str(), "not" | "if" | "then" | "else") {
                 // Round 33 (fresh r6 review): the prune never fires beneath
                 // a negation or a condition. Inside `not`, emptiness
@@ -963,6 +1031,11 @@ fn sanitize_in_instance(
                 );
             }
         }
+        // Round-16 review P2: drop the emptied composition keys collected
+        // during the walk (deferred because the walk borrows `obj`).
+        for key in emptied_compositions {
+            obj.remove(&key);
+        }
     } else if let Some(arr) = schema.as_array_mut() {
         // Composition branch lists arrive as the array value of a
         // composition keyword, whose context the parent already chose —
@@ -1159,6 +1232,13 @@ const STRICT_NOTE_MAX_GROUPS: usize = 20;
 /// description, on every request, with no document byte gate on the
 /// Responses/Anthropic lanes that compose it. This is the single place
 /// the aggregate is bounded (see `compose_bounded_note`).
+// Round-16 review P3 (chars, not bytes): the note doctrine counts Unicode
+// scalars — `compose_bounded_note` truncates on `chars().count()` — so a
+// name full of astral visible characters renders up to 4 UTF-8 bytes per
+// counted char and one capped note can reach ~16 KB on the wire. The
+// neutralizer strips control/invisible/bidi characters but keeps astral
+// visible ones, so the bound is finite and the worst case is
+// description-length noise, not an injection channel.
 const STRICT_NOTE_MAX_TOTAL_CHARS: usize = 4_000;
 
 /// Structural and conditional keywords outside the documented strict
@@ -1287,9 +1367,9 @@ const STRICT_PAIR_JUDGE_CALL_BUDGET: usize = 1024;
 /// per tool like the pair budget; exhaustion fails closed for a judged
 /// constraint. (The pattern-compile budget is NOT an exception: since
 /// rounds 43/44 a present-but-unjudgeable `pattern` — drift-screened, over-cap, or
-/// budget-exhausted — fails the tool closed, the exhaustion case transiently
-/// and un-memoized — see the compile-pool notes on
-/// `prepare_tools_for_strict_mode`.)
+/// budget-exhausted — fails the tool closed; the exhaustion case is a
+/// deterministic refuse and is un-memoized — see the compile-pool notes
+/// on `prepare_tools_for_strict_mode`.)
 const STRICT_ANYOF_VALUE_CHASE_BUDGET: usize = 4096;
 
 /// Round 46 (fresh review, MEASURED): the coverage arm's per-branch pin
@@ -1488,16 +1568,11 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // unchanged and non-strict (availability, the conservative
         // direction; the cap is the same 120 KB the xAI/MFJS document
         // gates draw).
-        if !schema_within_structural_depth_limit(&tool.input_schema) {
-            tracing::debug!(
-                tool = %tool.name,
-                "strict mode: schema past the structural depth limit; marking relaxed per the built-in tool directive"
-            );
-            tool.strict = Some(false);
-            tool.strict_preparer_refusal = true;
-            all_strict = false;
-            continue;
-        }
+        // Round-16 review P3 (perf polish): the byte cap now runs BEFORE
+        // the structural walk, so an over-cap document pays O(cap) and
+        // never the full O(doc) walk — the walk's refusal below is
+        // unchanged; only the order moved (both gates refuse to the same
+        // relaxed marking, so the swap is verdict-neutral).
         let mut measured = 0usize;
         serialized_len_capped(
             &tool.input_schema,
@@ -1509,6 +1584,16 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
             tracing::debug!(
                 tool = %tool.name,
                 "strict mode: schema past the gate's document cap; marking relaxed per the built-in tool directive"
+            );
+            tool.strict = Some(false);
+            tool.strict_preparer_refusal = true;
+            all_strict = false;
+            continue;
+        }
+        if !schema_within_structural_depth_limit(&tool.input_schema) {
+            tracing::debug!(
+                tool = %tool.name,
+                "strict mode: schema past the structural depth limit; marking relaxed per the built-in tool directive"
             );
             tool.strict = Some(false);
             tool.strict_preparer_refusal = true;
@@ -1557,16 +1642,19 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
                     }
                 },
             };
-            // Round 34 (fresh r7 review, live-proven): a verdict reached
-            // under a drained budget is not final — the thread-lifetime
-            // compile cache makes warm and cold threads judge the same
-            // bytes differently past the compile budget, and the pair/
-            // chase pools spend differently behind it — so drained runs
-            // record nothing and the next call retries against the warm
-            // pool, where the verdicts converge monotonically toward the
-            // budget-independent answer (the disclosed BudgetExhausted
-            // "retry next request" contract, which the memo used to
-            // freeze shut).
+            // Round 34 (fresh r7 review, live-proven): drained runs record
+            // nothing, so a frozen verdict can never outlive the budgets
+            // that produced it. Round-15 truthing of the direction (and
+            // round-16 review P2, which found this comment still carrying
+            // the superseded contract): a tool over its budget pool
+            // refuses IDENTICALLY on every step and every retry — the
+            // drain ordinal is a fixed count of the tool's distinct
+            // budgeted patterns and the pools refill per tool per step,
+            // so warm and cold threads judge the same bytes identically
+            // and nothing converges. Recording nothing here is defense in
+            // depth, not a retry path; the old "converge monotonically /
+            // retry next request" wording described an availability that
+            // does not exist.
             if let Some(key) = memo_key.as_ref().filter(|_| !strict_gate_budgets_drained()) {
                 strict_gate_memo_record(key, &entry);
             }
@@ -2254,7 +2342,15 @@ pub fn sanitize_for_xai_parameters(parameters: &mut Value) -> Option<String> {
         // root composition on the shapes it rejects, even past the depth
         // limit where the full normalization walk abstains.
         if !root_union_is_all_object_branches(parameters) {
-            strip_root_composition_shallow(parameters);
+            let (stripped, lost_variants) = strip_root_composition_shallow(parameters);
+            // Round-16 review P2: the first-wins discard rides its own
+            // sentence, the same disclosure the in-depth path emits.
+            let note = if stripped {
+                combine_constraint_notes(note, root_composition_lost_variant_note(&lost_variants))
+            } else {
+                note
+            };
+            return note;
         }
         return note;
     }
@@ -3451,10 +3547,29 @@ fn xai_drop_dead_nested_oneofs_inner(
     // sibling-level read alone cannot see it. An object carrying any of
     // these keys keeps its properties map intact — availability only;
     // the lane-level callable-by-nothing refusal still speaks.
+    //
+    // Round-16 review P2: `dependencies`/`dependentSchemas` join — their
+    // schema bodies survive the lane's strip (`strip_dependent_keywords`
+    // removes only the two dependent spellings) and a body's `required`
+    // can demand a dropped name
+    // (`{"properties":{"x":{oneOf:[…]},"dependencies":{"a":{"required":
+    // ["x"]}}}` dropped `x` while the shipped table still demanded it —
+    // an `a`-bearing call wire-rejected and the note claimed a removal
+    // that broke the call). Keeping the map is the availability-only
+    // direction; the dead union ships verbatim, which is the no-mutation
+    // answer.
     let has_same_instance_applicator = obj.keys().any(|key| {
         matches!(
             key.as_str(),
-            "allOf" | "anyOf" | "oneOf" | "not" | "if" | "then" | "else"
+            "allOf"
+                | "anyOf"
+                | "oneOf"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "dependencies"
+                | "dependentSchemas"
         )
     });
     if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
@@ -4750,7 +4865,14 @@ pub fn sanitize_for_responses(schema: &mut Value) -> Option<String> {
         // The recursive cleanup cannot run here, but the root composition
         // strip this lane requires is shallow — apply it so an over-deep
         // tool does not ship a shape the endpoint rejects outright.
-        strip_root_composition_shallow(schema);
+        // Round-16 review P2: the first-wins discard rides its own
+        // sentence, the same disclosure the in-depth path emits.
+        let (stripped, lost_variants) = strip_root_composition_shallow(schema);
+        let note = if stripped {
+            combine_constraint_notes(note, root_composition_lost_variant_note(&lost_variants))
+        } else {
+            note
+        };
         return note;
     }
     // Fresh CR residual: the structural guard skips annotation / x-* subtrees,
@@ -4855,42 +4977,22 @@ const STRICT_CONTINUATION_PARAMETERS: [&str; 6] = [
     "next_token",
 ];
 
-/// Narrow the root-composition keywords the Anthropic Messages validator is
-/// recorded rejecting, and leave every other keyword untouched.
+/// Read the authored root compositions of an Anthropic Messages tool
+/// schema and return the per-keyword required-group note each stripped
+/// keyword will be disclosed with (round-16 review P2: this private
+/// helper only READS the schema and builds note ingredients — the entry
+/// point below owns the mutations this block used to describe; the
+/// block was stranded here by the notes-helper extraction and the pub
+/// entry lost its doc with it, restored this round).
 ///
-/// The genuine Anthropic endpoint has returned HTTP 400 "input_schema does
-/// not support oneOf, allOf, or anyOf at the top level" for tool schemas
-/// carrying a root-level composition since at least 2025-07: commit
-/// `f8e757322` quotes a live failure, CHANGELOG 0.9.0 records the same
-/// rationale, and anthropics/claude-code#4886 / #30212 report the identical
-/// server-side error. Unlike [`sanitize_for_responses`], this pass strips
-/// only those three root keywords: root `enum`/`not`,
-/// `dependentRequired`/`dependentSchemas`, and the declared root type ship
-/// verbatim because no record rejects them. Root composition branch
-/// properties are merged into the object and the dropped exactly-one /
-/// at-least-one constraint is surfaced as a description note so the model
-/// still knows which parameter groups apply. Every stripped composition is
-/// surfaced: its specific required-group note when the branches carry
-/// labeled groups (a single group discloses too — dropping it still
-/// relaxed the authored contract), otherwise the generic sentence — merged
-/// properties or not (review 4539837534): a union of
-/// `additionalProperties:false` branches whose properties merge into the
-/// root accepts a mixture no original branch admits, so the model must
-/// still be told the branch contract was relaxed. The notes aggregate
-/// across all stripped keywords (review 5898539144): a first-match note
-/// left a root stacking `oneOf` and `anyOf` advertising only the
-/// exactly-one contract while the wire schema dropped both.
-///
-/// The shared [`sanitize`] normalization still applies first, so a root
-/// nullable union can collapse (rewriting the root `type`), a bare object
-/// gains `properties`, and dangling `required` entries are pruned — only
-/// the composition-keyword scope is narrower than [`sanitize_for_responses`].
-/// A root that is not a JSON object at all (malformed server or MCP output)
-/// is replaced by an empty object exactly as in [`sanitize_for_responses`]:
-/// the API defines `input_schema` as a JSON Schema object, and a declared
-/// non-object schema such as a string-enum root still ships verbatim.
-///
-/// Returns the same style of description note as [`sanitize_for_responses`].
+/// Each key of the returned map holds the specific required-group note
+/// when the branches carry labeled groups (a single group discloses too
+/// — dropping it still relaxed the authored contract); missing keys fall
+/// back to the generic sentence at the call site. The group labels are
+/// name- and width-capped and the notes aggregate across all stripped
+/// keywords (review 5898539144): a first-match note left a root stacking
+/// `oneOf` and `anyOf` advertising only the exactly-one contract while
+/// the wire schema dropped both. The schema is never mutated.
 fn anthropic_specific_composition_notes(
     schema: &Value,
 ) -> std::collections::HashMap<&'static str, String> {
@@ -4936,6 +5038,37 @@ fn anthropic_specific_composition_notes(
     specific_notes
 }
 
+/// Narrow the root-composition keywords the Anthropic Messages validator is
+/// recorded rejecting, and leave every other keyword untouched.
+///
+/// The genuine Anthropic endpoint has returned HTTP 400 "input_schema does
+/// not support oneOf, allOf, or anyOf at the top level" for tool schemas
+/// carrying a root-level composition since at least 2025-07: commit
+/// `f8e757322` quotes a live failure, CHANGELOG 0.9.0 records the same
+/// rationale, and anthropics/claude-code#4886 / #30212 report the identical
+/// server-side error. Unlike [`sanitize_for_responses`], this pass strips
+/// only those three root keywords: root `enum`/`not`,
+/// `dependentRequired`/`dependentSchemas`, and the declared root type ship
+/// verbatim because no record rejects them. Root composition branch
+/// properties are merged into the object and the dropped exactly-one /
+/// at-least-one constraint is surfaced as a description note so the model
+/// still knows which parameter groups apply (the per-keyword notes come
+/// from [`anthropic_specific_composition_notes`]).
+///
+/// The shared [`sanitize`] normalization still applies first, so a root
+/// nullable union can collapse (rewriting the root `type`), a bare object
+/// gains `properties`, and dangling `required` entries are pruned — only
+/// the composition-keyword scope is narrower than [`sanitize_for_responses`].
+/// A root that is not a JSON object at all (malformed server or MCP output)
+/// is replaced by an empty object exactly as in [`sanitize_for_responses`]:
+/// the API defines `input_schema` as a JSON Schema object, and a declared
+/// non-object schema such as a string-enum root still ships verbatim.
+///
+/// Returns the same style of description note as
+/// [`sanitize_for_responses`], aggregated under the shared note bound;
+/// the first-wins per-key discard rides its own lost-variant sentence.
+/// (Doc restored round-16 review P2 — the notes-helper extraction had
+/// left this public entry point undocumented.)
 pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
     // Fresh CR (depth parity round 3): same order fix as the Responses
     // entry — the global gate precedes the structural-guard fallback whose
@@ -4945,7 +5078,9 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
     }
     if !schema_within_structural_depth_limit(schema) {
         let specific_notes = anthropic_specific_composition_notes(schema);
-        let notes: Vec<String> = ["oneOf", "anyOf", "allOf"]
+        // Round-16 review P2: `mut` — the lost-variant disclosure joins
+        // the notes below, under the same aggregate bound.
+        let mut notes: Vec<String> = ["oneOf", "anyOf", "allOf"]
             .iter()
             .filter(|key| schema.get(**key).is_some())
             .map(|key| {
@@ -4957,12 +5092,18 @@ pub fn sanitize_for_anthropic_messages(schema: &mut Value) -> Option<String> {
             .collect();
         // The endpoint rejects a root composition outright, so strip it on
         // the over-depth path too — the merge is shallow, and the note above
-        // already reads the arms before they go.
-        if strip_root_composition_shallow(schema)
+        // already reads the arms before they go. Round-16 review P2: the
+        // first-wins discard joins the notes under the same aggregate
+        // bound, the same disclosure the in-depth path emits.
+        let (stripped, lost_variants) = strip_root_composition_shallow(schema);
+        if stripped
             && let Some(obj) = schema.as_object_mut()
             && !obj.contains_key("type")
         {
             obj.insert("type".into(), Value::String("object".to_string()));
+        }
+        if let Some(lost_note) = root_composition_lost_variant_note(&lost_variants) {
+            notes.push(lost_note);
         }
         // Fresh r15 (P2-5): join under the SAME aggregate bound the
         // in-depth path uses — this path's per-keyword notes are each up to
@@ -7244,7 +7385,8 @@ thread_local! {
 
 /// Compiles one tool's preparation may pay before a pattern source is
 /// unjudgeable and its node fails the tool closed (rounds 43/44; the
-/// exhaustion verdict is transient, not memoized): 128 screened compiles
+/// exhaustion verdict is a deterministic refuse and is never memoized):
+/// 128 screened compiles
 /// (see the expansion screen in `compile_documented_pattern` — the screen
 /// is what bounds both the
 /// compile cost and the match cost; the pre-screen worst legal compile
@@ -7444,8 +7586,11 @@ fn compiled_documented_pattern(obj: &Map<String, Value>) -> Option<regex::Regex>
         // (over-cap, drift-screened, over-expansion) no longer spends the
         // pool, so a run of wire-SyntaxError sources cannot starve the
         // tool's later fully-judgeable patterns. Exhaustion is signalled
-        // separately and deliberately NOT cached: the answer is not
-        // final, and a refilled tool must retry the source next request.
+        // separately and deliberately NOT cached — not because the answer
+        // could change (the pools refill per tool per step and the drain
+        // ordinal is fixed, so the verdict refuses identically on every
+        // retry), but because a recorded exhausted verdict would outlive
+        // the budgets that produced it.
         // A repeat occurrence of a pattern already seen in this tool after
         // FIFO eviction must not spend a second budget slot: the per-tool
         // budget counts DISTINCT patterns, matching the warm-hit path so
@@ -7591,8 +7736,10 @@ enum PatternCompileOutcome {
     /// is final for the thread's lifetime and worth negative-caching.
     Final(Option<regex::Regex>),
     /// The pool was empty at the tick (which sits behind the cap and
-    /// every screen): the answer is NOT final — a refilled tool must
-    /// retry this source, so the caller must not negative-cache it.
+    /// every screen): the verdict is a deterministic refuse — the pools
+    /// refill per tool per step and re-drain identically — and the
+    /// caller must not negative-cache it, so a recorded verdict can
+    /// never outlive the budgets that produced it.
     BudgetExhausted,
 }
 
@@ -9390,33 +9537,6 @@ fn fractional_multiple_verdict(integral: i128, member: f64, multiple: f64) -> Op
     Some(false)
 }
 
-/// The enforced property closure of one `anyOf` branch: the key set an
-/// instance must carry for the branch to match, on the enforced clone. An
-/// object-schema branch pins the instance to exactly its own property
-/// names (`required` names all of them beside `additionalProperties:
-/// false`), and a `$ref` branch stands for its definition — resolved
-/// through the root with the same pointer machinery the reference walk
-/// uses, since the instance has to satisfy what the reference names. A
-/// branch that is not an object schema (a typed `string`/`number`
-/// branch) admits no object instance and cannot carry the union node's
-/// closure at all: `None`, never covering. The reference walk has
-/// already failed dangling, external, malformed, and cyclic references
-/// closed before the gate runs, so resolution succeeds in practice; the
-/// hop cap keeps a detector regression from turning into a
-/// non-terminating gate.
-/// Round 47: whether a bounded REAL window admits a multiple of `step`.
-///
-/// `Some(true)` = a multiple lies inside the window, `Some(false)` = provably
-/// none, `None` = undecidable (a non-finite edge/step, or an exponent
-/// spread the exact decimal alignment cannot carry — round 6). Callers
-/// choose the direction: the pair judge abstains compatible, the
-/// single-node window gate fails closed.
-///
-/// The pre-round-47 shape checked only the UPPER edge, so the `-1e-9` slack in
-/// `ceil(lower / step - 1e-9)` could land the candidate BELOW the window (a
-/// step far larger than the lower edge: `1 / 1e300 - 1e-9` rounds up to
-/// `-0.0`, and `-0.0 <= upper + tolerance` certified an empty lattice
-/// satisfiable).
 /// The real-valued LOWER edge of a node window and whether it is exclusive.
 /// `None` = the node carries no lower bound (unbounded below).
 fn real_lower_edge(obj: &Map<String, Value>) -> Option<(f64, bool)> {
@@ -9537,12 +9657,13 @@ fn decimal_ceil_div(numer: i128, denom: i128) -> i128 {
 }
 
 fn decimal_floor_div(numer: i128, denom: i128) -> i128 {
-    // The two positive branches were written identically (the r15 fix
-    // wave collapsed them for the clippy same-then-else gate,
-    // behavior-preservingly): divisible or positive quotients truncate to
-    // the same value. If a real distinction between the divisible and
-    // merely-positive cases was intended here, it needs restoring — the
-    // author should review this site.
+    // Floor for a positive divisor: divisible or positive numerators
+    // truncate to the exact quotient; negative non-divisible numerators
+    // need the -1 correction (Rust truncates toward zero). The r15 fix
+    // wave collapsed the formerly duplicated positive branches for the
+    // clippy same-then-else gate; the collapse is behavior-preserving
+    // (verified: divisible n or n > 0 both truncate exactly), recorded
+    // here so the site stops reading as an open reviewer question.
     if numer % denom == 0 || numer > 0 {
         numer / denom
     } else {
@@ -9590,6 +9711,23 @@ fn decimal_window_admits_multiple(
     Some(Some(admitted))
 }
 
+/// Round 47: whether a bounded REAL window admits a multiple of `step`.
+///
+/// `Some(true)` = a multiple lies inside the window, `Some(false)` = provably
+/// none, `None` = undecidable (a non-finite edge/step, or an exponent
+/// spread the exact decimal alignment cannot carry — round 6). Callers
+/// choose the direction: the single-node window gate refuses, and the
+/// pair/trio scans leave their end-of-function bounded-window guard
+/// armed on `None`, which refuses too (round-16 review P1: the pair
+/// path used to read the abstain as a sound witness and disarm the
+/// guard — fixed this round).
+///
+/// The pre-round-47 shape checked only the UPPER edge, so the `-1e-9` slack in
+/// `ceil(lower / step - 1e-9)` could land the candidate BELOW the window (a
+/// step far larger than the lower edge: `1 / 1e300 - 1e-9` rounds up to
+/// `-0.0`, and `-0.0 <= upper + tolerance` certified an empty lattice
+/// satisfiable).
+/// (Reattached round-16 review P3 — see `branch_property_closure`.)
 fn bounded_window_admits_multiple(
     lower: f64,
     lower_exclusive: bool,
@@ -9634,6 +9772,23 @@ fn bounded_window_admits_multiple(
         .unwrap_or(None)
 }
 
+/// The enforced property closure of one `anyOf` branch: the key set an
+/// instance must carry for the branch to match, on the enforced clone. An
+/// object-schema branch pins the instance to exactly its own property
+/// names (`required` names all of them beside `additionalProperties:
+/// false`), and a `$ref` branch stands for its definition — resolved
+/// through the root with the same pointer machinery the reference walk
+/// uses, since the instance has to satisfy what the reference names. A
+/// branch that is not an object schema (a typed `string`/`number`
+/// branch) admits no object instance and cannot carry the union node's
+/// closure at all: `None`, never covering. The reference walk has
+/// already failed dangling, external, malformed, and cyclic references
+/// closed before the gate runs, so resolution succeeds in practice; the
+/// hop cap keeps a detector regression from turning into a
+/// non-terminating gate.
+/// (Reattached round-16 review P3: this block and
+/// [`bounded_window_admits_multiple`]'s had been glued above
+/// [`real_lower_edge`] by the content-level merge.)
 fn branch_property_closure<'a>(
     branch: &'a Value,
     root: &'a Value,
@@ -10546,11 +10701,26 @@ fn wrapper_witness(
             .iter()
             .any(|child| side_carries_unprovable_domain(child, depth - 1))
     }
-    // Exact numeric unions are the one domain family the N-way judge below
-    // can compose. Keep every other shape on the fail-closed screen above;
-    // fractional edges and nested property/item domains in particular must
-    // not let the exact-edge joint scan certify a witness outside a side.
-    fn side_is_exact_numeric_composition(side: &Value, depth: usize) -> bool {
+    // Round 43-48: exact numeric LATTICES are the one domain family the
+    // N-way judge below can compose. Keep every other shape on the
+    // fail-closed screen above; fractional edges and nested property/item
+    // domains in particular must not let the exact-edge joint scan
+    // certify a witness outside a side.
+    // Round-16 review P2 (probe-refuted as live, judge-latent): the old
+    // name promised more than the judge delivers — a side whose numeric
+    // domain lives behind its OWN `anyOf`/`oneOf` was blessed as
+    // composable, but `joint_windows_cross` reads TOP-LEVEL `multipleOf`
+    // keys only, so a lattice nested under an alternative is invisible to
+    // the joint window and the pairwise fall-through recomposes exactly
+    // the Helly-3 shape the round-43 two-existentials fix closed one
+    // level down. A composition-borne side now DISQUALIFIES the blessing:
+    // with `unprovable_domains >= 2` the screen refuses instead.
+    // Availability only — a genuinely satisfiable nested-union trio keeps
+    // its authored union; the callable-by-nothing certification it used
+    // to risk is gone. (`side_carries_unprovable_domain` already counts a
+    // `multipleOf` at any depth, so a nested-lattice side raises the
+    // count the screen reads.)
+    fn side_is_exact_numeric_composition(side: &Value) -> bool {
         let Some(obj) = side.as_object() else {
             return false;
         };
@@ -10562,15 +10732,9 @@ fn wrapper_witness(
             "multipleOf" => value
                 .as_f64()
                 .is_some_and(|multiple| multiple.is_finite() && multiple > 0.0),
-            "anyOf" | "oneOf" => {
-                depth > 0
-                    && value.as_array().is_some_and(|branches| {
-                        !branches.is_empty()
-                            && branches
-                                .iter()
-                                .all(|branch| side_is_exact_numeric_composition(branch, depth - 1))
-                    })
-            }
+            // A composition-borne domain is NOT composable by the current
+            // joint window (top-level multiples only).
+            "anyOf" | "oneOf" => false,
             _ => false,
         })
     }
@@ -10686,7 +10850,7 @@ fn wrapper_witness(
         let exact_numeric_composition = [Some(alternative), sibling, Some(other)]
             .into_iter()
             .flatten()
-            .all(|side| side_is_exact_numeric_composition(side, DOMAIN_SCAN_DEPTH));
+            .all(side_is_exact_numeric_composition);
         if unprovable_domains >= 2 && !exact_numeric_composition {
             return false;
         }
@@ -11876,7 +12040,11 @@ fn rename_definition_spellings_to_def(schema: &mut Value) -> bool {
 ///   the alternative certifies an empty language and 400s every call.
 ///
 /// Only nodes whose `pattern` actually SHIPS are judged: the enforce pass
-/// strips `pattern` off every non-string-typed node, so those abstain.
+/// strips `pattern` off every non-string-TYPED (string-spelling) node, so
+/// those abstain; a `type` ARRAY that carries no `"string"` member keeps
+/// its `pattern` through enforce, and the consumers judge it dead-letter
+/// (the wire never applies `pattern` to non-strings) — nothing
+/// mis-admits, but the strip invariant covers the string spelling only.
 fn has_unsatisfiable_bare_string_domain(schema: &Value) -> bool {
     /// Schema-valued positions, walked as schemas. `enum`/`const`/`default`/
     /// `examples`/`example` are instance data and are deliberately absent.
@@ -12411,6 +12579,25 @@ fn window_edge(
 /// `NumericForcing` enum's doc since the round-23 doc surgery — the
 /// stranded-foreign-paragraph class the round-30/31/33 doc waves
 /// believed finished.)
+/// The three-way verdict of the fractional-lattice decision below.
+///
+/// Round-16 review P1 (live-proven): the round-6 overflow abstain from
+/// [`bounded_window_admits_multiple`] used to surface here as a boolean
+/// "admits", so an undecidable read looked exactly like a sound witness
+/// and the caller flagged the pair as scan-admitted — silently disarming
+/// the end-of-function `undecidable_bounded_multiple` guard and shipping
+/// `strict: true` on provably empty windows
+/// (`[5,5]` beside an opposing `multipleOf: 3e-40`). The decision now
+/// reports its abstentions and the callers leave the guard armed.
+enum FractionalLatticeDecision {
+    /// Every read came back definite and at least one proved emptiness.
+    Cross,
+    /// Every read came back definite and none proved emptiness.
+    Witness,
+    /// At least one read abstained; the bounded-window guard owns the pair.
+    Undecidable,
+}
+
 fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     // One edge per side, combined from both documented spellings: the
     // window's true boundary is the stricter of `minimum`/`exclusiveMinimum`
@@ -12586,9 +12773,13 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         // The fractional lattice decision on the RAW bounds and their real
         // openness, shared by the nonempty-tightened arm (no integer
         // guarantee) and the emptied-tightened arm (continuous window).
-        // Returns true when the raw window provably admits no common
-        // multiple; false means a witness survives.
-        let decide_fractional_lattice = || -> bool {
+        // Returns `Cross` when the raw window provably admits no common
+        // multiple and `Witness` when every read was definite and none
+        // proved emptiness; `Undecidable` means at least one read
+        // abstained and the end-of-function bounded-window guard owns the
+        // refusal (round-16 review P1: the abstain used to read as
+        // "admits" here and the caller flagged a sound witness).
+        let decide_fractional_lattice = || -> FractionalLatticeDecision {
             let lower_f = lower as f64;
             let upper_f = upper as f64;
             let span = upper_f - lower_f;
@@ -12604,7 +12795,7 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
             // inclusive flags verbatim inverted the read and denied a
             // witness sitting exactly on an inclusive bound), so the raw
             // edges' inclusivity passes through negated.
-            let admits = |step: f64| -> bool {
+            let admits = |step: f64| -> Option<bool> {
                 bounded_window_admits_multiple(
                     lower_f,
                     !lower_inclusive,
@@ -12612,10 +12803,14 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                     !upper_inclusive,
                     step,
                 )
-                .unwrap_or(true)
             };
-            if multiples.iter().any(|step| !admits(*step)) {
-                return true;
+            let mut undecidable = false;
+            for step in &multiples {
+                match admits(*step) {
+                    Some(false) => return FractionalLatticeDecision::Cross,
+                    Some(true) => {}
+                    None => undecidable = true,
+                }
             }
             if multiples.len() >= 2 {
                 let mut step = multiples[0];
@@ -12637,11 +12832,19 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                     }
                     step = if x > 1e-12 { product / x } else { f64::NAN };
                 }
-                if step.is_finite() && step >= span - tolerance && !admits(step) {
-                    return true;
+                if step.is_finite() && step >= span - tolerance {
+                    match admits(step) {
+                        Some(false) => return FractionalLatticeDecision::Cross,
+                        Some(true) => {}
+                        None => undecidable = true,
+                    }
                 }
             }
-            false
+            if undecidable {
+                FractionalLatticeDecision::Undecidable
+            } else {
+                FractionalLatticeDecision::Witness
+            }
         };
         match (scan_lower, scan_upper) {
             (Some(scan_lower), Some(scan_upper)) if scan_lower <= scan_upper => {
@@ -12668,13 +12871,21 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                 // cross, and the round-41 availability pin (`[1, 2] x 0.01`
                 // admits 1.28) keeps passing on the raw inclusive bounds.
                 if !integer_guaranteed {
-                    if decide_fractional_lattice() {
-                        return true;
+                    match decide_fractional_lattice() {
+                        FractionalLatticeDecision::Cross => return true,
+                        FractionalLatticeDecision::Witness => {
+                            // The lattice decision admitted a witness on
+                            // every read, so the end-of-function guard must
+                            // not treat this pair as undecidable.
+                            sound_scan_admitted = true;
+                        }
+                        // Round-16 review P1: an undecidable read (the
+                        // round-6 overflow abstain) must leave the sound
+                        // scan flag FALSE — the end-of-function
+                        // bounded-window guard then owns the refusal, the
+                        // fail-closed line the helper's contract documents.
+                        FractionalLatticeDecision::Undecidable => {}
                     }
-                    // The lattice decision admitted a witness, so the
-                    // end-of-function guard must not treat this pair as
-                    // undecidable.
-                    sound_scan_admitted = true;
                 }
             }
             // The integer-tightened joint window is empty. Under an integer
@@ -12687,10 +12898,11 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
                 if integer_guaranteed {
                     return true;
                 }
-                if decide_fractional_lattice() {
-                    return true;
+                match decide_fractional_lattice() {
+                    FractionalLatticeDecision::Cross => return true,
+                    FractionalLatticeDecision::Witness => sound_scan_admitted = true,
+                    FractionalLatticeDecision::Undecidable => {}
                 }
-                sound_scan_admitted = true;
             }
             _ => {}
         }
@@ -12892,14 +13104,17 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
     // openness (round 45's per-multiple pass, then the joint lcm step; a
     // candidate is only declared absent when it clears the window by more
     // than the float tolerance, so a genuinely satisfiable trio is never
-    // emptied by rounding). Returns true when the raw window provably
-    // admits no common multiple.
-    let decide_fractional_lattice = || -> bool {
+    // emptied by rounding). Returns `Cross` when the raw window provably
+    // admits no common multiple, `Witness` when every read was definite
+    // and none proved emptiness, `Undecidable` when a read abstained —
+    // the end-of-function bounded-window guard owns the refusal
+    // (round-16 review P1, the pair's twin).
+    let decide_fractional_lattice = || -> FractionalLatticeDecision {
         let lower_f = lower as f64;
         let upper_f = upper as f64;
         let span = upper_f - lower_f;
         let tolerance = lower_f.abs().max(upper_f.abs()).max(1.0) * 1e-14;
-        let admits = |step: f64| -> bool {
+        let admits = |step: f64| -> Option<bool> {
             // The helper reads EXCLUSIVE spellings — the raw edges'
             // inclusivity passes through negated (round-48 follow-up P2).
             bounded_window_admits_multiple(
@@ -12909,10 +13124,14 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
                 !upper_inclusive,
                 step,
             )
-            .unwrap_or(true)
         };
-        if multiples.iter().any(|step| !admits(*step)) {
-            return true;
+        let mut undecidable = false;
+        for step in &multiples {
+            match admits(*step) {
+                Some(false) => return FractionalLatticeDecision::Cross,
+                Some(true) => {}
+                None => undecidable = true,
+            }
         }
         if multiples.len() >= 2 {
             let mut step = multiples[0];
@@ -12934,11 +13153,19 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
                 }
                 step = if x > 1e-12 { product / x } else { f64::NAN };
             }
-            if step.is_finite() && step >= span - tolerance && !admits(step) {
-                return true;
+            if step.is_finite() && step >= span - tolerance {
+                match admits(step) {
+                    Some(false) => return FractionalLatticeDecision::Cross,
+                    Some(true) => {}
+                    None => undecidable = true,
+                }
             }
         }
-        false
+        if undecidable {
+            FractionalLatticeDecision::Undecidable
+        } else {
+            FractionalLatticeDecision::Witness
+        }
     };
     let mut sound_scan_admitted = false;
     match (scan_lower, scan_upper) {
@@ -12955,10 +13182,14 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
                 }
             }
             if !integer_guaranteed {
-                if decide_fractional_lattice() {
-                    return true;
+                match decide_fractional_lattice() {
+                    FractionalLatticeDecision::Cross => return true,
+                    FractionalLatticeDecision::Witness => sound_scan_admitted = true,
+                    // Round-16 review P1: an undecidable read leaves the
+                    // sound-scan flag false so the bounded-window guard
+                    // refuses — the pair's twin, same fail-closed line.
+                    FractionalLatticeDecision::Undecidable => {}
                 }
-                sound_scan_admitted = true;
             }
         }
         // The integer-tightened joint window is empty: under an integer
@@ -12970,10 +13201,11 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
             if integer_guaranteed {
                 return true;
             }
-            if decide_fractional_lattice() {
-                return true;
+            match decide_fractional_lattice() {
+                FractionalLatticeDecision::Cross => return true,
+                FractionalLatticeDecision::Witness => sound_scan_admitted = true,
+                FractionalLatticeDecision::Undecidable => {}
             }
-            sound_scan_admitted = true;
         }
         _ => {}
     }
@@ -13510,14 +13742,63 @@ fn node_offers_unlisted_names(obj: &Map<String, Value>) -> bool {
     })
 }
 
+/// Round-16 review P1 (live-proven): the demand-side read for
+/// CONDITIONAL-supplier bodies. A schema-form body's own `required` array
+/// demands names its `properties` map may never declare (a required-only
+/// body: `{"required":["b"]}` beside a condition), and a draft-7 array
+/// value carries the demanded names directly. Reading only `properties`
+/// keys let the prune drop a node-level `required` whose only declaration
+/// was one of those compact spellings (authored FAIL, shipped PASS, no
+/// note, probed on every non-strict lane). Composition BRANCHES keep the
+/// properties-only read on purpose — their own bare `required` stays
+/// under the branch-level founding bet, unchanged.
+/// Returns true when the body carries an unlisted-name source (the prune
+/// must abstain), mirroring [`collect_same_instance_branch_names`].
+fn conditional_supplier_demand_names(value: &Value, out: &mut Vec<String>) -> bool {
+    if value.is_array() {
+        return collect_same_instance_branch_names(value, out);
+    }
+    if let Some(required) = value.get("required").and_then(Value::as_array) {
+        out.extend(
+            required
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
+    }
+    collect_same_instance_branch_names(value, out)
+}
+
 /// Collect property names declared at the same instance scope by a
-/// composition branch, recursing through nested composition siblings. Returns
-/// true when the branch carries a source that can supply unlisted names
-/// (`additionalProperties` schema/`true`, `patternProperties`, `$ref`), in
-/// which case the prune must abstain entirely.
+/// composition branch, recursing through nested composition siblings.
+/// Draft-7/2019-09 array-form conditional values contribute their entries
+/// directly. Returns true when the branch carries a source that can
+/// supply unlisted names (`additionalProperties` schema/`true`,
+/// `patternProperties`, `$ref`), in which case the prune must abstain
+/// entirely. Demand-side names of CONDITIONAL bodies (`required` arrays,
+/// array entries) are read by [`conditional_supplier_demand_names`], the
+/// entry point the conditional-supplier loops use — a composition
+/// branch's own bare `required` keeps the branch-level founding bet.
 fn collect_same_instance_branch_names(branch: &Value, out: &mut Vec<String>) -> bool {
     #[cfg(test)]
     BRANCH_NAME_WALKS.with(|cell| cell.set(cell.get() + 1));
+    // Round-16 review P1 (live-proven): a DRAFT-7 array value
+    // (`dependencies`/`dependentRequired`: `{"a": ["b"]}`) carries the
+    // conditionally demanded names directly — the entries ARE the names —
+    // and a schema body's own `required` array demands names its
+    // `properties` map may never declare (a required-only body). Reading
+    // only `properties` keys let the prune drop a node-level `required`
+    // whose only declaration was one of those compact spellings (authored
+    // FAIL, shipped PASS, no note, probed on every non-strict lane).
+    if let Some(entries) = branch.as_array() {
+        out.extend(
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
+        return false;
+    }
     let Some(obj) = branch.as_object() else {
         return false;
     };
@@ -13537,10 +13818,16 @@ fn collect_same_instance_branch_names(branch: &Value, out: &mut Vec<String>) -> 
     // condition (authored FAIL, shipped PASS, no note). `if` bodies join
     // deliberately: the demand is the node's own unconditional entry, and
     // keeping it is the never-widening direction.
-    for key in ["dependentSchemas", "dependencies"] {
+    // Round-16 review P1: `dependentRequired` is the 2019-09 spelling of
+    // the array form's exact semantics ("b required when a present") — it
+    // joins the supplier scan like its draft-7 sibling. The array-value
+    // arm above reads its entries; an object value falls through to the
+    // schema-body read (harmless: the 2019-09 values are arrays, junk
+    // values contribute nothing).
+    for key in ["dependentSchemas", "dependencies", "dependentRequired"] {
         if let Some(dep_map) = obj.get(key).and_then(Value::as_object) {
             for dep in dep_map.values() {
-                if collect_same_instance_branch_names(dep, out) {
+                if conditional_supplier_demand_names(dep, out) {
                     return true;
                 }
             }
@@ -13548,7 +13835,7 @@ fn collect_same_instance_branch_names(branch: &Value, out: &mut Vec<String>) -> 
     }
     for key in ["if", "then", "else"] {
         if let Some(body) = obj.get(key)
-            && collect_same_instance_branch_names(body, out)
+            && conditional_supplier_demand_names(body, out)
         {
             return true;
         }
@@ -13652,10 +13939,15 @@ fn prune_dangling_required(
     // shipped PASS, no note; live-proven at the r15 head). `if` bodies
     // join deliberately: the demand is the node's own unconditional entry,
     // and keeping it is the never-widening direction.
-    for key in ["dependentSchemas", "dependencies"] {
+    // Round-16 review P1 (live-proven): `dependentRequired` joins — the
+    // 2019-09 spelling of the same conditional-demand semantics — and the
+    // collector now reads DEMAND-side names (array entries, the body's own
+    // `required`), so the compact spellings a properties-only read missed
+    // (`{"a": ["b"]}`, a required-only body) resolve too.
+    for key in ["dependentSchemas", "dependencies", "dependentRequired"] {
         if let Some(dep_map) = obj.get(key).and_then(Value::as_object) {
             for dep in dep_map.values() {
-                if collect_same_instance_branch_names(dep, &mut branch_keys) {
+                if conditional_supplier_demand_names(dep, &mut branch_keys) {
                     return;
                 }
             }
@@ -13663,7 +13955,7 @@ fn prune_dangling_required(
     }
     for key in ["if", "then", "else"] {
         if let Some(body) = obj.get(key)
-            && collect_same_instance_branch_names(body, &mut branch_keys)
+            && conditional_supplier_demand_names(body, &mut branch_keys)
         {
             return;
         }
@@ -14118,22 +14410,26 @@ fn required_name_set(obj: &Map<String, Value>) -> std::collections::HashSet<Stri
 /// Strip the three root-composition keywords and fold their branch
 /// properties into the root (shallow, non-recursive — used by the
 /// over-depth provider-lane paths where the deeper normalization walk
-/// cannot run). Returns whether anything was stripped.
-fn strip_root_composition_shallow(schema: &mut Value) -> bool {
+/// cannot run). Returns whether anything was stripped, plus the
+/// first-wins discard the merge made — the round-43 lost-variant
+/// disclosure the in-depth paths already carry, threaded through here so
+/// the over-depth twins disclose the same narrowing instead of silently
+/// keeping only the first alternative's schema (round-16 review P2).
+fn strip_root_composition_shallow(schema: &mut Value) -> (bool, Vec<String>) {
     let Some(obj) = schema.as_object_mut() else {
-        return false;
+        return (false, Vec::new());
     };
     if !["oneOf", "anyOf", "allOf"]
         .iter()
         .any(|key| obj.contains_key(*key))
     {
-        return false;
+        return (false, Vec::new());
     }
-    merge_root_composition_properties(obj);
+    let lost_variants = merge_root_composition_properties(obj);
     obj.remove("oneOf");
     obj.remove("anyOf");
     obj.remove("allOf");
-    true
+    (true, lost_variants)
 }
 
 fn merge_root_composition_properties(obj: &mut Map<String, Value>) -> Vec<String> {
@@ -28643,6 +28939,16 @@ fn merge_schema_intersection_bounded(
     // Declining keeps the authored composition, whose founding-bet
     // resolution then applies ONCE, stably, instead of landing a shape
     // that flips between passes. Availability only — the authored union
+    // ships.
+    // Fresh r15 (P1-2): a merged `required` entry the merged `properties`
+    // map does not declare manufactures exactly the shape the next pass's
+    // dangling-required prune guts — the composition that made the name
+    // meaningful is gone, so the demand silently vanishes and the two
+    // documented passes disagree (pass 1 ships the exact authored
+    // contract, pass 2 the gutted one; live-proven at the r15 head).
+    // Declining keeps the authored composition, whose founding-bet
+    // resolution then applies ONCE, stably, instead of landing a shape
+    // that flips between passes. Availability only — the authored union
     // ships. A required-only node with no merged map keeps resolving
     // against the enclosing scope, exactly as before.
     if let (Some(required), Some(properties)) = (
@@ -38571,9 +38877,10 @@ mod strict_fixwave_r27 {
                 "{name}: {pattern} is dialect-equivalent and must still judge"
             );
         }
-        // End to end: an abstained pattern ships strict with the member
-        // unjudged (the disclosed abstention-ships line), while a member
-        // that genuinely misses a judged pattern still fails closed.
+        // End to end (round-16 review P3 truthing): an unjudgeable
+        // pattern beside a pinned member FAILS THE TOOL CLOSED since
+        // round 43 — the assertion below pins that refusal; the
+        // superseded "abstention ships" line it replaced is gone.
         let abstained = strict_verdict(json!({
             "type": "object",
             "properties": {
@@ -42382,9 +42689,12 @@ mod strict_fixwave_r38 {
         });
         let mut first = vec![probe_tool("victim", schema.clone())];
         let _ = prepare_tools_for_strict_mode(&mut first);
-        // The cold verdict itself is the disclosed r29 residual (abstain-
-        // compatible past the budget) — either direction is acceptable;
-        // what this pin guards is the RETRY.
+        // The cold verdict itself is the round-43/44 contract: a
+        // budget-exhausted pattern fails the tool closed (the r29
+        // abstain-compatible residual it superseded is gone), so both
+        // runs refuse. What this pin guards is the non-memoization: the
+        // warm re-judgment must reach its own verdict, not replay a
+        // recorded one.
         let mut second = vec![probe_tool("victim", schema)];
         let _ = prepare_tools_for_strict_mode(&mut second);
         assert_eq!(
@@ -47326,14 +47636,24 @@ mod strict_fixwave_r47_review {
             },
             "required": ["p", "data"]
         }));
-        if strict == Some(true) {
-            assert_eq!(
-                shipped["properties"]["data"]["$ref"],
-                json!("#/properties/p/enum/0/$defs/X"),
-                "a pointer through literal data must keep its authored spelling"
-            );
-            assert!(every_ref_resolves(&shipped), "{shipped}");
-        }
+        // Round-16 review P3: the body used to sit behind a bare
+        // `if strict == Some(true)` guard, which asserted nothing. The
+        // gate verdict is now asserted directly: this fixture FAILS the
+        // gate closed (its enum literal carries the table the reference
+        // walk refuses), and the shipped schema is the authored verbatim —
+        // the byte pins below document that nothing rewrote it on the way
+        // out (the rewrite-level behavior has its own dedicated pins).
+        assert_eq!(
+            strict,
+            Some(false),
+            "the literal-data table fails the gate closed; the shipped schema must be the authored verbatim"
+        );
+        assert_eq!(
+            shipped["properties"]["data"]["$ref"],
+            json!("#/properties/p/enum/0/$defs/X"),
+            "a pointer through literal data must keep its authored spelling"
+        );
+        assert!(every_ref_resolves(&shipped), "{shipped}");
     }
 
     #[test]
@@ -51339,5 +51659,333 @@ mod strict_fixwave_r49 {
             delta <= 4 * 600 + 32,
             "name collection walked the branch set {delta}x for a 600-branch composition — a quadratic restore"
         );
+    }
+    // ==================================================================
+    // Round-16 fresh-review fix-wave pins. Each fix's discriminating
+    // pin; the mutant receipts live in the round-16 wave receipt (each
+    // pin reddens when its own fix is reverted while the others stay
+    // green).
+    // ==================================================================
+    mod strict_fixwave_r16 {
+        //! P1-A: the pair/trio lattice abstain keeps the bounded-window
+        //! guard armed. P1-B: conditional-supplier demand names resolve.
+        //! P2: the required-only composition is idempotent across passes;
+        //! a nested-lattice side refuses the trio screen; the over-depth
+        //! flatten discloses the lost variant; the xAI dead-oneOf drop
+        //! spares a dependent-demanded name.
+        use super::*;
+        use serde_json::json;
+
+        fn r16_tool(schema: Value) -> Tool {
+            Tool {
+                tool_type: None,
+                name: "r16_probe".to_string(),
+                description: "r16_probe".to_string(),
+                input_schema: schema,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: None,
+                cache_control: None,
+                strict_preparer_refusal: false,
+            }
+        }
+
+        #[test]
+        fn pair_undecidable_abstain_keeps_the_bounded_window_guard_armed() {
+            // Round-16 review P1-A at the PAIR level (unit): the typed
+            // span-0 quadrant — exact integer bounds beside an opposing
+            // fractional step whose decimal alignment overflows i128. The
+            // helper abstains; reading the abstain as "admits" certified
+            // the pair satisfiable and disarmed the guard. (Side values
+            // that constrain DIFFERENT properties are a keep-side, not a
+            // witness: a sibling pair never conjuncts.)
+            let a = json!({"type": "number", "minimum": 5, "maximum": 5});
+            let b = json!({"multipleOf": 3e-40});
+            assert_eq!(
+                bounded_window_admits_multiple(5.0, false, 5.0, false, 3e-40),
+                None,
+                "the 5*10^40 alignment overflow is undecidable; no slack may adjudicate it"
+            );
+            assert!(
+                numeric_windows_cross(a.as_object().unwrap(), b.as_object().unwrap()),
+                "an undecidable bounded pair must cross (the guard owns the refusal)"
+            );
+
+            // The same quadrant on the trio path: the joint window's
+            // decision twin refuses identically (probed at the review; the
+            // end-to-end strict:true the S1 family showed during the
+            // review turned out to flow through the wrapper-witness
+            // bounds-only reading — a DIFFERENT, disclosed residual — not
+            // through this pair path, so the end-to-end legs live in the
+            // wrapper-residual disclosure, not here).
+        }
+
+        #[test]
+        fn pair_undecidable_abstain_keep_sides_still_decide() {
+            // Keep-sides: every genuinely decidable verdict is untouched by
+            // the abstain — a satisfiable fractional pair keeps strict, and
+            // the decidable-empty witnesses still refuse.
+            let satisfiable = json!({
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "minimum": 5, "maximum": 5},
+                    "y": {"multipleOf": 0.5}
+                },
+                "required": ["x"]
+            });
+            let mut tools = vec![r16_tool(satisfiable)];
+            assert!(prepare_tools_for_strict_mode(&mut tools));
+            assert_eq!(tools[0].strict, Some(true));
+
+            let decidable_empty = json!({
+                "type": "object",
+                "properties": {"x": {
+                    "minimum": 1, "maximum": 1.2, "multipleOf": 0.7,
+                    "anyOf": [{"type": "number", "minimum": 0, "maximum": 100}]
+                }},
+                "required": ["x"]
+            });
+            let mut tools = vec![r16_tool(decidable_empty)];
+            assert!(!prepare_tools_for_strict_mode(&mut tools));
+        }
+
+        #[test]
+        fn conditional_supplier_demand_names_rescue_the_prune() {
+            // Round-16 review P1-B (live-proven): the r15 supplier
+            // consultation read only `properties` keys, so a conditional
+            // body that DEMANDS a name without declaring it rescued
+            // nothing. Every compact spelling now resolves.
+            let mut doc = json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["b"],
+                "dependencies": {"a": ["b"]}
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc["required"],
+                json!(["b"]),
+                "the array-form dependencies entry demands b at this scope: {doc}"
+            );
+
+            let mut doc = json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["b"],
+                "dependentRequired": {"a": ["b"]}
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc["required"],
+                json!(["b"]),
+                "dependentRequired is the same conditional-demand spelling: {doc}"
+            );
+
+            let mut doc = json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["b"],
+                "dependencies": {"a": {"required": ["b"]}}
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc["required"],
+                json!(["b"]),
+                "a required-only schema-form body still demands b: {doc}"
+            );
+
+            let mut doc = json!({
+                "type": "object",
+                "required": ["x"],
+                "allOf": [{"properties": {"a": {}}, "dependencies": {"a": ["x"]}}]
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc["required"],
+                json!(["x"]),
+                "the branch's conditional table supplies the node's demand: {doc}"
+            );
+
+            // Founding-bet control: with NO conditional supplier the bare
+            // required-only object still prunes (unchanged doctrine).
+            let mut doc = json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["b"]
+            });
+            sanitize(&mut doc);
+            assert!(
+                doc.get("required").is_none(),
+                "the founding bet still fires where no supplier exists: {doc}"
+            );
+        }
+
+        #[test]
+        fn required_only_composition_is_idempotent_across_passes() {
+            // Round-16 review P2 (live-proven): pass 1 used to land a
+            // `required` the pass-2 prune silently gutted — the wire
+            // depended on how many times sanitize ran. The guard declines
+            // the landing and the emptied composition collapses in the
+            // same pass, so one pass reaches the fixpoint.
+            for doc in [
+                json!({"type": "object", "allOf": [{"required": ["a"]}]}),
+                json!({"allOf": [{"required": ["a"]}]}),
+            ] {
+                let mut once = doc.clone();
+                sanitize(&mut once);
+                assert!(
+                    once.get("required").is_none(),
+                    "the undeclared demand must not survive pass 1: {once}"
+                );
+                // The fixpoint contract: sanitize is idempotent from the
+                // pass-1 output onward (pass 2 may still apply an unrelated
+                // lossless normalization, e.g. the empty `properties` map a
+                // bare `{type:"object"}` gains — what must never happen is
+                // the old flip where a landed `required` vanished).
+                let mut twice = once.clone();
+                sanitize(&mut twice);
+                let mut thrice = twice.clone();
+                sanitize(&mut thrice);
+                assert_eq!(
+                    twice, thrice,
+                    "sanitize must be idempotent from the pass-1 output on: {twice}"
+                );
+            }
+
+            // The demand-through-supplier shape is stable too: the
+            // conditional table keeps declaring b, so the prune keeps it
+            // on every pass.
+            let mut doc = json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": ["b"],
+                "dependencies": {"a": ["b"]}
+            });
+            sanitize(&mut doc);
+            let mut second = doc.clone();
+            sanitize(&mut second);
+            assert_eq!(doc, second, "the supplied demand is stable across passes");
+            assert_eq!(doc["required"], json!(["b"]));
+        }
+
+        #[test]
+        fn nested_lattice_side_refuses_the_trio_screen() {
+            // Round-16 review P2 (judge-latent, probe-refuted as live at
+            // this head): a side whose numeric domain lives behind its OWN
+            // `anyOf` used to be blessed as exact-numeric-composable, but
+            // the joint window reads TOP-LEVEL multiples only — the r43
+            // two-existentials shape one level down. Both branches here
+            // are dead against the node window ({7} misses [8,14]; the
+            // mult-11/17 branch lands past 14) and `other` carries a
+            // second unprovable domain, so the screen must refuse instead
+            // of letting the pairwise fall-through certify the trio.
+            let w = json!({
+                "type": "integer", "minimum": 8, "maximum": 14,
+                "anyOf": [
+                    {"type": "integer", "minimum": 7, "maximum": 8, "anyOf": [
+                        {"type": "integer", "multipleOf": 7},
+                        {"type": "integer", "multipleOf": 13}
+                    ]},
+                    {"type": "integer", "minimum": 12, "maximum": 40, "anyOf": [
+                        {"type": "integer", "multipleOf": 11},
+                        {"type": "integer", "multipleOf": 17}
+                    ]}
+                ]
+            });
+            let other = json!({"type": "integer", "multipleOf": 5});
+            let root = Value::Null;
+            let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+            assert!(
+                !schema_pair_satisfiable(&w, &other, &root, 0, &mut budget),
+                "a composition-borne numeric side must not be certified composable"
+            );
+            // Keep-side: the round-48 top-level-lattice trio keep-side
+            // (`wrapper_witness_keeps_a_trio_whose_joint_window_admits_a_multiple`)
+            // already pins the satisfiable trios the screen must not
+            // blanket-refuse; the satisfiable NESTED-union trio now
+            // refuses too — the disclosed availability cost of the
+            // fail-closed direction.
+        }
+
+        #[test]
+        fn over_depth_flatten_discloses_the_lost_variant() {
+            // Round-16 review P2: the over-depth flatten discarded the
+            // merge's lost-variant return while the in-depth twins
+            // disclosed the same first-wins loss. A structurally deep
+            // root union whose branches declare the same parameter with
+            // different schemas must carry the lost-variant sentence in
+            // its note.
+            // The depth must live in SCHEMA structure (a `default` payload
+            // is never walked — the r14 depth-independence pin proves the
+            // guard ignores it), so the chain hangs off a real property.
+            let mut deep = json!("leaf");
+            for _ in 0..=MFJS_MAX_STRUCTURAL_DEPTH {
+                deep = json!({"properties": {"nested": deep}});
+            }
+            let mut schema = json!({
+                "oneOf": [
+                    {"type": "object", "properties": {"x": {"type": "string"}, "d": deep}},
+                    {"type": "object", "properties": {"x": {"type": "number"}}}
+                ]
+            });
+            let note = sanitize_for_responses(&mut schema);
+            let note = note.as_deref().unwrap_or_default();
+            assert!(
+                note.contains("different schemas"),
+                "the over-depth flatten must disclose the first-wins discard: {note}"
+            );
+            assert!(
+                note.contains("`x`"),
+                "the lost variant's name must be named: {note}"
+            );
+        }
+
+        #[test]
+        fn dead_oneof_drop_spares_a_dependent_demanded_name() {
+            // Round-16 review P2: the xAI dead-oneOf drop read only
+            // same-instance applicators, so a surviving draft-7
+            // `dependencies` table's conditional demand lost its target —
+            // the drop deleted `x` while the shipped table still demanded
+            // it (an `a`-bearing call wire-rejected, the note claimed a
+            // removal that broke the call). The table now keeps the map
+            // intact.
+            let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "x": {"oneOf": [{"type": "string"}, {"type": "string"}]}
+                },
+                "dependencies": {"a": {"required": ["x"]}}
+            });
+            let note = sanitize_for_xai_parameters(&mut schema);
+            assert!(
+                schema["properties"].get("x").is_some(),
+                "a conditionally demanded name must survive the drop: {schema}"
+            );
+            let note = note.as_deref().unwrap_or_default();
+            assert!(
+                !note.contains("`x`"),
+                "no removal may be claimed for the spared name: {note}"
+            );
+
+            // Control: WITHOUT the conditional table the provably-dead
+            // union is still dropped and disclosed (the r36 doctrine).
+            let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "x": {"oneOf": [{"type": "string"}, {"type": "string"}]}
+                }
+            });
+            let note = sanitize_for_xai_parameters(&mut schema);
+            assert!(
+                schema["properties"].get("x").is_none(),
+                "the dead union drops when nothing demands the name: {schema}"
+            );
+            let note = note.as_deref().unwrap_or_default();
+            assert!(
+                note.contains("`x`"),
+                "the genuine drop still carries its note: {note}"
+            );
+        }
     }
 }

@@ -995,6 +995,11 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
 /// Source: the DeepSeek strict function-calling contract, "`strict` Mode
 /// (Beta)" (<https://api-docs.deepseek.com/guides/tool_calls/>, fetched
 /// 2026-11-05).
+///
+/// Round-16 review P3: test-gated. Every caller lives in this crate's
+/// unit tests, so the production build no longer compiles the dead
+/// predicate pair at all.
+#[cfg(test)]
 pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) -> bool {
     if !matches!(
         provider,
@@ -1115,6 +1120,10 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// surfaces key on the raw `strict_tool_mode` flag (see the config field
 /// doc and `tool_catalog::active_tools_for_request`). The predicate still
 /// composes the flag with the official DeepSeek-family route check.
+///
+/// Round-16 review P3: test-gated alongside
+/// [`route_is_official_deepseek_family`] — zero production callers.
+#[cfg(test)]
 pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
     flag && route_is_official_deepseek_family(provider, base_url)
 }
