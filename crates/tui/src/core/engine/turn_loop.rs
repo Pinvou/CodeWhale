@@ -8504,9 +8504,14 @@ pub(super) fn turn_tool_choice(
 /// `strict_tool_mode` expecting forced tool use. `None` on every turn that
 /// kept its semantics: a tool-less turn, a non-strict turn, and every route
 /// that can still express `required` (including the Moonshot K3/K3.1 rows).
-/// `Some` names the resolved provider/route/model so the user can tell why;
-/// the URL goes through [`crate::client::redact_url_for_display`] so userinfo
-/// or sensitive query parameters can never leak into the status/log channel.
+/// `Some` names the resolved provider/route/model so the user can tell why.
+/// The URL is formatted through [`crate::client::redact_url_for_display`],
+/// which masks userinfo and a fixed list of sensitive query keys; the path,
+/// fragment, and other query keys are preserved, and unparseable URLs pass
+/// through unchanged. The exact Moonshot route gate only accepts canonical
+/// URLs without userinfo or query parameters, so that pass-through is
+/// unreachable on this path today, but the formatter keeps credentials masked
+/// if the gate ever widens.
 pub(super) fn forced_tool_choice_downgrade_diagnostic(
     has_tools: bool,
     strict_tool_mode: bool,
@@ -8845,14 +8850,28 @@ mod tests {
             &format!("https://user:{secret}@api.moonshot.ai/v1?api_key=sk-live-xyz&x=1"),
             "kimi-k2.6",
         );
-        assert!(message.contains("api.moonshot.ai"), "{message}");
-        assert!(message.contains("kimi-k2.6"), "{message}");
+        assert_eq!(
+            message,
+            "strict_tool_mode is on, but route Moonshot https://***:***@api.moonshot.ai/v1?api_key=***&x=1 (model kimi-k2.6) cannot express a forced tool_choice; sending the unforced default for this turn"
+        );
         for forbidden in [secret, "sk-live-xyz", "user:"] {
             assert!(
                 !message.contains(forbidden),
                 "diagnostic leaked `{forbidden}`: {message}"
             );
         }
+
+        // A password-only userinfo (`https://:pw@host`) must still be masked.
+        let password_only = format_forced_tool_choice_downgrade_diagnostic(
+            crate::config::ApiProvider::Moonshot,
+            "https://:pw-secret-456@api.moonshot.ai/v1",
+            "kimi-k2.6",
+        );
+        assert_eq!(
+            password_only,
+            "strict_tool_mode is on, but route Moonshot https://***:***@api.moonshot.ai/v1 (model kimi-k2.6) cannot express a forced tool_choice; sending the unforced default for this turn"
+        );
+        assert!(!password_only.contains("pw-secret-456"));
     }
 
     /// Wiring pin for the strict-tool-mode downgrade diagnostic.
@@ -8866,6 +8885,17 @@ mod tests {
         assert!(
             source.contains("crate::logging::warn(diagnostic)"),
             "the downgrade diagnostic must actually be emitted, not just computed"
+        );
+        // Pin the redaction wiring: the helper must delegate to the extracted
+        // formatter, and the formatter must route the URL through the redaction
+        // helper. Reverting to an inline raw `format!` would drop these.
+        assert!(
+            source.contains("Some(format_forced_tool_choice_downgrade_diagnostic("),
+            "the downgrade helper must delegate to the redaction formatter"
+        );
+        assert!(
+            source.contains("crate::client::redact_url_for_display(base_url)"),
+            "the downgrade formatter must redact the base URL"
         );
     }
 
