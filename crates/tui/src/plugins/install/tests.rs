@@ -3,7 +3,7 @@ use super::*;
 // so it is not in `super`'s namespace.
 use super::tarball::{TarballScan, extract_into, scan_tarball};
 use crate::skills::install::test_fixtures::{
-    raw_oversized_extension_tarball, raw_pax_size_tarball,
+    raw_oversized_extension_tarball, raw_pax_size_tarball, raw_pax_size_tarball_truncated_body,
 };
 
 fn write_bundle(root: &Path, dir: &str, name: &str) -> PathBuf {
@@ -134,6 +134,29 @@ fn extract_rejects_a_pax_size_override_against_the_cap() {
             Some(PluginInstallError::OversizedBundle { .. })
         ),
         "PAX size override must be rejected during extraction: {err:#}"
+    );
+}
+
+#[test]
+fn extract_rejects_a_pax_size_override_even_when_the_actual_body_fits() {
+    // Declared 600 against a 512 cap with an 8-byte body and a truncated end
+    // region: the pre-check must refuse on the declared size before reading.
+    // The pre-#218 extractor read first and charged the read length, so this
+    // exact shape slipped through (24 bytes read, 24 <= 512) - the assertion
+    // below is what makes the test discriminating rather than outcome-pinning.
+    let bytes = raw_pax_size_tarball_truncated_body(b"repo-main/plugin.toml", 600, 8, 16);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    let err = extract_into(&scan, &bytes, &dest, 512).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "a declared size above the remaining budget must refuse before reading: {err:#}"
     );
 }
 

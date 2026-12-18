@@ -14,9 +14,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+use std::cell::Cell;
+
 use crate::skills::install::{
-    BoundedEntryReadError, add_entry_size, effective_entry_size, entry_type_is_link, is_safe_path,
-    read_entry_bounded, with_bounded_tar_archive,
+    BoundedEntryReadError, ENTRY_METADATA_ALLOWANCE_STEP, add_entry_size, effective_entry_size,
+    entry_type_is_link, is_safe_path, read_entry_bounded, with_bounded_tar_archive,
 };
 
 use super::PluginInstallError;
@@ -71,7 +73,7 @@ pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
         bytes,
         max_size,
         || PluginInstallError::OversizedBundle { limit: max_size }.into(),
-        |archive| {
+        |archive, metadata_allowance| {
             let mut total_size: u64 = 0;
             let mut manifest_paths: Vec<String> = Vec::new();
 
@@ -80,6 +82,7 @@ pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let entry = entry.context("failed to read tar entry")?;
+                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
                 let header = entry.header().clone();
                 let path = entry
                     .path()
@@ -144,7 +147,7 @@ pub(super) fn extract_into(
         bytes,
         max_size,
         || PluginInstallError::OversizedBundle { limit: max_size }.into(),
-        |archive| {
+        |archive, metadata_allowance| {
             let mut total_size: u64 = 0;
 
             for entry in archive
@@ -152,6 +155,7 @@ pub(super) fn extract_into(
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let mut entry = entry.context("failed to read tar entry")?;
+                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
                 let path = entry
