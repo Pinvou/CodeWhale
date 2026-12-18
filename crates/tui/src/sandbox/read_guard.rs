@@ -70,7 +70,11 @@
 //!   with `pub/link -> denied/sub`, the path `pub/link/../secret` really reads
 //!   `denied/secret`; folding `..` first would hide that. When the path does
 //!   not exist, the deepest existing ancestor is canonicalized (with the same
-//!   raw order) and the remainder re-appended.
+//!   raw order) and the remainder re-appended. A resolved candidate whose `..`
+//!   survives all of that (every ancestor missing or unresolvable, so the
+//!   comparison cannot represent it) is refused as its own `Unverifiable`
+//!   denial instead of compared lexically — the one spelling class the previous
+//!   matcher allowed and this matcher denies.
 //! - **Case.** On macOS and Windows — where the default filesystem is
 //!   case-insensitive — comparison is case-folded, so `~/.SSH/ID_RSA` is denied.
 //!   On Linux comparison is exact, matching the filesystem's own semantics.
@@ -223,11 +227,13 @@ impl DenyRule {
         }
     }
 
-    /// True when this rule, under either spelling, lies at or below one of
-    /// `roots`. Exemptions subtract whole rules, so both spellings count; an
-    /// exemption the comparison cannot represent subtracts nothing (the deny
-    /// stays armed — fail closed).
-    fn is_within_any(&self, roots: &[PathBuf]) -> bool {
+    /// True when this rule, under either spelling, lies at or below one of the
+    /// pre-parsed exemption `roots`. Exemptions subtract whole rules, so both
+    /// spellings count; an exemption the comparison cannot represent
+    /// subtracts nothing (the deny stays armed — fail closed). Roots are
+    /// parsed once by the caller (`build`, `intersects_subtree`) instead of
+    /// once per rule, per the shared module's own parse-once guidance.
+    fn is_within_any(&self, roots: &[ParsedPath]) -> bool {
         let DenyRule::Subtree {
             parsed,
             parsed_resolved,
@@ -236,10 +242,7 @@ impl DenyRule {
         else {
             return false;
         };
-        roots.iter().any(|root| {
-            let Ok(root_parsed) = parse_containment_path(root) else {
-                return false;
-            };
+        roots.iter().any(|root_parsed| {
             parsed
                 .as_deref()
                 .is_some_and(|rule| root_parsed.contains_strict(rule))
@@ -300,19 +303,30 @@ impl ReadDenylist {
         let mut subtrees = Vec::new();
         let mut deny_env_files = false;
 
+        // Parsed once for the whole subtraction loop instead of once per
+        // rule; an entry the comparison cannot represent is dropped here, so
+        // it subtracts nothing (same fail-closed shape as before).
+        let exempt_parsed: Vec<ParsedPath> = exempt_normalized
+            .iter()
+            .filter_map(|root| parse_containment_path(root).ok())
+            .collect();
+
         if include_defaults {
             // The `.env` rule has no fixed location, so its exemption is
             // name-shaped: any exempt entry whose FILE NAME is `.env` — bare
             // `.env`, `~/.env`, `some/project/.env` — disables the whole
             // filename rule. Comparing the raw string could never match: the
-            // entries above were normalized to absolute paths.
+            // entries above were normalized to absolute paths. The name
+            // comparison is case-folded on platforms whose filesystem folds
+            // case, so an entry spelled `.ENV` disarms the rule there too,
+            // matching the rule's own case-folded matching.
             deny_env_files = !exempt_normalized.iter().any(|p| {
                 p.file_name()
                     .is_some_and(|name| fold_case_str(&name.to_string_lossy()) == ".env")
             });
             for (raw, label) in default_denied_subtrees() {
                 let rule = DenyRule::subtree(normalize_lexically(&raw), label, true);
-                if rule.is_within_any(&exempt_normalized) {
+                if rule.is_within_any(&exempt_parsed) {
                     continue;
                 }
                 subtrees.push(rule);
@@ -364,9 +378,17 @@ impl ReadDenylist {
     pub(crate) fn intersects_subtree(&self, root: &Path) -> bool {
         let root = normalize_lexically(root);
         let resolved = canonicalize_best_effort(&root);
-        let roots = [root, resolved];
-        self.check(&roots[0]).is_err()
-            || self.subtrees.iter().any(|rule| rule.is_within_any(&roots))
+        if self.check(&root).is_err() {
+            return true;
+        }
+        // Parsed once for the whole rule scan instead of once per rule.
+        let roots_parsed: Vec<ParsedPath> = [&root, &resolved]
+            .iter()
+            .filter_map(|path| parse_containment_path(path).ok())
+            .collect();
+        self.subtrees
+            .iter()
+            .any(|rule| rule.is_within_any(&roots_parsed))
     }
 
     /// Check a path a tool is about to read.
@@ -677,6 +699,11 @@ fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'st
     out
 }
 
+// User-facing labels parallel the shared inventory: an entry added to
+// SENSITIVE_DIRECTORY_NAMES / SENSITIVE_FILE_NAMES later falls back to the
+// generic "sensitive credential path" label until it is added to these maps
+// (and to `system_credential_label` below). Extend the label maps whenever
+// the shared inventory grows a face the read guard installs.
 fn shared_home_label(rel: &str) -> &'static str {
     match rel {
         ".ssh" => "SSH keys and known-hosts (~/.ssh)",
@@ -904,6 +931,13 @@ fn fold_case_str(text: &str) -> String {
 /// literal or canonicalized spelling. Used to keep the active root home (and
 /// any home beneath `/root` or `/var/root`) readable; comparing resolved
 /// spellings handles macOS `/private/var/root` and symlinked homes.
+///
+/// Containment includes equality, so a home set *inside* a machine-rule path
+/// (`HOME=/root/.ssh`) also skips that rule and lands the home-derived faces
+/// one level too deep. Controlling the harness process's environment already
+/// exceeds this module's threat model ("What this is NOT" above), but the
+/// face is worth knowing when diagnosing a suspiciously permissive root
+/// sandbox.
 fn machine_rule_contains_home(rule: &Path, home: &Path) -> bool {
     let home_literal = normalize_lexically(home);
     let mut homes = vec![home_literal.clone()];
@@ -978,8 +1012,9 @@ fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(),
 ///
 /// A configured root the path comparison cannot represent — a Windows
 /// device-namespace path such as `\\.\PhysicalDrive0` or
-/// `\\?\GLOBALROOT\...` on Windows (on Unix those spellings normalize to a
-/// literal relative path and are representable) — parses no further than the
+/// `\\?\GLOBALROOT\...` on Windows (on Unix those spellings normalize into
+/// ordinary native paths — cwd-joined absolute — and are representable) —
+/// parses no further than the
 /// comparison layer, and `check`'s fail-closed comparison turns every such
 /// error into a matching denial: one unsupported entry would refuse
 /// otherwise-permitted reads for the whole process. Reject the entry at
@@ -1056,7 +1091,14 @@ mod tests {
             "test credential store",
             false,
         );
-        assert!(!rule.is_within_any(&[unsupported.to_path_buf()]));
+        // `build`/`intersects_subtree` pre-parse the roots and drop the
+        // unrepresentable ones, so the rule sees an empty root list.
+        let roots_parsed: Vec<ParsedPath> = [unsupported]
+            .iter()
+            .filter_map(|root| parse_containment_path(root).ok())
+            .collect();
+        assert!(roots_parsed.is_empty());
+        assert!(!rule.is_within_any(&roots_parsed));
     }
 
     #[test]

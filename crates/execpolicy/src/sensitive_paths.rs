@@ -287,7 +287,10 @@ pub const SENSITIVE_PATH_TAILS: &[&[&str]] = &[
 /// `/var/log/auth.log*`, `/etc/security/opasswd*`) cannot be expressed by
 /// this module's lexical containment or token rules and stay embedder-side;
 /// `/var/root/`, the literal `~` editor-backup spellings, and the exact
-/// `/etc/security/opasswd` base spelling are included. This list is a
+/// `/etc/security/opasswd` base spelling are included. Those backup faces are
+/// absolute system spellings only: a home-relative backup is covered when it
+/// sits under an inventoried directory (`~/.ssh/id_rsa.bak` under the `.ssh`
+/// face), not by name alone. This list is a
 /// snapshot of the generic POSIX faces as of 2026-12; reconcile against the
 /// live embedder gate before extending.
 pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
@@ -362,9 +365,14 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// `vol:guid` root, and `\\?\UNC\server\share` becomes `\\server\share` —
 /// so a `std::fs::canonicalize` result (including volume-GUID paths for
 /// folder-mounted volumes) and its plain spelling compare equal. Only
-/// backslashes separate verbatim components; forward slashes there are
-/// literal. What lexical comparison still cannot see: Win32 strips trailing
-/// dots and spaces and resolves 8.3 short names at the filesystem layer.
+/// backslashes separate verbatim components in representable spellings;
+/// forward slashes there are literal, and a non-Unicode verbatim spelling
+/// containing `/` is rejected instead of split differently. What lexical
+/// comparison still cannot see: Win32 strips trailing dots and spaces,
+/// resolves 8.3 short names at the filesystem layer, and reserves device
+/// names (`CON`, `NUL`, `COM1`…), which this comparison treats as ordinary
+/// components — a spelling that names a device can never read a directory
+/// entry, so treating them literally never fails a deny open.
 /// Compatibility spellings that fold to ASCII only via full case folding
 /// (`ﬁ` to `fi`, `ß` to `ss`) also compare distinct here, though a
 /// case-insensitive volume may equate them — again, canonicalizing both sides
@@ -374,11 +382,16 @@ pub const SENSITIVE_ABSOLUTE_PREFIXES: &[&str] = &[
 /// normalizes to no components (`.`) contains every candidate of the same
 /// rootedness. Valid text Unicode-lowercases and folds U+017F to `s`,
 /// U+0131 to `i`, final sigma (U+03C2) to sigma, and micro sign (U+00B5) to
-/// Greek mu; U+212A lowercases to `k`. Non-Unicode native components remain
+/// Greek mu; U+212A lowercases to `k`. U+0130 (İ) lowercases to `i` plus a
+/// combining dot, so it compares distinct from `i` and `I` here — a stricter
+/// class than NTFS folding draws, never a looser one. Non-Unicode native components remain
 /// byte-for-byte distinct instead of being merged through lossy UTF-8
 /// conversion, and are not case-folded. A non-Unicode component under a
 /// volume-GUID verbatim path is rejected fail-closed (the Windows canonical
-/// spelling without non-Unicode components is representable).
+/// spelling without non-Unicode components is representable). A spelling
+/// padded with leading blanks in front of a Windows drive or UNC shape is
+/// rejected fail-closed: Win32 normalization may skip the blanks, so the
+/// spelling is ambiguous rather than a literal relative name.
 ///
 /// Parsing is the cost of every comparison here, so a caller that holds fixed
 /// roots and many candidates (a deny list, an ingest gate) should parse the
@@ -595,6 +608,7 @@ const FIRMLINK_ROOTS: &[&[&str]] = &[
     &["Volumes"],
     &["cores"],
     &["opt"],
+    &["pkg"], // macOS 26.4 (Tahoe) added this 19th firmlink.
     &["private"],
     &["usr", "libexec", "cups"],
     &["usr", "local"],
@@ -868,6 +882,25 @@ fn parse_non_unicode_windows_path(
 
         let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
         let backslash = b'\\' as u16;
+        // Same ambiguity as the UTF-8 arm: leading blanks before a Windows
+        // drive/UNC shape are Win32-normalized away on one side of the
+        // comparison only. Fail closed instead of comparing a relative
+        // component list the OS may resolve as an absolute Windows path.
+        let trimmed_offset = wide
+            .iter()
+            .position(|unit| *unit != u16::from(b' ') && *unit != u16::from(b'\t'))
+            .unwrap_or(wide.len());
+        let trimmed = &wide[trimmed_offset..];
+        // `u16` has no ASCII classification methods; use the same range
+        // pattern as the verbatim check below.
+        let has_drive_shape = trimmed.len() >= 2
+            && matches!(trimmed[0], 0x41..=0x5A | 0x61..=0x7A)
+            && trimmed[1] == u16::from(b':');
+        let has_unc_shape =
+            trimmed.len() >= 2 && trimmed[0] == backslash && trimmed[1] == backslash;
+        if trimmed_offset > 0 && (has_drive_shape || has_unc_shape) {
+            return None;
+        }
         let verbatim = wide.len() >= 4
             && wide[0] == backslash
             && wide[1] == backslash
@@ -953,9 +986,43 @@ fn parse_non_unicode_windows_path(
 
 #[cfg(not(windows))]
 fn os_str_has_windows_shape(value: &OsStr) -> bool {
-    let bytes = value.as_encoded_bytes();
+    bytes_have_windows_shape(value.as_encoded_bytes())
+}
+
+#[cfg(not(windows))]
+fn bytes_have_windows_shape(bytes: &[u8]) -> bool {
     (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
+}
+
+/// True when `raw` begins with ASCII whitespace that pads a Windows-shaped
+/// drive or UNC spelling.
+///
+/// Win32 path normalization is reported to skip leading blanks before its
+/// drive/UNC classification, so `" C:\keys\id_rsa"` may open `C:\keys\id_rsa`
+/// on Windows while this module's byte scan routes it to the native relative
+/// branch — exactly the safe-looking non-match the fail-closed posture
+/// forbids. A leading-blank spelling whose trimmed form has drive or UNC
+/// shape is therefore ambiguous, not representable; an ordinary native
+/// relative name (`" notes.md"`, no Windows shape after the blanks) is
+/// unaffected.
+fn leading_whitespace_windows_shape(raw: &str) -> bool {
+    let trimmed = raw.trim_start_matches([' ', '\t']);
+    trimmed.len() != raw.len() && (has_windows_drive_prefix(trimmed) || trimmed.starts_with(r"\\"))
+}
+
+/// Byte-level twin of [`leading_whitespace_windows_shape`] for OsStr values
+/// that are not valid UTF-8.
+#[cfg(not(windows))]
+fn os_str_leading_whitespace_windows_shape(value: &OsStr) -> bool {
+    let bytes = value.as_encoded_bytes();
+    let Some(offset) = bytes
+        .iter()
+        .position(|byte| *byte != b' ' && *byte != b'\t')
+    else {
+        return false;
+    };
+    offset > 0 && bytes_have_windows_shape(&bytes[offset..])
 }
 
 fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMatching> {
@@ -975,9 +1042,15 @@ fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMat
             if os_str_has_windows_shape(path.as_os_str()) {
                 return None;
             }
+            if os_str_leading_whitespace_windows_shape(path.as_os_str()) {
+                return None;
+            }
             return parse_native_path(path, case_insensitive, macos_firmlink_alias);
         }
     };
+    if leading_whitespace_windows_shape(raw) {
+        return None;
+    }
     if cfg!(windows) || has_windows_drive_prefix(raw) || raw.starts_with(r"\\") {
         parse_windows_path(raw, case_insensitive)
     } else {
@@ -1009,7 +1082,9 @@ fn contains_with_case(dir: &Path, candidate: &Path, case_insensitive: bool) -> R
 /// follows native rules). Windows alternate-data-stream suffixes are folded
 /// to their underlying file component. Callers comparing real files should
 /// canonicalize both sides first: this lexical check does not see Win32
-/// trailing dots/spaces, 8.3 names, Unicode normalization, or compatibility
+/// trailing dots/spaces, 8.3 names, reserved device names (compared as
+/// ordinary components — a device spelling cannot read a directory entry),
+/// Unicode normalization, or compatibility
 /// spellings that only full case folding equates (`ﬁ` to `fi`, `ß` to `ss` —
 /// canonicalization returns the on-disk spelling), and non-Unicode components
 /// are not case-folded. Known macOS `/System/Volumes/Data` firmlink roots fold
@@ -1065,7 +1140,11 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// are denied under every approval mode, including `Never`. The home-rooted
 /// component and tail faces ([`SENSITIVE_COMPONENT_NAMES`] and
 /// [`SENSITIVE_PATH_TAILS`]) are emitted at their `~/...` exact-token
-/// spellings (e.g. `cat ~/.ssh/id_ed25519_sk`, `cat ~/.m2/settings.xml`); the
+/// spellings (e.g. `cat ~/.ssh/id_ed25519_sk`, `cat ~/.m2/settings.xml`),
+/// except the configuration-not-credential carve-out
+/// ([`RULESET_KEEP_READABLE_COMPONENTS`]: `~/.gitconfig` and
+/// `~/.config/git/config` stay readable here, matching the read deny-list);
+/// the
 /// arbitrary-directory faces ([`SENSITIVE_COMPONENT_PREFIXES`],
 /// [`SENSITIVE_COMPONENT_SUFFIXES`]) cannot be expressed on the token channel,
 /// so callers with real paths use [`has_sensitive_component`] (component/tail
@@ -1112,6 +1191,19 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// [`crate::ExecPolicyEngine::with_rulesets`] or `add_ruleset`; `set_ruleset`
 /// replaces a whole layer, so a second BuiltinDefault producer installing over
 /// this one would evict it wholesale.
+/// Faces the inventory carries as data but [`builtin_safety_ruleset`]
+/// deliberately does NOT install: `~/.gitconfig` (component face) and
+/// `~/.config/git/config` (tail face).
+///
+/// Both hold configuration, not credentials, and ordinary builds and tests
+/// read them constantly — the same rationale for which the read deny-list
+/// keeps `~/.gitconfig` readable. The credential-bearing git stores
+/// (`.git-credentials`, `.gitcookies`) are separate entries and stay denied.
+/// The inventory itself remains a faithful snapshot; policy carve-outs live
+/// at their consumers (`read_guard` skips entries the same way).
+const RULESET_KEEP_READABLE_COMPONENTS: &[&str] = &[".gitconfig"];
+const RULESET_KEEP_READABLE_TAILS: &[&[&str]] = &[&[".config", "git", "config"]];
+
 #[must_use]
 pub fn builtin_safety_ruleset() -> Ruleset {
     let mut denied_prefixes = Vec::new();
@@ -1141,9 +1233,15 @@ pub fn builtin_safety_ruleset() -> Ruleset {
         denied_prefixes.push(format!("* ~/{file}"));
     }
     for component in SENSITIVE_COMPONENT_NAMES {
+        if RULESET_KEEP_READABLE_COMPONENTS.contains(component) {
+            continue;
+        }
         denied_prefixes.push(format!("* ~/{component}"));
     }
     for tail in SENSITIVE_PATH_TAILS {
+        if RULESET_KEEP_READABLE_TAILS.contains(tail) {
+            continue;
+        }
         denied_prefixes.push(format!("* ~/{}", tail.join("/")));
     }
     denied_prefixes.sort();
@@ -1326,6 +1424,35 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn leading_whitespace_windows_spelling_fails_closed() {
+        // Win32 normalization is reported to skip leading blanks before its
+        // drive/UNC classification, so a blank-padded Windows spelling must
+        // not compare as an innocuous relative name while the OS opens the
+        // padded-into Windows path. The trimmed shape is ambiguous, not
+        // representable (review round 4).
+        for padded in [
+            r" C:\keys\id_rsa",
+            "\tC:\\keys\\id_rsa",
+            r" C:keys",
+            r" \\server\share\x",
+            r" \\?\C:\Users\u",
+        ] {
+            assert!(
+                parse_containment_path(Path::new(padded)).is_err(),
+                "blank-padded Windows spelling must fail closed: {padded:?}"
+            );
+        }
+        // A blank-padded native relative name without Windows shape stays
+        // representable — the rejection is about the padded Windows shape,
+        // not about blanks.
+        assert!(parse_containment_path(Path::new(" notes.md")).is_ok());
+        // The documented trailing dots/spaces limit is unchanged: the padded
+        // side here is the trailing component, and the spelling remains
+        // representable.
+        assert!(parse_containment_path(Path::new(r"C:\keys\id_rsa ")).is_ok());
     }
 
     #[test]
@@ -1810,14 +1937,67 @@ mod tests {
             );
         }
         for component in SENSITIVE_COMPONENT_NAMES {
+            if RULESET_KEEP_READABLE_COMPONENTS.contains(component) {
+                continue;
+            }
             assert!(
                 denied.contains(&format!("* ~/{component}")),
                 "component face missing for {component:?}"
             );
         }
         for tail in SENSITIVE_PATH_TAILS {
+            if RULESET_KEEP_READABLE_TAILS.contains(tail) {
+                continue;
+            }
             let face = format!("* ~/{}", tail.join("/"));
             assert!(denied.contains(&face), "tail face missing for {tail:?}");
+        }
+        assert!(RULESET_KEEP_READABLE_COMPONENTS.contains(&".gitconfig"));
+        assert!(
+            RULESET_KEEP_READABLE_TAILS.contains(&(&[".config", "git", "config"][..])),
+            "the git-config tail must be listed as carved out"
+        );
+    }
+
+    #[test]
+    fn builtin_ruleset_keeps_git_config_readable_but_denies_git_credentials() {
+        // Policy carve-out mirroring the read deny-list: config, not secrets
+        // (RULESET_KEEP_READABLE_*). The credential-bearing git stores stay
+        // denied.
+        let denied = &builtin_safety_ruleset().denied_prefixes;
+        for keep in ["* ~/.gitconfig", "* ~/.config/git/config"] {
+            assert!(
+                !denied.contains(&keep.to_string()),
+                "{keep:?} must not be denied by the builtin ruleset"
+            );
+        }
+        for deny in [
+            "* ~/.git-credentials",
+            "* ~/.gitcookies",
+            "* ~/.config/git/credentials",
+        ] {
+            assert!(
+                denied.contains(&deny.to_string()),
+                "credential-bearing git store must stay denied: {deny:?}"
+            );
+        }
+        let engine = ExecPolicyEngine::with_rulesets(vec![builtin_safety_ruleset()]);
+        for command in ["cat ~/.gitconfig", "cat ~/.config/git/config"] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                decision.allow && !decision.requires_approval,
+                "{command} must run cleanly: {decision:?}"
+            );
+        }
+        for command in ["cat ~/.git-credentials", "cat ~/.config/git/credentials"] {
+            let decision = engine.check(ctx(command)).unwrap();
+            assert!(
+                matches!(
+                    decision.requirement,
+                    ExecApprovalRequirement::Forbidden { .. }
+                ),
+                "{command} must stay denied: {decision:?}"
+            );
         }
     }
 
@@ -1902,6 +2082,10 @@ mod tests {
             "git status",
             "cat ~/.dws/state",
             "cat ~/.tmeet/state",
+            // The git-config carve-out (RULESET_KEEP_READABLE_*): config,
+            // not credentials.
+            "cat ~/.gitconfig",
+            "cat ~/.config/git/config",
         ] {
             let decision = engine.check(ctx(command)).unwrap();
             assert!(
@@ -1967,6 +2151,7 @@ mod tests {
             b"C:/keys/\xff".to_vec(),
             b"\\\\server\\share\xff".to_vec(),
             b"\\\\?\\C:\\Users\\\xff".to_vec(),
+            b" C:\\Users\\\xff".to_vec(),
         ] {
             let path = PathBuf::from(OsString::from_vec(raw));
             assert!(
