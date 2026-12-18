@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::web::backend::SearchBackendChain;
+use super::web::body::{MAX_SEARCH_RESPONSE_BYTES, read_bounded_response_text};
 use super::web::cache;
 use super::web::contract::{
     BackendId, BackendSearch, DEFAULT_SEARCH_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS, DegradedReason,
@@ -333,9 +334,9 @@ impl WebSearchTool {
                 error.into_tool_error(|error| format!("Firecrawl search request failed: {error}"))
             })?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Firecrawl response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_text(response, MAX_SEARCH_RESPONSE_BYTES, "Firecrawl response")
+                .await?;
         if !status.is_success() {
             let message = match status.as_u16() {
                 401 | 403 if api_key.is_none() => "Firecrawl rejected keyless search; set `[search] api_key` or FIRECRAWL_API_KEY".to_string(),
@@ -395,9 +396,12 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read SearXNG response from {host}: {e}"))
-        })?;
+        let body = read_bounded_response_text(
+            resp,
+            MAX_SEARCH_RESPONSE_BYTES,
+            &format!("SearXNG response from {host}"),
+        )
+        .await?;
 
         if !status.is_success() {
             let truncated = truncate_error_body(&body);
@@ -471,9 +475,8 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Tavily response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Tavily response").await?;
 
         if !status.is_success() {
             let truncated = truncate_error_body(&body);
@@ -531,9 +534,8 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Sofya response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Sofya response").await?;
 
         if !status.is_success() {
             let truncated = truncate_error_body(&body);
@@ -590,9 +592,8 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Bocha response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Bocha response").await?;
 
         if !status.is_success() {
             let truncated = truncate_error_body(&body);
@@ -657,9 +658,8 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Metaso response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Metaso response").await?;
 
         if !status.is_success() {
             let msg = match status.as_u16() {
@@ -754,9 +754,8 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Baidu response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Baidu response").await?;
 
         if !status.is_success() {
             let msg = match status.as_u16() {
@@ -857,11 +856,12 @@ impl WebSearchTool {
             match send_search_request(request, context).await {
                 Ok(resp) => {
                     let status = resp.status();
-                    let body = resp.text().await.map_err(|e| {
-                        ToolError::execution_failed(format!(
-                            "Failed to read Volcengine response: {e}"
-                        ))
-                    })?;
+                    let body = read_bounded_response_text(
+                        resp,
+                        MAX_SEARCH_RESPONSE_BYTES,
+                        "Volcengine response",
+                    )
+                    .await?;
 
                     if !status.is_success() {
                         let msg = match status.as_u16() {
@@ -1545,9 +1545,7 @@ async fn run_scrape_search_with_endpoints(
             error.into_tool_error(|error| format!("Web search request failed: {error}"))
         })?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|error| {
-        ToolError::execution_failed(format!("Failed to read response: {error}"))
-    })?;
+    let body = read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "response").await?;
     if !status.is_success() {
         return Err(ToolError::execution_failed(format!(
             "Web search failed: HTTP {}",
@@ -1953,23 +1951,38 @@ pub(super) fn search_http_client(
     mut builder: reqwest::ClientBuilder,
     context: &ToolContext,
 ) -> Result<reqwest::Client, ToolError> {
-    if let Some(admission) = context.model_request_admission.clone() {
+    let admission = context.model_request_admission.clone();
+    if admission.is_some() {
         // Explicit retries go through send_search_request. Reqwest's protocol
         // retries would resend inside one attempt without consulting the host.
         builder = builder.retry(reqwest::retry::never());
-        if !context.search_configured_only {
-            let redirects = reqwest::redirect::Policy::default();
-            builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if admission.check() {
-                    redirects.redirect(attempt)
-                } else {
-                    attempt.stop()
-                }
-            }));
-        }
     }
     if context.search_configured_only {
         builder = builder.redirect(reqwest::redirect::Policy::none());
+    } else {
+        // Search policy validates only the original endpoint host. Reqwest's
+        // default redirect policy would follow a 302 to any host (including
+        // private/metadata services) while forwarding query/headers; keep
+        // redirects on the exact same origin, and re-check admission first.
+        let redirects = reqwest::redirect::Policy::default();
+        builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if let Some(admission) = admission.as_ref()
+                && !admission.check()
+            {
+                return attempt.stop();
+            }
+            let Some(previous) = attempt.previous().last() else {
+                return attempt.stop();
+            };
+            let same_origin = previous.scheme() == attempt.url().scheme()
+                && previous.host_str() == attempt.url().host_str()
+                && previous.port_or_known_default() == attempt.url().port_or_known_default();
+            if same_origin {
+                redirects.redirect(attempt)
+            } else {
+                attempt.stop()
+            }
+        }));
     }
     builder.build().map_err(|error| {
         ToolError::execution_failed(format!("Failed to build HTTP client: {error}"))
@@ -2798,9 +2811,8 @@ async fn bing_get(
             error.into_tool_error(|error| format!("Bing search request failed: {error}"))
         })?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.map_err(|e| {
-        ToolError::execution_failed(format!("Failed to read Bing search response: {e}"))
-    })?;
+    let body =
+        read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Bing search response").await?;
     Ok((status, body))
 }
 
@@ -7696,5 +7708,53 @@ mod tests {
             "attached Volcengine search must invoke ATTACHED_INFERENCE_OBSERVER"
         );
         assert_eq!(observer.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn forkguard_search_redirects_stay_on_the_original_origin() {
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let origin = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/results", target.uri())),
+            )
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/results"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ol><li class="b_algo"><h2><a href="https://example.invalid/fixture">Fixture</a></h2></li></ol>"#,
+            ))
+            .mount(&target)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(temp.path());
+        let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
+        let _ = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(5_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/entry", origin.uri()),
+                allow_bing_fallback: None,
+            },
+        )
+        .await;
+        assert!(
+            target
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a search redirect to a different origin must not be followed"
+        );
     }
 }
