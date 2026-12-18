@@ -185,7 +185,12 @@ impl DeepSeekClient {
         // enabled/disabled/auto thinking types, so non-native routes get the
         // portable `{"type":"enabled","budget_tokens":N}` shape instead.
         let thinking_capable = crate::models::model_supports_reasoning(&model);
-        let is_minimax_provider = self.api_provider == ApiProvider::MinimaxAnthropic;
+        // The wire-selected Minimax route (provider "minimax" bound to
+        // AnthropicMessages) speaks the same M3 dialect as the legacy
+        // MinimaxAnthropic identity on this endpoint.
+        let is_minimax_provider = self.api_provider == ApiProvider::MinimaxAnthropic
+            || (self.api_provider == ApiProvider::Minimax
+                && self.wire_format == crate::client::WireFormat::AnthropicMessages);
         let is_minimax = crate::config::is_exact_minimax_anthropic_m3_route(
             self.api_provider,
             &self.base_url,

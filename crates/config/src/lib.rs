@@ -4638,19 +4638,6 @@ fn moonshot_base_url_uses_kimi_code(base_url: &str) -> bool {
 /// [`provider::wire_dialect_prefers_anthropic`] — the built-in dialect space
 /// only ever branches openai/anthropic, so it shares that alias list rather
 /// than keeping a second one that can drift.
-fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
-    if matches!(
-        kind,
-        ProviderKind::DeepseekAnthropic
-            | ProviderKind::MinimaxAnthropic
-            | ProviderKind::ModelstudioTokenPlanAnthropic
-            | ProviderKind::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
-    provider::wire_dialect_prefers_anthropic(wire)
-}
-
 fn is_modelstudio_family(kind: ProviderKind) -> bool {
     matches!(
         kind,
@@ -4701,6 +4688,19 @@ fn resolve_deepseek_base_url(
     } else {
         DEFAULT_DEEPSEEK_BASE_URL.to_string()
     }
+}
+
+fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
+    if matches!(
+        kind,
+        ProviderKind::DeepseekAnthropic
+            | ProviderKind::MinimaxAnthropic
+            | ProviderKind::ModelstudioTokenPlanAnthropic
+            | ProviderKind::ModelstudioCodingPlanAnthropic
+    ) {
+        return true;
+    }
+    provider::wire_dialect_prefers_anthropic(wire)
 }
 
 fn xiaomi_mimo_base_url_for_mode(mode: &str) -> Option<&'static str> {
