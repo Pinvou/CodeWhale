@@ -1,14 +1,19 @@
 //! Project mapping tool for understanding codebase structure.
 
-use crate::utils::{is_key_file, project_tree, summarize_project};
+use crate::utils::{is_key_file, project_tree_filtered, summarize_project_filtered};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
 
 use super::spec::{
-    ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec, optional_u64,
+    ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
+    can_discover_path, optional_u64,
 };
+
+type DiscoveryFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 pub struct ProjectMapTool;
 
@@ -51,18 +56,39 @@ impl ToolSpec for ProjectMapTool {
 
     async fn execute(&self, input: Value, context: &ToolContext) -> Result<ToolResult, ToolError> {
         let max_depth = optional_u64(&input, "max_depth", 3)? as usize;
-        let map = generate_project_map(&context.workspace, max_depth, context.follow_symlinks)?;
+        let protected_transcripts = context.protected_subagent_transcripts();
+        let host_path_policy = context.host_path_policy.clone();
+        let filter: DiscoveryFilter = Arc::new(move |path: &Path| {
+            can_discover_path(
+                path,
+                host_path_policy.as_ref(),
+                protected_transcripts.as_deref(),
+            )
+        });
+        let map = generate_project_map(
+            &context.workspace,
+            max_depth,
+            context.follow_symlinks,
+            filter,
+        )?;
         ToolResult::json(&map).map_err(|e| ToolError::execution_failed(e.to_string()))
     }
 }
 
 fn generate_project_map(
-    root: &std::path::Path,
+    root: &Path,
     max_depth: usize,
     follow_symlinks: bool,
+    filter: DiscoveryFilter,
 ) -> Result<ProjectMap, ToolError> {
-    let tree = project_tree(root, max_depth, follow_symlinks);
-    let summary = summarize_project(root);
+    let tree = project_tree_filtered(root, max_depth, follow_symlinks, {
+        let filter = Arc::clone(&filter);
+        move |path: &Path| filter(path)
+    });
+    let summary = summarize_project_filtered(root, {
+        let filter = Arc::clone(&filter);
+        move |path: &Path| filter(path)
+    });
 
     // For key_files, we can just do a quick scan since summarize_project doesn't return them directly anymore
     let mut key_files = Vec::new();
@@ -70,7 +96,8 @@ fn generate_project_map(
     builder
         .hidden(false)
         .follow_links(follow_symlinks)
-        .max_depth(Some(2));
+        .max_depth(Some(2))
+        .filter_entry(move |entry| filter(entry.path()));
     let walker = builder.build();
 
     for entry in walker.flatten() {
