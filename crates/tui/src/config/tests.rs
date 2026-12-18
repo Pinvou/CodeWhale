@@ -161,7 +161,8 @@ fn api_provider_kind_lookups_round_trip_every_registry_kind() {
 // read-guard's fail-closed comparison would turn one bad entry into a
 // matching denial for every ordinary read. The rejection is Windows-native
 // (the malformed verbatim spelling is non-absolute only on non-Windows
-// hosts, where it normalizes into a literal relative path), so the negative
+// hosts, where it normalizes into an ordinary native — cwd-joined absolute —
+// spelling), so the negative
 // arm is Windows-gated; the wiring itself is pinned platform-neutral by the
 // source assertion, and the positive control pins that a representable list —
 // drive, POSIX, `~`, relative spellings — validates everywhere.

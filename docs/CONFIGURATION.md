@@ -1961,7 +1961,9 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     `/root`, `/var/root`, `/var/log/auth`, `/var/log/auth.log`, …) are included
     too; open-ended wildcard families such as `/etc/shadow.*`,
     `/etc/sudoers.*`, `/var/log/auth.log*` and `/etc/security/opasswd*` remain
-    embedder-side. When the active home is `/root` (Linux) or `/var/root` /
+    embedder-side. `/proc` and `/sys` are deliberately excluded from these
+    machine-wide defaults: reads like `/proc/self/environ` stay permitted by
+    the read deny-list. When the active home is `/root` (Linux) or `/var/root` /
     `/private/var/root` (macOS), that home is not installed as a machine-wide
     rule so its workspace stays readable (its credential stores are still
     covered by the home entries). Windows has no machine-wide defaults and
@@ -1986,7 +1988,9 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     files, is exempted by *name* rather than by path: any exempt entry whose
     file name is exactly `.env` — bare `.env`, `~/.env`,
     `some/project/.env` — disables the entire `.env` filename rule, i.e.
-    every `.env` and `.env.<name>` on disk rather than one project's. An
+    every `.env` and `.env.<name>` on disk rather than one project's (the
+    name comparison is case-insensitive on macOS/Windows, so an entry spelled
+    `.ENV` disarms the rule there too). An
     exemption for a macOS alias-prefix ancestor (`/System`,
     `/System/Volumes`, `/System/Volumes/Data`) uses strict path containment
     and does not subtract defaults outside that literal prefix (for example
@@ -1998,7 +2002,7 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
   an inherited exempt list inert and loads it). A path spelling the
   containment comparison cannot represent — on Windows, a device namespace
   such as `\\.\PhysicalDrive0` or `\\?\GLOBALROOT\...` (on Unix those
-  spellings normalize to ordinary relative names) — is rejected with the
+  spellings normalize into ordinary native paths) — is rejected with the
   setting and raw/installed value named, rather than silently refusing
   ordinary reads at runtime. Empty list entries are ignored (they do not
   install a deny rule or disarm a default). Relative entries resolve against
