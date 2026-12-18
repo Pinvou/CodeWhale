@@ -201,6 +201,96 @@ pub(crate) fn canonical_action_alias<'a>(tool_name: &'a str, input: &Value) -> &
         .unwrap_or(tool_name)
 }
 
+/// Canonical model-facing native tool names with stable capitalization.
+///
+/// Used only to normalize case variants of known tools and to compare alias
+/// targets; arbitrary/MCP/plugin names keep their exact registered identity.
+const CANONICAL_NATIVE_TOOL_NAMES: &[&str] = &[
+    "read",
+    "write",
+    "edit",
+    "list_dir",
+    "file_search",
+    "grep_files",
+    "apply_patch",
+    "bash",
+    "todo_write",
+    "Git",
+    "Run",
+    "Web",
+    "rlm",
+    "tasks",
+    "automation",
+    "github",
+];
+
+/// Resolve one legacy `File` action to the standalone canonical tool that
+/// implements it. A missing or unknown action returns `None` so the legacy
+/// handler can refuse the call itself instead of guessing an action.
+#[must_use]
+pub(crate) fn file_action_canonical_tool(action: &str) -> Option<&'static str> {
+    let alias = CANONICAL_ACTION_ALIASES
+        .iter()
+        .find_map(|(family, candidate, alias)| {
+            (*family == "File" && *candidate == action).then_some(*alias)
+        })?;
+    match alias {
+        "read_file" => Some("read"),
+        "write_file" => Some("write"),
+        "edit_file" => Some("edit"),
+        "list_dir" => Some("list_dir"),
+        "file_search" => Some("file_search"),
+        "grep_files" => Some("grep_files"),
+        "apply_patch" => Some("apply_patch"),
+        _ => None,
+    }
+}
+
+/// Model-facing canonical native tool for a hidden compatibility alias or a
+/// case variant of a known native tool.
+///
+/// Returns `None` when `name` is already the exact canonical spelling (so the
+/// caller keeps its exact identity) or is an unrelated tool. `File` is an
+/// action family and maps only when `input` carries an explicit known
+/// `action`; callers that need the policy definition for an actionless `File`
+/// fall back to the family's default separately. Hidden compatibility aliases
+/// map to the canonical tool that implements them, including the `todo_write`
+/// replay aliases.
+#[must_use]
+pub(crate) fn canonical_compat_tool_target(
+    name: &str,
+    input: Option<&Value>,
+) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("file") {
+        let action = input?.get("action")?.as_str()?;
+        return file_action_canonical_tool(action);
+    }
+    if name.eq_ignore_ascii_case("read_file") {
+        return Some("read");
+    }
+    if name.eq_ignore_ascii_case("write_file") {
+        return Some("write");
+    }
+    if name.eq_ignore_ascii_case("edit_file") {
+        return Some("edit");
+    }
+    if name.eq_ignore_ascii_case("bash") {
+        return (name != "bash").then_some("bash");
+    }
+    if name.eq_ignore_ascii_case("work_update")
+        || name.eq_ignore_ascii_case("todowrite")
+        || name.eq_ignore_ascii_case("todo")
+        || name.eq_ignore_ascii_case("checklist_write")
+        || name.eq_ignore_ascii_case("checklist_update")
+    {
+        return Some("todo_write");
+    }
+    CANONICAL_NATIVE_TOOL_NAMES
+        .iter()
+        .copied()
+        .find(|canonical| *canonical != name && canonical.eq_ignore_ascii_case(name))
+}
+
 /// Names the v0.9.3 consolidation retired from the advertised catalog.
 /// Fully removed spellings cannot dispatch at all — `ToolRegistry::resolve`
 /// has no fuzzy step — and the rest survive only as `model_visible=false`
@@ -415,5 +505,54 @@ mod tests {
         }
         assert!(!is_action_family("read_file"));
         assert!(!is_action_family("future_tool"));
+    }
+
+    #[test]
+    fn compat_targets_are_action_aware_and_keep_exact_canonical_identity() {
+        for (action, target) in [
+            ("read", "read"),
+            ("list", "list_dir"),
+            ("search_name", "file_search"),
+            ("search_content", "grep_files"),
+            ("write", "write"),
+            ("edit", "edit"),
+            ("patch", "apply_patch"),
+        ] {
+            assert_eq!(file_action_canonical_tool(action), Some(target));
+            assert_eq!(
+                canonical_compat_tool_target("File", Some(&json!({"action": action}))),
+                Some(target)
+            );
+        }
+        assert_eq!(file_action_canonical_tool("delete"), None);
+        assert_eq!(
+            canonical_compat_tool_target("File", Some(&json!({}))),
+            None,
+            "an actionless File must not be guessed onto read"
+        );
+        assert_eq!(canonical_compat_tool_target("Bash", None), Some("bash"));
+        assert_eq!(canonical_compat_tool_target("BASH", None), Some("bash"));
+        assert_eq!(canonical_compat_tool_target("bash", None), None);
+        assert_eq!(
+            canonical_compat_tool_target("read_file", None),
+            Some("read")
+        );
+        assert_eq!(
+            canonical_compat_tool_target("READ_FILE", None),
+            Some("read")
+        );
+        assert_eq!(
+            canonical_compat_tool_target("TodoWrite", None),
+            Some("todo_write")
+        );
+        assert_eq!(
+            canonical_compat_tool_target("work_update", None),
+            Some("todo_write")
+        );
+        assert_eq!(canonical_compat_tool_target("READ", None), Some("read"));
+        assert_eq!(canonical_compat_tool_target("read", None), None);
+        assert_eq!(canonical_compat_tool_target("GIT", None), Some("Git"));
+        assert_eq!(canonical_compat_tool_target("git_status", None), None);
+        assert_eq!(canonical_compat_tool_target("future_tool", None), None);
     }
 }
