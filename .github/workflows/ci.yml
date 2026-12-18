@@ -623,6 +623,13 @@ jobs:
         run: cargo test --workspace --all-features --locked --doc
         env:
           RUST_MIN_STACK: '16777216'
+      - name: Test vendored unicode-width patch
+        # Path-patched dependency outside the workspace members; nextest never
+        # runs its unit or restored upstream integration tests otherwise.
+        if: needs.changes.outputs.heavy == 'true' && (matrix.os != 'ubuntu-latest' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
+        run: cargo test -p unicode-width --locked
+        env:
+          RUST_MIN_STACK: '16777216'
       # The Ubuntu lint lane validates non-RSS backlog fields. Run the same
       # source-bound measurement on macOS so loss or growth of RSS evidence
       # fails closed instead of becoming an unsupported-field skip.

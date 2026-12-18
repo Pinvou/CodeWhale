@@ -68,7 +68,7 @@ command -v codewhale codew
 
 ¹ npm 包会以明确错误退出，并引导你到这里。
 ² 前提是你的工具链能编译较新的 Rust workspace，并为 `rquickjs-sys` bindgen 提供 `libclang`（FreeBSD 与 OpenBSD 均启用 `crates/workflow-js/Cargo.toml` 中的 bindgen 开关；两者均无 CI 探针或预编译资源）。见下文[从源码构建](#7-从源码构建)。
-³ 前提是你的工具链能编译较新的 Rust workspace；锁定的 `rquickjs-sys` 0.15 已提供 RISC-V 绑定。
+³ 前提是你的工具链能编译较新的 Rust workspace；锁定的 `rquickjs-sys` 0.15 已提供 RISC-V 绑定。见下文[从源码构建](#7-从源码构建)。
 ⁴ v0.9.12 源码候选版的 npm 包装器能识别 Android arm64，并解析匹配的 `codewhale` 和 `codew` Android 资源。npm 安装仅对 GitHub Release 已发布的、匹配的包版本有效。在 #4236 和 #4242 跟踪的真机编译、启动、审批、文件工具与更新检查完成之前，Android/Termux 路径仍为预览。
 
 Android / Termux 与 Linux arm64 不是同一个目标。不要在 Termux 里安装 Linux 的 `codewhale-linux-arm64` 压缩包；当某个发布版或候选版发布了 Termux 专用的 Android 压缩包时请使用它，或在 Termux 内从源码构建。

@@ -2506,6 +2506,26 @@ async fn a_string_thrown_from_a_queued_job_is_reported_verbatim() {
 }
 
 #[tokio::test]
+async fn lone_surrogate_error_messages_are_decoded_lossily() {
+    for script in [
+        r#"queueMicrotask(() => { throw new Error('a\uD800b'); }); await null;"#,
+        r#"queueMicrotask(() => { throw { message: 'a\uD800b' }; }); await null;"#,
+    ] {
+        let driver = Arc::new(FakeDriver::new());
+        let result = run(&driver, script, json!(null)).await;
+        let message = script_message(result);
+        assert!(
+            message.contains('a') && message.contains('\u{fffd}') && message.contains('b'),
+            "lone surrogate message must be decoded lossily: {message}"
+        );
+        assert!(
+            !message.contains("a queued job threw an exception"),
+            "recoverable message must not fall back: {message}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancellation_wins_over_a_pending_queued_job() {
     let driver = Arc::new(FakeDriver::new());
     // Both the run's closure and its queued job park on driver calls that
@@ -2549,6 +2569,42 @@ async fn cancellation_wins_over_a_pending_queued_job() {
         matches!(result, Err(WorkflowJsError::Cancelled)),
         "a cancelled run must stay Cancelled even though its pending queued job \
          fails on the way out: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_during_queued_job_exception_extraction_stays_cancelled() {
+    let driver = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                queueMicrotask(() => {
+                    throw { get message() { while (true) {} } };
+                });
+                await null;
+                return 'unreachable';
+                "#,
+                json!(null),
+                run_driver as Arc<dyn codewhale_workflow_js::WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the busy diagnostic getter should be interrupted")
+        .expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "cancellation arriving while extracting a queued-job exception must stay Cancelled: {result:?}"
     );
 }
 

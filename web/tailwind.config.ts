@@ -1,7 +1,7 @@
 import type { Config } from "tailwindcss";
 
 export default {
-  content: ["./app/**/*.{ts,tsx}", "./components/**/*.{ts,tsx}"],
+  // Tailwind v4 auto-detects source files; this config only extends the theme.
   theme: {
     extend: {
       colors: {

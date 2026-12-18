@@ -7237,6 +7237,80 @@ async fn refresh_request_carries_the_granted_scope_across_scope_less_responses()
 }
 
 #[tokio::test]
+async fn login_persists_requested_scopes_when_the_token_response_omits_scope() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+
+    let mock = OAuthMcpMock::spawn().await;
+    let url = mock.url();
+    let config = mock_oauth_server_config(mock.addr);
+
+    let login = oauth::begin_oauth_login_for_server_tool(
+        "wikiserver",
+        &config,
+        Some(vec!["read".to_string(), "write".to_string()]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let auth_url = reqwest::Url::parse(login.authorization_url()).unwrap();
+    let state = auth_url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.into_owned())
+        .expect("authorization URL carries state");
+    let redirect_uri = auth_url
+        .query_pairs()
+        .find(|(key, _)| key == "redirect_uri")
+        .map(|(_, value)| value.into_owned())
+        .expect("authorization URL carries redirect_uri");
+    let flow = tokio::spawn(login.finish());
+    test_http_client()
+        .get(format!("{redirect_uri}?code=cw-test-code&state={state}"))
+        .send()
+        .await
+        .unwrap();
+    flow.await.unwrap().expect("approved flow completes");
+
+    let mut stored = oauth::load_oauth_tokens("wikiserver", &url)
+        .unwrap()
+        .expect("successful flow persists tokens");
+    // The mock token response has no `scope` field.
+    assert_eq!(
+        stored.granted_scopes.as_deref(),
+        Some(&["read".to_string(), "write".to_string()][..]),
+        "login must retain requested scopes when the token response omits scope"
+    );
+    stored.expires_at = Some(1);
+    oauth::save_oauth_tokens(&stored).unwrap();
+
+    let mut mcp_config = McpConfig::default();
+    mcp_config.servers.insert(
+        "wikiserver".to_string(),
+        mock_oauth_server_config(mock.addr),
+    );
+    let mut pool = McpPool::new(mcp_config);
+    let errors = pool.connect_all().await;
+    assert!(
+        errors.is_empty(),
+        "scope-less login tokens should refresh: {errors:?}"
+    );
+    let bodies = mock.token_request_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "login exchange plus one refresh");
+    let refresh_body = &bodies[1];
+    assert!(
+        refresh_body.contains("scope=read+write") || refresh_body.contains("scope=read%20write"),
+        "refresh after a scope-less login must carry the requested grant: {refresh_body}"
+    );
+    drop(bodies);
+    mock.task.abort();
+}
+
+#[tokio::test]
 async fn stored_tokens_still_load_when_the_authorization_server_omits_issuer() {
     let _env = crate::test_support::lock_test_env();
     let dir = tempfile::tempdir().unwrap();

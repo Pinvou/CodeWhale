@@ -23,10 +23,9 @@ $ar = [System.IO.Path]::Combine($sdk, "llvm", "bin", "llvm-ar.exe")
 $libclang = [System.IO.Path]::Combine($sdk, "llvm", "bin", "libclang.dll")
 $sysroot = [System.IO.Path]::Combine($sdk, "sysroot")
 $cmakeSdkToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")
-$cmakeToolchain = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-cmake-toolchain.cmake")
 $linker = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-clang.cmd")
 
-$requiredFiles = @($clang, $clangxx, $ar, $libclang, $cmakeSdkToolchain, $cmakeToolchain)
+$requiredFiles = @($clang, $clangxx, $ar, $libclang, $cmakeSdkToolchain)
 foreach ($path in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction SilentlyContinue)) {
         Stop-OhosEnv "required OpenHarmony SDK file is missing: $path"
@@ -52,7 +51,7 @@ $env:CXX_aarch64_unknown_linux_ohos = $clangxx
 $env:CC_SHELL_ESCAPED_FLAGS = "1"
 Set-Item -Path "Env:CFLAGS_$target" -Value $commonFlags
 Set-Item -Path "Env:CXXFLAGS_$target" -Value $commonFlags
-Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$target" -Value $cmakeToolchain
+Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$target" -Value $cmakeSdkToolchain
 $env:LIBCLANG_PATH = [System.IO.Path]::GetDirectoryName($libclang)
 Set-Item -Path "Env:BINDGEN_EXTRA_CLANG_ARGS_$target" -Value $commonFlags
 

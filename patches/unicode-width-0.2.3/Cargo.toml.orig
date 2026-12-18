@@ -33,6 +33,8 @@ include = [
     "CARGO.toml",
     "src/**/*.rs",
     "benches/**/*.rs",
+    "tests/**/*.rs",
+    "tests/emoji-test.txt",
 ]
 
 [dependencies]

@@ -189,6 +189,15 @@ mod width_info;
 #[cfg(test)]
 mod test;
 
+/// Circled-number ranges whose East Asian Width is Ambiguous but which render
+/// two columns wide in the terminals this patch targets (#4479).
+pub(crate) fn is_circled_display_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{3248}'..='\u{324F}'
+    )
+}
+
 mod private {
     pub trait Sealed {}
     #[cfg(not(feature = "cjk"))]
@@ -230,9 +239,10 @@ impl UnicodeWidthChar for char {
         // report 2 here so Ratatui (which calls width() internally) places
         // them in two cells, matching the terminal. Other ambiguous-width
         // characters keep the non-CJK 1-column behavior. (#4479)
-        match self {
-            '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{3248}'..='\u{324F}' => Some(2),
-            _ => lookup::single_char_width(self),
+        if is_circled_display_override(self) {
+            Some(2)
+        } else {
+            lookup::single_char_width(self)
         }
     }
 

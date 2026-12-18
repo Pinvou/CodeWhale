@@ -46,7 +46,8 @@ sha2.workspace = true
 # update install path) uses it in production code.
 tempfile.workspace = true
 tracing.workspace = true
-webbrowser = "1.0"
+# RUSTSEC-2026-0257 patched floor (>=1.2.2).
+webbrowser = "1.2.2"
 zeroize = "1.9"
 
 [build-dependencies]

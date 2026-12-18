@@ -27,6 +27,8 @@ include = [
     "CARGO.toml",
     "src/**/*.rs",
     "benches/**/*.rs",
+    "tests/**/*.rs",
+    "tests/emoji-test.txt",
 ]
 autolib = false
 autobins = false
@@ -65,6 +67,10 @@ rustc-dep-of-std = [
 [lib]
 name = "unicode_width"
 path = "src/lib.rs"
+
+[[test]]
+name = "tests"
+path = "tests/tests.rs"
 
 [[bench]]
 name = "benches"

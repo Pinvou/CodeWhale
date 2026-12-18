@@ -47,7 +47,9 @@ codewhale-workflow = { path = "../workflow", version = "0.9.12" }
 codewhale-workflow-js = { path = "../workflow-js", version = "0.9.12" }
 async-stream = "0.3.6"
 async-trait.workspace = true
-base64 = "0.23"
+# 0.23's default enables the optional `simd-unsafe` module; match 0.22's
+# scalar build by opting into only `std`.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 axum.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
@@ -97,7 +99,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tower-http.workspace = true
 wait-timeout = "0.2"
-webbrowser = "1.0"
+# RUSTSEC-2026-0257 patched floor (>=1.2.2).
+webbrowser = "1.2.2"
 shlex = "2"
 globset = "0.4"
 ignore = "0.4"
@@ -106,7 +109,8 @@ htmd = "0.7"
 # lru >= 0.18.2 fixes RUSTSEC-2026-0253 (panic-unsafe `pop()`).
 lru = "0.18.2"
 parking_lot = "0.12"
-tar = "0.4"
+# RUSTSEC-2026-0067/0068 patched floor (>=0.4.45).
+tar = "0.4.45"
 flate2 = "1.1"
 # Vendored static liblzma keeps the full-fidelity session archive export
 # (`session_export`) hermetic on every release target; no system xz headers.

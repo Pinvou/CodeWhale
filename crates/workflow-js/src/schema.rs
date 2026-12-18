@@ -208,16 +208,33 @@ mod tests {
         }))
         .expect("schema compiles");
 
-        let err =
-            decode_reply(r#"{"email":"not-an-email","host":"-bad-.com"}"#, &validator).unwrap_err();
-        assert_eq!(err.kind(), "schema_validation");
-        assert!(
-            decode_reply(
-                r#"{"email":"user@example.com","host":"example.com"}"#,
-                &validator
-            )
-            .is_ok()
-        );
+        for (payload, format) in [
+            (
+                r#"{"email":"not-an-email","host":"example.com"}"#,
+                "idn-email",
+            ),
+            (
+                r#"{"email":"user@example.com","host":"-bad-.com"}"#,
+                "idn-hostname",
+            ),
+        ] {
+            let err = decode_reply(payload, &validator).unwrap_err();
+            assert_eq!(err.kind(), "schema_validation");
+            assert!(
+                err.message().contains(format),
+                "error should identify {format}: {}",
+                err.message()
+            );
+        }
+        for payload in [
+            r#"{"email":"user@example.com","host":"example.com"}"#,
+            r#"{"email":"α@παρα.gr","host":"実例.テスト"}"#,
+        ] {
+            assert!(
+                decode_reply(payload, &validator).is_ok(),
+                "valid IDN/ASCII payload must pass: {payload}"
+            );
+        }
     }
 
     #[test]

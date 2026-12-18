@@ -30,7 +30,7 @@ on FreeBSD, so CMake is not required.
 
 - No CI workflow currently runs the `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked` probe; validate changes on a FreeBSD 14+ host or VM.
 - `aarch64-unknown-freebsd` cross-check is tracked for future hardware.
-- The release matrix in `.github/workflows/release-artifacts.yml` remains 7×1 (Linux musl x64, Linux gnu arm64, Android arm64, macOS x64/arm64, Windows x64/arm64). FreeBSD is a source-build target — no prebuilt asset, no matrix bloat, but the row in `docs/INSTALL.md` is authoritative.
+- The release matrix in `.github/workflows/release-artifacts.yml` remains 7×1 (Linux musl x64, Linux musl arm64, Android arm64, macOS x64/arm64, Windows x64/arm64). FreeBSD is a source-build target — no prebuilt asset, no matrix bloat, but the row in `docs/INSTALL.md` is authoritative.
 
 ## Future: native pkg / port
 

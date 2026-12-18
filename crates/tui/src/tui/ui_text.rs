@@ -535,6 +535,14 @@ mod tests {
         assert_eq!(UnicodeWidthChar::width('\u{2460}'), Some(2));
         assert_eq!(UnicodeWidthChar::width('\u{24ea}'), Some(2));
         assert_eq!(UnicodeWidthStr::width("\u{2460}\u{2461}\u{2462}"), 6);
+        // The lookup-layer override must not double-count emoji presentation
+        // or ZWJ sequences whose base is an overridden circled character.
+        assert_eq!(UnicodeWidthStr::width("\u{24C2}\u{FE0F}"), 2);
+        assert_eq!(UnicodeWidthStr::width("🏴\u{200D}\u{24C2}\u{FE0F}"), 2);
+        assert_eq!(
+            unicode_width::char_iter_width("\u{24C2}\u{FE0F}".chars()),
+            2
+        );
     }
 
     #[test]

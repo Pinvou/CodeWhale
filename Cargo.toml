@@ -64,7 +64,10 @@ encoding_rs = "0.8"
 # Sole production user is crates/workflow-js (schemaui is gone; the tui
 # exercises it under dev-dependencies); keep the jsonschema/referencing/
 # jsonschema-regex stack aligned (syntect still carries its own fancy-regex
-# 0.16 line, documented in deny.toml).
+# 0.16 line, documented in deny.toml). jsonschema 0.61 unconditionally enables
+# serde_json/float_roundtrip, so Cargo feature unification applies exact
+# float round-tripping workspace-wide (about 2x float parse cost, fixing
+# 1-ULP roundtrip errors); this is unavoidable with jsonschema 0.61.
 jsonschema = { version = "0.61", default-features = false, features = ["idna"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
 # NOT "parallel": the Workflow VM stays single-threaded and bridges to the
@@ -84,10 +87,12 @@ toml = "1.2"
 toml_edit = "0.25"
 sha2 = "0.11"
 tower-http = { version = "0.6", features = ["cors"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# Advisory-patched floors: RUSTSEC-2023-0078 (>=0.1.40) and RUSTSEC-2025-0055 (>=0.3.20).
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 uuid = { version = "1.29", features = ["v4"] }
-mimalloc = { version = "0.1", default-features = false }
+# RUSTSEC-2022-0094 patched floor (>=0.1.39).
+mimalloc = { version = "0.1.39", default-features = false }
 
 # The everyday `--release` gate (AGENTS.md pre-push build): optimized but
 # fast to produce. Shipping artifacts use `--profile dist` below — fat LTO on
@@ -130,10 +135,11 @@ codegen-units = 1
 # The vendored directory carries pristine 0.2.3 plus the #4479 override at
 # the char-width entry point and the lookup layer used by `str::width` /
 # `char_iter_width` (so emoji presentation/ZWJ sequences are not
-# double-counted); its manifest additionally drops pristine's `[[test]]`
-# target — the upstream suite asserts the unpatched widths of the overridden
-# ranges (and one case needs `tests/emoji-test.txt`, which the 0.2.3 tarball
-# does not ship), so it fails by design under the override.
+# double-counted). Its upstream integration suite is restored with only the
+# two intentional override expectations in `ambiguous_line_break` adjusted;
+# `tests/emoji-test.txt` comes from the retained 0.2.2 test data. CI runs
+# `cargo test -p unicode-width` alongside the workspace tests because this is
+# a path-patched dependency outside the workspace members.
 unicode-width = { path = "patches/unicode-width-0.2.3" }
 # `patches/unicode-width-0.2.2/` is retained unchanged as a compatibility path
 # for the parent Pinvou workspaces, which still declare that path and version

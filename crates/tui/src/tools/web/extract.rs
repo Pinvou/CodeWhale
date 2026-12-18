@@ -986,16 +986,60 @@ mod tests {
                 r#"<a href="{href}" title="line&#10;break">Go</a>"#,
                 r#"<a href="{href}" title="line&#10;break">Go</a>"#,
             ),
+            (
+                r#"<a href="{href}" title='a"b\c'>Go</a>"#,
+                r#"<a href="{href}" title='a"b\c'>Go</a>"#,
+            ),
+            (
+                r#"<a href="{href}">a<br>b</a>"#,
+                r#"<a href="{href}">a<br>b</a>"#,
+            ),
+            (
+                r#"<pre><code><a href="{href}">a
+b</a></code></pre>"#,
+                r#"<pre><code><a href="{href}">a
+b</a></code></pre>"#,
+            ),
         ];
         for (relative, absolute) in cases {
-            let relative_html = relative.replace("{href}", "/x");
-            let absolute_html = absolute.replace("{href}", "https://example.com/x");
+            let relative_html = relative.replace("{href}", "/x?q=1(2)\\3");
+            let absolute_html = absolute.replace("{href}", "https://example.com/x?q=1(2)\\3");
             let relative_md =
                 html_to_markdown_with_base_url(&relative_html, &base).expect("relative markdown");
             let absolute_md =
                 html_to_markdown_with_base_url(&absolute_html, &base).expect("absolute markdown");
             assert_eq!(relative_md, absolute_md, "html: {relative_html}");
         }
+    }
+
+    #[test]
+    fn non_http_and_missing_hrefs_match_the_built_in_handler() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let builtin = htmd::HtmlToMarkdown::new();
+        for html in [
+            r##"<a href="#frag">Go</a>"##,
+            r#"<a href="mailto:maintainer@example.com">Mail</a>"#,
+            r#"<a>Bare</a>"#,
+            r#"<a href="">Empty</a>"#,
+        ] {
+            let custom = html_to_markdown_with_base_url(html, &base).expect("custom markdown");
+            let expected = builtin.convert(html).expect("built-in markdown");
+            assert_eq!(custom, expected, "html: {html}");
+        }
+    }
+
+    #[test]
+    fn helper_escaping_covers_bracket_control_and_line_endings() {
+        assert_eq!(escape_link_destination(""), "<>");
+        assert_eq!(escape_link_destination("<a>"), r#"<\<a\>>"#);
+        assert_eq!(escape_link_destination("a b"), "<a b>");
+        assert_eq!(escape_link_destination("a\tb"), "<a\tb>");
+        assert_eq!(escape_link_destination("a\r\nb"), "a&#13;&#10;b");
+        assert_eq!(escape_link_destination(r#"a(b)\c&d"#), r#"a\(b\)\\c\&d"#);
+        assert_eq!(escape_link_title(r#"a"b\c&d"#,), r#"a\"b\\c\&d"#);
+        assert_eq!(escape_link_title("a\r\nb"), "a&#13;&#10;b");
+        assert_eq!(encode_line_endings("plain"), "plain");
+        assert_eq!(encode_line_endings("a\r\nb"), "a&#13;&#10;b");
     }
 
     #[tokio::test]

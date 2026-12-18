@@ -365,10 +365,17 @@ async fn run_in_vm(
                 let message = context
                     .async_with(async |ctx| job_exception_message(&ctx, job_err))
                     .await
-                    .unwrap_or_else(|_| JOB_ERROR_FALLBACK.to_string());
-                Err(WorkflowJsError::Script(format!(
-                    "unhandled exception in a queued job: {message}"
-                )))
+                    .unwrap_or_else(|_| "a queued job threw an exception".to_string());
+                // Extracting name/message/stack runs user getters while the
+                // context is alive; cancellation may arrive during one of them
+                // and abort it, so re-check before classifying the failure.
+                if cancel.is_cancelled() {
+                    Err(WorkflowJsError::Cancelled)
+                } else {
+                    Err(WorkflowJsError::Script(format!(
+                        "unhandled exception in a queued job: {message}"
+                    )))
+                }
             }
         }
     };
@@ -529,34 +536,49 @@ fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError 
     }
 }
 
-/// rquickjs 0.15's `JobError` Display is this exact constant string; the
-/// retained exception is the real payload and [`job_exception_message`]
-/// recovers it. Used verbatim only when the exception is unavailable.
-const JOB_ERROR_FALLBACK: &str = "a queued job threw an exception";
+/// Convert a JS value through `ToString` semantics and decode WTF-8 lossily,
+/// so lone surrogates become U+FFFD instead of discarding the whole message.
+fn value_to_lossy_string<'js>(value: Value<'js>) -> Option<String> {
+    if value.is_null() || value.is_undefined() {
+        return None;
+    }
+    let coerced = value
+        .get::<rquickjs::Coerced<rquickjs::String<'js>>>()
+        .ok()?;
+    coerced.0.to_string_lossy().ok()
+}
+
+/// Read a property through JS `ToString` semantics, preserving lone
+/// surrogates via lossy UTF-8 decoding.
+fn object_property_lossy_string<'js>(object: &rquickjs::Object<'js>, key: &str) -> Option<String> {
+    let value = object.get::<_, Option<Value<'js>>>(key).ok().flatten()?;
+    value_to_lossy_string(value)
+}
 
 /// Recover the thrown exception behind a failed pending job while the
 /// context is still alive. Error objects render as `Name: message` (or the
 /// name alone for a message-less error) plus their stack; strings verbatim;
 /// other objects via a string `message` property; primitives through JS string
 /// coercion. Only an unavailable value or an unrecoverable object falls back
-/// to the neutral text.
+/// to `job_err`'s own Display text.
+///
+/// Boundary: reading `name`/`message`/`stack` invokes user getters with the
+/// run's host globals still installed, so a throwing getter can still emit a
+/// synchronous host event; no async job is pumped after the failed `JobError`.
 fn job_exception_message(ctx: &Ctx<'_>, job_err: JobError) -> String {
+    let fallback = job_err.to_string();
     let Ok(value) = job_err.into_value(ctx) else {
-        return JOB_ERROR_FALLBACK.to_string();
+        return fallback;
     };
     if value.is_object() {
         let Some(object) = value.into_object() else {
-            return JOB_ERROR_FALLBACK.to_string();
+            return fallback;
         };
         if let Some(exception) = Exception::from_object(object.clone()) {
-            let name = exception
-                .as_object()
-                .get::<_, Option<rquickjs::Coerced<String>>>("name")
-                .ok()
-                .flatten()
-                .map(|name| name.0)
+            let name = object_property_lossy_string(exception.as_object(), "name")
                 .filter(|name| !name.is_empty());
-            let message = exception.message().unwrap_or_default();
+            let message =
+                object_property_lossy_string(exception.as_object(), "message").unwrap_or_default();
             let message = message.trim();
             let headline = match (name.as_deref(), message.is_empty()) {
                 (Some(name), true) => name.to_string(),
@@ -564,28 +586,28 @@ fn job_exception_message(ctx: &Ctx<'_>, job_err: JobError) -> String {
                 (_, false) => message.to_string(),
                 (None, true) => "Error".to_string(),
             };
-            return match exception.stack() {
+            let stack = object_property_lossy_string(exception.as_object(), "stack");
+            return match stack {
                 Some(stack) if !stack.is_empty() => format!("{headline}\n{stack}"),
                 _ => headline,
             };
         }
-        if let Ok(Some(message)) = object.get::<_, Option<rquickjs::Coerced<String>>>("message") {
-            let message = message.0;
-            if !message.is_empty() {
-                return message;
-            }
+        if let Some(message) = object_property_lossy_string(&object, "message")
+            && !message.is_empty()
+        {
+            return message;
         }
-        return JOB_ERROR_FALLBACK.to_string();
+        return fallback;
     }
     if let Some(text) = value.clone().into_string()
         && let Ok(text) = text.to_string_lossy()
     {
         return text;
     }
-    if let Ok(text) = value.get::<rquickjs::Coerced<String>>() {
-        return text.0;
+    if let Some(text) = value_to_lossy_string(value) {
+        return text;
     }
-    JOB_ERROR_FALLBACK.to_string()
+    fallback
 }
 
 fn js_value_to_json<'js>(

@@ -197,7 +197,8 @@ given binary came from is recoverable after the fact.
 
 Every other target keeps a single canonical source: CNB publishes Linux x64 and
 nothing else, so macOS, Windows, Android, and Linux arm64 do not race CNB;
-Linux riscv64 remains explicitly unsupported. All supported self-update paths
+Linux riscv64 has no prebuilt/self-update asset (source builds are supported).
+All supported self-update paths
 are nevertheless checksum-required: the chosen source must publish a valid
 `codewhale-artifacts-sha256.txt` entry for the exact platform binary, or
 `codewhale update` stops before downloading that binary. There is no

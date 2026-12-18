@@ -137,7 +137,19 @@ describe("web workflow deploy trigger contract", () => {
     expect(workflow).toContain("  push:\n    branches: [master, main, pinvou3-clean]");
     expect(workflow).toContain("  pull_request:\n    branches: [master, main, pinvou3-clean]");
     expect(workflow).toContain("  workflow_dispatch:");
-    expect(jobBlock(workflow, "lint")).not.toContain("if:");
+    const lint = jobBlock(workflow, "lint");
+    expect(lint.split("\n").slice(0, 5).join("\n")).not.toContain("  if:");
+  });
+
+  it("keeps the upstream release freshness gate off the fork branch", () => {
+    const lint = jobBlock(workflow, "lint");
+    // pinvou3-clean tracks the fork's 0.9.x source candidate while the
+    // freshness gate compares against upstream's latest release; running it
+    // there fails before tests/build and conflicts with the published <=
+    // source-candidate contract. The rest of the lint job still runs.
+    expect(lint).toContain(
+      "if: github.base_ref != 'pinvou3-clean' && github.ref != 'refs/heads/pinvou3-clean'",
+    );
   });
 
   it("gates deploy on a manual dispatch of main only", () => {

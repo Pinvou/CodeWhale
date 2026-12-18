@@ -159,37 +159,7 @@ jobs:
       - name: Ensure clang-cl for Windows ARM64 assembly
         if: matrix.target == 'aarch64-pc-windows-msvc'
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $clangCl = Get-Command clang-cl.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $clangCl) {
-            $roots = @(
-              "$env:ProgramFiles\Microsoft Visual Studio",
-              "${env:ProgramFiles(x86)}\Microsoft Visual Studio",
-              "$env:ProgramFiles\LLVM"
-            )
-            $found = $null
-            foreach ($root in $roots) {
-              if ($root -and (Test-Path -LiteralPath $root)) {
-                $candidate = Get-ChildItem -LiteralPath $root -Filter clang-cl.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($candidate) { $found = $candidate; break }
-              }
-            }
-            if (-not $found) {
-              throw "clang-cl.exe is required for aws-lc-sys Windows ARM64 assembly but was not found; install the LLVM/Clang component"
-            }
-            $clangClPath = $found.FullName
-          } else {
-            $clangClPath = $clangCl.Source
-          }
-          $binDir = Split-Path -Parent $clangClPath
-          if (($env:PATH -split ';') -notcontains $binDir) {
-            $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          }
-          & $clangClPath --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "clang-cl failed to run: $clangClPath"
-          }
+        run: ./.github/scripts/ensure-clang-cl.ps1
       - name: Build static Linux binaries (musl)
         if: endsWith(matrix.target, '-unknown-linux-musl')
         shell: bash

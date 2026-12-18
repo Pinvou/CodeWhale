@@ -44,12 +44,12 @@ contains `llvm/bin`, `sysroot`, and `build/cmake/ohos.toolchain.cmake`.
 
 The host also needs a `cmake` executable on `PATH`: `aws-lc-sys` does not
 support its cc builder for `target_env=ohos` and falls back to CMake. The setup
-scripts point `CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos` at
-`scripts/ohos/ohos-cmake-toolchain.cmake`, which includes the SDK's toolchain
-and identifies the system as Linux so CMake sets `UNIX`; without that, CMake
-leaves `UNIX` unset for `CMAKE_SYSTEM_NAME=OHOS` and skips aarch64 assembly
-sources that `aws-lc` expects on `__aarch64__`/`__linux__` targets. The CI job
-runs a final `cargo build` link with the real SDK/sysroot to keep this honest.
+scripts point `CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos` directly at the
+SDK's `build/cmake/ohos.toolchain.cmake`. The published OpenHarmony 6.0/6.1
+SDK toolchains set `UNIX` themselves even with `CMAKE_SYSTEM_NAME=OHOS`, so
+`aws-lc`'s UNIX-gated aarch64 assembly sources are compiled without redefining
+the CMake platform name. The CI job runs a final `cargo build` link with the
+real SDK/sysroot to keep this honest.
 
 On Windows PowerShell:
 

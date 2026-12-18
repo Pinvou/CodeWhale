@@ -160,22 +160,38 @@ pub struct StoredMcpOAuthTokens {
     pub granted_scopes: Option<Vec<String>>,
 }
 
+fn normalize_scope_list(scopes: impl IntoIterator<Item = String>) -> Option<Vec<String>> {
+    let mut normalized = Vec::new();
+    for scope in scopes {
+        let scope = scope.trim();
+        if scope.is_empty() {
+            continue;
+        }
+        let scope = scope.to_string();
+        if !normalized.contains(&scope) {
+            normalized.push(scope);
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 fn token_response_scopes(response: &OAuthTokenResponse) -> Option<Vec<String>> {
-    let scopes: Vec<String> = response
-        .scopes()
-        .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
-        .unwrap_or_default();
-    (!scopes.is_empty()).then_some(scopes)
+    normalize_scope_list(
+        response
+            .scopes()
+            .map(|scopes| {
+                scopes
+                    .iter()
+                    .map(|scope| scope.to_string())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default(),
+    )
 }
 
 fn refresh_scopes_for(tokens: &StoredMcpOAuthTokens) -> Vec<String> {
     token_response_scopes(&tokens.token_response.0)
-        .or_else(|| {
-            tokens
-                .granted_scopes
-                .clone()
-                .filter(|scopes| !scopes.is_empty())
-        })
+        .or_else(|| tokens.granted_scopes.clone().and_then(normalize_scope_list))
         .unwrap_or_default()
 }
 
@@ -1116,19 +1132,7 @@ fn contains_authorization_header(headers: &HashMap<String, String>) -> bool {
 }
 
 fn normalize_scopes(scopes_supported: Option<Vec<String>>) -> Option<Vec<String>> {
-    let scopes_supported = scopes_supported?;
-    let mut normalized = Vec::new();
-    for scope in scopes_supported {
-        let scope = scope.trim();
-        if scope.is_empty() {
-            continue;
-        }
-        let scope = scope.to_string();
-        if !normalized.contains(&scope) {
-            normalized.push(scope);
-        }
-    }
-    (!normalized.is_empty()).then_some(normalized)
+    normalize_scope_list(scopes_supported?)
 }
 
 pub(crate) fn load_oauth_tokens(
@@ -1276,6 +1280,9 @@ struct OauthLoginFlow {
     guard: CallbackServerGuard,
     server_name: String,
     server_url: String,
+    /// Scopes requested in the authorization request, retained as the
+    /// fallback grant when a token response omits `scope` (RFC 6749 §5.1).
+    scopes: Option<Vec<String>>,
 }
 
 impl OauthLoginFlow {
@@ -1336,6 +1343,7 @@ impl OauthLoginFlow {
             guard,
             server_name: server_name.to_string(),
             server_url: server_url.to_string(),
+            scopes: normalize_scope_list(scopes.iter().cloned()),
         })
     }
 
@@ -1424,7 +1432,12 @@ impl OauthLoginFlow {
                 .context("reading MCP OAuth credentials")?;
             let credentials =
                 credentials.ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
-            let granted_scopes = token_response_scopes(&credentials);
+            // RFC 6749 §5.1 allows the token response to omit `scope` when it
+            // equals the request; rmcp resolves it internally but does not
+            // expose the resolved grant through get_credentials(), so retain
+            // the requested scopes as the fallback.
+            let granted_scopes =
+                token_response_scopes(&credentials).or_else(|| self.scopes.clone());
             Ok(StoredMcpOAuthTokens {
                 server_name: self.server_name.clone(),
                 url: self.server_url.clone(),

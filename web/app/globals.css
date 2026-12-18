@@ -142,28 +142,32 @@ html[data-theme="dark"] .docs-portal {
   color-scheme: dark;
 }
 /* ---------- base ---------- */
-html {
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  max-width: 100%;
-  overflow-x: clip;
-}
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    max-width: 100%;
+    overflow-x: clip;
+  }
 
-body {
-  /* The sheet: one opaque paper field. The descent into the water is drawn
-     by the waterline band and the ocean column, never by a page gradient. */
-  background: var(--paper);
-  color: var(--ink);
-  font-family: var(--font-body), "IBM Plex Sans", "Noto Sans SC", system-ui, sans-serif;
-  font-feature-settings: "ss01", "cv11", "tnum";
-  max-width: 100%;
-  overflow-x: clip;
-  position: relative;
+  body {
+    /* The sheet: one opaque paper field. The descent into the water is drawn
+       by the waterline band and the ocean column, never by a page gradient. */
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-body), "IBM Plex Sans", "Noto Sans SC", system-ui, sans-serif;
+    font-feature-settings: "ss01", "cv11", "tnum";
+    max-width: 100%;
+    overflow-x: clip;
+    position: relative;
+  }
 }
 
 .codewhale-mark-primary { fill: var(--mark-ink); }
 
-main, header, footer, nav { position: relative; z-index: 1; }
+@layer base {
+  main, header, footer, nav { position: relative; z-index: 1; }
+}
 
 /* ---------- type ---------- */
 /* The folio voice: Newsreader for the big headings, set at book weight with
@@ -1014,10 +1018,10 @@ main:has(.ocean-column) + .site-footer .site-footer-main { border-top-color: tra
 }
 
 /* ---------- focus + selection ---------- */
-::selection { background: var(--indigo); color: var(--paper); }
-/* Base-layer default ring, so `focus:outline-none` (a utility) still wins
-   over it the way it did under v3's unlayered resolution. */
+/* Base-layer defaults, so `focus:outline-hidden` (a utility) still wins
+   over the ring the way it did under v3's unlayered resolution. */
 @layer base {
+  ::selection { background: var(--indigo); color: var(--paper); }
   :focus-visible { outline: 2px solid var(--indigo); outline-offset: 2px; }
 }
 

@@ -16,17 +16,11 @@ clang=$sdk/llvm/bin/clang
 clangxx=$sdk/llvm/bin/clang++
 ar=$sdk/llvm/bin/llvm-ar
 sysroot=$sdk/sysroot
-cmake_sdk_toolchain=$sdk/build/cmake/ohos.toolchain.cmake
-ohos_script=${BASH_SOURCE:-$0}
-ohos_script_dir=$(CDPATH= cd -- "$(dirname -- "$ohos_script")" 2>/dev/null && pwd)
-cmake_toolchain_wrapper=$ohos_script_dir/ohos/ohos-cmake-toolchain.cmake
-if [ ! -f "$cmake_toolchain_wrapper" ] && [ -f ./scripts/ohos/ohos-cmake-toolchain.cmake ]; then
-    cmake_toolchain_wrapper=./scripts/ohos/ohos-cmake-toolchain.cmake
-fi
+cmake_toolchain=$sdk/build/cmake/ohos.toolchain.cmake
 
-for file in "$clang" "$clangxx" "$ar" "$cmake_sdk_toolchain" "$cmake_toolchain_wrapper"; do
+for file in "$clang" "$clangxx" "$ar" "$cmake_toolchain"; do
     if [ ! -f "$file" ]; then
-        echo "error: required OpenHarmony SDK or repository file is missing: $file" >&2
+        echo "error: required OpenHarmony SDK file is missing: $file" >&2
         return 1 2>/dev/null || exit 1
     fi
 done
@@ -56,7 +50,7 @@ export CXX_aarch64_unknown_linux_ohos=$clangxx
 export CC_SHELL_ESCAPED_FLAGS=1
 export CFLAGS_aarch64_unknown_linux_ohos="-target aarch64-linux-ohos --sysroot=\"$sysroot\" -D__MUSL__"
 export CXXFLAGS_aarch64_unknown_linux_ohos="-target aarch64-linux-ohos --sysroot=\"$sysroot\" -D__MUSL__"
-export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$cmake_toolchain_wrapper
+export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$cmake_toolchain
 export LIBCLANG_PATH=$libclang_path
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_ohos="-target aarch64-linux-ohos --sysroot=\"$sysroot\" -D__MUSL__"
 

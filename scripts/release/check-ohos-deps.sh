@@ -21,7 +21,7 @@ require_literal() {
   local description="$3"
 
   if ! grep -qF -- "${literal}" "${file}"; then
-    echo "::error::OHOS Windows linker contract lost ${description}: ${file}" >&2
+    echo "::error::OHOS environment contract lost ${description}: ${file}" >&2
     return 1
   fi
 }
@@ -74,27 +74,48 @@ require_literal \
   "native linker exit-status propagation"
 require_literal \
   scripts/ohos-env.sh \
-  'cmake_toolchain_wrapper=$ohos_script_dir/ohos/ohos-cmake-toolchain.cmake' \
-  "the POSIX CMake toolchain wrapper"
+  'export OHOS_NATIVE_SDK=$sdk' \
+  "the POSIX absolute SDK export"
 require_literal \
   scripts/ohos-env.sh \
-  'export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$cmake_toolchain_wrapper' \
+  'cmake_toolchain=$sdk/build/cmake/ohos.toolchain.cmake' \
+  "the POSIX SDK CMake toolchain path"
+require_literal \
+  scripts/ohos-env.sh \
+  'export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos=$cmake_toolchain' \
   "the POSIX CMAKE_TOOLCHAIN_FILE target assignment"
 require_literal \
   scripts/ohos-env.ps1 \
-  '$cmakeToolchain = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-cmake-toolchain.cmake")' \
-  "the Windows CMake toolchain wrapper"
+  '$cmakeSdkToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")' \
+  "the Windows SDK CMake toolchain path"
 require_literal \
-  scripts/ohos/ohos-cmake-toolchain.cmake \
-  'set(CMAKE_SYSTEM_NAME Linux)' \
-  "the UNIX-enabling CMake platform identification"
+  scripts/ohos-env.ps1 \
+  'Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$target" -Value $cmakeSdkToolchain' \
+  "the Windows CMAKE_TOOLCHAIN_FILE target assignment"
 
-if grep -qF -- '$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER = $clang' scripts/ohos-env.ps1; then
-  echo "::error::OHOS Windows Cargo linker points directly at clang.exe instead of the target-aware wrapper." >&2
+# The POSIX setup script must work under /bin/sh (dash on Ubuntu, bash on
+# macOS) as well as from any directory, exporting absolute SDK/toolchain paths
+# that Cargo can pass to build scripts running in crate directories.
+repo_root="$PWD"
+ohos_smoke_dir="$(mktemp -d)"
+trap 'rm -rf "$ohos_smoke_dir"' EXIT
+mkdir -p "$ohos_smoke_dir/llvm/bin" "$ohos_smoke_dir/llvm/lib" "$ohos_smoke_dir/sysroot" "$ohos_smoke_dir/build/cmake"
+: > "$ohos_smoke_dir/llvm/bin/clang"
+: > "$ohos_smoke_dir/llvm/bin/clang++"
+: > "$ohos_smoke_dir/llvm/bin/llvm-ar"
+: > "$ohos_smoke_dir/llvm/lib/libclang.so"
+: > "$ohos_smoke_dir/build/cmake/ohos.toolchain.cmake"
+ohos_smoke_out="$(cd /tmp && OHOS_NATIVE_SDK="$ohos_smoke_dir" /bin/sh -c \
+  '. "$1" >/dev/null; printf "%s\n%s\n" "$OHOS_NATIVE_SDK" "$CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos"' \
+  _ "$repo_root/scripts/ohos-env.sh")"
+if [ "${ohos_smoke_out}" != "$(printf '%s\n%s' "$ohos_smoke_dir" "$ohos_smoke_dir/build/cmake/ohos.toolchain.cmake")" ]; then
+  echo "::error::scripts/ohos-env.sh did not export absolute SDK/toolchain paths under /bin/sh from another directory: ${ohos_smoke_out}" >&2
   exit 1
 fi
+rm -rf "$ohos_smoke_dir"
+trap - EXIT
 
-echo "OHOS Windows linker wrapper contract OK."
+echo "OHOS environment and linker wrapper contract OK."
 
 cargo_tree_with_retry() {
   local package="$1"

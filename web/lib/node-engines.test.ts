@@ -50,12 +50,12 @@ describe("declared Node engines", () => {
     // minimum documents (review 5947077435): without it, an incompatible
     // local Node surfaces as an opaque toolchain failure instead of an
     // install-time warning. The declared range must never advertise a
-    // version either installed toolchain rejects — eslint 10 dropped
+    // version any installed toolchain rejects — eslint 10 dropped
     // Node 22.12 while vitest still accepts it (review 6027839559), so
     // exact equality with one toolchain cannot express the contract.
     // Instead, every floor the declared range advertises must be accepted
-    // by both installed toolchains, and known-rejected floors must stay
-    // out. An unrecognised range shape fails here loudly instead of
+    // by all three installed toolchains, and known-rejected versions must
+    // stay out. An unrecognised range shape fails here loudly instead of
     // silently passing.
     const read = (url: string): { engines?: { node?: string } } =>
       JSON.parse(readFileSync(new URL(url, import.meta.url), "utf8")) as {
@@ -95,7 +95,9 @@ describe("declared Node engines", () => {
     // because wrangler 4.173 declares >=22.19.0 for its toolchain.
     expect(accepts(declared as string, [22, 18, 9], "declared")).toBe(false);
     expect(accepts(declared as string, [22, 19, 0], "declared")).toBe(true);
+    expect(accepts(declared as string, [23, 0, 0], "declared")).toBe(false);
     expect(accepts(declared as string, [24, 1, 0], "declared")).toBe(true);
+    expect(accepts(declared as string, [25, 0, 0], "declared")).toBe(false);
     expect(accepts(declared as string, [26, 0, 0], "declared")).toBe(true);
   });
 });
