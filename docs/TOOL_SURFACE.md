@@ -240,10 +240,37 @@ transcripts and protocol clients may still call exact hidden compatibility
 names such as `File`, `Bash`, and the older single-operation file names. Those
 names never enter a new model catalog or `tool_search` result.
 
-Compatibility is execution compatibility, not fuzzy aliasing: an exact legacy
-call must reach the handler for its legacy schema. It must not be rewritten
-into a small lowercase primitive whose input shape is different. Unknown or
-retired names still fail closed instead of guessing a destination.
+Compatibility is execution compatibility, not fuzzy aliasing. While a
+canonical tool is not host runtime-enrolled, an exact legacy call keeps its
+legacy handler and its legacy schema. When a host runtime-enrolls a canonical
+tool (`runtime_availability` returns `Some`), hidden compatibility names and
+`File` actions route to that host implementation: legacy inputs are translated
+to the canonical schema when the meaning is unambiguous (for example
+`read_file` `start_line`/`max_lines` to `read` `offset`/`limit`, `File` action
+selection to `read`/`write`/`edit`/`apply_patch`/`list_dir`/`file_search`/
+`grep_files`, `File` `edit` search/replace to the canonical `edits` array, and
+legacy `Bash action="run"` command/timeout to lowercase `bash`). Calls whose
+legacy fields the canonical schema cannot faithfully express — such as
+`read_file` PDF `pages`, `expected_hash` guards on canonical `write`/`edit`, or
+stateful `Bash` actions `wait`/`interact`/`cancel` and background/PTY options —
+fail closed with an explicit compatibility error instead of silently dropping
+fields or dispatching a mismatched payload. `File` is an action family: its
+routing is per explicit action (never collapsed onto `read`), and a missing or
+unknown action stays on the legacy handler's own refusal. Unknown or retired
+names still fail closed instead of guessing a destination.
+
+A host replacement that does not opt into runtime availability has no
+registry ownership signal, so it is treated as the built-in implementation;
+hidden compatibility routing requires the host tool to enroll via
+`runtime_availability`.
+
+Enrollment is keyed by the canonical lowercase spellings (`bash`, `read`,
+`write`, `edit`, ...). A host tool enrolled under a legacy or differently-cased
+name (for example `Bash` or `read_file`) owns only its exact spelling; other
+spelling variants keep canonicalizing to the lowercase built-in and are
+availability-gated against the lowercase identity, so a host that wants the
+compatibility surface to honor its availability must enroll the canonical
+names (it may additionally register its own spelling as a distinct tool).
 
 Specialized native families such as `Git`, `Run`, and `Web` are not aliases for
 the lowercase core. They remain real, policy-filtered deferred tools and are
