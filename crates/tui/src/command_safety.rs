@@ -1571,7 +1571,11 @@ const REFUSED_NPM_FLAGS: [&str; 15] = [
     // a planted `@scope:registry` destination over the env pins). It moves
     // the read's effective config exactly like `--userconfig` does.
     "prefix",
-    // Writable cache/log destinations selected by an admitted metadata read.
+    // Writable cache destination plus log knobs/destinations selected by an
+    // admitted metadata read. (`logs-max` is a retention count, not a
+    // destination, and `logfile`/`tmp` are not npm 11 config keys at all -
+    // npm ignores unknown spellings - but refusing their prefixes is
+    // fail-closed against future npm surface and costs no real invocation.)
     "cache",
     "logs-dir",
     "logs-max",
@@ -4490,6 +4494,10 @@ mod tests {
         );
         for operand in [
             "owner/repo",
+            // npm-package-arg resolves this as a hosted git spec (name
+            // `owner/repo`, gitRange `1.2.3`); it carries no `:`/`#`, so the
+            // wall - not the legacy separator check - must refuse it.
+            "owner/repo@1.2.3",
             "owner/repo#semver:1.0.0",
             "./../outside",
             "@scope/name/extra",
