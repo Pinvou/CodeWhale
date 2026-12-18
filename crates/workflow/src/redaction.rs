@@ -212,9 +212,9 @@ impl TokenOutcome {
 
 /// Redact absolute paths and secret-shaped tokens from `input`.
 ///
-/// Operates token-by-token over whitespace-free runs, which is enough for the
-/// bounded, already whitespace-collapsed text this crate transmits and keeps
-/// the rule set auditable without a regex dependency.
+/// Operates token-by-token over whitespace-delimited runs while preserving the
+/// original separators, which is enough for the bounded text this crate
+/// transmits and keeps the rule set auditable without a regex dependency.
 ///
 /// One piece of state crosses token boundaries, and it has to: a credential is
 /// routinely written as *two* tokens (`Authorization: Bearer <token>`), so a
@@ -224,13 +224,13 @@ impl TokenOutcome {
 #[must_use]
 pub fn redact_for_disclosure(input: &str) -> Redaction {
     let mut kinds = BTreeSet::new();
-    let tokens: Vec<&str> = input.split(' ').collect();
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let pieces = split_whitespace_pieces(input);
+    let mut out = String::with_capacity(input.len());
     let mut arm = CredentialArm::None;
 
-    for (index, token) in tokens.iter().enumerate() {
-        if token.is_empty() {
-            out.push(String::new());
+    for (index, &(piece, is_whitespace)) in pieces.iter().enumerate() {
+        if is_whitespace {
+            out.push_str(piece);
             continue;
         }
         if arm.is_armed() {
@@ -239,20 +239,20 @@ pub fn redact_for_disclosure(input: &str) -> Redaction {
             // canonically capitalized keyword also *upgrades* the arming: the
             // header name alone left the shape in doubt, and `Bearer` settles
             // it.
-            if is_auth_scheme(token) {
-                if is_canonical_auth_scheme(token) {
+            if is_auth_scheme(piece) {
+                if is_canonical_auth_scheme(piece) {
                     arm = CredentialArm::Certain;
                 }
-                out.push((*token).to_string());
+                out.push_str(piece);
                 continue;
             }
             // Weak arming still defers to shape, so an `authorization:` that
             // introduces a sentence rather than a secret leaves the sentence
             // intact — and leaves the receipt honest about having removed
             // nothing.
-            if arm == CredentialArm::Certain || looks_like_credential_value(token) {
+            if arm == CredentialArm::Certain || looks_like_credential_value(piece) {
                 kinds.insert(REDACTION_SECRET.to_string());
-                out.push(SECRET_PLACEHOLDER.to_string());
+                out.push_str(SECRET_PLACEHOLDER);
                 arm = CredentialArm::None;
                 continue;
             }
@@ -260,95 +260,133 @@ pub fn redact_for_disclosure(input: &str) -> Redaction {
             // arming state is replaced wholesale by `redact_token` below.
         }
 
-        let next = tokens[index + 1..]
+        let next = pieces[index + 1..]
             .iter()
-            .copied()
-            .find(|candidate| !candidate.is_empty());
-        let outcome = redact_token(token, next, &mut kinds);
+            .find(|(_, is_whitespace)| !*is_whitespace)
+            .map(|(piece, _)| *piece);
+        let outcome = redact_token(piece, next, &mut kinds);
         arm = outcome.arm;
-        out.push(outcome.text.unwrap_or_else(|| (*token).to_string()));
+        match outcome.text {
+            Some(text) => out.push_str(&text),
+            None => out.push_str(piece),
+        }
     }
 
-    Redaction {
-        text: out.join(" "),
-        kinds,
-    }
+    Redaction { text: out, kinds }
 }
 
-/// Redact one whitespace-free token, recording what was removed.
+/// Split `input` into alternating non-whitespace tokens and whitespace runs,
+/// preserving every separator byte so redaction can rebuild the input without
+/// collapsing prose formatting. Treating every whitespace character as a token
+/// boundary keeps header arming intact across newlines and tabs
+/// (`Authorization:\nBearer <token>`) and lets assignments split cleanly.
+fn split_whitespace_pieces(input: &str) -> Vec<(&str, bool)> {
+    let mut pieces = Vec::new();
+    let mut current: Option<(usize, bool)> = None;
+    for (index, ch) in input.char_indices() {
+        let is_whitespace = ch.is_whitespace();
+        match current {
+            None => current = Some((index, is_whitespace)),
+            Some((start, was_whitespace)) if was_whitespace != is_whitespace => {
+                pieces.push((&input[start..index], was_whitespace));
+                current = Some((index, is_whitespace));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((start, was_whitespace)) = current {
+        pieces.push((&input[start..], was_whitespace));
+    }
+    pieces
+}
+
+/// Redact one whitespace-delimited token, recording what was removed.
 ///
 /// `next` is the following non-empty token, used only to decide whether a bare
 /// authorization scheme keyword is introducing a credential or is just a word.
 fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -> TokenOutcome {
+    let splits = assignment_splits(token);
     // `NAME=value` / `NAME:value` — a secret-bearing name redacts its value and
-    // keeps the name, which is the useful half.
-    for separator in ['=', ':'] {
-        let Some((name, value)) = token.split_once(separator) else {
+    // keeps the name, which is the useful half. Separator candidates are ordered
+    // by position so `token:ghp_…=1` splits on `:` rather than treating
+    // `token:ghp_…` as a name and replacing only `1`.
+    for (index, separator) in splits {
+        let Some((name, separator, value)) = split_assignment(token, index, separator) else {
             continue;
         };
         let lowered = name.to_ascii_lowercase();
         let secret_name = SECRET_NAME_MARKERS
             .iter()
             .any(|marker| lowered.contains(marker));
-        if secret_name {
-            // `Authorization:Bearer` carries no secret of its own; the
-            // credential is the next token. Canonical capitalization on the
-            // scheme makes that certain; `authorization:bearer` does not.
-            if is_auth_scheme(value) {
-                return TokenOutcome::keep_and_arm(if is_canonical_auth_scheme(value) {
-                    CredentialArm::Certain
-                } else {
-                    CredentialArm::IfShaped
-                });
-            }
-            // A bare `Authorization:` only introduces a credential when one
-            // actually follows. `authorization: needed before merge` is a
-            // sentence, and redacting `needed` would report a secret that was
-            // never there. The arming stays weak here even when a scheme word
-            // follows — the scheme token itself decides, on the next pass,
-            // whether its capitalization upgrades it.
-            if value.is_empty() {
-                return if next
-                    .is_some_and(|next| is_auth_scheme(next) || looks_like_credential_value(next))
-                {
-                    TokenOutcome::keep_and_arm(CredentialArm::IfShaped)
-                } else {
-                    TokenOutcome::keep()
-                };
-            }
-            kinds.insert(REDACTION_SECRET.to_string());
-            return TokenOutcome::replace(format!("{name}{separator}{SECRET_PLACEHOLDER}"));
+        if !secret_name {
+            continue;
         }
-        // A path assigned to a variable is still a path.
-        if let Some(kind) = classify_path(value) {
-            kinds.insert(kind.to_string());
-            return TokenOutcome::replace(format!("{name}{separator}{PATH_PLACEHOLDER}"));
+        // `Authorization:Bearer` carries no secret of its own; the
+        // credential is the next token. Canonical capitalization on the
+        // scheme makes that certain; `authorization:bearer` does not.
+        if is_auth_scheme(value) {
+            return TokenOutcome::keep_and_arm(if is_canonical_auth_scheme(value) {
+                CredentialArm::Certain
+            } else {
+                CredentialArm::IfShaped
+            });
         }
+        // A bare `Authorization:` only introduces a credential when one
+        // actually follows. `authorization: needed before merge` is a
+        // sentence, and redacting `needed` would report a secret that was
+        // never there. The arming stays weak here even when a scheme word
+        // follows — the scheme token itself decides, on the next pass,
+        // whether its capitalization upgrades it.
+        if value.is_empty() {
+            return if next
+                .is_some_and(|next| is_auth_scheme(next) || looks_like_credential_value(next))
+            {
+                TokenOutcome::keep_and_arm(CredentialArm::IfShaped)
+            } else {
+                TokenOutcome::keep()
+            };
+        }
+        // Preserve trailing structure around a secret-prefixed value
+        // (`token:ghp_…=1` -> `token:<redacted>=1`); opaque values are replaced
+        // wholesale as before.
+        if let Some(redacted) = redact_embedded_secret_subtokens(value, kinds) {
+            return TokenOutcome::replace(format!("{name}{separator}{redacted}"));
+        }
+        kinds.insert(REDACTION_SECRET.to_string());
+        return TokenOutcome::replace(format!("{name}{separator}{SECRET_PLACEHOLDER}"));
     }
 
     // A bare `Bearer` in canonical HTTP capitalization introduces a credential
     // on its own — that is what makes `Bearer qqq` lose `qqq`, which no shape
     // test could ever do. Any other scheme keyword, and any other
     // capitalization, needs something credential-shaped to actually follow:
-    // `bearer of bad news` and `Token holders vote` are prose.
-    if unwrap_auth_token(token) == SELF_EVIDENT_AUTH_SCHEME {
+    // `bearer of bad news` and `Token holders vote` are prose. Backticked
+    // prose such as `` `Bearer` tokens`` must not arm on its own.
+    if unwrap_bare_auth_token(token) == SELF_EVIDENT_AUTH_SCHEME {
         return TokenOutcome::keep_and_arm(CredentialArm::Certain);
     }
     if is_auth_scheme(token) && next.is_some_and(looks_like_credential_value) {
         return TokenOutcome::keep_and_arm(CredentialArm::IfShaped);
     }
 
-    let lowered = unwrap_token(token).to_ascii_lowercase();
-    if SECRET_VALUE_PREFIXES
-        .iter()
-        .any(|prefix| lowered.starts_with(prefix))
-        || looks_like_aws_access_key(token)
-    {
+    if is_secret_shaped(unwrap_token(token)) {
         kinds.insert(REDACTION_SECRET.to_string());
         return TokenOutcome::replace(SECRET_PLACEHOLDER.to_string());
     }
+
     if let Some(redacted) = redact_embedded_secret_subtokens(token, kinds) {
         return TokenOutcome::replace(redacted);
+    }
+
+    // A path assigned to a variable is still a path.
+    for (index, separator) in splits {
+        let Some((name, separator, value)) = split_assignment(token, index, separator) else {
+            continue;
+        };
+        if let Some(kind) = classify_path(value) {
+            kinds.insert(kind.to_string());
+            return TokenOutcome::replace(format!("{name}{separator}{PATH_PLACEHOLDER}"));
+        }
     }
 
     if let Some(kind) = classify_path(token) {
@@ -359,92 +397,219 @@ fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -
     TokenOutcome::keep()
 }
 
-/// Strip the punctuation a token picks up from surrounding prose.
-fn unwrap_token(token: &str) -> &str {
-    token
-        .trim_start_matches(['(', '[', '"', '\'', '<', '`'])
-        .trim_end_matches([',', '.', ';', ':', ')', ']', '"', '\'', '>', '`', '!', '?'])
+/// Positions of the first `=` and `:` in `token`, ordered so the separator that
+/// appears earliest is considered first. Both are ASCII, so a byte index is a
+/// char boundary and the value starts one byte later.
+fn assignment_splits(token: &str) -> [(Option<usize>, char); 2] {
+    let mut splits = [(token.find('='), '='), (token.find(':'), ':')];
+    let swap = match (splits[0].0, splits[1].0) {
+        (None, Some(_)) => true,
+        (Some(first), Some(second)) => second < first,
+        _ => false,
+    };
+    if swap {
+        splits.swap(0, 1);
+    }
+    splits
 }
 
-/// Auth-scheme matching must not treat a backticked prose word (`` `Bearer` ``)
-/// as HTTP syntax; backticks stay significant for secret-prefix wrapping
-/// (`` `sk-live` `` still matches via [`unwrap_token`]).
-fn unwrap_auth_token(token: &str) -> &str {
+fn split_assignment(
+    token: &str,
+    index: Option<usize>,
+    separator: char,
+) -> Option<(&str, char, &str)> {
+    let index = index?;
+    Some((
+        &token[..index],
+        separator,
+        &token[index + separator.len_utf8()..],
+    ))
+}
+
+/// Strip the punctuation a token picks up from surrounding prose, including
+/// backticks used for inline code.
+fn unwrap_token(token: &str) -> &str {
+    trim_token_punctuation(token, true)
+}
+
+/// Strip prose wrapping punctuation but keep backticks significant.
+///
+/// A backticked scheme word is prose quoting, not HTTP syntax, unless header
+/// context has already armed the next token. Used only for the standalone
+/// [`SELF_EVIDENT_AUTH_SCHEME`] arming path; header arming still recognizes
+/// `` `Bearer` `` via [`unwrap_token`].
+fn unwrap_bare_auth_token(token: &str) -> &str {
+    trim_token_punctuation(token, false)
+}
+
+fn trim_token_punctuation(token: &str, trim_backticks: bool) -> &str {
     token
-        .trim_start_matches(['(', '[', '"', '\'', '<'])
-        .trim_end_matches([',', '.', ';', ':', ')', ']', '"', '\'', '>', '!', '?'])
+        .trim_start_matches(|ch: char| {
+            matches!(ch, '(' | '[' | '"' | '\'' | '<') || (trim_backticks && ch == '`')
+        })
+        .trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                ',' | '.' | ';' | ':' | ')' | ']' | '"' | '\'' | '>' | '!' | '?'
+            ) || (trim_backticks && ch == '`')
+        })
 }
 
 fn is_embedded_secret_boundary(previous: Option<char>) -> bool {
     match previous {
         None => true,
-        Some(ch) if !ch.is_ascii() => true,
+        Some(ch) if !ch.is_ascii() || ch.is_whitespace() || ch.is_control() => true,
         Some(ch) => matches!(
             ch,
-            '=' | ':' | ',' | ';' | '{' | '}' | '[' | ']' | '(' | ')' | '"' | '\'' | '`'
-                | '<' | '>' | '|' | '&' | '?' | '#' | '!'
+            '=' | ':'
+                | ','
+                | ';'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '|'
+                | '&'
+                | '?'
+                | '#'
+                | '!'
+                | '/'
+                | '\\'
+                | '.'
+                | '@'
         ),
     }
 }
 
-fn embedded_secret_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut end = start;
-    while end < chars.len()
-        && (chars[end].is_ascii_alphanumeric()
-            || matches!(chars[end], '-' | '_' | '.' | '+' | '/' | '~' | '='))
-    {
-        end += 1;
-    }
-    if end == start {
-        return None;
-    }
-    let run: String = chars[start..end].iter().collect();
-    let lowered = run.to_ascii_lowercase();
-    if SECRET_VALUE_PREFIXES
-        .iter()
-        .any(|prefix| lowered.starts_with(prefix))
-        || looks_like_aws_access_key(&run)
-    {
-        Some(end)
-    } else {
-        None
-    }
+/// Whether `value` begins with a secret value prefix, ignoring ASCII case.
+fn has_secret_value_prefix(value: &str) -> bool {
+    SECRET_VALUE_PREFIXES.iter().any(|prefix| {
+        value
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
-/// Redact secret-shaped substrings embedded in a larger token: assignments
-/// whose value carries the secret (`key=sk-live`, `openai_key=sk-proj`),
-/// JSON-shaped `"key":"sk-live"`, and secrets adjacent to CJK/punctuation.
+/// Whether `value` begins with an AWS access-key-id prefix (case-sensitive, as
+/// the prefixes are uppercase in real key ids).
+fn has_aws_key_id_prefix(value: &str) -> bool {
+    AWS_KEY_ID_PREFIXES
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+}
+
+/// Whether `value` is itself a secret-shaped token: a known credential prefix
+/// or a full AWS access-key id.
+fn is_secret_shaped(value: &str) -> bool {
+    has_secret_value_prefix(value) || looks_like_aws_access_key(value)
+}
+
+/// Punctuation that may appear inside an opaque credential value.
+fn is_credential_value_punctuation(ch: char) -> bool {
+    matches!(ch, '-' | '_' | '.' | '=' | '+' | '/' | '~')
+}
+
+/// Characters that continue a secret body inside a larger token.
+///
+/// Delimiters that routinely separate a secret from surrounding structure
+/// (`=`, `/`, `.`, plus quotes/brackets/`@`) are excluded so they and whatever
+/// follows them survive the substitution: `key=sk-live=adjacent`,
+/// `key=sk-live/path`, and `key=sk-live-abc.` keep their punctuation.
+fn is_embedded_secret_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || (is_credential_value_punctuation(ch) && !matches!(ch, '.' | '/' | '='))
+}
+
+/// End byte index of a secret run beginning at `start`, if one starts there.
+///
+/// AWS key ids are matched as a bounded uppercase/digit run so trailing
+/// punctuation (`key=AKIA… .`, `key=ASIA…=`) does not make the shape test fail.
+/// Other secrets run until the first non-secret character, preserving all
+/// delimiter punctuation outside the secret.
+fn embedded_secret_end(token: &str, start: usize) -> Option<usize> {
+    let rest = &token[start..];
+    if has_aws_key_id_prefix(rest) {
+        let len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            .count();
+        return (len >= AWS_KEY_ID_LEN).then_some(start + len);
+    }
+    if has_secret_value_prefix(rest) {
+        let len = rest
+            .char_indices()
+            .find(|(_, ch)| !is_embedded_secret_char(*ch))
+            .map_or(rest.len(), |(index, _)| index);
+        return (len > 0).then_some(start + len);
+    }
+    None
+}
+
+/// Cheap allocation-free prefilter: ordinary tokens cannot embed a secret
+/// unless they contain a case-insensitive value prefix or an AWS key-id prefix.
+fn might_contain_embedded_secret(token: &str) -> bool {
+    token.as_bytes().iter().enumerate().any(|(index, &byte)| {
+        let Some(rest) = token.get(index..) else {
+            return false;
+        };
+        if byte == b'A' && has_aws_key_id_prefix(rest) {
+            return true;
+        }
+        matches!(byte.to_ascii_lowercase(), b's' | b'g' | b'x') && has_secret_value_prefix(rest)
+    })
+}
+
+/// Redact secret-prefixed or AWS-shaped substrings embedded in a larger token:
+/// values assigned to `key=` / `openai_key=` / `key:` names, JSON-shaped
+/// `"key":"sk-live"`, and secrets adjacent to CJK, whitespace, or punctuation
+/// (`/`, `.`, `@`, quotes). Only runs that themselves start with a
+/// [`SECRET_VALUE_PREFIXES`] entry or a full AWS key id are matched; opaque
+/// non-prefixed assignments are handled by the `SECRET_NAME_MARKERS` rule.
 /// Returns a new token only when something matched; surrounding structure is
-/// preserved.
-fn redact_embedded_secret_subtokens(
-    token: &str,
-    kinds: &mut BTreeSet<String>,
-) -> Option<String> {
-    let chars: Vec<char> = token.chars().collect();
-    let mut out = String::with_capacity(token.len());
+/// preserved, including delimiter punctuation after the secret.
+fn redact_embedded_secret_subtokens(token: &str, kinds: &mut BTreeSet<String>) -> Option<String> {
+    if !might_contain_embedded_secret(token) {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut previous: Option<char> = None;
     let mut index = 0usize;
-    let mut changed = false;
-    while index < chars.len() {
-        let previous = index.checked_sub(1).map(|i| chars[i]);
+    while index < token.len() {
+        let ch = token[index..].chars().next()?;
         if is_embedded_secret_boundary(previous) {
-            if let Some(end) = embedded_secret_end(&chars, index) {
-                out.push_str(SECRET_PLACEHOLDER);
+            if let Some(end) = embedded_secret_end(token, index) {
+                let buffer = out.get_or_insert_with(|| {
+                    let mut buffer = String::with_capacity(token.len());
+                    buffer.push_str(&token[..index]);
+                    buffer
+                });
+                buffer.push_str(SECRET_PLACEHOLDER);
                 kinds.insert(REDACTION_SECRET.to_string());
-                changed = true;
+                previous = token[index..end].chars().next_back();
                 index = end;
                 continue;
             }
         }
-        out.push(chars[index]);
-        index += 1;
+        if let Some(buffer) = out.as_mut() {
+            buffer.push(ch);
+        }
+        previous = Some(ch);
+        index += ch.len_utf8();
     }
-    changed.then_some(out)
+    out
 }
 
 /// Whether a token is an HTTP authorization scheme keyword (and nothing else),
 /// in any capitalization.
 fn is_auth_scheme(token: &str) -> bool {
-    let word = unwrap_auth_token(token);
+    let word = unwrap_token(token);
     !word.is_empty()
         && word.chars().all(|ch| ch.is_ascii_alphabetic())
         && AUTH_SCHEMES
@@ -460,7 +625,7 @@ fn is_auth_scheme(token: &str) -> bool {
 /// header context already established, and stands alone only for
 /// [`SELF_EVIDENT_AUTH_SCHEME`].
 fn is_canonical_auth_scheme(token: &str) -> bool {
-    AUTH_SCHEMES.contains(&unwrap_auth_token(token))
+    AUTH_SCHEMES.contains(&unwrap_token(token))
 }
 
 /// Whether a token has the shape of an opaque credential value.
@@ -480,7 +645,7 @@ fn looks_like_credential_value(token: &str) -> bool {
             has_digit = true;
         } else if ch.is_ascii_alphabetic() {
             has_alpha = true;
-        } else if !matches!(ch, '-' | '_' | '.' | '=' | '+' | '/' | '~') {
+        } else if !is_credential_value_punctuation(ch) {
             return false;
         }
     }
@@ -494,18 +659,11 @@ fn looks_like_credential_value(token: &str) -> bool {
 /// while `ASIA` + 16 key characters is removed.
 fn looks_like_aws_access_key(token: &str) -> bool {
     let value = unwrap_token(token);
-    if value.len() < AWS_KEY_ID_LEN {
-        return false;
-    }
-    if !AWS_KEY_ID_PREFIXES
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-    {
-        return false;
-    }
-    value
-        .chars()
-        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+    value.len() >= AWS_KEY_ID_LEN
+        && has_aws_key_id_prefix(value)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
 /// Whether a token is an absolute or home-relative filesystem path.
@@ -1012,6 +1170,77 @@ mod tests {
         // Ordinary prose with `key=` but a non-secret value stays readable.
         let prose = redact_for_disclosure("the key=value pair is documented");
         assert!(!prose.redacted(), "{prose:?}");
+    }
+
+    #[test]
+    fn embedded_secret_redaction_preserves_surrounding_structure() {
+        for (text, expected) in [
+            ("key=sk-live=adjacent", "key=<redacted>=adjacent"),
+            ("key=sk-live/path", "key=<redacted>/path"),
+            ("key=sk-live-abc.", "key=<redacted>."),
+            ("key=AKIAIOSFODNN7EXAMPLE.", "key=<redacted>."),
+            ("key=ASIAIOSFODNN7EXAMPLE/", "key=<redacted>/"),
+            ("key=AKIAIOSFODNN7EXAMPLE=", "key=<redacted>="),
+            ("key=/sk-live-abc123", "key=/<redacted>"),
+            (
+                "https://example.test/sk-live-abc123",
+                "https://example.test/<redacted>",
+            ),
+            (
+                "https://sk-live-abc123@example.test",
+                "https://<redacted>@example.test",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+    }
+
+    #[test]
+    fn embedded_secret_scan_treats_whitespace_and_path_punctuation_as_boundaries() {
+        for (text, expected) in [
+            ("key=\nsk-live-abc123", "key=\n<redacted>"),
+            ("key=\tsk-live-abc123", "key=\t<redacted>"),
+            (
+                "Authorization:\nBearer 9f8e7d6c5b4a3f2e1d0c9b8a",
+                "Authorization:\nBearer <redacted>",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+    }
+
+    #[test]
+    fn combined_separator_tokens_do_not_leak_the_secret() {
+        for (text, expected) in [
+            ("token:ghp_0123456789abcdef=1", "token:<redacted>=1"),
+            ("api_key:sk-live-abc123=x", "api_key:<redacted>=x"),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+    }
+
+    #[test]
+    fn backticked_canonical_scheme_still_arms_in_header_context() {
+        for (text, expected) in [
+            (
+                "Authorization: `Bearer` qqq",
+                "Authorization: `Bearer` <redacted>",
+            ),
+            (
+                "Authorization:`Bearer` qqq",
+                "Authorization:`Bearer` <redacted>",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
     }
 
     #[test]
