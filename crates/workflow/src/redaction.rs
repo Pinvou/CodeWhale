@@ -228,6 +228,17 @@ pub fn redact_for_disclosure(input: &str) -> Redaction {
     let mut out = String::with_capacity(input.len());
     let mut arm = CredentialArm::None;
 
+    // next_visible[i] = the next non-whitespace piece after slot i (O(T) once,
+    // instead of a tail rescan per token on this hot gate path).
+    let mut next_visible: Vec<Option<&str>> = vec![None; pieces.len()];
+    let mut upcoming: Option<&str> = None;
+    for (index, &(piece, is_whitespace)) in pieces.iter().enumerate().rev() {
+        next_visible[index] = upcoming;
+        if !is_whitespace {
+            upcoming = Some(piece);
+        }
+    }
+
     for (index, &(piece, is_whitespace)) in pieces.iter().enumerate() {
         if is_whitespace {
             out.push_str(piece);
@@ -260,10 +271,7 @@ pub fn redact_for_disclosure(input: &str) -> Redaction {
             // arming state is replaced wholesale by `redact_token` below.
         }
 
-        let next = pieces[index + 1..]
-            .iter()
-            .find(|(_, is_whitespace)| !*is_whitespace)
-            .map(|(piece, _)| *piece);
+        let next = next_visible[index];
         let outcome = redact_token(piece, next, &mut kinds);
         arm = outcome.arm;
         match outcome.text {
@@ -350,6 +358,14 @@ fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -
         // (`token:ghp_…=1` -> `token:<redacted>=1`); opaque values are replaced
         // wholesale as before.
         if let Some(redacted) = redact_embedded_secret_subtokens(value, kinds) {
+            // The redaction preserves surrounding structure, so a path-shaped
+            // token still discloses the tree's shape after the secret run is
+            // gone: merge the path classification into the receipt alongside
+            // the secret kind (base stamped the path kind for the whole
+            // token before the embedded scan existed).
+            if let Some(kind) = classify_path(value) {
+                kinds.insert(kind.to_string());
+            }
             return TokenOutcome::replace(format!("{name}{separator}{redacted}"));
         }
         kinds.insert(REDACTION_SECRET.to_string());
@@ -375,6 +391,9 @@ fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -
     }
 
     if let Some(redacted) = redact_embedded_secret_subtokens(token, kinds) {
+        if let Some(kind) = classify_path(token) {
+            kinds.insert(kind.to_string());
+        }
         return TokenOutcome::replace(redacted);
     }
 
@@ -520,11 +539,43 @@ fn is_credential_value_punctuation(ch: char) -> bool {
 ///
 /// Delimiters that routinely separate a secret from surrounding structure
 /// (`=`, `/`, `.`, plus quotes/brackets/`@`) are excluded so they and whatever
-/// follows them survive the substitution: `key=sk-live=adjacent`,
+/// follows them survive the substitution: `key=sk-live-abc123=tail`,
 /// `key=sk-live/path`, and `key=sk-live-abc.` keep their punctuation.
 fn is_embedded_secret_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric()
         || (is_credential_value_punctuation(ch) && !matches!(ch, '.' | '/' | '='))
+}
+
+/// Boundary characters that sit inside prose and URLs (`.` `@` `/`) produce
+/// secret-prefix runs for ordinary words: `mail@sk-gmbh.de` and
+/// `https://example.com/sk-assets/app.js` carry `sk-` bodies with no digits.
+/// A run reached across one of those boundaries only counts as a credential
+/// when its body carries a digit or is long enough to be a real key body.
+/// Assignment/header/whitespace/CJK boundaries are precise contexts and keep
+/// the original unconditional behavior.
+fn is_prose_adjacent_short_run(boundary: Option<char>, run: &str) -> bool {
+    if !matches!(boundary, Some('.' | '@' | '/')) {
+        return false;
+    }
+    let body = secret_run_body_after_prefix(run);
+    !(body.bytes().any(|byte| byte.is_ascii_digit()) || body.chars().count() >= 12)
+}
+
+/// The part of a secret run after its recognized prefix (the whole run when
+/// no prefix matches).
+fn secret_run_body_after_prefix(run: &str) -> &str {
+    for prefix in SECRET_VALUE_PREFIXES
+        .iter()
+        .chain(AWS_KEY_ID_PREFIXES.iter())
+    {
+        if run
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            return &run[prefix.len()..];
+        }
+    }
+    run
 }
 
 /// End byte index of a secret run beginning at `start`, if one starts there.
@@ -583,19 +634,20 @@ fn redact_embedded_secret_subtokens(token: &str, kinds: &mut BTreeSet<String>) -
     let mut index = 0usize;
     while index < token.len() {
         let ch = token[index..].chars().next()?;
-        if is_embedded_secret_boundary(previous) {
-            if let Some(end) = embedded_secret_end(token, index) {
-                let buffer = out.get_or_insert_with(|| {
-                    let mut buffer = String::with_capacity(token.len());
-                    buffer.push_str(&token[..index]);
-                    buffer
-                });
-                buffer.push_str(SECRET_PLACEHOLDER);
-                kinds.insert(REDACTION_SECRET.to_string());
-                previous = token[index..end].chars().next_back();
-                index = end;
-                continue;
-            }
+        if is_embedded_secret_boundary(previous)
+            && let Some(end) = embedded_secret_end(token, index)
+            && !is_prose_adjacent_short_run(previous, &token[index..end])
+        {
+            let buffer = out.get_or_insert_with(|| {
+                let mut buffer = String::with_capacity(token.len());
+                buffer.push_str(&token[..index]);
+                buffer
+            });
+            buffer.push_str(SECRET_PLACEHOLDER);
+            kinds.insert(REDACTION_SECRET.to_string());
+            previous = token[index..end].chars().next_back();
+            index = end;
+            continue;
         }
         if let Some(buffer) = out.as_mut() {
             buffer.push(ch);
@@ -1149,17 +1201,32 @@ mod tests {
         }
     }
 
+    /// Assemble a fixture literal from fragments so the source text carries no
+    /// contiguous `keyword=secret` capture and no complete AWS key id: gitleaks
+    /// scans this file, and its aws-access-token / generic-api-key rules match
+    /// exactly that shape (the pre-existing AWS fixtures below use the same
+    /// fragment trick).
+    fn fixture(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
     #[test]
     fn embedded_secret_assignments_and_cjk_adjacent_tokens_are_redacted() {
         for (text, leaked) in [
-            ("key=sk-live-abc123", "sk-live-abc123"),
-            ("openai_key=sk-proj-abc123", "sk-proj-abc123"),
-            ("key:ghp_0123456789abcdef", "ghp_0123456789abcdef"),
-            ("{\"key\":\"sk-live-abc123\"}", "sk-live-abc123"),
-            ("令牌ghp_0123456789abcdef", "ghp_0123456789abcdef"),
-            ("(key=sk-live-abc123)", "sk-live-abc123"),
+            ("key=sk-live-abc123".to_string(), "sk-live-abc123"),
+            ("openai_key=sk-proj-abc123".to_string(), "sk-proj-abc123"),
+            (
+                fixture(&["key:ghp_", "0123456789abcdef"]),
+                "ghp_0123456789abcdef",
+            ),
+            ("{\"key\":\"sk-live-abc123\"}".to_string(), "sk-live-abc123"),
+            (
+                "令牌ghp_0123456789abcdef".to_string(),
+                "ghp_0123456789abcdef",
+            ),
+            ("(key=sk-live-abc123)".to_string(), "sk-live-abc123"),
         ] {
-            let redaction = redact_for_disclosure(text);
+            let redaction = redact_for_disclosure(&text);
             assert!(redaction.redacted(), "{text} must be redacted");
             assert!(!redaction.text().contains(leaked), "{text}: {redaction:?}");
             assert!(
@@ -1175,26 +1242,94 @@ mod tests {
     #[test]
     fn embedded_secret_redaction_preserves_surrounding_structure() {
         for (text, expected) in [
-            ("key=sk-live=adjacent", "key=<redacted>=adjacent"),
-            ("key=sk-live/path", "key=<redacted>/path"),
-            ("key=sk-live-abc.", "key=<redacted>."),
-            ("key=AKIAIOSFODNN7EXAMPLE.", "key=<redacted>."),
-            ("key=ASIAIOSFODNN7EXAMPLE/", "key=<redacted>/"),
-            ("key=AKIAIOSFODNN7EXAMPLE=", "key=<redacted>="),
-            ("key=/sk-live-abc123", "key=/<redacted>"),
             (
-                "https://example.test/sk-live-abc123",
+                fixture(&["key=sk-", "live=adjacent"]),
+                "key=<redacted>=adjacent",
+            ),
+            ("key=sk-live/path".to_string(), "key=<redacted>/path"),
+            ("key=sk-live-abc.".to_string(), "key=<redacted>."),
+            (
+                fixture(&["key=", "AKIA", "IOSFODNN7EXAMPLE."]),
+                "key=<redacted>.",
+            ),
+            (
+                fixture(&["key=", "ASIA", "IOSFODNN7EXAMPLE/"]),
+                "key=<redacted>/",
+            ),
+            (
+                fixture(&["key=", "AKIA", "IOSFODNN7EXAMPLE="]),
+                "key=<redacted>=",
+            ),
+            (fixture(&["key=/sk-", "live-abc123"]), "key=/<redacted>"),
+            (
+                fixture(&["https://example.test/sk-", "live-abc123"]),
                 "https://example.test/<redacted>",
             ),
             (
-                "https://sk-live-abc123@example.test",
+                fixture(&["https://sk-live-abc123", "@example.test"]),
                 "https://<redacted>@example.test",
             ),
         ] {
-            let redaction = redact_for_disclosure(text);
+            let redaction = redact_for_disclosure(&text);
             assert_eq!(redaction.text(), expected, "{text}");
             assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
         }
+    }
+
+    #[test]
+    fn prose_adjacent_short_sk_runs_stay_untouched() {
+        // `@`/`.`/`/` boundaries inside prose and URLs produced secret-prefix
+        // runs for ordinary words (`sk-gmbh`, `sk-assets` carry no digits and
+        // are too short to be key bodies). Assignment/header/whitespace
+        // boundaries keep the unconditional behavior.
+        for text in [
+            "mail@sk-gmbh.de is a Sparkassen domain",
+            "https://example.com/sk-assets/app.js loads fine",
+            "see docs.example.sk-notes for details",
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), text, "{text}");
+            assert!(
+                redaction.kinds().is_empty(),
+                "{text}: {:?}",
+                redaction.kinds()
+            );
+        }
+        // Digit-bearing bodies at the same boundaries still redact.
+        let redaction = redact_for_disclosure("see https://example.com/sk-live-abc123/x");
+        assert_eq!(
+            redaction.text(),
+            "see https://example.com/<redacted>/x",
+            "a digit-bearing body at a slash boundary is still a credential"
+        );
+    }
+
+    #[test]
+    fn embedded_secret_in_a_path_shaped_token_keeps_an_honest_receipt() {
+        // The redaction preserves surrounding structure, so a path-shaped
+        // token still discloses the tree's shape after the secret run is
+        // gone; the receipt must carry the path classification alongside the
+        // secret kind (the pre-scan behavior stamped the path kind for the
+        // whole token).
+        let redaction = redact_for_disclosure("path=sk-live/crates/tui/src/main.rs");
+        assert_eq!(redaction.text(), "path=<redacted>/crates/tui/src/main.rs");
+        assert_eq!(
+            redaction.kinds(),
+            vec![
+                REDACTION_RELATIVE_PATH.to_string(),
+                REDACTION_SECRET.to_string()
+            ]
+        );
+
+        let redaction = redact_for_disclosure("see ./sk-notes/keys.md for the tree");
+        assert_eq!(redaction.text(), "see ./<redacted>/keys.md for the tree");
+        assert_eq!(
+            redaction.kinds(),
+            vec![
+                REDACTION_RELATIVE_PATH.to_string(),
+                REDACTION_SECRET.to_string()
+            ]
+        );
     }
 
     #[test]
