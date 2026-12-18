@@ -60,6 +60,31 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
         }
     }
 
+    struct StaticReadTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl ToolSpec for StaticReadTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "static read fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
     let ready = Arc::new(AtomicBool::new(false));
     let dir = tempfile::tempdir().unwrap();
     let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
@@ -158,6 +183,7 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
     // deferred fallback on the wire while the shell is hidden by that mode.
     let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
     registry.register(Arc::new(LiveTool("bash", ready.clone())));
+    registry.register(Arc::new(StaticReadTool("a_static")));
     let mut deferred = tool("a_static");
     deferred.defer_loading = Some(true);
     let mut policy = super::ToolSurfacePolicy::new(
@@ -184,7 +210,7 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
         AppMode::Plan,
         &mut fallback
     ));
-    let plan = super::mode_visible_catalog(&catalog, AppMode::Plan);
+    let plan = super::mode_visible_catalog(&catalog, AppMode::Plan, &policy.registry);
     assert_eq!(
         names(&super::active_tools_for_step(&plan, &active)),
         ["a_static"]
@@ -996,5 +1022,450 @@ fn synthesized_interpreter_tool_schemas_pass_the_moonshot_strict_gate() {
     assert!(
         crate::client::moonshot_parameters_prove_object(&relaxed_schema),
         "tool_search schema must keep its provable object root"
+    );
+}
+
+#[test]
+fn plan_catalog_fails_closed_and_exempts_tool_search() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
+    use std::sync::Arc;
+
+    // Deliberately does NOT override the Plan trait methods: proves the
+    // default-false fail-closed behavior for plugin/extra/dynamic tools.
+    struct DefaultCapabilityTool {
+        name: &'static str,
+        capabilities: Vec<ToolCapability>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSpec for DefaultCapabilityTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "default capability fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            self.capabilities.clone()
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    struct ReviewedCapabilityTool {
+        name: &'static str,
+        capabilities: Vec<ToolCapability>,
+        catalog_visible: bool,
+        admitted: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSpec for ReviewedCapabilityTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "reviewed capability fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            self.capabilities.clone()
+        }
+        fn plan_mode_catalog_visible(&self) -> bool {
+            self.catalog_visible
+        }
+        fn plan_mode_admits_non_read_only(&self) -> bool {
+            self.admitted
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::new(DefaultCapabilityTool {
+        name: "plugin_exec",
+        capabilities: vec![
+            ToolCapability::ExecutesCode,
+            ToolCapability::RequiresApproval,
+        ],
+    }));
+    registry.register(Arc::new(DefaultCapabilityTool {
+        name: "extra_write",
+        capabilities: vec![ToolCapability::WritesFiles],
+    }));
+    registry.register(Arc::new(DefaultCapabilityTool {
+        name: "dynamic_like",
+        capabilities: Vec::new(),
+    }));
+    registry.register(Arc::new(DefaultCapabilityTool {
+        name: "extra_read",
+        capabilities: vec![ToolCapability::ReadOnly],
+    }));
+    registry.register(Arc::new(ReviewedCapabilityTool {
+        name: "reviewed_visible",
+        capabilities: vec![ToolCapability::WritesFiles],
+        catalog_visible: true,
+        admitted: false,
+    }));
+    registry.register(Arc::new(ReviewedCapabilityTool {
+        name: "reviewed_admit",
+        capabilities: vec![ToolCapability::RequiresApproval],
+        catalog_visible: false,
+        admitted: true,
+    }));
+
+    let mut catalog: Vec<_> = [
+        "plugin_exec",
+        "extra_write",
+        "dynamic_like",
+        "extra_read",
+        "reviewed_visible",
+        "reviewed_admit",
+        "unregistered_entry",
+        super::TOOL_SEARCH_NAME,
+        "mcp_session-reader_read_session",
+        "mcp_session-reader_create_session",
+    ]
+    .into_iter()
+    .map(tool)
+    .collect();
+    for entry in &mut catalog {
+        entry.defer_loading = Some(true);
+    }
+    let names = |tools: &[crate::models::Tool]| {
+        tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&super::mode_visible_catalog(
+            &catalog,
+            AppMode::Plan,
+            &registry
+        )),
+        [
+            "extra_read",
+            "reviewed_visible",
+            "reviewed_admit",
+            "tool_search",
+            "mcp_session-reader_read_session",
+        ],
+        "unreviewed, unregistered, and write-capable MCP entries must fail closed"
+    );
+    let visible = super::mode_visible_catalog(&catalog, AppMode::Plan, &registry);
+    let all_active: HashSet<String> = catalog.iter().map(|t| t.name.clone()).collect();
+    let plan_request = super::active_tools_for_request(
+        &visible,
+        &all_active,
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("visible plan tools");
+    assert_eq!(
+        names(&plan_request),
+        [
+            "extra_read",
+            "reviewed_visible",
+            "reviewed_admit",
+            "tool_search",
+            "mcp_session-reader_read_session",
+        ]
+    );
+    assert_eq!(
+        names(&super::mode_visible_catalog(
+            &catalog,
+            AppMode::Agent,
+            &registry
+        )),
+        names(&catalog),
+        "Work keeps the full catalog"
+    );
+
+    // Search starts from an empty activation set: only visible matches are
+    // admitted, never every catalog name the query mentions.
+    let mut active = HashSet::new();
+    let mut cache = ToolActivationCache::default();
+    let search = super::execute_tool_search_in_mode_with_cache(
+        super::TOOL_SEARCH_NAME,
+        &json!({
+            "query": "plugin_exec|extra_write|dynamic_like|extra_read|reviewed_visible|reviewed_admit|unregistered_entry|tool_search|mcp_session-reader_read_session|mcp_session-reader_create_session",
+            "match": "regex"
+        }),
+        &catalog,
+        AppMode::Plan,
+        &registry,
+        &mut active,
+        &mut cache,
+        None,
+    )
+    .expect("plan search");
+    let rendered = serde_json::to_string(&search).expect("serialize search");
+    for hidden in [
+        "plugin_exec",
+        "extra_write",
+        "dynamic_like",
+        "unregistered_entry",
+        "mcp_session-reader_create_session",
+    ] {
+        assert!(!rendered.contains(hidden), "{hidden} leaked: {rendered}");
+        assert!(!active.contains(hidden), "{hidden} activated in Plan");
+    }
+    for visible in [
+        "extra_read",
+        "reviewed_visible",
+        "reviewed_admit",
+        "mcp_session-reader_read_session",
+    ] {
+        assert!(rendered.contains(visible), "{visible} missing: {rendered}");
+        assert!(active.contains(visible), "{visible} not activated");
+    }
+
+    // Default trait methods are fail-closed; visibility and admission are
+    // separate opt-ins.
+    for name in ["plugin_exec", "extra_write", "dynamic_like"] {
+        assert!(
+            registry.get(name).is_some_and(|spec| !spec.is_read_only()
+                && !spec.plan_mode_catalog_visible()
+                && !spec.plan_mode_admits_non_read_only()),
+            "{name} must inherit the default-false Plan gates"
+        );
+    }
+    assert!(registry.get("reviewed_visible").is_some_and(|spec| {
+        spec.plan_mode_catalog_visible() && !spec.plan_mode_admits_non_read_only()
+    }));
+    assert!(
+        registry
+            .get("reviewed_admit")
+            .is_some_and(|spec| spec.plan_mode_admits_non_read_only())
+    );
+}
+
+#[test]
+fn plan_catalog_keeps_per_action_read_only_families_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = crate::tools::spec::ToolContext::new(dir.path().to_path_buf());
+    let registry = crate::tools::ToolRegistryBuilder::new()
+        .with_file_tools()
+        .with_runtime_task_tools()
+        .with_harness_tool()
+        .with_rlm_tool(None, "test-model".to_string())
+        .build(context.clone());
+    let catalog = registry.to_api_tools();
+    let names = |tools: &[crate::models::Tool]| {
+        tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let visible = super::mode_visible_catalog(&catalog, AppMode::Plan, &registry);
+    let visible_names = names(&visible);
+    for expected in [
+        "tasks",
+        "github",
+        "automation",
+        "send_later",
+        "harness",
+        "write",
+        "edit",
+        "read",
+    ] {
+        assert!(
+            visible_names.iter().any(|name| name == expected),
+            "Plan must keep {expected} discoverable: {visible_names:?}"
+        );
+    }
+    for family in ["tasks", "github", "automation", "send_later", "harness"] {
+        assert!(
+            registry.get(family).is_some_and(|spec| {
+                spec.plan_mode_catalog_visible() && !spec.plan_mode_admits_non_read_only()
+            }),
+            "{family} keeps catalog visibility without admitting mutating actions"
+        );
+    }
+    assert!(
+        registry
+            .get("rlm")
+            .is_some_and(|spec| spec.plan_mode_catalog_visible())
+    );
+
+    // A fresh Plan turn registers the read-only variants; they stay visible
+    // through the normal read-only predicate.
+    let fresh_registry = crate::tools::ToolRegistryBuilder::new()
+        .with_runtime_read_only_task_tools()
+        .build(context);
+    let fresh_catalog = fresh_registry.to_api_tools();
+    let fresh_visible = super::mode_visible_catalog(&fresh_catalog, AppMode::Plan, &fresh_registry);
+    let fresh_names = names(&fresh_visible);
+    for expected in ["tasks", "github", "automation", "send_later"] {
+        assert!(
+            fresh_names.iter().any(|name| name == expected),
+            "fresh Plan must keep {expected}: {fresh_names:?}"
+        );
+    }
+}
+
+/// Live-native refresh/fallback in Plan must keep an unreviewed live tool
+/// hidden from the Plan view and fall back only to a reviewed visible tool.
+#[test]
+fn plan_live_refresh_hides_unreviewed_live_tools_and_falls_back_to_visible() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct UnreviewedLiveTool {
+        name: &'static str,
+        ready: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSpec for UnreviewedLiveTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "unreviewed live fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ExecutesCode]
+        }
+        fn runtime_availability(&self) -> Option<bool> {
+            Some(self.ready.load(Ordering::SeqCst))
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    struct ReviewedReadTool;
+
+    #[async_trait::async_trait]
+    impl ToolSpec for ReviewedReadTool {
+        fn name(&self) -> &str {
+            "reviewed_read"
+        }
+        fn description(&self) -> &str {
+            "reviewed read fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    let ready = Arc::new(AtomicBool::new(true));
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::new(UnreviewedLiveTool {
+        name: "live_unreviewed",
+        ready: ready.clone(),
+    }));
+    registry.register(Arc::new(ReviewedReadTool));
+    let mut reviewed = tool("reviewed_read");
+    reviewed.defer_loading = Some(true);
+    let mut live = tool("live_unreviewed");
+    live.defer_loading = Some(true);
+    let policy = super::ToolSurfacePolicy::new(
+        registry,
+        Some(vec![reviewed, live]),
+        AppMode::Plan,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        Some(vec!["reviewed_read".into(), "live_unreviewed".into()]),
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let names = |tools: &[Tool]| {
+        tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&super::mode_visible_catalog(
+            &policy.catalog,
+            AppMode::Plan,
+            &policy.registry
+        )),
+        ["reviewed_read"]
+    );
+    assert_eq!(
+        names(&policy.active.clone().unwrap_or_default()),
+        ["reviewed_read"]
+    );
+    let cache = ToolActivationCache::default();
+    let mut catalog = policy.catalog.clone();
+    let mut active = policy.active_names.clone();
+    let mut fallback = policy.initial_live_fallback.clone();
+    ready.store(false, Ordering::SeqCst);
+    assert!(policy.refresh_native_tools(
+        &mut catalog,
+        &mut active,
+        &cache,
+        AppMode::Plan,
+        &mut fallback
+    ));
+    assert_eq!(names(&catalog), ["reviewed_read"]);
+    assert_eq!(fallback.as_deref(), Some("reviewed_read"));
+    ready.store(true, Ordering::SeqCst);
+    assert!(policy.refresh_native_tools(
+        &mut catalog,
+        &mut active,
+        &cache,
+        AppMode::Plan,
+        &mut fallback
+    ));
+    assert!(names(&catalog).contains(&"live_unreviewed".to_string()));
+    assert_eq!(
+        names(&super::mode_visible_catalog(
+            &catalog,
+            AppMode::Plan,
+            &policy.registry
+        )),
+        ["reviewed_read"],
+        "re-ready unreviewed live tool must stay hidden from Plan"
+    );
+    assert_eq!(fallback.as_deref(), Some("reviewed_read"));
+    assert_eq!(
+        names(&super::active_tools_for_step(
+            &super::mode_visible_catalog(&catalog, AppMode::Plan, &policy.registry),
+            &active
+        )),
+        ["reviewed_read"]
     );
 }

@@ -113,6 +113,13 @@ pub struct WriteTool;
 
 #[async_trait]
 impl ToolSpec for WriteTool {
+    fn plan_mode_catalog_visible(&self) -> bool {
+        // Plan advertises the same file names as Work so the tool surface
+        // stays mode-stable; the Plan write gate still denies `write` at
+        // dispatch, and admission is intentionally not opted into.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "write"
     }
@@ -155,6 +162,13 @@ pub struct EditTool;
 
 #[async_trait]
 impl ToolSpec for EditTool {
+    fn plan_mode_catalog_visible(&self) -> bool {
+        // Plan advertises the same file names as Work so the tool surface
+        // stays mode-stable; the Plan write gate still denies `edit` at
+        // dispatch, and admission is intentionally not opted into.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "edit"
     }

@@ -15932,10 +15932,13 @@ async fn measure_production_mode_tool_catalogs() -> serde_json::Value {
         mode_metrics.insert(
             mode_name.to_string(),
             serde_json::json!({
-                "full": tool_catalog_surface_metrics(&super::tool_catalog::mode_visible_catalog(
-                    &build.surface.catalog,
-                    mode,
-                )),
+                "full": tool_catalog_surface_metrics(
+                    &super::tool_catalog::mode_visible_catalog(
+                        &build.surface.catalog,
+                        mode,
+                        &build.surface.registry,
+                    ),
+                ),
                 "active": tool_catalog_surface_metrics(&active),
             }),
         );
@@ -15986,6 +15989,10 @@ async fn runtime_contract_tool_metric_uses_canonical_mode_surfaces() {
             "create_goal",
             "get_goal",
             "update_goal",
+            "tasks",
+            "github",
+            "automation",
+            "send_later",
         ] {
             assert!(full.contains(required), "{mode} must include {required}");
         }
@@ -40228,4 +40235,317 @@ async fn forkguard_host_policies_reach_the_engine_and_turn_tool_context() {
             .build_tool_context(AppMode::Agent, false)
             .search_configured_only
     );
+}
+
+/// End-to-end Plan dispatch gate: unreviewed plugin/extra/dynamic and
+/// registered-but-unadvertised tools are denied with a permission error,
+/// read-only and reviewed opt-ins are admitted, write/edit stay advertised but
+/// are denied at dispatch, and per-action/MCP families enforce input-level
+/// read-only classification.
+#[tokio::test]
+async fn plan_dispatch_gate_denies_unreviewed_and_admits_reviewed_tools() {
+    use crate::llm_client::mock::MockLlmClient;
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
+    use std::sync::Arc;
+
+    // No Plan trait overrides: proves default-false fail-closed dispatch.
+    struct UnreviewedTool {
+        name: &'static str,
+        capabilities: Vec<ToolCapability>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSpec for UnreviewedTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "unreviewed fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            self.capabilities.clone()
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    fn tool_use(id: &str, name: &str, input: serde_json::Value) -> super::streaming::ToolUseState {
+        super::streaming::ToolUseState {
+            id: id.to_string(),
+            name: name.to_string(),
+            input,
+            caller: None,
+            thought_signature: None,
+            input_buffer: String::new(),
+            input_parse_error: None,
+            input_parse_proof: Default::default(),
+        }
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, _handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let mut registry = crate::tools::ToolRegistryBuilder::new()
+        .with_file_tools()
+        .with_todo_tool(engine.config.todos.clone())
+        .with_plan_tool(engine.config.plan_state.clone())
+        .with_remember_tool()
+        .with_runtime_task_tools()
+        .build(engine.build_tool_context(AppMode::Plan, false));
+    registry.register(Arc::new(UnreviewedTool {
+        name: "plugin_exec",
+        capabilities: vec![
+            ToolCapability::ExecutesCode,
+            ToolCapability::RequiresApproval,
+        ],
+    }));
+    registry.register(Arc::new(UnreviewedTool {
+        name: "extra_write",
+        capabilities: vec![ToolCapability::WritesFiles],
+    }));
+    registry.register(Arc::new(UnreviewedTool {
+        name: "dynamic_tool",
+        capabilities: Vec::new(),
+    }));
+    registry.register(Arc::new(UnreviewedTool {
+        name: "registered_not_in_catalog",
+        capabilities: vec![ToolCapability::WritesFiles],
+    }));
+
+    let mut catalog = registry.to_api_tools();
+    catalog.retain(|tool| tool.name != "registered_not_in_catalog");
+    catalog.push(api_tool("mcp_session-reader_read_session"));
+    catalog.push(api_tool("mcp_session-reader_create_session"));
+    assert!(catalog.iter().any(|tool| tool.name == "write"));
+    assert!(catalog.iter().any(|tool| tool.name == "edit"));
+    assert!(
+        !catalog
+            .iter()
+            .any(|tool| tool.name == "registered_not_in_catalog")
+    );
+
+    let surface = test_tool_surface(&engine, registry, Some(catalog), AppMode::Plan);
+    let visible = super::tool_catalog::mode_visible_catalog(
+        &surface.catalog,
+        AppMode::Plan,
+        &surface.registry,
+    );
+    let visible_names: Vec<&str> = visible.iter().map(|tool| tool.name.as_str()).collect();
+    for expected in ["read", "write", "edit", "remember", "tasks"] {
+        assert!(
+            visible_names.contains(&expected),
+            "Plan must advertise {expected}: {visible_names:?}"
+        );
+    }
+    for hidden in [
+        "plugin_exec",
+        "extra_write",
+        "dynamic_tool",
+        "registered_not_in_catalog",
+        "mcp_session-reader_create_session",
+    ] {
+        assert!(
+            !visible_names.contains(&hidden),
+            "Plan must hide {hidden}: {visible_names:?}"
+        );
+    }
+
+    let mut tool_uses = vec![
+        tool_use("plugin", "plugin_exec", json!({})),
+        tool_use("extra", "extra_write", json!({})),
+        tool_use("dynamic", "dynamic_tool", json!({})),
+        tool_use("registered", "registered_not_in_catalog", json!({})),
+        tool_use("read", "read", json!({"path": "receipt.txt"})),
+        tool_use(
+            "remember",
+            "remember",
+            json!({"note": "prefer small diffs"}),
+        ),
+        tool_use("update-plan", "update_plan", json!({"objective": "plan"})),
+        tool_use("write", "write", json!({"path": "out.txt", "content": "x"})),
+        tool_use(
+            "edit",
+            "edit",
+            json!({"path": "receipt.txt", "edits": [{"oldText": "a", "newText": "b"}]}),
+        ),
+        tool_use("tasks-list", "tasks", json!({"action": "list"})),
+        tool_use(
+            "tasks-create",
+            "tasks",
+            json!({"action": "create", "prompt": "x"}),
+        ),
+        tool_use("mcp-read", "mcp_session-reader_read_session", json!({})),
+        tool_use("mcp-create", "mcp_session-reader_create_session", json!({})),
+    ];
+    let mock = MockLlmClient::new(vec![]);
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let mut active = HashSet::new();
+    let mut budget = crate::tools::tool_call_budget::ToolCallBudget::new(surface.max_tool_calls);
+    let planned = engine
+        .plan_tool_calls(
+            &mock,
+            &mut turn,
+            &surface,
+            &mut tool_uses,
+            &surface.catalog,
+            Some(&surface.registry),
+            &mut active,
+            &mut budget,
+            AppMode::Plan,
+        )
+        .await;
+    let plan = |id: &str| {
+        planned
+            .plans
+            .iter()
+            .find(|plan| plan.id == id)
+            .unwrap_or_else(|| panic!("missing plan for {id}"))
+    };
+
+    for denied in [
+        "plugin",
+        "extra",
+        "dynamic",
+        "registered",
+        "write",
+        "edit",
+        "tasks-create",
+        "mcp-create",
+    ] {
+        let error = plan(denied)
+            .blocked_error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{denied} must be denied in Plan"));
+        assert!(
+            matches!(
+                error,
+                crate::tools::spec::ToolError::PermissionDenied { .. }
+            ),
+            "{denied} must fail with a permission error, got {error:?}"
+        );
+    }
+    assert!(
+        plan("write")
+            .blocked_error
+            .as_ref()
+            .is_some_and(|error| error.to_string().contains("modify files")),
+        "write/edit must still hit the Plan write gate"
+    );
+    for admitted in ["read", "remember", "update-plan", "tasks-list", "mcp-read"] {
+        assert!(
+            plan(admitted).blocked_error.is_none(),
+            "{admitted} must be admitted in Plan: {:?}",
+            plan(admitted).blocked_error
+        );
+    }
+}
+
+/// Hidden sub-agent transcript replays (`agents/*`) delegate to the same
+/// implementations as `agent`, so Plan must keep admitting them.
+#[tokio::test]
+async fn plan_dispatch_admits_hidden_agents_replay_aliases() {
+    use crate::llm_client::mock::MockLlmClient;
+
+    fn tool_use(id: &str, name: &str, input: serde_json::Value) -> super::streaming::ToolUseState {
+        super::streaming::ToolUseState {
+            id: id.to_string(),
+            name: name.to_string(),
+            input,
+            caller: None,
+            thought_signature: None,
+            input_buffer: String::new(),
+            input_parse_error: None,
+            input_parse_proof: Default::default(),
+        }
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, _handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let context = engine.build_tool_context(AppMode::Plan, false);
+    let client = DeepSeekClient::new(&Config {
+        api_key: Some("test-key".to_string()),
+        ..Config::default()
+    })
+    .expect("stub client");
+    let manager =
+        crate::tools::subagent::new_shared_subagent_manager(workspace.path().to_path_buf(), 4);
+    let mut runtime = SubAgentRuntime::new(
+        client,
+        DEFAULT_TEXT_MODEL.to_string(),
+        context.clone(),
+        false,
+        None,
+        manager.clone(),
+    )
+    .with_agent_tool_surface_options(
+        engine.agent_tool_surface_options(shell_policy_for_mode(AppMode::Plan, false)),
+    );
+    runtime.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
+    let registry = crate::tools::ToolRegistryBuilder::new()
+        .with_subagent_tools(manager, runtime)
+        .build(context);
+    let catalog = registry.to_api_tools();
+    assert!(!catalog.iter().any(|tool| tool.name == "agents/followup"));
+
+    let surface = test_tool_surface(&engine, registry, Some(catalog), AppMode::Plan);
+    let mut tool_uses = vec![
+        tool_use(
+            "message",
+            "agents/message",
+            json!({"agent_id": "child-1", "message": "hello"}),
+        ),
+        tool_use(
+            "followup",
+            "agents/followup",
+            json!({"agent_id": "child-1", "message": "continue"}),
+        ),
+        tool_use(
+            "interrupt",
+            "agents/interrupt",
+            json!({"agent_id": "child-1"}),
+        ),
+        tool_use(
+            "coordinate",
+            "agents/coordinate",
+            json!({"action": "propose", "decision_id": "d1", "subject": "scope"}),
+        ),
+    ];
+    let mock = MockLlmClient::new(vec![]);
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let mut active = HashSet::new();
+    let mut budget = crate::tools::tool_call_budget::ToolCallBudget::new(surface.max_tool_calls);
+    let planned = engine
+        .plan_tool_calls(
+            &mock,
+            &mut turn,
+            &surface,
+            &mut tool_uses,
+            &surface.catalog,
+            Some(&surface.registry),
+            &mut active,
+            &mut budget,
+            AppMode::Plan,
+        )
+        .await;
+    for plan in &planned.plans {
+        assert!(
+            plan.blocked_error.is_none(),
+            "hidden replay alias {} must be admitted in Plan: {:?}",
+            plan.name,
+            plan.blocked_error
+        );
+    }
 }

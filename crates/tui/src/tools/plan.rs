@@ -398,6 +398,12 @@ impl UpdatePlanTool {
 
 #[async_trait]
 impl ToolSpec for UpdatePlanTool {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Hidden transcript-replay spelling for the bounded Plan artifact;
+        // mutates only session-owned plan state, never workspace files.
+        true
+    }
+
     fn name(&self) -> &'static str {
         "update_plan"
     }

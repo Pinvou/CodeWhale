@@ -1588,6 +1588,31 @@ pub trait ToolSpec: Send + Sync {
         self.is_read_only()
     }
 
+    /// Pinvou fork: whether Plan mode keeps this built-in tool visible in the
+    /// model-facing catalog and `tool_search` even though its static
+    /// capabilities are not read-only. The default is false so plugin,
+    /// host-extra, and runtime dynamic tools are hidden unless reviewed.
+    ///
+    /// Visibility is not execution admission: catalog entries carry no call
+    /// input, so per-action tools (for example `tasks`, whose read actions
+    /// are safe and mutating actions are not) and legacy file spellings opt
+    /// in here to stay discoverable while every concrete non-read-only call
+    /// still has to pass [`Self::plan_mode_admits_non_read_only`] or the Plan
+    /// dispatch gate denies it.
+    fn plan_mode_catalog_visible(&self) -> bool {
+        false
+    }
+
+    /// Pinvou fork: whether Plan mode explicitly admits this reviewed
+    /// built-in tool at dispatch even when the concrete call is not
+    /// read-only. The default is false so plugin, host-extra, and runtime
+    /// dynamic tools fail closed; each opt-in must be justified as an entry
+    /// on this security allow-list. Independent Plan gates (command
+    /// execution, file writes, mutating MCP) still apply after admission.
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        false
+    }
+
     /// Returns whether this tool can be executed in parallel with others.
     fn supports_parallel(&self) -> bool {
         false
