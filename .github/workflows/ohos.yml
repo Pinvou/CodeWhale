@@ -54,6 +54,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-ohos
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          # This is the only cross-target build lane; keep its artifacts out
+          # of the host-target caches ci.yml seeds.
+          prefix-key: ohos-aarch64-unknown-linux-ohos
+          save-if: ${{ github.ref == 'refs/heads/pinvou3-clean' || github.ref == 'refs/heads/main' }}
       - name: Install OpenHarmony native SDK
         id: ohos-sdk
         # Pin the action: it downloads a published OpenHarmony SDK and verifies

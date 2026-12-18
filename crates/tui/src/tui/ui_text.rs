@@ -239,8 +239,12 @@ pub(super) fn char_display_width(ch: char) -> usize {
         // Enclosed Alphanumerics (U+2460-U+24FF), Dingbat Circled Digits
         // (U+2776-U+2793), and Circled Numbers on Black Square (U+3248-U+324F)
         // have East Asian Width "Ambiguous" but are rendered as 2 columns in
-        // CJK terminals. unicode-width's width() conservatively reports 1; we
-        // match the terminal. (#4479)
+        // CJK terminals (#4479). The vendored unicode-width 0.2.3 patch
+        // already reports 2 for these, so this arm is a no-op there — it
+        // stays as the un-patched guard: parent Pinvou workspaces still
+        // resolve patches/unicode-width-0.2.2, whose width() reports 1.
+        // Keep the ranges in sync with the patch's
+        // `is_circled_display_override`.
         '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{3248}'..='\u{324F}' => 2,
         _ => {
             // `width()` returns `None` for control/unassigned chars (default them to

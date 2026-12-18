@@ -54,7 +54,8 @@ describe("declared Node engines", () => {
     // Node 22.12 while vitest still accepts it (review 6027839559), so
     // exact equality with one toolchain cannot express the contract.
     // Instead, every floor the declared range advertises must be accepted
-    // by all three installed toolchains, and known-rejected versions must
+    // by all four installed toolchains (vitest, eslint, wrangler, next),
+    // and known-rejected versions must
     // stay out. An unrecognised range shape fails here loudly instead of
     // silently passing.
     const read = (url: string): { engines?: { node?: string } } =>

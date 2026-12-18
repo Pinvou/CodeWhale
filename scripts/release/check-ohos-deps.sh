@@ -95,17 +95,17 @@ require_pattern \
   scripts/ohos-env.sh \
   '^export CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos="?[$]cmake_toolchain"?$' \
   "the POSIX CMAKE_TOOLCHAIN_FILE target assignment"
-require_literal \
+require_pattern \
   scripts/ohos-env.ps1 \
-  '$cmakeSdkToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")' \
+  '^\$cmakeSdkToolchain = .*\[System\.IO\.Path\]::Combine\([$]sdk, "?build"?, "?cmake"?, "?ohos\.toolchain\.cmake"?\)' \
   "the Windows SDK CMake toolchain path"
-require_literal \
+require_pattern \
   scripts/ohos-env.ps1 \
-  'Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$target" -Value $cmakeSdkToolchain' \
+  '^Set-Item -Path "?Env:CMAKE_TOOLCHAIN_FILE_[$]target"? -Value "?[$]cmakeSdkToolchain"?$' \
   "the Windows CMAKE_TOOLCHAIN_FILE target assignment"
-require_literal \
+require_pattern \
   scripts/ohos-env.ps1 \
-  '$env:CMAKE_GENERATOR = "Ninja"' \
+  '^[[:space:]]*\$env:CMAKE_GENERATOR = "?Ninja"[[:space:]]*$' \
   "the Windows OHOS CMake generator default"
 
 if grep -qF -- '$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER = $clang' scripts/ohos-env.ps1; then
@@ -137,6 +137,41 @@ if [ "${ohos_smoke_out}" != "$(printf '%s\n%s' "$ohos_expected_sdk" "$ohos_expec
 fi
 rm -rf "$ohos_smoke_parent"
 trap - EXIT
+
+# The PowerShell setup script gets the same treatment when pwsh is available
+# (ubuntu-latest runners ship it): the Ninja generator default and the
+# absolute toolchain export are behavioral contracts, not just lines to grep.
+if command -v pwsh >/dev/null 2>&1; then
+  ohos_pwsh_parent="$(mktemp -d)"
+  trap 'rm -rf "$ohos_pwsh_parent"' EXIT
+  ohos_pwsh_sdk="$ohos_pwsh_parent/ps sdk with spaces"
+  mkdir -p "$ohos_pwsh_sdk/llvm/bin" "$ohos_pwsh_sdk/llvm/lib" "$ohos_pwsh_sdk/sysroot" "$ohos_pwsh_sdk/build/cmake"
+  : > "$ohos_pwsh_sdk/llvm/bin/clang.exe"
+  : > "$ohos_pwsh_sdk/llvm/bin/clang++.exe"
+  : > "$ohos_pwsh_sdk/llvm/bin/llvm-ar.exe"
+  : > "$ohos_pwsh_sdk/llvm/bin/libclang.dll"
+  : > "$ohos_pwsh_sdk/sysroot/.keep"
+  : > "$ohos_pwsh_sdk/build/cmake/ohos.toolchain.cmake"
+  ohos_pwsh_rc=0
+  (cd "$ohos_pwsh_parent" && OHOS_NATIVE_SDK="ps sdk with spaces" OHOS_PWSH_SCRIPT="$repo_root/scripts/ohos-env.ps1" pwsh -NoProfile -Command '
+. $env:OHOS_PWSH_SCRIPT
+if ($env:CMAKE_GENERATOR -ne "Ninja") { exit 2 }
+$toolchain = $env:CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos
+if (-not $toolchain) { exit 3 }
+if (-not [System.IO.Path]::IsPathRooted($toolchain)) { exit 4 }
+if ((Split-Path -Leaf $toolchain) -ne "ohos.toolchain.cmake") { exit 5 }
+if (-not [System.IO.Path]::IsPathRooted($env:OHOS_NATIVE_SDK)) { exit 6 }
+$linker = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER
+if (-not $linker -or -not (Split-Path -Leaf $linker).StartsWith("ohos-clang")) { exit 7 }
+exit 0
+') || ohos_pwsh_rc=$?
+  if [ "$ohos_pwsh_rc" -ne 0 ]; then
+    echo "::error::scripts/ohos-env.ps1 failed the pwsh smoke (Ninja default + absolute exports) from a relative spaced SDK: exit $ohos_pwsh_rc" >&2
+    exit 1
+  fi
+  rm -rf "$ohos_pwsh_parent"
+  trap - EXIT
+fi
 
 echo "OHOS environment and linker wrapper contract OK."
 

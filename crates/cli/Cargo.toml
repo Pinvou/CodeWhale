@@ -32,7 +32,7 @@ codewhale-secrets = { path = "../secrets", version = "0.9.12" }
 codewhale-state = { path = "../state", version = "0.9.12" }
 codewhale-telemetry = { path = "../telemetry", version = "0.9.12" }
 chrono.workspace = true
-console = "0.16"
+console = "0.16.3"
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

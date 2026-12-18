@@ -221,3 +221,47 @@ test("website: Termux never downloads a Linux binary", t => {
   assert.equal(fs.existsSync(path.join(f.destination, "codewhale")), false);
   f.untouched();
 });
+
+// The GLIBC preflight is unreachable through the end-to-end fixtures above
+// (they install on a faked Darwin host), so exercise it directly: a fixture
+// binary carrying GLIBC_99.9 always loses against any real host glibc, which
+// drives the error path whose wording distinguishes the current static-musl
+// assets from the older GNU arm64 builds (round-5 review: that wording had
+// no coverage). The installer is a straight-through script with no main
+// guard, so the harness sources its function preamble only, cut at the
+// first executable statement of the install flow.
+test("archive: glibc preflight reports the musl-static guidance for too-old hosts", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cw-glibc-preflight-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, "codewhale-glibc-fixture");
+  // 2.35 and 99.9 both appear: the preflight must reject on the HIGHEST
+  // requirement, not the first one it happens to scan.
+  fs.writeFileSync(bin, "\x7fELF-fixture\x00GLIBC_2.35\x00GLIBC_99.9\x00");
+  const script = path.join(repo, "scripts", "release", "install.sh");
+  const lines = fs.readFileSync(script, "utf8").split("\n");
+  const mainAt = lines.findIndex((line) => line.startsWith('case "$BIN_DIR" in'));
+  assert.ok(mainAt > 0, "release installer layout changed; update this harness");
+  const preamble = lines.slice(0, mainAt).join("\n");
+  function preflight(extraEnv, target) {
+    return spawnSync(
+      "bash",
+      ["-c", `${preamble}\npreflight_glibc '${target}'`],
+      { env: { ...process.env, ...extraEnv }, encoding: "utf8", timeout: 10000 },
+    );
+  }
+
+  const blocked = preflight({}, bin);
+  assert.equal(blocked.status, 1, blocked.stderr);
+  assert.match(blocked.stderr, /requires GLIBC_99\.9/);
+  assert.match(blocked.stderr, /static \(musl\) builds/);
+  assert.match(blocked.stderr, /GNU libc builds linked against glibc 2\.39/);
+  assert.match(blocked.stderr, /cargo install codewhale-cli --locked/);
+
+  const bypassed = preflight({ CODEWHALE_SKIP_GLIBC_CHECK: "1" }, bin);
+  assert.equal(bypassed.status, 0, bypassed.stderr);
+
+  const clean = path.join(root, "codewhale-clean-fixture");
+  fs.writeFileSync(clean, "\x7fELF-fixture without glibc markers");
+  const passThrough = preflight({}, clean);
+  assert.equal(passThrough.status, 0, passThrough.stderr);
+});

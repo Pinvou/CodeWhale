@@ -282,12 +282,16 @@ html[lang="ko"] h3 {
 }
 
 @media (max-width: 640px) {
+  /* Unlayered on purpose: the hero spans pair `font-cjk` with `text-5xl`,
+     and utilities outrank anything declared in @layer base regardless of
+     specificity, so layering this clamp would let the 3rem utility win and
+     overflow the viewport again. Same pattern as h1.font-display above. */
+  h1 .font-cjk {
+    display: inline-block;
+    font-size: clamp(1.6rem, 7.5vw, 2.2rem);
+    overflow-wrap: anywhere;
+  }
   @layer base {
-    h1 .font-cjk {
-      display: inline-block;
-      font-size: clamp(1.6rem, 7.5vw, 2.2rem);
-      overflow-wrap: anywhere;
-    }
     /* Keep headings inside the viewport without inserting awkward English hyphens. */
     h1, h2 { hyphens: auto; }
     html[lang="en"] h1,

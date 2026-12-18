@@ -7552,6 +7552,122 @@ async fn narrowed_refresh_keeps_the_original_grant_across_restart() {
 }
 
 #[tokio::test]
+async fn restart_with_an_empty_scope_token_and_a_retained_grant_sends_the_grant() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+
+    let mock = OAuthMcpMock::spawn().await;
+    let url = mock.url();
+    mock.set_token_scope("");
+    seed_oauth_tokens_with_scope(
+        "wikiserver",
+        &url,
+        "cw-test-access",
+        "rt-live",
+        Some(1),
+        Some("read write"),
+    );
+    // The exact regression shape this pins: legacy persistence kept a
+    // non-empty `granted_scopes` record alongside a token response whose raw
+    // `scope` is the empty string. Restarting on that file must install the
+    // retained grant as rmcp's internal grant; handing rmcp the raw response
+    // would leave an internal grant of [""] disjoint from every refresh
+    // scope and fail the refresh before any request is sent.
+    let mut stored = oauth::load_oauth_tokens("wikiserver", &url)
+        .unwrap()
+        .expect("seeded tokens load");
+    stored.granted_scopes = Some(vec!["read".to_string(), "write".to_string()]);
+    stored.expires_at = Some(1);
+    oauth::save_oauth_tokens(&stored).unwrap();
+
+    let mut mcp_config = McpConfig::default();
+    mcp_config.servers.insert(
+        "wikiserver".to_string(),
+        mock_oauth_server_config(mock.addr),
+    );
+    let mut pool = McpPool::new(mcp_config);
+    let errors = pool.connect_all().await;
+    assert!(
+        errors.is_empty(),
+        "an empty-scope token with a retained grant must still refresh: {errors:?}"
+    );
+    assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 1);
+    let bodies = mock.token_request_bodies.lock().unwrap();
+    let body = &bodies[0];
+    assert!(
+        body.contains("scope=read+write") || body.contains("scope=read%20write"),
+        "the restart refresh must send the retained grant despite the empty token scope: {body}"
+    );
+    drop(bodies);
+    mock.task.abort();
+}
+
+#[tokio::test]
+async fn in_session_refresh_scopes_follow_a_scope_qualified_refresh_response() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+
+    let mock = OAuthMcpMock::spawn().await;
+    let url = mock.url();
+    // Legacy record: a scope-less token response with no persisted grant,
+    // so the runtime is built without refresh scopes.
+    mock.set_token_scope("");
+    seed_oauth_tokens_with_scope(
+        "wikiserver",
+        &url,
+        "cw-test-access",
+        "rt-live",
+        Some(1),
+        Some(""),
+    );
+    let config = mock_oauth_server_config(mock.addr);
+    let runtime = oauth::McpOAuthRuntime::from_server_config(
+        "wikiserver",
+        &config,
+        Default::default(),
+    )
+    .await
+    .unwrap()
+    .expect("stored tokens build a runtime");
+
+    // Refresh #1 runs with an empty grant (no scope parameter); the mock
+    // answers with a scope-qualified response, which persist_if_needed must
+    // turn into the persisted grant.
+    mock.set_token_scope("read write");
+    runtime
+        .force_refresh()
+        .await
+        .expect("first refresh succeeds");
+
+    // Refresh #2 on the SAME runtime: only the live-manager
+    // set_refresh_scopes update makes the request carry the new grant.
+    runtime
+        .force_refresh()
+        .await
+        .expect("second refresh succeeds");
+    let bodies = mock.token_request_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "two forced refreshes, two token requests");
+    let first = &bodies[0];
+    let second = &bodies[1];
+    assert!(
+        !first.contains("scope="),
+        "the legacy empty-grant runtime must not invent a scope: {first}"
+    );
+    assert!(
+        second.contains("scope=read+write") || second.contains("scope=read%20write"),
+        "the live manager must adopt the refreshed grant in-session: {second}"
+    );
+    drop(bodies);
+    mock.task.abort();
+}
+
+#[tokio::test]
 async fn stored_tokens_still_load_when_the_authorization_server_omits_issuer() {
     let _env = crate::test_support::lock_test_env();
     let dir = tempfile::tempdir().unwrap();

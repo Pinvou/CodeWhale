@@ -2,6 +2,24 @@
 # fail early with a clear message if it is missing, and put it on PATH.
 $ErrorActionPreference = "Stop"
 
+# This script only serves the aarch64-pc-windows-msvc build leg, so the
+# driver must itself default to an ARM64 target: aws-lc-sys's CMake does not
+# pass --target per file, it relies on the clang-cl default matching. The
+# default target triple from `--version` is the only reliable discriminator —
+# on windows-11-arm an emulated x64 clang-cl.exe first on PATH would
+# otherwise be selected and silently misdirect the ARM64 assembly.
+function Get-ClangClTarget([string]$Path) {
+    try {
+        $output = & $Path --version 2>$null
+    } catch {
+        return $null
+    }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $targetLine = $output | Select-String -Pattern '^Target:\s*(.+?)\s*$'
+    if ($targetLine) { return $targetLine.Matches[0].Groups[1].Value }
+    return $null
+}
+
 $candidates = @()
 $onPath = Get-Command clang-cl.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($onPath) {
@@ -27,7 +45,7 @@ foreach ($root in $programFiles) {
 if (${env:ProgramFiles(x86)}) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere) {
-        $installPaths = & $vswhere -all -products * -property installationPath 2>$null
+        $installPaths = & $vswhere -all -products * -requires VC.Llvm.Clang -property installationPath 2>$null
         foreach ($installPath in $installPaths) {
             if (-not $installPath) { continue }
             foreach ($arch in @("ARM64", "x64")) {
@@ -37,11 +55,26 @@ if (${env:ProgramFiles(x86)}) {
     }
 }
 
-$clangClPath = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-if (-not $clangClPath) {
-    throw "clang-cl.exe is required for aws-lc-sys Windows ARM64 assembly but was not found; install the LLVM/Clang component"
+$selected = $null
+$inspected = @()
+foreach ($candidate in ($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) })) {
+    $target = Get-ClangClTarget $candidate
+    if ($target) {
+        $inspected += "$candidate [$target]"
+        if ($target -match '(?i)aarch64|arm64') {
+            $selected = $candidate
+            break
+        }
+    } else {
+        $inspected += "$candidate [unrunnable]"
+    }
+}
+if (-not $selected) {
+    $found = if ($inspected.Count -gt 0) { $inspected -join '; ' } else { "no clang-cl.exe found on PATH, in LLVM/Visual Studio installs, or via vswhere" }
+    throw "clang-cl.exe targeting aarch64-pc-windows-msvc is required for aws-lc-sys Windows ARM64 assembly but was not found. Candidates inspected: $found. Install the LLVM/Clang component for ARM64 (the LLVM ARM64 build, or the VS 'C++ Clang Compiler for ARM64' component)."
 }
 
+$clangClPath = $selected
 $binDir = Split-Path -Parent $clangClPath
 if ($env:GITHUB_PATH -and (($env:PATH -split ';') -notcontains $binDir)) {
     $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
@@ -50,3 +83,4 @@ if ($env:GITHUB_PATH -and (($env:PATH -split ';') -notcontains $binDir)) {
 if ($LASTEXITCODE -ne 0) {
     throw "clang-cl failed to run: $clangClPath"
 }
+Write-Host "Selected $clangClPath (Target: $(Get-ClangClTarget $clangClPath))"

@@ -638,7 +638,11 @@ impl McpOAuthRuntime {
         };
         // RFC 6749 §6: a refresh never changes the refresh token's grant, so
         // a refreshed response whose `scope` is narrower than the retained
-        // original grant must not shrink the grant we persist.
+        // original grant must not shrink the grant we persist. The retained
+        // grant also wins over a *broader* response scope: rmcp keeps its
+        // own original grant the same way (`stored_grant`), so both sides of
+        // the refresh contract stay aligned even when a provider returns
+        // more than it was asked for.
         let granted_scopes = last
             .as_ref()
             .and_then(|previous| {
@@ -670,7 +674,10 @@ impl McpOAuthRuntime {
         drop(last);
         if let Some(refresh_scopes) = refresh_scopes {
             // Keep the live manager's refresh scopes aligned with the newly
-            // persisted grant after an in-session scope change.
+            // persisted grant after an in-session scope change. An empty
+            // list is fine here even though `manager_from_stored_tokens`
+            // skips the call in that case: rmcp omits the scope parameter
+            // for an empty list, so both shapes send the same request.
             let mut manager = self.inner.manager.lock().await;
             manager.set_refresh_scopes(refresh_scopes);
         }

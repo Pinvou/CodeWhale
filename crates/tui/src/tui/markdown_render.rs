@@ -2203,7 +2203,10 @@ fn markdown_grapheme_width(grapheme: &str, col: usize) -> usize {
         return match ch {
             // Enclosed alphanumerics, dingbat circled digits, and circled
             // numbers on black square render as 2 columns in CJK terminals
-            // even though unicode-width reports 1. (#4479)
+            // (#4479). No-op under the vendored unicode-width 0.2.3 patch
+            // (its `is_circled_display_override` already reports 2); kept in
+            // sync as the guard for parent workspaces still on the 0.2.2
+            // patch, whose width() reports 1.
             '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{3248}'..='\u{324F}' => 2,
             _ => ch.width().unwrap_or(1),
         };
