@@ -2401,7 +2401,13 @@ fn validate_registered_launch_spec(
     // specs persisted it without the stamp: migrate the ambiguous deny ledger
     // on this comparison clone instead of rejecting an otherwise identical
     // durable run. Persistence happens on the load/save path, not here.
+    // `expected` is migrated too: today every derivation starts from empty
+    // ledgers (parent_runtime_profile is None at all call sites), so the
+    // idempotent call is a no-op - migrating both sides removes the trap
+    // where a future caller deriving `expected` from a deny-carrying parent
+    // profile would make two identically-ambiguous specs reject each other.
     registered_identity.migrate_ambiguous_deny_ledgers();
+    expected_identity.migrate_ambiguous_deny_ledgers();
     registered_identity.objective.clear();
     expected_identity.objective.clear();
     if let Some(manifest) = registered_identity.launch_manifest.as_mut() {
