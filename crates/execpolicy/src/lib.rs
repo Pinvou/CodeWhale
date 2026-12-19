@@ -521,7 +521,7 @@ impl ExecPolicyEngine {
             })
             .collect();
 
-        let matched = rulesets
+        rulesets
             .effective(mode)
             .flat_map(|ruleset| {
                 ruleset
@@ -619,8 +619,7 @@ impl ExecPolicyEngine {
                 }
             })
             .max_by_key(|(layer, rule)| (*layer, rule.action, ask_rule_specificity(rule)))
-            .map(|(_, rule)| (*rule).clone());
-        matched
+            .map(|(_, rule)| (*rule).clone())
     }
 
     /// Records an approval key for the current session so subsequent checks skip approval.
