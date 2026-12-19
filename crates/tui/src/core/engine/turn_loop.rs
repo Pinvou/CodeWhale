@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::dispatch::{
-    bounded_raw_arguments_excerpt, normalize_schema_json_containers,
-    parse_completed_tool_input_for_provider,
+    bounded_raw_arguments_excerpt, malformed_tool_arguments_error,
+    normalize_schema_json_containers, parse_completed_tool_input_for_provider,
 };
 use super::*;
 use crate::core::authority::{ToolPermission, resolve_tool_permission};
@@ -818,6 +818,7 @@ struct StreamOutcome {
     /// blocks are parked here instead of being overwritten by the next one.
     completed_thinking: Vec<ContentBlock>,
     tool_uses: Vec<ToolUseState>,
+    unfinished_native_tools: std::collections::HashSet<String>,
     /// Mint ownership from this request's pre-stream receipt (Moonshot
     /// only; empty otherwise). Dispatch claims minted spellings only
     /// through it (review 5915692444).
@@ -849,6 +850,7 @@ struct StreamOutcome {
     first_token_at: Option<Instant>,
     request_dispatched_at: Instant,
     stream_error: Option<TurnFailure>,
+    tool_continuation_refused: bool,
     rate_limit_interrupted: bool,
 }
 
@@ -1162,6 +1164,22 @@ fn merge_stream_usage(total: &mut Usage, update: Usage) {
             &mut current.tool_search_requests,
             update.tool_search_requests,
         );
+    }
+}
+
+fn clear_opaque_responses_reasoning(blocks: &mut [ContentBlock]) {
+    for block in blocks {
+        if let ContentBlock::Thinking { state, .. } = block {
+            *state = None;
+        }
+    }
+}
+
+fn benchmark_native_tool_refused() -> ToolResult {
+    ToolResult {
+        content: "Tool call skipped because the tool budget forbids it.".to_owned(),
+        success: false,
+        metadata: Some(json!({"side_effect_status": "not_started"})),
     }
 }
 
@@ -1628,6 +1646,7 @@ impl Engine {
         // that owes work never finishes silently.
         let mut final_report_sent = false;
         let mut context_recovery_attempts = 0u8;
+        let mut last_replay_recovery: Option<(usize, bool)> = None;
         let mut image_rejection_recovered = false;
         let mut tool_policy = tool_policy;
         let mut mode = tool_policy.mode;
@@ -1944,12 +1963,15 @@ impl Engine {
                 billed_input_tokens =
                     billed_input_tokens.map(|billed| billed.saturating_sub(tokens as u64));
             }
-            let prepared = if crate::compaction::compaction_pressure_reached_with_billed(
-                &self.session.messages,
-                self.session.system_prompt.as_ref(),
-                &auto_compaction_config,
-                billed_input_tokens,
-            ) {
+            // Measure the result of replay recovery before considering any
+            // other automatic compaction on the same model step.
+            let prepared = if last_replay_recovery.is_none()
+                && crate::compaction::compaction_pressure_reached_with_billed(
+                    &self.session.messages,
+                    self.session.system_prompt.as_ref(),
+                    &auto_compaction_config,
+                    billed_input_tokens,
+                ) {
                 Some(self.prepare_compaction_envelope(auto_compaction_config))
             } else {
                 None
@@ -2151,12 +2173,13 @@ impl Engine {
                 })
                 .sum::<usize>();
             let estimated_input = self.estimated_input_tokens().saturating_add(host_input);
-            if let Some(budget) = route_context_budget_for_route(
+            let route_budget = route_context_budget_for_route(
                 self.api_provider,
                 &self.session.model,
                 self.active_route_limits,
                 estimated_input,
-            ) {
+            );
+            if let Some(budget) = route_budget {
                 let input_budget =
                     usize::try_from(budget.input_budget_ceiling).unwrap_or(usize::MAX);
                 let triggered = estimated_input > input_budget;
@@ -2198,9 +2221,11 @@ impl Engine {
                     "resolved route context budget"
                 );
                 if triggered {
-                    if context_recovery_attempts >= MAX_CONTEXT_RECOVERY_ATTEMPTS {
+                    if context_recovery_attempts >= MAX_CONTEXT_RECOVERY_ATTEMPTS
+                        || last_replay_recovery.is_some_and(|(_, recovered)| !recovered)
+                    {
                         let message = format!(
-                            "Context remains above model limit after {MAX_CONTEXT_RECOVERY_ATTEMPTS} recovery attempts \
+                            "Context remains above model limit after {context_recovery_attempts} recovery attempts \
                          (~{estimated_input} token estimate, ~{input_budget} budget). Please run /compact or /clear."
                         );
                         turn_error = Some(TurnFailure::runtime(message.clone()));
@@ -2212,7 +2237,7 @@ impl Engine {
                     }
 
                     if self
-                        .recover_context_overflow(client.as_ref(), "preflight token budget")
+                        .recover_context_overflow(client.as_ref(), "preflight token budget", 0)
                         .await
                     {
                         context_recovery_attempts = context_recovery_attempts.saturating_add(1);
@@ -2463,6 +2488,7 @@ impl Engine {
                 self.config.host.omit_legacy_context_updates,
                 self.config.host.model_history_projection.as_ref(),
             );
+            let pending_recovery_nudge = request_recovery_nudge.take();
             let mut request = prepare_primary_turn_request(PrimaryTurnRequest {
                 model: self.session.model.clone(),
                 messages: {
@@ -2476,10 +2502,10 @@ impl Engine {
                     {
                         input_context = None;
                     }
-                    // `take` is what keeps this request-scoped: the nudge is
-                    // spent here and never reaches `self.session.messages`.
-                    if let Some(nudge) = request_recovery_nudge.take() {
-                        messages.push(nudge);
+                    // Keep the nudge out of saved history and restore it if
+                    // replay overflow discards this request before dispatch.
+                    if let Some(nudge) = &pending_recovery_nudge {
+                        messages.push(nudge.clone());
                     }
                     messages
                 },
@@ -2560,6 +2586,71 @@ impl Engine {
                 self.settle_steers_on_interrupt().await;
                 return (TurnOutcomeStatus::Interrupted, None);
             }
+            // Mixed Responses items are counted only if the exact outbound
+            // adapter verified and included them. The generic history estimate
+            // stays usable after switching credentials or protocols.
+            if let Ok((call, _)) = &preparation
+                && call.extra_mixed_replay_tokens > 0
+                && let Some(budget) = route_budget
+            {
+                let extra_replay_tokens = call.extra_mixed_replay_tokens;
+                let input_budget =
+                    usize::try_from(budget.input_budget_ceiling).unwrap_or(usize::MAX);
+                // The live history can gain diagnostics after the preflight estimate.
+                let current_input = self.estimated_input_tokens().saturating_add(host_input);
+                let with_replay = current_input.saturating_add(extra_replay_tokens);
+                if with_replay > input_budget {
+                    if estimated_input <= input_budget
+                        && context_recovery_attempts < MAX_CONTEXT_RECOVERY_ATTEMPTS
+                        && last_replay_recovery
+                            .is_none_or(|(before, recovered)| recovered && with_replay < before)
+                    {
+                        let revision = self.session.messages_revision;
+                        context_recovery_attempts = context_recovery_attempts.saturating_add(1);
+                        let recovered = self
+                            .recover_context_overflow(
+                                client.as_ref(),
+                                "verified Responses replay exceeds input budget",
+                                host_input.saturating_add(extra_replay_tokens),
+                            )
+                            .await;
+                        if self.cancel_token.is_cancelled()
+                            || !request_context::admissions_are_current(
+                                host_context.as_ref(),
+                                input_context.as_ref(),
+                                history_admission.as_ref(),
+                            )
+                            || call
+                                .request_admission
+                                .as_ref()
+                                .is_some_and(|admission| !admission.check())
+                        {
+                            self.settle_steers_on_interrupt().await;
+                            return (TurnOutcomeStatus::Interrupted, None);
+                        }
+                        if recovered || self.session.messages_revision != revision {
+                            // A changed history may no longer carry the replay
+                            // bytes reserved for compaction. Reprepare once to
+                            // measure it, even when the old target was missed.
+                            // A failed pass cannot authorize another paid pass.
+                            last_replay_recovery = Some((with_replay, recovered));
+                            request_recovery_nudge = pending_recovery_nudge;
+                            continue;
+                        }
+                    }
+                    let message = format!(
+                        "Context exceeds the model limit (~{with_replay} tokens including Responses replay, ~{input_budget} budget). Please run /compact or /clear."
+                    );
+                    let _ = self
+                        .tx_event
+                        .send(Event::error(ErrorEnvelope::context_overflow(
+                            message.clone(),
+                        )))
+                        .await;
+                    return TurnFailure::runtime(message).finish(turn);
+                }
+            }
+            last_replay_recovery = None;
             let prepared_stream = preparation.as_ref().ok().map(|(call, _)| call.clone());
             let operation_id = match preparation.as_ref().ok() {
                 Some((_, identity)) => {
@@ -2656,6 +2747,7 @@ impl Engine {
                             .recover_context_overflow(
                                 client.as_ref(),
                                 "provider context-length rejection",
+                                0,
                             )
                             .await
                     {
@@ -2745,10 +2837,11 @@ impl Engine {
                 current_text_visible,
                 current_thinking,
                 current_thinking_signature,
-                current_thinking_state,
+                mut current_thinking_state,
                 current_thinking_details,
                 mut completed_thinking,
                 mut tool_uses,
+                unfinished_native_tools,
                 moonshot_mint_owners,
                 usage,
                 usage_reported,
@@ -2763,10 +2856,23 @@ impl Engine {
                 first_token_at,
                 request_dispatched_at,
                 stream_error,
+                tool_continuation_refused,
                 rate_limit_interrupted,
             } = stream_outcome;
+            // Replay verification uses only this response's stream failure.
             let stream_error_present = stream_error.is_some();
             turn_error = turn_error.or(stream_error);
+            let requires_native_tool_calls = prepared_stream
+                .as_ref()
+                .is_some_and(|call| call.requires_native_tool_calls);
+            if requires_native_tool_calls
+                && (tool_continuation_refused || stream_error_present || pending_resume.is_some())
+            {
+                // A failed or interrupted stream has no verified final
+                // layout. The retry may reuse its visible prefix only.
+                current_thinking_state = None;
+                clear_opaque_responses_reasoning(&mut completed_thinking);
+            }
             // Dispatch claims minted response spellings only through the
             // ownership the request that is being answered actually
             // advertised (review 5915692444).
@@ -2894,7 +3000,8 @@ impl Engine {
             // silently re-running the request would double-bill for it. A
             // stream that died after completing thinking must surface its
             // error like any other post-content death.
-            let stream_died_with_nothing = stream_errors > 0
+            let stream_died_with_nothing = !tool_continuation_refused
+                && stream_errors > 0
                 && tool_uses.is_empty()
                 && current_text_visible.trim().is_empty()
                 && current_thinking.trim().is_empty()
@@ -2972,14 +3079,16 @@ impl Engine {
                                 cache_control: None,
                             });
                         }
-                        for tool in &tool_uses {
-                            resume_blocks.push(ContentBlock::ToolUse {
-                                id: tool.id.clone(),
-                                name: tool.name.clone(),
-                                input: tool.input.clone(),
-                                caller: tool.caller.clone(),
-                                thought_signature: tool.thought_signature.clone(),
-                            });
+                        if !requires_native_tool_calls {
+                            for tool in &tool_uses {
+                                resume_blocks.push(ContentBlock::ToolUse {
+                                    id: tool.id.clone(),
+                                    name: tool.name.clone(),
+                                    input: tool.input.clone(),
+                                    caller: tool.caller.clone(),
+                                    thought_signature: tool.thought_signature.clone(),
+                                });
+                            }
                         }
                         let has_sendable_assistant_content = resume_blocks.iter().any(|block| {
                             matches!(
@@ -3101,7 +3210,69 @@ impl Engine {
                 });
             }
             let mut final_text = current_text_visible.clone();
-            if tool_uses.is_empty() && tool_parser::has_tool_call_markers(&current_text_raw) {
+            let has_text_tool_markers = tool_parser::has_tool_call_markers(&current_text_raw);
+            let has_repl_block = crate::repl::sandbox::has_repl_block(&current_text_visible);
+            let mut native_tool_batch_refused = false;
+            if requires_native_tool_calls
+                && !tool_uses.is_empty()
+                && (current_text_raw != current_text_visible
+                    || stream_error_present
+                    || !unfinished_native_tools.is_empty()
+                    || stop_reason.as_deref() != Some("tool_use")
+                    || tool_uses
+                        .iter()
+                        .any(|tool| tool.input_parse_error.is_some()))
+            {
+                let message = crate::localization::tr(
+                    crate::localization::resolve_locale(&self.config.locale_tag),
+                    crate::localization::MessageId::ResponsesToolContinuationUnverified,
+                )
+                .into_owned();
+                for tool in tool_uses.drain(..) {
+                    if unfinished_native_tools.contains(&tool.id) {
+                        continue;
+                    }
+                    let _ = self
+                        .tx_event
+                        .send(Event::ToolCallComplete {
+                            id: tool.id,
+                            name: tool.name,
+                            result: Err(ToolError::invalid_input(message.clone())),
+                        })
+                        .await;
+                }
+                native_tool_batch_refused = true;
+                if !stream_error_present && !tool_continuation_refused {
+                    turn_error.get_or_insert_with(|| TurnFailure::model(message.clone()));
+                    let _ = self
+                        .tx_event
+                        .send(Event::error(ErrorEnvelope::new(
+                            crate::error_taxonomy::ErrorCategory::Tool,
+                            crate::error_taxonomy::ErrorSeverity::Error,
+                            false,
+                            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+                            message,
+                        )))
+                        .await;
+                }
+            }
+            if requires_native_tool_calls
+                && !stream_error_present
+                && !tool_continuation_refused
+                && !native_tool_batch_refused
+                && tool_uses.is_empty()
+                && (has_text_tool_markers || has_repl_block)
+            {
+                // Nothing failed here: the route simply does not execute
+                // text-channel tool calls, so the copy names the policy
+                // instead of reusing the refusal message.
+                let status = crate::localization::tr(
+                    crate::localization::resolve_locale(&self.config.locale_tag),
+                    crate::localization::MessageId::ResponsesTextToolMarkersNotExecuted,
+                );
+                let _ = self.tx_event.send(Event::status(status.into_owned())).await;
+            }
+            if !requires_native_tool_calls && tool_uses.is_empty() && has_text_tool_markers {
                 let parsed = tool_parser::parse_tool_calls(&current_text_raw);
                 final_text = parsed.clean_text;
                 for call in parsed.tool_calls {
@@ -3141,19 +3312,35 @@ impl Engine {
                 }
             }
 
-            reject_non_object_moonshot_tool_inputs(self.api_provider, &mut tool_uses);
-            repair_tool_arguments_with_request_owned_schemas(
-                &mut tool_uses,
-                &tool_catalog,
-                &turn.moonshot_mint_owners,
-            );
+            // Responses tools use finalized arguments validated by the
+            // adapter. Their persisted request must replay that input exactly.
+            if !requires_native_tool_calls {
+                reject_non_object_moonshot_tool_inputs(self.api_provider, &mut tool_uses);
+                repair_tool_arguments_with_request_owned_schemas(
+                    &mut tool_uses,
+                    &tool_catalog,
+                    &turn.moonshot_mint_owners,
+                );
+            }
 
             #[cfg(feature = "benchmark-eval-controls")]
             if (benchmark_tool_budget_fused || benchmark_tools_disabled_from_start)
                 && !tool_uses.is_empty()
             {
                 let discarded = tool_uses.len();
-                tool_uses.clear();
+                clear_opaque_responses_reasoning(&mut content_blocks);
+                for tool in tool_uses.drain(..) {
+                    if requires_native_tool_calls {
+                        let _ = self
+                            .tx_event
+                            .send(Event::ToolCallComplete {
+                                id: tool.id,
+                                name: tool.name,
+                                result: Ok(benchmark_native_tool_refused()),
+                            })
+                            .await;
+                    }
+                }
                 benchmark_final_only_violations = benchmark_final_only_violations.saturating_add(1);
                 emit_tool_audit_for_policy(
                     true,
@@ -3182,12 +3369,19 @@ impl Engine {
                 }
             }
 
+            if native_tool_batch_refused {
+                clear_opaque_responses_reasoning(&mut content_blocks);
+            }
+
             let can_recover_tool_protocol = !tool_catalog.is_empty();
             #[cfg(feature = "benchmark-eval-controls")]
             let can_recover_tool_protocol = can_recover_tool_protocol
                 && !benchmark_tool_budget_fused
                 && !benchmark_tools_disabled_from_start;
             if can_recover_tool_protocol
+                && !requires_native_tool_calls
+                && !tool_continuation_refused
+                && !native_tool_batch_refused
                 && tool_uses.is_empty()
                 && tool_parser::has_tool_call_markers(&current_text_raw)
                 && turn_error.is_none()
@@ -3279,6 +3473,15 @@ impl Engine {
                     content: content_blocks,
                 })
                 .await;
+            }
+
+            // A refused tool batch is terminal. Resuming into steers, goal
+            // continuations, or child settlement would spend another provider
+            // request that the preserved refusal error would discard, so end
+            // the turn here the same way the no-content ladder does — after
+            // the partial assistant message is persisted.
+            if tool_continuation_refused || native_tool_batch_refused {
+                break;
             }
 
             // A truncated response with no tool call cannot continue through
@@ -3377,9 +3580,7 @@ impl Engine {
                 // for sustained work instead of forcing the model through a
                 // separate open/eval/configure control surface.
 
-                if has_sendable_assistant_content
-                    && crate::repl::sandbox::has_repl_block(&current_text_visible)
-                {
+                if !requires_native_tool_calls && has_sendable_assistant_content && has_repl_block {
                     let repl_blocks =
                         crate::repl::sandbox::extract_repl_blocks(&current_text_visible);
                     if self.repl_kernel.is_none() {
@@ -3923,7 +4124,7 @@ impl Engine {
             #[cfg(not(feature = "benchmark-eval-controls"))]
             let _ = benchmark_budget_exhausted;
 
-            if !benchmark_skipped_over_budget_tool_ids.is_empty() {
+            if !requires_native_tool_calls && !benchmark_skipped_over_budget_tool_ids.is_empty() {
                 tool_uses.retain(|tool| {
                     !benchmark_skipped_over_budget_tool_ids.contains(tool.id.as_str())
                 });
@@ -3973,6 +4174,35 @@ impl Engine {
                 &tool_policy,
             )
             .await;
+
+            if requires_native_tool_calls {
+                // The provider must see the entire verified native call sequence.
+                // Record refusals for the calls that the budget prevented from running.
+                for tool in tool_uses.iter().filter(|tool| {
+                    benchmark_skipped_over_budget_tool_ids.contains(tool.id.as_str())
+                }) {
+                    let refusal = benchmark_native_tool_refused();
+                    let _ = self
+                        .tx_event
+                        .send(Event::ToolCallComplete {
+                            id: tool.id.clone(),
+                            name: tool.name.clone(),
+                            result: Ok(refusal.clone()),
+                        })
+                        .await;
+                    self.add_session_message(Message {
+                        role: Role::User,
+                        content: tool_result_message_content(
+                            tool.id.clone(),
+                            refusal.content,
+                            Some(true),
+                            None,
+                            None,
+                        ),
+                    })
+                    .await;
+                }
+            }
 
             #[cfg(feature = "benchmark-eval-controls")]
             if benchmark_budget_exhausted && benchmark_final_only_on_budget {
@@ -6166,6 +6396,7 @@ impl Engine {
         // breaking the existing pin invariants.
         let mut stream = stream;
         let mut stream_error: Option<TurnFailure> = None;
+        let mut tool_continuation_refused = false;
         let mut rate_limit_interrupted = false;
 
         let mut current_text_raw = String::new();
@@ -6185,6 +6416,7 @@ impl Engine {
         // original order, so finished blocks are parked here in arrival order
         // instead of being overwritten by the next block's deltas.
         let mut completed_thinking: Vec<ContentBlock> = Vec::new();
+        let mut closed_opaque_reasoning = None;
         let mut tool_uses: Vec<ToolUseState> = Vec::new();
         // Mint ownership the outgoing Moonshot request advertised (arrives
         // as a pre-stream receipt on the same seam as the projection
@@ -6230,8 +6462,8 @@ impl Engine {
         // content-block delta delivered to the consumer).
         let mut any_content_received = false;
         let mut transparent_stream_retries = 0u32;
-        // `stream_start` is reset on a transparent retry so the wall-clock
-        // budget restarts with the fresh stream.
+        // Reset the metrics clock and the configured deadline when a transparent
+        // retry opens a fresh stream.
         let mut stream_start = Instant::now();
         // First content-bearing event of this model call, for TTFT.
         let mut first_token_at: Option<Instant> = None;
@@ -6254,70 +6486,109 @@ impl Engine {
         let max_duration = self.config.stream_max_duration;
         let max_duration_secs = max_duration.as_secs();
         let max_content_bytes = self.config.stream_max_content_bytes;
+        let mut stream_deadline = tokio::time::sleep(max_duration).deadline();
 
         // Process stream events
         loop {
-            let poll_outcome = tokio::select! {
+            let idle_deadline = tokio::time::sleep(chunk_timeout).deadline();
+            let next_deadline = idle_deadline.min(stream_deadline);
+            // None here means the duration deadline expired without an event.
+            let event_result = tokio::select! {
                 biased;
-                _ = self.cancel_token.cancelled() => None,
-                result = tokio::time::timeout(chunk_timeout, stream.next()) => {
+                _ = self.cancel_token.cancelled() => break,
+                result = tokio::time::timeout_at(next_deadline, stream.next()) => {
                     match result {
                         Ok(Some(event_result)) => Some(event_result),
-                        Ok(None) => None, // stream ended normally
+                        Ok(None) if !saw_message_stop && tokio::time::Instant::now() >= stream_deadline => None,
+                        Ok(None) => break, // stream ended normally
+                        Err(_) if stream_deadline <= idle_deadline => None,
+                        Err(_) if prepared_stream.responses_tool_seen() => {
+                            Some(Err(crate::client::responses::tool_continuation_unverified()))
+                        }
                         Err(_) => {
                             let envelope = StreamError::Stall {
                                 timeout_secs: chunk_timeout_secs,
                             }
                             .into_envelope();
                             crate::logging::warn(&envelope.message);
-                            // A stall is a stream error like any other:
-                            // count it so the nothing-streamed retry can
-                            // fire, and record it so an unrecovered stall
-                            // fails the turn with the real reason instead
-                            // of ending "Completed" over a frozen block.
+                            // Preserve the existing no-content retry and record the
+                            // stall as the failure if recovery cannot reopen it.
                             stream_errors = stream_errors.saturating_add(1);
                             stream_error.get_or_insert_with(|| TurnFailure::model(envelope.message.clone()));
                             let _ = self.tx_event.send(Event::error(envelope)).await;
-                            None
+                            break;
                         }
                     }
                 }
             };
-            let Some(event_result) = poll_outcome else {
-                break;
-            };
-            while let Ok(steer) = self.rx_steer.try_recv() {
-                self.queue_steer(steer).await;
+            // A deadline without an event must not promote unconsumed steer
+            // messages into a continuation of the timed-out response.
+            if event_result.is_some() {
+                while let Ok(steer) = self.rx_steer.try_recv() {
+                    self.queue_steer(steer).await;
+                }
             }
 
             if self.cancel_token.is_cancelled() {
                 break;
             }
 
-            // Guard: max wall-clock duration
-            if stream_start.elapsed() > max_duration {
-                let envelope = StreamError::DurationLimit {
-                    limit_secs: max_duration_secs,
+            // Preserve terminal refusal even when the same poll also crosses a stream cap.
+            if let Some(Err(error)) = &event_result
+                && let Some(envelope) = error.downcast_ref::<ErrorEnvelope>()
+                && envelope.code == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+            {
+                stream_errors = stream_errors.saturating_add(1);
+                tool_continuation_refused = true;
+                let mut envelope = envelope.clone();
+                let message_id = if error.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>()
+                {
+                    crate::localization::MessageId::ResponsesReplayScopeMissing
+                } else {
+                    crate::localization::MessageId::ResponsesToolContinuationUnverified
+                };
+                envelope.message = crate::localization::tr(
+                    crate::localization::resolve_locale(&self.config.locale_tag),
+                    message_id,
+                )
+                .into_owned();
+                stream_error.get_or_insert_with(|| TurnFailure::model(envelope.message.clone()));
+                let _ = self.tx_event.send(Event::error(envelope)).await;
+                break;
+            }
+
+            let stream_cap =
+                if event_result.is_none() || tokio::time::Instant::now() >= stream_deadline {
+                    Some(StreamError::DurationLimit {
+                        limit_secs: max_duration_secs,
+                    })
+                } else if stream_content_bytes > max_content_bytes {
+                    Some(StreamError::Overflow {
+                        limit_bytes: max_content_bytes,
+                    })
+                } else {
+                    None
+                };
+            if let Some(cap) = stream_cap {
+                tool_continuation_refused |= prepared_stream.responses_tool_seen();
+                if prepared_stream.requires_native_tool_calls
+                    && let Some(Ok(StreamEvent::MessageDelta {
+                        usage: Some(delta), ..
+                    })) = &event_result
+                {
+                    usage_reported |= usage_has_reported_data(delta);
+                    merge_stream_usage(&mut usage, delta.clone());
                 }
-                .into_envelope();
+                let envelope = cap.into_envelope();
                 crate::logging::warn(&envelope.message);
                 stream_error.get_or_insert_with(|| TurnFailure::runtime(envelope.message.clone()));
                 let _ = self.tx_event.send(Event::error(envelope)).await;
                 break;
             }
 
-            // Guard: max accumulated content bytes
-            if stream_content_bytes > max_content_bytes {
-                let envelope = StreamError::Overflow {
-                    limit_bytes: max_content_bytes,
-                }
-                .into_envelope();
-                crate::logging::warn(&envelope.message);
-                stream_error.get_or_insert_with(|| TurnFailure::runtime(envelope.message.clone()));
-                let _ = self.tx_event.send(Event::error(envelope)).await;
+            let Some(event_result) = event_result else {
                 break;
-            }
-
+            };
             let event = match event_result {
                 Ok(e) => {
                     last_progress_mono = Instant::now();
@@ -6374,6 +6645,7 @@ impl Engine {
                         // Drop the failed stream before issuing the new
                         // request to release the underlying connection.
                         drop(stream);
+                        prepared_stream.reset_responses_tool_seen();
                         request_dispatched_at = Instant::now();
                         let retry_stream_result = tokio::select! {
                             biased;
@@ -6386,6 +6658,7 @@ impl Engine {
                             Ok(fresh) => {
                                 stream = fresh;
                                 stream_start = Instant::now();
+                                stream_deadline = tokio::time::sleep(max_duration).deadline();
                                 // Roll back the error counter — this one
                                 // didn't surface to the user.
                                 stream_errors = stream_errors.saturating_sub(1);
@@ -6739,7 +7012,26 @@ impl Engine {
                         }
                     }
                     Delta::ReasoningStateDelta { state } => {
-                        current_thinking_state = Some(state);
+                        if let Some((closed_index, position)) = closed_opaque_reasoning
+                            && closed_index == index
+                        {
+                            if let Some(ContentBlock::Thinking {
+                                state: Some(previous),
+                                ..
+                            }) = completed_thinking.get_mut(position)
+                                && previous.provider == state.provider
+                                && previous.api == state.api
+                                && previous.model == state.model
+                                && previous.id == state.id
+                                && previous.encrypted_content == state.encrypted_content
+                            {
+                                // Responses seals the mixed output at the
+                                // response terminal, after this block closed.
+                                *previous = state;
+                            }
+                        } else {
+                            current_thinking_state = Some(state);
+                        }
                     }
                     Delta::ReasoningDetailsDelta { details } => {
                         // Each decoder event carries the complete
@@ -6822,6 +7114,9 @@ impl Engine {
                             // a following thinking block cannot overwrite it
                             // (adaptive/interleaved thinking emits several per
                             // turn; Anthropic replays the whole sequence).
+                            if current_thinking_state.is_some() {
+                                closed_opaque_reasoning = Some((index, completed_thinking.len()));
+                            }
                             flush_thinking_block(
                                 &mut current_thinking,
                                 &mut current_thinking_signature,
@@ -6850,7 +7145,11 @@ impl Engine {
                             &tool_state.input,
                         ));
                         let empty_input_buffer = tool_state.input_buffer.trim().is_empty();
-                        finalize_stream_tool_arguments(self.api_provider, tool_state);
+                        finalize_stream_tool_arguments(
+                            self.api_provider,
+                            tool_state,
+                            prepared_stream.requires_native_tool_calls,
+                        );
                         if tool_state.input_parse_error.is_some() {
                             crate::logging::warn(tool_input_parse_failure_log_message(
                                 self.active_turn_tool_security.is_some(),
@@ -6900,7 +7199,11 @@ impl Engine {
                             .send(Event::ToolCallStarted {
                                 id: tool_state.id.clone(),
                                 name: tool_state.name.clone(),
-                                input: final_tool_input(tool_state),
+                                input: if prepared_stream.requires_native_tool_calls {
+                                    tool_state.input.clone()
+                                } else {
+                                    final_tool_input(tool_state)
+                                },
                             })
                             .await;
                     }
@@ -6958,6 +7261,15 @@ impl Engine {
                 }
             }
         }
+        let unfinished_native_tools = if prepared_stream.requires_native_tool_calls {
+            current_tool_indices
+                .values()
+                .filter_map(|index| tool_uses.get(*index))
+                .map(|tool| tool.id.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         // The abnormal-termination guard both completions share; extracted
         // beside the clean-shape core so the two conjunct lists cannot drift
         // the way a duplicated inline copy would (round-16 review).
@@ -7006,12 +7318,12 @@ impl Engine {
         for tool_idx in unfinished_tool_indices {
             if let Some(tool_state) = tool_uses.get_mut(tool_idx) {
                 tool_state.invalidate_input_parse_proof();
-                if !stream_completed {
+                if prepared_stream.requires_native_tool_calls || !stream_completed {
                     tool_state.input_parse_error =
                         Some(INCOMPLETE_STREAM_TOOL_INPUT_ERROR.to_string());
                     continue;
                 }
-                finalize_stream_tool_arguments(self.api_provider, tool_state);
+                finalize_stream_tool_arguments(self.api_provider, tool_state, false);
                 let final_input = final_tool_input(tool_state);
                 let _ = self
                     .tx_event
@@ -7041,6 +7353,7 @@ impl Engine {
             current_thinking_details,
             completed_thinking,
             tool_uses,
+            unfinished_native_tools,
             moonshot_mint_owners,
             usage,
             usage_reported,
@@ -7055,6 +7368,7 @@ impl Engine {
             first_token_at,
             request_dispatched_at,
             stream_error,
+            tool_continuation_refused,
             rate_limit_interrupted,
         }
     }
@@ -8634,7 +8948,11 @@ fn tool_input_parse_failure_log_message(
     tool_input_parse_failure_log(tool_name, input_buffer)
 }
 
-fn finalize_stream_tool_arguments(provider: ApiProvider, tool_state: &mut ToolUseState) {
+fn finalize_stream_tool_arguments(
+    provider: ApiProvider,
+    tool_state: &mut ToolUseState,
+    requires_native_tool_calls: bool,
+) {
     if tool_state.input_buffer.trim().is_empty() {
         if provider == ApiProvider::Moonshot {
             // An empty buffer is structurally malformed for Moonshot's
@@ -8651,7 +8969,15 @@ fn finalize_stream_tool_arguments(provider: ApiProvider, tool_state: &mut ToolUs
         }
         return;
     }
-    match parse_completed_tool_input_for_provider(provider, &tool_state.input_buffer) {
+    let input = if requires_native_tool_calls {
+        serde_json::from_str::<Value>(&tool_state.input_buffer)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| malformed_tool_arguments_error(&tool_state.input_buffer))
+    } else {
+        parse_completed_tool_input_for_provider(provider, &tool_state.input_buffer)
+    };
+    match input {
         Ok(value) => {
             tool_state.input = value;
             tool_state.input_parse_error = None;

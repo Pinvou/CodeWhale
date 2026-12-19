@@ -3363,6 +3363,15 @@ pub trait ModelHttpPolicy: std::fmt::Debug + Send + Sync {
     fn request_admission(&self) -> Option<ModelRequestAdmission> {
         None
     }
+
+    /// Stable proof of the authorization and tenant context selected by this
+    /// host for the given route. Both transport variants must use this same
+    /// context for the life of the client. Return `None` if this is unknown
+    /// or can change mid-client. CodeWhale binds the proof alongside its own
+    /// route facts and persists only the keyed binding.
+    fn responses_replay_scope(&self, _base_url: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Provider-neutral projection of tool schemas and their `strict` flags.
