@@ -15,8 +15,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::skills::install::{
-    BoundedEntryReadError, ENTRY_METADATA_ALLOWANCE_STEP, add_entry_size, effective_entry_size,
-    entry_type_is_link, is_safe_path, read_entry_bounded, with_bounded_tar_archive,
+    ENTRY_METADATA_ALLOWANCE_STEP, MAX_TARBALL_METADATA_ALLOWANCE, add_entry_size,
+    effective_entry_size, entry_type_is_link, is_safe_path, map_bounded_entry_read_error,
+    read_entry_bounded, with_bounded_tar_archive,
 };
 
 use super::PluginInstallError;
@@ -53,17 +54,6 @@ pub(super) struct TarballScan {
     pub(super) plugin_root: String,
 }
 
-fn map_entry_read_error(error: BoundedEntryReadError, max_size: u64, path: &Path) -> anyhow::Error {
-    match error {
-        BoundedEntryReadError::Overflow => {
-            PluginInstallError::OversizedBundle { limit: max_size }.into()
-        }
-        BoundedEntryReadError::Io(error) => {
-            anyhow::Error::new(error).context(format!("failed to read {}", path.display()))
-        }
-    }
-}
-
 /// First pass: validate entry paths, enforce the uncompressed size cap, and
 /// locate the single bundle root. Nothing is written in this pass.
 pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
@@ -81,6 +71,9 @@ pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             {
                 let entry = entry.context("failed to read tar entry")?;
                 metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
+                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
+                    return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
+                }
                 let header = entry.header().clone();
                 let path = entry
                     .path()
@@ -154,6 +147,9 @@ pub(super) fn extract_into(
             {
                 let mut entry = entry.context("failed to read tar entry")?;
                 metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
+                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
+                    return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
+                }
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
                 let path = entry
@@ -188,6 +184,15 @@ pub(super) fn extract_into(
                 if !is_safe_path(stripped_path) {
                     return Err(PluginInstallError::PathTraversal(stripped).into());
                 }
+                // Trust markers and every other dot-named component are
+                // excluded from the trust digest; skip them during
+                // extraction exactly like the digest does.
+                if stripped_path.components().any(|component| {
+                    matches!(component, std::path::Component::Normal(name)
+                        if name.to_string_lossy().starts_with('.'))
+                }) {
+                    continue;
+                }
                 if entry_type_is_link(entry_type) {
                     return Err(PluginInstallError::SymlinkRejected.into());
                 }
@@ -214,8 +219,13 @@ pub(super) fn extract_into(
                     }
                     let declared_size = effective_entry_size(&entry, &header);
                     let remaining = max_size.saturating_sub(total_size);
-                    let buf = read_entry_bounded(&mut entry, declared_size, remaining)
-                        .map_err(|error| map_entry_read_error(error, max_size, &path))?;
+                    let buf = read_entry_bounded(&mut entry, declared_size, remaining).map_err(
+                        |error| {
+                            map_bounded_entry_read_error(error, path.display().to_string(), || {
+                                PluginInstallError::OversizedBundle { limit: max_size }.into()
+                            })
+                        },
+                    )?;
                     total_size = add_entry_size(total_size, buf.len() as u64, max_size)
                         .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
                     let mut out = fs::OpenOptions::new()
