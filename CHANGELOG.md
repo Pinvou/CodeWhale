@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   description no longer claims a DuckDuckGo hop for configured API
   backends.
 
+### Changed
+
+- TLS: the crypto provider migrated from `ring` to `aws-lc-rs` (rustls
+  0.23.48 deprecates the ring provider), so TLS 1.3 now offers the
+  `X25519MLKEM768` hybrid key share by default; `aws-lc-sys` raises
+  C/asm build cost and binary size and adds platform build requirements
+  (CMake for OpenHarmony, `clang-cl` for Windows ARM64). The vendored
+  `unicode-width` 0.2.3 patch replaces the 0.2.2 patch for this
+  workspace (parent Pinvou workspaces keep 0.2.2).
+
 ## [0.9.12] - 2026-09-04
 
 Codewhale v0.9.12 puts computer use in the binary, opens two new routes —

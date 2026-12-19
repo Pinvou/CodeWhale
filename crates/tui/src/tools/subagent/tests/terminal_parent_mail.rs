@@ -60,7 +60,7 @@ impl Drop for Worker {
 
 impl Worker {
     async fn start(max_steps: u32, phase: ParentMailTestPhase) -> (Self, Gate) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({

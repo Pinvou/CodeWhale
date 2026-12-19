@@ -153,6 +153,83 @@ pub struct StoredMcpOAuthTokens {
     pub token_response: WrappedOAuthTokenResponse,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Grant retained across token responses that omit `scope` (RFC 6749
+    /// §5.1) or narrow it on refresh (RFC 6749 §6 keeps the original grant),
+    /// so the next refresh still sends the grant to providers that require
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_scopes: Option<Vec<String>>,
+}
+
+fn normalize_scope_list(scopes: impl IntoIterator<Item = String>) -> Option<Vec<String>> {
+    let mut normalized = Vec::new();
+    for scope in scopes {
+        let scope = scope.trim();
+        if scope.is_empty() {
+            continue;
+        }
+        let scope = scope.to_string();
+        if !normalized.contains(&scope) {
+            normalized.push(scope);
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn token_response_scopes(response: &OAuthTokenResponse) -> Option<Vec<String>> {
+    normalize_scope_list(
+        response
+            .scopes()
+            .map(|scopes| {
+                scopes
+                    .iter()
+                    .map(|scope| scope.to_string())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Normalize a token response's `scope` before it is stored or handed to
+/// rmcp. oauth2 deserializes `"scope": ""` as `Some([Scope("")])`; leaving
+/// that raw makes rmcp's internal grant `[""]` while CodeWhale's normalized
+/// refresh scopes are non-empty, which rmcp rejects as disjoint.
+fn normalized_token_response(mut response: OAuthTokenResponse) -> OAuthTokenResponse {
+    match token_response_scopes(&response) {
+        Some(scopes) => {
+            response.set_scopes(Some(scopes.into_iter().map(oauth2::Scope::new).collect()))
+        }
+        None => response.set_scopes(None),
+    }
+    response
+}
+
+fn refresh_scopes_for(tokens: &StoredMcpOAuthTokens) -> Vec<String> {
+    // `granted_scopes` is the retained original grant (it survives scope-less
+    // and narrowed refresh responses); the stored token response is the
+    // fallback for legacy records written before the field existed.
+    tokens
+        .granted_scopes
+        .clone()
+        .and_then(normalize_scope_list)
+        .or_else(|| token_response_scopes(&tokens.token_response.0))
+        .unwrap_or_default()
+}
+
+/// Credentials passed to rmcp's `set_credentials`. rmcp derives its internal
+/// original grant from `credentials.scopes()`, so the normalized retained
+/// grant must be attached here as well; otherwise a narrowed refresh-response
+/// scope would re-narrow the grant after a restart and reject the broader
+/// refresh scope set by `set_refresh_scopes`.
+fn credentials_for_manager(tokens: &StoredMcpOAuthTokens) -> OAuthTokenResponse {
+    let mut credentials = normalized_token_response(tokens.token_response.0.clone());
+    match normalize_scope_list(refresh_scopes_for(tokens)) {
+        Some(scopes) => {
+            credentials.set_scopes(Some(scopes.into_iter().map(oauth2::Scope::new).collect()))
+        }
+        None => credentials.set_scopes(None),
+    }
+    credentials
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,14 +345,22 @@ async fn manager_from_stored_tokens(
     let manager = new_authorization_manager(url, client).await?;
     let mut state = OAuthState::Unauthorized(manager);
     state
-        .set_credentials(&tokens.client_id, tokens.token_response.0.clone())
+        .set_credentials(&tokens.client_id, credentials_for_manager(tokens))
         .await
         .context("installing stored MCP OAuth credentials")?;
 
-    match state {
-        OAuthState::Authorized(manager) | OAuthState::Unauthorized(manager) => Ok(manager),
+    let mut manager = match state {
+        OAuthState::Authorized(manager) | OAuthState::Unauthorized(manager) => manager,
         _ => bail!("unexpected MCP OAuth state while preparing stored credentials"),
+    };
+    // rmcp 3.13 omits `scope` on refresh unless the manager is given the
+    // granted scopes explicitly; providers such as Azure AD v2 require it.
+    // Earlier rmcp versions always sent the recorded grant.
+    let refresh_scopes = refresh_scopes_for(tokens);
+    if !refresh_scopes.is_empty() {
+        manager.set_refresh_scopes(refresh_scopes);
     }
+    Ok(manager)
 }
 
 impl McpOAuthRuntime {
@@ -538,7 +623,9 @@ impl McpOAuthRuntime {
             return Ok(());
         };
 
+        let credentials = normalized_token_response(credentials);
         let new_response = WrappedOAuthTokenResponse(credentials.clone());
+        let response_scopes = token_response_scopes(&credentials);
         let mut last = self.inner.last_tokens.lock().await;
         let same_token = last
             .as_ref()
@@ -549,16 +636,50 @@ impl McpOAuthRuntime {
         } else {
             compute_expires_at_millis(&credentials)
         };
+        // RFC 6749 §6: a refresh never changes the refresh token's grant, so
+        // a refreshed response whose `scope` is narrower than the retained
+        // original grant must not shrink the grant we persist. The retained
+        // grant also wins over a *broader* response scope: rmcp keeps its
+        // own original grant the same way (`stored_grant`), so both sides of
+        // the refresh contract stay aligned even when a provider returns
+        // more than it was asked for.
+        let granted_scopes = last
+            .as_ref()
+            .and_then(|previous| {
+                previous
+                    .granted_scopes
+                    .clone()
+                    .and_then(normalize_scope_list)
+                    .or_else(|| token_response_scopes(&previous.token_response.0))
+            })
+            .or(response_scopes);
         let stored = StoredMcpOAuthTokens {
             server_name: self.inner.server_name.clone(),
             url: self.inner.url.clone(),
             client_id,
             token_response: new_response,
             expires_at,
+            granted_scopes,
         };
-        if last.as_ref() != Some(&stored) {
+        let changed = last.as_ref() != Some(&stored);
+        let refresh_scopes = if changed {
+            Some(refresh_scopes_for(&stored))
+        } else {
+            None
+        };
+        if changed {
             save_oauth_tokens(&stored)?;
             *last = Some(stored);
+        }
+        drop(last);
+        if let Some(refresh_scopes) = refresh_scopes {
+            // Keep the live manager's refresh scopes aligned with the newly
+            // persisted grant after an in-session scope change. An empty
+            // list is fine here even though `manager_from_stored_tokens`
+            // skips the call in that case: rmcp omits the scope parameter
+            // for an empty list, so both shapes send the same request.
+            let mut manager = self.inner.manager.lock().await;
+            manager.set_refresh_scopes(refresh_scopes);
         }
         Ok(())
     }
@@ -1074,19 +1195,7 @@ fn contains_authorization_header(headers: &HashMap<String, String>) -> bool {
 }
 
 fn normalize_scopes(scopes_supported: Option<Vec<String>>) -> Option<Vec<String>> {
-    let scopes_supported = scopes_supported?;
-    let mut normalized = Vec::new();
-    for scope in scopes_supported {
-        let scope = scope.trim();
-        if scope.is_empty() {
-            continue;
-        }
-        let scope = scope.to_string();
-        if !normalized.contains(&scope) {
-            normalized.push(scope);
-        }
-    }
-    (!normalized.is_empty()).then_some(normalized)
+    normalize_scope_list(scopes_supported?)
 }
 
 pub(crate) fn load_oauth_tokens(
@@ -1234,6 +1343,9 @@ struct OauthLoginFlow {
     guard: CallbackServerGuard,
     server_name: String,
     server_url: String,
+    /// Scopes requested in the authorization request, retained as the
+    /// fallback grant when a token response omits `scope` (RFC 6749 §5.1).
+    scopes: Option<Vec<String>>,
 }
 
 impl OauthLoginFlow {
@@ -1272,7 +1384,9 @@ impl OauthLoginFlow {
         let client = apply_default_headers(crate::tls::reqwest_client_builder(), &headers)
             .build()
             .context("building MCP OAuth login client")?;
-        let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        let normalized_scopes = normalize_scope_list(scopes.iter().cloned());
+        let requested_scopes = normalized_scopes.clone().unwrap_or_default();
+        let scope_refs: Vec<&str> = requested_scopes.iter().map(String::as_str).collect();
         let oauth_state = start_authorization(
             server_url,
             client,
@@ -1294,41 +1408,44 @@ impl OauthLoginFlow {
             guard,
             server_name: server_name.to_string(),
             server_url: server_url.to_string(),
+            scopes: normalized_scopes,
         })
     }
 
     async fn finish(self) -> Result<()> {
+        self.announce_terminal();
         let stored = self
             .finish_with_announce(OAuthLoginAnnounce::Terminal)
             .await?;
         save_oauth_tokens(&stored)
     }
 
+    /// Terminal-only `/mcp login` announcement; kept out of the model-driven
+    /// tool path so tool calls never write the authorization URL to stdout.
+    fn announce_terminal(&self) {
+        println!(
+            "Authorize `{}` by opening this URL in your browser:\n{}\n",
+            self.server_name, self.auth_url
+        );
+        if webbrowser::open(&self.auth_url).is_err() {
+            eprintln!("Browser launch failed; copy the URL above manually.");
+        }
+        println!(
+            "Waiting for browser authorization for MCP server '{}'...",
+            self.server_name
+        );
+    }
+
     async fn finish_with_announce(
         mut self,
         announce: OAuthLoginAnnounce,
     ) -> Result<StoredMcpOAuthTokens> {
-        match announce {
-            OAuthLoginAnnounce::Terminal => {
-                println!(
-                    "Authorize `{}` by opening this URL in your browser:\n{}\n",
-                    self.server_name, self.auth_url
-                );
-                if webbrowser::open(&self.auth_url).is_err() {
-                    eprintln!("Browser launch failed; copy the URL above manually.");
-                }
-                println!(
-                    "Waiting for browser authorization for MCP server '{}'...",
-                    self.server_name
-                );
-            }
-            OAuthLoginAnnounce::Tool { open_browser } => {
-                // A tool call is not a terminal: nothing goes to stdout. The
-                // tool result carries the URL for the model to relay; the
-                // browser open is a best-effort convenience on top.
-                if open_browser {
-                    let _ = webbrowser::open(&self.auth_url);
-                }
+        if let OAuthLoginAnnounce::Tool { open_browser } = announce {
+            // A tool call is not a terminal: nothing goes to stdout. The
+            // tool result carries the URL for the model to relay; the
+            // browser open is a best-effort convenience on top.
+            if open_browser {
+                let _ = webbrowser::open(&self.auth_url);
             }
         }
 
@@ -1382,12 +1499,29 @@ impl OauthLoginFlow {
                 .context("reading MCP OAuth credentials")?;
             let credentials =
                 credentials.ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
+            let credentials = normalized_token_response(credentials);
+            // RFC 6749 §5.1 allows the token response to omit `scope` when it
+            // equals the request. rmcp resolves that grant (including scopes
+            // it added itself, such as `offline_access`, or auto-selected from
+            // discovery) but only exposes it through `get_current_scopes()`;
+            // retain the rmcp-resolved grant before falling back to the
+            // requested scopes.
+            let resolved_scopes = match &self.oauth_state {
+                OAuthState::Authorized(manager) | OAuthState::Unauthorized(manager) => {
+                    normalize_scope_list(manager.get_current_scopes().await)
+                }
+                _ => None,
+            };
+            let granted_scopes = token_response_scopes(&credentials)
+                .or(resolved_scopes)
+                .or_else(|| self.scopes.clone());
             Ok(StoredMcpOAuthTokens {
                 server_name: self.server_name.clone(),
                 url: self.server_url.clone(),
                 client_id,
                 expires_at: compute_expires_at_millis(&credentials),
                 token_response: WrappedOAuthTokenResponse(credentials),
+                granted_scopes,
             })
         }
         .await;
@@ -1780,6 +1914,50 @@ mod tests {
         assert!(!error_text_looks_auth_required(
             "invalid_request: missing parameter"
         ));
+    }
+
+    #[test]
+    fn normalize_scope_list_trims_dedups_and_drops_empty_tokens() {
+        assert_eq!(
+            normalize_scope_list([
+                " read ".to_string(),
+                String::new(),
+                "write".to_string(),
+                "read".to_string(),
+                "   ".to_string(),
+            ]),
+            Some(vec!["read".to_string(), "write".to_string()])
+        );
+        assert_eq!(normalize_scope_list(Vec::<String>::new()), None);
+        assert_eq!(
+            normalize_scope_list([String::new(), "   ".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn normalized_token_response_clears_empty_scope_tokens() {
+        let response: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
+            "access_token": "a",
+            "token_type": "Bearer",
+            "scope": ""
+        }))
+        .unwrap();
+        let normalized = normalized_token_response(response);
+        assert!(normalized.scopes().is_none());
+        assert_eq!(token_response_scopes(&normalized), None);
+
+        let response: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
+            "access_token": "a",
+            "token_type": "Bearer",
+            "scope": " read  write read "
+        }))
+        .unwrap();
+        let normalized = normalized_token_response(response);
+        assert_eq!(
+            token_response_scopes(&normalized),
+            Some(vec!["read".to_string(), "write".to_string()])
+        );
     }
 
     #[test]

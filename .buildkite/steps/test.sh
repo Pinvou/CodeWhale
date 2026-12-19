@@ -28,6 +28,8 @@ fi
 run_suite() {
   echo "--- workspace tests"
   scripts/with-hermetic-test-home.sh cargo nextest run --workspace --all-features --locked --profile ci
+  echo "--- unicode-width patch suite"
+  scripts/with-hermetic-test-home.sh cargo test -p unicode-width --locked
   echo "--- doctests"
   scripts/with-hermetic-test-home.sh cargo test --workspace --all-features --locked --doc
 }
@@ -50,6 +52,8 @@ if [ "$(id -u)" = "0" ] && [ "$(uname -s)" = "Linux" ]; then
       cd "$1"
       echo "--- workspace tests (uid $(id -u))"
       scripts/with-hermetic-test-home.sh cargo nextest run --workspace --all-features --locked --profile ci
+      echo "--- unicode-width patch suite"
+      scripts/with-hermetic-test-home.sh cargo test -p unicode-width --locked
       echo "--- doctests"
       scripts/with-hermetic-test-home.sh cargo test --workspace --all-features --locked --doc
     ' _ "$PWD"

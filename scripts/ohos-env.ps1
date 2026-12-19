@@ -1,5 +1,13 @@
 $ErrorActionPreference = "Stop"
 
+# On Windows, cmake-rs passes no -G for a non-Windows target such as OHOS, so
+# CMake would fall back to its host default (Visual Studio generators), which
+# do not drive the OHOS SDK toolchain. Default to Ninja unless the caller
+# already chose a generator.
+if ([string]::IsNullOrWhiteSpace($env:CMAKE_GENERATOR)) {
+    $env:CMAKE_GENERATOR = "Ninja"
+}
+
 function Stop-OhosEnv {
     param([string]$Message)
 
@@ -22,10 +30,10 @@ $clangxx = [System.IO.Path]::Combine($sdk, "llvm", "bin", "clang++.exe")
 $ar = [System.IO.Path]::Combine($sdk, "llvm", "bin", "llvm-ar.exe")
 $libclang = [System.IO.Path]::Combine($sdk, "llvm", "bin", "libclang.dll")
 $sysroot = [System.IO.Path]::Combine($sdk, "sysroot")
-$cmakeToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")
+$cmakeSdkToolchain = [System.IO.Path]::Combine($sdk, "build", "cmake", "ohos.toolchain.cmake")
 $linker = [System.IO.Path]::Combine($PSScriptRoot, "ohos", "ohos-clang.cmd")
 
-$requiredFiles = @($clang, $clangxx, $ar, $libclang, $cmakeToolchain)
+$requiredFiles = @($clang, $clangxx, $ar, $libclang, $cmakeSdkToolchain)
 foreach ($path in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction SilentlyContinue)) {
         Stop-OhosEnv "required OpenHarmony SDK file is missing: $path"
@@ -51,7 +59,7 @@ $env:CXX_aarch64_unknown_linux_ohos = $clangxx
 $env:CC_SHELL_ESCAPED_FLAGS = "1"
 Set-Item -Path "Env:CFLAGS_$target" -Value $commonFlags
 Set-Item -Path "Env:CXXFLAGS_$target" -Value $commonFlags
-Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$target" -Value $cmakeToolchain
+Set-Item -Path "Env:CMAKE_TOOLCHAIN_FILE_$target" -Value $cmakeSdkToolchain
 $env:LIBCLANG_PATH = [System.IO.Path]::GetDirectoryName($libclang)
 Set-Item -Path "Env:BINDGEN_EXTRA_CLANG_ARGS_$target" -Value $commonFlags
 

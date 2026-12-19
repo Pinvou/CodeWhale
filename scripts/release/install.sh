@@ -73,9 +73,8 @@ preflight_glibc() {
 
     if [[ "$(version_code "$host")" -lt "$(version_code "$required")" ]]; then
         echo "ERROR: $(basename "$bin") requires GLIBC_$required, but this system has glibc $host." >&2
-        echo "Ubuntu 22.04 ships glibc 2.35 and cannot run assets built against Ubuntu 24.04/glibc 2.39." >&2
+        echo "Current Linux x64/arm64 release assets are static (musl) builds; older Linux arm64 assets were GNU libc builds linked against glibc 2.39, which Ubuntu 22.04 (glibc 2.35) cannot run." >&2
         echo "Build from source instead: cargo install codewhale-cli --locked" >&2
-        echo "Release follow-up: build Linux GNU assets against an older glibc baseline or add a musl/static asset." >&2
         echo "Set CODEWHALE_SKIP_GLIBC_CHECK=1 to bypass this check at your own risk." >&2
         return 1
     fi

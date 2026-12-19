@@ -310,9 +310,9 @@ Appended **synchronously** by the panic hook, because a `session_end` may never 
 { "event": "panic", "site": "crates/tui/src/lib.rs:1763:5" }
 ```
 
-`site` comes from `panic_info.location()` (`crates/tui/src/lib.rs:1795-1799`) or `Location::caller()` (`crates/tui/src/utils.rs:683`). **Allowlist reduction, not optional:** emit verbatim only if `file()` starts with `crates/`; otherwise emit the literal `"<dep>"`. Must match `^crates/[A-Za-z0-9_/.-]+\.rs:\d+:\d+$` or `^<dep>$`. There is no `--remap-path-prefix` in this repo (no `.cargo/config.toml`; `Cargo.toml:93-96` sets only `lto`/`strip`/`codegen-units`), so a panic inside a registry dependency yields `/Users/<builder>/.cargo/registry/src/…/ratatui-0.29.0/src/…` — the **build machine's username**, shipped from every user's binary.
+`site` comes from `panic_info.location()` (`crates/tui/src/lib.rs:1792-1794`) or `Location::caller()` (`crates/tui/src/utils.rs:700`). **Allowlist reduction, not optional:** emit verbatim only if `file()` starts with `crates/`; otherwise emit the literal `"<dep>"`. Must match `^crates/[A-Za-z0-9_/.-]+\.rs:\d+:\d+$` or `^<dep>$`. There is no `--remap-path-prefix` in this repo (`.cargo/config.toml` exists but sets only `RUST_MIN_STACK`; `Cargo.toml:119-122` sets only `lto`/`strip`/`codegen-units`), so a panic inside a registry dependency yields `/Users/<builder>/.cargo/registry/src/…/ratatui-0.30.2/src/…` — the **build machine's username**, shipped from every user's binary.
 
-**The panic message is never sent.** The hook at `crates/tui/src/lib.rs:1771-1777` builds `msg` from the payload; telemetry must not read it. A slicing panic embeds the entire string being sliced, and this tree slices user and model text in dozens of places.
+**The panic message is never sent.** The hook at `crates/tui/src/lib.rs:1777-1790` builds `msg` from the payload; telemetry must not read it. A slicing panic embeds the entire string being sliced, and this tree slices user and model text in dozens of places.
 
 ### Event: `product_usage`
 

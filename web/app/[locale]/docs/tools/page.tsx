@@ -55,7 +55,7 @@ export default async function ToolsPage({ params }: { params: Promise<{ locale: 
             },
             {
               group: "bash",
-              tools: "command · timeout?",
+              tools: "command · timeout? · justification? · sandbox_permissions?",
             },
             {
               group: isZh ? "协调" : "Coordination",

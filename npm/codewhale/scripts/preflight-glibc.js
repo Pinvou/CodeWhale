@@ -68,7 +68,7 @@ function buildFromSourceHint() {
   return [
     "You can still run codewhale by building from source with Cargo:",
     "",
-    "  # Requires Rust 1.88+ (https://rustup.rs)",
+    "  # Requires Rust 1.89+ (https://rustup.rs)",
     "  cargo install codewhale-cli --locked   # provides `codewhale`",
     "  bin=$(dirname \"$(command -v codewhale)\")",
     "  ln -sf \"$bin/codewhale\" \"$bin/codew\"   # optional short alias",
@@ -100,8 +100,8 @@ function glibcCompatibilityMessage(required, host) {
   return [
     `Prebuilt Codewhale Linux binaries require GLIBC_${formatVersion(required)}, but ${hostLine}`,
     "",
-    "The Linux x64 release asset is a static (musl) build that runs on any glibc,",
-    "but the Linux arm64 asset is a GNU libc build linked against",
+    "Current Linux release assets are static (musl) builds that run on any glibc;",
+    "older Linux arm64 assets were GNU libc builds linked against",
     "Ubuntu 24.04/glibc 2.39, which Ubuntu 22.04 (glibc 2.35) cannot run.",
     "",
     buildFromSourceHint(),

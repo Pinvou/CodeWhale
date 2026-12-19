@@ -16,7 +16,7 @@ Terima kasih atas minat Anda untuk berkontribusi pada Codewhale! Dokumen ini mem
 
 ### Prasyarat
 
-- Rust 1.88 atau lebih baru (edisi 2024)
+- Rust 1.89 atau lebih baru (edisi 2024)
 - Pengelola paket Cargo
 - Git
 

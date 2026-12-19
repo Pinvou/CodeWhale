@@ -6767,7 +6767,7 @@ mod tests {
         model: &str,
         transport_base_url: String,
     ) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut client = DeepSeekClient::new(&Config {
             provider: Some("zai".to_string()),
             providers: Some(ProvidersConfig {
@@ -6792,7 +6792,7 @@ mod tests {
         model: &str,
         transport_base_url: String,
     ) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut client = DeepSeekClient::new(&Config {
             provider: Some("minimax".to_string()),
             providers: Some(ProvidersConfig {
@@ -7809,7 +7809,7 @@ mod tests {
         model: &str,
         transport_base_url: String,
     ) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut client = DeepSeekClient::new(&Config {
             provider: Some("modelstudio-token-plan".to_string()),
             providers: Some(ProvidersConfig {
@@ -9807,7 +9807,7 @@ mod tests {
     }
 
     fn concentrate_client(server: &MockServer, model: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = Config {
             provider: Some("concentrate".to_string()),
             providers: Some(ProvidersConfig {
@@ -10387,7 +10387,7 @@ mod tests {
     }
 
     fn client_with_config_secret_sentinels() -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         DeepSeekClient::new(&Config {
             provider: Some("zai".to_string()),
             api_key: Some(CONFIG_SECRET_SENTINELS[0].to_string()),
@@ -10635,7 +10635,7 @@ mod tests {
             .set("arcee", FILE_STORED_INACTIVE)
             .expect("write isolated inactive provider credential");
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = DeepSeekClient::new(&Config {
             provider: Some("zai".to_string()),
             providers: Some(ProvidersConfig {
@@ -10883,7 +10883,7 @@ mod tests {
     }
 
     fn deepseek_anthropic_client(server: &MockServer) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let providers = ProvidersConfig {
             deepseek_anthropic: ProviderConfig {
                 api_key: Some("ds-test".to_string()),
@@ -10901,7 +10901,7 @@ mod tests {
     }
 
     fn minimax_anthropic_client_with_base_url(base_url: String) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let providers = ProvidersConfig {
             minimax_anthropic: ProviderConfig {
                 api_key: Some("minimax-test".to_string()),
@@ -10919,7 +10919,7 @@ mod tests {
     }
 
     fn zai_client_for_test() -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let providers = ProvidersConfig {
             zai: ProviderConfig {
                 api_key: Some("zai-test".to_string()),
@@ -14378,7 +14378,7 @@ mod tests {
 
     /// Build a client whose OpenRouter base URL points at a mock server.
     fn openrouter_client_for(server: &MockServer) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         DeepSeekClient::new(&Config {
             provider: Some("openrouter".to_string()),
             providers: Some(ProvidersConfig {
@@ -14395,7 +14395,7 @@ mod tests {
     }
 
     fn opencode_go_client_for(server: &MockServer) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         DeepSeekClient::new(&Config {
             provider: Some("opencode-go".to_string()),
             providers: Some(ProvidersConfig {
@@ -14412,7 +14412,7 @@ mod tests {
     }
 
     fn telecomjs_client_for(server: &MockServer) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         DeepSeekClient::new(&Config {
             provider: Some("telecomjs".to_string()),
             providers: Some(ProvidersConfig {
@@ -14429,7 +14429,7 @@ mod tests {
     }
 
     fn edenai_client_for(server: &MockServer) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         DeepSeekClient::new(&Config {
             provider: Some("edenai".to_string()),
             providers: Some(ProvidersConfig {
@@ -14490,7 +14490,7 @@ mod tests {
 
     #[test]
     fn opencode_go_client_rejects_messages_only_config_models() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         for model in [
             "minimax-m3",
             "minimax-m2.7",
@@ -14872,7 +14872,7 @@ mod tests {
 
     #[test]
     fn client_route_envelope_freezes_saved_minimax_billing_mode_and_wire_model() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = Config {
             provider: Some("minimax".to_string()),
             providers: Some(ProvidersConfig {

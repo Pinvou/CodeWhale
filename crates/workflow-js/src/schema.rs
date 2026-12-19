@@ -193,6 +193,57 @@ mod tests {
     }
 
     #[test]
+    fn validates_idn_email_and_hostname_formats() {
+        // jsonschema 0.61 gates IDN format validators behind its `idna`
+        // feature; the workspace disables default features, so it must be
+        // enabled explicitly to keep Draft-07 `format` assertions rejecting
+        // invalid IDN values instead of silently ignoring them.
+        let validator = compile_schema(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "email": { "type": "string", "format": "idn-email" },
+                "host": { "type": "string", "format": "idn-hostname" }
+            },
+            "required": ["email", "host"]
+        }))
+        .expect("schema compiles");
+
+        for (payload, format) in [
+            (
+                r#"{"email":"not-an-email","host":"example.com"}"#,
+                "idn-email",
+            ),
+            (r#"{"email":"a@-.gr","host":"example.com"}"#, "idn-email"),
+            (
+                r#"{"email":"user@example.com","host":"-bad-.com"}"#,
+                "idn-hostname",
+            ),
+            (
+                r#"{"email":"user@example.com","host":"-実例"}"#,
+                "idn-hostname",
+            ),
+        ] {
+            let err = decode_reply(payload, &validator).unwrap_err();
+            assert_eq!(err.kind(), "schema_validation");
+            assert!(
+                err.message().contains(format),
+                "error should identify {format}: {}",
+                err.message()
+            );
+        }
+        for payload in [
+            r#"{"email":"user@example.com","host":"example.com"}"#,
+            r#"{"email":"α@παρα.gr","host":"実例.テスト"}"#,
+        ] {
+            assert!(
+                decode_reply(payload, &validator).is_ok(),
+                "valid IDN/ASCII payload must pass: {payload}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_schema_before_spawn() {
         let err = compile_schema(&json!({"type": "not-a-type"})).unwrap_err();
         assert!(err.contains("invalid responseSchema"), "{err}");

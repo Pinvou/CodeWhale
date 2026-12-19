@@ -7,9 +7,9 @@ This page covers Codewhale on HarmonyOS PC and OpenHarmony cross-build setups.
 | Target | Codewhale tier | CI coverage | Distribution |
 | --- | --- | --- | --- |
 | HarmonyOS PC with a glibc-compatible userspace | Tier 1 Linux ARM64 runtime | Covered by the Linux ARM64 release build | GitHub release binaries; npm secondary |
-| `aarch64-unknown-linux-ohos` (OpenHarmony) | Tier 2 cross-build target | `codewhale-tui` is checked with a real OpenHarmony native SDK/sysroot | Build from source; no prebuilt release asset |
+| `aarch64-unknown-linux-ohos` (OpenHarmony) | Tier 2 cross-build target | `codewhale-tui` is built and linked with a real OpenHarmony native SDK/sysroot | Build from source; no prebuilt release asset |
 
-Tier 2 means every relevant source change is compile-checked, but maintainers do
+Tier 2 means every relevant source change is compile- and link-checked, but maintainers do
 not promise a release binary or full device-level runtime testing. The CI job
 uses the published OpenHarmony 6.1 native SDK; it deliberately fails if the SDK,
 Clang, or sysroot is unavailable rather than substituting host headers or a stub
@@ -41,6 +41,18 @@ compatibility and is not a third command.
 The repository does not check in machine-specific SDK paths. Set
 `OHOS_NATIVE_SDK` to the OpenHarmony native SDK directory, the directory that
 contains `llvm/bin`, `sysroot`, and `build/cmake/ohos.toolchain.cmake`.
+
+The host also needs a `cmake` executable on `PATH`: `aws-lc-sys` does not
+support its cc builder for `target_env=ohos` and falls back to CMake. The setup
+scripts point `CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos` directly at the
+SDK's `build/cmake/ohos.toolchain.cmake`. The published OpenHarmony 6.0/6.1
+SDK toolchains set `UNIX` themselves even with `CMAKE_SYSTEM_NAME=OHOS`, so
+`aws-lc`'s UNIX-gated aarch64 assembly sources are compiled without redefining
+the CMake platform name. On Windows the PowerShell setup script defaults
+`CMAKE_GENERATOR` to `Ninja` (unless already set), because `cmake-rs` passes no
+generator for a non-Windows target and CMake would otherwise pick its host
+Visual Studio generator; install Ninja and put it on `PATH`. The CI job runs a
+final `cargo build` link with the real SDK/sysroot to keep this honest.
 
 On Windows PowerShell:
 
@@ -116,13 +128,15 @@ Release prep runs a no-SDK dependency check:
 ./scripts/release/check-ohos-deps.sh
 ```
 
-The guard asserts the Windows final-link wrapper contract, proves that OHOS
-activates the `rquickjs-sys` bindgen feature, resolves the `codewhale-tui`
-dependency graph for `aarch64-unknown-linux-ohos`, and fails if unsupported
-host/UI crates re-enter that graph: `nix` 0.28/0.29, `portable-pty`, `starlark`,
-`arboard`, or `keyring`. This no-SDK check does not replace a real SDK/sysroot
-build, but it catches the known linker, bindgen, `starlark -> rustyline -> nix`,
-and PTY/keyring regressions before release.
+The guard asserts the Windows final-link wrapper and linker-assignment contract,
+the POSIX/Windows direct SDK CMake toolchain and absolute SDK export (including
+a `/bin/sh` smoke test from another directory with a relative spaced SDK path),
+proves that OHOS activates the `rquickjs-sys` bindgen feature, resolves the
+`codewhale-tui` dependency graph for `aarch64-unknown-linux-ohos`, and fails if
+unsupported host/UI crates re-enter that graph: `nix` 0.28/0.29, `portable-pty`,
+`starlark`, `arboard`, or `keyring`. This no-SDK check does not replace a real
+SDK/sysroot build, but it catches the known linker, environment, bindgen,
+`starlark -> rustyline -> nix`, and PTY/keyring regressions before release.
 
 Because `portable-pty` is intentionally absent from the OpenHarmony graph, the
 persistent `terminal/*` PTY tools are not registered on that target. The

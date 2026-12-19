@@ -123,7 +123,9 @@
       ],
       "bash": [
         "command",
-        "timeout?"
+        "timeout?",
+        "justification?",
+        "sandbox_permissions?"
       ]
     },
     "deferred": {

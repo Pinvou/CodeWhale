@@ -352,7 +352,7 @@ codewhale doctor`;
                     <code className="inline">codewhale-cli</code> 这一个 Cargo package 只会把{" "}
                     <code className="inline">codewhale</code> 安装到 <code className="inline">~/.cargo/bin</code>。
                     如需较短的 <code className="inline">codew</code> 名称，可自行定义 shell alias。
-                    需要 Rust 1.88+；Linux 用户先安装 <code className="inline">pkg-config</code> 和{" "}
+                    需要 Rust 1.89+；Linux 用户先安装 <code className="inline">pkg-config</code> 和{" "}
                     <code className="inline">libdbus-1-dev</code> 等构建依赖。如未安装 Rust，可访问{" "}
                     <a href="https://rustup.rs" className="body-link">rustup.rs</a>。
                   </>
@@ -361,7 +361,7 @@ codewhale doctor`;
                     The one <code className="inline">codewhale-cli</code> Cargo package installs only{" "}
                     <code className="inline">codewhale</code> to <code className="inline">~/.cargo/bin</code>.
                     Define your own <code className="inline">codew</code> shell alias if you want the shorter name.
-                    Requires Rust 1.88+; install via{" "}
+                    Requires Rust 1.89+; install via{" "}
                     <a href="https://rustup.rs" className="body-link">rustup.rs</a> if you don&apos;t have it.
                     On Linux, install build dependencies such as{" "}
                     <code className="inline">pkg-config</code> and{" "}

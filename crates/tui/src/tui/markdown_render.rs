@@ -2203,7 +2203,11 @@ fn markdown_grapheme_width(grapheme: &str, col: usize) -> usize {
         return match ch {
             // Enclosed alphanumerics, dingbat circled digits, and circled
             // numbers on black square render as 2 columns in CJK terminals
-            // even though unicode-width reports 1. (#4479)
+            // (#4479). No-op under the vendored unicode-width 0.2.3 patch
+            // (its `is_circled_display_override` already reports 2, as does
+            // the retained 0.2.2 patch's char-level override); kept in sync
+            // as the guard for a vanilla upstream unicode-width, whose
+            // width() reports 1.
             '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{3248}'..='\u{324F}' => 2,
             _ => ch.width().unwrap_or(1),
         };
@@ -3414,7 +3418,7 @@ mod tests {
     fn table_separator_row_is_kept() {
         // Separator rows are now kept as TableSeparator blocks so the
         // renderer can draw horizontal rules at the correct positions.
-        let src = "| 项目属性 | 详情 |\n|----------|------|\n| **语言** | Rust 1.88+ |\n";
+        let src = "| 项目属性 | 详情 |\n|----------|------|\n| **语言** | Rust 1.89+ |\n";
         let parsed = parse(src);
         let blocks: Vec<_> = parsed.blocks.iter().collect();
         // Should have 2 TableRow blocks (header + data) + 1 TableSeparator

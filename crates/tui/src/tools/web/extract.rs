@@ -189,7 +189,7 @@ fn extract_html(url: &str, html: &str) -> Result<ExtractedDocument, ToolError> {
     let original_title = html_title(html);
 
     // Readability-based extraction was removed to consolidate the HTML
-    // pipeline onto a single stack (htmd 0.5 + html5ever 0.38). The
+    // pipeline onto a single stack (htmd 0.7 + html5ever 0.40). The
     // previous dual-stack (readability 0.3 / html5ever 0.26 + htmd / 0.38)
     // compiled two incompatible html5ever/markup5ever trees. The fallback
     // main-content regex retains the meaningful-content signal used by the
@@ -230,37 +230,145 @@ fn html_to_markdown_with_base_url(
     htmd::HtmlToMarkdown::builder()
         .add_handler(
             vec!["a"],
-            move |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element<'_>| {
-                let href = element.attrs.iter().find_map(|attr| {
-                    (attr.name.local.as_ref() == "href").then(|| attr.value.to_string())
-                });
+            move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
+                // This closure mirrors htmd 0.7's built-in anchor handler only
+                // under its default options. The dormant
+                // `LinkStyle::InlinedPreferAutolinks` autolink early-return,
+                // the `LinkStyle::Referenced` `build_referenced_anchor` match
+                // arm, and the Faithful-mode attribute serialization in
+                // htmd's anchor handling are not reproduced here, so the
+                // defaults must be pinned loudly instead of diverging
+                // silently. The assert below pins this crate's `options()`
+                // call site; a changed htmd-side `Options::default()` value
+                // surfaces through the built-in-handler parity tests instead.
+                debug_assert_eq!(
+                    handlers.options(),
+                    &htmd::options::Options::default(),
+                    "relative-anchor handler only mirrors htmd's default-option anchor behavior",
+                );
+                // htmd's built-in anchor handler keeps the last matching
+                // href/title attribute; SVG <a> can expose both href and
+                // xlink:href with local name "href", so iteration order matters.
+                let href = element
+                    .node
+                    .attrs()
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| *name == "href")
+                    .map(|(_, value)| value.to_string());
                 let Some(destination) = href
                     .as_deref()
                     .and_then(|href| resolve_relative_http_href(&base_url, href))
                 else {
                     return handlers.fallback(element);
                 };
-                let content = handlers.walk_children(element.node).content;
-                let trailing = &content[content.trim_end().len()..];
-                let destination = destination.replace('(', "\\(").replace(')', "\\)");
+                let content = handlers.walk_children_content(
+                    element.node,
+                    htmd::element_handler::Context {
+                        kind: htmd::element_handler::ContextKind::Inline,
+                        ..element.context
+                    },
+                );
+                let content = if element.context.literal {
+                    std::borrow::Cow::Borrowed(content.as_str())
+                } else {
+                    encode_line_endings(&content)
+                };
+                let destination = escape_link_destination(&destination);
                 let title = element
-                    .attrs
+                    .node
+                    .attrs()
                     .iter()
-                    .find_map(|attr| {
-                        (attr.name.local.as_ref() == "title").then(|| {
-                            attr.value
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .replace('"', "\\\"")
-                        })
-                    })
+                    .rev()
+                    .find(|(name, _)| *name == "title")
+                    .map(|(_, title)| escape_link_title(title))
                     .map_or_else(String::new, |title| format!(" \"{title}\""));
-                Some(format!("[{}]({destination}{title}){trailing}", content.trim()).into())
+                Some(format!("[{content}]({destination}{title})").into())
             },
         )
         .build()
         .convert(html)
+}
+
+/// Match htmd 0.7's CommonMark link-destination escaping so relative links
+/// and the built-in fallback emit the same Markdown for the same value.
+fn escape_link_destination(destination: &str) -> String {
+    if destination.is_empty() {
+        return "<>".to_string();
+    }
+    let bytes = destination.as_bytes();
+    let mut needs_brackets = bytes[0] == b'<';
+    let mut needs_escape = needs_brackets;
+    if !needs_brackets {
+        for &b in bytes {
+            if b == b' ' || (b.is_ascii_control() && b != b'\r' && b != b'\n') {
+                needs_brackets = true;
+                needs_escape = true;
+                break;
+            }
+            if matches!(b, b'\\' | b'&' | b'(' | b')' | b'\r' | b'\n') {
+                needs_escape = true;
+            }
+        }
+    }
+    if !needs_escape {
+        return destination.to_string();
+    }
+    let mut escaped = String::with_capacity(destination.len() + usize::from(needs_brackets) * 2);
+    if needs_brackets {
+        escaped.push('<');
+    }
+    for ch in destination.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '&' => escaped.push_str("\\&"),
+            '(' => escaped.push_str("\\("),
+            ')' => escaped.push_str("\\)"),
+            '<' if needs_brackets => escaped.push_str("\\<"),
+            '>' if needs_brackets => escaped.push_str("\\>"),
+            '\r' => escaped.push_str("&#13;"),
+            '\n' => escaped.push_str("&#10;"),
+            _ => escaped.push(ch),
+        }
+    }
+    if needs_brackets {
+        escaped.push('>');
+    }
+    escaped
+}
+
+/// Encode line endings as character references, matching htmd 0.7's built-in
+/// anchor handler so relative and absolute links emit the same Markdown.
+fn encode_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\r', '\n']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut encoded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\r' => encoded.push_str("&#13;"),
+            '\n' => encoded.push_str("&#10;"),
+            _ => encoded.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(encoded)
+}
+
+/// Match htmd 0.7's quoted link-title escaping: backslashes and ampersands
+/// must not escape/decoded their way out of the title.
+fn escape_link_title(title: &str) -> String {
+    let mut escaped = String::with_capacity(title.len());
+    for ch in title.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '&' => escaped.push_str("\\&"),
+            '\r' => escaped.push_str("&#13;"),
+            '\n' => escaped.push_str("&#10;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn resolve_relative_http_href(base_url: &reqwest::Url, href: &str) -> Option<String> {
@@ -871,6 +979,140 @@ mod tests {
         }
         let file = reqwest::Url::parse("file:///tmp/page").expect("file URL");
         assert!(resolve_relative_http_href(&file, "proof").is_none());
+    }
+
+    #[test]
+    fn relative_links_escape_destinations_and_titles_like_htmd() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let html = r#"<article><a href="/x?a=1&amp;copy;=2" title="a\ b &amp; c">Go</a></article>"#;
+        let markdown = html_to_markdown_with_base_url(html, &base).expect("markdown conversion");
+
+        assert!(
+            markdown.contains(r#"[Go](https://example.com/x?a=1\&copy;=2 "a\\ b \& c")"#),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn relative_links_match_the_built_in_anchor_handler() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let cases = [
+            (
+                r#"<a href="{href}" title="a  b">Go</a>"#,
+                r#"<a href="{href}" title="a  b">Go</a>"#,
+            ),
+            (
+                r#"<a href="{href}">  spaced  </a> tail"#,
+                r#"<a href="{href}">  spaced  </a> tail"#,
+            ),
+            (
+                r#"<a href="{href}"><ul><li>one</li><li>two</li></ul></a>"#,
+                r#"<a href="{href}"><ul><li>one</li><li>two</li></ul></a>"#,
+            ),
+            (
+                r#"<a href="{href}" title="line&#10;break">Go</a>"#,
+                r#"<a href="{href}" title="line&#10;break">Go</a>"#,
+            ),
+            (
+                r#"<a href="{href}" title='a"b\c'>Go</a>"#,
+                r#"<a href="{href}" title='a"b\c'>Go</a>"#,
+            ),
+            (
+                r#"<a href="{href}">a<br>b</a>"#,
+                r#"<a href="{href}">a<br>b</a>"#,
+            ),
+            (
+                r#"<pre><code><a href="{href}">a
+b</a></code></pre>"#,
+                r#"<pre><code><a href="{href}">a
+b</a></code></pre>"#,
+            ),
+        ];
+        for (relative, absolute) in cases {
+            let relative_html = relative.replace("{href}", "/x?q=1(2)\\3");
+            let absolute_html = absolute.replace("{href}", "https://example.com/x?q=1(2)\\3");
+            let relative_md =
+                html_to_markdown_with_base_url(&relative_html, &base).expect("relative markdown");
+            let absolute_md =
+                html_to_markdown_with_base_url(&absolute_html, &base).expect("absolute markdown");
+            assert_eq!(relative_md, absolute_md, "html: {relative_html}");
+        }
+    }
+
+    #[test]
+    fn svg_dual_href_xlink_uses_the_last_attribute_like_htmd() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let cases = [
+            (
+                r#"<svg><a xlink:href="/b" href="https://a.example/">Go</a></svg>"#,
+                "[Go](https://a.example/)",
+            ),
+            (
+                r#"<svg><a href="/a" xlink:href="/b">Go</a></svg>"#,
+                "[Go](https://example.com/b)",
+            ),
+        ];
+        for (html, expected) in cases {
+            let markdown =
+                html_to_markdown_with_base_url(html, &base).expect("markdown conversion");
+            assert!(
+                markdown.contains(expected),
+                "html={html} markdown={markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_dual_title_uses_the_last_attribute_like_htmd() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let cases = [
+            (
+                r#"<svg><a xlink:title="first" title="second" href="/b">Go</a></svg>"#,
+                "[Go](https://example.com/b \"second\")",
+            ),
+            (
+                r#"<svg><a title="first" xlink:title="second" href="/b">Go</a></svg>"#,
+                "[Go](https://example.com/b \"second\")",
+            ),
+        ];
+        for (html, expected) in cases {
+            let markdown =
+                html_to_markdown_with_base_url(html, &base).expect("markdown conversion");
+            assert!(
+                markdown.contains(expected),
+                "html={html} markdown={markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_http_and_missing_hrefs_match_the_built_in_handler() {
+        let base = reqwest::Url::parse("https://example.com/page").expect("base URL");
+        let builtin = htmd::HtmlToMarkdown::new();
+        for html in [
+            r##"<a href="#frag">Go</a>"##,
+            r#"<a href="mailto:maintainer@example.com">Mail</a>"#,
+            r#"<a>Bare</a>"#,
+            r#"<a href="">Empty</a>"#,
+        ] {
+            let custom = html_to_markdown_with_base_url(html, &base).expect("custom markdown");
+            let expected = builtin.convert(html).expect("built-in markdown");
+            assert_eq!(custom, expected, "html: {html}");
+        }
+    }
+
+    #[test]
+    fn helper_escaping_covers_bracket_control_and_line_endings() {
+        assert_eq!(escape_link_destination(""), "<>");
+        assert_eq!(escape_link_destination("<a>"), r#"<\<a\>>"#);
+        assert_eq!(escape_link_destination("a b"), "<a b>");
+        assert_eq!(escape_link_destination("a\tb"), "<a\tb>");
+        assert_eq!(escape_link_destination("a\r\nb"), "a&#13;&#10;b");
+        assert_eq!(escape_link_destination(r#"a(b)\c&d"#), r#"a\(b\)\\c\&d"#);
+        assert_eq!(escape_link_title(r#"a"b\c&d"#,), r#"a\"b\\c\&d"#);
+        assert_eq!(escape_link_title("a\r\nb"), "a&#13;&#10;b");
+        assert_eq!(encode_line_endings("plain"), "plain");
+        assert_eq!(encode_line_endings("a\r\nb"), "a&#13;&#10;b");
     }
 
     #[tokio::test]

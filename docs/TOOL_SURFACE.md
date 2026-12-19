@@ -17,7 +17,7 @@ Implementation sources:
 
 ## Default-active contract
 
-By default, Work and Operate turns start with these seven model-facing names.
+By default, Work and Operate turns start with exactly seven model-facing names.
 Plan starts with the same list without `bash`.
 Entering or leaving Plan can change the tools array and require the provider
 to rebuild the affected cache prefix. A re-pin attributed to the mode change
@@ -43,7 +43,7 @@ The direct schemas deliberately stay small:
 | `read` | `path`, optional `offset`, optional `limit` | Read a bounded file window with explicit continuation or truncation notices. |
 | `write` | `path`, `content` | Create or replace a file. |
 | `edit` | `path`, `edits` | Apply one or more unambiguous text replacements against one original snapshot. |
-| `bash` | `command`, optional `timeout` | Run one cancellable foreground shell command and return a bounded tail. |
+| `bash` | `command`, optional `timeout`, `justification`, `sandbox_permissions` | Run one cancellable foreground shell command and return a bounded tail. |
 | `agent` | delegated task and optional scope/context controls | Start or inspect focused child work. |
 | `todo_write` | complete replacement list of `{content, status}` items | Keep optional, agent-owned progress notes for genuinely multi-step work. |
 | `tool_search` | `query`, optional matching controls | Discover policy-allowed deferred tools and add selected schemas to this conversation's toolbox. |
@@ -92,10 +92,10 @@ children retain its read-only search/fetch evidence path; read-only authority
 does not mean "unable to research."
 
 The durable `github`, `automation`, and `rlm` action families are also deferred
-by default. `rlm` owns `open`, `eval`, `configure`, and `close` actions for a
-persistent sandboxed Python session. Feature-gated native tools may be added to
-the active or deferred catalog only when their implementation and host
-dependencies are available.
+by default. `rlm` owns `session_objects`, `open`, `eval`, `configure`, and
+`close` actions for a persistent sandboxed Python session. Feature-gated native
+tools may be added to the active or deferred catalog only when their
+implementation and host dependencies are available.
 
 MCP tools are dynamic. Successfully connected servers register names such as
 `mcp_<server>_<tool>` from `~/.codewhale/mcp.json`; a failed or disabled server

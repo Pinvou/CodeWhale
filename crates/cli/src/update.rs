@@ -1031,8 +1031,9 @@ fn probe_release_source(
 fn ensure_supported_release_target(os: &str, arch: &str) -> Result<()> {
     if os == "linux" && arch == "riscv64" {
         bail!(
-            "Linux riscv64 release assets are temporarily unavailable because \
-             rquickjs-sys 0.12.0 does not ship riscv64gc-unknown-linux-gnu bindings. \
+            "Linux riscv64 release assets are not published: the release \
+             pipeline builds no riscv64 target (rquickjs-sys 0.15 ships \
+             riscv64gc bindings, so the engine is no longer the blocker). \
              See docs/INSTALL.md for the current platform matrix."
         );
     }
@@ -1775,16 +1776,15 @@ fn glibc_compatibility_message(
         "\
 Prebuilt Codewhale asset `{asset_name}` requires GLIBC_{required}, but {host_line}
 
-Official Linux release binaries are GNU libc builds. Ubuntu 22.04 ships glibc
-2.35, so it cannot run a binary that was built against Ubuntu 24.04/glibc 2.39.
+Current Linux x64/arm64 release assets are static (musl) builds with no GNU
+libc floor; older Linux arm64 assets were GNU libc builds linked against
+glibc 2.39, which Ubuntu 22.04 (glibc 2.35) cannot run.
 
 Install from source on this host instead:
 
   cargo install codewhale-cli --locked
 
-Release engineering follow-up: build Linux GNU assets against an older glibc
-baseline, or add a musl/static Linux asset. Set CODEWHALE_SKIP_GLIBC_CHECK=1 to
-bypass this preflight at your own risk.",
+Set CODEWHALE_SKIP_GLIBC_CHECK=1 to bypass this preflight at your own risk.",
         required = required.display(),
     )
 }
@@ -2068,8 +2068,8 @@ mod tests {
         let err = ensure_supported_release_target("linux", "riscv64")
             .expect_err("linux riscv64 should not claim a release asset");
         let message = err.to_string();
-        assert!(message.contains("Linux riscv64 release assets are temporarily unavailable"));
-        assert!(message.contains("rquickjs-sys 0.12.0"));
+        assert!(message.contains("Linux riscv64 release assets are not published"));
+        assert!(message.contains("the release pipeline builds no riscv64 target"));
         ensure_supported_release_target("linux", "aarch64").unwrap();
         ensure_supported_release_target("macos", "aarch64").unwrap();
     }
@@ -3003,7 +3003,8 @@ mod tests {
         assert!(message.contains("requires GLIBC_2.39"));
         assert!(message.contains("this system has glibc 2.35"));
         assert!(message.contains("cargo install codewhale-cli --locked"));
-        assert!(message.contains("build Linux GNU assets against an older glibc"));
+        assert!(message.contains("static (musl)"));
+        assert!(message.contains("older Linux arm64 assets were GNU libc"));
     }
 
     #[test]

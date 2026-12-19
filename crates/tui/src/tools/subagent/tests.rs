@@ -17577,7 +17577,7 @@ fn stub_runtime_for_provider(provider: &str) -> SubAgentRuntime {
     runtime
 }
 fn stub_client_for_provider(provider: &str) -> DeepSeekClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut providers = crate::config::ProvidersConfig::default();
     // DeepSeek's custom endpoint rides the legacy ROOT `base_url`
     // (`provider_base_url_table_key` bails for DeepSeek: "DeepSeek uses the
@@ -17648,7 +17648,7 @@ fn stub_client_for_provider(provider: &str) -> DeepSeekClient {
     DeepSeekClient::new(&config).expect("stub client should construct")
 }
 fn stub_client() -> DeepSeekClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let config = crate::config::Config {
         api_key: Some("test-key".to_string()),
         ..crate::config::Config::default()
@@ -17664,7 +17664,7 @@ fn stub_client() -> DeepSeekClient {
 /// A session runtime on `deepseek` with the cross-provider `Config` threaded in,
 /// exactly as the engine wires it via `with_api_config`.
 fn cross_provider_runtime() -> SubAgentRuntime {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let providers = crate::config::ProvidersConfig {
         deepseek: crate::config::ProviderConfig {
             api_key: Some("session-key".to_string()),
@@ -25595,7 +25595,7 @@ mod child_permission_gate {
     async fn guardian_mock(content: &str) -> (wiremock::MockServer, DeepSeekClient) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -25621,7 +25621,7 @@ mod child_permission_gate {
     }
 
     fn unreachable_client() -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             api_key: Some("test-key".to_string()),
             base_url: Some("http://127.0.0.1:1".to_string()),
@@ -26174,7 +26174,7 @@ mod child_permission_gate {
     async fn guardian_consults_are_never_served_from_the_response_cache() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({

@@ -78,7 +78,8 @@ generic checklist does not enumerate.
 - [ ] `./scripts/release/check-versions.sh` reports
       `Version state OK: workspace=X.Y.Z, npm=X.Y.Z, npm-binary=X.Y.Z, lockfile in sync.`
 - [ ] `./scripts/release/check-ohos-deps.sh` reports that the OpenHarmony
-      Windows linker keeps the target/sysroot flags, the target enables the
+      environment contract (Windows target-aware linker wrapper, POSIX/Windows
+      SDK CMake toolchain path, `/bin/sh` smoke) holds, the target enables the
       `rquickjs-sys` bindgen edge, and its graph does not pull the unsupported
       `nix` 0.28/0.29, `portable-pty`, `starlark`, `arboard`, or `keyring`
       crates.

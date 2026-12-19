@@ -1,4 +1,4 @@
-// Node 22.18+ can import this dependency-free TypeScript contract directly.
+// Node 22.19+ (the union range in package.json) can import this dependency-free TypeScript contract directly.
 import { writeFileSync } from "node:fs";
 import { CWC_PRODUCT_SCHEMA } from "../src/schema.ts";
 

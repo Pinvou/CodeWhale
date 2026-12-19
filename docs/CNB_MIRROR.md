@@ -182,8 +182,9 @@ Three properties this relies on:
   waits out a stalled multi-megabyte asset download, and no timeout is doing the
   choosing.
 - **Manifest and binary come from the same source.** CNB builds its own
-  artifacts from the tagged source (musl-static, not GitHub's glibc build), so
-  the two manifests describe different bytes and are not interchangeable. The
+  artifacts from the tagged source (musl-static built independently, not the
+  GitHub release build), so the two manifests describe different bytes and are
+  not interchangeable. The
   winning source supplies both, and a checksum mismatch fails the update rather
   than falling back to the loser.
 - **Selection never changes which release is installed.** The tag still comes
@@ -197,7 +198,8 @@ given binary came from is recoverable after the fact.
 
 Every other target keeps a single canonical source: CNB publishes Linux x64 and
 nothing else, so macOS, Windows, Android, and Linux arm64 do not race CNB;
-Linux riscv64 remains explicitly unsupported. All supported self-update paths
+Linux riscv64 has no prebuilt/self-update asset (source builds are supported).
+All supported self-update paths
 are nevertheless checksum-required: the chosen source must publish a valid
 `codewhale-artifacts-sha256.txt` entry for the exact platform binary, or
 `codewhale update` stops before downloading that binary. There is no
