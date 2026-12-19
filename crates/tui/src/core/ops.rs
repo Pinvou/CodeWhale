@@ -276,9 +276,39 @@ impl UserInputProvenance {
     }
 }
 
+/// Process-local wrapper for one already admitted external message. The
+/// payload can only be a SendMessage and retains its existing wire identity.
+#[derive(Debug)]
+pub struct ModeBoundMessage(Op);
+
+impl ModeBoundMessage {
+    pub(crate) fn new(message: Op) -> Option<Self> {
+        matches!(
+            message,
+            Op::SendMessage {
+                provenance: UserInputProvenance::ExternalUser,
+                ..
+            }
+        )
+        .then_some(Self(message))
+    }
+
+    pub(crate) fn into_message(self) -> Op {
+        self.0
+    }
+
+    pub(crate) fn as_message(&self) -> &Op {
+        &self.0
+    }
+}
+
 /// Operations that can be submitted to the engine.
 #[derive(Debug)]
 pub enum Op {
+    /// Preserve the admitted mode/approval through turn setup. New live
+    /// posture changes during the running turn still apply, and the standing
+    /// posture is restored before unrelated work.
+    ModeBoundSendMessage(Box<ModeBoundMessage>),
     /// Send a message to the AI
     SendMessage {
         content: String,
