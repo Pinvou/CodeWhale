@@ -2315,9 +2315,9 @@ impl Engine {
             return;
         };
         session.working_set.discovery_filter =
-            Some(std::sync::Arc::new(move |path: &std::path::Path| {
-                !transcripts.protects(path)
-            }));
+            Some(crate::working_set::WorkingSetDiscoveryBoundary::new(
+                move |path: &std::path::Path| !transcripts.protects(path),
+            ));
     }
 
     pub fn new(mut config: EngineConfig, api_config: &Config) -> (Self, EngineHandle) {
