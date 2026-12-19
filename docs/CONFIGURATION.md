@@ -1950,13 +1950,37 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
   *write* and whether they may reach the network. The read deny-list narrows
   that:
   - `sandbox_read_denylist_defaults` (bool, default `true`): apply the built-in
-    credential-store set — `~/.ssh`, `~/.gnupg`, cloud credential directories
-    (`~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, …), `~/.netrc`,
-    `~/.npmrc`, `~/.git-credentials`, macOS keychains, browser profiles,
+    credential-store set — `~/.ssh`, `~/.gnupg`, `~/.pgp`, `~/.gpg`,
+    `~/.password-store`, `~/.minikube`, `~/.git`, cloud credential directories
+    (`~/.aws`, `~/.config/gcloud`, `~/gcloud`, `~/.azure`, `~/.kube`, …), `~/.netrc`,
+    `~/.npmrc`, `~/.git-credentials`, `~/credentials`, `~/secrets`,
+    `~/credentials.json`, `~/.envrc`, macOS keychains, browser profiles,
     Codewhale's own secret stores, and `.env` files (but not `.env.example`
-    and friends). Ordinary source, `Cargo.toml`, `~/.gitconfig`, `~/.cargo`,
-    and `~/.npm` stay readable so builds and tests still work. Set `false` to
-    restore the pre-0.9.12 full-disk-read behavior.
+    and friends). On macOS/Linux the POSIX system credential paths (`/etc/shadow`,
+    `/etc/gshadow` and their `-`/`.bak`/`~` backups, `/etc/sudoers`, `/etc/ssh`,
+    `/root`, `/var/root`, `/var/log/auth`, `/var/log/auth.log`, …) are included
+    too; open-ended wildcard families such as `/etc/shadow.*`,
+    `/etc/sudoers.*`, `/var/log/auth.log*` and `/etc/security/opasswd*` remain
+    embedder-side. `/proc` and `/sys` are deliberately excluded from these
+    machine-wide defaults: reads like `/proc/self/environ` stay permitted by
+    the read deny-list. When the active home is `/root` (Linux) or `/var/root` /
+    `/private/var/root` (macOS), that home is not installed as a machine-wide
+    rule so its workspace stays readable (its credential stores are still
+    covered by the home entries — except under a hostile harness environment
+    that points `HOME` *inside* a machine rule, e.g. `HOME=/root/.ssh`, where
+    the home-derived faces land one level too deep; controlling the harness
+    environment exceeds this module's threat model and the face is disclosed
+    in the read-guard source). Windows has no machine-wide defaults and relies
+    on its home directories; those home rules are drive-rooted, so
+    alternate-volume spellings of the same files (`\\localhost\c$\…` admin
+    share, `\\?\UNC\…`, or a mapped/`subst` drive letter) parse to a different
+    root and are not matched — a disclosed lexical limit of the shared
+    containment parser.
+    Ordinary source, `Cargo.toml`, `~/.gitconfig`, and the package-manager
+    directories `~/.cargo` and `~/.npm` stay readable so builds and tests
+    still work; only the credential files inside them (`~/.cargo/credentials`,
+    `~/.cargo/credentials.toml`) and the home-root `~/.npmrc` are denied. Set
+    `false` to restore the pre-0.9.12 full-disk-read behavior.
   - `sandbox_denied_read_paths` (list of paths): additional denied subpaths.
     `~` expands. These can never be exempted.
   - `sandbox_read_denylist_exempt` (list of paths): subtract a path from the
@@ -1974,8 +1998,26 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     files, is exempted by *name* rather than by path: any exempt entry whose
     file name is exactly `.env` — bare `.env`, `~/.env`,
     `some/project/.env` — disables the entire `.env` filename rule, i.e.
-    every `.env` and `.env.<name>` on disk rather than one project's.
+    every `.env` and `.env.<name>` on disk rather than one project's (the
+    name comparison is case-insensitive on macOS/Windows, so an entry spelled
+    `.ENV` disarms the rule there too). An
+    exemption for a macOS alias-prefix ancestor (`/System`,
+    `/System/Volumes`, `/System/Volumes/Data`) uses strict path containment
+    and does not subtract defaults outside that literal prefix (for example
+    `~/.ssh`).
     (`.env.example` and friends are never denied, so they need no exemption.)
+
+  Deny-root entries are validated when the configuration loads, and exempt
+  entries are validated while the built-in defaults are active (`false` leaves
+  an inherited exempt list inert and loads it). A path spelling the
+  containment comparison cannot represent — on Windows, a device namespace
+  such as `\\.\PhysicalDrive0` or `\\?\GLOBALROOT\...` (on Unix those
+  spellings normalize into ordinary native paths) — is rejected with the
+  setting and raw/installed value named, rather than silently refusing
+  ordinary reads at runtime. Empty list entries are ignored (they do not
+  install a deny rule or disarm a default). Relative entries resolve against
+  the process working directory when validated and again when the policy is
+  installed, so use absolute or `~`-prefixed paths.
 
   Enforced at two points: sandboxed shell commands (Seatbelt last-match-wins
   `deny file-read*` rules; bubblewrap masks each path) and Codewhale's own

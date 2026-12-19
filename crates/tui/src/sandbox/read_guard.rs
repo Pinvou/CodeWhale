@@ -36,6 +36,12 @@
 //!   of what *was* read.
 //! - **Reads by MCP servers and other child processes** that Codewhale did not
 //!   itself wrap.
+//! - **Windows alternate-volume spellings.** A home rule rooted at `C:\…` does
+//!   not match the same file via an admin-share, UNC, or mapped-drive alias
+//!   (`\\localhost\c$\Users\…`, `\\?\UNC\localhost\c$\…`, a `subst`/mapped
+//!   drive letter): the alias parses to a different root, so containment never
+//!   matches while the OS opens the same file. Pre-existing, and shared with
+//!   the containment parser's documented lexical limits.
 //!
 //! Treat it as a seatbelt, and keep the real controls (least-privilege
 //! credentials, short-lived tokens, approval prompts) doing the real work.
@@ -70,16 +76,29 @@
 //!   with `pub/link -> denied/sub`, the path `pub/link/../secret` really reads
 //!   `denied/secret`; folding `..` first would hide that. When the path does
 //!   not exist, the deepest existing ancestor is canonicalized (with the same
-//!   raw order) and the remainder re-appended.
+//!   raw order) and the remainder re-appended. A resolved candidate whose `..`
+//!   survives all of that (every ancestor missing or unresolvable, so the
+//!   comparison cannot represent it) is refused as its own `Unverifiable`
+//!   denial instead of compared lexically — the one spelling class the previous
+//!   matcher allowed and this matcher denies.
 //! - **Case.** On macOS and Windows — where the default filesystem is
 //!   case-insensitive — comparison is case-folded, so `~/.SSH/ID_RSA` is denied.
 //!   On Linux comparison is exact, matching the filesystem's own semantics.
 //! - **Boundaries are component-wise.** `~/.awsome/notes.md` is not under
-//!   `~/.aws`; a plain string `starts_with` would have said it was.
+//!   `~/.aws`; a plain string `starts_with` would have said it was. Containment
+//!   uses the shared exec-policy parser: an invalid deny comparison refuses the
+//!   read — as its own refusal, not blamed on whichever rule happened to be
+//!   consulted first — while an invalid exemption comparison does not subtract
+//!   a rule.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
+
+use codewhale_execpolicy::sensitive_paths::{
+    ParsedPath, SENSITIVE_ABSOLUTE_PREFIXES, SENSITIVE_DIRECTORY_NAMES, SENSITIVE_FILE_NAMES,
+    parse_containment_path,
+};
 
 /// Why a read was refused, so callers can render one clear message.
 ///
@@ -110,6 +129,23 @@ impl ReadDenial {
         } else {
             ""
         };
+        if matches!(self.rule, DenyRule::Unverifiable) {
+            // The comparison could not be made at all (either the requested
+            // path's spelling or a rule built without validation could not be
+            // represented). No rule produced a usable match, so the exempt
+            // advice below would send the user to relax a rule that never
+            // fired; the honest answer is to use an ordinary absolute spelling
+            // and fix any unrepresentable configured entry.
+            return format!(
+                "{tool} refused to read {}{via}: a path spelling involved in this \
+                 check is ambiguous or unsupported on this platform, and the \
+                 sandbox read deny-list treats a comparison it cannot represent as \
+                 a denial rather than guess. Read the path in its ordinary absolute \
+                 form, and fix any configured deny/exempt entry that uses an \
+                 unsupported spelling.",
+                self.requested.display(),
+            );
+        }
         let guidance = if self.rule.can_exempt() {
             "This path is treated as a credential store. If it is genuinely needed, \
              add it to `sandbox_read_denylist_exempt` in your Codewhale config."
@@ -132,11 +168,27 @@ pub enum DenyRule {
     Subtree {
         /// Normalized absolute path, as configured.
         path: PathBuf,
-        /// `path` with symlinks resolved, kept only when it differs. A read is
-        /// matched against both spellings: the literal one catches
-        /// `/etc/sudoers` as written, this one catches `/private/etc/sudoers`
-        /// — the same file, reached by the name the OS actually uses.
-        resolved: Option<PathBuf>,
+        /// The parsed literal spelling, cached at build time. `check` compares
+        /// parsed forms instead of re-parsing both sides of every
+        /// (candidate × rule × spelling) pair — with the default rule set that
+        /// loop re-parsed paths ~90 times per read. The parse is pure, so a
+        /// spelling that parses here parses identically later. Boxed to keep
+        /// `ReadDenial` (which embeds a rule) under clippy's
+        /// `result_large_err` threshold; the Box is allocated once at build
+        /// and comparisons stay allocation-free. `None` is a belt for callers
+        /// that skipped config-time validation and keeps the fail-closed
+        /// direction: an unrepresentable rule denies whatever it is consulted
+        /// against.
+        parsed: Option<Box<ParsedPath>>,
+        /// The parsed `resolved` spelling (symlink target), when it differs
+        /// from `path` and the comparison can represent it. A read is matched
+        /// against both spellings: the literal one catches `/etc/sudoers` as
+        /// written, this one catches `/private/etc/sudoers` — the same file,
+        /// reached by the name the OS actually uses. An unrepresentable
+        /// resolved spelling is dropped — rather than installed — because a
+        /// dropped spelling only narrows this one rule, while an installed one
+        /// would fail closed into a process-wide deny.
+        parsed_resolved: Option<Box<ParsedPath>>,
         /// Human label, e.g. "SSH keys (~/.ssh)".
         label: &'static str,
         /// Whether a built-in exemption can apply to this rule.
@@ -148,14 +200,25 @@ pub enum DenyRule {
         /// Human label.
         label: &'static str,
     },
+    /// The comparison could not be made at all — the requested path's
+    /// spelling (or, for a rule built without configuration validation, the
+    /// rule's spelling) is ambiguous or unsupported on this platform (a
+    /// Windows device namespace, a drive-relative form). The read is refused
+    /// because an unrepresentable comparison must not be read as a safe
+    /// non-match. Carries no label: it is no rule's doing.
+    Unverifiable,
 }
 
 impl DenyRule {
     /// A subtree rule that also remembers where its path really leads.
     fn subtree(path: PathBuf, label: &'static str, exemptible: bool) -> Self {
-        let resolved = canonicalize_best_effort(&path);
+        let parsed = parse_containment_path(&path).ok().map(Box::new);
+        let parsed_resolved = resolved_spelling(&path)
+            .and_then(|resolved| parse_containment_path(&resolved).ok())
+            .map(Box::new);
         DenyRule::Subtree {
-            resolved: (resolved != path).then_some(resolved),
+            parsed,
+            parsed_resolved,
             path,
             label,
             exemptible,
@@ -163,26 +226,35 @@ impl DenyRule {
     }
 
     fn can_exempt(&self) -> bool {
-        !matches!(
-            self,
-            Self::Subtree {
-                exemptible: false,
-                ..
-            }
-        )
+        match self {
+            Self::Subtree { exemptible, .. } => *exemptible,
+            Self::FileName { .. } => true,
+            Self::Unverifiable => false,
+        }
     }
 
-    /// True when this rule, under either spelling, lies at or below one of
-    /// `roots`. Exemptions subtract whole rules, so both spellings count.
-    fn is_within_any(&self, roots: &[PathBuf]) -> bool {
-        let DenyRule::Subtree { path, resolved, .. } = self else {
+    /// True when this rule, under either spelling, lies at or below one of the
+    /// pre-parsed exemption `roots`. Exemptions subtract whole rules, so both
+    /// spellings count; an exemption the comparison cannot represent
+    /// subtracts nothing (the deny stays armed — fail closed). Roots are
+    /// parsed once by the caller (`build`, `intersects_subtree`) instead of
+    /// once per rule, per the shared module's own parse-once guidance.
+    fn is_within_any(&self, roots: &[ParsedPath]) -> bool {
+        let DenyRule::Subtree {
+            parsed,
+            parsed_resolved,
+            ..
+        } = self
+        else {
             return false;
         };
-        roots.iter().any(|root| {
-            path_is_within(path, root)
-                || resolved
+        roots.iter().any(|root_parsed| {
+            parsed
+                .as_deref()
+                .is_some_and(|rule| root_parsed.contains_strict(rule))
+                || parsed_resolved
                     .as_deref()
-                    .is_some_and(|real| path_is_within(real, root))
+                    .is_some_and(|real| root_parsed.contains_strict(real))
         })
     }
 
@@ -191,6 +263,9 @@ impl DenyRule {
         match self {
             DenyRule::Subtree { label, .. } => (*label).to_string(),
             DenyRule::FileName { label } => (*label).to_string(),
+            DenyRule::Unverifiable => {
+                "an ambiguous path spelling the sandbox cannot compare".to_string()
+            }
         }
     }
 }
@@ -221,35 +296,47 @@ impl ReadDenylist {
     pub fn build(include_defaults: bool, extra: &[PathBuf], exempt: &[PathBuf]) -> Self {
         // Each exemption is kept in both spellings too, so exempting the path a
         // denial named (`/private/etc/sudoers` on macOS) reopens the rule it
-        // resolved from (`/etc/sudoers`), and vice versa.
+        // resolved from (`/etc/sudoers`), and vice versa. A firmlink-aliased
+        // exemption (`/System/Volumes/Data/…`) canonicalizes to itself on
+        // macOS, so no plain spelling is added and strict containment keeps
+        // plain-spelled rules armed — an alias exemption subtracts only rules
+        // under the alias itself (fail-closed).
         let exempt_normalized: Vec<PathBuf> = exempt
             .iter()
-            .cloned()
-            .map(expand_home_prefix)
-            .map(|p| normalize_lexically(&p))
-            .flat_map(|p| {
-                let resolved = canonicalize_best_effort(&p);
-                let real = (resolved != p).then_some(resolved);
-                std::iter::once(p).chain(real)
+            .filter_map(|raw| configured_root(raw))
+            .flat_map(|path| {
+                let resolved = resolved_spelling(&path);
+                std::iter::once(path).chain(resolved)
             })
             .collect();
 
         let mut subtrees = Vec::new();
         let mut deny_env_files = false;
 
+        // Parsed once for the whole subtraction loop instead of once per
+        // rule; an entry the comparison cannot represent is dropped here, so
+        // it subtracts nothing (same fail-closed shape as before).
+        let exempt_parsed: Vec<ParsedPath> = exempt_normalized
+            .iter()
+            .filter_map(|root| parse_containment_path(root).ok())
+            .collect();
+
         if include_defaults {
             // The `.env` rule has no fixed location, so its exemption is
             // name-shaped: any exempt entry whose FILE NAME is `.env` — bare
             // `.env`, `~/.env`, `some/project/.env` — disables the whole
             // filename rule. Comparing the raw string could never match: the
-            // entries above were normalized to absolute paths.
+            // entries above were normalized to absolute paths. The name
+            // comparison is case-folded on platforms whose filesystem folds
+            // case, so an entry spelled `.ENV` disarms the rule there too,
+            // matching the rule's own case-folded matching.
             deny_env_files = !exempt_normalized.iter().any(|p| {
                 p.file_name()
-                    .is_some_and(|name| name == std::ffi::OsStr::new(".env"))
+                    .is_some_and(|name| fold_case_str(&name.to_string_lossy()) == ".env")
             });
             for (raw, label) in default_denied_subtrees() {
                 let rule = DenyRule::subtree(normalize_lexically(&raw), label, true);
-                if rule.is_within_any(&exempt_normalized) {
+                if rule.is_within_any(&exempt_parsed) {
                     continue;
                 }
                 subtrees.push(rule);
@@ -259,15 +346,13 @@ impl ReadDenylist {
         // User-listed denies are appended last and are NOT filtered by the
         // exempt list: deny wins over allow, without exception.
         for raw in extra {
-            let path = normalize_lexically(&expand_home_prefix(raw.clone()));
-            if path.as_os_str().is_empty() {
-                continue;
+            if let Some(path) = configured_root(raw) {
+                subtrees.push(DenyRule::subtree(
+                    path,
+                    "a path in `sandbox_denied_read_paths`",
+                    false,
+                ));
             }
-            subtrees.push(DenyRule::subtree(
-                path,
-                "a path in `sandbox_denied_read_paths`",
-                false,
-            ));
         }
 
         Self {
@@ -294,7 +379,7 @@ impl ReadDenylist {
             .iter()
             .filter_map(|rule| match rule {
                 DenyRule::Subtree { path, .. } => Some(path.clone()),
-                DenyRule::FileName { .. } => None,
+                DenyRule::FileName { .. } | DenyRule::Unverifiable => None,
             })
             .collect()
     }
@@ -303,9 +388,17 @@ impl ReadDenylist {
     pub(crate) fn intersects_subtree(&self, root: &Path) -> bool {
         let root = normalize_lexically(root);
         let resolved = canonicalize_best_effort(&root);
-        let roots = [root, resolved];
-        self.check(&roots[0]).is_err()
-            || self.subtrees.iter().any(|rule| rule.is_within_any(&roots))
+        if self.check(&root).is_err() {
+            return true;
+        }
+        // Parsed once for the whole rule scan instead of once per rule.
+        let roots_parsed: Vec<ParsedPath> = [&root, &resolved]
+            .iter()
+            .filter_map(|path| parse_containment_path(path).ok())
+            .collect();
+        self.subtrees
+            .iter()
+            .any(|rule| rule.is_within_any(&roots_parsed))
     }
 
     /// Check a path a tool is about to read.
@@ -321,36 +414,62 @@ impl ReadDenylist {
         let literal = absolutize(requested);
         let resolved = canonicalize_best_effort(requested);
         let via_symlink = resolved != literal;
+        // Parse each candidate once; the rules' parsed forms are cached at
+        // build time, so the loop below compares parsed components instead of
+        // re-parsing both sides of every (candidate × rule × spelling) pair.
+        let literal_parsed = parse_containment_path(&literal).ok();
+        let resolved_parsed = parse_containment_path(&resolved).ok();
 
         let mut default_denial = None;
-        for candidate in [&literal, &resolved] {
-            if default_denial.is_none() && self.deny_env_files && is_env_file(candidate) {
+        let mut comparison_unverifiable = false;
+        let mut unverifiable_via_symlink = false;
+        for (candidate_path, candidate_parsed) in
+            [(&literal, &literal_parsed), (&resolved, &resolved_parsed)]
+        {
+            let candidate_via_symlink = via_symlink && candidate_path == &resolved;
+            if default_denial.is_none() && self.deny_env_files && is_env_file(candidate_path) {
                 default_denial = Some(ReadDenial {
                     requested: requested.to_path_buf(),
                     rule: DenyRule::FileName {
                         label: "environment files (`.env`, `.env.<name>`)",
                     },
-                    via_symlink: via_symlink && candidate == &resolved,
+                    via_symlink: candidate_via_symlink,
                 });
             }
+            let Some(candidate) = candidate_parsed.as_ref() else {
+                // The candidate spelling cannot be compared at all. Keep
+                // scanning the other candidate and rules so a real configured
+                // match can still win attribution, but fail closed below if
+                // nothing matched.
+                comparison_unverifiable = true;
+                unverifiable_via_symlink |= candidate_via_symlink;
+                continue;
+            };
             for rule in &self.subtrees {
                 let DenyRule::Subtree {
-                    path,
-                    resolved: rule_resolved,
+                    parsed: rule_parsed,
+                    parsed_resolved,
                     ..
                 } = rule
                 else {
                     continue;
                 };
-                let hit = path_is_within(candidate, path)
-                    || rule_resolved
+                let Some(rule_parsed) = rule_parsed.as_deref() else {
+                    // A rule spelling that cannot be compared likewise fails
+                    // closed below; keep looking for a concrete match first.
+                    comparison_unverifiable = true;
+                    unverifiable_via_symlink |= candidate_via_symlink;
+                    continue;
+                };
+                let hit = rule_parsed.contains(candidate)
+                    || parsed_resolved
                         .as_deref()
-                        .is_some_and(|real| path_is_within(candidate, real));
+                        .is_some_and(|real| real.contains(candidate));
                 if hit {
                     let denial = ReadDenial {
                         requested: requested.to_path_buf(),
                         rule: rule.clone(),
-                        via_symlink: via_symlink && candidate == &resolved,
+                        via_symlink: candidate_via_symlink,
                     };
                     // A configured match controls the guidance even when a
                     // built-in rule also covers one spelling of the path.
@@ -362,7 +481,17 @@ impl ReadDenylist {
             }
         }
 
-        default_denial.map_or(Ok(()), Err)
+        if let Some(denial) = default_denial {
+            return Err(denial);
+        }
+        if comparison_unverifiable {
+            return Err(ReadDenial {
+                requested: requested.to_path_buf(),
+                rule: DenyRule::Unverifiable,
+                via_symlink: unverifiable_via_symlink,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -443,24 +572,39 @@ fn is_env_file(path: &Path) -> bool {
 /// - The user's source tree, `~/Documents`, `~/Downloads` — a coding agent must
 ///   still be able to read the user's code, which is the entire point.
 fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
-    let Some(home) = dirs::home_dir() else {
+    default_denied_subtrees_for_home(dirs::home_dir())
+}
+
+fn default_denied_subtrees_for_home(home: Option<PathBuf>) -> Vec<(PathBuf, &'static str)> {
+    let Some(home) = home else {
         // No home directory: only the machine-wide entries are meaningful.
         return machine_wide_denied_subtrees();
     };
     let h = |rel: &str| home.join(rel);
 
-    let mut out = vec![
-        // --- SSH / GPG ---
-        (h(".ssh"), "SSH keys and known-hosts (~/.ssh)"),
-        (h(".gnupg"), "GnuPG keyring (~/.gnupg)"),
-        // --- Cloud provider credentials ---
-        (h(".aws"), "AWS credentials (~/.aws)"),
-        (
-            h(".config/gcloud"),
-            "Google Cloud credentials (~/.config/gcloud)",
-        ),
-        (h(".azure"), "Azure credentials (~/.azure)"),
-        (h(".kube"), "Kubernetes credentials (~/.kube)"),
+    // The generic directory/file inventory is the single source for the shared
+    // home faces; home-rooted generic extras not expressed by those constants
+    // and read-guard-specific credential stores are appended below.
+    let mut out = Vec::new();
+    for dir in SENSITIVE_DIRECTORY_NAMES {
+        // read_guard deliberately denies only `~/.docker/config.json`, not
+        // the whole `~/.docker` tree that docker build reads.
+        if *dir == ".docker" {
+            continue;
+        }
+        out.push((h(dir), shared_home_label(dir)));
+    }
+    for file in SENSITIVE_FILE_NAMES {
+        // `.env` is enforced by the filename rule below (and its exemption is
+        // name-shaped), so it does not need a home-rooted subtree rule.
+        if *file == ".env" {
+            continue;
+        }
+        out.push((h(file), shared_home_label(file)));
+    }
+
+    out.extend([
+        // --- Cloud provider credentials (read-guard extras) ---
         (h(".oci"), "Oracle Cloud credentials (~/.oci)"),
         (
             h(".config/doctl"),
@@ -480,17 +624,10 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
             h(".config/glab-cli"),
             "GitLab CLI tokens (~/.config/glab-cli)",
         ),
-        // --- Package-registry and network credential files ---
-        (h(".netrc"), "netrc credentials (~/.netrc)"),
+        // --- Package-registry and network credential files (extras) ---
         (h("_netrc"), "netrc credentials (~/_netrc)"),
-        (h(".pgpass"), "PostgreSQL password file (~/.pgpass)"),
         (h(".my.cnf"), "MySQL credentials (~/.my.cnf)"),
-        (h(".npmrc"), "npm auth tokens (~/.npmrc)"),
         (h(".pypirc"), "PyPI auth tokens (~/.pypirc)"),
-        (
-            h(".git-credentials"),
-            "stored git credentials (~/.git-credentials)",
-        ),
         (
             h(".cargo/credentials"),
             "crates.io token (~/.cargo/credentials)",
@@ -498,10 +635,6 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
         (
             h(".cargo/credentials.toml"),
             "crates.io token (~/.cargo/credentials.toml)",
-        ),
-        (
-            h(".docker/config.json"),
-            "Docker registry auth (~/.docker/config.json)",
         ),
         (
             h(".m2/settings-security.xml"),
@@ -526,10 +659,6 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
         // --- Browser profiles (cookies, saved passwords, session tokens) ---
         (h(".mozilla"), "Firefox profile (~/.mozilla)"),
         (
-            h(".config/google-chrome"),
-            "Chrome profile (~/.config/google-chrome)",
-        ),
-        (
             h(".config/chromium"),
             "Chromium profile (~/.config/chromium)",
         ),
@@ -537,7 +666,7 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
             h(".config/BraveSoftware"),
             "Brave profile (~/.config/BraveSoftware)",
         ),
-    ];
+    ]);
 
     if cfg!(target_os = "macos") {
         out.extend([
@@ -565,29 +694,130 @@ fn default_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
         ]);
     }
 
-    out.extend(machine_wide_denied_subtrees());
+    for (path, label) in machine_wide_denied_subtrees() {
+        // When the process runs as root (containers, CI), `/root` (Linux) or
+        // `/var/root` (macOS) is the active home. Installing that machine-wide
+        // rule would deny the entire workspace. Compare both literal and
+        // canonicalized spellings: on macOS `/var/root` canonicalizes to
+        // `/private/var/root`, and an active home spelled canonically must
+        // still skip the rule (and its resolved spelling).
+        if machine_rule_contains_home(&path, &home) {
+            continue;
+        }
+        out.push((path, label));
+    }
     out
 }
 
-fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
-    let mut out: Vec<(PathBuf, &'static str)> = vec![
-        (
-            PathBuf::from("/etc/shadow"),
-            "system password hashes (/etc/shadow)",
-        ),
-        (
-            PathBuf::from("/etc/sudoers"),
-            "sudoers policy (/etc/sudoers)",
-        ),
-        (PathBuf::from("/etc/ssh"), "system SSH host keys (/etc/ssh)"),
-    ];
-    if cfg!(target_os = "macos") {
-        out.push((
-            PathBuf::from("/Library/Keychains"),
-            "system keychain (/Library/Keychains)",
-        ));
+// User-facing labels parallel the shared inventory: an entry not listed in
+// these maps falls back to the generic "sensitive credential path" label
+// (and `system_credential_label` does the same for machine rules) — the
+// denial still fires, only the message is generic. Note the fallback is not
+// just for future entries: most of SENSITIVE_FILE_NAMES (the per-file faces
+// under `.ssh`/`.kube`/`.aws`/browser profiles and friends) deliberately
+// uses the generic label today, since the covering directory rule already
+// names the store. Extend the label maps whenever the shared inventory grows
+// a face the read guard installs and whose store deserves its own message.
+fn shared_home_label(rel: &str) -> &'static str {
+    match rel {
+        ".ssh" => "SSH keys and known-hosts (~/.ssh)",
+        ".gnupg" => "GnuPG keyring (~/.gnupg)",
+        ".gnupg/private-keys-v1.d" => "GnuPG private keys (~/.gnupg/private-keys-v1.d)",
+        ".aws" => "AWS credentials (~/.aws)",
+        ".config/gcloud" => "Google Cloud credentials (~/.config/gcloud)",
+        ".azure" => "Azure credentials (~/.azure)",
+        ".docker" => "Docker credentials (~/.docker)",
+        ".kube" => "Kubernetes credentials (~/.kube)",
+        ".config/google-chrome" => "Chrome profile (~/.config/google-chrome)",
+        ".mozilla/firefox" => "Firefox profile (~/.mozilla/firefox)",
+        ".password-store" => "pass password store (~/.password-store)",
+        ".git" => "Git metadata (~/.git)",
+        ".minikube" => "minikube credentials (~/.minikube)",
+        ".pgp" => "PGP keys (~/.pgp)",
+        ".gpg" => "GnuPG legacy keyring (~/.gpg)",
+        "credentials" => "home credential file (~/credentials)",
+        "secrets" => "home secrets file (~/secrets)",
+        "credentials.json" => "home credential file (~/credentials.json)",
+        ".netrc" => "netrc credentials (~/.netrc)",
+        ".git-credentials" => "stored git credentials (~/.git-credentials)",
+        ".envrc" => "direnv credentials (~/.envrc)",
+        ".pgpass" => "PostgreSQL password file (~/.pgpass)",
+        ".npmrc" => "npm auth tokens (~/.npmrc)",
+        ".docker/config.json" => "Docker registry auth (~/.docker/config.json)",
+        _ => "sensitive credential path",
     }
+}
+
+// One function per target instead of cfg-gated `extend`/`push` arms: with the
+// arms compiled out, a shared `let mut` binding ends up mutated nowhere and
+// `unused_mut` (denied workspace-wide) breaks the build — on Windows for the
+// whole list, and on Linux for a macOS-only push. The lists are per-host on
+// purpose: the POSIX machine paths below are not Windows system paths.
+// (`normalize_lexically` on Windows rewrites `/etc/shadow` to a
+// current-drive-rooted `C:\etc\shadow` rule, so the old Windows list only
+// guarded accidental drive-root paths; Windows now relies on the home defaults
+// instead — this crate carries no Windows-native AppData credential inventory.)
+/// Shared-inventory absolute prefixes the read guard deliberately does NOT
+/// install as machine-wide rules: hiding virtual filesystems would break
+/// ordinary shell/tool use. Kept next to the machine-rule derivation (and
+/// reused by the coverage test) so a new exclusion lands in exactly one
+/// place; the component/tail faces still cover them for
+/// `has_sensitive_component` callers.
+const EXCLUDED_MACHINE_PREFIXES: [&str; 2] = ["/proc/", "/sys/"];
+
+#[cfg(not(windows))]
+fn posix_machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    SENSITIVE_ABSOLUTE_PREFIXES
+        .iter()
+        .filter(|prefix| !EXCLUDED_MACHINE_PREFIXES.contains(&**prefix))
+        .map(|prefix| (PathBuf::from(prefix), system_credential_label(prefix)))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn system_credential_label(prefix: &str) -> &'static str {
+    match prefix {
+        "/etc/shadow" => "system password hashes (/etc/shadow)",
+        "/etc/shadow-" => "system password hashes backup (/etc/shadow-)",
+        "/etc/shadow.bak" => "system password hashes backup (/etc/shadow.bak)",
+        "/etc/shadow~" => "system password hashes editor backup (/etc/shadow~)",
+        "/etc/gshadow" => "group password hashes (/etc/gshadow)",
+        "/etc/gshadow-" => "group password hashes backup (/etc/gshadow-)",
+        "/etc/gshadow.bak" => "group password hashes backup (/etc/gshadow.bak)",
+        "/etc/gshadow~" => "group password hashes editor backup (/etc/gshadow~)",
+        "/etc/sudoers" => "sudoers policy (/etc/sudoers)",
+        "/etc/sudoers-" => "sudoers policy backup (/etc/sudoers-)",
+        "/etc/sudoers.bak" => "sudoers policy backup (/etc/sudoers.bak)",
+        "/etc/sudoers~" => "sudoers policy editor backup (/etc/sudoers~)",
+        "/etc/sudoers.d/" => "sudoers fragments directory (/etc/sudoers.d/)",
+        "/etc/ssh/" => "system SSH host keys (/etc/ssh)",
+        "/root/" => "root account home (/root/)",
+        "/var/root/" => "root account home (/var/root/)",
+        "/etc/security/opasswd" => "pam_unix password history (/etc/security/opasswd)",
+        "/var/log/auth" => "system authentication log (/var/log/auth)",
+        "/var/log/auth.log" => "system authentication log (/var/log/auth.log)",
+        _ => "system credential path",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    let mut out = posix_machine_wide_denied_subtrees();
+    out.push((
+        PathBuf::from("/Library/Keychains"),
+        "system keychain (/Library/Keychains)",
+    ));
     out
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    posix_machine_wide_denied_subtrees()
+}
+
+#[cfg(windows)]
+fn machine_wide_denied_subtrees() -> Vec<(PathBuf, &'static str)> {
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -676,40 +906,49 @@ fn absolutize_raw(path: &Path) -> PathBuf {
 /// `canonicalize` fails on a path that does not exist, which is exactly the
 /// case for a read of a file that is about to be created — and also the case an
 /// evader would reach for. So on failure we walk up the RAW ancestor chain
-/// (each surviving `..` included) to the deepest ancestor that *does* exist,
-/// canonicalize that — resolving any symlinks, with the OS applying any `..`
-/// components above it in the secure order — and re-append the remaining
-/// components verbatim. A dropped `..` can only leave the candidate *deeper*
-/// inside an already-resolved ancestor, which subtree matching still denies;
-/// the old lexical-first fold popped symlinks out of existence instead.
+/// (each surviving `..` included) to the deepest ancestor that still
+/// canonicalizes — an existing ancestor whose canonicalization fails
+/// (`EACCES`, `ELOOP`) is skipped the same way, leaving the unverified rest
+/// verbatim, which can only under-match within the same privilege the caller
+/// already has — and re-append the remaining components verbatim, in original
+/// order. The re-appended suffix comes from `components()`, not
+/// `file_name()`: `file_name()` returns `None` for a `..`-terminated path, so
+/// a `file_name()` walk would silently drop a surviving `..` and fabricate a
+/// sibling of the resolved ancestor. A surviving `..` instead fails
+/// `parse_containment_path` and the read is denied as `Unverifiable` — the
+/// spelling cannot be resolved, so nothing about it is compared. The old
+/// lexical-first fold popped symlinks out of existence instead.
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     let absolute = absolutize_raw(path);
     if let Ok(resolved) = std::fs::canonicalize(&absolute) {
         return resolved;
     }
 
+    let components: Vec<_> = absolute.components().collect();
+    // The walk visits ancestors leaf-first, so the remainder accumulates in
+    // reverse; the re-append below reverses it back into original order (a
+    // surviving `..` is order-insensitive — it is refused by the parser
+    // either way). Round 6: dropping that reversal scrambled every
+    // multi-component missing tail and mis-installed resolved spellings.
     let mut suffix: Vec<OsString> = Vec::new();
-    let mut cursor = absolute.as_path();
-    loop {
-        let Some(parent) = cursor.parent() else {
-            return absolute;
-        };
-        if let Some(name) = cursor.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(resolved) = std::fs::canonicalize(parent) {
+    for take in (1..components.len()).rev() {
+        suffix.push(components[take].as_os_str().to_os_string());
+        let parent: PathBuf = components[..take].iter().collect();
+        if let Ok(resolved) = std::fs::canonicalize(&parent) {
             let mut out = resolved;
             for name in suffix.iter().rev() {
                 out.push(name);
             }
             return out;
         }
-        cursor = parent;
     }
+    absolute
 }
 
 /// Case-fold when — and only when — the platform's default filesystem is
-/// case-insensitive. Folding on Linux would deny `~/.SSH` on a system where
+/// case-insensitive (the same platform set execpolicy's private
+/// `platform_paths_are_case_insensitive` selects; keep the two in step).
+/// Folding on Linux would deny `~/.SSH` on a system where
 /// that is a genuinely different directory.
 fn fold_case_str(text: &str) -> String {
     if cfg!(any(target_os = "macos", target_os = "windows")) {
@@ -719,33 +958,145 @@ fn fold_case_str(text: &str) -> String {
     }
 }
 
-fn fold_component(component: &std::ffi::OsStr) -> OsString {
-    match component.to_str() {
-        Some(text) => OsString::from(fold_case_str(text)),
-        None => component.to_os_string(),
+/// True when a machine-wide rule path contains the active home under any
+/// literal or canonicalized spelling. Used to keep the active root home (and
+/// any home beneath `/root` or `/var/root`) readable; comparing resolved
+/// spellings handles macOS `/private/var/root` and symlinked homes. The skip
+/// keys on the configured home directory, not the process euid: a non-root
+/// process with `HOME=/root` also skips those rules, and the OS's own
+/// permissions are what actually guard `/root` there.
+///
+/// Containment includes equality, so a home set *inside* a machine-rule path
+/// (`HOME=/root/.ssh`) also skips that rule and lands the home-derived faces
+/// one level too deep. Controlling the harness process's environment already
+/// exceeds this module's threat model ("What this is NOT" above), but the
+/// face is worth knowing when diagnosing a suspiciously permissive root
+/// sandbox.
+fn machine_rule_contains_home(rule: &Path, home: &Path) -> bool {
+    let home_literal = normalize_lexically(home);
+    let mut homes = vec![home_literal.clone()];
+    if let Some(resolved) = resolved_spelling(&home_literal) {
+        homes.push(resolved);
     }
+    let rule_literal = normalize_lexically(rule);
+    let mut rules = vec![rule_literal.clone()];
+    if let Some(resolved) = resolved_spelling(&rule_literal) {
+        rules.push(resolved);
+    }
+    rules.iter().any(|rule| {
+        let Ok(rule_parsed) = parse_containment_path(rule) else {
+            return false;
+        };
+        homes.iter().any(|home| {
+            parse_containment_path(home).is_ok_and(|home_parsed| {
+                // Non-strict `contains` on purpose: a rule containing an
+                // alias-prefix of the home (macOS firmlink spelling) masks
+                // the same workspace the plain spelling would, so the skip
+                // must fire for the alias too.
+                rule_parsed.contains(&home_parsed)
+            })
+        })
+    })
 }
 
-/// True when `candidate` is `root` itself or lives beneath it.
-///
-/// Compared component by component, not by string prefix: `~/.awsome` must not
-/// match the `~/.aws` rule, and `starts_with` on the raw strings says it does.
-/// (`Path::starts_with` is already component-wise; the case folding is what
-/// forces the manual walk.)
-fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    let mut root_components = root.components().map(|c| fold_component(c.as_os_str()));
-    let mut candidate_components = candidate
-        .components()
-        .map(|c| fold_component(c.as_os_str()));
+/// The literal spelling a configured deny-root or exemption entry installs as:
+/// `~` expanded, lexically normalized, with raw-empty entries skipped
+/// (`build`'s extra/exempt loops and both validators consume this, so
+/// validation sees exactly the installed spelling).
+fn configured_root(raw: &Path) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    Some(normalize_lexically(&expand_home_prefix(raw.to_path_buf())))
+}
 
-    loop {
-        match (root_components.next(), candidate_components.next()) {
-            (None, _) => return true,
-            (Some(_), None) => return false,
-            (Some(r), Some(c)) if r == c => {}
-            (Some(_), Some(_)) => return false,
+/// The best-effort resolved spelling when it differs and the comparison can
+/// represent it — the single drop condition mirrored by
+/// [`DenyRule::subtree`], `build`'s exempt loop, and both validators. An
+/// unparseable literal is not canonicalized: there is nothing representable
+/// to resolve for validation, and configuration validation rejects it first.
+fn resolved_spelling(installed: &Path) -> Option<PathBuf> {
+    if parse_containment_path(installed).is_err() {
+        return None;
+    }
+    let resolved = canonicalize_best_effort(installed);
+    (resolved != installed && parse_containment_path(&resolved).is_ok()).then_some(resolved)
+}
+
+/// Both spellings validation checks for an entry: the literal install form
+/// and the best-effort resolved form, kept only when it differs AND the
+/// comparison can represent it — shared with [`DenyRule::subtree`] and
+/// `build`'s exempt loop through [`resolved_spelling`]. The literal spelling
+/// is validated separately, so an unrepresentable symlink target does not
+/// reject a valid literal configuration.
+fn install_spellings(installed: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![installed.to_path_buf()];
+    if let Some(resolved) = resolved_spelling(installed) {
+        spellings.push(resolved);
+    }
+    spellings
+}
+
+fn require_representable(spelling: &Path, kind: &str) -> std::result::Result<(), String> {
+    if parse_containment_path(spelling).is_err() {
+        return Err(format!(
+            "path cannot be used as a {kind} (unsupported or ambiguous form): {}",
+            spelling.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate user-configured `sandbox_denied_read_paths` entries before the
+/// policy installs (review 6254878069).
+///
+/// A configured root the path comparison cannot represent — a Windows
+/// device-namespace path such as `\\.\PhysicalDrive0` or
+/// `\\?\GLOBALROOT\...` on Windows (on Unix those spellings normalize into
+/// ordinary native paths — cwd-joined absolute — and are representable) —
+/// parses no further than the
+/// comparison layer, and `check`'s fail-closed comparison turns every such
+/// error into a matching denial: one unsupported entry would refuse
+/// otherwise-permitted reads for the whole process. Reject the entry at
+/// configuration time instead, naming the offending raw and installed value.
+/// The transform mirrors [`ReadDenylist::build`]'s extra-list loop (`~`
+/// expansion, lexical normalization, raw-empty entries skipped); relative
+/// entries resolve against the process cwd at validation and again at build,
+/// so absolute or `~` paths are recommended.
+pub fn validate_configured_deny_roots(extra: &[PathBuf]) -> std::result::Result<(), String> {
+    for raw in extra {
+        let Some(path) = configured_root(raw) else {
+            continue;
+        };
+        for spelling in install_spellings(&path) {
+            require_representable(&spelling, "a deny root")
+                .map_err(|reason| format!("{reason} (configured entry: {})", raw.display()))?;
         }
     }
+    Ok(())
+}
+
+/// Validate user-configured `sandbox_read_denylist_exempt` entries before the
+/// policy installs.
+///
+/// The deny list gets the loud error because an unrepresentable root denies
+/// everything; an unrepresentable *exemption* is quieter — it silently fails
+/// to subtract its rule, so a user exemption can quietly do nothing while
+/// every read it meant to allow stays denied. It shares the literal/resolved
+/// transform and raw-empty skip with [`ReadDenylist::build`]'s exempt loop
+/// ([`configured_root`], [`resolved_spelling`]), so the operator hears about
+/// an unrepresentable entry at configuration time instead.
+pub fn validate_configured_denylist_exempt(exempt: &[PathBuf]) -> std::result::Result<(), String> {
+    for raw in exempt {
+        let Some(path) = configured_root(raw) else {
+            continue;
+        };
+        for spelling in install_spellings(&path) {
+            require_representable(&spelling, "an exempt entry")
+                .map_err(|reason| format!("{reason} (configured entry: {})", raw.display()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -765,6 +1116,279 @@ mod tests {
         CWD_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn invalid_containment_fails_closed_without_applying_an_exemption() {
+        let unsupported = Path::new(r"\\.\PhysicalDrive0");
+        // The comparison cannot represent this spelling on any host: the
+        // string routes to the Windows parser everywhere, and a device
+        // namespace parses no further than the comparison layer.
+        assert!(parse_containment_path(unsupported).is_err());
+
+        let rule = DenyRule::subtree(
+            PathBuf::from(r"C:\credential-store"),
+            "test credential store",
+            false,
+        );
+        // `build`/`intersects_subtree` pre-parse the roots and drop the
+        // unrepresentable ones, so the rule sees an empty root list.
+        let roots_parsed: Vec<ParsedPath> = [unsupported]
+            .iter()
+            .filter_map(|root| parse_containment_path(root).ok())
+            .collect();
+        assert!(roots_parsed.is_empty());
+        assert!(!rule.is_within_any(&roots_parsed));
+    }
+
+    #[test]
+    fn unparseable_rule_fails_closed_with_unverifiable() {
+        let list = ReadDenylist {
+            subtrees: vec![DenyRule::Subtree {
+                path: PathBuf::from(r"C:\credential-store"),
+                parsed: None,
+                parsed_resolved: None,
+                label: "test credential store",
+                exemptible: true,
+            }],
+            deny_env_files: false,
+        };
+        let denial = list
+            .check(Path::new("/tmp/ordinary.txt"))
+            .expect_err("an unparseable rule must fail closed");
+        assert!(matches!(denial.rule, DenyRule::Unverifiable));
+        let message = denial.message("read_file");
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(message.contains("ordinary absolute form"), "{message}");
+        assert!(!message.contains("test credential store"), "{message}");
+        assert!(
+            !message.contains("sandbox_read_denylist_exempt"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Use an authorized host tool"),
+            "{message}"
+        );
+        assert!(!DenyRule::Unverifiable.can_exempt());
+    }
+
+    #[test]
+    fn unparseable_rule_does_not_mask_a_later_configured_match() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("secret");
+        let unparseable = DenyRule::Subtree {
+            path: PathBuf::from(r"C:\credential-store"),
+            parsed: None,
+            parsed_resolved: None,
+            label: "unparseable test rule",
+            exemptible: true,
+        };
+        let configured = DenyRule::subtree(root.clone(), "configured secret tree", false);
+        let list = ReadDenylist {
+            subtrees: vec![unparseable, configured],
+            deny_env_files: false,
+        };
+        let denial = list
+            .check(&root.join("file.txt"))
+            .expect_err("the configured rule must still deny");
+        assert_eq!(denial.rule.describe(), "configured secret tree");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zero_subtree_unrepresentable_candidate_still_fails_closed() {
+        let list = ReadDenylist {
+            subtrees: Vec::new(),
+            deny_env_files: true,
+        };
+        let denial = list
+            .check(Path::new(r"\\.\PhysicalDrive0"))
+            .expect_err("an unrepresentable candidate must fail closed even with no rules");
+        assert!(matches!(denial.rule, DenyRule::Unverifiable));
+    }
+
+    // The end-to-end face of the fail-closed comparison above: a requested
+    // path the comparison cannot represent is denied through check() itself,
+    // and the denial is honest about the cause instead of blaming whichever
+    // rule was consulted first. Windows-only by reachability: the spelling is
+    // verbatim-absolute only where the platform sees it as absolute — on a
+    // POSIX host it cwd-joins into a representable relative path (see the
+    // unix counterpart of the configured-root pin). The fork's PR CI does not
+    // run this crate on Windows and its Windows leg only exercises
+    // `codewhale-config`, so this pin currently executes only where a broader
+    // Windows test job runs; the portable arms live in
+    // `unparseable_rule_fails_closed_with_unverifiable` and
+    // `invalid_containment_fails_closed_without_applying_an_exemption`.
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_requested_path_is_denied_without_blaming_a_rule() {
+        let list = ReadDenylist::build(true, &[], &[]);
+        let denial = list
+            .check(Path::new(r"\\.\PhysicalDrive0"))
+            .expect_err("an unrepresentable requested path must fail closed");
+        assert!(
+            matches!(denial.rule, DenyRule::Unverifiable),
+            "the denial must not blame an unrelated rule: {:?}",
+            denial.rule
+        );
+        let message = denial.message("read_file");
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(
+            !message.contains("SSH keys"),
+            "no default rule may be named for a comparison error: {message}"
+        );
+    }
+
+    // The install-time counterpart of the fail-closed comparison above: on
+    // Windows, a configured root the comparison cannot represent must be
+    // refused at configuration time with the offending value named, because
+    // once installed every ordinary read's comparison would err into a
+    // matching denial (review 6254878069). The hazard is Windows-native: the
+    // spelling stays verbatim only where the platform sees it as absolute.
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_configured_deny_roots_are_rejected_with_the_value_named() {
+        for unsupported in [
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\secret",
+        ] {
+            let error = validate_configured_deny_roots(&[PathBuf::from(unsupported)])
+                .expect_err("an unrepresentable deny root must be rejected");
+            assert!(
+                error.contains("deny root"),
+                "the error must name the field: {error}"
+            );
+            assert!(
+                error.contains("PhysicalDrive0") || error.contains("GLOBALROOT"),
+                "the error must name the offending value: {error}"
+            );
+        }
+        // A mixed list fails as a whole, naming the bad entry rather than a
+        // sibling.
+        let error = validate_configured_deny_roots(&[
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from(r"\\.\PhysicalDrive0"),
+        ])
+        .expect_err("the bad entry must reject the list");
+        assert!(
+            error.contains("PhysicalDrive0"),
+            "the error must name the bad entry: {error}"
+        );
+        assert!(!error.contains("/etc/ssh"), "the good sibling is not named");
+    }
+
+    // The same Windows-namespace spellings on a Unix host normalize into a
+    // literal-named relative path (Unix sees none of those separators as
+    // absolute markers), which installs as a harmless single-component rule.
+    // Validation validates what installs, so it passes here — pinned so the
+    // probe can never grow a host-blind rejection that would brick Unix
+    // configs carrying such a value.
+    #[cfg(unix)]
+    #[test]
+    fn windows_namespace_spellings_install_as_representable_forms_on_unix() {
+        validate_configured_deny_roots(&[PathBuf::from(r"\\.\PhysicalDrive0")])
+            .expect("on Unix the normalized install form is representable");
+    }
+
+    #[test]
+    fn representable_configured_deny_roots_pass_validation() {
+        let roots = vec![
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("~/sensitive-notes"),
+            PathBuf::from("some/relative/path"),
+            PathBuf::from(r"C:\credential-store"),
+            PathBuf::from(""), // empty entries are skipped at install time
+        ];
+        validate_configured_deny_roots(&roots).expect("every representable root must pass");
+    }
+
+    // The exempt list validates the same transform, so an entry the
+    // comparison cannot represent fails configuration instead of silently
+    // doing nothing. Portable positive arm here; the Windows-native negative
+    // mirrors the deny-root rejection test above.
+    #[test]
+    fn representable_configured_exempt_entries_pass_validation() {
+        let exempt = vec![
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("~/notes"),
+            PathBuf::from("some/relative/path"),
+            PathBuf::from(r"C:\credential-store"),
+            // Empty entries are skipped by both loops.
+            PathBuf::from(""),
+        ];
+        validate_configured_denylist_exempt(&exempt)
+            .expect("every representable exempt entry must pass");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unrepresentable_configured_exempt_entries_are_rejected_with_the_value_named() {
+        let error = validate_configured_denylist_exempt(&[PathBuf::from(r"\\.\PhysicalDrive0")])
+            .expect_err("an unrepresentable exempt entry must be rejected");
+        assert!(
+            error.contains("exempt entry"),
+            "the error must name the kind: {error}"
+        );
+        assert!(
+            error.contains("PhysicalDrive0"),
+            "the error must name the offending value: {error}"
+        );
+    }
+
+    #[test]
+    fn empty_configured_entries_are_skipped() {
+        assert!(configured_root(Path::new("")).is_none());
+        assert!(resolved_spelling(Path::new(r"\\.\PhysicalDrive0")).is_none());
+        validate_configured_deny_roots(&[PathBuf::from("")]).expect("empty deny entry is skipped");
+        validate_configured_denylist_exempt(&[PathBuf::from("")])
+            .expect("empty exempt entry is skipped");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ordinary = tmp.path().join("notes.txt");
+        std::fs::write(&ordinary, "ok").expect("write");
+        let list = ReadDenylist::build(false, &[PathBuf::from("")], &[]);
+        assert!(
+            list.is_empty(),
+            "empty deny entry must not install a cwd rule"
+        );
+        assert!(list.check(&ordinary).is_ok());
+
+        // An empty exempt entry must not disarm the `.env` filename rule.
+        let defaults = ReadDenylist::build(true, &[], &[PathBuf::from("")]);
+        assert!(
+            defaults.check(&tmp.path().join(".env")).is_err(),
+            "empty exempt entry must not disarm defaults"
+        );
+    }
+
+    #[test]
+    fn require_representable_rejects_unsupported_spelling_portably() {
+        assert!(require_representable(Path::new(r"\\.\PhysicalDrive0"), "deny root").is_err());
+        assert!(require_representable(Path::new("C:/etc/ssh"), "deny root").is_ok());
+        #[cfg(not(windows))]
+        assert!(require_representable(Path::new("/etc/ssh"), "deny root").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_spellings_include_the_resolved_symlink_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real-store");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = tmp.path().join("alias-store");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let spellings = install_spellings(&link);
+        assert_eq!(
+            spellings.len(),
+            2,
+            "literal and resolved spellings installed"
+        );
+        assert_eq!(spellings[0], normalize_lexically(&link));
+        assert_eq!(
+            spellings[1],
+            std::fs::canonicalize(&real).expect("canonical real store")
+        );
     }
 
     #[test]
@@ -886,6 +1510,38 @@ mod tests {
             .expect_err("the raw-ancestor walk must resolve the symlink before `..`");
     }
 
+    /// A `..` spelling whose popped ancestor is missing survives best-effort
+    /// canonicalization verbatim — the raw-ancestor walk re-appends the `..`
+    /// component — so the containment parser refuses it and the read is
+    /// denied as `Unverifiable` instead of comparing a fabricated sibling of
+    /// the resolved ancestor (review round 5: the walk must collect the
+    /// suffix via `components()`, not `file_name()`, which returns `None`
+    /// for a `..`-terminated path and would have allowed exactly this
+    /// spelling as the fabricated `…/missing1/x`).
+    #[test]
+    fn dot_dot_surviving_canonicalization_is_refused_as_unverifiable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let list = ReadDenylist::build(true, &[], &[]);
+        let unresolvable = tmp.path().join("missing1").join("..").join("x");
+        let denial = list
+            .check(&unresolvable)
+            .expect_err("an unresolvable `..` spelling must be refused, not allowed");
+        assert!(
+            matches!(denial.rule, DenyRule::Unverifiable),
+            "expected an Unverifiable denial, got {:?}",
+            denial.rule
+        );
+        // Ordinary traversal through an existing directory still resolves
+        // cleanly (`existing/..` pops to the temp dir), so the refusal is
+        // scoped to spellings whose `..` cannot pop.
+        let resolvable = tmp.path().join("existing").join("..").join("leaf");
+        std::fs::create_dir_all(tmp.path().join("existing")).expect("mkdir");
+        assert!(
+            list.check(&resolvable).is_ok(),
+            "resolvable `..` through an existing directory must stay readable"
+        );
+    }
+
     /// A chain of symlinks (link → link → secret) must be followed to the
     /// final target, not just one hop. Integrator defeat attempt: indirection
     /// depth is not a bypass.
@@ -1003,6 +1659,63 @@ mod tests {
             .expect_err("a not-yet-existing path under a denied root must still be denied");
     }
 
+    /// Round-6 regression pin: the raw-ancestor walk visits ancestors
+    /// leaf-first, so the re-append must reverse the accumulated remainder
+    /// back into original order. A multi-component missing tail resolved to
+    /// the scrambled reverse (`…/leaf/ccc/bb`) would mis-install a rule's
+    /// `parsed_resolved` spelling and mis-compare every candidate below it.
+    #[test]
+    fn canonicalize_best_effort_reappends_multi_component_tails_in_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("a");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let expected_base = std::fs::canonicalize(&base).expect("canonicalize base");
+
+        let missing_tail = base.join("bb").join("ccc").join("leaf");
+        let resolved = canonicalize_best_effort(&missing_tail);
+        assert_eq!(
+            resolved,
+            expected_base.join("bb").join("ccc").join("leaf"),
+            "a multi-component missing tail must be re-appended in original order, got {resolved:?}"
+        );
+        // The single-component tail is trivially order-stable; pin it too so
+        // a future rewrite keeps both shapes correct.
+        let single = base.join("only");
+        assert_eq!(
+            canonicalize_best_effort(&single),
+            expected_base.join("only")
+        );
+    }
+
+    /// End-to-end round-6 pin: a rule configured before its target exists,
+    /// spelled through a symlink alias, must still deny a direct read of the
+    /// true location once the tree appears. The rule's resolved spelling is
+    /// what carries the alias resolution — scrambled, it points somewhere
+    /// else and the read slips through (the literal spellings differ, so
+    /// nothing else catches it).
+    #[test]
+    #[cfg(unix)]
+    fn symlink_aliased_preconfigured_rule_with_missing_tail_still_denies() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).expect("mkdir");
+        let link = tmp.path().join("mylink");
+        std::os::unix::fs::symlink(&vault, &link).expect("symlink");
+
+        // Pre-configure the rule against the alias while `new/keys` does not
+        // exist yet — the deny list snapshots the rule's spellings here.
+        let rule = link.join("new").join("keys");
+        let list = denylist_for(std::slice::from_ref(&rule));
+
+        // The tree appears under the real location afterwards.
+        let seeded = vault.join("new").join("keys");
+        std::fs::create_dir_all(&seeded).expect("mkdir");
+        std::fs::write(seeded.join("id_ed25519"), "KEY").expect("write");
+
+        list.check(&seeded.join("id_ed25519"))
+            .expect_err("the pre-configured aliased rule must deny the true location");
+    }
+
     #[test]
     fn env_files_are_denied_but_committed_placeholders_are_not() {
         let list = ReadDenylist::build(true, &[], &[]);
@@ -1074,6 +1787,159 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn root_home_is_not_denied_by_machine_wide_defaults() {
+        // When the process runs as root (containers/CI), the active home is
+        // /root (Linux) or /var/root (macOS); machine-wide rules must not
+        // contain it or every workspace read would be refused.
+        for root_home in ["/root", "/var/root"] {
+            let home = PathBuf::from(root_home);
+            let entries = default_denied_subtrees_for_home(Some(home.clone()));
+            assert!(
+                entries
+                    .iter()
+                    .all(|(path, _)| !home.starts_with(normalize_lexically(path))),
+                "machine-wide rule must not deny the active root home {root_home}: {entries:?}"
+            );
+        }
+        // A normal home still receives the machine-wide rules.
+        let entries = default_denied_subtrees_for_home(Some(PathBuf::from("/home/u")));
+        assert!(
+            entries
+                .iter()
+                .any(|(path, _)| normalize_lexically(path) == Path::new("/root"))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_alias_prefix_exemption_does_not_disarm_defaults() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        // On macOS /System lexically contains the firmlinked data volume; a
+        // subtract-only exemption must use strict containment so it does not
+        // subtract unrelated defaults such as ~/.ssh or ~/.aws.
+        let list = ReadDenylist::build(true, &[], &[PathBuf::from("/System")]);
+        assert!(
+            list.check(&home.join(".ssh/id_rsa")).is_err(),
+            "exempting /System must not reopen ~/.ssh"
+        );
+        assert!(
+            list.check(&home.join(".aws/credentials")).is_err(),
+            "exempting /System must not reopen ~/.aws"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_defaults_do_not_deny_unrelated_drive_paths() {
+        let list = ReadDenylist::build(true, &[], &[]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for ordinary in ["main.rs", "Cargo.toml", "README.md"] {
+            let path = tmp.path().join(ordinary);
+            assert!(
+                list.check(&path).is_ok(),
+                "Windows defaults must not deny every ordinary path: {}",
+                path.display()
+            );
+        }
+        assert!(machine_wide_denied_subtrees().is_empty());
+    }
+
+    #[test]
+    fn defaults_cover_generic_inventory_entries() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let list = ReadDenylist::build(true, &[], &[]);
+        for dir in codewhale_execpolicy::sensitive_paths::SENSITIVE_DIRECTORY_NAMES {
+            // read_guard deliberately denies only `~/.docker/config.json`,
+            // not the whole `~/.docker` tree that docker build reads.
+            if *dir == ".docker" {
+                continue;
+            }
+            assert!(
+                list.check(&home.join(dir)).is_err(),
+                "read_guard defaults must cover generic inventory directory {dir:?}"
+            );
+        }
+        for file in codewhale_execpolicy::sensitive_paths::SENSITIVE_FILE_NAMES {
+            assert!(
+                list.check(&home.join(file)).is_err(),
+                "read_guard defaults must cover generic inventory file {file:?}"
+            );
+        }
+        // POSIX machine-wide prefixes are covered on Unix/macOS; `/proc/` and
+        // `/sys/` are deliberately left outside the OS-workspace masks because
+        // hiding virtual filesystems would break ordinary shell/tool use, and
+        // the component/tail faces are supplied by the shared inventory for
+        // callers of `has_sensitive_component` rather than installed as
+        // read-guard defaults.
+        #[cfg(not(windows))]
+        for prefix in codewhale_execpolicy::sensitive_paths::SENSITIVE_ABSOLUTE_PREFIXES {
+            if EXCLUDED_MACHINE_PREFIXES.contains(prefix) {
+                continue;
+            }
+            // Production skips a machine-wide rule that would contain the
+            // active home (e.g. `/root` when tests run as root); the home
+            // entries still cover its credential stores.
+            if machine_rule_contains_home(Path::new(prefix), &home) {
+                continue;
+            }
+            assert!(
+                list.check(Path::new(prefix)).is_err(),
+                "read_guard defaults must cover generic inventory absolute prefix {prefix:?}"
+            );
+        }
+    }
+
+    /// The home-rooted extras that ALSO exist as inventory component/tail
+    /// faces (`.config/gh/hosts.yml`, `.gradle/gradle.properties`, `_netrc`,
+    /// `.my.cnf`, `.pypirc`) are hand-maintained in both files on purpose:
+    /// the guard installs the `~/`-subtree face, the inventory carries the
+    /// component-anywhere/tail face for its own callers, and neither list can
+    /// derive the other (different match semantics). This pin fails when
+    /// either side is renamed or dropped without reconciling the other, so
+    /// the live drift this consolidation exists to close cannot silently
+    /// reopen between the two files.
+    #[test]
+    fn home_extras_with_inventory_counterparts_stay_in_sync() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let defaults = default_denied_subtrees_for_home(Some(home));
+        for (extra, face) in [
+            (".config/gh/hosts.yml", "tail"),
+            (".gradle/gradle.properties", "tail"),
+            ("_netrc", "component"),
+            (".my.cnf", "component"),
+            (".pypirc", "component"),
+        ] {
+            let rel = Path::new(extra);
+            assert!(
+                defaults.iter().any(|(path, _)| path.ends_with(rel)),
+                "read-guard extra {extra:?} vanished from the defaults; \
+                 reconcile the inventory {face} face"
+            );
+            let components: Vec<&str> = extra.split('/').collect();
+            let carried = match face {
+                "tail" => codewhale_execpolicy::sensitive_paths::SENSITIVE_PATH_TAILS
+                    .contains(&components.as_slice()),
+                _ => {
+                    components.len() == 1
+                        && codewhale_execpolicy::sensitive_paths::SENSITIVE_COMPONENT_NAMES
+                            .contains(&components[0])
+                }
+            };
+            assert!(
+                carried,
+                "inventory {face} face for {extra:?} vanished; reconcile the read-guard extra"
+            );
+        }
+    }
+
     #[test]
     fn defaults_cover_ssh_and_cloud_credential_stores() {
         let Some(home) = dirs::home_dir() else {
@@ -1084,6 +1950,13 @@ mod tests {
             ".ssh/id_ed25519",
             ".aws/credentials",
             ".config/gcloud/x",
+            ".password-store/example.gpg",
+            ".pgp/pubring.gpg",
+            ".gpg/secring.gpg",
+            "credentials",
+            "secrets",
+            "credentials.json",
+            ".envrc",
             ".netrc",
         ] {
             list.check(&home.join(rel))
@@ -1291,5 +2164,34 @@ mod tests {
         fn unwrap_err_or_panic(self, message: &str) {
             assert!(self.is_err(), "{message}");
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn machine_rule_skip_matches_symlinked_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("root");
+        let work = real_root.join("work");
+        std::fs::create_dir_all(&work).expect("create root/work");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real_root, &alias).expect("symlink");
+        assert!(machine_rule_contains_home(&real_root, &work));
+        assert!(machine_rule_contains_home(&real_root, &real_root));
+        assert!(machine_rule_contains_home(&real_root, &alias.join("work")));
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).expect("create other");
+        assert!(!machine_rule_contains_home(&other, &work));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn machine_rule_skip_matches_canonical_var_root_home() {
+        assert!(machine_rule_contains_home(
+            Path::new("/var/root/"),
+            Path::new("/private/var/root")
+        ));
+        assert!(machine_rule_contains_home(
+            Path::new("/var/root/"),
+            Path::new("/var/root")
+        ));
     }
 }
