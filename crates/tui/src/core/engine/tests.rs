@@ -34974,6 +34974,15 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
 
 #[tokio::test]
 async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix() {
+    responses_engine_adapter_refusal_case(false).await;
+}
+
+#[tokio::test]
+async fn responses_engine_localizes_missing_replay_scope_and_keeps_text_available() {
+    responses_engine_adapter_refusal_case(true).await;
+}
+
+async fn responses_engine_adapter_refusal_case(scope_missing: bool) {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -35018,8 +35027,10 @@ async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix(
         "content":[{"type":"output_text","text":PREFIX}]});
     let tool = json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture",
         "name":"read","status":"completed","arguments":r#"{"path":"fixture.txt"}"#});
-    let mut different_terminal_tool = tool.clone();
-    different_terminal_tool["arguments"] = json!(r#"{"path":"different.txt"}"#);
+    let mut terminal_tool = tool.clone();
+    if !scope_missing {
+        terminal_tool["arguments"] = json!(r#"{"path":"different.txt"}"#);
+    }
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
         .and(header("authorization", "Bearer fixture-key"))
@@ -35032,20 +35043,37 @@ async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix(
             json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_fixture","call_id":"call_fixture","name":"read"}}),
             json!({"type":"response.output_item.done","item":tool}),
             json!({"type":"response.completed","response":{"status":"completed",
-                "output":[reasoning,message,different_terminal_tool]}}),
+                "output":[reasoning,message,terminal_tool]}}),
         ]))
         .expect(1)
         .up_to_n_times(1)
         .mount(&server)
         .await;
 
-    let api_config = crate::test_support::custom_named_table_config(
+    let mut api_config = crate::test_support::custom_named_table_config(
         "responses_engine_refusal",
         Some("responses"),
         &format!("{}/v1", server.uri()),
         "fixture-key",
         "gpt-5.5",
     );
+    // An embedding policy that supplies no replay scope must still permit
+    // text. It deliberately exercises the real adapter's scope-specific
+    // refusal with a complete and internally consistent terminal batch.
+    if scope_missing {
+        #[derive(Debug)]
+        struct HostWithoutReplayScope;
+        impl crate::config::ModelHttpPolicy for HostWithoutReplayScope {
+            fn configure(
+                &self,
+                builder: reqwest::ClientBuilder,
+                _base_url: &str,
+            ) -> anyhow::Result<reqwest::ClientBuilder> {
+                Ok(builder)
+            }
+        }
+        api_config.model_http_policy = Some(Arc::new(HostWithoutReplayScope));
+    }
     let engine_config = EngineConfig {
         model: "gpt-5.5".to_owned(),
         locale_tag: "ja".to_owned(),
@@ -35053,13 +35081,14 @@ async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix(
         ..deterministic_engine_config(workspace.path())
     };
     let (mut engine, handle) = Engine::new(engine_config, &api_config);
-    assert!(
+    assert_eq!(
         engine
             .deepseek_client
             .as_ref()
             .and_then(DeepSeekClient::reasoning_endpoint_fingerprint)
             .is_some(),
-        "the real route must have a replay scope before the terminal mismatch"
+        !scope_missing,
+        "the production route must have exactly the intended replay scope"
     );
     let tool_surface = |engine: &Engine| {
         let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
@@ -35101,7 +35130,11 @@ async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix(
     assert!(!refusal.recoverable);
     let expected_message = crate::localization::tr(
         crate::localization::resolve_locale(&engine.config.locale_tag),
-        crate::localization::MessageId::ResponsesToolContinuationUnverified,
+        if scope_missing {
+            crate::localization::MessageId::ResponsesReplayScopeMissing
+        } else {
+            crate::localization::MessageId::ResponsesToolContinuationUnverified
+        },
     );
     assert_eq!(refusal.message.as_str(), expected_message.as_ref());
     assert_eq!(error.as_deref(), Some(refusal.message.as_str()));
