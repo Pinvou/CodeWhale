@@ -335,6 +335,7 @@ pub(crate) fn ensure_advanced_tooling(
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         });
     }
 
@@ -389,6 +390,7 @@ pub(crate) fn ensure_advanced_tooling(
             // being dropped by strict mode (review 4689524086).
             strict: Some(false),
             cache_control: None,
+            strict_preparer_refusal: false,
         });
     }
 }
@@ -1053,10 +1055,18 @@ pub(super) fn mode_visible_catalog(
 /// An explicit `strict: false` on a tool is a provider-independent opt-out
 /// from strict schema handling. Under `strict_tool_mode` the strict pass
 /// rewrites every strict-eligible schema into the strict subset and marks it
-/// `strict: true`; a relaxed tool is swapped out of that pass and restored
-/// verbatim behind its flag — on every provider, not only on Moonshot, whose
-/// Chat lane is the only one that transmits the flag. The other lanes strip
-/// it and ship the tool non-strict.
+/// `strict: true`; an authored `strict: false` tool is swapped out of that
+/// pass and restored verbatim behind its flag. A tool the preparer refuses
+/// (marked with `strict_preparer_refusal`) is returned as explicit relaxed
+/// marking beside `strict: true` siblings after being re-judged, and provider
+/// serializers omit its wire `strict` flag so it stays on the normal
+/// sanitizer lane. `ToolSchemaPolicy::Relaxed` skips strict preparation and
+/// marks every selected tool `strict: Some(false)` with its authored schema.
+/// On the wire, OpenAI-compatible Chat Completions keeps `strict: true` and
+/// strips `strict: false` (and canonical non-beta DeepSeek URLs strip the
+/// field entirely), Moonshot Chat transmits `strict: false` on its relaxed
+/// lane, Anthropic Messages emits only `strict: true`, and the OpenAI
+/// Responses serializer hardcodes `strict: false` with `tool_choice: auto`.
 pub(crate) fn active_tools_for_request(
     catalog: &[Tool],
     active: &HashSet<String>,
@@ -1071,13 +1081,29 @@ pub(crate) fn active_tools_for_request(
         crate::config::ToolSchemaPolicy::Relaxed => {
             for tool in &mut tools {
                 tool.strict = Some(false);
+                tool.strict_preparer_refusal = false;
             }
         }
         crate::config::ToolSchemaPolicy::Auto if strict_tool_mode => {
+            // `prepare_tools_for_strict_mode` returns whether EVERY tool shipped
+            // `strict: true`. The return is intentionally not consulted: a
+            // per-tool fail-closed outcome (a schema that needs an undocumented
+            // keyword, or a runtime demanding parameters the strict removal
+            // takes away) ships that tool unchanged with explicit relaxed
+            // marking (`strict: Some(false)`) beside `strict: true` siblings,
+            // while `tool_choice` follows the raw flag rather than per-tool
+            // results. The documents describe strict
+            // mode with every function flagged and leave the server's mixed-set
+            // behavior undocumented; if a probe ever shows the endpoint
+            // rejecting or silently downgrading mixed sets, this discarded
+            // boolean is the lever for an all-or-nothing policy.
             let explicit_non_strict: Vec<Option<Value>> = tools
                 .iter_mut()
                 .map(|tool| {
-                    (tool.strict == Some(false)).then(|| {
+                    // Only an authored opt-out is restored verbatim; a tool
+                    // carrying the preparer-refusal marker is re-judged by
+                    // the funnel instead of being misclassified as authored.
+                    (tool.strict == Some(false) && !tool.strict_preparer_refusal).then(|| {
                         std::mem::replace(&mut tool.input_schema, json!({"type": "object"}))
                     })
                 })
@@ -1087,6 +1113,7 @@ pub(crate) fn active_tools_for_request(
                 if let Some(schema) = original {
                     tool.input_schema = schema;
                     tool.strict = Some(false);
+                    tool.strict_preparer_refusal = false;
                 }
             }
         }

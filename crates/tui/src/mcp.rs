@@ -4509,6 +4509,7 @@ impl McpPool {
                 // and already strict-representable.
                 strict: Some(false),
                 cache_control: None,
+                strict_preparer_refusal: false,
             });
         }
 
@@ -4548,6 +4549,7 @@ impl McpPool {
                     input_examples: None,
                     strict: None,
                     cache_control: None,
+                    strict_preparer_refusal: false,
                 });
             }
         }
@@ -4574,6 +4576,7 @@ impl McpPool {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             });
         }
         if !self.all_resource_templates().is_empty() {
@@ -4592,6 +4595,7 @@ impl McpPool {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             });
         }
 
@@ -4615,6 +4619,7 @@ impl McpPool {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             });
             api_tools.push(crate::models::Tool {
                 tool_type: None,
@@ -4633,6 +4638,7 @@ impl McpPool {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             });
         }
 
@@ -4661,6 +4667,7 @@ impl McpPool {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             });
         }
 

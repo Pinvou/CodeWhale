@@ -29,8 +29,9 @@ use serde_json::{Map, Value};
 /// sanitizer's skip set in round 13 and the canonicalizer — which runs right
 /// after it on the registry lane — takes the same set in round 17: sorting an
 /// example payload's `required` rewrote the byte-for-byte literal the
-/// sanitizer had just preserved).
-const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples"];
+/// sanitizer had just preserved; round 25 adds the singular `example`
+/// spelling the sanitizer's literal-key line already carries).
+const INSTANCE_DATA_KEYS: &[&str] = &["enum", "const", "default", "examples", "example"];
 
 /// Keys whose values are name→schema maps. Their keys are names, not
 /// keywords, so a property literally named `enum` is NOT instance data —
@@ -51,6 +52,7 @@ const NAME_MAP_KEYS: &[&str] = &[
     "properties",
     "patternProperties",
     "$defs",
+    "$def",
     "definitions",
     "dependentSchemas",
     "dependencies",
@@ -237,6 +239,94 @@ fn sort_string_array(arr: &mut [Value]) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn examples_literals_are_instance_data_and_keep_their_bytes() {
+        // `examples`/`example` are instance data like `enum`/`const`/
+        // `default` (round 25): an object literal under them is plugin
+        // data whose key order and array order are the only permitted
+        // bytes, so canonicalize must not reorder them. The sanitizer's
+        // byte-for-byte example pins cover sanitize alone; this pin covers
+        // the registry chain (sanitize → canonicalize) those pins skipped.
+        let mut schema = json!({
+            "type": "object",
+            "required": ["z", "a"],
+            "properties": {
+                "q": {
+                    "type": "string",
+                    "examples": [{"b": 1, "a": [2, 1]}]
+                }
+            }
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(schema["required"], json!(["a", "z"]));
+        assert_eq!(
+            schema["properties"]["q"]["examples"],
+            json!([{"b": 1, "a": [2, 1]}]),
+            "the examples literal keeps manifest order verbatim"
+        );
+    }
+
+    #[test]
+    fn singular_example_literal_keeps_its_bytes_verbatim() {
+        // The singular `example` spelling is instance data too (round 25);
+        // its payload object's key order, nested array order, and a literal
+        // `required` key must all stay byte-for-byte manifest data.
+        let mut schema = json!({
+            "type": "object",
+            "required": ["z", "a"],
+            "properties": {
+                "q": {
+                    "type": "string",
+                    "example": {"required": ["b", "a"], "mode": {"sorted": ["y", "x"]}}
+                }
+            }
+        });
+        canonicalize_schema(&mut schema);
+        assert_eq!(
+            serde_json::to_string(&schema["properties"]["q"]["example"]).unwrap(),
+            r#"{"required":["b","a"],"mode":{"sorted":["y","x"]}}"#,
+            "the singular example payload keeps manifest order verbatim: {schema}"
+        );
+        assert_eq!(schema["required"], json!(["a", "z"]));
+    }
+
+    #[test]
+    fn definition_named_example_inside_def_is_a_schema_not_literal_data() {
+        // `$def` is a name->schema map like `$defs`; a definition NAMED
+        // `example` is a definition name, not the singular instance-data
+        // keyword. Leaving `$def` out of NAME_MAP_KEYS dispatched that entry
+        // as literal data, so equivalent definitions kept different bytes.
+        let mut a = json!({
+            "type": "object",
+            "$def": {
+                "example": {"type": "object", "required": ["z", "a"]},
+                "other": {"type": "string", "required": ["q", "p"]}
+            },
+            "required": ["b", "a"]
+        });
+        let mut b = json!({
+            "$def": {
+                "other": {"required": ["p", "q"], "type": "string"},
+                "example": {"required": ["a", "z"], "type": "object"}
+            },
+            "type": "object",
+            "required": ["a", "b"]
+        });
+        canonicalize_schema(&mut a);
+        canonicalize_schema(&mut b);
+        assert_eq!(
+            a["$def"]["example"]["required"],
+            json!(["a", "z"]),
+            "the definition named example must canonicalize as a schema"
+        );
+        assert_eq!(a["$def"]["other"]["required"], json!(["p", "q"]));
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+            "equivalent $def maps with an example-named definition must serialize identically"
+        );
+    }
 
     #[test]
     fn sorts_required_array() {

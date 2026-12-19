@@ -232,6 +232,11 @@ pub struct ToolProjection {
     pub defer_loading: Evidence<bool>,
     pub input_examples: Evidence<CountOnly>,
     pub strict: Evidence<bool>,
+    /// The strict preparer's refusal marker (`crates/core`'s
+    /// `Tool::strict_preparer_refusal`): without it `/tool-inspection`
+    /// cannot distinguish a gate refusal from an author opt-out — the
+    /// distinction the wire marker exists to preserve (round-17 review).
+    pub strict_preparer_refusal: Evidence<bool>,
     pub cache_control_type: Evidence<BoundedString>,
     /// Where this tool came from. Known only when a surface context was
     /// captured; `ToolProvenance::Unknown` inside `Known` means the context was
@@ -532,6 +537,11 @@ impl ToolInspectionSnapshot {
             }
             render_bool_evidence(&mut out, "deferred loading", &tool.defer_loading);
             render_bool_evidence(&mut out, "strict", &tool.strict);
+            render_bool_evidence(
+                &mut out,
+                "strict preparer refusal",
+                &tool.strict_preparer_refusal,
+            );
             match &tool.input_examples {
                 Evidence::Known { value } => out.push_str(&format!(
                     "   input examples: present ({} value(s), {})\n",
@@ -629,6 +639,9 @@ fn project_tool(index: usize, tool: &Tool, surface: Option<&ToolSurfaceContext>)
             },
         ),
         strict: optional_copy(tool.strict.as_ref()),
+        strict_preparer_refusal: Evidence::Known {
+            value: tool.strict_preparer_refusal,
+        },
         cache_control_type: optional_bounded(
             tool.cache_control
                 .as_ref()
@@ -848,6 +861,7 @@ mod tests {
             input_examples: None,
             strict: Some(true),
             cache_control: None,
+            strict_preparer_refusal: false,
         }
     }
 

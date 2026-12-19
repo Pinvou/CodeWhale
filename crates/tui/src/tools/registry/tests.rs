@@ -2597,6 +2597,7 @@ fn every_builtin_schema_survives_the_moonshot_projection_or_declares_relaxed() {
         input_examples: None,
         strict: Some(false),
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let (fixture_dropped, fixture_relaxed) = projection_gates("oracle fixture", &[drift_fixture]);
     assert!(

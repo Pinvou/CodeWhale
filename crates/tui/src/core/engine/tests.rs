@@ -951,6 +951,144 @@ fn set_tool_schema_policy_invalidates_only_on_change_and_preserves_first_reason(
 }
 
 #[test]
+fn set_strict_tool_mode_updates_config_api_config_and_prefix_reason() {
+    let config = Config {
+        strict_tool_mode: Some(false),
+        ..Config::default()
+    };
+    let (mut engine, _handle) = Engine::new(EngineConfig::default(), &config);
+    assert!(!engine.config.strict_tool_mode);
+    assert_eq!(engine.api_config.strict_tool_mode, Some(false));
+    engine.session.pending_prefix_change_reason = None;
+
+    engine.apply_strict_tool_mode(true);
+
+    assert!(engine.config.strict_tool_mode);
+    assert_eq!(
+        engine.api_config.strict_tool_mode,
+        Some(true),
+        "child/off-turn runtimes read api_config and must converge on the new flag"
+    );
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("tool_surface")
+    );
+
+    engine.session.pending_prefix_change_reason = None;
+    engine.apply_strict_tool_mode(true);
+    assert_eq!(
+        engine.session.pending_prefix_change_reason, None,
+        "re-applying the same flag must not invalidate an already-pinned prefix"
+    );
+
+    engine.apply_strict_tool_mode(false);
+    assert!(!engine.config.strict_tool_mode);
+    assert_eq!(engine.api_config.strict_tool_mode, Some(false));
+    assert_eq!(
+        engine.session.pending_prefix_change_reason.as_deref(),
+        Some("tool_surface")
+    );
+}
+
+#[tokio::test]
+async fn set_strict_tool_mode_op_updates_tool_surface_and_prefix() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("tempdir");
+    let config = Config {
+        api_key: Some("strict-flag-op-fixture".to_string()),
+        ..Config::default()
+    };
+    let mock = std::sync::Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn("strict turn complete"),
+        canned::simple_text_turn("relaxed turn complete"),
+    ]));
+    let client: crate::core::model_client::SharedModelClient = mock.clone();
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &config,
+        client,
+    );
+    let run_task = tokio::spawn(engine.run());
+
+    handle
+        .send(Op::SetStrictToolMode { enabled: true })
+        .await
+        .expect("enable strict tool mode");
+    handle
+        .send(external_user_message_op(
+            "first strict turn",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("queue strict turn");
+    wait_for_turn_complete(&handle).await;
+
+    handle
+        .send(Op::SetStrictToolMode { enabled: false })
+        .await
+        .expect("disable strict tool mode");
+    handle
+        .send(external_user_message_op(
+            "second relaxed turn",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .expect("queue relaxed turn");
+
+    let mut repin = None;
+    {
+        let mut rx = handle.rx_event.write().await;
+        loop {
+            let event = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
+                .await
+                .expect("relaxed turn event timeout")
+                .expect("engine event channel");
+            match event {
+                Event::PrefixCacheChange {
+                    changed,
+                    tools_changed,
+                    description,
+                    pin_reason,
+                    ..
+                } if changed => {
+                    repin = Some((tools_changed, description, pin_reason));
+                }
+                Event::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    }
+
+    let (tools_changed, description, pin_reason) =
+        repin.expect("disabling strict mode must emit a declared prefix re-pin");
+    assert!(tools_changed, "the changed component is the tool surface");
+    assert_eq!(pin_reason, "change:tool_surface");
+    assert!(
+        description.contains("change:tool_surface"),
+        "the re-pin must be attributed to the tool-surface op: {description}"
+    );
+
+    let requests = mock.captured_requests();
+    assert_eq!(requests.len(), 2);
+    let first_tools = requests[0].tools.as_ref().expect("strict turn tools");
+    let second_tools = requests[1].tools.as_ref().expect("relaxed turn tools");
+    assert!(
+        first_tools.iter().any(|tool| tool.strict == Some(true)),
+        "enabling strict mode must mark strict-eligible tools on the turn surface"
+    );
+    assert!(
+        second_tools.iter().all(|tool| tool.strict != Some(true)),
+        "disabling strict mode must remove every strict marking from the turn surface"
+    );
+
+    handle.send(Op::Shutdown).await.expect("shutdown engine");
+    run_task.await.expect("engine task");
+}
+
+#[test]
 fn host_explicit_relaxed_policy_survives_validated_route_install() {
     let config = goal_custom_route_config();
     let (mut engine, _handle) = Engine::new(
@@ -5967,6 +6105,7 @@ fn catalog_tool(name: &str) -> Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 
@@ -8487,6 +8626,7 @@ async fn request_selector_distinguishes_absent_tools_from_present_empty_tools() 
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let selected = active_tools_for_request(
         &[deferred_only],
@@ -8640,6 +8780,7 @@ async fn request_snapshot_reports_registry_provenance_for_the_transmitted_catalo
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }]);
 
     // The same surface context `handle_send_message` resolves for a real turn:
@@ -13956,6 +14097,7 @@ fn api_tool(name: &str) -> Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 
@@ -29482,6 +29624,7 @@ fn caller_policy_defaults_to_direct() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let direct = ToolCaller {
         caller_type: "direct".to_string(),
@@ -29509,6 +29652,7 @@ fn tool_search_activates_discovered_deferred_tools() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
         Tool {
             tool_type: None,
@@ -29520,6 +29664,7 @@ fn tool_search_activates_discovered_deferred_tools() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
     ];
     let always_load = HashSet::new();
@@ -29636,6 +29781,7 @@ fn tool_search_catalog_with_matches(count: usize) -> Vec<Tool> {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         })
         .collect::<Vec<_>>();
     let always_load = HashSet::new();
@@ -29772,6 +29918,7 @@ fn missing_tool_error_message_offers_suggestions() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
         Tool {
             tool_type: None,
@@ -29783,6 +29930,7 @@ fn missing_tool_error_message_offers_suggestions() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         },
     ];
 
@@ -29807,6 +29955,7 @@ fn missing_tool_scenario() {
             input_examples: None,
             strict: None,
             cache_control: None,
+            strict_preparer_refusal: false,
         }];
 
         let message = missing_tool_error_message("totally_unknown_tool", &catalog);
@@ -35597,6 +35746,7 @@ async fn booting_turn_refresh_appends_newly_ready_server_tools_deferred() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }];
 
     engine
@@ -36547,6 +36697,7 @@ fn heavy_deferred_tool(name: &str, description_bytes: usize) -> crate::models::T
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 
@@ -39120,6 +39271,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: Some(false),
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let plain_object = crate::models::Tool {
         tool_type: Some("function".to_string()),
@@ -39135,6 +39287,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let bounded_string = crate::models::Tool {
         tool_type: Some("function".to_string()),
@@ -39150,6 +39303,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let nested_composition = crate::models::Tool {
         tool_type: Some("function".to_string()),
@@ -39171,6 +39325,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     };
     let original_relaxed_schema = relaxed_union.input_schema.clone();
     let catalog = vec![
@@ -39208,9 +39363,7 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
     assert_eq!(plain.input_schema["required"], json!(["path"]));
 
     // Bounds are strict-ELIGIBLE on this lane: `sanitize_for_strict` strips
-    // them and the tool is marked `strict: true`. The pipeline only ever
-    // outputs `Some(true)` or `None` for a `strict: None` tool — it never
-    // auto-relaxes one to `Some(false)`.
+    // them and the tool is marked `strict: true`.
     let bounded = selected
         .iter()
         .find(|tool| tool.name == "bounded_string")
@@ -39223,21 +39376,26 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         "strict sanitization strips unsupported bounds: {bounded:?}"
     );
 
-    // A schema the strict pipeline cannot support keeps `strict: None` —
-    // the undeclared tool is never auto-relaxed to `Some(false)`.
+    // A schema the strict pipeline cannot support ships RELAXED
+    // (`strict: Some(false)`) with its authored schema verbatim — the
+    // built-in tool directive: strict unavailability is disclosed through
+    // the explicit relaxed marker instead of the old silent `strict: None`
+    // ambiguity (the review-6061318874 shape, superseded by the
+    // directive's disclosed marking).
     let unsupported = selected
         .iter()
         .find(|tool| tool.name == "nested_composition")
         .expect("the nested-composition tool stays on the request");
     assert_eq!(
-        unsupported.strict, None,
-        "an unsupported schema stays strict:None — never auto-relaxed"
+        unsupported.strict,
+        Some(false),
+        "an unsupported schema is explicitly relaxed, schema verbatim"
     );
     assert!(
         unsupported.input_schema["properties"]["value"]
             .get("oneOf")
             .is_some(),
-        "an unsupported schema is passed through unmodified: {unsupported:?}"
+        "a relaxed schema is passed through unmodified: {unsupported:?}"
     );
 }
 
@@ -39535,6 +39693,7 @@ fn strict_tool_choice_probe_tool() -> crate::models::Tool {
         input_examples: None,
         strict: None,
         cache_control: None,
+        strict_preparer_refusal: false,
     }
 }
 

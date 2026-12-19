@@ -1292,9 +1292,10 @@ pub(super) fn replace_runtime_mcp_tools(
     // name set above, and a deferred one is invisible on the wire.
     // `tool_to_api_json` is the exact serializer the fingerprint hashes
     // for the non-strict request shape; under strict mode the fingerprint
-    // hashes sanitized copies, and raw-identical definitions stay
-    // sanitized-identical, so this compare can only over-declare there,
-    // never miss.
+    // hashes the shaped copies supplied by `active_tools_for_request`, and
+    // strict preparation/refusal marking is a deterministic function of the
+    // raw definition, so raw-identical definitions stay shaped-identical.
+    // The compare can only over-declare there, never miss.
     tool_catalog
         .iter()
         .filter(|tool| universe.contains(&tool.name) && wire_after.contains(&tool.name))
@@ -10205,6 +10206,7 @@ mod tests {
                 input_examples: None,
                 strict: None,
                 cache_control: None,
+                strict_preparer_refusal: false,
             }
         }
         let catalog = vec![
