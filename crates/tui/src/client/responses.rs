@@ -1023,7 +1023,7 @@ impl DeepSeekClient {
                                 }
                                 let completed = event_type == "response.completed"
                                     && event.pointer("/response/status").and_then(Value::as_str) == Some("completed");
-                                let verified_output = if verify_tool_batches && completed {
+                                let verified_output = if verify_tool_batches && completed && (saw_tool_call || saw_unopened_tool_call) {
                                     let output = verified_completed_output(
                                         terminal, &finalized_items, is_codex, codex_output.as_ref(),
                                     );
@@ -1721,62 +1721,117 @@ fn verified_completed_output<'a>(
     .then_some(stream.items.as_slice())
 }
 
-fn completed_item_fingerprint(item: &Value, is_codex: bool) -> String {
-    let mut canonical = item.clone();
-    let is_reasoning = item["type"] == "reasoning";
-    let is_assistant = item["type"] == "message" && item["role"] == "assistant";
-    // Remove only optional representations with identical meaning. The
-    // replay proof still seals the original terminal output.
-    if let Some(fields) = canonical.as_object_mut() {
-        if (is_reasoning || is_assistant || item["type"] == "function_call")
-            && fields
-                .get("status")
-                .is_some_and(|status| status == "completed")
-        {
-            fields.remove("status");
-        }
-        if is_assistant && fields.get("phase").is_some_and(Value::is_null) {
-            fields.remove("phase");
-        }
-        if is_reasoning {
-            if fields
-                .get("summary")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-            {
-                fields.remove("summary");
+// Hash canonical JSON directly from borrowed values. Object sorting allocates
+// only references to the fields; large reasoning strings and tool arguments
+// never need a cloned Value tree or a second serialized string.
+#[derive(Clone, Copy)]
+enum FingerprintShape {
+    Item { is_codex: bool },
+    AssistantContent,
+    ContentPart,
+    Plain,
+}
+
+struct FingerprintValue<'a> {
+    value: &'a Value,
+    shape: FingerprintShape,
+}
+
+impl FingerprintValue<'_> {
+    fn omit_field(&self, field: &str, value: &Value) -> bool {
+        let empty_array = value.as_array().is_some_and(Vec::is_empty);
+        match self.shape {
+            FingerprintShape::Item { is_codex } => {
+                let reasoning = self.value["type"] == "reasoning";
+                let assistant =
+                    self.value["type"] == "message" && self.value["role"] == "assistant";
+                (field == "status"
+                    && value == "completed"
+                    && (reasoning || assistant || self.value["type"] == "function_call"))
+                    || (assistant && field == "phase" && value.is_null())
+                    || (reasoning && field == "summary" && empty_array)
+                    || (reasoning && field == "content" && (value.is_null() || empty_array))
+                    || (assistant && is_codex && is_null_codex_assistant_metadata(field, value))
             }
-            if fields.get("content").is_some_and(|content| {
-                content.is_null() || content.as_array().is_some_and(Vec::is_empty)
-            }) {
-                fields.remove("content");
+            FingerprintShape::ContentPart => {
+                self.value["type"] == "output_text"
+                    && matches!(field, "annotations" | "logprobs")
+                    && empty_array
             }
+            FingerprintShape::AssistantContent | FingerprintShape::Plain => false,
         }
     }
-    if is_assistant {
-        if is_codex && let Some(message) = canonical.as_object_mut() {
-            message.retain(|field, value| !is_null_codex_assistant_metadata(field, value));
-        }
-        if let Some(parts) = canonical.get_mut("content").and_then(Value::as_array_mut) {
-            for part in parts
-                .iter_mut()
-                .filter(|part| part["type"] == "output_text")
-                .filter_map(Value::as_object_mut)
-            {
-                for field in ["annotations", "logprobs"] {
-                    if part
-                        .get(field)
-                        .and_then(Value::as_array)
-                        .is_some_and(Vec::is_empty)
-                    {
-                        part.remove(field);
-                    }
+}
+
+impl serde::Serialize for FingerprintValue<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+
+        match self.value {
+            Value::Object(fields) => {
+                let mut entries: Vec<_> = fields
+                    .iter()
+                    .filter(|(field, value)| !self.omit_field(field, value))
+                    .collect();
+                entries.sort_unstable_by_key(|(field, _)| *field);
+                let assistant = matches!(self.shape, FingerprintShape::Item { .. })
+                    && self.value["type"] == "message"
+                    && self.value["role"] == "assistant";
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (field, value) in entries {
+                    let shape = if assistant && field == "content" {
+                        FingerprintShape::AssistantContent
+                    } else {
+                        FingerprintShape::Plain
+                    };
+                    map.serialize_entry(field, &FingerprintValue { value, shape })?;
                 }
+                map.end()
             }
+            Value::Array(items) => {
+                let shape = if matches!(self.shape, FingerprintShape::AssistantContent) {
+                    FingerprintShape::ContentPart
+                } else {
+                    FingerprintShape::Plain
+                };
+                let mut sequence = serializer.serialize_seq(Some(items.len()))?;
+                for value in items {
+                    sequence.serialize_element(&FingerprintValue { value, shape })?;
+                }
+                sequence.end()
+            }
+            value => serde::Serialize::serialize(value, serializer),
         }
     }
-    canonical.sort_all_objects();
-    crate::hashing::sha256_hex(canonical.to_string())
+}
+
+struct FingerprintWriter(ring::digest::Context);
+
+impl std::io::Write for FingerprintWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn completed_item_fingerprint(item: &Value, is_codex: bool) -> String {
+    let mut digest = FingerprintWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(
+        &mut digest,
+        &FingerprintValue {
+            value: item,
+            shape: FingerprintShape::Item { is_codex },
+        },
+    )
+    .expect("serializing a JSON value into the digest writer is infallible");
+    crate::hashing::hex_bytes(digest.0.finish().as_ref())
 }
 
 fn mixed_output_matches_text(output: &[Value], text: &str, is_codex: bool) -> bool {

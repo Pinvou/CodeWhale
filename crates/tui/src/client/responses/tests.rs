@@ -14,6 +14,97 @@ use crate::models::SystemPrompt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+fn legacy_completed_item_fingerprint(item: &Value, is_codex: bool) -> String {
+    let mut canonical = item.clone();
+    let is_reasoning = item["type"] == "reasoning";
+    let is_assistant = item["type"] == "message" && item["role"] == "assistant";
+    // Remove only optional representations with identical meaning. The
+    // replay proof still seals the original terminal output.
+    if let Some(fields) = canonical.as_object_mut() {
+        if (is_reasoning || is_assistant || item["type"] == "function_call")
+            && fields
+                .get("status")
+                .is_some_and(|status| status == "completed")
+        {
+            fields.remove("status");
+        }
+        if is_assistant && fields.get("phase").is_some_and(Value::is_null) {
+            fields.remove("phase");
+        }
+        if is_reasoning {
+            if fields
+                .get("summary")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                fields.remove("summary");
+            }
+            if fields.get("content").is_some_and(|content| {
+                content.is_null() || content.as_array().is_some_and(Vec::is_empty)
+            }) {
+                fields.remove("content");
+            }
+        }
+    }
+    if is_assistant {
+        if is_codex && let Some(message) = canonical.as_object_mut() {
+            message.retain(|field, value| !is_null_codex_assistant_metadata(field, value));
+        }
+        if let Some(parts) = canonical.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts
+                .iter_mut()
+                .filter(|part| part["type"] == "output_text")
+                .filter_map(Value::as_object_mut)
+            {
+                for field in ["annotations", "logprobs"] {
+                    if part
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                    {
+                        part.remove(field);
+                    }
+                }
+            }
+        }
+    }
+    canonical.sort_all_objects();
+    crate::hashing::sha256_hex(canonical.to_string())
+}
+
+#[test]
+fn streaming_fingerprint_preserves_canonical_completed_item_bytes() {
+    let items = [
+        json!({"type": "reasoning", "summary": [], "content": null, "status": "completed", "id": "r1",
+            "encrypted_content": "\"é中\\z".repeat(4096), "unknown": {"z": true, "a": [null, 42, {"b": false, "a": 1}]}}),
+        json!({"role": "assistant", "type": "message", "status": "completed", "phase": null,
+            "encrypted_content": null, "internal_chat_message_metadata_passthrough": null,
+            "content": [{"type": "output_text", "text": "hello", "logprobs": [], "annotations": []},
+                {"type": "unknown", "annotations": [], "logprobs": []}]}),
+        json!({"type": "function_call", "status": "completed", "arguments": "{\"k\":true}", "id": "f1"}),
+        json!({"type": "unknown", "status": "completed", "content": null}),
+        json!([{"status": "completed", "type": "reasoning"}, 2, "é"]),
+    ];
+    for item in items {
+        for is_codex in [false, true] {
+            assert_eq!(
+                completed_item_fingerprint(&item, is_codex),
+                legacy_completed_item_fingerprint(&item, is_codex)
+            );
+        }
+    }
+    assert_ne!(
+        completed_item_fingerprint(
+            &json!({"type": "reasoning", "encrypted_content": "one"}),
+            false
+        ),
+        completed_item_fingerprint(
+            &json!({"type": "reasoning", "encrypted_content": "two"}),
+            false
+        )
+    );
+}
+
 #[derive(Clone)]
 struct RetryThenSuccess {
     attempts: Arc<AtomicUsize>,
