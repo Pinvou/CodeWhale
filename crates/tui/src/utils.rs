@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::models::{ContentBlock, Message};
 use anyhow::{Context, Result};
@@ -111,6 +112,35 @@ pub fn is_key_file(path: &Path) -> bool {
     )
 }
 
+/// Whether `path` lies under the well-known sub-agent transcript state
+/// directory (`<state_root>/.codewhale/state/subagent-transcripts`).
+///
+/// Callers without access to the host's transcript projection (the `/init`
+/// prompt builder) use this static boundary: the directory location is fixed
+/// by the sub-agent runtime, so excluding the subtree here honors the same
+/// discovery boundary the projection enforces on the tool walks. Matching is
+/// exact-case and lexical — its callers only ever see normalized,
+/// on-disk-canonical walk entries.
+#[must_use]
+pub fn is_state_transcript_path(path: &Path) -> bool {
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        if component.as_os_str() != std::ffi::OsStr::new(".codewhale") {
+            continue;
+        }
+        if components.next().map(|c| c.as_os_str()) != Some(std::ffi::OsStr::new("state")) {
+            continue;
+        }
+        if components
+            .next()
+            .is_some_and(|c| c.as_os_str() == std::ffi::OsStr::new("subagent-transcripts"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Generate a high-level summary of the project based on key files.
 ///
 /// Output is byte-stable across calls: `WalkBuilder` doesn't sort siblings
@@ -121,10 +151,26 @@ pub fn is_key_file(path: &Path) -> bool {
 /// and only falls back here when no project-context document exists.
 #[must_use]
 pub fn summarize_project(root: &Path) -> String {
+    summarize_project_filtered(root, |_| true)
+}
+
+/// Filtered [`summarize_project`] for callers that must hide host-reserved
+/// entries from the summary walk. Returning `false` hides the entry and skips
+/// descending into it.
+#[must_use]
+pub fn summarize_project_filtered<F>(root: &Path, filter: F) -> String
+where
+    F: Fn(&Path) -> bool + Send + Sync + 'static,
+{
     let mut key_files = Vec::new();
+    let filter = Arc::new(filter);
 
     let mut builder = WalkBuilder::new(root);
-    builder.hidden(false).follow_links(false).max_depth(Some(2));
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .max_depth(Some(2))
+        .filter_entry(move |entry| filter(entry.path()));
     let walker = builder.build();
 
     for entry in walker {
@@ -184,13 +230,31 @@ pub fn summarize_project(root: &Path) -> String {
 /// while making the rendered output byte-stable across runs.
 #[must_use]
 pub fn project_tree(root: &Path, max_depth: usize, follow_symlinks: bool) -> String {
+    project_tree_filtered(root, max_depth, follow_symlinks, |_| true)
+}
+
+/// Filtered [`project_tree`] for callers that must hide host-reserved entries
+/// from the rendered tree. Returning `false` hides the entry and skips
+/// descending into it.
+#[must_use]
+pub fn project_tree_filtered<F>(
+    root: &Path,
+    max_depth: usize,
+    follow_symlinks: bool,
+    filter: F,
+) -> String
+where
+    F: Fn(&Path) -> bool + Send + Sync + 'static,
+{
     let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    let filter = Arc::new(filter);
 
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
         .follow_links(follow_symlinks)
-        .max_depth(Some(max_depth + 1));
+        .max_depth(Some(max_depth + 1))
+        .filter_entry(move |entry| filter(entry.path()));
 
     for entry in builder.build().flatten() {
         if entry.file_type().is_some_and(|ft| ft.is_symlink()) && !follow_symlinks {

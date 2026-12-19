@@ -2754,3 +2754,357 @@ async fn read_file_refusal_names_the_callers_spelling_not_the_symlink_target() {
         "the refusal must not reveal the symlink target's location: {message}"
     );
 }
+
+#[tokio::test]
+async fn protected_subagent_transcripts_are_hidden_from_directory_and_search_walkers() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::models::Message;
+    use crate::tools::file_search::FileSearchTool;
+    use crate::tools::search::GrepFilesTool;
+    use crate::tools::spec::ToolSpec;
+    use crate::tools::subagent::write_subagent_transcript_artifact_for_test;
+
+    let root = tempdir().expect("workspace");
+    fs::write(root.path().join("notes.txt"), "PLAIN_WORKSPACE_MARKER").expect("write notes");
+    let messages: Vec<Message> = serde_json::from_value(json!([
+        {"role":"assistant","content":[{"type":"text","text":"TRANSCRIPT_SECRET_MARKER"}]}
+    ]))
+    .expect("messages");
+    let archive =
+        write_subagent_transcript_artifact_for_test(root.path(), "agent_private", &messages)
+            .expect("transcript");
+    let hash = archive
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .expect("hash stem")
+        .to_string();
+    fs::write(
+        root.path().join(".codewhale/state/ordinary-state.txt"),
+        "STATE_SIBLING_MARKER",
+    )
+    .expect("write state sibling");
+
+    let mut context =
+        ToolContext::new(root.path().to_path_buf()).with_state_namespace("host-session");
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {})
+            .with_protected_subagent_transcripts(root.path().to_path_buf(), "host-session".into()),
+    );
+
+    let state = ListDirTool
+        .execute(json!({"path": ".codewhale/state"}), &context)
+        .await
+        .expect("list state directory");
+    assert!(
+        !state.content.contains("subagent-transcripts"),
+        "{}",
+        state.content
+    );
+    assert!(
+        state.content.contains("ordinary-state.txt"),
+        "ordinary state siblings must remain discoverable: {}",
+        state.content
+    );
+    let refusal = ListDirTool
+        .execute(
+            json!({"path": ".codewhale/state/subagent-transcripts"}),
+            &context,
+        )
+        .await
+        .expect_err("direct listing of the protected archive must be refused");
+    assert!(
+        matches!(refusal, ToolError::PermissionDenied { .. }),
+        "expected a permission refusal, got: {refusal:?}"
+    );
+    let message = refusal.to_string();
+    assert!(
+        message.contains("raw sub-agent transcript"),
+        "refusal must name the protected archive: {message}"
+    );
+
+    let directory_path = ".codewhale/state/subagent-transcripts";
+    let file_path = format!("{directory_path}/{hash}.jsonl");
+    for target in [directory_path, file_path.as_str()] {
+        let file_search_refusal = FileSearchTool
+            .execute(json!({"query": hash.clone(), "path": target}), &context)
+            .await
+            .expect_err("direct file_search into the protected archive must be refused");
+        assert!(
+            matches!(file_search_refusal, ToolError::PermissionDenied { .. }),
+            "expected a permission refusal, got: {file_search_refusal:?}"
+        );
+        assert!(
+            file_search_refusal
+                .to_string()
+                .contains("raw sub-agent transcript"),
+            "{file_search_refusal}"
+        );
+        let grep_refusal = GrepFilesTool
+            .execute(
+                json!({"pattern": "TRANSCRIPT_SECRET_MARKER", "path": target}),
+                &context,
+            )
+            .await
+            .expect_err("direct grep_files into the protected archive must be refused");
+        assert!(
+            matches!(grep_refusal, ToolError::PermissionDenied { .. }),
+            "expected a permission refusal, got: {grep_refusal:?}"
+        );
+        assert!(
+            grep_refusal
+                .to_string()
+                .contains("raw sub-agent transcript"),
+            "{grep_refusal}"
+        );
+    }
+
+    let names = FileSearchTool
+        .execute(json!({"query": hash.clone(), "path": "."}), &context)
+        .await
+        .expect("file search");
+    assert!(!names.content.contains(&hash), "{}", names.content);
+    let ordinary = FileSearchTool
+        .execute(json!({"query": "notes.txt", "path": "."}), &context)
+        .await
+        .expect("ordinary file search");
+    assert!(ordinary.content.contains("notes.txt"));
+    let state_sibling = FileSearchTool
+        .execute(
+            json!({"query": "ordinary-state.txt", "path": "."}),
+            &context,
+        )
+        .await
+        .expect("state sibling file search");
+    assert!(
+        state_sibling.content.contains("ordinary-state.txt"),
+        "{}",
+        state_sibling.content
+    );
+
+    let grep = GrepFilesTool
+        .execute(
+            json!({"pattern": "TRANSCRIPT_SECRET_MARKER|PLAIN_WORKSPACE_MARKER", "path": "."}),
+            &context,
+        )
+        .await
+        .expect("grep");
+    assert!(
+        !grep.content.contains("TRANSCRIPT_SECRET_MARKER"),
+        "{}",
+        grep.content
+    );
+    assert!(
+        grep.content.contains("PLAIN_WORKSPACE_MARKER"),
+        "{}",
+        grep.content
+    );
+}
+
+#[tokio::test]
+async fn protected_subagent_transcripts_are_hidden_from_project_map() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::models::Message;
+    use crate::tools::project::ProjectMapTool;
+    use crate::tools::spec::ToolSpec;
+    use crate::tools::subagent::write_subagent_transcript_artifact_for_test;
+
+    let root = tempdir().expect("workspace");
+    fs::write(root.path().join("notes.txt"), "PLAIN_WORKSPACE_MARKER").expect("write notes");
+    fs::create_dir_all(root.path().join("src")).expect("mkdir src");
+    fs::write(root.path().join("src/main.rs"), "fn main() {}").expect("write main");
+    let messages: Vec<Message> = serde_json::from_value(json!([
+        {"role":"assistant","content":[{"type":"text","text":"TRANSCRIPT_SECRET_MARKER"}]}
+    ]))
+    .expect("messages");
+    let archive =
+        write_subagent_transcript_artifact_for_test(root.path(), "agent_private", &messages)
+            .expect("transcript");
+    let hash = archive
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .expect("hash stem")
+        .to_string();
+
+    let mut context =
+        ToolContext::new(root.path().to_path_buf()).with_state_namespace("host-session");
+    context.model_history_projection = Some(
+        ModelHistoryProjection::new(|_| {})
+            .with_protected_subagent_transcripts(root.path().to_path_buf(), "host-session".into()),
+    );
+
+    let default_map = ProjectMapTool
+        .execute(json!({}), &context)
+        .await
+        .expect("default project map");
+    let default_json: Value = serde_json::from_str(&default_map.content).expect("project map json");
+    let default_tree = default_json["tree"].as_str().expect("tree");
+    assert!(
+        !default_tree.contains("subagent-transcripts"),
+        "default project_map leaked the archive directory: {default_tree}"
+    );
+    assert!(
+        !default_tree.contains(&hash),
+        "default project_map leaked the archive filename: {default_tree}"
+    );
+    assert!(
+        default_tree.contains("FILE: notes.txt"),
+        "ordinary workspace files must remain in project_map: {default_tree}"
+    );
+
+    let deep_map = ProjectMapTool
+        .execute(json!({"max_depth": 6}), &context)
+        .await
+        .expect("deep project map");
+    let deep_json: Value = serde_json::from_str(&deep_map.content).expect("deep project map json");
+    let deep_tree = deep_json["tree"].as_str().expect("tree");
+    assert!(
+        !deep_tree.contains("subagent-transcripts"),
+        "deep project_map leaked the archive directory: {deep_tree}"
+    );
+    assert!(
+        !deep_tree.contains(&hash),
+        "deep project_map leaked the archive filename: {deep_tree}"
+    );
+    assert!(
+        deep_tree.contains("FILE: notes.txt") && deep_tree.contains("main.rs"),
+        "ordinary workspace files must remain in deep project_map: {deep_tree}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_subagent_transcripts_hide_symlink_aliases_in_walks() {
+    use crate::compaction::ModelHistoryProjection;
+    use crate::models::Message;
+    use crate::tools::file_search::FileSearchTool;
+    use crate::tools::search::GrepFilesTool;
+    use crate::tools::spec::ToolSpec;
+    use crate::tools::subagent::write_subagent_transcript_artifact_for_test;
+
+    let root = tempdir().expect("workspace");
+    fs::write(root.path().join("notes.txt"), "PLAIN_WORKSPACE_MARKER").expect("write notes");
+    let messages: Vec<Message> = serde_json::from_value(json!([
+        {"role":"assistant","content":[{"type":"text","text":"TRANSCRIPT_SECRET_MARKER"}]}
+    ]))
+    .expect("messages");
+    let archive =
+        write_subagent_transcript_artifact_for_test(root.path(), "agent_private", &messages)
+            .expect("transcript");
+    let hash = archive
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .expect("hash stem")
+        .to_string();
+    let archive_dir = archive.parent().expect("archive directory");
+    fs::write(
+        root.path().join(".codewhale/state/ordinary-state.txt"),
+        "STATE_SIBLING_MARKER",
+    )
+    .expect("write state sibling");
+    std::os::unix::fs::symlink(&archive, root.path().join("alias-transcript.jsonl"))
+        .expect("symlink archive file");
+    std::os::unix::fs::symlink(archive_dir, root.path().join("alias-archive"))
+        .expect("symlink archive directory");
+
+    for follow_symlinks in [false, true] {
+        let mut context = ToolContext::new(root.path().to_path_buf())
+            .with_state_namespace("host-session")
+            .with_follow_symlinks(follow_symlinks);
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                root.path().to_path_buf(),
+                "host-session".into(),
+            ),
+        );
+
+        let listed = ListDirTool
+            .execute(json!({"path": "."}), &context)
+            .await
+            .expect("list workspace");
+        assert!(
+            !listed.content.contains("alias-transcript.jsonl")
+                && !listed.content.contains("alias-archive"),
+            "follow_symlinks={follow_symlinks}: {}",
+            listed.content
+        );
+        assert!(
+            listed.content.contains("notes.txt"),
+            "follow_symlinks={follow_symlinks}: {}",
+            listed.content
+        );
+
+        let state = ListDirTool
+            .execute(json!({"path": ".codewhale/state"}), &context)
+            .await
+            .expect("list state");
+        assert!(
+            !state.content.contains("subagent-transcripts"),
+            "follow_symlinks={follow_symlinks}: {}",
+            state.content
+        );
+        assert!(
+            state.content.contains("ordinary-state.txt"),
+            "follow_symlinks={follow_symlinks}: {}",
+            state.content
+        );
+
+        let names = FileSearchTool
+            .execute(json!({"query": hash.clone(), "path": "."}), &context)
+            .await
+            .expect("file search");
+        assert!(
+            !names.content.contains(&hash),
+            "follow_symlinks={follow_symlinks}: {}",
+            names.content
+        );
+        let aliases = FileSearchTool
+            .execute(json!({"query": "alias", "path": "."}), &context)
+            .await
+            .expect("alias file search");
+        assert!(
+            !aliases.content.contains("alias-"),
+            "follow_symlinks={follow_symlinks}: {}",
+            aliases.content
+        );
+
+        let grep = GrepFilesTool
+            .execute(
+                json!({"pattern": "TRANSCRIPT_SECRET_MARKER|PLAIN_WORKSPACE_MARKER", "path": "."}),
+                &context,
+            )
+            .await
+            .expect("grep");
+        assert!(
+            !grep.content.contains("TRANSCRIPT_SECRET_MARKER"),
+            "follow_symlinks={follow_symlinks}: {}",
+            grep.content
+        );
+        assert!(
+            grep.content.contains("PLAIN_WORKSPACE_MARKER"),
+            "follow_symlinks={follow_symlinks}: {}",
+            grep.content
+        );
+
+        for target in ["alias-archive", "alias-transcript.jsonl"] {
+            let file_search_refusal = FileSearchTool
+                .execute(json!({"query": hash.clone(), "path": target}), &context)
+                .await
+                .expect_err("direct file_search through a symlink alias must be refused");
+            assert!(
+                matches!(file_search_refusal, ToolError::PermissionDenied { .. }),
+                "follow_symlinks={follow_symlinks}: {file_search_refusal:?}"
+            );
+            let grep_refusal = GrepFilesTool
+                .execute(
+                    json!({"pattern": "TRANSCRIPT_SECRET_MARKER", "path": target}),
+                    &context,
+                )
+                .await
+                .expect_err("direct grep_files through a symlink alias must be refused");
+            assert!(
+                matches!(grep_refusal, ToolError::PermissionDenied { .. }),
+                "follow_symlinks={follow_symlinks}: {grep_refusal:?}"
+            );
+        }
+    }
+}

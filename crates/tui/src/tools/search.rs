@@ -185,6 +185,7 @@ impl ToolSpec for GrepFilesTool {
         let cancel_token = context.cancel_token.clone();
         let follow_symlinks = context.follow_symlinks;
         let host_path_policy = context.host_path_policy.clone();
+        let protected_transcripts = context.protected_subagent_transcripts();
 
         // The directory walk and per-file regex are synchronous blocking work.
         // Run them on a blocking worker bounded by a hard timeout so a huge tree
@@ -210,6 +211,7 @@ impl ToolSpec for GrepFilesTool {
                     cancel_token,
                     follow_symlinks,
                     host_path_policy.as_ref(),
+                    protected_transcripts.as_deref(),
                     &mut |file_path| {
                         if results.len() >= max_results {
                             return Ok(WalkControl::Stop);
@@ -461,12 +463,16 @@ fn visit_files(
     cancel_token: Option<&CancellationToken>,
     follow_symlinks: bool,
     host_path_policy: Option<&HostPathPolicy>,
+    protected_transcripts: Option<&crate::tools::subagent::ProtectedTranscripts>,
     visit: &mut dyn FnMut(&Path) -> Result<WalkControl, ToolError>,
 ) -> Result<(), ToolError> {
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     check_cancelled(cancel_token)?;
 
     if root.is_file() {
+        if !can_discover_path(root, host_path_policy, protected_transcripts) {
+            return Ok(());
+        }
         visit(root)?;
         return Ok(());
     }
@@ -484,6 +490,7 @@ fn visit_files(
         &mut visited_dirs,
         follow_symlinks,
         host_path_policy,
+        protected_transcripts,
         visit,
     )?;
     Ok(())
@@ -499,6 +506,7 @@ fn visit_files_recursive(
     visited_dirs: &mut HashSet<PathBuf>,
     follow_symlinks: bool,
     host_path_policy: Option<&HostPathPolicy>,
+    protected_transcripts: Option<&crate::tools::subagent::ProtectedTranscripts>,
     visit: &mut dyn FnMut(&Path) -> Result<WalkControl, ToolError>,
 ) -> Result<WalkControl, ToolError> {
     check_cancelled(cancel_token)?;
@@ -516,7 +524,7 @@ fn visit_files_recursive(
 
         let entry = entry.map_err(|e| ToolError::execution_failed(e.to_string()))?;
         let path = entry.path();
-        if !can_discover_path(&path, host_path_policy) {
+        if !can_discover_path(&path, host_path_policy, protected_transcripts) {
             continue;
         }
         let file_type = entry.file_type().map_err(|e| {
@@ -570,6 +578,7 @@ fn visit_files_recursive(
                 visited_dirs,
                 follow_symlinks,
                 host_path_policy,
+                protected_transcripts,
                 visit,
             )? {
                 return Ok(WalkControl::Stop);

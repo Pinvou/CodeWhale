@@ -593,9 +593,28 @@ impl HostPathPolicy {
     }
 }
 
-pub(super) fn can_discover_path(path: &Path, policy: Option<&HostPathPolicy>) -> bool {
-    policy.is_none_or(|policy| policy.allows_discovered_path(path))
-        && crate::sandbox::read_guard::active().check(path).is_ok()
+pub(super) fn can_discover_path(
+    path: &Path,
+    policy: Option<&HostPathPolicy>,
+    protected_transcripts: Option<&crate::tools::subagent::ProtectedTranscripts>,
+) -> bool {
+    if !policy.is_none_or(|policy| policy.allows_discovered_path(path)) {
+        return false;
+    }
+    let guard = crate::sandbox::read_guard::active();
+    if protected_transcripts.is_none() && guard.is_empty() {
+        return true;
+    }
+    // Both deny-lists check the literal and canonical spellings. Resolve once
+    // per entry so a walk with transcript protection attached does not repeat
+    // realpath syscalls for the same path.
+    let resolved = crate::sandbox::read_guard::canonicalize_for_check(path);
+    if protected_transcripts
+        .is_some_and(|transcripts| transcripts.protects_with_resolved(path, &resolved))
+    {
+        return false;
+    }
+    guard.check_with_resolved(path, &resolved).is_ok()
 }
 
 #[derive(Clone)]
@@ -796,6 +815,18 @@ impl std::ops::DerefMut for ToolContext {
 }
 
 impl ToolContext {
+    /// Raw sub-agent transcript protection attached by the host projection,
+    /// shared cheaply (one `Arc` clone, no path-list copy) by direct path
+    /// resolution and directory/file-search/project-map walkers.
+    pub(crate) fn protected_subagent_transcripts(
+        &self,
+    ) -> Option<Arc<crate::tools::subagent::ProtectedTranscripts>> {
+        self.model_history_projection
+            .as_ref()?
+            .subagent_transcripts
+            .clone()
+    }
+
     /// Limit explicit search to the configured provider. Native-provider search,
     /// fallback providers and HTTP redirects are disabled for this context.
     #[must_use]
@@ -1240,9 +1271,7 @@ impl ToolContext {
 
     fn resolve_candidate_path(&self, candidate: PathBuf) -> Result<PathBuf, ToolError> {
         if self
-            .model_history_projection
-            .as_ref()
-            .and_then(|projection| projection.subagent_transcripts.as_ref())
+            .protected_subagent_transcripts()
             .is_some_and(|transcripts| transcripts.protects(&candidate))
         {
             return Err(ToolError::permission_denied(

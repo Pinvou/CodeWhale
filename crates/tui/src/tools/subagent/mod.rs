@@ -9327,6 +9327,23 @@ impl ProtectedTranscripts {
         self.raw_paths.check(path).is_err()
     }
 
+    /// Whether a git-style scoped walk rooted at `dir` would surface the
+    /// protected transcript subtree by name: true when `dir` sits at or below
+    /// the state directory that contains the archive (a collapsed untracked
+    /// entry prints `subagent-transcripts/`, and a scoped status inside the
+    /// archive prints its entries). Scoped walks above that level only print
+    /// the generic `.codewhale`/`state` runtime directory names and stay
+    /// admitted.
+    pub(crate) fn scoped_status_reveals_transcripts(&self, dir: &Path) -> bool {
+        dir.starts_with(subagent_state_directory(&self.state_root).as_path())
+    }
+
+    /// Protection check using a canonical target already resolved for this
+    /// path, so callers checking several deny-lists resolve it only once.
+    pub(crate) fn protects_with_resolved(&self, path: &Path, resolved: &Path) -> bool {
+        self.raw_paths.check_with_resolved(path, resolved).is_err()
+    }
+
     pub(super) fn belongs_to_session(&self, session_id: &str) -> bool {
         self.owner_session_id == session_id
     }
@@ -9346,7 +9363,7 @@ fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts
         .model_history_projection
         .as_ref()?
         .subagent_transcripts
-        .as_ref()?;
+        .as_deref()?;
     scope
         .belongs_to_session(&context.state_namespace)
         .then_some(scope)

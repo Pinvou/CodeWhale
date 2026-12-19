@@ -129,8 +129,14 @@ fn ensure_deepseek_gitignored(workspace: &Path) {
 fn gather_project_context(workspace: &Path) -> String {
     let mut ctx = String::new();
 
+    // The composed context ships to the model, so the tree walk must honor
+    // the discovery boundary. This command layer holds no host projection,
+    // but the transcript state subtree is at a fixed location; the tool
+    // walks enforce the full denylist via the projection.
+    let transcript_free = |path: &Path| !crate::utils::is_state_transcript_path(path);
+
     // Project type summary (from existing utility).
-    let summary = crate::utils::summarize_project(workspace);
+    let summary = crate::utils::summarize_project_filtered(workspace, transcript_free);
     ctx.push_str("## Project Summary\n\n");
     ctx.push_str(&summary);
     ctx.push_str("\n\n");
@@ -187,7 +193,7 @@ fn gather_project_context(workspace: &Path) -> String {
     }
 
     // Directory tree (from existing utility).
-    let tree = crate::utils::project_tree(workspace, 3, false);
+    let tree = crate::utils::project_tree_filtered(workspace, 3, false, transcript_free);
     ctx.push_str("## Directory Structure (depth 3)\n\n```\n");
     ctx.push_str(&tree);
     ctx.push_str("\n```\n\n");
@@ -911,6 +917,36 @@ mod tests {
         assert!(
             prompt.contains("AGENTS.md"),
             "should mention AGENTS.md filename"
+        );
+    }
+
+    #[test]
+    fn init_prompt_excludes_the_protected_transcript_subtree() {
+        // The /init walks run through the static transcript boundary: a
+        // protected archive in the workspace must not surface its directory
+        // name (or entries) in the model prompt, while ordinary context
+        // still ships. At the pre-fix heads the project tree printed
+        // `DIR: subagent-transcripts` here.
+        let tmpdir = TempDir::new().unwrap();
+        std::fs::write(
+            tmpdir.path().join("Cargo.toml"),
+            "[package]\nname = \"test-crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let state = tmpdir.path().join(".codewhale/state/subagent-transcripts");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("abc123.jsonl"), "{}").unwrap();
+        let result = init(tmpdir.path());
+        let Some(AppAction::SendMessage(prompt)) = result.action else {
+            panic!("expected SendMessage action");
+        };
+        assert!(
+            prompt.contains("test-crate"),
+            "ordinary project context must survive: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains("subagent-transcripts"),
+            "the protected transcript subtree must not reach the /init prompt"
         );
     }
 

@@ -995,6 +995,29 @@ impl WorkingSetEntry {
     }
 }
 
+/// Optional discovery boundary for working-set entries: `false` hides the
+/// path from recording, the system-prompt block, and cache-maximal contents.
+#[derive(Clone)]
+pub struct WorkingSetDiscoveryBoundary(std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl WorkingSetDiscoveryBoundary {
+    pub(crate) fn new(filter: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(filter))
+    }
+
+    /// Whether `path` is hidden by this boundary (the wrapped filter returns
+    /// "keep", so hidden is its negation).
+    pub(crate) fn hides(&self, path: &Path) -> bool {
+        !(self.0)(path)
+    }
+}
+
+impl std::fmt::Debug for WorkingSetDiscoveryBoundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkingSetDiscoveryBoundary(<discovery filter>)")
+    }
+}
+
 /// Repo-aware working-set state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkingSet {
@@ -1004,6 +1027,11 @@ pub struct WorkingSet {
     pub turn: u64,
     /// Path entries keyed by workspace-relative path.
     pub entries: HashMap<String, WorkingSetEntry>,
+    /// Discovery boundary installed by the engine from the host transcript
+    /// projection. `None` in projection-less processes (the historical
+    /// behavior): every stat-verified path is eligible.
+    #[serde(skip, default)]
+    pub discovery_filter: Option<WorkingSetDiscoveryBoundary>,
 }
 
 impl WorkingSet {
@@ -1077,7 +1105,19 @@ impl WorkingSet {
             .sorted_for_prompt()
             .into_iter()
             .filter_map(|entry| {
-                let metadata = fs::metadata(workspace.join(&entry.path)).ok()?;
+                let absolute = workspace.join(&entry.path);
+                // Discovery boundary: a protected transcript path must not be
+                // listed into the prompt (and, in cache-maximal mode, must
+                // never be materialized as resident content) even when the
+                // text that seeded the entry came from a by-design receipt.
+                if self
+                    .discovery_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.hides(&absolute))
+                {
+                    return None;
+                }
+                let metadata = fs::metadata(absolute).ok()?;
                 Some((entry, metadata.is_dir()))
             })
             .take(self.config.max_prompt_entries)
@@ -1163,6 +1203,13 @@ impl WorkingSet {
             }
 
             let abs = workspace.join(&entry.path);
+            // The discovery boundary decides which entries exist here; the
+            // sandbox read guard independently denies built-in sensitive
+            // files and subtrees (`.env`, `~/.aws/...`) from materialization,
+            // exactly as it does for tool reads.
+            if crate::sandbox::read_guard::active().check(&abs).is_err() {
+                continue;
+            }
             let body = match std::fs::read_to_string(&abs) {
                 Ok(text) => text,
                 Err(_) => {
@@ -1231,6 +1278,13 @@ impl WorkingSet {
             else {
                 continue;
             };
+            if self
+                .discovery_filter
+                .as_ref()
+                .is_some_and(|filter| filter.hides(&workspace.join(&rel)))
+            {
+                continue;
+            }
             self.record_path(rel, exists, is_dir, source);
         }
 
@@ -1674,6 +1728,122 @@ mod tests {
         ws.observe_tool_call("read_file", &input, None, tmp.path());
 
         assert!(ws.entries.contains_key("Cargo.toml"));
+    }
+
+    #[test]
+    fn discovery_boundary_hides_paths_from_recording_and_prompt() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        let archive_file = state.join("abc123.jsonl");
+        fs::write(&archive_file, "secret marker").expect("write");
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"").expect("write");
+
+        let boundary = WorkingSetDiscoveryBoundary::new(|path: &Path| {
+            !crate::utils::is_state_transcript_path(path)
+        });
+
+        // Ingestion: a receipt-echoed transcript path is not recorded.
+        let probe = tmp
+            .path()
+            .join(".codewhale/state/subagent-transcripts/abc123.jsonl");
+        assert!(
+            crate::utils::is_state_transcript_path(&probe),
+            "predicate must recognize the fixture path"
+        );
+        assert!(
+            boundary.hides(&probe),
+            "boundary must hide the fixture path"
+        );
+        let mut ws = WorkingSet {
+            discovery_filter: Some(boundary),
+            ..Default::default()
+        };
+        ws.observe_tool_call(
+            "read_file",
+            &serde_json::json!({ "path": ".codewhale/state/subagent-transcripts/abc123.jsonl" }),
+            None,
+            tmp.path(),
+        );
+        assert!(
+            !ws.entries
+                .keys()
+                .any(|key| key.contains("subagent-transcripts")),
+            "hidden paths must not be recorded: {:?}",
+            ws.entries.keys().collect::<Vec<_>>()
+        );
+
+        // Rendering stays honest even for an entry that predates the filter
+        // (e.g. recorded by a projection-less process before the boundary was
+        // installed, or deserialized from a resumed session): the path list
+        // and cache-maximal contents must still hide it.
+        ws.record_path(
+            ".codewhale/state/subagent-transcripts/abc123.jsonl".to_string(),
+            true,
+            false,
+            WorkingSetSource::ToolOutput,
+        );
+        ws.observe_tool_call(
+            "read_file",
+            &serde_json::json!({ "path": "Cargo.toml" }),
+            None,
+            tmp.path(),
+        );
+        let block = ws
+            .summary_block(tmp.path())
+            .expect("ordinary entries still render");
+        assert!(block.contains("Cargo.toml"));
+        assert!(
+            !block.contains("subagent-transcripts"),
+            "hidden path must not reach the prompt: {block}"
+        );
+        assert!(!block.contains("secret marker"));
+    }
+
+    #[test]
+    fn cache_maximal_contents_respect_the_boundary_and_the_read_guard() {
+        // The exact intersection the P1 receipt claims: cache-maximal
+        // materialization must honor BOTH gates - the discovery boundary for
+        // protected transcripts and the sandbox read guard for built-in
+        // sensitive files. `cache_maximal` is enabled here (the headline pin
+        // leaves it off, which made its materialize leg vacuous).
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"").expect("write");
+        fs::write(tmp.path().join(".env"), "SECRET_KEY=1").expect("write");
+        let state = tmp.path().join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "secret marker").expect("write");
+
+        let boundary = WorkingSetDiscoveryBoundary::new(|path: &Path| {
+            !crate::utils::is_state_transcript_path(path)
+        });
+        let mut ws = WorkingSet {
+            discovery_filter: Some(boundary),
+            ..Default::default()
+        };
+        ws.config.cache_maximal = true;
+        for path in [
+            "Cargo.toml",
+            ".env",
+            ".codewhale/state/subagent-transcripts/abc123.jsonl",
+        ] {
+            ws.record_path(path.to_string(), true, false, WorkingSetSource::ToolOutput);
+        }
+        let block = ws
+            .summary_block(tmp.path())
+            .expect("ordinary entries still render");
+        assert!(
+            block.contains("[package]"),
+            "ordinary contents must materialize: {block}"
+        );
+        assert!(
+            !block.contains("SECRET_KEY"),
+            "the sandbox read guard must deny .env materialization: {block}"
+        );
+        assert!(
+            !block.contains("secret marker"),
+            "the discovery boundary must deny transcript materialization: {block}"
+        );
     }
 
     #[test]
