@@ -102,6 +102,24 @@ impl std::fmt::Display for ValidationReport {
 impl std::error::Error for ValidationReport {}
 
 /// Validate a whole snapshot. `Ok(())` or every violation found.
+/// Whether a recorded reasoning receipt predates the current route
+/// capabilities in a way that stays structurally valid: base-era snapshots
+/// recorded `Unavailable` for routes whose reasoning capability the current
+/// binary reports as enabled-granularity (wire-selected minimax-M3 gained the
+/// adaptive tier). That mismatch is a compatible upgrade of the recorded
+/// unavailability, not corruption — any other recorded value against a
+/// changed expectation still violates.
+fn recorded_unavailability_matches_upgraded_route(
+    effective: Option<super::ReasoningEffortTier>,
+    constrained: Option<super::ReasoningEffortTier>,
+) -> bool {
+    matches!(effective, Some(super::ReasoningEffortTier::Unavailable))
+        && matches!(
+            constrained,
+            Some(super::ReasoningEffortTier::ThinkingEnabledGranularityUnavailable)
+        )
+}
+
 pub fn validate(snapshot: &WorkGraphSnapshot) -> Result<(), ValidationReport> {
     let mut violations = Vec::new();
 
@@ -334,7 +352,9 @@ fn check_structural(snapshot: &WorkGraphSnapshot, out: &mut Vec<Violation>) {
                     model.as_deref().expect("bounded above"),
                 ),
             };
-            if constrained.is_some_and(|expected| *effective != expected) {
+            if constrained.is_some_and(|expected| *effective != expected)
+                && !recorded_unavailability_matches_upgraded_route(Some(*effective), constrained)
+            {
                 out.push(Violation {
                     code: ValidationCode::Structural,
                     message: "activity effective reasoning is impossible for its recorded route"
@@ -630,5 +650,47 @@ fn check_v8_history_bounded_monotonic(snapshot: &WorkGraphSnapshot, out: &mut Ve
                 ),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded_upgrade_tolerance_tests {
+    use super::super::ReasoningEffortTier as Tier;
+    use super::super::ReasoningEffortTier::{
+        High as TierHigh, ThinkingEnabledGranularityUnavailable as TierGranular,
+        Unavailable as TierUnavailable,
+    };
+    use super::recorded_unavailability_matches_upgraded_route;
+
+    #[test]
+    fn legacy_unavailable_against_a_granular_upgrade_stays_valid() {
+        assert!(recorded_unavailability_matches_upgraded_route(
+            Some(Tier::Unavailable),
+            Some(Tier::ThinkingEnabledGranularityUnavailable)
+        ));
+    }
+
+    #[test]
+    fn every_other_mismatch_against_a_changed_expectation_violates() {
+        // A recorded concrete tier is still checked against the upgraded
+        // expectation.
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Some(Tier::High),
+            Some(Tier::ThinkingEnabledGranularityUnavailable)
+        ));
+        // A recorded unavailability against any other expectation (route
+        // lost capability, or degraded differently) still violates.
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Some(Tier::Unavailable),
+            Some(Tier::High)
+        ));
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            Some(Tier::Unavailable),
+            Some(Tier::Unavailable)
+        ));
+        assert!(!recorded_unavailability_matches_upgraded_route(
+            None,
+            Some(Tier::ThinkingEnabledGranularityUnavailable)
+        ));
     }
 }

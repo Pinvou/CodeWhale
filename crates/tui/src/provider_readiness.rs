@@ -1138,6 +1138,43 @@ api_key = "readiness-key"
     }
 
     #[test]
+    fn readiness_identity_flips_with_a_mid_session_wire_toggle() {
+        // Round-2 pin for the identity fix: a probe success recorded under
+        // the chat endpoint must NOT satisfy the wire-selected endpoint after
+        // a mid-session `wire = "anthropic"` toggle — the identity endpoint
+        // derivation is wire-aware (the same derivation the probe dials), so
+        // the toggle misses the recorded check and the row falls back to
+        // attemptable SavedUnchecked instead of serving stale cross-wire
+        // evidence.
+        let mut config = crate::config::Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                minimax: crate::config::ProviderConfig {
+                    api_key: Some("k".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut checks = ProviderReadinessSnapshot::default();
+        checks.record_models_probe_success(&config, ApiProvider::Minimax, "MiniMax-M3");
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
+            ResolvedProviderReadiness::ConnectionCheckedModelUnchecked
+        );
+
+        if let Some(providers) = config.providers.as_mut() {
+            providers.minimax.wire = Some("anthropic".to_string());
+        }
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
+            ResolvedProviderReadiness::SavedUnchecked,
+            "a mid-session wire toggle must not serve chat-endpoint evidence"
+        );
+    }
+
+    #[test]
     fn models_probe_success_marks_connection_checked_not_ready() {
         let config = crate::config::Config::default();
         let mut checks = ProviderReadinessSnapshot::default();
