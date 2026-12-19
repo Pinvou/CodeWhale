@@ -20,9 +20,7 @@ use codewhale_config::catalog::{
     CatalogOffering, CatalogRefreshError, CatalogSnapshot, CatalogSource, CatalogStatus,
     ProviderCatalogCache, ProviderCatalogDelta, base_url_fingerprint, now_unix,
 };
-use codewhale_config::provider::{
-    WireFormat, wire_dialect_prefers_anthropic, wire_dialect_prefers_responses,
-};
+use codewhale_config::provider::{WireFormat, wire_dialect_prefers_anthropic};
 use codewhale_config::route::{
     LogicalModelRef, ReadyRouteCandidate, RouteLimits, RouteRequest, RouteResolver,
 };
@@ -2414,12 +2412,24 @@ impl DeepSeekClient {
     }
 
     /// The wire override that pins this transport's own endpoint on internal
-    /// re-resolutions: Custom clients are endpoint-scoped, so a fresh
-    /// config-aware resolution must reproduce — never downgrade — the wire
-    /// they were built with. Non-Custom transports resolve by descriptor
-    /// policy (`None`).
+    /// re-resolutions: clients for kinds that honor a per-config `wire` dialect
+    /// (`Custom` and the Fixed dual-wire families) are endpoint/wire-scoped,
+    /// so a fresh config-aware resolution must reproduce — never downgrade —
+    /// the wire they were built with. Other kinds resolve by descriptor policy
+    /// (`None`).
     fn pinned_wire_override(&self) -> Option<WireFormat> {
-        (self.api_provider == ApiProvider::Custom).then_some(self.wire_format)
+        let kind = self.api_provider.kind()?;
+        let table = if self.api_provider == ApiProvider::Custom {
+            self.provider_identity.as_str()
+        } else {
+            self.api_provider.as_str()
+        };
+        let wire = match self.wire_format {
+            WireFormat::ChatCompletions => "chat",
+            WireFormat::Responses => "responses",
+            WireFormat::AnthropicMessages => "anthropic",
+        };
+        codewhale_config::provider::provider_wire_override_for(kind, table, Some(wire))
     }
 
     /// Provider tag minted into captured [`OpaqueReasoningState`] and required
@@ -2994,10 +3004,9 @@ fn provider_default_wire_format(api_provider: ApiProvider) -> WireFormat {
 /// flip strands DeepSeek's forced chat endpoint key on the vendor
 /// Anthropic route — chat payloads on a Messages-only host). Keying the
 /// function on the table the resolver reads keeps construction on the
-/// dialect the endpoint was selected for; the doctor call site lands with
-/// the doctor layer, and `provider_capability_with_wire` (which applies
-/// the key to Custom only) does not yet mirror the built-in override. The
-/// Custom half of the override is unchanged and honored.
+/// dialect the endpoint was selected for; the shared config mapping
+/// (`provider_wire_override_for`) owns the accepted overrides, and
+/// `provider_capability_with_wire` consumes the same mapping.
 pub(crate) fn provider_wire_format_for_config(
     api_provider: ApiProvider,
     config: Option<&crate::config::Config>,
@@ -3008,6 +3017,23 @@ pub(crate) fn provider_wire_format_for_config(
     // TokenPlan, so a catalog-keyed read split the Coding Plan dialect from
     // the endpoint its resolver selected (round 2).
     let wire = config.and_then(|cfg| cfg.provider_wire_dialect(api_provider));
+    // The shared config mapping owns the kind list and accepted dialect per
+    // kind: Custom supports responses/anthropic/chat and the Fixed dual-wire
+    // families accept only anthropic. This keeps dispatch construction on the
+    // same dialect the route resolver and endpoint resolver select.
+    let wire_table = if api_provider == ApiProvider::Custom {
+        config
+            .and_then(|cfg| cfg.provider.as_deref())
+            .unwrap_or("custom")
+    } else {
+        api_provider.as_str()
+    };
+    if let Some(kind) = api_provider.kind()
+        && let Some(override_wire) =
+            codewhale_config::provider::provider_wire_override_for(kind, wire_table, wire)
+    {
+        return override_wire;
+    }
     // The wire key selects the Anthropic dialect exactly where it also
     // selects the endpoint: the Fixed(ChatCompletions) families, whose
     // resolvers read the same key from the same table. ModelAware kinds are
@@ -3038,22 +3064,6 @@ pub(crate) fn provider_wire_format_for_config(
         )
     {
         return WireFormat::AnthropicMessages;
-    }
-
-    // Custom providers honor `wire = "anthropic"` / `wire = "responses"` explicitly.
-    // The static `Custom::wire_policy()` remains `Chat` as a safe default; the
-    // per-config override lives here (and in `provider_capability`) so existing
-    // `[providers.<name>]` tables gain the three-way switch without changing the
-    // provider registry trait. Supported aliases:
-    //   anthropic: "anthropic" | "messages" | "claude" | "anthropic-messages" | ...
-    //   responses: "responses" | "responses-api" | "openai-responses" | "openai_responses" | ...
-    if api_provider == ApiProvider::Custom {
-        if wire_dialect_prefers_anthropic(wire) {
-            return WireFormat::AnthropicMessages;
-        }
-        if wire_dialect_prefers_responses(wire) {
-            return WireFormat::Responses;
-        }
     }
 
     api_provider
@@ -3088,6 +3098,28 @@ pub(crate) fn provider_api_key_verification_is_observed(api_provider: ApiProvide
     !api_provider_skips_models_probe(api_provider)
 }
 
+/// Route-aware skip predicate for the guided `/models` key probe: a
+/// wire-selected dual-wire route (`wire = "anthropic"` on a fixed dual-wire
+/// family) speaks Messages only, and that probe is an OpenAI-shaped /models
+/// request with chat auth headers that would misrepresent it. Derived from
+/// the scoped config's wire override — the same derivation the route
+/// resolver applies — so an explicit `base_url` on a wire-selected table
+/// skips the probe too, and a chat-bound table pointed at a vendor URL still
+/// probes (and fails honestly) instead of being silently skipped.
+#[must_use]
+pub(crate) fn wire_selected_dual_wire_route_skips_models_probe(
+    config: &crate::config::Config,
+    provider: ApiProvider,
+) -> bool {
+    matches!(
+        provider,
+        ApiProvider::Minimax
+            | ApiProvider::ModelstudioTokenPlan
+            | ApiProvider::ModelstudioCodingPlan
+    ) && crate::route_runtime::route_wire_override_for(config, provider)
+        == Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+}
+
 /// Verify a provider API key by hitting the `/models` endpoint
 /// (#3875). Builds a minimal HTTP client with the canonical auth
 /// headers for `provider`, issues a single GET, and returns
@@ -3105,6 +3137,14 @@ pub async fn verify_provider_api_key(
         // way; accept the key optimistically (same as health_check).
         return Ok(());
     }
+    // A wire-selected dual-wire route (`wire = "anthropic"`) speaks
+    // Messages only and must NOT reach this OpenAI-shaped /models probe —
+    // its chat auth headers and endpoint shape would misrepresent the
+    // route. Guided setup consults
+    // [`wire_selected_dual_wire_route_skips_models_probe`] (route-aware,
+    // derived from the scoped config) and skips the probe honestly instead:
+    // this fn deliberately stays a pure probe so a caller that probes
+    // anyway fails loudly rather than being silently skipped.
     let headers = build_default_headers(
         api_key,
         &Default::default(),
@@ -16188,6 +16228,86 @@ wire = "anthropic"
             WireFormat::ChatCompletions,
             "ModelAware dispatch re-derives the wire from the route candidate (round 23); the key must not flip the family answer"
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_dual_wire_minimax_route_turn_client_posts_to_the_messages_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_minimax",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok from minimax stub"}],
+                "model": "MiniMax-M3",
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env_lock = crate::test_support::lock_test_env();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+base_url = "{}/v1"
+api_key = "minimax-anthropic-key"
+"#,
+            server.uri()
+        ))
+        .expect("minimax wire table parses");
+        let route = crate::route_runtime::resolve_runtime_route(
+            &config,
+            ApiProvider::Minimax,
+            Some("MiniMax-M3"),
+        )
+        .expect("minimax anthropic route resolves");
+        assert_eq!(
+            route.candidate.protocol(),
+            WireFormat::AnthropicMessages,
+            "the fixed dual-wire candidate must speak Messages"
+        );
+        assert_eq!(route.candidate.endpoint().endpoint_key, "messages");
+        let client = DeepSeekClient::from_candidate(&route.config, &route.candidate)
+            .expect("per-turn client builds");
+        assert_eq!(client.wire_format, WireFormat::AnthropicMessages);
+        // Cross-model rebind must keep the pinned Messages wire rather than
+        // falling back to the static Chat policy.
+        let rebound = client
+            .rebound_for_model_protocol(Some(&route.config), "MiniMax-M2.7")
+            .expect("alternate minimax model resolves")
+            .expect("model change requires a rebound");
+        assert_eq!(rebound.wire_format, WireFormat::AnthropicMessages);
+        // Per-request routing on a different model must re-resolve through
+        // the same pinned Messages wire instead of short-circuiting to the
+        // static Chat policy.
+        let (routed, _) = client
+            .bind_request_to_protocol(minimal_zen_request("MiniMax-M2.7"))
+            .expect("cross-model request routing keeps the pinned Messages wire");
+        assert_eq!(routed.model, "MiniMax-M2.7");
+
+        client
+            .create_message(minimal_zen_request("MiniMax-M3"))
+            .await
+            .expect("minimax Messages request should succeed");
+
+        let requests = server.received_requests().await.expect("recorded request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/v1/messages");
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok()),
+            Some("minimax-anthropic-key")
+        );
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("Messages JSON body");
+        assert_eq!(body["model"], "MiniMax-M3");
     }
 
     /// A `wire = "anthropic"` Custom table must reach a real

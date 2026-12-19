@@ -685,6 +685,14 @@ impl ProviderDashboardRow {
         // particular, Kimi Code's bare K3 model has a conservative 262K
         // membership-plan baseline (or an explicit configured override), not
         // the generic catalog's unknown-model fallback.
+        // The row must describe the endpoint a turn on this row would bind:
+        // base URL resolution already honors the per-config `wire` dialect
+        // (e.g. Minimax `wire = "anthropic"` selects the vendor Anthropic
+        // host) and env overrides, and the route override below reads the
+        // same scoped table.
+        // Reuses `auth_base_url` from above: both call sites resolve the
+        // same scoped table through the same wire-aware derivation.
+        let route_base_url = (provider != ApiProvider::DeepseekCN).then_some(auth_base_url.clone());
         let route = crate::route_runtime::resolve_route_candidate_with_context_metadata(
             provider,
             configured_model.as_deref(),
@@ -692,17 +700,10 @@ impl ProviderDashboardRow {
             // The legacy CN alias shares DeepSeek's strict model contract.
             // Passing its endpoint as a generic override would classify the
             // route as custom and accidentally accept foreign model ids.
-            (provider != ApiProvider::DeepseekCN)
-                .then(|| configured_base_url.clone())
-                .flatten(),
+            route_base_url.clone(),
             config.context_window_for_provider_config(provider),
             None,
-            // The dialect of the same table that supplied the base URL above
-            // (this row's scoped config), so the row's supported-protocol
-            // display matches what a turn on this row would bind.
-            (provider == ApiProvider::Custom)
-                .then(|| crate::route_runtime::custom_wire_override_for(config))
-                .flatten(),
+            crate::route_runtime::route_wire_override_for(config, provider),
         );
         let (
             base_url,
@@ -738,7 +739,9 @@ impl ProviderDashboardRow {
             Err(error) => {
                 messages.push(format!("route validation failed: {error}"));
                 (
-                    configured_base_url.unwrap_or_else(|| provider.default_base_url().to_string()),
+                    route_base_url
+                        .or(configured_base_url)
+                        .unwrap_or_else(|| provider.default_base_url().to_string()),
                     vec![
                         provider
                             .metadata()
@@ -5567,6 +5570,32 @@ mod tests {
         assert_eq!(model_cost_label(ApiProvider::Ollama, "llama3"), "local");
         assert!(row.base_url.contains("localhost:11434"));
         assert!(row.is_active);
+    }
+
+    #[test]
+    fn provider_picker_row_matches_the_turn_route_for_minimax_wire_anthropic() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let _minimax_key = EnvVarGuard::set("MINIMAX_API_KEY", "picker-wire-key");
+        let _minimax_base = EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base = EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let config: Config = toml::from_str(
+            r#"
+provider = "minimax"
+
+[providers.minimax]
+wire = "anthropic"
+"#,
+        )
+        .expect("minimax wire config parses");
+
+        let row =
+            ProviderDashboardRow::from_config(ApiProvider::Minimax, ApiProvider::Minimax, &config);
+        assert_eq!(
+            row.base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+        );
+        assert_eq!(row.supported_protocols, vec!["anthropic".to_string()]);
+        assert!(row.route_ok);
     }
 
     #[test]
