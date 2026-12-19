@@ -2124,7 +2124,7 @@ mod tests {
             prefix: "repo-main".to_string(),
             skill_root: String::new(),
         };
-        for entry_type in [b'x', b'L'] {
+        for entry_type in *b"xL" {
             let bytes = raw_oversized_extension_tarball(entry_type, b"repo-main/SKILL.md");
             assert!(
                 bytes.len() < 64 * 1024,
