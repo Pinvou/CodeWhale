@@ -1259,6 +1259,9 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
             {
                 let mut entry = entry.context("failed to read tar entry")?;
                 metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
+                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
+                    return Err(InstallError::OversizedTarball { limit: max_size }.into());
+                }
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
                 let path = entry
@@ -1319,7 +1322,11 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
                         skill_md_candidate_count += 1;
                         let buf = read_entry_bounded(&mut entry, declared_size, remaining)
                             .map_err(|error| {
-                                map_entry_read_error(error, max_size, "SKILL.md from archive")
+                                map_bounded_entry_read_error(
+                                    error,
+                                    "SKILL.md from archive".to_string(),
+                                    || InstallError::OversizedTarball { limit: max_size }.into(),
+                                )
                             })?;
                         // Prefer the most explicit match: repo-root SKILL.md
                         // first, then known skill-directory layouts, then a
@@ -1447,6 +1454,9 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
             {
                 let mut entry = entry.context("failed to read tar entry")?;
                 metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
+                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
+                    return Err(InstallError::OversizedTarball { limit: max_size }.into());
+                }
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
                 let path = entry
@@ -1475,6 +1485,17 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                 if !is_safe_path(stripped_path) {
                     return Err(InstallError::PathTraversal(stripped).into());
                 }
+                // Trust markers and every other dot-named component are
+                // excluded from the trust digest, so an archive-shipped
+                // `.trusted` would validate on first install with no user
+                // action; skip them during extraction exactly like the
+                // digest does (the local-copy path skips the marker too).
+                if stripped_path.components().any(|component| {
+                    matches!(component, std::path::Component::Normal(name)
+                        if name.to_string_lossy().starts_with('.'))
+                }) {
+                    continue;
+                }
                 if entry_type_is_link(entry_type) {
                     return Err(InstallError::SymlinkRejected.into());
                 }
@@ -1502,8 +1523,13 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                     }
                     let declared_size = effective_entry_size(&entry, &header);
                     let remaining = max_size.saturating_sub(total_size);
-                    let buf = read_entry_bounded(&mut entry, declared_size, remaining)
-                        .map_err(|error| map_entry_read_error(error, max_size, path.display()))?;
+                    let buf = read_entry_bounded(&mut entry, declared_size, remaining).map_err(
+                        |error| {
+                            map_bounded_entry_read_error(error, path.display().to_string(), || {
+                                InstallError::OversizedTarball { limit: max_size }.into()
+                            })
+                        },
+                    )?;
                     total_size = add_entry_size(total_size, buf.len() as u64, max_size)?;
                     let mut out = fs::OpenOptions::new()
                         .create_new(true)
@@ -1616,17 +1642,19 @@ pub(crate) fn read_entry_bounded<R: Read>(
     Ok(buf)
 }
 
-fn map_entry_read_error(
+/// Map a [`BoundedEntryReadError`] from either install surface: an overflow
+/// becomes the surface's oversized error and an I/O failure carries the entry
+/// context. Shared between skills and plugins — the two former copies were
+/// algorithmically identical apart from the oversized constructor.
+pub(crate) fn map_bounded_entry_read_error(
     error: BoundedEntryReadError,
-    max_size: u64,
-    label: impl std::fmt::Display,
+    read_context: String,
+    oversized: impl FnOnce() -> anyhow::Error,
 ) -> anyhow::Error {
     match error {
-        BoundedEntryReadError::Overflow => {
-            InstallError::OversizedTarball { limit: max_size }.into()
-        }
+        BoundedEntryReadError::Overflow => oversized(),
         BoundedEntryReadError::Io(error) => {
-            anyhow::Error::new(error).context(format!("failed to read {label}"))
+            anyhow::Error::new(error).context(format!("failed to read {read_context}"))
         }
     }
 }
@@ -1656,8 +1684,26 @@ pub(crate) struct LimitedReader<R> {
 }
 
 /// Per-yielded-entry growth of the decompressed-stream allowance: a 512-byte
-/// header plus data padding, with headroom for a PAX/GNU extension record.
-pub(crate) const ENTRY_METADATA_ALLOWANCE_STEP: u64 = 1024;
+/// header plus data padding, plus headroom for a PAX/GNU extension record
+/// (header + padded record runs ~1.5-2 KiB actual, and tar-rs consumes the
+/// extension records before yielding the owning entry, so the charge for
+/// them lands one yield late).
+pub(crate) const ENTRY_METADATA_ALLOWANCE_STEP: u64 = 2048;
+
+/// Hard ceiling on the number of entries one tarball may yield in a scan or
+/// extract pass, mirroring the local-copy path's `MAX_BUNDLE_FILES`: a
+/// header-only archive costs only ~512 stream bytes per entry against this
+/// per-entry allowance, so an unbounded entry count would let the allowance
+/// grow without limit and drive millions of `create_new` writes during
+/// extraction.
+pub(crate) const MAX_TARBALL_ENTRIES: u64 = 4_096;
+
+/// The allowance value at which the entry ceiling fires
+/// (`MAX_TARBALL_ENTRIES * ENTRY_METADATA_ALLOWANCE_STEP`). The extract
+/// loops check the shared allowance cell against this after every bump,
+/// which bounds both the allowance itself and the number of files written.
+pub(crate) const MAX_TARBALL_METADATA_ALLOWANCE: u64 =
+    ENTRY_METADATA_ALLOWANCE_STEP * MAX_TARBALL_ENTRIES;
 
 impl<R: Read> Read for LimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -1710,11 +1756,11 @@ where
     ) -> Result<T>,
 {
     let exceeded = Rc::new(Cell::new(false));
-    let metadata_allowance = Cell::new(0_u64);
+    let metadata_allowance = Rc::new(Cell::new(0_u64));
     let reader = LimitedReader {
         inner: GzDecoder::new(Cursor::new(bytes)),
         limit: decompressed_stream_cap(max_size),
-        extra: Rc::new(Cell::new(0)),
+        extra: Rc::clone(&metadata_allowance),
         read: 0,
         exceeded: Rc::clone(&exceeded),
     };
@@ -1909,10 +1955,14 @@ pub(crate) mod test_fixtures {
     /// extension declares `pax_size` (above the caller's cap) while the raw
     /// ustar header claims 0, and the archive carries only `body_len` actual
     /// body bytes followed by a truncated `tail`-byte end region. At the head,
-    /// `read_entry_bounded` refuses on `declared > remaining` before any read;
-    /// the pre-#218 extractor read first and only then charged `buf.len()`,
-    /// so with an actual body under the cap it accepted the entry (the
-    /// trailing marker bytes it also swallowed still fit the budget).
+    /// `read_entry_bounded` refuses on `declared > remaining` before any read.
+    /// The pre-#218 extractor accepted the ENTRY (it read and charged only the
+    /// few body bytes) but then failed the archive with a generic skip-EOF
+    /// I/O error, NOT the oversized variant — the error-VARIANT assertion in
+    /// the tests is the discriminator, and the truncation is load-bearing: a
+    /// complete end region would let the old extractor charge the full
+    /// declared size and reject with the same variant, silencing the pin. Do
+    /// not "complete" the tail.
     pub(crate) fn raw_pax_size_tarball_truncated_body(
         path: &[u8],
         pax_size: u64,
@@ -1942,6 +1992,58 @@ pub(crate) mod test_fixtures {
         gzip(&tar_bytes)
     }
 
+    /// A gzip archive carrying `count` zero-length entries under `root/`
+    /// plus a minimal `root/SKILL.md` with valid frontmatter, so a scan
+    /// succeeds structurally. The decompressed stream carries `count` × 512
+    /// bytes of pure header metadata: for `count` above 2048 that exceeds the
+    /// 1 MiB base allowance, which is what makes the allowance-scaling pin
+    /// discriminating (the unwired allowance rejected it; the wired one
+    /// passes).
+    pub(crate) fn many_entry_tarball(root: &[u8], count: usize) -> Vec<u8> {
+        let root_str = String::from_utf8_lossy(root).into_owned();
+        let mut tar_bytes = Vec::with_capacity((count + 2) * 512 + 1024);
+        for index in 0..count {
+            let name = format!("{root_str}/entry-{index:05}");
+            tar_bytes.extend_from_slice(&raw_ustar_header(name.as_bytes(), 0, b'0'));
+        }
+        let skill_md_name = format!("{root_str}/SKILL.md");
+        let skill_md = "---\nname: demo\ndescription: fixture\n---\n";
+        tar_bytes.extend_from_slice(&raw_ustar_header(
+            skill_md_name.as_bytes(),
+            skill_md.len() as u64,
+            b'0',
+        ));
+        tar_bytes.extend_from_slice(skill_md.as_bytes());
+        let pad = (512 - skill_md.len() % 512) % 512;
+        tar_bytes.extend(std::iter::repeat_n(0, pad));
+        tar_bytes.extend(std::iter::repeat_n(0, 1024));
+        gzip(&tar_bytes)
+    }
+
+    /// A gzip archive with a minimal `root/SKILL.md` plus an archive-shipped
+    /// `root/.trusted` trust marker: the trust digest excludes dot-named
+    /// entries, so an archive-shipped marker would validate on first install
+    /// with no user action. Extraction must skip it.
+    pub(crate) fn trusted_marker_tarball(root: &[u8]) -> Vec<u8> {
+        let root_str = String::from_utf8_lossy(root).into_owned();
+        let mut tar_bytes = Vec::new();
+        let skill_md_name = format!("{root_str}/SKILL.md");
+        let skill_md = "---\nname: demo\ndescription: fixture\n---\n";
+        tar_bytes.extend_from_slice(&raw_ustar_header(
+            skill_md_name.as_bytes(),
+            skill_md.len() as u64,
+            b'0',
+        ));
+        tar_bytes.extend_from_slice(skill_md.as_bytes());
+        let pad = (512 - skill_md.len() % 512) % 512;
+        tar_bytes.extend(std::iter::repeat_n(0, pad));
+        let trusted_name = format!("{root_str}/.trusted");
+        tar_bytes.extend_from_slice(&raw_ustar_header(trusted_name.as_bytes(), 8, b'0'));
+        tar_bytes.extend_from_slice(b"forged00");
+        tar_bytes.extend(std::iter::repeat_n(0, 1024));
+        gzip(&tar_bytes)
+    }
+
     /// Tiny gzip carrying a PAX local-extension (`x`) or GNU long-name (`L`)
     /// header that declares a 1 GiB payload, backed by zero bytes larger than
     /// the metadata allowance. `tar` consumes such extension payloads inside
@@ -1964,7 +2066,10 @@ pub(crate) mod test_fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::test_fixtures::{raw_oversized_extension_tarball, raw_pax_size_tarball};
+    use super::test_fixtures::{
+        many_entry_tarball, raw_oversized_extension_tarball, raw_pax_size_tarball,
+        raw_pax_size_tarball_truncated_body, trusted_marker_tarball,
+    };
     use super::*;
 
     #[test]
@@ -2114,6 +2219,81 @@ mod tests {
                 Some(InstallError::OversizedTarball { .. })
             ),
             "extraction must also reject the PAX size override, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn scan_passes_a_header_heavy_archive_within_the_entry_scaled_allowance() {
+        // 2500 zero-length entries put ~1.22 MiB of pure header metadata on
+        // the decompressed stream — above the fixed 1 MiB base allowance, so
+        // the round-1 unwired allowance rejected this archive. The per-entry
+        // allowance (wired to the reader this round) scales past it, and the
+        // archive must scan cleanly; the entry ceiling stays far away at
+        // 2500 < 4096.
+        let bytes = many_entry_tarball(b"repo-main", 2500);
+        scan_tarball(&bytes, 64 * 1024)
+            .expect("a header-heavy archive within the entry-scaled allowance must scan");
+    }
+
+    #[test]
+    fn scan_rejects_an_archive_past_the_tarball_entry_ceiling() {
+        // 5000 entries push the allowance past
+        // `MAX_TARBALL_METADATA_ALLOWANCE` (4096 x 2048): header-only
+        // archives cost ~512 stream bytes per entry against the allowance,
+        // so an unbounded entry count would grow it without limit.
+        let bytes = many_entry_tarball(b"repo-main", 5000);
+        let err = scan_tarball(&bytes, 64 * 1024).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<InstallError>(),
+                Some(InstallError::OversizedTarball { .. })
+            ),
+            "an archive past the entry ceiling must refuse as oversized, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn extract_skips_an_archive_shipped_trust_marker() {
+        // The trust digest excludes dot-named entries, so an archive-shipped
+        // `.trusted` would validate on first install with no user action;
+        // extraction must skip it while still staging SKILL.md.
+        let bytes = trusted_marker_tarball(b"repo-main");
+        let scan = scan_tarball(&bytes, 512).expect("fixture must scan");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("stage");
+        extract_into(&scan, &bytes, &dest, 512).expect("extraction must succeed");
+        assert!(
+            dest.join("SKILL.md").exists(),
+            "SKILL.md must still be staged"
+        );
+        assert!(
+            !dest.join(".trusted").exists(),
+            "an archive-shipped .trusted marker must never reach the staged tree"
+        );
+    }
+
+    #[test]
+    fn skills_extract_rejects_a_pax_size_override_even_when_the_actual_body_fits() {
+        // Skills-side pin for the extract pre-check (the plugin side carries
+        // its own): the declared size is refused before any read, so the
+        // read-then-charge extractor this replaced — which accepted the entry
+        // and then failed the archive with a generic skip-EOF I/O error —
+        // cannot satisfy the variant assertion.
+        let bytes = raw_pax_size_tarball_truncated_body(b"repo-main/SKILL.md", 600, 8, 16);
+        let scan = TarballScan {
+            skill_name: "demo".to_string(),
+            prefix: "repo-main".to_string(),
+            skill_root: String::new(),
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("stage");
+        let err = extract_into(&scan, &bytes, &dest, 512).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<InstallError>(),
+                Some(InstallError::OversizedTarball { .. })
+            ),
+            "a declared size above the remaining budget must refuse before reading: {err:#}"
         );
     }
 

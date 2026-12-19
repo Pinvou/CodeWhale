@@ -3,7 +3,8 @@ use super::*;
 // so it is not in `super`'s namespace.
 use super::tarball::{TarballScan, extract_into, scan_tarball};
 use crate::skills::install::test_fixtures::{
-    raw_oversized_extension_tarball, raw_pax_size_tarball, raw_pax_size_tarball_truncated_body,
+    many_entry_tarball, raw_oversized_extension_tarball, raw_pax_size_tarball,
+    raw_pax_size_tarball_truncated_body, trusted_marker_tarball,
 };
 
 fn write_bundle(root: &Path, dir: &str, name: &str) -> PathBuf {
@@ -141,9 +142,12 @@ fn extract_rejects_a_pax_size_override_against_the_cap() {
 fn extract_rejects_a_pax_size_override_even_when_the_actual_body_fits() {
     // Declared 600 against a 512 cap with an 8-byte body and a truncated end
     // region: the pre-check must refuse on the declared size before reading.
-    // The pre-#218 extractor read first and charged the read length, so this
-    // exact shape slipped through (24 bytes read, 24 <= 512) - the assertion
-    // below is what makes the test discriminating rather than outcome-pinning.
+    // The pre-#218 extractor accepted the ENTRY (24 bytes read, 24 <= 512)
+    // but then failed the archive with a generic skip-EOF I/O error, not the
+    // oversized variant - the error-VARIANT assertion below is what makes the
+    // test discriminating. The truncation is load-bearing: a complete end
+    // region would let the old extractor charge the full declared size and
+    // reject with the same variant, silencing the pin.
     let bytes = raw_pax_size_tarball_truncated_body(b"repo-main/plugin.toml", 600, 8, 16);
     let scan = TarballScan {
         plugin_root: "repo-main".to_string(),
@@ -157,6 +161,43 @@ fn extract_rejects_a_pax_size_override_even_when_the_actual_body_fits() {
             Some(PluginInstallError::OversizedBundle { .. })
         ),
         "a declared size above the remaining budget must refuse before reading: {err:#}"
+    );
+}
+
+#[test]
+fn extract_passes_a_header_heavy_archive_within_the_entry_scaled_allowance() {
+    // 2500 zero-length entries put ~1.22 MiB of pure header metadata on the
+    // decompressed stream - above the fixed 1 MiB base allowance, so the
+    // round-1 unwired allowance rejected this archive. The wired per-entry
+    // allowance scales past it and extraction must succeed.
+    let bytes = many_entry_tarball(b"repo-main", 2500);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    extract_into(&scan, &bytes, &dest, 64 * 1024)
+        .expect("a header-heavy archive within the entry-scaled allowance must extract");
+    assert!(
+        dest.join("entry-00000").exists() && dest.join("SKILL.md").exists(),
+        "the scaled entries must be staged"
+    );
+}
+
+#[test]
+fn extract_skips_an_archive_shipped_trust_marker() {
+    // The trust digest excludes dot-named entries; an archive-shipped
+    // `.trusted` must never reach the staged tree.
+    let bytes = trusted_marker_tarball(b"repo-main");
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    extract_into(&scan, &bytes, &dest, 512).expect("extraction must succeed");
+    assert!(
+        !dest.join(".trusted").exists(),
+        "an archive-shipped .trusted marker must never reach the staged tree"
     );
 }
 
