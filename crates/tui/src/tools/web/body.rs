@@ -12,13 +12,15 @@ use crate::tools::spec::ToolError;
 /// Hard cap for one search response body (HTML/JSON/error page).
 pub(crate) const MAX_SEARCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Read a response body into UTF-8 text, failing closed once the body exceeds
-/// `max_bytes` or the declared `Content-Length` is oversized.
-pub(crate) async fn read_bounded_response_text(
+/// Read a response body into raw bytes, failing closed once the body exceeds
+/// `max_bytes` or the declared `Content-Length` is oversized. No decoding of
+/// any kind happens here: protocol consumers (JSON endpoints) layer their own
+/// strict decoding on the returned bytes.
+pub(crate) async fn read_bounded_response_bytes(
     mut response: reqwest::Response,
     max_bytes: usize,
     label: &str,
-) -> Result<String, ToolError> {
+) -> Result<Vec<u8>, ToolError> {
     if let Some(declared) = response.content_length()
         && declared > max_bytes as u64
     {
@@ -35,10 +37,21 @@ pub(crate) async fn read_bounded_response_text(
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(match String::from_utf8(body) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    })
+    Ok(body)
+}
+
+/// Read a response body into UTF-8 text, failing closed once the body exceeds
+/// `max_bytes` or the declared `Content-Length` is oversized. The lossy
+/// fallback is the intended policy for HTML/text consumers only — JSON
+/// consumers must take [`read_bounded_response_bytes`] and decode strictly,
+/// or invalid provider text could be normalized into accepted, altered data.
+pub(crate) async fn read_bounded_response_text(
+    response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, ToolError> {
+    let body = read_bounded_response_bytes(response, max_bytes, label).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn too_large(label: &str, max_bytes: usize) -> ToolError {
@@ -168,5 +181,49 @@ mod tests {
         assert!(message.contains("exceeded the 8 byte"), "{message}");
         assert!(!message.contains("yyyy"), "{message}");
         server.await.expect("one-over server task");
+    }
+
+    #[tokio::test]
+    async fn bounded_byte_reader_keeps_invalid_utf8_for_strict_decoding() {
+        let client = crate::tls::reqwest_client_builder()
+            .build()
+            .expect("test client");
+
+        // Invalid UTF-8 inside a JSON string: the byte reader must return the
+        // original bytes untouched so a JSON consumer's strict decoding
+        // rejects them — from_utf8_lossy here would normalize the payload
+        // into accepted, altered data instead of the invalid-JSON error the
+        // provider contract expects.
+        let raw = b"{\"answer\": \"\xff\xfe broken\"}".to_vec();
+        let (url, server) = start_chunked_server(raw.clone(), 5).await;
+        let response = client.get(&url).send().await.expect("response");
+        let bytes = read_bounded_response_bytes(response, 1024, "test response")
+            .await
+            .expect("in-bound invalid-UTF-8 body is returned byte-exact");
+        assert_eq!(bytes, raw, "no lossy normalization may touch the bytes");
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).is_err(),
+            "strict JSON decoding must reject the invalid-UTF-8 body"
+        );
+        server.await.expect("invalid-utf8 server task");
+
+        // The text reader keeps its intended lossy policy for HTML/text
+        // consumers — same payload, replaced characters, no error.
+        let (url, server) = start_chunked_server(raw, 5).await;
+        let response = client.get(&url).send().await.expect("response");
+        let text = read_bounded_response_text(response, 1024, "test response")
+            .await
+            .expect("the lossy text policy stays available to text consumers");
+        assert!(text.contains('\u{FFFD}'), "lossy replacement applied");
+        server.await.expect("lossy text server task");
+
+        // Cap semantics match the text reader exactly.
+        let (url, server) = start_chunked_server(vec![b'z'; 9], 4).await;
+        let response = client.get(&url).send().await.expect("response");
+        let error = read_bounded_response_bytes(response, 8, "test response")
+            .await
+            .expect_err("byte reader shares the oversized refusal");
+        assert!(error.to_string().contains("exceeded the 8 byte"), "{error}");
+        server.await.expect("byte-cap server task");
     }
 }

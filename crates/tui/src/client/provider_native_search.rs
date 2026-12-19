@@ -185,14 +185,14 @@ impl ProviderNativeSearchClient {
             .context("provider-native web search request failed")?;
         // Bound the body: the lane's wall-clock timeout bounds time, not
         // bytes, so an oversized or hostile payload must fail closed here.
-        let text = crate::tools::web::body::read_bounded_response_text(
+        let bytes = crate::tools::web::body::read_bounded_response_bytes(
             response,
             crate::tools::web::body::MAX_SEARCH_RESPONSE_BYTES,
             "provider-native web search",
         )
         .await
         .context("provider-native web search response read failed")?;
-        let payload: Value = serde_json::from_str(&text)
+        let payload: Value = serde_json::from_slice(&bytes)
             .context("provider-native web search returned invalid JSON")?;
         let mut parsed = match self.inner.api_provider {
             ApiProvider::Openai
@@ -234,14 +234,14 @@ impl ProviderNativeSearchClient {
             })
             .await
             .context("provider-native web search request failed")?;
-        let text = crate::tools::web::body::read_bounded_response_text(
+        let bytes = crate::tools::web::body::read_bounded_response_bytes(
             response,
             crate::tools::web::body::MAX_SEARCH_RESPONSE_BYTES,
             "provider-native web search",
         )
         .await
         .context("provider-native web search response read failed")?;
-        serde_json::from_str(&text).context("provider-native web search returned invalid JSON")
+        serde_json::from_slice(&bytes).context("provider-native web search returned invalid JSON")
     }
 
     pub(super) async fn get_json(&self, url: &str) -> Result<Value> {
@@ -263,14 +263,14 @@ impl ProviderNativeSearchClient {
             })
             .await
             .context("provider-native web search request failed")?;
-        let text = crate::tools::web::body::read_bounded_response_text(
+        let bytes = crate::tools::web::body::read_bounded_response_bytes(
             response,
             crate::tools::web::body::MAX_SEARCH_RESPONSE_BYTES,
             "provider-native web search",
         )
         .await
         .context("provider-native web search response read failed")?;
-        serde_json::from_str(&text).context("provider-native web search returned invalid JSON")
+        serde_json::from_slice(&bytes).context("provider-native web search returned invalid JSON")
     }
 }
 
