@@ -120,7 +120,6 @@ pub fn is_key_file(path: &Path) -> bool {
 /// Only matters when the workspace has no `AGENTS.md` / `CLAUDE.md`, since
 /// the system prompt routes through `ProjectContext::as_system_block` first
 /// and only falls back here when no project-context document exists.
-#[must_use]
 /// Whether `path` lies under the well-known sub-agent transcript state
 /// directory (`<state_root>/.codewhale/state/subagent-transcripts`).
 ///
@@ -151,6 +150,7 @@ pub fn is_state_transcript_path(path: &Path) -> bool {
     false
 }
 
+#[must_use]
 #[must_use]
 pub fn summarize_project(root: &Path) -> String {
     summarize_project_filtered(root, |_| true)
