@@ -10845,15 +10845,7 @@ pub(crate) fn is_exact_minimax_anthropic_m3_route(
             base_url,
         ))
         || (provider == ApiProvider::Minimax
-            && (codewhale_config::provider::is_exact_https_route(
-                base_url,
-                "api.minimax.io",
-                "anthropic",
-            ) || codewhale_config::provider::is_exact_https_route(
-                base_url,
-                "api.minimaxi.com",
-                "anthropic",
-            )));
+            && codewhale_config::provider::is_minimax_anthropic_base_url(base_url));
     first_party_anthropic_url && model.trim().eq_ignore_ascii_case(DEFAULT_MINIMAX_MODEL)
 }
 

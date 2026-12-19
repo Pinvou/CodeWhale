@@ -690,8 +690,9 @@ impl ProviderDashboardRow {
         // (e.g. Minimax `wire = "anthropic"` selects the vendor Anthropic
         // host) and env overrides, and the route override below reads the
         // same scoped table.
-        let route_base_url =
-            (provider != ApiProvider::DeepseekCN).then(|| config.base_url_for_route(provider));
+        // Reuses `auth_base_url` from above: both call sites resolve the
+        // same scoped table through the same wire-aware derivation.
+        let route_base_url = (provider != ApiProvider::DeepseekCN).then_some(auth_base_url.clone());
         let route = crate::route_runtime::resolve_route_candidate_with_context_metadata(
             provider,
             configured_model.as_deref(),

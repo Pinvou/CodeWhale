@@ -2166,6 +2166,51 @@ mod custom_wire_override_tests {
     }
 
     #[test]
+    fn wire_selected_dual_wire_routes_skip_the_models_probe_route_aware() {
+        let config = |wire: Option<&str>, base_url: &str| crate::config::Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                minimax: crate::config::ProviderConfig {
+                    wire: wire.map(str::to_string),
+                    base_url: Some(base_url.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Route-awareness: a wire-selected table skips the chat-auth /models
+        // probe at ANY explicit URL, not just the vendor hosts (the round-1
+        // URL-sniffing shape missed explicit endpoints entirely).
+        assert!(
+            crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                &config(Some("anthropic"), "https://gateway.example/anthropic"),
+                ApiProvider::Minimax
+            )
+        );
+        assert!(
+            crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                &config(Some("anthropic"), crate::config::DEFAULT_MINIMAX_BASE_URL),
+                ApiProvider::Minimax
+            )
+        );
+        // A chat-bound table pointed at a vendor URL still probes (and fails
+        // honestly) instead of being silently skipped.
+        assert!(
+            !crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                &config(None, crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL),
+                ApiProvider::Minimax
+            )
+        );
+        assert!(
+            !crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                &config(Some("responses"), "https://gateway.example/anthropic"),
+                ApiProvider::Minimax
+            )
+        );
+    }
+
+    #[test]
     fn forkguard_named_table_wire_anthropic_reaches_the_runtime_candidate() {
         let _env_lock = crate::test_support::lock_test_env();
         let config = crate::test_support::custom_named_table_config(
