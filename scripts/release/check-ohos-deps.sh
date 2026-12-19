@@ -105,7 +105,7 @@ require_pattern \
   "the Windows CMAKE_TOOLCHAIN_FILE target assignment"
 require_pattern \
   scripts/ohos-env.ps1 \
-  '^[[:space:]]*\$env:CMAKE_GENERATOR = "?Ninja"[[:space:]]*$' \
+  '^[[:space:]]*\$env:CMAKE_GENERATOR = "?Ninja"?[[:space:]]*$' \
   "the Windows OHOS CMake generator default"
 
 if grep -qF -- '$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER = $clang' scripts/ohos-env.ps1; then

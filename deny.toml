@@ -67,7 +67,9 @@ ignore = [
 # - windows-sys 0.59 vs 0.101 — 0.59.0 survives via fd-lock 4 (in-graph) and
 #   teletypewriter 0.5.32 (dev-only, via the rio-vt long-running-test
 #   harness), both cfg(windows); 0.101.0 arrived with the newer anstyle-query /
-#   anstyle-wincon / async-signal / dirs-sys / polling bumps in this refresh.
+#   anstyle-wincon / async-signal / polling bumps in this refresh, and with the
+#   windows-sys resolved by dirs-sys 0.5.0 (itself never bumped): its open
+#   >=0.59.0 floor let the refresh re-resolve it to 0.101.
 #   The workspace's 0.61.2 line stays out of duplicate detection because the
 #   portable-pty and rust-i18n skip-tree roots below reach an instance of it.
 # - windows-link 0.101.0 vs 0.2.1 — 0.101.0 arrived with console 0.16.8 and
@@ -117,8 +119,10 @@ skip = [
     { name = "miniz_oxide", version = "0.8.9" },
     # windows-sys 0.59.0 stays for fd-lock 4 and teletypewriter 0.5.32 (both
     # cfg(windows)); the newer anstyle-query/anstyle-wincon/async-signal/
-    # dirs-sys/polling bumps moved to 0.101 (console moved to
-    # windows-link 0.101). Clears when those upstream pins move.
+    # polling bumps moved to 0.101, as did the windows-sys resolved by
+    # dirs-sys 0.5.0 (itself never bumped: its open >=0.59.0 floor
+    # re-resolved), and console moved to windows-link 0.101. Clears when
+    # those upstream pins move.
     { name = "windows-sys", version = "0.59.0" },
     # bindgen ^0.72 — still the build toolchain of rquickjs-sys 0.15 — pins
     # itertools 0.13, nom 7 (via cexpr 0.6) and shlex 1.3 against the

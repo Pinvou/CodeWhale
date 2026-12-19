@@ -20,17 +20,38 @@ describe("globals.css mobile heading layering contract", () => {
   // clamp — including a wrapper around the whole @media query — would push
   // the clamp under the utilities layer again, so the walk starts at the
   // top of the file rather than inside the media query.
-  function insideLayerAt(offset: number): boolean {
+  function insideLayerAt(offset: number, source: string = css): boolean {
     const stack: string[] = [];
     let pendingLayer = false;
     for (let i = 0; i < offset; i++) {
-      const ch = css.charAt(i);
+      const ch = source.charAt(i);
       if (
         ch === "@" &&
-        css.startsWith("@layer", i) &&
-        /[\s{};]/.test(i > 0 ? css.charAt(i - 1) : " ")
+        source.startsWith("@layer", i) &&
+        /[\s{};]/.test(i > 0 ? source.charAt(i - 1) : " ")
       ) {
-        pendingLayer = true;
+        // Statement-form `@layer a, b;` only declares layer order; it opens
+        // no block, so it must not latch the pending-layer flag onto the
+        // next unrelated `{`. Peek past whitespace and comments: a `;`
+        // before any `{` marks the statement form (and clears any latch).
+        let j = i + "@layer".length;
+        let statementForm = false;
+        while (j < source.length) {
+          if (source.startsWith("/*", j)) {
+            const end = source.indexOf("*/", j + 2);
+            if (end === -1) break;
+            j = end + 2;
+            continue;
+          }
+          const c = source.charAt(j);
+          if (c === ";") {
+            statementForm = true;
+            break;
+          }
+          if (c === "{" || c === "}" || c === "@") break;
+          j++;
+        }
+        pendingLayer = !statementForm;
       } else if (ch === "{") {
         stack.push(pendingLayer ? "layer" : "block");
         pendingLayer = false;
@@ -83,5 +104,23 @@ describe("globals.css mobile heading layering contract", () => {
     // of the same contract.
     expect(block).toContain('html[lang="en"] h1');
     expect(block).toContain("hyphens: none");
+  });
+
+  // Statement-form `@layer a, b;` declares layer order but opens no block,
+  // so the first rule after it must stay unlayered. The old parser latched
+  // its pending-layer flag onto that rule's `{`, misclassifying its body as
+  // layered (the probe therefore sits inside the rule body: the wrongly
+  // pushed layer is popped again by the rule's closing `}`).
+  it("does not treat a statement-form @layer a, b; as opening a layer block", () => {
+    const statement = "@layer a, b;\n.card { color: red; }\n";
+    expect(insideLayerAt(statement.indexOf("color: red"), statement)).toBe(false);
+    // Comments and whitespace between the keyword and the terminating `;`
+    // must not hide the statement form either.
+    const commented = "@layer /* order only */ a,\n  b;\n.card { color: red; }\n";
+    expect(insideLayerAt(commented.indexOf("color: red"), commented)).toBe(false);
+    // A block-form @layer after the statement still opens a layer: the rule
+    // nested inside it is layered as expected.
+    const statementThenBlock = "@layer a, b;\n@layer a {\n  .card { color: red; }\n}\n";
+    expect(insideLayerAt(statementThenBlock.indexOf("color: red"), statementThenBlock)).toBe(true);
   });
 });

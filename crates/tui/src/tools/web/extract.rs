@@ -231,6 +231,19 @@ fn html_to_markdown_with_base_url(
         .add_handler(
             vec!["a"],
             move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
+                // This closure mirrors htmd 0.7's built-in anchor handler only
+                // under its default options. The dormant
+                // `LinkStyle::InlinedPreferAutolinks` autolink early-return,
+                // the `LinkStyle::Referenced` `build_referenced_anchor` match
+                // arm, and the Faithful-mode attribute serialization in
+                // htmd's anchor handling are not reproduced here, so the
+                // defaults must be pinned loudly instead of diverging
+                // silently.
+                debug_assert_eq!(
+                    handlers.options(),
+                    &htmd::options::Options::default(),
+                    "relative-anchor handler only mirrors htmd's default-option anchor behavior",
+                );
                 // htmd's built-in anchor handler keeps the last matching
                 // href/title attribute; SVG <a> can expose both href and
                 // xlink:href with local name "href", so iteration order matters.

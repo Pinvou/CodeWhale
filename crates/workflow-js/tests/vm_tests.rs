@@ -2771,3 +2771,93 @@ async fn cancellation_interrupting_a_busy_queued_job_stays_cancelled() {
         "an interrupt-aborted queued job during cancellation must stay Cancelled: {result:?}"
     );
 }
+
+#[tokio::test]
+async fn cancellation_during_script_error_rendering_stays_cancelled() {
+    // The render-path counterpart of `cancellation_before_extraction_
+    // skips_diagnostic_getters`: the first cancel check in `script_error`
+    // passes because the cancel has not landed yet — it fires synchronously
+    // INSIDE the `message` getter that `err.to_string()` invokes while
+    // rendering the rejection (the thrown value must be a real `Error`, the
+    // only shape whose rquickjs Display reads JS getters). The post-render
+    // re-check must win over the script-error classification; without it a
+    // cancelled run would be reported as `Script("Error: rendered-boom")`.
+    let inner = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let driver = Arc::new(CancelOnLogDriver {
+        inner: inner.clone(),
+        cancel: cancel.clone(),
+        trigger: "cancel-mid-render",
+        fired: AtomicBool::new(false),
+    });
+    let result = WorkflowVm::new()
+        .run_script_with_cancel(
+            r#"
+            await null;
+            const boom = new Error('unused');
+            Object.defineProperty(boom, 'message', {
+                get() { log('cancel-mid-render'); return 'rendered-boom'; },
+            });
+            throw boom;
+            "#,
+            json!(null),
+            driver as Arc<dyn WorkflowDriver>,
+            cancel,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancel landing while rendering a script error must stay Cancelled: {result:?}"
+    );
+    assert!(
+        inner
+            .events()
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::Log { message } if message == "cancel-mid-render")),
+        "the diagnostic getter must actually run so the cancel lands mid-render: {:?}",
+        inner.events()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_interrupting_a_busy_script_error_getter_stays_cancelled() {
+    // The render-path counterpart of
+    // `cancellation_during_queued_job_exception_extraction_stays_cancelled`:
+    // the `message` getter parks in a busy loop mid-render, cancel is
+    // delivered from outside, and the interrupt aborts the getter before it
+    // can return. The post-render re-check must still classify the run as
+    // `Cancelled`, not as the partial `Script("Error:")` render.
+    let driver = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                await null;
+                const boom = new Error('unused');
+                Object.defineProperty(boom, 'message', {
+                    get() { log('render-getter-started'); while (true) {} },
+                });
+                throw boom;
+                "#,
+                json!(null),
+                run_driver as Arc<dyn WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    wait_for_log(&driver, "render-getter-started").await;
+    cancel.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the busy render diagnostic getter should be interrupted")
+        .expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "cancellation interrupting a render-path diagnostic getter must stay Cancelled: {result:?}"
+    );
+}
