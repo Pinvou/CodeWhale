@@ -327,6 +327,25 @@ pub struct ExecPolicyContext<'a> {
     pub workspace_roots: Vec<std::path::PathBuf>,
 }
 
+#[derive(Debug, Default)]
+struct SharedRulesets {
+    base: Vec<Ruleset>,
+    approval_profiles: Option<(Ruleset, Ruleset)>,
+}
+
+impl SharedRulesets {
+    fn effective(&self, mode: ApprovalMode) -> impl Iterator<Item = &Ruleset> {
+        let profile = self.approval_profiles.as_ref().map(|(non_bypass, bypass)| {
+            if mode == ApprovalMode::Bypass {
+                bypass
+            } else {
+                non_bypass
+            }
+        });
+        self.base.iter().chain(profile)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecPolicyEngine {
     /// Layered rulesets (builtin → agent → user). When non-empty, takes precedence
@@ -338,7 +357,10 @@ pub struct ExecPolicyEngine {
     /// plain `Vec` would leave those executors on a stale ruleset after a live
     /// permission update, reopening an enforcement gap the parent no longer
     /// has.
-    rulesets: Arc<RwLock<Vec<Ruleset>>>,
+    rulesets: Arc<RwLock<SharedRulesets>>,
+    // A turn and its delegated executors share live profile selection. A
+    // separate turn scope selects independently, but all scopes share rules.
+    active_approval_mode: Arc<RwLock<ApprovalMode>>,
     /// Legacy flat lists kept for backward compatibility with `new()`.
     trusted_prefixes: Vec<String>,
     denied_prefixes: Vec<String>,
@@ -354,7 +376,8 @@ impl ExecPolicyEngine {
     /// Legacy constructor: wraps the two vecs into a User-layer ruleset.
     pub fn new(trusted_prefixes: Vec<String>, denied_prefixes: Vec<String>) -> Self {
         Self {
-            rulesets: Arc::new(RwLock::new(vec![])),
+            rulesets: Arc::new(RwLock::new(SharedRulesets::default())),
+            active_approval_mode: Arc::new(RwLock::new(ApprovalMode::default())),
             trusted_prefixes,
             denied_prefixes,
             approved_for_session: HashSet::new(),
@@ -367,7 +390,11 @@ impl ExecPolicyEngine {
     pub fn with_rulesets(mut rulesets: Vec<Ruleset>) -> Self {
         rulesets.sort_by_key(|r| r.layer);
         Self {
-            rulesets: Arc::new(RwLock::new(rulesets)),
+            rulesets: Arc::new(RwLock::new(SharedRulesets {
+                base: rulesets,
+                ..Default::default()
+            })),
+            active_approval_mode: Arc::new(RwLock::new(ApprovalMode::default())),
             trusted_prefixes: vec![],
             denied_prefixes: vec![],
             approved_for_session: HashSet::new(),
@@ -378,17 +405,48 @@ impl ExecPolicyEngine {
     /// Add a ruleset layer (re-sorts internally).
     pub fn add_ruleset(&mut self, ruleset: Ruleset) {
         let mut guard = Self::lock_rulesets(&self.rulesets);
-        guard.push(ruleset);
-        guard.sort_by_key(|r| r.layer);
+        guard.base.push(ruleset);
+        guard.base.sort_by_key(|r| r.layer);
     }
 
     /// Replace the ruleset at one priority layer without clearing approvals
     /// remembered for the current session.
     pub fn set_ruleset(&mut self, ruleset: Ruleset) {
         let mut guard = Self::lock_rulesets(&self.rulesets);
-        guard.retain(|existing| existing.layer != ruleset.layer);
-        guard.push(ruleset);
-        guard.sort_by_key(|existing| existing.layer);
+        guard
+            .base
+            .retain(|existing| existing.layer != ruleset.layer);
+        guard.base.push(ruleset);
+        guard.base.sort_by_key(|existing| existing.layer);
+    }
+
+    /// Publish both approval-dependent rule sets together. Ordinary layered
+    /// rules continue to apply; this optional profile contributes additional
+    /// rules for the executor's effective approval posture. Every clone sees
+    /// the same updated pair, including already running child executors.
+    pub fn set_approval_profile_rulesets(&self, non_bypass: Ruleset, bypass: Ruleset) {
+        Self::lock_rulesets(&self.rulesets).approval_profiles = Some((non_bypass, bypass));
+    }
+
+    /// Start a separate approval profile scope for this executor. Existing
+    /// clones retain their own scope; all scopes continue to see rule updates.
+    pub fn start_approval_profile_scope(&mut self, mode: ApprovalMode) {
+        self.active_approval_mode = Arc::new(RwLock::new(mode));
+    }
+
+    /// Apply a live posture change to this scope and its delegated executors.
+    pub fn select_approval_profile(&self, mode: ApprovalMode) {
+        *self
+            .active_approval_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    fn approval_profile(&self) -> ApprovalMode {
+        *self
+            .active_approval_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Lock the shared ruleset list for reading or writing.
@@ -398,15 +456,15 @@ impl ExecPolicyEngine {
     /// next `set_ruleset`, while refusing to answer policy checks would fail
     /// closed for every command in the process.
     fn lock_rulesets(
-        rulesets: &Arc<RwLock<Vec<Ruleset>>>,
-    ) -> std::sync::RwLockWriteGuard<'_, Vec<Ruleset>> {
+        rulesets: &Arc<RwLock<SharedRulesets>>,
+    ) -> std::sync::RwLockWriteGuard<'_, SharedRulesets> {
         rulesets
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Read-only snapshot of the shared ruleset list.
-    fn read_rulesets(&self) -> std::sync::RwLockReadGuard<'_, Vec<Ruleset>> {
+    fn read_rulesets(&self) -> std::sync::RwLockReadGuard<'_, SharedRulesets> {
         self.rulesets
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -418,27 +476,31 @@ impl ExecPolicyEngine {
     /// trusted/denied lists. The `check()` method then applies deny-always-wins
     /// semantics: any matching deny prefix blocks the command regardless of layer.
     /// Trusted rules are only consulted after deny checks pass.
-    fn resolve_prefixes(&self) -> (Vec<String>, Vec<String>) {
-        let rulesets = self.read_rulesets();
-        if rulesets.is_empty() {
-            return (self.trusted_prefixes.clone(), self.denied_prefixes.clone());
-        }
+    fn resolve_prefixes(
+        &self,
+        rulesets: &SharedRulesets,
+        mode: ApprovalMode,
+    ) -> (Vec<String>, Vec<String>) {
         // Collect all trusted/denied across all layers, highest-priority last so they
         // shadow lower-priority entries with the same prefix.
         let mut trusted: Vec<String> = vec![];
         let mut denied: Vec<String> = vec![];
-        for rs in rulesets.iter() {
+        for rs in rulesets.effective(mode) {
             trusted.extend(rs.trusted_prefixes.iter().cloned());
             denied.extend(rs.denied_prefixes.iter().cloned());
         }
-        drop(rulesets);
         // Also merge legacy flat lists as user-layer.
         trusted.extend(self.trusted_prefixes.iter().cloned());
         denied.extend(self.denied_prefixes.iter().cloned());
         (trusted, denied)
     }
 
-    fn matching_ask_rule(&self, ctx: &ExecPolicyContext<'_>) -> Option<ToolAskRule> {
+    fn matching_ask_rule(
+        &self,
+        rulesets: &SharedRulesets,
+        mode: ApprovalMode,
+        ctx: &ExecPolicyContext<'_>,
+    ) -> Option<ToolAskRule> {
         let tool = ctx.tool.unwrap_or("exec_shell");
         // Boundary roots for path/scope matching: the primary cwd plus any
         // additional roots. An ask/deny rule path or scope that resolves
@@ -459,9 +521,8 @@ impl ExecPolicyEngine {
             })
             .collect();
 
-        let rulesets = self.read_rulesets();
         let matched = rulesets
-            .iter()
+            .effective(mode)
             .flat_map(|ruleset| {
                 ruleset
                     .ask_rules
@@ -559,7 +620,6 @@ impl ExecPolicyEngine {
             })
             .max_by_key(|(layer, rule)| (*layer, rule.action, ask_rule_specificity(rule)))
             .map(|(_, rule)| (*rule).clone());
-        drop(rulesets);
         matched
     }
 
@@ -579,7 +639,10 @@ impl ExecPolicyEngine {
     /// the winning typed rule (layer, action, specificity), and finally the
     /// approval-mode fallback. A typed ask can override the trusted candidate.
     pub fn check(&self, ctx: ExecPolicyContext<'_>) -> Result<ExecPolicyDecision> {
-        let (trusted_prefixes, denied_prefixes) = self.resolve_prefixes();
+        // Prefix and typed-rule decisions must observe one policy publication.
+        let rulesets = self.read_rulesets();
+        let profile = self.approval_profile();
+        let (trusted_prefixes, denied_prefixes) = self.resolve_prefixes(&rulesets, profile);
         // Deny rules match positional tokens at a word boundary: the command
         // must equal the rule or continue past it, so "rm" blocks "rm -rf /"
         // but NOT "rmdir" or "rmview". See `denied_prefix_matches`.
@@ -630,7 +693,7 @@ impl ExecPolicyEngine {
         for target in deny_targets.iter().filter(|t| t.as_str() != raw_command) {
             let mut seg_ctx = ctx.clone();
             seg_ctx.command = target.as_str();
-            if let Some(rule) = self.matching_ask_rule(&seg_ctx)
+            if let Some(rule) = self.matching_ask_rule(&rulesets, profile, &seg_ctx)
                 && rule.action == PermissionAction::Deny
             {
                 return Ok(ExecPolicyDecision {
@@ -648,7 +711,7 @@ impl ExecPolicyEngine {
             }
         }
 
-        let ask_rule = self.matching_ask_rule(&ctx);
+        let ask_rule = self.matching_ask_rule(&rulesets, profile, &ctx);
 
         // Apply the one typed rule selected by layer, action, and specificity
         // before mode-based resolution. Within a layer, deny outranks ask and
@@ -1966,6 +2029,53 @@ mod tests {
             decision.reason(),
             "Command blocked by denied prefix rule 'git status'"
         );
+    }
+
+    #[test]
+    fn approval_profiles_are_turn_scoped_and_updates_reach_existing_clones() {
+        let engine = ExecPolicyEngine::new(vec![], vec![]);
+        let normal = || {
+            let mut deny = ToolAskRule::exec_shell("fixture private");
+            deny.action = PermissionAction::Deny;
+            Ruleset::user(vec![], vec![]).with_ask_rules(vec![deny])
+        };
+        engine.set_approval_profile_rulesets(normal(), Ruleset::user(vec![], vec![]));
+        let check = |policy: &ExecPolicyEngine, command: &str| {
+            policy
+                .check(ctx(command, AskForApproval::Never))
+                .unwrap()
+                .allow
+        };
+        let mut bound = engine.clone();
+        bound.start_approval_profile_scope(ApprovalMode::Bypass);
+        let existing_child = bound.clone();
+        assert!(!check(&engine, "fixture private"));
+        assert!(check(&bound, "fixture private"));
+        assert!(check(&existing_child, "fixture private"));
+
+        // A live switch affects the active turn and its existing registry
+        // clones, including the executors from which new children are built.
+        bound.select_approval_profile(ApprovalMode::Suggest);
+        assert!(!check(&bound, "fixture private"));
+        assert!(!check(&existing_child, "fixture private"));
+        bound.select_approval_profile(ApprovalMode::Bypass);
+        // Restoring a separate standing scope cannot change the old turn's
+        // executor posture.
+        bound.start_approval_profile_scope(ApprovalMode::Suggest);
+        assert!(!check(&bound, "fixture private"));
+        assert!(check(&existing_child, "fixture private"));
+
+        // A shared policy refresh reaches every executor, including an old
+        // bypass clone; no per-turn snapshot may freeze revocations.
+        let mut non_bypass = normal();
+        non_bypass.denied_prefixes.push("fixture revoked".into());
+        engine.set_approval_profile_rulesets(
+            non_bypass,
+            Ruleset::user(vec![], vec!["fixture revoked".into()]),
+        );
+        assert!(!check(&engine, "fixture revoked"));
+        assert!(!check(&existing_child, "fixture revoked"));
+        assert!(check(&existing_child, "fixture private"));
     }
 
     #[test]
