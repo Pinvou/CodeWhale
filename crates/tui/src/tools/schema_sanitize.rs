@@ -1102,8 +1102,9 @@ fn sanitize_in_instance(
 /// unchanged by it; this list's exact membership is frozen by the pin
 /// test `strict_walker_key_families_are_pinned` against a literal list
 /// in this file's tests. The
-/// shape-level census (it lands with the per-tool schema-honesty split,
-/// in `core/engine/tests.rs`) will cover a different axis —
+/// shape-level census (the per-tool schema-honesty split's scope — it is
+/// NOT in this tree; that stacked split carries it in
+/// `core/engine/tests.rs`) covers a different axis —
 /// removal notes and empty strict shapes on the tools that ship strict —
 /// and cannot see a runtime contract, so a tool with this class of
 /// runtime-required-optional-parameter breakage needs its own per-tool
@@ -1136,9 +1137,9 @@ const STRICT_UNUSABLE_TOOLS: &[&str] = &[
 /// `model_visible`, so the hidden capital-B `Bash` never appears here);
 /// the full-catalog census will iterate this constant against the real
 /// processed catalog so a deleted or miskeyed entry fails the build's
-/// tests instead of silently degrading (the census lands with the
-/// per-tool schema-honesty split; until then the lists are curated
-/// by hand).
+/// tests instead of silently degrading (the census is the per-tool
+/// schema-honesty split's scope and is not in this tree; until that
+/// split lands the lists are curated by hand).
 pub(crate) const STRICT_REMOVAL_CONTEXT_NOTES: &[(&str, &str)] = &[
     (
         "Git",
@@ -1498,6 +1499,15 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.set(STRICT_PAIR_JUDGE_CALL_BUDGET));
         ANYOF_VALUE_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_ANYOF_VALUE_CHASE_BUDGET));
         COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.set(STRICT_COVERAGE_PIN_CHASE_BUDGET));
+        // Round-18 review (state audit): the xAI pair-proof pool refills
+        // beside the other budgets. A hostile xAI walk that drained it on
+        // its final node used to leave this predicate true for the
+        // thread's remaining life — every later strict-gate verdict
+        // unrecorded (pay-per-step) until some xAI request refilled per
+        // node. The refill is safe for the walk itself: the funnel runs on
+        // the catalog per turn step, not inside the xAI lane's tool loop,
+        // and the walk re-refills per node anyway.
+        XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.set(XAI_DEFECT_PAIR_WORK_CAP));
         // Round 33 (fresh r6 review): the turn loop re-runs this funnel
         // EVERY STEP over an immutable catalog (the prefix-stability
         // contract beside the call site pins tool immutability within a
@@ -1561,7 +1571,9 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
         // byte gates were check-after-allocation). The gate itself (7
         // full-tree passes + 2 deep clones + judge calls whose per-call
         // work scales with document bytes) gains the same document
-        // ceiling as the sibling lanes: a ~2 MB tool measured 40 ms per
+        // ceiling the xAI/MFJS sibling lanes draw (the Responses/Anthropic
+        // strip lanes gate depth only — a disclosed round-18 audit
+        // inconsistency): a ~2 MB tool measured 40 ms per
         // invocation, memo-ineligible, re-paid EVERY step — this fork
         // disables the only upstream schema-size bound
         // (`core/session.rs` sentinels). Past the cap the tool ships
@@ -1701,14 +1713,16 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
 /// next reader must preserve. (The witness work cap is per-call state and
 /// needs no guard here.)
 ///
-/// Round 17 review: the xAI pair-proof pool joins the predicate. The
-/// strict gate's pinned-value judge charges it, but only the xAI lane
-/// refills it — a thread that ran the xAI lane earlier can reach the
-/// strict gate with the pool drained, and without this arm that
-/// drained-availability verdict WOULD be recorded in the bytes-keyed
-/// memo, freezing a state-dependent verdict behind a state-free key. The
-/// pool is deliberately not refilled here: a refill between xAI tools
-/// would reset the xAI walk's own budget mid-lane and unbound its work.
+/// Round 17 review: the xAI pair-proof pool joins the predicate. Round-18
+/// truthing (the r17 rationale misattributed the charge site): no
+/// strict-gate judge reaches the pool — its only charger
+/// (`pinned_value_set`) is xAI-rehearsal machinery — so the memo-freeze
+/// hazard this arm guards cannot arise from the strict gate. The arm
+/// stays as defense in depth, and the funnel entry now REFILLS the pool
+/// beside the other budgets (the r17 "deliberately not refilled" line was
+/// wrong on the architecture: the funnel is not inside the xAI lane's
+/// tool loop, and the walk re-refills per node anyway — the refill only
+/// ends the memo-off latch a drained hostile walk used to leave behind).
 fn strict_gate_budgets_drained() -> bool {
     PATTERN_BUDGET_EXHAUSTED_THIS_TOOL.with(|cell| cell.get())
         || PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.get()) == 0
@@ -2589,7 +2603,12 @@ fn strip_annotation_keywords(value: &mut Value) {
                         }
                     }
                     // Instance data: stripping inside it would corrupt the
-                    // very constraint the value expresses.
+                    // very constraint the value expresses. Round-18 note:
+                    // the removal list above already deleted
+                    // `default`/`examples`/`example` from this map, so
+                    // those three spellings are unreachable here — the arm
+                    // stays as the defensive guard for `const`/`enum` (not
+                    // in the removal list) should the list ever narrow.
                     "const" | "enum" | "default" | "examples" | "example" => {}
                     _ => strip_annotation_keywords(child),
                 }
@@ -2747,6 +2766,10 @@ impl DefectWalk {
                         // the flattening fallback instead of pass-through
                         // (the same literal-descender class the
                         // `strip_dependent_keywords` residual names).
+                        // Round-18 note: this walker keeps its own key
+                        // family — whether the annotation removal list
+                        // above also deleted these keys is this walker's
+                        // own contract, not that list's.
                         "const" | "enum" | "default" | "examples" | "example" => {}
                         _ => {
                             if let Some(reason) =
@@ -7899,10 +7922,13 @@ fn compile_documented_pattern_charging(
         // reason.
         || has_empty_ecma_class(pattern)
         // Round 17 review: the negated-full-BMP screen parses the class
-        // body instead of matching two byte spellings — any spelling of a
-        // class whose body covers the whole BMP range refuses (an extra
-        // class member, mixed-case hex, an extra range), and a body the
-        // parse cannot prove covering keeps the pre-r17 behavior.
+        // body instead of matching two byte spellings — a class whose
+        // PARSEABLE elements alone cover the whole BMP range refuses (an
+        // extra literal member, mixed-case hex, an extra range), and a
+        // body the parse cannot prove covering (shorthand complements
+        // like [^\s\S], braced \u{...}) keeps the pre-r17 behavior —
+        // the round-18 truthing scopes "any spelling" to the
+        // parseable-element dimension.
         || negated_class_covers_all_bmp_units(&normalize_short_hex_escapes(pattern))
     {
         return PatternCompileOutcome::Final(None);
@@ -8230,8 +8256,11 @@ fn has_empty_ecma_class(pattern: &str) -> bool {
 /// ENLARGE a class body's union — every ECMA class element adds to it —
 /// so a covering verdict from the parseable subset is sound, and a
 /// non-covering body gets no verdict here (the compile/parse machinery
-/// downstream keeps judging it as before). Ranges with escape endpoints
-/// are left unparsed for the same conservative reason.
+/// downstream keeps judging it as before). Escape ENDPOINTS are parsed
+/// (the `\u0000-\uffff` range pin below freezes it); the unbounded
+/// shorthand escapes are the enlarge-only class (round-18 truthing: the
+/// "left unparsed" sentence described the pre-fix design and contradicted
+/// the parser one paragraph above).
 fn negated_class_covers_all_bmp_units(pattern: &str) -> bool {
     /// One class element as an exactly-bounded code point: a literal char
     /// or a `\uXXXX` escape (returned with its width in chars). Any other
@@ -9483,9 +9512,10 @@ fn value_clears_bounds_with(
         // `multipleOf: 3` cleared though no wire value satisfies it), the
         // same mixed-spelling class the equality and bounds arms
         // normalize. `bounds_number` declines magnitudes past 2^127 and
-        // genuinely fractional multiples, and those keep shipping
-        // (disclosed — float modulo would guess at representation error
-        // rather than at the wire).
+        // genuinely fractional values; every combination the decline
+        // creates is decided below (round 28 the integral member beside a
+        // fractional multiple, round 17 the integral abstention, round 18
+        // the fractional member) — an undecidable combination refuses.
         if let (Some(multiple), Some(value)) = (
             obj.get("multipleOf").and_then(bounds_number),
             bounds_number(value),
@@ -9529,6 +9559,22 @@ fn value_clears_bounds_with(
             && !fractional_multiple_verdict(integral, number, multiple).unwrap_or(false)
         {
             return false;
+        }
+        // Round-18 review (probe-proven): a GENUINELY FRACTIONAL member
+        // (bounds_number declines it, so every arm above skipped) kept
+        // shipping beside a cross-side `multipleOf` that admits none of it
+        // — `{const: 2.5}` beside `multipleOf: 2` certified through the
+        // funnel and shipped strict callable by nothing. The exact
+        // mantissa-divisibility judge decides the rational quotient
+        // without computing any magnitude; an abstain (model disagreement
+        // on a fractional multiple, a subnormal reading) fails the member
+        // closed — the same line the integral arm above drew in round 17.
+        // The zero member stays exempt (it cleared the integral pair arm).
+        if value.is_number() && bounds_number(value).is_none() {
+            let Some(member) = value.as_f64() else {
+                return true;
+            };
+            return fractional_member_clears_multiple(member, multiple).unwrap_or(false);
         }
     }
     true
@@ -9698,6 +9744,150 @@ fn fractional_multiple_verdict(integral: i128, member: f64, multiple: f64) -> Op
     // The integral disagreement zone: refuse the member closed (see the
     // model comment above).
     Some(false)
+}
+
+/// Round 18: the exact gcd of two nonzero i128 values (Euclid).
+fn exact_gcd(a: i128, b: i128) -> i128 {
+    let (mut x, mut y) = (a.abs(), b.abs());
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    x
+}
+
+/// Round 18: whether a genuinely fractional f64 member clears a
+/// `multipleOf` — the gap the integral arms cannot see (`bounds_number`
+/// declines the member, so the normalized integral pair arm never ran and
+/// `{const: 2.5}` beside `multipleOf: 2` kept shipping strict callable by
+/// nothing). Both f64s decompose exactly as `mantissa x 2^exponent`, so
+/// `member / multiple` is an exact rational whose INTEGRALITY is decidable
+/// from the mantissa divisibility alone — no quotient magnitude is ever
+/// computed, so extreme magnitudes decide where the shift-bound arms
+/// abstain. The wire's own IEEE remainder is the second model: agreement
+/// decides, and a disagreement follows the same lines the integral judge
+/// drew (a genuinely fractional multiple is representation noise — the
+/// round-45 abstain; an integral multiple is the knowable-wire zone —
+/// refuse). Subnormal or abnormal readings abstain (`None`).
+fn fractional_member_clears_multiple(member: f64, multiple: f64) -> Option<bool> {
+    if !multiple.is_finite() || multiple <= 0.0 {
+        return Some(false);
+    }
+    if !member.is_finite() {
+        return Some(false);
+    }
+    if member == 0.0 {
+        // 0 is a multiple of every nonzero multiple exactly.
+        return Some(true);
+    }
+    let decomp = |value: f64| -> Option<(i128, i64)> {
+        let bits = value.to_bits();
+        let raw_exponent = ((bits >> 52) & 0x7ff) as i64;
+        let raw_mantissa = bits & 0xf_ffff_ffff_ffff;
+        if raw_exponent == 0 || raw_exponent == 0x7ff {
+            return None;
+        }
+        Some((
+            (raw_mantissa | 0x10_0000_0000_0000) as i128,
+            raw_exponent - 1075,
+        ))
+    };
+    let (member_mantissa, member_exp) = decomp(member)?;
+    let (multiple_mantissa, multiple_exp) = match integral_f64_exact(multiple) {
+        Some(exact) => (exact, 0i64),
+        None => decomp(multiple)?,
+    };
+    // member / multiple = (m_num / m_den) x 2^shift with gcd(m_num, m_den)
+    // = 1; the quotient is an integer iff the reduced denominator divides
+    // the reduced numerator times the power of two.
+    let g = exact_gcd(member_mantissa, multiple_mantissa);
+    let m_den = multiple_mantissa / g;
+    let m_num = member_mantissa / g;
+    let shift = member_exp - multiple_exp;
+    let clears = if shift >= 0 {
+        // m_den | m_num x 2^shift with gcd(m_num, m_den) = 1 iff m_den is a
+        // power of two whose exponent fits in the shift.
+        let tz = m_den.trailing_zeros();
+        (m_den >> tz) == 1 && (tz as i64) <= shift
+    } else {
+        // The denominator carries 2^(-shift): the quotient is integral iff
+        // m_den x 2^(-shift) divides m_num. Past 127 the power alone
+        // exceeds any i128 numerator, so the remainder is m_num != 0.
+        let neg_shift = (-shift) as u32;
+        if neg_shift > 127 {
+            false
+        } else {
+            match m_den.checked_mul(1i128 << neg_shift) {
+                Some(den) => m_num % den == 0,
+                None => false,
+            }
+        }
+    };
+    let float = member % multiple == 0.0;
+    if clears == float {
+        return Some(clears);
+    }
+    if multiple.trunc() != multiple {
+        // Fractional multiple: a rounding disagreement is representation
+        // noise — the round-45 disclosed abstain line.
+        return None;
+    }
+    // Integral multiple disagreement: refuse (the wire model is knowable).
+    Some(false)
+}
+
+/// Round 18: the exact i128 core of the bounded-window adjudicator — the
+/// value `bounded_integer_window_admits_multiple` decides with after its
+/// f64 normalization. Split out so the joint-window route can feed it an
+/// lcm that may exceed the f64 exact range while fitting i128.
+fn bounded_integer_window_admits_exact(lower: i128, upper: i128, exact: i128) -> Option<bool> {
+    if exact <= 0 {
+        return Some(false);
+    }
+    let max_abs = lower.unsigned_abs().max(upper.unsigned_abs());
+    if exact.unsigned_abs() > max_abs {
+        // Only 0 can be a multiple of a magnitude larger than both bounds.
+        return Some(lower <= 0 && 0 <= upper);
+    }
+    let remainder = lower.rem_euclid(exact);
+    let first = if remainder == 0 {
+        lower
+    } else {
+        lower.checked_add(exact - remainder)?
+    };
+    Some(first <= upper)
+}
+
+/// Round 18: the exact lcm of the joint window's integral `multipleOf`
+/// values, or `None` when any multiple is fractional (the integer-line
+/// model does not describe it) or the lcm leaves the exact range. A common
+/// instance of the sides is exactly a multiple of the lcm.
+fn exact_joint_multiple_lcm(multiples: &[f64]) -> Option<i128> {
+    let mut lcm = 1i128;
+    for multiple in multiples {
+        let exact = integral_f64_exact(*multiple)?;
+        let g = exact_gcd(lcm, exact);
+        lcm = (lcm / g).checked_mul(exact)?;
+    }
+    Some(lcm)
+}
+
+/// Round 18: the wide-span twin of the narrow point scan. A joint window
+/// whose span reached the scan cap used to leave `sound_scan_admitted`
+/// false, so the bounded-window guard refused ordinary satisfiable shapes
+/// ({0..2000 x 100} beside {0..2000}: the language is exactly
+/// {0, 100, ..., 2000}). The O(1) exact adjudicator decides the same
+/// question the point walk decides — a common multiple of every side's
+/// integral multiples inside the tightened joint window — without walking
+/// the span: `Some(true)` witnesses the pair/trio satisfiable, `Some(false)`
+/// is the crossing, and an abstention (a fractional multiple, an lcm past
+/// the exact range) keeps the guard's refusal.
+fn wide_joint_window_admits_common_multiple(
+    scan_lower: i128,
+    scan_upper: i128,
+    multiples: &[f64],
+) -> Option<bool> {
+    let lcm = exact_joint_multiple_lcm(multiples)?;
+    bounded_integer_window_admits_exact(scan_lower, scan_upper, lcm)
 }
 
 /// The real-valued LOWER edge of a node window and whether it is exclusive.
@@ -12511,14 +12701,20 @@ fn has_unsatisfiable_bare_numeric_window(schema: &Value) -> bool {
         // (the window [10, 12] with `multipleOf: 3`, span 2 < 3, holds
         // the multiple 12; `[3, 3] x 3`, `[10, 10] x 0.5`, `[4, 6] x 5`
         // were all refused too — satisfiable windows read as empty).
-        // Only Some(false) is emptiness: Some(true) found a multiple and
-        // None (undecidable) abstains, the honest verdict — the first
-        // cut of this wiring mapped None to empty and refused satisfiable
-        // windows whose scan hit the machinery's shift bound.
-        matches!(
-            window_admits_all_wire_multiples(lower, upper, &[multiple]),
-            Some(false)
-        )
+        // Round 18 (fresh review, probe-proven): only a scan that FOUND
+        // a wire multiple keeps the window. The old wiring kept on `None`
+        // (undecidable), which shipped `strict: true` callable by nothing
+        // on {integer 5..5, multipleOf 3e-40} while the pair judge refused
+        // the identical shape — the same None-keep the round-16 pair fix
+        // closed, one surface over. `None` now fails closed like the
+        // wide-span arm above and the number-typed arm beside it; the
+        // availability cost is the {3..3}x3e-40 spelling, whose
+        // exact-decimal reading admits 3 but whose f64 wire spelling the
+        // shift bound cannot judge — the model-disagreement line refuses.
+        match window_admits_all_wire_multiples(lower, upper, &[multiple]) {
+            Some(true) => false,
+            Some(false) | None => true,
+        }
     }
 
     fn walk(value: &Value) -> bool {
@@ -13014,15 +13210,33 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         };
         match (scan_lower, scan_upper) {
             (Some(scan_lower), Some(scan_upper)) if scan_lower <= scan_upper => {
-                if integer_guaranteed
-                    && scan_upper
+                if integer_guaranteed {
+                    if scan_upper
                         .checked_sub(scan_lower)
                         .is_some_and(|span| span < WINDOW_SCAN_SPAN)
-                {
-                    match window_admits_all_wire_multiples(scan_lower, scan_upper, &multiples) {
-                        Some(false) => return true,
-                        Some(true) => sound_scan_admitted = true,
-                        None => {}
+                    {
+                        match window_admits_all_wire_multiples(scan_lower, scan_upper, &multiples) {
+                            Some(false) => return true,
+                            Some(true) => sound_scan_admitted = true,
+                            None => {}
+                        }
+                    } else {
+                        // Round-18 review (probe-proven): a wide joint window
+                        // (span past the scan cap) left the sound-scan flag
+                        // false and the guard refused ordinary satisfiable
+                        // shapes ({0..2000 x 100} beside {0..2000}: the
+                        // language is exactly {0,100,...,2000}). The O(1)
+                        // exact adjudicator decides the same question the
+                        // point walk decides — a common multiple of every
+                        // side's integral multiples inside the tightened
+                        // joint window — without walking the span.
+                        match wide_joint_window_admits_common_multiple(
+                            scan_lower, scan_upper, &multiples,
+                        ) {
+                            Some(true) => sound_scan_admitted = true,
+                            Some(false) => return true,
+                            None => {}
+                        }
                     }
                 }
                 // Round 45 (fresh review, live-proven): an unsound integer
@@ -13123,6 +13337,11 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         // guard itself stays silent when no `multipleOf` is in play or a
         // sound scan admitted a witness, so every keep-side the shortcut
         // served (`[5,5]×5`, the integral scan admits) is unchanged.
+        // Round 18: a keep-side the round-17 wave accidentally cost — the
+        // wide satisfiable windows the scan cap exempted — is restored by
+        // the joint scan's exact lcm route above; the guard's refusal is
+        // left for the genuinely undecidable windows (fractional
+        // multiples, an lcm past the exact range).
         return undecidable_bounded_multiple(a, b);
     }
     let projected_crosses = a_lower.projected > b_upper.projected
@@ -13347,15 +13566,28 @@ fn joint_windows_cross(sides: &[&Map<String, Value>]) -> bool {
     let mut sound_scan_admitted = false;
     match (scan_lower, scan_upper) {
         (Some(scan_lower), Some(scan_upper)) if scan_lower <= scan_upper => {
-            if integer_guaranteed
-                && scan_upper
+            if integer_guaranteed {
+                if scan_upper
                     .checked_sub(scan_lower)
                     .is_some_and(|span| span < WINDOW_SCAN_SPAN)
-            {
-                match window_admits_all_wire_multiples(scan_lower, scan_upper, &multiples) {
-                    Some(false) => return true,
-                    Some(true) => sound_scan_admitted = true,
-                    None => {}
+                {
+                    match window_admits_all_wire_multiples(scan_lower, scan_upper, &multiples) {
+                        Some(false) => return true,
+                        Some(true) => sound_scan_admitted = true,
+                        None => {}
+                    }
+                } else {
+                    // Round-18 review (probe-proven): the trio's wide-span
+                    // twin of the pair route above — the O(1) exact
+                    // adjudicator decides the joint window the point walk
+                    // cannot afford to walk.
+                    match wide_joint_window_admits_common_multiple(
+                        scan_lower, scan_upper, &multiples,
+                    ) {
+                        Some(true) => sound_scan_admitted = true,
+                        Some(false) => return true,
+                        None => {}
+                    }
                 }
             }
             if !integer_guaranteed {
@@ -14859,9 +15091,12 @@ fn root_composition_constraint_note(obj: &Map<String, Value>) -> Option<String> 
 const EMPTY_ROOT_UNION_NOTE: &str = "The original schema's top-level union listed no alternatives and admitted no arguments at all; it was removed, and the remaining schema applies.";
 /// fix-F (r2 review, lane L12): join the per-keyword composition notes
 /// under ONE aggregate bound, truncating-and-disclosing in the same tail
-/// style the per-ingredient caps use. Whole notes are kept or dropped —
-/// never cut mid-sentence, so the text that survives still reads as a
-/// complete disclosure.
+/// style the per-ingredient caps use. Fitting notes are kept whole; the
+/// FIRST note that does not fit keeps a truncated prefix with an ellipsis
+/// marker rather than being erased wholesale, and every note after it
+/// counts as omitted in the tail (round-18 truthing: the "never cut
+/// mid-sentence" sentence predated the truncating behavior its own pin
+/// freezes).
 fn compose_bounded_note(notes: &[String]) -> String {
     let mut out = String::new();
     let mut used = 0usize;
@@ -24441,10 +24676,14 @@ mod tests {
             );
             assert_eq!(tool.strict, Some(false));
         }
+        // Round-18 re-cut: the fractional fixture moved to the fail-closed
+        // group — 4.2f64/2 is not an integral quotient under the exact
+        // mantissa reading (and the wire's IEEE remainder agrees), so the
+        // disclosed representation-error corner this keep froze is closed
+        // by the round-18 fractional-member judge.
         for fixture in [
             json!({"enum": [1, "a"], "minimum": 5}),
             json!({"enum": ["a"], "minimum": 5}),
-            json!({"type": "number", "enum": [4.2], "multipleOf": 2}),
         ] {
             let mut tool = test_tool(
                 "probe",
@@ -39713,12 +39952,30 @@ mod strict_fixwave_r28 {
         }));
         assert!(all, "3 is a multiple of 0.5 under both readings");
         assert_eq!(strict, Some(true));
+        // Round-18 re-cut: the fractional-member residual this leg froze
+        // is closed by the exact mantissa-divisibility judge — and the old
+        // keep was a latent fail-open, not just a disclosed corner: the
+        // f64 spellings 0.3/0.1 do not divide exactly (the exact rational
+        // quotient is 2.999...), the wire's own IEEE remainder agrees, so
+        // the refusal is the wire-correct verdict under both models.
         let (all, strict) = verdict(json!({
             "type": "object",
             "properties": {"u": {"type": "number", "enum": [0.3], "multipleOf": 0.1}},
             "required": ["u"]
         }));
-        assert!(all, "the fractional-member residual keeps shipping");
+        assert!(!all, "0.3 does not divide by 0.1 under either wire model");
+        assert_eq!(strict, Some(false));
+        // The dyadic keep-side the round-28 comment named stays shipping:
+        // 0.3 beside its own spelling admits exactly.
+        let (all, strict) = verdict(json!({
+            "type": "object",
+            "properties": {"u": {"type": "number", "enum": [0.3], "multipleOf": 0.3}},
+            "required": ["u"]
+        }));
+        assert!(
+            all,
+            "0.3 beside its own spelling admits — the exact judge keeps it"
+        );
         assert_eq!(strict, Some(true));
     }
 
@@ -52510,6 +52767,299 @@ mod strict_fixwave_r49 {
             // this pin red).
             XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.set(before));
             assert_eq!(XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.get()), before);
+        }
+    }
+
+    mod strict_fixwave_r18 {
+        // Round-18 fresh-review fix wave: the single-node integer-window
+        // judge's undecidable abstention, the fractional pinned-member
+        // funnel, the wide-span joint-window keep-side, and the xAI pool
+        // refill. Every discriminating pin here is RED on the pre-fix tree
+        // (each finding was probe-proven end-to-end through the real
+        // funnel before the fix landed); keep-sides freeze the r35 shapes
+        // the fixes must not cost.
+        use super::*;
+
+        fn r18_tool(name: &str, input_schema: Value) -> Tool {
+            Tool {
+                tool_type: None,
+                name: name.to_string(),
+                description: name.to_string(),
+                input_schema,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: Some(true),
+                cache_control: None,
+                strict_preparer_refusal: false,
+            }
+        }
+
+        fn r18_strict_of(schema: Value) -> (Option<bool>, bool) {
+            let mut tools = vec![r18_tool("r18fixwave", schema)];
+            prepare_tools_for_strict_mode(&mut tools);
+            (tools[0].strict, tools[0].strict_preparer_refusal)
+        }
+
+        fn r18_pair(a: Value, b: Value) -> bool {
+            let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+            schema_pair_satisfiable(&a, &b, &Value::Null, 0, &mut budget)
+        }
+
+        // Round-18 P1 (probe-proven): the single-node integer-window
+        // judge's bounded scan mapped an UNDECIDABLE read to "not empty",
+        // shipping `strict: true` callable by nothing on
+        // {integer 5..5, multipleOf 3e-40} (5/3e-40 is not an integer)
+        // while the pair judge refused the identical shape. The narrow arm
+        // now fails closed like the wide-span arm above it and the
+        // number-typed arm beside it.
+        #[test]
+        fn integer_window_undecidable_scan_fails_closed() {
+            let (strict, refusal) = r18_strict_of(json!({
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer", "minimum": 5, "maximum": 5, "multipleOf": 3e-40}
+                },
+                "required": ["n"]
+            }));
+            assert_ne!(
+                strict,
+                Some(true),
+                "a pin-free integer window whose scan abstains must not ship strict callable by nothing"
+            );
+            assert!(refusal, "the gate marks the preparer refusal");
+            // The pair judge already crossed this shape (the round-17
+            // shortcut fix); the single-node judge must agree with it.
+            let side = json!({"type": "integer", "minimum": 5, "maximum": 5, "multipleOf": 3e-40});
+            assert!(
+                !r18_pair(side.clone(), side),
+                "the pair judge crosses the same shape"
+            );
+        }
+
+        // The same hole at the magnitude whose exact-decimal reading
+        // admits the window (3/3e-40 = 10^40) while the wire f64 model
+        // does not — the models disagree, and the unjudgeable direction
+        // refuses (availability, disclosed in the fix comment).
+        #[test]
+        fn integer_window_model_disagreement_fails_closed() {
+            let (strict, refusal) = r18_strict_of(json!({
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer", "minimum": 3, "maximum": 3, "multipleOf": 3e-40}
+                },
+                "required": ["n"]
+            }));
+            assert_ne!(
+                strict,
+                Some(true),
+                "an unjudgeable bounded window refuses (availability, disclosed)"
+            );
+            assert!(refusal);
+        }
+
+        // Keep-side: decidable narrow scans still admit — the founding
+        // r35 keep-side shapes must not cost strict.
+        #[test]
+        fn integer_window_decidable_scans_still_admit() {
+            let (strict, _) = r18_strict_of(json!({
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer", "minimum": 10, "maximum": 12, "multipleOf": 3}
+                },
+                "required": ["n"]
+            }));
+            assert_eq!(
+                strict,
+                Some(true),
+                "[10,12]x3 admits 12 — the r35 keep-side"
+            );
+            let (zero_strict, _) = r18_strict_of(json!({
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer", "minimum": 0, "maximum": 12, "multipleOf": 5}
+                },
+                "required": ["n"]
+            }));
+            assert_eq!(
+                zero_strict,
+                Some(true),
+                "0 in the window admits — the r35 zero keep-side"
+            );
+        }
+
+        // Round-18 P2 (probe-proven): a genuinely fractional pinned member
+        // (const 2.5) beside a cross-side multipleOf that admits none of
+        // it kept shipping — every integral arm skipped it. The exact
+        // mantissa-divisibility judge decides; an abstain fails the
+        // member closed (the round-17 integral line).
+        #[test]
+        fn fractional_pinned_member_clears_by_exact_divisibility() {
+            // Unit verdict table — decidable fractional members.
+            assert_eq!(
+                fractional_member_clears_multiple(2.5, 2.0),
+                Some(false),
+                "2.5/2 = 1.25 is not an integer"
+            );
+            assert_eq!(
+                fractional_member_clears_multiple(2.5, 2.5),
+                Some(true),
+                "2.5/2.5 = 1"
+            );
+            assert_eq!(
+                fractional_member_clears_multiple(2.5, 0.5),
+                Some(true),
+                "2.5/0.5 = 5"
+            );
+            assert_eq!(
+                fractional_member_clears_multiple(2.5, 3.0),
+                Some(false),
+                "2.5/3 is not an integer"
+            );
+            assert_eq!(
+                fractional_member_clears_multiple(2.5, 1e300),
+                Some(false),
+                "the denominator dwarfs the member"
+            );
+            assert_eq!(
+                fractional_member_clears_multiple(0.0, 2.0),
+                Some(true),
+                "0 is a multiple of everything"
+            );
+            // End-to-end through the cross-side composition route.
+            let (strict, refusal) = r18_strict_of(json!({
+                "properties": {"x": {"const": 2.5}},
+                "required": ["x"],
+                "anyOf": [{"properties": {"x": {"multipleOf": 2}}}]
+            }));
+            assert_ne!(
+                strict,
+                Some(true),
+                "a fractional pinned member beside an admitting-none multipleOf must not ship strict"
+            );
+            assert!(refusal, "the gate marks the preparer refusal");
+        }
+
+        // Keep-side: the fix must not cost the satisfiable fractional
+        // members (2.5 beside 2.5 admits; the funnel still certifies).
+        #[test]
+        fn fractional_pinned_member_keep_side_still_ships() {
+            let (strict, _) = r18_strict_of(json!({
+                "properties": {"x": {"const": 2.5}},
+                "required": ["x"],
+                "anyOf": [{"properties": {"x": {"multipleOf": 2.5}}}]
+            }));
+            assert_eq!(
+                strict,
+                Some(true),
+                "2.5 beside multipleOf 2.5 admits — the fix must not cost this keep-side"
+            );
+        }
+
+        // Round-18 P2 (probe-proven): a wide joint window (span past the
+        // scan cap) left the sound-scan flag false and the guard refused
+        // ordinary satisfiable shapes. The O(1) exact adjudicator decides
+        // the same question the point walk decides, so the pair keeps.
+        #[test]
+        fn pair_wide_span_admits_the_common_multiple() {
+            let a = json!({"type": "integer", "minimum": 0, "maximum": 2000, "multipleOf": 100});
+            let b = json!({"type": "integer", "minimum": 0, "maximum": 2000});
+            assert!(
+                r18_pair(a, b),
+                "the wide joint window holds 0,100,...,2000 — the exact route keeps the pair satisfiable"
+            );
+        }
+
+        // The trio judge shares the asymmetry; the same route keeps it.
+        #[test]
+        fn trio_wide_span_admits_the_common_multiple() {
+            let s = json!({"type": "integer", "minimum": 0, "maximum": 2000, "multipleOf": 100});
+            let plain = json!({"type": "integer", "minimum": 0, "maximum": 2000});
+            let (s_obj, plain_obj) = (s.as_object().unwrap(), plain.as_object().unwrap());
+            assert!(
+                !joint_windows_cross(&[s_obj, plain_obj, plain_obj]),
+                "the trio's joint window [0,2000] holds multiples of 100 — the O(1) route keeps it uncrossed"
+            );
+        }
+
+        // The wide route's crossing keep-side: a wide window that holds no
+        // common multiple still crosses — now decided exactly instead of
+        // by the guard's blanket refusal.
+        #[test]
+        fn pair_wide_span_without_a_common_multiple_still_crosses() {
+            let a = json!({"type": "integer", "minimum": 1, "maximum": 9, "multipleOf": 10});
+            let b = json!({"type": "integer", "minimum": 1, "maximum": 9});
+            assert!(
+                !r18_pair(a, b),
+                "no multiple of 10 lies in [1,9] — the pair's joint language is empty"
+            );
+        }
+
+        // The narrow-span keep-side (the r35 founding shapes, span < cap):
+        // untouched by the route.
+        #[test]
+        fn pair_narrow_span_keep_side_unchanged() {
+            let a = json!({"type": "integer", "minimum": 0, "maximum": 1000, "multipleOf": 100});
+            let b = json!({"type": "integer", "minimum": 0, "maximum": 1000});
+            assert!(
+                r18_pair(a, b),
+                "the narrow joint scan admits — unchanged by the wide route"
+            );
+        }
+
+        // Unit table for the wide route's helpers (the pair/trio pins
+        // above wire them; this table freezes their exact verdicts).
+        #[test]
+        fn wide_route_helpers_decide_exactly() {
+            assert_eq!(
+                bounded_integer_window_admits_exact(0, 2000, 100),
+                Some(true),
+                "the tightened window [0,2000] holds 100"
+            );
+            assert_eq!(
+                bounded_integer_window_admits_exact(1, 2000, 3001),
+                Some(false),
+                "the magnitude arm: 3001 exceeds both bounds, 0 not in window"
+            );
+            assert_eq!(exact_joint_multiple_lcm(&[100.0]), Some(100));
+            assert_eq!(
+                exact_joint_multiple_lcm(&[8.0, 12.0]),
+                Some(24),
+                "lcm(8,12) = 24"
+            );
+            assert_eq!(
+                exact_joint_multiple_lcm(&[3e-40]),
+                None,
+                "a fractional multiple leaves the integer-line model"
+            );
+            assert_eq!(
+                wide_joint_window_admits_common_multiple(0, 2000, &[100.0]),
+                Some(true)
+            );
+            assert_eq!(
+                wide_joint_window_admits_common_multiple(1, 2000, &[3001.0]),
+                Some(false)
+            );
+            assert_eq!(
+                wide_joint_window_admits_common_multiple(0, 2000, &[0.5]),
+                None,
+                "a fractional multiple abstains — the guard keeps refusing"
+            );
+        }
+
+        // Round-18 P3 (state audit): a hostile xAI walk that drained the
+        // pair-proof pool on its final node used to leave the strict-gate
+        // memo off for the thread's remaining life. The funnel entry now
+        // refills the pool beside the other budgets.
+        #[test]
+        fn the_xai_pool_refills_at_the_funnel_entry() {
+            XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.set(0));
+            let _ = r18_strict_of(json!({"type": "object"}));
+            assert_eq!(
+                XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.get()),
+                XAI_DEFECT_PAIR_WORK_CAP,
+                "the funnel entry refills the xAI pool — a drained walk must not latch the memo off"
+            );
         }
     }
 }
