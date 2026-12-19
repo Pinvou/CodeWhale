@@ -1321,15 +1321,12 @@ mod tests {
             ]
         );
 
+        // An explicit-relative path whose only secret-shaped run is a short
+        // prose word classifies as a path wholesale (no secret exists to
+        // redact): the path loops own the token and stamp the relative kind.
         let redaction = redact_for_disclosure("see ./sk-notes/keys.md for the tree");
-        assert_eq!(redaction.text(), "see ./<redacted>/keys.md for the tree");
-        assert_eq!(
-            redaction.kinds(),
-            vec![
-                REDACTION_RELATIVE_PATH.to_string(),
-                REDACTION_SECRET.to_string()
-            ]
-        );
+        assert_eq!(redaction.text(), "see <path> for the tree");
+        assert_eq!(redaction.kinds(), vec![REDACTION_RELATIVE_PATH.to_string()]);
     }
 
     #[test]
