@@ -14,8 +14,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use std::cell::Cell;
-
 use crate::skills::install::{
     BoundedEntryReadError, ENTRY_METADATA_ALLOWANCE_STEP, add_entry_size, effective_entry_size,
     entry_type_is_link, is_safe_path, read_entry_bounded, with_bounded_tar_archive,
