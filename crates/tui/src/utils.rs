@@ -112,22 +112,15 @@ pub fn is_key_file(path: &Path) -> bool {
     )
 }
 
-/// Generate a high-level summary of the project based on key files.
-///
-/// Output is byte-stable across calls: `WalkBuilder` doesn't sort siblings
-/// (the OS readdir order leaks through), so the joined `key_files` list
-/// would otherwise reorder run-to-run on filesystems that don't pre-sort.
-/// Only matters when the workspace has no `AGENTS.md` / `CLAUDE.md`, since
-/// the system prompt routes through `ProjectContext::as_system_block` first
-/// and only falls back here when no project-context document exists.
 /// Whether `path` lies under the well-known sub-agent transcript state
 /// directory (`<state_root>/.codewhale/state/subagent-transcripts`).
 ///
 /// Callers without access to the host's transcript projection (the `/init`
-/// prompt builder, UI discovery) use this static boundary: the directory name
-/// and location are fixed by the sub-agent runtime, so excluding the subtree
-/// here honors the same discovery boundary the projection enforces on the
-/// tool walks.
+/// prompt builder) use this static boundary: the directory location is fixed
+/// by the sub-agent runtime, so excluding the subtree here honors the same
+/// discovery boundary the projection enforces on the tool walks. Matching is
+/// exact-case and lexical — its callers only ever see normalized,
+/// on-disk-canonical walk entries.
 #[must_use]
 pub fn is_state_transcript_path(path: &Path) -> bool {
     let mut components = path.components();
@@ -148,6 +141,14 @@ pub fn is_state_transcript_path(path: &Path) -> bool {
     false
 }
 
+/// Generate a high-level summary of the project based on key files.
+///
+/// Output is byte-stable across calls: `WalkBuilder` doesn't sort siblings
+/// (the OS readdir order leaks through), so the joined `key_files` list
+/// would otherwise reorder run-to-run on filesystems that don't pre-sort.
+/// Only matters when the workspace has no `AGENTS.md` / `CLAUDE.md`, since
+/// the system prompt routes through `ProjectContext::as_system_block` first
+/// and only falls back here when no project-context document exists.
 #[must_use]
 pub fn summarize_project(root: &Path) -> String {
     summarize_project_filtered(root, |_| true)

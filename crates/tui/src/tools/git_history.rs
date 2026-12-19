@@ -436,6 +436,18 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
         }
     }
 
+    // Scoped `log`/`show`/`blame` runs rooted inside the protected
+    // transcript subtree are refused for parity with the status resolver:
+    // they do not list untracked entries today, but the gating belongs at
+    // the resolver so a future pathspec cannot walk the archive.
+    if let Some(transcripts) = context.protected_subagent_transcripts()
+        && transcripts.scoped_status_reveals_transcripts(&working_dir)
+    {
+        return Err(ToolError::permission_denied(
+            "The raw sub-agent transcript is reserved for the host.",
+        ));
+    }
+
     if !working_dir.exists() {
         return Err(ToolError::invalid_input(format!(
             "Working directory does not exist: {}",

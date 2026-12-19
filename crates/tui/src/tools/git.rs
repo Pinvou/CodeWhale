@@ -263,11 +263,17 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
         }
     }
 
-    // A scoped `git status` from inside the protected transcript directory
-    // would reveal the directory name through the collapsed untracked entry
-    // (`?? subagent-transcripts/`) - the same discovery class the walks hide.
+    // A scoped `git status` at or below the state directory - including the
+    // protected transcript archive itself - surfaces the protected subtree
+    // by name through the collapsed untracked entry (`??
+    // subagent-transcripts/`): the same discovery class the walks hide.
+    // Scoped walks above that level (workspace root, `.codewhale`) only ever
+    // print the generic runtime directory names and stay admitted. Note the
+    // predicate is a REACH check, not `protects(working_dir)`: every input
+    // inside the archive is already refused by `resolve_candidate_path`
+    // before this line, so an inside-only check could never fire.
     if let Some(transcripts) = context.protected_subagent_transcripts()
-        && transcripts.protects(&working_dir)
+        && transcripts.scoped_status_reveals_transcripts(&working_dir)
     {
         return Err(ToolError::permission_denied(
             "The raw sub-agent transcript is reserved for the host.",
@@ -378,6 +384,65 @@ mod tests {
     // under newer toolchains); the exact values stay runtime pins.
     const _: () = assert!(GIT_COMMAND_BUDGET.as_secs() <= 120);
     const _: () = assert!(MAX_OUTPUT_CHARS == 100_000);
+
+    #[tokio::test]
+    async fn git_status_scoped_into_the_state_directory_refuses() {
+        use crate::compaction::ModelHistoryProjection;
+
+        let workspace = tempdir().expect("tempdir");
+        let root = workspace.path();
+        let state = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "{}").expect("write");
+        // A repo root, so an admitted scoped status would print the collapsed
+        // untracked entry naming the archive.
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+
+        let state_root = root.to_path_buf();
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                state_root.clone(),
+                context.state_namespace.clone(),
+            ),
+        );
+
+        // At or below the state directory: the scoped walk would print the
+        // archive's name and refuses.
+        let err = resolve_git_context(&context, Some(".codewhale/state"))
+            .err()
+            .expect("scoped status at the state directory must refuse");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "scoped status at the state directory must refuse: {err:?}"
+        );
+        let err = resolve_git_context(
+            &context,
+            Some(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+        )
+        .err()
+        .expect("a file inside the archive must refuse");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "a file inside the archive must refuse: {err:?}"
+        );
+
+        // Above the state directory only the generic runtime directory names
+        // are visible; those scopes stay admitted.
+        resolve_git_context(&context, None).expect("workspace-root status stays admitted");
+        resolve_git_context(&context, Some(".codewhale"))
+            .expect("`.codewhale`-scoped status stays admitted");
+
+        // Without the projection attached the gate is inert (historical
+        // behavior): the same scope resolves.
+        let bare = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        resolve_git_context(&bare, Some(".codewhale/state"))
+            .expect("a projection-less context keeps the historical behavior");
+    }
 
     #[test]
     fn git_budgets_pin_the_audited_literals() {
