@@ -7260,6 +7260,23 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat -Path:C:",
             "cat C:",
             "cat C:foo",
+            // Multi-layer `-parameter:` stripping: the innermost suffix is
+            // judged, so `-a:-b:env:PATH` refuses while a trailing empty
+            // suffix stops the walk and the bare `-a:` shape stays admitted
+            // (the old recursion judged `""` and admitted too).
+            "cat -a:-b:env:PATH",
+            // The tokenizer-failure fallback hands tokens through with quotes
+            // intact: `# don't` leaves an unbalanced quote for shlex while
+            // PowerShell ignores the comment and binds -Path to the quoted
+            // provider path, so the parameter loop must re-trim the quoted
+            // suffix per layer (round-2: the iterated loop dropped the
+            // recursion's per-level trim and admitted this spelling).
+            "cat -Path:'env:PATH' # don't",
+            "cat TEMP:settings.json",
+            "cat HKCR:Software",
+            "cat HKCC:Software",
+            "cat HKU:Software",
+            "cat FileSystem::C:/ws/ok.txt",
         ] {
             let reason = readonly_compound_refused_by_shell_kind(kind, command);
             assert!(
@@ -7276,6 +7293,10 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "ls \u{2018}env:\u{2019}PATH",
             "ls \u{201D}env:PATH\u{201C}",
             "ls \u{201A}env:PATH\u{201B}",
+            // U+201E/U+201F are members of PowerShell's quote-delimiter set
+            // the smart-quote wall carries but the earlier rows never named.
+            "ls \u{201E}env:PATH\u{201D}",
+            "ls \u{201F}env:PATH\u{201D}",
         ] {
             let reason = readonly_compound_refused_by_shell_kind(kind, command);
             assert!(
@@ -7283,6 +7304,34 @@ fn readonly_shell_lane_powershell_provider_paths() {
                 "{kind:?} must refuse smart-quoted path {command:?}: {reason:?}"
             );
         }
+        // PowerShell tokenizes arguments on the full Unicode separator set
+        // while the gate's tokenizers split only ASCII space/tab/newline:
+        // `cat a\u{00A0}env:PATH` glues the provider path onto one judged
+        // word here but parses as three arguments under pwsh. Any occurrence
+        // refuses, fail-closed.
+        for command in [
+            "cat a\u{00A0}env:PATH | wc -c",
+            "pwd; ls a\u{3000}env:*",
+            "cat a\u{2028}env:PATH | head",
+            // VT/FF split pwsh arguments too while shlex keeps them glued.
+            "cat a\u{000B}env:PATH | wc -c",
+            "cat a\u{000C}env:PATH | wc -c",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("Unicode space separators")),
+                "{kind:?} must refuse Unicode-separator command {command:?}: {reason:?}"
+            );
+        }
+        // Depth safety of the iterated `-parameter:` walk: a bounded hostile
+        // chain must complete (no recursion) and still refuse via its
+        // innermost suffix.
+        let deep = format!("cat {}env:PATH | wc -c", "-a:".repeat(8_000));
+        let reason = readonly_compound_refused_by_shell_kind(kind, &deep);
+        assert!(
+            reason.is_some_and(|reason| reason.contains("provider-qualified")),
+            "{kind:?} must refuse a deep -parameter: chain without recursing: {reason:?}"
+        );
         for command in [
             "cat C:/ws/ok.txt",
             "pwd; cat C:/ws/ok.txt | wc -c",
@@ -7298,6 +7347,10 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat https://example.com/x | head",
             "cat ssh://example.com/x",
             "cat file:///C:/ws/ok.txt",
+            // Accented Latin-1 letters are not separator code points; the
+            // Unicode-separator wall must not refuse ordinary non-ASCII
+            // filenames.
+            "cat café.txt | wc -c",
         ] {
             assert!(
                 readonly_compound_refused_by_shell_kind(kind, command).is_none(),

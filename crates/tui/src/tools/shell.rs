@@ -5294,11 +5294,17 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     // after each leading `-parameter:` layer as a standalone path spelling.
     // Iterated rather than recursed: a hostile `-a:-a:-a:...` token is bounded
     // by the 64 KiB command cap, and a recursive descent once grew ~22k stack
-    // frames against the spawned-thread stack limit. The loop preserves the
-    // recursive semantics exactly (innermost suffix wins; an empty suffix
-    // stops).
+    // frames against the spawned-thread stack limit. The loop re-trims the
+    // candidate on every layer exactly like the recursion's re-entry did
+    // (innermost suffix wins; an empty suffix stops), so a quoted suffix such
+    // as `-Path:'env:PATH'` arriving quote-intact through the tokenizer
+    // fallback is still judged as `env:PATH`.
     let mut candidate = token;
-    while let Some(stripped) = candidate.strip_prefix('-') {
+    loop {
+        candidate = candidate.trim_matches(['(', ')', '"', '\'', '`']);
+        let Some(stripped) = candidate.strip_prefix('-') else {
+            break;
+        };
         match stripped.split_once(':') {
             Some((_, argument)) if !argument.is_empty() => candidate = argument,
             _ => break,
@@ -5345,6 +5351,23 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
             | "variable"
             | "wsman"
     )
+}
+
+/// Whether the command carries one of the Unicode code points PowerShell's
+/// tokenizer treats as argument separators (engine `CharTraits`: NBSP,
+/// next-line, ideographic space, the U+2000–U+200A en/(em)-space run, line and
+/// paragraph separators, and the narrow/medium/mathematical spaces, plus the
+/// ASCII vertical tab and form feed). The read-only gate's tokenizers split
+/// only ASCII space/tab/newline, so such a character can glue a provider-path
+/// word onto its neighbor and smuggle it past this wall.
+fn contains_powershell_unicode_separator(command: &str) -> bool {
+    command.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+        )
+    })
 }
 
 fn readonly_command_has_powershell_provider_path(command: &str) -> bool {
@@ -5468,6 +5491,19 @@ fn readonly_compound_refused_by_shell_kind(
     if kind.is_powershell() && contains_powershell_smart_quote(command) {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] PowerShell treats Unicode smart quotes as quote delimiters while the read-only gate's tokenizer reads them as ordinary characters, so a read-only probe containing one could resolve operands or provider paths the gate never judged (any occurrence refuses, fail-closed); spell quotes with ASCII `'` or `\"` or remove them.",
+        );
+    }
+    // PowerShell's tokenizer splits arguments on the full Unicode separator
+    // set (NBSP, ideographic space, line/paragraph separators, the
+    // U+2000–U+200A space run, ...), while the read-only gate's tokenizers
+    // split only ASCII space/tab/newline: `cat a\u{00A0}env:PATH` judges one
+    // glued word here but parses as `cat`, `a`, `env:PATH` under pwsh,
+    // resolving the provider path outside the workspace. Refuse any
+    // occurrence on both PowerShell kinds, fail-closed; POSIX shells and
+    // cmd.exe read the characters literally and stay clean.
+    if kind.is_powershell() && contains_powershell_unicode_separator(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell treats Unicode space separators (NBSP, ideographic space, and related code points) as argument separators while the read-only gate's tokenizer reads them as ordinary characters, so a read-only probe containing one could run with operand words the gate never judged (any occurrence refuses, fail-closed); replace the Unicode separator with ASCII spaces.",
         );
     }
     // PowerShell provider-qualified paths (`env:PATH`, `env:*`,
