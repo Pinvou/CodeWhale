@@ -370,4 +370,85 @@ mod tests {
         captured.encrypted_content = "different-test-fixture".to_owned();
         assert!(!scope.verifies_item(&captured));
     }
+
+    #[test]
+    fn persisted_replay_proofs_require_the_original_runtime_key() {
+        let home = tempfile::tempdir().unwrap();
+        let restore_scope = || {
+            let key = load_or_create_key(home.path()).unwrap();
+            ReplayScope {
+                tag: scope(
+                    &key,
+                    "https://models.example.invalid/v1",
+                    &HeaderMap::new(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+                key: hmac::Key::new(hmac::HMAC_SHA256, &key),
+            }
+        };
+        let original = restore_scope();
+        let mut ordinary = OpaqueReasoningState {
+            provider: "custom/test".to_owned(),
+            api: "openai-responses".to_owned(),
+            model: "test-model".to_owned(),
+            id: Some("rs_test".to_owned()),
+            encrypted_content: "test-fixture".to_owned(),
+            endpoint: None,
+        };
+        ordinary.endpoint = original.sign_item(&ordinary);
+        let output = [serde_json::json!({"type": "message", "phase": "commentary"})];
+        let mut mixed = ordinary.clone();
+        mixed.endpoint = original.sign_mixed_output(&mixed, &output);
+        let saved = serde_json::to_vec(&(ordinary, mixed)).unwrap();
+        let (ordinary, mixed): (OpaqueReasoningState, OpaqueReasoningState) =
+            serde_json::from_slice(&saved).unwrap();
+
+        let restored = restore_scope();
+        assert!(restored.verifies_item(&ordinary));
+        assert_eq!(restored.verified_mixed_output(&mixed).unwrap().0, output);
+
+        fs::remove_file(home.path().join(KEY_FILE)).unwrap();
+        let recreated = restore_scope();
+        assert_ne!(restored.tag(), recreated.tag());
+        assert!(!recreated.verifies_item(&ordinary));
+        assert!(recreated.verified_mixed_output(&mixed).is_none());
+        let mut new_item = ordinary;
+        new_item.endpoint = recreated.sign_item(&new_item);
+        assert!(recreated.verifies_item(&new_item));
+    }
+
+    #[test]
+    fn replay_key_rejects_invalid_lengths_without_replacing_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        load_or_create_key(home.path()).unwrap();
+        let path = home.path().join(KEY_FILE);
+        for length in [KEY_BYTES - 1, KEY_BYTES + 1] {
+            let malformed = vec![0; length];
+            fs::write(&path, &malformed).unwrap();
+            assert!(load_or_create_key(home.path()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), malformed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_key_is_private_and_rejects_group_or_other_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        load_or_create_key(home.path()).unwrap();
+        let path = home.path().join(KEY_FILE);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_create_key(home.path()).is_err());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
 }
