@@ -273,6 +273,30 @@ async fn forkguard_rate_limit_codex_oauth_rotation_preserves_quota_and_saved_dea
     let other_account = DeepSeekClient::new(&config).unwrap();
     assert_ne!(other_account.shared_quota.key, key);
     assert!(other_account.shared_quota.remaining().is_none());
+
+    // Keep the authenticated OAuth route and change one configuration input
+    // at a time. The stream-output witness is narrower than ordinary replay.
+    let mut headers_config = config.clone();
+    headers_config.http_headers = Some(HashMap::from([(
+        "x-fixture-header".to_owned(),
+        "fixture".to_owned(),
+    )]));
+    let custom_headers = DeepSeekClient::new(&headers_config).unwrap();
+    assert!(custom_headers.reasoning_scope.is_some());
+    assert!(!custom_headers.allows_codex_stream_output(&official, true, true));
+
+    let mut policy_config = config.clone();
+    policy_config.model_http_policy = Some(Arc::new(ScopeGateNoPolicy));
+    let host_policy = DeepSeekClient::new(&policy_config).unwrap();
+    assert!(!host_policy.allows_codex_stream_output(&official, true, true));
+
+    let cert = rcgen::generate_simple_self_signed(vec!["other.invalid".into()]).unwrap();
+    let cert_path = directory.path().join("fixture-ca.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    let _roots = crate::test_support::EnvVarGuard::set("SSL_CERT_FILE", &cert_path);
+    let custom_ca = DeepSeekClient::new(&config).unwrap();
+    assert!(custom_ca.reasoning_scope.is_some());
+    assert!(!custom_ca.allows_codex_stream_output(&official, true, true));
 }
 
 // A migrated account receipt is the authoritative deadline copy; the legacy
