@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::header::HeaderMap;
 use ring::{hmac, rand::SecureRandom};
+use subtle::ConstantTimeEq;
 
 use crate::models::{ContentBlock, Message, MessageRequest, OpaqueReasoningState};
 
@@ -76,29 +77,58 @@ pub(super) struct ReplayScope {
     key: hmac::Key,
 }
 
+/// Feed the existing JSON proof identity directly into HMAC instead of
+/// allocating a second potentially large copy of encrypted reasoning.
+struct MacWriter<'a>(&'a mut hmac::Context);
+
+impl Write for MacWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ReplayScope {
     pub(super) fn tag(&self) -> &str {
         &self.tag
     }
 
-    fn item_identity(&self, state: &OpaqueReasoningState) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&(
-            "responses-replay-item-v2",
-            &self.tag,
-            &state.provider,
-            &state.api,
-            &state.model,
-            &state.id,
-            &state.encrypted_content,
-        ))?)
+    fn authenticate_item(
+        &self,
+        state: &OpaqueReasoningState,
+        mixed_output: Option<&[u8]>,
+    ) -> Option<hmac::Tag> {
+        let mut context = hmac::Context::with_key(&self.key);
+        if mixed_output.is_some() {
+            context.update(b"responses-mixed-output-v1\0");
+        }
+        serde_json::to_writer(
+            MacWriter(&mut context),
+            &(
+                "responses-replay-item-v2",
+                &self.tag,
+                &state.provider,
+                &state.api,
+                &state.model,
+                &state.id,
+                &state.encrypted_content,
+            ),
+        )
+        .ok()?;
+        if let Some(output) = mixed_output {
+            context.update(&[0]);
+            context.update(output);
+        }
+        Some(context.sign())
     }
 
     pub(super) fn sign_item(&self, state: &OpaqueReasoningState) -> Option<String> {
-        let bytes = self.item_identity(state).ok()?;
-        Some(format!(
-            "v2:{}",
-            URL_SAFE_NO_PAD.encode(hmac::sign(&self.key, &bytes).as_ref())
-        ))
+        let tag = self.authenticate_item(state, None)?;
+        Some(format!("v2:{}", URL_SAFE_NO_PAD.encode(tag.as_ref())))
     }
 
     pub(super) fn verifies_item(&self, state: &OpaqueReasoningState) -> bool {
@@ -112,20 +142,13 @@ impl ReplayScope {
         if encoded.len() != 43 {
             return false;
         }
-        let (Ok(tag), Ok(bytes)) = (URL_SAFE_NO_PAD.decode(encoded), self.item_identity(state))
-        else {
+        let (Ok(tag), Some(expected)) = (
+            URL_SAFE_NO_PAD.decode(encoded),
+            self.authenticate_item(state, None),
+        ) else {
             return false;
         };
-        hmac::verify(&self.key, &bytes, &tag).is_ok()
-    }
-
-    fn mixed_identity(&self, state: &OpaqueReasoningState, output: &[u8]) -> Option<Vec<u8>> {
-        let item = self.item_identity(state).ok()?;
-        let mut message = b"responses-mixed-output-v1\0".to_vec();
-        message.extend_from_slice(&item);
-        message.push(0);
-        message.extend_from_slice(output);
-        Some(message)
+        bool::from(expected.as_ref().ct_eq(tag.as_slice()))
     }
 
     pub(super) fn sign_mixed_output(
@@ -140,8 +163,7 @@ impl ReplayScope {
         }
         let mut encoded = Vec::with_capacity(counter.count());
         serde_json::to_writer(&mut encoded, output).ok()?;
-        let bytes = self.mixed_identity(state, &encoded)?;
-        let tag = hmac::sign(&self.key, &bytes);
+        let tag = self.authenticate_item(state, Some(&encoded))?;
         Some(format!(
             "{MIXED_PROOF_PREFIX}{}:{}",
             URL_SAFE_NO_PAD.encode(tag.as_ref()),
@@ -156,7 +178,10 @@ impl ReplayScope {
         let (tag, output) = mixed_proof_parts(state.endpoint.as_deref()?)?;
         let output = URL_SAFE_NO_PAD.decode(output).ok()?;
         let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
-        hmac::verify(&self.key, &self.mixed_identity(state, &output)?, &tag).ok()?;
+        let expected = self.authenticate_item(state, Some(&output))?;
+        if !bool::from(expected.as_ref().ct_eq(tag.as_slice())) {
+            return None;
+        }
         Some((serde_json::from_slice(&output).ok()?, output.len()))
     }
 
@@ -369,6 +394,60 @@ mod tests {
         assert!(!scope.verifies_item(&different_item));
         captured.encrypted_content = "different-test-fixture".to_owned();
         assert!(!scope.verifies_item(&captured));
+    }
+
+    #[test]
+    fn streamed_proofs_are_byte_compatible_with_persisted_legacy_proofs() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &[2; KEY_BYTES]);
+        let scope = ReplayScope {
+            tag: "fixture-route".to_owned(),
+            key: key.clone(),
+        };
+        let mut state = OpaqueReasoningState {
+            provider: "fixture/provider".to_owned(),
+            api: "openai-responses".to_owned(),
+            model: "fixture-model".to_owned(),
+            id: Some("fixture-id".to_owned()),
+            encrypted_content: "opaque \" \\ \n 漢字".repeat(16_384),
+            endpoint: None,
+        };
+        let legacy_item = serde_json::to_vec(&(
+            "responses-replay-item-v2",
+            &scope.tag,
+            &state.provider,
+            &state.api,
+            &state.model,
+            &state.id,
+            &state.encrypted_content,
+        ))
+        .unwrap();
+        let proof = format!(
+            "v2:{}",
+            URL_SAFE_NO_PAD.encode(hmac::sign(&key, &legacy_item).as_ref())
+        );
+        assert_eq!(scope.sign_item(&state).as_deref(), Some(proof.as_str()));
+        state.endpoint = Some(proof);
+        assert!(scope.verifies_item(&state));
+
+        let output = [serde_json::json!({"type":"message","content":"fixture\ntext"})];
+        let encoded = serde_json::to_vec(&output).unwrap();
+        let mut legacy_mixed = b"responses-mixed-output-v1\0".to_vec();
+        legacy_mixed.extend_from_slice(&legacy_item);
+        legacy_mixed.push(0);
+        legacy_mixed.extend_from_slice(&encoded);
+        let proof = format!(
+            "{MIXED_PROOF_PREFIX}{}:{}",
+            URL_SAFE_NO_PAD.encode(hmac::sign(&key, &legacy_mixed).as_ref()),
+            URL_SAFE_NO_PAD.encode(encoded)
+        );
+        assert_eq!(
+            scope.sign_mixed_output(&state, &output).as_deref(),
+            Some(proof.as_str())
+        );
+        state.endpoint = Some(proof);
+        assert_eq!(scope.verified_mixed_output(&state).unwrap().0, output);
+        state.encrypted_content.push('x');
+        assert!(scope.verified_mixed_output(&state).is_none());
     }
 
     #[test]

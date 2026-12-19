@@ -1185,6 +1185,7 @@ dependencies = [
  "shellexpand",
  "shlex 2.0.1",
  "similar",
+ "subtle",
  "syntect",
  "tar",
  "tempfile",
