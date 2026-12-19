@@ -659,9 +659,7 @@ pub fn is_exact_minimax_chat_route(kind: ProviderKind, base_url: &str) -> bool {
 /// cannot inherit first-party effective-state claims from its provider label.
 #[must_use]
 pub fn is_exact_minimax_anthropic_route(kind: ProviderKind, base_url: &str) -> bool {
-    kind == ProviderKind::MinimaxAnthropic
-        && (is_exact_https_route(base_url, "api.minimax.io", "anthropic")
-            || is_exact_https_route(base_url, "api.minimaxi.com", "anthropic"))
+    kind == ProviderKind::MinimaxAnthropic && is_minimax_anthropic_base_url(base_url)
 }
 
 /// Return credential help for one concrete provider route.
@@ -1953,6 +1951,20 @@ pub fn is_modelstudio_anthropic_base_url(base_url: &str) -> bool {
     let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
     normalized == MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL
         || normalized == MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
+}
+
+/// Whether a base URL is one of MiniMax's first-party Anthropic-compatible
+/// Messages endpoints — the kind-free analog of
+/// [`is_modelstudio_anthropic_base_url`]. Route predicates that accept both
+/// the legacy `minimax-anthropic` identity and the wire-selected
+/// `minimax` + `wire = "anthropic"` route combine this with their own kind
+/// gate; the two-host pair is defined exactly here so a new regional host
+/// edits one list (round-2: three consumer sites hand-rolled the pair and
+/// could silently miss a host the shared helper learned).
+#[must_use]
+pub fn is_minimax_anthropic_base_url(base_url: &str) -> bool {
+    is_exact_https_route(base_url, "api.minimax.io", "anthropic")
+        || is_exact_https_route(base_url, "api.minimaxi.com", "anthropic")
 }
 
 /// Whether a per-config `wire` dialect string names the OpenAI Responses

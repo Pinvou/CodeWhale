@@ -185,15 +185,7 @@ pub(crate) fn constrained_effective_reasoning_for_route(
         // wire = "anthropic") carries the vendor anthropic URL as its endpoint
         // identity and speaks the same M3 Messages dialect as the legacy
         // MinimaxAnthropic kind; gate it by that URL instead of the identity.
-        if codewhale_config::provider::is_exact_https_route(
-            endpoint_identity,
-            "api.minimax.io",
-            "anthropic",
-        ) || codewhale_config::provider::is_exact_https_route(
-            endpoint_identity,
-            "api.minimaxi.com",
-            "anthropic",
-        ) {
+        if codewhale_config::provider::is_minimax_anthropic_base_url(endpoint_identity) {
             if crate::config::is_exact_minimax_anthropic_m3_route(
                 provider,
                 endpoint_identity,
@@ -983,6 +975,80 @@ mod kimi_k31_work_graph_effort_tests {
     use super::ReasoningEffortTier;
 
     /// The work-graph tier mirror must track `normalize_for_route`: K3.1
+    /// The wire-selected minimax route (provider "minimax" +
+    /// wire = "anthropic", endpoint identity = the vendor anthropic URL)
+    /// routes through the same M3 gate as the legacy MinimaxAnthropic kind:
+    /// concrete effort tiers fold to the enabled-granularity tier instead of
+    /// the base-era `Unavailable`, and Off/Auto pass through. This pin fails
+    /// against the base-era gate, which returned `Unavailable` for the whole
+    /// route — the round-2 restore-tolerance contract depends on the exact
+    /// upgraded value.
+    #[test]
+    fn wire_selected_minimax_m3_routes_use_the_enabled_granularity_tier() {
+        use ReasoningEffortTier::{Auto, High, Low, Off, ThinkingEnabledGranularityUnavailable};
+        for url in [
+            "https://api.minimax.io/anthropic",
+            "https://api.minimaxi.com/anthropic",
+        ] {
+            assert_eq!(
+                constrained_effective_reasoning_for_route(
+                    High,
+                    ApiProvider::Minimax,
+                    url,
+                    "MiniMax-M3"
+                ),
+                Some(ThinkingEnabledGranularityUnavailable)
+            );
+            assert_eq!(
+                constrained_effective_reasoning_for_route(
+                    Low,
+                    ApiProvider::Minimax,
+                    url,
+                    "MiniMax-M3"
+                ),
+                Some(ThinkingEnabledGranularityUnavailable)
+            );
+            assert_eq!(
+                constrained_effective_reasoning_for_route(
+                    Off,
+                    ApiProvider::Minimax,
+                    url,
+                    "MiniMax-M3"
+                ),
+                Some(Off)
+            );
+            assert_eq!(
+                constrained_effective_reasoning_for_route(
+                    Auto,
+                    ApiProvider::Minimax,
+                    url,
+                    "MiniMax-M3"
+                ),
+                Some(Auto)
+            );
+        }
+        // Non-M3 models and non-first-party URLs keep the fail-closed
+        // `Unavailable` exactly like the legacy identity.
+        assert_eq!(
+            constrained_effective_reasoning_for_route(
+                High,
+                ApiProvider::Minimax,
+                "https://api.minimax.io/anthropic",
+                "MiniMax-M2",
+            ),
+            Some(ReasoningEffortTier::Unavailable)
+        );
+        assert_eq!(
+            constrained_effective_reasoning_for_route(
+                High,
+                ApiProvider::Minimax,
+                "https://gateway.example/anthropic",
+                "MiniMax-M3",
+            ),
+            Some(ReasoningEffortTier::Unavailable)
+        );
+    }
+
     /// keeps Low on the membership route and folds Medium onto High on the
     /// direct platform, exactly like its K3 siblings.
     #[test]

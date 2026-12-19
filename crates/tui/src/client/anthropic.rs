@@ -2509,6 +2509,60 @@ mod tests {
         );
     }
 
+    fn minimax_wire_anthropic_test_client() -> DeepSeekClient {
+        // The wire-selected identity: provider table `minimax` with
+        // `wire = "anthropic"` — the same client shape the route resolver
+        // mints for a fixed dual-wire family honoring the override.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = crate::config::Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                minimax: crate::config::ProviderConfig {
+                    api_key: Some("test-key".to_string()),
+                    base_url: Some(crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string()),
+                    wire: Some("anthropic".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        DeepSeekClient::new(&config).expect("wire-selected MiniMax client constructs")
+    }
+
+    #[test]
+    fn wire_selected_minimax_m3_sends_the_adaptive_thinking_shape() {
+        // Round-2 pin for the caller half of the M3 dialect fix: the config
+        // predicate alone was pinned, but reverting the client-side
+        // `is_minimax_provider` disjunct turned no test red. The wire-selected
+        // client must send the exact legacy-identity shapes: adaptive with no
+        // output_config on effort levels, disabled on off, nothing at all for
+        // non-M3 models (that omission is the disjunct's only behavioral
+        // delta).
+        let client = minimax_wire_anthropic_test_client();
+        for effort in ["high", "max"] {
+            let body = client
+                .build_anthropic_body(&request_with("MiniMax-M3", Some(effort), None, None), true);
+            assert_eq!(
+                body.pointer("/thinking/type").and_then(Value::as_str),
+                Some("adaptive"),
+                "{effort}: {body}"
+            );
+            assert!(body.get("output_config").is_none(), "{effort}: {body}");
+        }
+        let body =
+            client.build_anthropic_body(&request_with("MiniMax-M3", Some("off"), None, None), true);
+        assert_eq!(
+            body.pointer("/thinking/type").and_then(Value::as_str),
+            Some("disabled")
+        );
+
+        let body = client
+            .build_anthropic_body(&request_with("MiniMax-M2", Some("high"), None, None), true);
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
+
     #[test]
     fn minimax_messages_reasoning_controls_require_exact_first_party_m3_route() {
         for (base_url, model) in [

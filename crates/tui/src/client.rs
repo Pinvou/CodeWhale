@@ -3098,6 +3098,28 @@ pub(crate) fn provider_api_key_verification_is_observed(api_provider: ApiProvide
     !api_provider_skips_models_probe(api_provider)
 }
 
+/// Route-aware skip predicate for the guided `/models` key probe: a
+/// wire-selected dual-wire route (`wire = "anthropic"` on a fixed dual-wire
+/// family) speaks Messages only, and that probe is an OpenAI-shaped /models
+/// request with chat auth headers that would misrepresent it. Derived from
+/// the scoped config's wire override — the same derivation the route
+/// resolver applies — so an explicit `base_url` on a wire-selected table
+/// skips the probe too, and a chat-bound table pointed at a vendor URL still
+/// probes (and fails honestly) instead of being silently skipped.
+#[must_use]
+pub(crate) fn wire_selected_dual_wire_route_skips_models_probe(
+    config: &crate::config::Config,
+    provider: ApiProvider,
+) -> bool {
+    matches!(
+        provider,
+        ApiProvider::Minimax
+            | ApiProvider::ModelstudioTokenPlan
+            | ApiProvider::ModelstudioCodingPlan
+    ) && crate::route_runtime::route_wire_override_for(config, provider)
+        == Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+}
+
 /// Verify a provider API key by hitting the `/models` endpoint
 /// (#3875). Builds a minimal HTTP client with the canonical auth
 /// headers for `provider`, issues a single GET, and returns
@@ -3115,30 +3137,14 @@ pub async fn verify_provider_api_key(
         // way; accept the key optimistically (same as health_check).
         return Ok(());
     }
-    // A wire-selected dual-wire route (`[providers.minimax|modelstudio-*]
-    // wire = "anthropic"`, detected by the vendor anthropic URL) speaks
-    // Messages only. Probing it with this function's OpenAI-shaped /models
-    // request and chat auth headers would misrepresent the route, so accept
-    // the key optimistically like the skip-list providers - real
-    // verification happens on dispatch through the wire-bound client.
-    let wire_selected_messages_route = matches!(
-        provider,
-        ApiProvider::Minimax
-            | ApiProvider::ModelstudioTokenPlan
-            | ApiProvider::ModelstudioCodingPlan
-    ) && (codewhale_config::provider::is_exact_https_route(
-        base_url,
-        "api.minimax.io",
-        "anthropic",
-    ) || codewhale_config::provider::is_exact_https_route(
-        base_url,
-        "api.minimaxi.com",
-        "anthropic",
-    )
-        || codewhale_config::provider::is_modelstudio_anthropic_base_url(base_url));
-    if wire_selected_messages_route {
-        return Ok(());
-    }
+    // A wire-selected dual-wire route (`wire = "anthropic"`) speaks
+    // Messages only and must NOT reach this OpenAI-shaped /models probe —
+    // its chat auth headers and endpoint shape would misrepresent the
+    // route. Guided setup consults
+    // [`wire_selected_dual_wire_route_skips_models_probe`] (route-aware,
+    // derived from the scoped config) and skips the probe honestly instead:
+    // this fn deliberately stays a pure probe so a caller that probes
+    // anyway fails loudly rather than being silently skipped.
     let headers = build_default_headers(
         api_key,
         &Default::default(),

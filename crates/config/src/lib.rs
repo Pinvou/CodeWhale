@@ -167,9 +167,9 @@ pub struct ProviderConfigToml {
     /// `openai` (the Chat Completions default); dual-protocol built-in
     /// vendors (DeepSeek, MiniMax, Model Studio) accept `openai` (default)
     /// or `anthropic` (Messages). An unrecognized value falls back to the
-    /// default policy — custom tables log a warning as they degrade, while
-    /// a built-in vendor's dialect space is silently `openai`/`anthropic`.
-    /// Not a separate catalog provider — a power-user toggle.
+    /// default policy and is logged as a warning against the owning table —
+    /// for custom tables and built-in vendors alike. Not a separate catalog
+    /// provider — a power-user toggle.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -4633,11 +4633,10 @@ fn moonshot_base_url_uses_kimi_code(base_url: &str) -> bool {
         || normalized.starts_with("https://api.kimi.ai/coding/")
 }
 
-/// Dual-wire vendors: dialect is config (`wire`), not a separate ProviderKind.
-/// The `anthropic` alias tail is the canonical parse in
-/// [`provider::wire_dialect_prefers_anthropic`] — the built-in dialect space
-/// only ever branches openai/anthropic, so it shares that alias list rather
-/// than keeping a second one that can drift.
+/// Pure Model Studio kind-family classifier (legacy `*Anthropic` aliases
+/// included). This fn takes no `wire` and classifies nothing about dialects;
+/// the dual-wire contract is documented on
+/// [`wire_prefers_anthropic`], the helper that implements it.
 fn is_modelstudio_family(kind: ProviderKind) -> bool {
     matches!(
         kind,
@@ -4690,6 +4689,11 @@ fn resolve_deepseek_base_url(
     }
 }
 
+/// Dual-wire vendors: dialect is config (`wire`), not a separate ProviderKind.
+/// The `anthropic` alias tail is the canonical parse in
+/// [`provider::wire_dialect_prefers_anthropic`] — the built-in dialect space
+/// only ever branches openai/anthropic, so it shares that alias list rather
+/// than keeping a second one that can drift.
 fn wire_prefers_anthropic(kind: ProviderKind, wire: Option<&str>) -> bool {
     if matches!(
         kind,
@@ -4952,10 +4956,8 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
         ),
         ProviderKind::Concentrate => normalized == DEFAULT_CONCENTRATE_BASE_URL,
         ProviderKind::Minimax => {
-            matches!(
-                normalized.as_str(),
-                DEFAULT_MINIMAX_BASE_URL | DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
-            )
+            normalized == DEFAULT_MINIMAX_BASE_URL
+                || provider::is_minimax_anthropic_base_url(&normalized)
         }
         ProviderKind::ModelstudioTokenPlan => matches!(
             normalized.as_str(),
