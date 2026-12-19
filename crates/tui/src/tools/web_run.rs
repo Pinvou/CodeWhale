@@ -28,6 +28,7 @@ use unicode_width::UnicodeWidthStr;
 
 use parking_lot::{RwLock, RwLockWriteGuard};
 
+use super::web::body::{MAX_SEARCH_RESPONSE_BYTES, read_bounded_response_text};
 use super::web::contract::{
     DEFAULT_SEARCH_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS, MAX_SEARCH_RESULTS, MAX_SEARCH_TIMEOUT_MS,
     Recency, SearchQuery, SearchReceipt, SearchResult as NormalizedSearchResult,
@@ -993,9 +994,9 @@ async fn run_image_search(
         })?;
 
     let seed_status = seed_resp.status();
-    let seed_body = seed_resp.text().await.map_err(|e| {
-        ToolError::execution_failed(format!("Failed to read image seed response: {e}"))
-    })?;
+    let seed_body =
+        read_bounded_response_text(seed_resp, MAX_SEARCH_RESPONSE_BYTES, "image seed response")
+            .await?;
 
     if !seed_status.is_success() {
         return Err(ToolError::execution_failed(format!(
@@ -1022,10 +1023,8 @@ async fn run_image_search(
         })?;
 
     let api_status = api_resp.status();
-    let api_body = api_resp
-        .text()
-        .await
-        .map_err(|e| ToolError::execution_failed(format!("Failed to read image response: {e}")))?;
+    let api_body =
+        read_bounded_response_text(api_resp, MAX_SEARCH_RESPONSE_BYTES, "image response").await?;
 
     if !api_status.is_success() {
         return Err(ToolError::execution_failed(format!(
