@@ -28,7 +28,10 @@
 //! Containment also does not trim surrounding whitespace, and Windows-shaped
 //! spellings are parsed under Windows rules on every host (so a Unix relative
 //! filename shaped like `C:foo` or starting `\\` is treated as a Windows path
-//! spelling; `read_guard` absolutizes before parsing).
+//! spelling; `read_guard` absolutizes before parsing). Neither channel adds
+//! dependencies on purpose: the compat-fold subset and the two small lexers
+//! are pinned by tests, and a security matcher should not grow
+//! parsing-framework surface (and supply chain) for what it saves.
 //!
 //! ## The containment gap this module fills
 //!
@@ -494,7 +497,10 @@ impl ParsedPath {
     /// contain every folded firmlink-root candidate. Subtract-only callers
     /// (deny-list exemptions) use this strict relation: an exemption for an
     /// alias-prefix ancestor must not subtract unrelated defaults such as
-    /// `~/.ssh` or `/etc/sudoers`.
+    /// `~/.ssh` or `/etc/sudoers`. "Strict" means no alias fallback — the
+    /// relation is still equality-inclusive (plain prefix matching), not a
+    /// proper-prefix relation, so an exemption equal to a default root
+    /// disarms exactly that root.
     #[must_use]
     pub fn contains_strict(&self, candidate: &ParsedPath) -> bool {
         debug_assert_eq!(
@@ -608,7 +614,8 @@ fn component_ends_with(component: &OsStr, expected: &str, case_insensitive: bool
 /// be matched after the `/System/Volumes/Data` prefix.
 ///
 /// Verified entry-by-entry against the shipping macOS 26.4 table (`/pkg` is
-/// 26.4's addition, the first table change since Catalina). Re-verify on each
+/// 26.4's addition; the `AssetsV2`/`PreinstalledAssetsV2` entries came in
+/// earlier releases). Re-verify on each
 /// new macOS release: a root missing from this snapshot fails open for
 /// `/System/Volumes/Data/<root>/...` spellings of that root, and a Linux CI
 /// run cannot catch the drift on its own (the iteration test derives both
@@ -643,7 +650,10 @@ const FIRMLINK_ROOTS: &[&[&str]] = &[
     &["usr", "share", "snmp"],
 ];
 
-fn component_matches_text(component: &OsStr, wanted: &str, case_insensitive: bool) -> bool {
+/// ASCII-only fold for the firmlink-root comparison: the roots are pure
+/// ASCII, so `eq_ignore_ascii_case` matches the platform fold there without
+/// the Unicode compat folds [`component_matches`] applies to inventory names.
+fn component_matches_ascii(component: &OsStr, wanted: &str, case_insensitive: bool) -> bool {
     component.to_str().is_some_and(|text| {
         if case_insensitive {
             text.eq_ignore_ascii_case(wanted)
@@ -660,7 +670,7 @@ fn is_firmlink_root_prefix(components: &[OsString], case_insensitive: bool) -> b
                 .iter()
                 .zip(root.iter())
                 .all(|(component, wanted)| {
-                    component_matches_text(component, wanted, case_insensitive)
+                    component_matches_ascii(component, wanted, case_insensitive)
                 })
     })
 }
@@ -676,7 +686,7 @@ fn is_firmlink_root_ancestor_prefix(components: &[OsString], case_insensitive: b
                     .iter()
                     .zip(root.iter())
                     .all(|(component, wanted)| {
-                        component_matches_text(component, wanted, case_insensitive)
+                        component_matches_ascii(component, wanted, case_insensitive)
                     })
         })
 }
@@ -693,14 +703,14 @@ fn firmlink_root_descends_from_prefix(
     FIRMLINK_ROOTS.iter().any(|root| {
         root.len() > prefix.len()
             && prefix.iter().zip(root.iter()).all(|(component, wanted)| {
-                component_matches_text(component, wanted, case_insensitive)
+                component_matches_ascii(component, wanted, case_insensitive)
             })
             && candidate.len() >= root.len()
             && candidate
                 .iter()
                 .zip(root.iter())
                 .all(|(component, wanted)| {
-                    component_matches_text(component, wanted, case_insensitive)
+                    component_matches_ascii(component, wanted, case_insensitive)
                 })
     })
 }
@@ -871,7 +881,7 @@ fn parse_native_path(
     if macos_firmlink_alias && root.as_deref() == Some("/") {
         let component_is = |index: usize, wanted: &str| {
             components.get(index).is_some_and(|component| {
-                component_matches_text(component, wanted, case_insensitive)
+                component_matches_ascii(component, wanted, case_insensitive)
             })
         };
         if component_is(0, "System") {
@@ -926,8 +936,16 @@ fn parse_non_unicode_windows_path(
         let has_drive_shape = trimmed.len() >= 2
             && matches!(trimmed[0], 0x41..=0x5A | 0x61..=0x7A)
             && trimmed[1] == u16::from(b':');
-        let has_backslash_shape = trimmed.first() == Some(&backslash);
-        if trimmed_offset > 0 && (has_drive_shape || has_backslash_shape) {
+        // A single leading separator covers UNC (`\\...`), current-drive-rooted
+        // (`\...`), and their forward-slash twins (`//...`, `/...`): the
+        // non-verbatim wide parse treats `/` as a separator exactly like the
+        // UTF-8 parser, so a padded forward-slash shape is the same ambiguity
+        // and must not dodge the class its unpadded twin belongs to.
+        let has_rooted_or_unc_shape = matches!(
+            trimmed.first(),
+            Some(&unit) if unit == backslash || unit == u16::from(b'/')
+        );
+        if trimmed_offset > 0 && (has_drive_shape || has_rooted_or_unc_shape) {
             return None;
         }
         let verbatim = wide.len() >= 4
@@ -1024,8 +1042,8 @@ fn bytes_have_windows_shape(bytes: &[u8]) -> bool {
         || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
 }
 
-/// True when `raw` begins with ASCII whitespace that pads a Windows-shaped
-/// drive, UNC, or current-drive-rooted spelling.
+/// True when `raw` begins with space or tab padding in front of a
+/// Windows-shaped drive, UNC, or current-drive-rooted spelling.
 ///
 /// Some sources report Win32 path normalization skips leading blanks before
 /// its path classification, so `" C:\keys\id_rsa"` may open `C:\keys\id_rsa`
@@ -1035,12 +1053,18 @@ fn bytes_have_windows_shape(bytes: &[u8]) -> bool {
 /// (Wine and ReactOS classify the raw spelling, blanks included), so the
 /// rejection is deliberate fail-closed hardening rather than a confirmed
 /// bypass: a leading-blank spelling whose trimmed form has drive, UNC, or
-/// rooted (`\x`) shape is ambiguous, not representable. An ordinary native
-/// relative name (`" notes.md"`, no Windows shape after the blanks) is
-/// unaffected.
+/// rooted shape is ambiguous, not representable. The rooted shape covers both
+/// separators the parser treats as roots (`\x` and `/x`, so also the padded
+/// forward-slash forms ` /etc/shadow` and ` //server/share`) — a padded
+/// spelling must not slip past the class its unpadded twin belongs to
+/// (review round 6). Other whitespace kinds (`\n`, `\v`, NBSP, …) are NOT
+/// trimmed here: no source reports them skipped, and both comparison
+/// channels treat them as ordinary name bytes. An ordinary native relative
+/// name (`" notes.md"`, no Windows shape after the blanks) is unaffected.
 fn leading_whitespace_windows_shape(raw: &str) -> bool {
     let trimmed = raw.trim_start_matches([' ', '\t']);
-    trimmed.len() != raw.len() && (has_windows_drive_prefix(trimmed) || trimmed.starts_with('\\'))
+    trimmed.len() != raw.len()
+        && (has_windows_drive_prefix(trimmed) || trimmed.starts_with(['\\', '/']))
 }
 
 /// Byte-level twin of [`leading_whitespace_windows_shape`] for OsStr values
@@ -1054,7 +1078,8 @@ fn os_str_leading_whitespace_windows_shape(value: &OsStr) -> bool {
     else {
         return false;
     };
-    offset > 0 && (bytes_have_windows_shape(&bytes[offset..]) || bytes[offset] == b'\\')
+    offset > 0
+        && (bytes_have_windows_shape(&bytes[offset..]) || matches!(bytes[offset], b'\\' | b'/'))
 }
 
 fn parse_real_path(path: &Path, case_insensitive: bool) -> Option<RealPathForMatching> {
@@ -1174,9 +1199,9 @@ fn has_sensitive_component_with_case(path: &Path, case_insensitive: bool) -> Res
 /// [`SENSITIVE_PATH_TAILS`]) are emitted at their `~/...` exact-token
 /// spellings (e.g. `cat ~/.ssh/id_ed25519_sk`, `cat ~/.m2/settings.xml`),
 /// except the configuration-not-credential carve-out
-/// ([`RULESET_KEEP_READABLE_COMPONENTS`]: `~/.gitconfig` and
-/// `~/.config/git/config` stay readable here, matching the read deny-list);
-/// the
+/// ([`RULESET_KEEP_READABLE_COMPONENTS`]: `~/.gitconfig`, and
+/// [`RULESET_KEEP_READABLE_TAILS`]: `~/.config/git/config`, stay readable
+/// here, matching the read deny-list); the
 /// arbitrary-directory faces ([`SENSITIVE_COMPONENT_PREFIXES`],
 /// [`SENSITIVE_COMPONENT_SUFFIXES`]) cannot be expressed on the token channel,
 /// so callers with real paths use [`has_sensitive_component`] (component/tail
@@ -1466,7 +1491,10 @@ mod tests {
         // spelling must not compare as an innocuous relative name while the
         // OS may open the padded-into Windows path. The trimmed shape is
         // ambiguous, not representable — drive, UNC, and current-drive-rooted
-        // shapes alike (review round 4; rooted shape added in round 5).
+        // shapes alike (review round 4; rooted shape added in round 5;
+        // forward-slash rooted/UNC shapes added in round 6 — the parser
+        // treats a leading `/` as a root separator outside verbatim
+        // spellings, so the padded twins must fail closed too).
         for padded in [
             r" C:\keys\id_rsa",
             "\tC:\\keys\\id_rsa",
@@ -1475,6 +1503,8 @@ mod tests {
             r" \\?\C:\Users\u",
             r" \keys\id_rsa",
             " \\.ssh/id_rsa",
+            r" /etc/shadow",
+            r" //server/share/x",
         ] {
             assert!(
                 parse_containment_path(Path::new(padded)).is_err(),
@@ -1527,6 +1557,8 @@ mod tests {
             wide("\tC:\\keys\\id_rsa"),
             wide(r" C:keys"),
             wide(r" \\server\share\x"),
+            wide(r" /etc/shadow"),
+            wide(r" //server/share/x"),
             wide(r" \\?\C:\Users\u"),
             wide(r" \keys\id_rsa"),
         ] {
@@ -1568,6 +1600,13 @@ mod tests {
                 Some("c:"),
                 &["users", "u", ".ssh", "id_rsa"][..],
             ),
+            // Separator noise and a bare relative name round out the shared
+            // grammar (round 6): empty and `.` components collapse, and a
+            // trailing slash does not change the structure.
+            ("/etc//shadow", Some("/"), &["etc", "shadow"][..]),
+            ("/etc/./shadow", Some("/"), &["etc", "shadow"][..]),
+            ("/etc/shadow/", Some("/"), &["etc", "shadow"][..]),
+            ("foo", None, &["foo"][..]),
         ] {
             for case_insensitive in [false, true] {
                 let rule = crate::parse_path_for_matching_with_case(spelling, case_insensitive)
@@ -2331,6 +2370,7 @@ mod tests {
             b"\\\\server\\share\xff".to_vec(),
             b"\\\\?\\C:\\Users\\\xff".to_vec(),
             b" C:\\Users\\\xff".to_vec(),
+            b" /keys/\xff".to_vec(),
         ] {
             let path = PathBuf::from(OsString::from_vec(raw));
             assert!(
