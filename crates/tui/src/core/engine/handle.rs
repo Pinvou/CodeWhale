@@ -203,8 +203,22 @@ impl EngineHandle {
         if let Some(authority) = authority {
             self.publish_runtime_authority(authority);
         }
-        permit.send(op);
+        permit.send(self.observe_session_sync(op));
         Ok(())
+    }
+
+    fn observe_session_sync(&self, operation: Op) -> Op {
+        if !matches!(&operation, Op::SyncSession { .. }) {
+            return operation;
+        }
+        let revision = self
+            .live_runtime_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .full_mode_revision;
+        Op::SessionSyncModeObservation(Box::new(crate::core::ops::SessionSyncModeObservation::new(
+            operation, revision,
+        )))
     }
 
     /// Submit one already admitted user message with its supplied mode and
@@ -225,8 +239,22 @@ impl EngineHandle {
     /// safely be dropped and re-requested on the next drain cycle.
     pub fn try_send(&self, op: Op) -> Result<()> {
         let Some(authority) = Self::change_mode_authority(&op) else {
-            self.tx_op.try_send(op)?;
-            return Ok(());
+            if !matches!(&op, Op::SyncSession { .. }) {
+                self.tx_op.try_send(op)?;
+                return Ok(());
+            }
+            return match self.tx_op.try_reserve() {
+                Ok(permit) => {
+                    permit.send(self.observe_session_sync(op));
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full(op).into())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(mpsc::error::TrySendError::Closed(op).into())
+                }
+            };
         };
         // Reserve a wake before publishing. The receiver must never consume
         // the wake before the corresponding live authority is visible.
@@ -243,7 +271,9 @@ impl EngineHandle {
                 self.tx_op.try_send(op)?;
                 Ok(())
             }
-            Err(error) => Err(error.into()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed(op).into())
+            }
         }
     }
 
@@ -267,9 +297,9 @@ impl EngineHandle {
             state.authority.ask_on_guardrail = Some(armed);
             state.authority.clone()
         };
-        // Use the existing mode operation as a wake; the engine consumes only
-        // the authoritative pending snapshot, never this queued payload.
-        let wake = Op::ChangeMode {
+        // Distinguish an independent arming wake from an explicit mode edit.
+        // The receipt retains the existing protocol projection.
+        let receipt = Op::ChangeMode {
             mode: authority.mode,
             allow_shell: authority.allow_shell,
             trust_mode: authority.trust_mode,
@@ -278,6 +308,9 @@ impl EngineHandle {
             configured_sandbox_mode: authority.configured_sandbox_mode,
             ask_on_guardrail: authority.ask_on_guardrail,
         };
+        let wake = Op::GuardrailArmingWake(Box::new(crate::core::ops::GuardrailArmingWake::new(
+            receipt,
+        )));
         if let Some(permit) = permit {
             permit.send(wake);
             return Ok(());
@@ -334,6 +367,7 @@ impl EngineHandle {
             authority.ask_on_guardrail = state.authority.ask_on_guardrail;
         }
         state.revision = state.revision.wrapping_add(1).max(1);
+        state.full_mode_revision = state.revision;
         state.full_mode_pending = true;
         state.authority = authority;
     }

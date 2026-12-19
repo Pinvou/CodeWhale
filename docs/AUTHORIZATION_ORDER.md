@@ -20,7 +20,7 @@ The interactive engine evaluates a model-requested tool call in this order:
 | 2 | Mode and tool admission | Plan-mode restrictions, input parse errors, per-command tool deny/allow lists, caller restrictions, and missing execution registrations fail before policy rules are considered. A tool present in both command lists is denied. |
 | 3 | Preparation, then `tool_call_before` hooks | Registry preparation is side-effect free. Foreground hooks then fold as `deny > ask > allow`, and a strict matching hook that produces no verdict fails closed. The last `updatedInput` wins; the engine prepares the rewritten input again before later gates inspect it. |
 | 4 | Registered-tool baseline | The prepared tool's `ApprovalRequirement` establishes its ordinary approval need. A hook `ask` is applied after that assignment so the baseline cannot erase it. Non-bypassable registered holds remain forced in postures that can prompt; Full Access blocks them because that posture cannot open the required human-approval modal. Plan mode also blocks write-capable tools here. |
-| 5 | Typed `permissions.toml` rule | A matching `deny` blocks. A matching `allow` may clear only ordinary registry approval; it cannot clear a hook `ask` or a non-bypassable registered hold. A matching `ask` forces review only in a posture that can prompt. Full Access/auto-approval is not downgraded into a prompt, while an explicit typed `deny` still blocks. |
+| 5 | Typed `permissions.toml` and optional host approval-profile rules | A matching `deny` blocks. A matching `allow` may clear only ordinary registry approval; it cannot clear a hook `ask` or a non-bypassable registered hold. A matching `ask` forces review only in a posture that can prompt. Full Access/auto-approval is not downgraded into a prompt, while an explicit typed `deny` still blocks. |
 | 6 | Auto-review policy and built-in safety floor | Configured block rules run before the built-in floor, then configured allow rules and the deterministic fallback. This layer runs after typed permissions and can add a prompt or block, but cannot remove an earlier hold. Full Access deliberately skips the interactive publish hold; catastrophic destructive background/headless actions remain protected. |
 | 7 | Repository law | Protected path invariants can only add a prompt or block. A repo-law prompt becomes a hard block in Full Access, which has no contradictory approval modal. |
 | 8 | Human approval | A remaining prompt is sent to the approval channel. Denial stops the call. Approval authorizes this planned call; session and persistent choices affect later matching calls but do not erase a later gate from this call. |
@@ -72,6 +72,15 @@ The execution-policy engine evaluates matching rules as follows:
    overrides a trusted prefix.
 6. If no typed action decides the result, apply the approval-mode fallback
    using the trusted-prefix candidate.
+
+Embedded hosts may publish a pair of additional typed rulesets through
+`ExecPolicyEngine::set_approval_profile_rulesets`. Only the Bypass posture
+selects the bypass rules; Ask/Suggest, Auto and Never all select the non-bypass
+rules. The selected profile participates in the same prefix and typed rule
+precedence as the ordinary layers. A turn and cloned executors in its scope
+share live profile selection; separate turn scopes retain their own selection
+while seeing rule updates. Hosts must refresh the shared engine in place
+rather than replacing it during a permission-rule save or configuration reload.
 
 Source layer is compared before typed action. Consequently, a user-layer typed
 `allow` can override an agent-layer typed `deny`; inside the same layer, `deny`

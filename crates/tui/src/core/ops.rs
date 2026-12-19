@@ -302,6 +302,47 @@ impl ModeBoundMessage {
     }
 }
 
+/// Process-local wake for a guardrail-only publication. Retain the existing
+/// mode-operation receipt for protocol projection, but never apply it as a
+/// full mode change when the publication has already been consumed.
+#[derive(Debug)]
+pub struct GuardrailArmingWake(Op);
+
+impl GuardrailArmingWake {
+    pub(crate) fn new(receipt: Op) -> Self {
+        Self(receipt)
+    }
+
+    pub(crate) fn as_receipt(&self) -> &Op {
+        &self.0
+    }
+}
+
+/// A session sync carries the explicit mode revision observed at admission,
+/// so a later mode publication cannot be lost while restoring session data.
+#[derive(Debug)]
+pub struct SessionSyncModeObservation {
+    operation: Op,
+    full_mode_revision: u64,
+}
+
+impl SessionSyncModeObservation {
+    pub(crate) fn new(operation: Op, full_mode_revision: u64) -> Self {
+        Self {
+            operation,
+            full_mode_revision,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (Op, u64) {
+        (self.operation, self.full_mode_revision)
+    }
+
+    pub(crate) fn as_operation(&self) -> &Op {
+        &self.operation
+    }
+}
+
 /// Operations that can be submitted to the engine.
 #[derive(Debug)]
 pub enum Op {
@@ -309,6 +350,10 @@ pub enum Op {
     /// posture changes during the running turn still apply, and the standing
     /// posture is restored before unrelated work.
     ModeBoundSendMessage(Box<ModeBoundMessage>),
+    /// Wake the engine after publishing an independent arming update.
+    GuardrailArmingWake(Box<GuardrailArmingWake>),
+    /// Process-local observation associated with an ordinary session sync.
+    SessionSyncModeObservation(Box<SessionSyncModeObservation>),
     /// Send a message to the AI
     SendMessage {
         content: String,

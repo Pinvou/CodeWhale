@@ -421,9 +421,14 @@ impl ExecPolicyEngine {
     }
 
     /// Publish both approval-dependent rule sets together. Ordinary layered
-    /// rules continue to apply; this optional profile contributes additional
+    /// rules continue to apply; the selected profile contributes additional
     /// rules for the executor's effective approval posture. Every clone sees
     /// the same updated pair, including already running child executors.
+    /// Profile selection is shared within a turn's scope, not across separate
+    /// scopes. The published profiles belong to this shared rulesets instance.
+    /// Hosts that install profiles must update the existing engine through
+    /// `set_ruleset` and this method rather than replacing it with a newly
+    /// constructed engine during config reload or permission-rule saves.
     pub fn set_approval_profile_rulesets(&self, non_bypass: Ruleset, bypass: Ruleset) {
         Self::lock_rulesets(&self.rulesets).approval_profiles = Some((non_bypass, bypass));
     }
@@ -472,8 +477,8 @@ impl ExecPolicyEngine {
 
     /// Resolve the effective trusted/denied prefix sets by merging all rulesets.
     ///
-    /// Collects all prefixes from every layer (builtin → agent → user) into flat
-    /// trusted/denied lists. The `check()` method then applies deny-always-wins
+    /// Collects all prefixes from every layer (builtin → agent → user) and the
+    /// selected approval profile into flat trusted/denied lists. The `check()` method then applies deny-always-wins
     /// semantics: any matching deny prefix blocks the command regardless of layer.
     /// Trusted rules are only consulted after deny checks pass.
     fn resolve_prefixes(
@@ -2031,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_profiles_are_turn_scoped_and_updates_reach_existing_clones() {
+    fn forkguard_approval_profiles_are_turn_scoped_and_updates_reach_existing_clones() {
         let engine = ExecPolicyEngine::new(vec![], vec![]);
         let normal = || {
             let mut deny = ToolAskRule::exec_shell("fixture private");
@@ -2054,9 +2059,21 @@ mod tests {
 
         // A live switch affects the active turn and its existing registry
         // clones, including the executors from which new children are built.
-        bound.select_approval_profile(ApprovalMode::Suggest);
-        assert!(!check(&bound, "fixture private"));
-        assert!(!check(&existing_child, "fixture private"));
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::Auto,
+            ApprovalMode::Never,
+        ] {
+            bound.select_approval_profile(mode);
+            assert!(
+                !check(&bound, "fixture private"),
+                "{mode:?} must use non-bypass rules"
+            );
+            assert!(
+                !check(&existing_child, "fixture private"),
+                "child must follow {mode:?}"
+            );
+        }
         bound.select_approval_profile(ApprovalMode::Bypass);
         // Restoring a separate standing scope cannot change the old turn's
         // executor posture.
