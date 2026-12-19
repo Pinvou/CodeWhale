@@ -135,9 +135,7 @@ pub fn is_state_transcript_path(path: &Path) -> bool {
         if component.as_os_str() != std::ffi::OsStr::new(".codewhale") {
             continue;
         }
-        if components.next().as_ref().and_then(|c| Some(c.as_os_str()))
-            != Some(std::ffi::OsStr::new("state"))
-        {
+        if components.next().map(|c| c.as_os_str()) != Some(std::ffi::OsStr::new("state")) {
             continue;
         }
         if components
@@ -150,7 +148,6 @@ pub fn is_state_transcript_path(path: &Path) -> bool {
     false
 }
 
-#[must_use]
 #[must_use]
 pub fn summarize_project(root: &Path) -> String {
     summarize_project_filtered(root, |_| true)

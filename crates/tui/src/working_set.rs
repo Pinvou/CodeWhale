@@ -997,7 +997,26 @@ impl WorkingSetEntry {
 
 /// Optional discovery boundary for working-set entries: `false` hides the
 /// path from recording, the system-prompt block, and cache-maximal contents.
-pub type WorkingSetDiscoveryBoundary = std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+#[derive(Clone)]
+pub struct WorkingSetDiscoveryBoundary(std::sync::Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl WorkingSetDiscoveryBoundary {
+    pub(crate) fn new(filter: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(filter))
+    }
+
+    /// Whether `path` is hidden by this boundary (the wrapped filter returns
+    /// "keep", so hidden is its negation).
+    pub(crate) fn hides(&self, path: &Path) -> bool {
+        !(self.0)(path)
+    }
+}
+
+impl std::fmt::Debug for WorkingSetDiscoveryBoundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkingSetDiscoveryBoundary(<discovery filter>)")
+    }
+}
 
 /// Repo-aware working-set state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1094,7 +1113,7 @@ impl WorkingSet {
                 if self
                     .discovery_filter
                     .as_ref()
-                    .is_some_and(|filter| !filter(&absolute))
+                    .is_some_and(|filter| filter.hides(&absolute))
                 {
                     return None;
                 }
@@ -1255,7 +1274,7 @@ impl WorkingSet {
             if self
                 .discovery_filter
                 .as_ref()
-                .is_some_and(|filter| !filter(&workspace.join(&rel)))
+                .is_some_and(|filter| filter.hides(&workspace.join(&rel)))
             {
                 continue;
             }
@@ -1713,11 +1732,26 @@ mod tests {
         fs::write(&archive_file, "secret marker").expect("write");
         fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"x\"").expect("write");
 
-        let boundary: WorkingSetDiscoveryBoundary =
-            std::sync::Arc::new(|path: &Path| !crate::utils::is_state_transcript_path(path));
+        let boundary = WorkingSetDiscoveryBoundary::new(|path: &Path| {
+            !crate::utils::is_state_transcript_path(path)
+        });
 
         // Ingestion: a receipt-echoed transcript path is not recorded.
-        let mut ws = WorkingSet::default();
+        let probe = tmp
+            .path()
+            .join(".codewhale/state/subagent-transcripts/abc123.jsonl");
+        assert!(
+            crate::utils::is_state_transcript_path(&probe),
+            "predicate must recognize the fixture path"
+        );
+        assert!(
+            boundary.hides(&probe),
+            "boundary must hide the fixture path"
+        );
+        let mut ws = WorkingSet {
+            discovery_filter: Some(boundary),
+            ..Default::default()
+        };
         ws.observe_tool_call(
             "read_file",
             &serde_json::json!({ "path": ".codewhale/state/subagent-transcripts/abc123.jsonl" }),
@@ -1732,10 +1766,10 @@ mod tests {
             ws.entries.keys().collect::<Vec<_>>()
         );
 
-        // Recording stays off even if an entry predates the filter install
-        // (e.g. a resumed session): rendering must still hide it, in the
-        // path list and in cache-maximal contents alike.
-        ws.discovery_filter = Some(boundary);
+        // Rendering stays honest even for an entry that predates the filter
+        // (e.g. recorded by a projection-less process before the boundary was
+        // installed, or deserialized from a resumed session): the path list
+        // and cache-maximal contents must still hide it.
         ws.record_path(
             ".codewhale/state/subagent-transcripts/abc123.jsonl".to_string(),
             true,
