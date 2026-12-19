@@ -18,6 +18,12 @@
 //!    `SOMETHING_KEY=value` assignments. These have no business in a routing
 //!    summary and must never be persisted next to one.
 //!
+//! Secret runs embedded in assignments, headers, and CJK-adjacent tokens are
+//! replaced in place: the surrounding assignment/path punctuation survives,
+//! and the receipt merges the surviving shape's classification (see
+//! `merge_embedded_path_kind`) so the disclosure stays honest about the
+//! structure it kept.
+//!
 //! Redaction is *recorded*, not silent: [`Redaction::kinds`] names what was
 //! removed so a receipt can disclose the fact without disclosing the content.
 
@@ -212,9 +218,9 @@ impl TokenOutcome {
 
 /// Redact absolute paths and secret-shaped tokens from `input`.
 ///
-/// Operates token-by-token over whitespace-free runs, which is enough for the
-/// bounded, already whitespace-collapsed text this crate transmits and keeps
-/// the rule set auditable without a regex dependency.
+/// Operates token-by-token over whitespace-delimited runs while preserving the
+/// original separators, which is enough for the bounded text this crate
+/// transmits and keeps the rule set auditable without a regex dependency.
 ///
 /// One piece of state crosses token boundaries, and it has to: a credential is
 /// routinely written as *two* tokens (`Authorization: Bearer <token>`), so a
@@ -224,13 +230,24 @@ impl TokenOutcome {
 #[must_use]
 pub fn redact_for_disclosure(input: &str) -> Redaction {
     let mut kinds = BTreeSet::new();
-    let tokens: Vec<&str> = input.split(' ').collect();
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let pieces = split_whitespace_pieces(input);
+    let mut out = String::with_capacity(input.len());
     let mut arm = CredentialArm::None;
 
-    for (index, token) in tokens.iter().enumerate() {
-        if token.is_empty() {
-            out.push(String::new());
+    // next_visible[i] = the next non-whitespace piece after slot i (O(T) once,
+    // instead of a tail rescan per token on this hot gate path).
+    let mut next_visible: Vec<Option<&str>> = vec![None; pieces.len()];
+    let mut upcoming: Option<&str> = None;
+    for (index, &(piece, is_whitespace)) in pieces.iter().enumerate().rev() {
+        next_visible[index] = upcoming;
+        if !is_whitespace {
+            upcoming = Some(piece);
+        }
+    }
+
+    for (index, &(piece, is_whitespace)) in pieces.iter().enumerate() {
+        if is_whitespace {
+            out.push_str(piece);
             continue;
         }
         if arm.is_armed() {
@@ -239,20 +256,20 @@ pub fn redact_for_disclosure(input: &str) -> Redaction {
             // canonically capitalized keyword also *upgrades* the arming: the
             // header name alone left the shape in doubt, and `Bearer` settles
             // it.
-            if is_auth_scheme(token) {
-                if is_canonical_auth_scheme(token) {
+            if is_auth_scheme(piece) {
+                if is_canonical_auth_scheme(piece) {
                     arm = CredentialArm::Certain;
                 }
-                out.push((*token).to_string());
+                out.push_str(piece);
                 continue;
             }
             // Weak arming still defers to shape, so an `authorization:` that
             // introduces a sentence rather than a secret leaves the sentence
             // intact — and leaves the receipt honest about having removed
             // nothing.
-            if arm == CredentialArm::Certain || looks_like_credential_value(token) {
+            if arm == CredentialArm::Certain || looks_like_credential_value(piece) {
                 kinds.insert(REDACTION_SECRET.to_string());
-                out.push(SECRET_PLACEHOLDER.to_string());
+                out.push_str(SECRET_PLACEHOLDER);
                 arm = CredentialArm::None;
                 continue;
             }
@@ -260,92 +277,142 @@ pub fn redact_for_disclosure(input: &str) -> Redaction {
             // arming state is replaced wholesale by `redact_token` below.
         }
 
-        let next = tokens[index + 1..]
-            .iter()
-            .copied()
-            .find(|candidate| !candidate.is_empty());
-        let outcome = redact_token(token, next, &mut kinds);
+        let next = next_visible[index];
+        let outcome = redact_token(piece, next, &mut kinds);
         arm = outcome.arm;
-        out.push(outcome.text.unwrap_or_else(|| (*token).to_string()));
+        match outcome.text {
+            Some(text) => out.push_str(&text),
+            None => out.push_str(piece),
+        }
     }
 
-    Redaction {
-        text: out.join(" "),
-        kinds,
-    }
+    Redaction { text: out, kinds }
 }
 
-/// Redact one whitespace-free token, recording what was removed.
+/// Split `input` into alternating non-whitespace tokens and whitespace runs,
+/// preserving every separator byte so redaction can rebuild the input without
+/// collapsing prose formatting. Treating every whitespace character as a token
+/// boundary keeps header arming intact across newlines and tabs
+/// (`Authorization:\nBearer <token>`) and lets assignments split cleanly.
+fn split_whitespace_pieces(input: &str) -> Vec<(&str, bool)> {
+    let mut pieces = Vec::new();
+    let mut current: Option<(usize, bool)> = None;
+    for (index, ch) in input.char_indices() {
+        let is_whitespace = ch.is_whitespace();
+        match current {
+            None => current = Some((index, is_whitespace)),
+            Some((start, was_whitespace)) if was_whitespace != is_whitespace => {
+                pieces.push((&input[start..index], was_whitespace));
+                current = Some((index, is_whitespace));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((start, was_whitespace)) = current {
+        pieces.push((&input[start..], was_whitespace));
+    }
+    pieces
+}
+
+/// Redact one whitespace-delimited token, recording what was removed.
 ///
 /// `next` is the following non-empty token, used only to decide whether a bare
 /// authorization scheme keyword is introducing a credential or is just a word.
 fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -> TokenOutcome {
+    let splits = assignment_splits(token);
     // `NAME=value` / `NAME:value` — a secret-bearing name redacts its value and
-    // keeps the name, which is the useful half.
-    for separator in ['=', ':'] {
-        let Some((name, value)) = token.split_once(separator) else {
+    // keeps the name, which is the useful half. Separator candidates are ordered
+    // by position so `token:ghp_…=1` splits on `:` rather than treating
+    // `token:ghp_…` as a name and replacing only `1`.
+    for (index, separator) in splits {
+        let Some((name, separator, value)) = split_assignment(token, index, separator) else {
             continue;
         };
         let lowered = name.to_ascii_lowercase();
         let secret_name = SECRET_NAME_MARKERS
             .iter()
             .any(|marker| lowered.contains(marker));
-        if secret_name {
-            // `Authorization:Bearer` carries no secret of its own; the
-            // credential is the next token. Canonical capitalization on the
-            // scheme makes that certain; `authorization:bearer` does not.
-            if is_auth_scheme(value) {
-                return TokenOutcome::keep_and_arm(if is_canonical_auth_scheme(value) {
-                    CredentialArm::Certain
-                } else {
-                    CredentialArm::IfShaped
-                });
-            }
-            // A bare `Authorization:` only introduces a credential when one
-            // actually follows. `authorization: needed before merge` is a
-            // sentence, and redacting `needed` would report a secret that was
-            // never there. The arming stays weak here even when a scheme word
-            // follows — the scheme token itself decides, on the next pass,
-            // whether its capitalization upgrades it.
-            if value.is_empty() {
-                return if next
-                    .is_some_and(|next| is_auth_scheme(next) || looks_like_credential_value(next))
-                {
-                    TokenOutcome::keep_and_arm(CredentialArm::IfShaped)
-                } else {
-                    TokenOutcome::keep()
-                };
-            }
-            kinds.insert(REDACTION_SECRET.to_string());
-            return TokenOutcome::replace(format!("{name}{separator}{SECRET_PLACEHOLDER}"));
+        if !secret_name {
+            continue;
         }
-        // A path assigned to a variable is still a path.
-        if let Some(kind) = classify_path(value) {
-            kinds.insert(kind.to_string());
-            return TokenOutcome::replace(format!("{name}{separator}{PATH_PLACEHOLDER}"));
+        // `Authorization:Bearer` carries no secret of its own; the
+        // credential is the next token. Canonical capitalization on the
+        // scheme makes that certain; `authorization:bearer` does not.
+        if is_auth_scheme(value) {
+            return TokenOutcome::keep_and_arm(if is_canonical_auth_scheme(value) {
+                CredentialArm::Certain
+            } else {
+                CredentialArm::IfShaped
+            });
         }
+        // A bare `Authorization:` only introduces a credential when one
+        // actually follows. `authorization: needed before merge` is a
+        // sentence, and redacting `needed` would report a secret that was
+        // never there. The arming stays weak here even when a scheme word
+        // follows — the scheme token itself decides, on the next pass,
+        // whether its capitalization upgrades it.
+        if value.is_empty() {
+            return if next
+                .is_some_and(|next| is_auth_scheme(next) || looks_like_credential_value(next))
+            {
+                TokenOutcome::keep_and_arm(CredentialArm::IfShaped)
+            } else {
+                TokenOutcome::keep()
+            };
+        }
+        // Preserve trailing structure around a secret-prefixed value
+        // (`token:ghp_…=1` -> `token:<redacted>=1`); opaque values are replaced
+        // wholesale as before.
+        if let Some((redacted, first_run)) = redact_embedded_secret_subtokens(value, kinds) {
+            // The redaction preserves surrounding structure, so a path-shaped
+            // token still discloses the tree's shape after the secret run is
+            // gone: merge the path classification into the receipt alongside
+            // the secret kind (base stamped the path kind for the whole
+            // token before the embedded scan existed). When the whole-token
+            // classification fails because the secret run corrupted the
+            // deciding segment (a tail secret leaves the last path segment
+            // without its extension, an AWS head hides the first segment),
+            // classify the surviving prefix and suffix projections instead —
+            // that is the structure the output actually discloses.
+            merge_embedded_path_kind(value, first_run, kinds);
+            return TokenOutcome::replace(format!("{name}{separator}{redacted}"));
+        }
+        kinds.insert(REDACTION_SECRET.to_string());
+        return TokenOutcome::replace(format!("{name}{separator}{SECRET_PLACEHOLDER}"));
     }
 
     // A bare `Bearer` in canonical HTTP capitalization introduces a credential
     // on its own — that is what makes `Bearer qqq` lose `qqq`, which no shape
     // test could ever do. Any other scheme keyword, and any other
     // capitalization, needs something credential-shaped to actually follow:
-    // `bearer of bad news` and `Token holders vote` are prose.
-    if unwrap_token(token) == SELF_EVIDENT_AUTH_SCHEME {
+    // `bearer of bad news` and `Token holders vote` are prose. Backticked
+    // prose such as `` `Bearer` tokens`` must not arm on its own.
+    if unwrap_bare_auth_token(token) == SELF_EVIDENT_AUTH_SCHEME {
         return TokenOutcome::keep_and_arm(CredentialArm::Certain);
     }
     if is_auth_scheme(token) && next.is_some_and(looks_like_credential_value) {
         return TokenOutcome::keep_and_arm(CredentialArm::IfShaped);
     }
 
-    let lowered = unwrap_token(token).to_ascii_lowercase();
-    if SECRET_VALUE_PREFIXES
-        .iter()
-        .any(|prefix| lowered.starts_with(prefix))
-        || looks_like_aws_access_key(token)
-    {
+    if is_secret_shaped(unwrap_token(token)) {
         kinds.insert(REDACTION_SECRET.to_string());
         return TokenOutcome::replace(SECRET_PLACEHOLDER.to_string());
+    }
+
+    if let Some((redacted, first_run)) = redact_embedded_secret_subtokens(token, kinds) {
+        merge_embedded_path_kind(token, first_run, kinds);
+        return TokenOutcome::replace(redacted);
+    }
+
+    // A path assigned to a variable is still a path.
+    for (index, separator) in splits {
+        let Some((name, separator, value)) = split_assignment(token, index, separator) else {
+            continue;
+        };
+        if let Some(kind) = classify_path(value) {
+            kinds.insert(kind.to_string());
+            return TokenOutcome::replace(format!("{name}{separator}{PATH_PLACEHOLDER}"));
+        }
     }
 
     if let Some(kind) = classify_path(token) {
@@ -356,11 +423,315 @@ fn redact_token(token: &str, next: Option<&str>, kinds: &mut BTreeSet<String>) -
     TokenOutcome::keep()
 }
 
-/// Strip the punctuation a token picks up from surrounding prose.
+/// Positions of the first `=` and `:` in `token`, ordered so the separator that
+/// appears earliest is considered first. Both are ASCII, so a byte index is a
+/// char boundary and the value starts one byte later.
+fn assignment_splits(token: &str) -> [(Option<usize>, char); 2] {
+    let mut splits = [(token.find('='), '='), (token.find(':'), ':')];
+    let swap = match (splits[0].0, splits[1].0) {
+        (None, Some(_)) => true,
+        (Some(first), Some(second)) => second < first,
+        _ => false,
+    };
+    if swap {
+        splits.swap(0, 1);
+    }
+    splits
+}
+
+fn split_assignment(
+    token: &str,
+    index: Option<usize>,
+    separator: char,
+) -> Option<(&str, char, &str)> {
+    let index = index?;
+    Some((
+        &token[..index],
+        separator,
+        &token[index + separator.len_utf8()..],
+    ))
+}
+
+/// Strip the punctuation a token picks up from surrounding prose, including
+/// backticks used for inline code.
 fn unwrap_token(token: &str) -> &str {
+    trim_token_punctuation(token, true)
+}
+
+/// Strip prose wrapping punctuation but keep backticks significant.
+///
+/// A backticked scheme word is prose quoting, not HTTP syntax, unless header
+/// context has already armed the next token. Used only for the standalone
+/// [`SELF_EVIDENT_AUTH_SCHEME`] arming path; header arming still recognizes
+/// `` `Bearer` `` via [`unwrap_token`].
+fn unwrap_bare_auth_token(token: &str) -> &str {
+    trim_token_punctuation(token, false)
+}
+
+fn trim_token_punctuation(token: &str, trim_backticks: bool) -> &str {
     token
-        .trim_start_matches(['(', '[', '"', '\'', '<', '`'])
-        .trim_end_matches([',', '.', ';', ':', ')', ']', '"', '\'', '>', '`', '!', '?'])
+        .trim_start_matches(|ch: char| {
+            matches!(ch, '(' | '[' | '"' | '\'' | '<') || (trim_backticks && ch == '`')
+        })
+        .trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                ',' | '.' | ';' | ':' | ')' | ']' | '"' | '\'' | '>' | '!' | '?'
+            ) || (trim_backticks && ch == '`')
+        })
+}
+
+fn is_embedded_secret_boundary(previous: Option<char>) -> bool {
+    match previous {
+        None => true,
+        // Control characters (excluding the whitespace pieces the tokenizer
+        // already split away) bound a run; ordinary non-ASCII characters do
+        // too, so `令牌ghp_…` starts a run after the CJK prefix.
+        Some(ch) if !ch.is_ascii() || ch.is_control() => true,
+        Some(ch) => matches!(
+            ch,
+            '=' | ':'
+                | ','
+                | ';'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '|'
+                | '&'
+                | '?'
+                | '#'
+                | '!'
+                | '/'
+                | '\\'
+                | '.'
+                | '@'
+        ),
+    }
+}
+
+/// Whether `value` begins with a secret value prefix, ignoring ASCII case.
+fn has_secret_value_prefix(value: &str) -> bool {
+    SECRET_VALUE_PREFIXES.iter().any(|prefix| {
+        value
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Whether `value` begins with an AWS access-key-id prefix (case-sensitive, as
+/// the prefixes are uppercase in real key ids).
+fn has_aws_key_id_prefix(value: &str) -> bool {
+    AWS_KEY_ID_PREFIXES
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+}
+
+/// Whether `value` is itself a secret-shaped token: a known credential prefix
+/// or a full AWS access-key id.
+fn is_secret_shaped(value: &str) -> bool {
+    has_secret_value_prefix(value) || looks_like_aws_access_key(value)
+}
+
+/// Punctuation that may appear inside an opaque credential value.
+fn is_credential_value_punctuation(ch: char) -> bool {
+    matches!(ch, '-' | '_' | '.' | '=' | '+' | '/' | '~')
+}
+
+/// Characters that continue a secret body inside a larger token.
+///
+/// Delimiters that routinely separate a secret from surrounding structure
+/// (`=`, `/`, `.`, plus quotes/brackets/`@`) are excluded so they and whatever
+/// follows them survive the substitution: `key=sk-live-abc123=tail`,
+/// `key=sk-live/path`, and `key=sk-live-abc.` keep their punctuation.
+fn is_embedded_secret_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        // Non-ASCII characters continue the run: an IME-typed full-width dash
+        // or CJK suffix inside a credential (`key=sk-live－abc123`) is part of
+        // the secret body, and stopping the run at it would leak the body
+        // remainder into the disclosure text (the pre-scan assignment branch
+        // redacted the whole value). Non-ASCII can never be one of the ASCII
+        // structure delimiters (`=:/@.`), so nothing structural is swallowed;
+        // trailing non-ASCII prose adjacent to a secret is over-redacted,
+        // which is the safe direction.
+        || !ch.is_ascii()
+        || (is_credential_value_punctuation(ch) && !matches!(ch, '.' | '/' | '='))
+}
+
+/// Boundary characters that sit inside prose and URLs (`.` `@` `/` and the
+/// Windows-separator `\`) produce secret-prefix runs for ordinary words:
+/// `mail@sk-gmbh.de`, `https://example.com/sk-assets/app.js`, and
+/// `memo\sk-gmbh\kontakt.txt` carry `sk-` bodies with no digits. A run
+/// reached across one of those boundaries only counts as a credential
+/// when its body carries a digit or is long enough to be a real key body.
+/// Assignment/header/whitespace/CJK boundaries are precise contexts and keep
+/// the original unconditional behavior.
+fn is_prose_adjacent_short_run(boundary: Option<char>, run: &str) -> bool {
+    if !matches!(boundary, Some('.' | '@' | '/' | '\\')) {
+        return false;
+    }
+    let body = secret_run_body_after_prefix(run);
+    !(body.bytes().any(|byte| byte.is_ascii_digit()) || body.chars().count() >= 12)
+}
+
+/// The part of a secret run after its recognized prefix (the whole run when
+/// no prefix matches).
+fn secret_run_body_after_prefix(run: &str) -> &str {
+    for prefix in SECRET_VALUE_PREFIXES
+        .iter()
+        .chain(AWS_KEY_ID_PREFIXES.iter())
+    {
+        if run
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            return &run[prefix.len()..];
+        }
+    }
+    run
+}
+
+/// End byte index of a secret run beginning at `start`, if one starts there.
+///
+/// AWS key ids are matched as a bounded uppercase/digit run so trailing
+/// punctuation (`key=AKIA… .`, `key=ASIA…=`) does not make the shape test fail.
+/// Other secrets run until the first non-secret character, preserving all
+/// delimiter punctuation outside the secret.
+fn embedded_secret_end(token: &str, start: usize) -> Option<usize> {
+    let rest = &token[start..];
+    if has_aws_key_id_prefix(rest) {
+        let len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            .count();
+        return (len >= AWS_KEY_ID_LEN).then_some(start + len);
+    }
+    if has_secret_value_prefix(rest) {
+        let len = rest
+            .char_indices()
+            .find(|(_, ch)| !is_embedded_secret_char(*ch))
+            .map_or(rest.len(), |(index, _)| index);
+        return (len > 0).then_some(start + len);
+    }
+    None
+}
+
+/// Cheap allocation-free prefilter: ordinary tokens cannot embed a secret
+/// unless they contain a case-insensitive value prefix or an AWS key-id prefix.
+fn might_contain_embedded_secret(token: &str) -> bool {
+    token.as_bytes().iter().enumerate().any(|(index, &byte)| {
+        let Some(rest) = token.get(index..) else {
+            return false;
+        };
+        if byte == b'A' && has_aws_key_id_prefix(rest) {
+            return true;
+        }
+        matches!(byte.to_ascii_lowercase(), b's' | b'g' | b'x') && has_secret_value_prefix(rest)
+    })
+}
+
+/// Redact secret-prefixed or AWS-shaped substrings embedded in a larger token:
+/// values assigned to `key=` / `openai_key=` / `key:` names, JSON-shaped
+/// `"key":"sk-live"`, and secrets adjacent to CJK, whitespace, or punctuation
+/// (`/`, `.`, `@`, quotes). Only runs that themselves start with a
+/// [`SECRET_VALUE_PREFIXES`] entry or a full AWS key id are matched; opaque
+/// non-prefixed assignments are handled by the `SECRET_NAME_MARKERS` rule.
+/// Returns the redacted token plus the byte range of the FIRST replaced run
+/// (for receipt classification of the surviving structure) only when
+/// something matched; surrounding structure is preserved, including delimiter
+/// punctuation after the secret.
+fn redact_embedded_secret_subtokens(
+    token: &str,
+    kinds: &mut BTreeSet<String>,
+) -> Option<(String, Option<(usize, usize)>)> {
+    if !might_contain_embedded_secret(token) {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut first_run: Option<(usize, usize)> = None;
+    let mut previous: Option<char> = None;
+    let mut index = 0usize;
+    while index < token.len() {
+        let ch = token[index..].chars().next()?;
+        if is_embedded_secret_boundary(previous)
+            && let Some(end) = embedded_secret_end(token, index)
+            && !is_prose_adjacent_short_run(previous, &token[index..end])
+        {
+            let buffer = out.get_or_insert_with(|| {
+                let mut buffer = String::with_capacity(token.len());
+                buffer.push_str(&token[..index]);
+                buffer
+            });
+            buffer.push_str(SECRET_PLACEHOLDER);
+            kinds.insert(REDACTION_SECRET.to_string());
+            if first_run.is_none() {
+                first_run = Some((index, end));
+            }
+            previous = token[index..end].chars().next_back();
+            index = end;
+            continue;
+        }
+        if let Some(buffer) = out.as_mut() {
+            buffer.push(ch);
+        }
+        previous = Some(ch);
+        index += ch.len_utf8();
+    }
+    out.map(|redacted| (redacted, first_run))
+}
+
+/// Merge the path classification of an embedded-secret redaction into the
+/// receipt. The whole-token classification is the primary signal (the pinned
+/// `path=sk-live/crates/tui/src/main.rs` shape); when the secret run corrupted
+/// the segment that decides it, classify the surviving prefix and suffix
+/// projections instead — that is the structure the redacted output actually
+/// discloses (`key=crates/tui/src/lib.rs/sk-live-abc123` keeps
+/// `crates/tui/src/lib.rs/`, `secret=AKIA…/etc/passwd` keeps `/etc/passwd`).
+fn merge_embedded_path_kind(
+    token: &str,
+    first_run: Option<(usize, usize)>,
+    kinds: &mut BTreeSet<String>,
+) {
+    if let Some(kind) = classify_path(token) {
+        kinds.insert(kind.to_string());
+        return;
+    }
+    let Some((start, end)) = first_run else {
+        return;
+    };
+    let prefix = token[..start].trim_end_matches(['/', '\\']);
+    // The suffix keeps its leading separators: `/etc/passwd` is an
+    // absolute-shape disclosure and must classify as one. A projection only
+    // counts when it still carries at least two components — a one-component
+    // fragment such as `/path` (from `key=sk-live/path`) discloses no tree
+    // shape, and stamping it would over-report the receipt.
+    let suffix = &token[end..];
+    for projection in [suffix, prefix] {
+        if let Some(kind) = classify_path(projection)
+            && projection_discloses_tree(projection)
+        {
+            kinds.insert(kind.to_string());
+            return;
+        }
+    }
+}
+
+/// Whether a classified path projection still names enough of a tree to be
+/// worth receipting: at least two non-empty separator components.
+fn projection_discloses_tree(projection: &str) -> bool {
+    projection
+        .trim_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .count()
+        >= 2
 }
 
 /// Whether a token is an HTTP authorization scheme keyword (and nothing else),
@@ -402,7 +773,7 @@ fn looks_like_credential_value(token: &str) -> bool {
             has_digit = true;
         } else if ch.is_ascii_alphabetic() {
             has_alpha = true;
-        } else if !matches!(ch, '-' | '_' | '.' | '=' | '+' | '/' | '~') {
+        } else if !is_credential_value_punctuation(ch) {
             return false;
         }
     }
@@ -416,18 +787,11 @@ fn looks_like_credential_value(token: &str) -> bool {
 /// while `ASIA` + 16 key characters is removed.
 fn looks_like_aws_access_key(token: &str) -> bool {
     let value = unwrap_token(token);
-    if value.len() < AWS_KEY_ID_LEN {
-        return false;
-    }
-    if !AWS_KEY_ID_PREFIXES
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-    {
-        return false;
-    }
-    value
-        .chars()
-        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+    value.len() >= AWS_KEY_ID_LEN
+        && has_aws_key_id_prefix(value)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
 /// Whether a token is an absolute or home-relative filesystem path.
@@ -911,6 +1275,253 @@ mod tests {
             assert!(!redaction.redacted(), "{token} must not be redacted");
             assert_eq!(redaction.text(), token, "{token} must survive verbatim");
         }
+    }
+
+    /// Assemble a fixture literal from fragments so the source text carries no
+    /// contiguous `keyword=secret` capture and no complete AWS key id: gitleaks
+    /// scans this file, and its aws-access-token / generic-api-key rules match
+    /// exactly that shape (the pre-existing AWS fixtures below use the same
+    /// fragment trick).
+    fn fixture(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
+    #[test]
+    fn embedded_secret_assignments_and_cjk_adjacent_tokens_are_redacted() {
+        for (text, leaked) in [
+            ("key=sk-live-abc123".to_string(), "sk-live-abc123"),
+            ("openai_key=sk-proj-abc123".to_string(), "sk-proj-abc123"),
+            (
+                fixture(&["key:ghp_", "0123456789abcdef"]),
+                "ghp_0123456789abcdef",
+            ),
+            ("{\"key\":\"sk-live-abc123\"}".to_string(), "sk-live-abc123"),
+            (
+                "令牌ghp_0123456789abcdef".to_string(),
+                "ghp_0123456789abcdef",
+            ),
+            ("(key=sk-live-abc123)".to_string(), "sk-live-abc123"),
+        ] {
+            let redaction = redact_for_disclosure(&text);
+            assert!(redaction.redacted(), "{text} must be redacted");
+            assert!(!redaction.text().contains(leaked), "{text}: {redaction:?}");
+            assert!(
+                redaction.kinds().contains(&REDACTION_SECRET.to_string()),
+                "{text}: {redaction:?}"
+            );
+        }
+        // Ordinary prose with `key=` but a non-secret value stays readable.
+        let prose = redact_for_disclosure("the key=value pair is documented");
+        assert!(!prose.redacted(), "{prose:?}");
+    }
+
+    #[test]
+    fn embedded_secret_redaction_preserves_surrounding_structure() {
+        for (text, expected) in [
+            (
+                fixture(&["key=sk-", "live=adjacent"]),
+                "key=<redacted>=adjacent",
+            ),
+            ("key=sk-live/path".to_string(), "key=<redacted>/path"),
+            ("key=sk-live-abc.".to_string(), "key=<redacted>."),
+            (
+                fixture(&["key=", "AKIA", "IOSFODNN7EXAMPLE."]),
+                "key=<redacted>.",
+            ),
+            (
+                fixture(&["key=", "ASIA", "IOSFODNN7EXAMPLE/"]),
+                "key=<redacted>/",
+            ),
+            (
+                fixture(&["key=", "AKIA", "IOSFODNN7EXAMPLE="]),
+                "key=<redacted>=",
+            ),
+            (fixture(&["key=/sk-", "live-abc123"]), "key=/<redacted>"),
+            (
+                fixture(&["https://example.test/sk-", "live-abc123"]),
+                "https://example.test/<redacted>",
+            ),
+            (
+                fixture(&["https://sk-live-abc123", "@example.test"]),
+                "https://<redacted>@example.test",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(&text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(
+                redaction.kinds(),
+                vec![REDACTION_SECRET.to_string()],
+                "{text}: kinds"
+            );
+        }
+    }
+
+    #[test]
+    fn prose_adjacent_short_sk_runs_stay_untouched() {
+        // `@`/`.`/`/` boundaries inside prose and URLs produced secret-prefix
+        // runs for ordinary words (`sk-gmbh`, `sk-assets` carry no digits and
+        // are too short to be key bodies). Assignment/header/whitespace
+        // boundaries keep the unconditional behavior.
+        for text in [
+            "mail@sk-gmbh.de is a Sparkassen domain",
+            "https://example.com/sk-assets/app.js loads fine",
+            "see docs.example.sk-notes for details",
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), text, "{text}");
+            assert!(
+                redaction.kinds().is_empty(),
+                "{text}: {:?}",
+                redaction.kinds()
+            );
+        }
+        // Digit-bearing bodies at the same boundaries still redact.
+        let redaction = redact_for_disclosure("see https://example.com/sk-live-abc123/x");
+        assert_eq!(
+            redaction.text(),
+            "see https://example.com/<redacted>/x",
+            "a digit-bearing body at a slash boundary is still a credential"
+        );
+    }
+
+    #[test]
+    fn embedded_secret_in_a_path_shaped_token_keeps_an_honest_receipt() {
+        // The redaction preserves surrounding structure, so a path-shaped
+        // token still discloses the tree's shape after the secret run is
+        // gone; the receipt must carry the path classification alongside the
+        // secret kind (the pre-scan behavior stamped the path kind for the
+        // whole token).
+        let redaction = redact_for_disclosure("path=sk-live/crates/tui/src/main.rs");
+        assert_eq!(redaction.text(), "path=<redacted>/crates/tui/src/main.rs");
+        assert_eq!(
+            redaction.kinds(),
+            vec![
+                REDACTION_RELATIVE_PATH.to_string(),
+                REDACTION_SECRET.to_string()
+            ]
+        );
+
+        // An explicit-relative path whose only secret-shaped run is a short
+        // prose word classifies as a path wholesale (no secret exists to
+        // redact): the path loops own the token and stamp the relative kind.
+        let redaction = redact_for_disclosure("see ./sk-notes/keys.md for the tree");
+        assert_eq!(redaction.text(), "see <path> for the tree");
+        assert_eq!(redaction.kinds(), vec![REDACTION_RELATIVE_PATH.to_string()]);
+    }
+
+    #[test]
+    fn non_ascii_inside_a_secret_value_stays_inside_the_redaction() {
+        // A full-width dash typed by a CJK IME is part of the secret body:
+        // the pre-scan assignment branch redacted the whole value, and
+        // stopping the run at the non-ASCII character leaked the body
+        // remainder (`key=<redacted>－live-abc123`). The run now continues
+        // through non-ASCII characters — they can never be one of the ASCII
+        // structure delimiters, so nothing structural is swallowed.
+        let redaction = redact_for_disclosure("key=sk-live\u{FF0D}abc123");
+        assert_eq!(redaction.text(), "key=<redacted>");
+        assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+
+        // Trailing CJK prose glued onto a secret is over-redacted (safe
+        // direction) rather than disclosed.
+        let redaction = redact_for_disclosure("token=ghp_0123456789abcdef已完成");
+        assert_eq!(redaction.text(), "token=<redacted>");
+        assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+    }
+
+    #[test]
+    fn receipt_reports_the_structure_surviving_a_tail_or_head_secret() {
+        // Tail secret: the whole-token classification fails (the secret run
+        // leaves the last path segment extension-less), but the surviving
+        // prefix is exactly the tree shape the output discloses.
+        let redaction =
+            redact_for_disclosure(&fixture(&["key=crates/tui/src/lib.rs/", "sk-live-abc123"]));
+        assert_eq!(redaction.text(), "key=crates/tui/src/lib.rs/<redacted>");
+        assert_eq!(
+            redaction.kinds(),
+            vec![
+                REDACTION_RELATIVE_PATH.to_string(),
+                REDACTION_SECRET.to_string()
+            ]
+        );
+
+        // Head secret: the AWS run corrupts the first segment, and the
+        // surviving suffix is an absolute-shape disclosure.
+        let redaction = redact_for_disclosure(&fixture(&[
+            "secret=",
+            "AKIAIOSFODNN7EXAMPLE",
+            "/etc/passwd",
+        ]));
+        assert_eq!(redaction.text(), "secret=<redacted>/etc/passwd");
+        assert_eq!(
+            redaction.kinds(),
+            vec![
+                REDACTION_ABSOLUTE_PATH.to_string(),
+                REDACTION_SECRET.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn backslash_boundary_short_sk_runs_stay_untouched() {
+        // The Windows path separator sits in prose-adjacent territory like
+        // `.` `@` `/`: `memo\sk-gmbh\kontakt.txt` is a relative path the path
+        // loops own, not a credential (base classified it wholesale as a
+        // relative path and admitted the note).
+        let redaction = redact_for_disclosure("memo\\sk-gmbh\\kontakt.txt");
+        assert_eq!(redaction.text(), "<path>");
+        assert_eq!(redaction.kinds(), vec![REDACTION_RELATIVE_PATH.to_string()]);
+    }
+
+    #[test]
+    fn embedded_secret_scan_treats_whitespace_and_path_punctuation_as_boundaries() {
+        for (text, expected) in [
+            ("key=\nsk-live-abc123", "key=\n<redacted>"),
+            ("key=\tsk-live-abc123", "key=\t<redacted>"),
+            (
+                "Authorization:\nBearer 9f8e7d6c5b4a3f2e1d0c9b8a",
+                "Authorization:\nBearer <redacted>",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+    }
+
+    #[test]
+    fn combined_separator_tokens_do_not_leak_the_secret() {
+        for (text, expected) in [
+            ("token:ghp_0123456789abcdef=1", "token:<redacted>=1"),
+            ("api_key:sk-live-abc123=x", "api_key:<redacted>=x"),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+    }
+
+    #[test]
+    fn backticked_canonical_scheme_still_arms_in_header_context() {
+        for (text, expected) in [
+            (
+                "Authorization: `Bearer` qqq",
+                "Authorization: `Bearer` <redacted>",
+            ),
+            (
+                "Authorization:`Bearer` qqq",
+                "Authorization:`Bearer` <redacted>",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+    }
+
+    #[test]
+    fn backticked_bearer_word_is_prose_not_an_auth_scheme() {
+        let redaction = redact_for_disclosure("`Bearer` tokens are rotated weekly");
+        assert!(!redaction.redacted(), "{redaction:?}");
     }
 
     /// The documented gap, pinned so it stays a decision rather than a
