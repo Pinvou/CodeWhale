@@ -2861,3 +2861,53 @@ async fn cancellation_interrupting_a_busy_script_error_getter_stays_cancelled() 
         "cancellation interrupting a render-path diagnostic getter must stay Cancelled: {result:?}"
     );
 }
+
+#[tokio::test]
+async fn cancellation_before_script_error_rendering_never_runs_diagnostic_getters() {
+    // The script-path counterpart of `cancellation_before_extraction_
+    // skips_diagnostic_getters`: the FIRST cancel check in `script_error`
+    // must classify a cancelled run as `Cancelled` before rendering the
+    // exception, because rendering (`err.to_string()`) invokes user
+    // `message`/`stack` getters on a real `Error`. The cancel lands
+    // synchronously inside the `log` host call on the line before the
+    // throw, so when the rejection reaches `script_error` the run is
+    // already cancelled and the diagnostic getter must never run
+    // afterwards; only the post-render re-check would hide the getter
+    // run behind a still-`Cancelled` classification.
+    let inner = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let driver = Arc::new(CancelOnLogDriver {
+        inner: inner.clone(),
+        cancel: cancel.clone(),
+        trigger: "cancel-before-render",
+        fired: AtomicBool::new(false),
+    });
+    let result = WorkflowVm::new()
+        .run_script_with_cancel(
+            r#"
+            await null;
+            const boom = new Error('unused');
+            Object.defineProperty(boom, 'message', {
+                get() { log('extracted'); return 'rendered-boom'; },
+            });
+            log('cancel-before-render');
+            throw boom;
+            "#,
+            json!(null),
+            driver as Arc<dyn WorkflowDriver>,
+            cancel,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancelled run must stay Cancelled: {result:?}"
+    );
+    assert!(
+        !inner
+            .events()
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::Log { message } if message == "extracted")),
+        "cancellation must win before the script error's diagnostic getters run: {:?}",
+        inner.events()
+    );
+}

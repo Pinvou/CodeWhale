@@ -36,6 +36,13 @@ export const CHANGELOG: ChangelogRelease[] = [
           "API-backed [search] providers now visibly degrade directly to the keyless Bing tail instead of routing through DuckDuckGo when unavailable: DuckDuckGo is unreachable from mainland-China networks (DNS poisoning plus SNI reset), while Bing serves its global and China endpoints without a key. The all-backends-down guidance names every keyed provider (tavily, bocha, metaso, baidu, volcengine, sofya) and the keyless routes (firecrawl, bing), and the web_search tool description no…"
         ],
         "itemCount": 4
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "TLS: the crypto provider migrated from ring to aws-lc-rs (rustls 0.23.48 deprecates the ring provider), so TLS 1.3 now offers the X25519MLKEM768 hybrid key share by default; aws-lc-sys raises C/asm build cost and binary size and adds platform build requirements (CMake for OpenHarmony, clang-cl for Windows ARM64). The vendored unicode-width 0.2.3 patch replaces the 0.2.2 patch for this workspace (parent Pinvou workspaces keep 0.2.2)."
+        ],
+        "itemCount": 1
       }
     ]
   },

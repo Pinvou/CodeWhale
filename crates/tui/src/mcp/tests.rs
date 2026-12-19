@@ -7665,6 +7665,75 @@ async fn in_session_refresh_scopes_follow_a_scope_qualified_refresh_response() {
 }
 
 #[tokio::test]
+async fn widened_refresh_response_does_not_escalate_the_recorded_grant() {
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+
+    let mock = OAuthMcpMock::spawn().await;
+    let url = mock.url();
+    // An established grant A ("read write") recorded on disk; the runtime is
+    // built with that grant as its refresh scopes.
+    seed_oauth_tokens_with_scope(
+        "wikiserver",
+        &url,
+        "cw-test-access",
+        "rt-live",
+        Some(1),
+        Some("read write"),
+    );
+    let config = mock_oauth_server_config(mock.addr);
+    let runtime =
+        oauth::McpOAuthRuntime::from_server_config("wikiserver", &config, Default::default())
+            .await
+            .unwrap()
+            .expect("stored tokens build a runtime");
+
+    // The provider answers the refresh with a strict superset of the grant
+    // (A+B). RFC 6749 §6 keeps the refresh token's grant fixed, so the
+    // broader response must not escalate what was granted: the retained
+    // grant A wins on both sides — the persisted record and the live
+    // manager's refresh scopes.
+    mock.set_token_scope("read write admin");
+    runtime
+        .force_refresh()
+        .await
+        .expect("refresh against the widening provider succeeds");
+
+    let stored = oauth::load_oauth_tokens("wikiserver", &url)
+        .unwrap()
+        .expect("refreshed tokens persisted");
+    assert_eq!(
+        stored.granted_scopes.as_deref(),
+        Some(&["read".to_string(), "write".to_string()][..]),
+        "a widened refresh response must not escalate the persisted original grant"
+    );
+
+    // The live manager must keep requesting grant A: the next in-session
+    // refresh sends exactly the original grant, never the widened scope.
+    runtime
+        .force_refresh()
+        .await
+        .expect("second refresh succeeds");
+    let bodies = mock.token_request_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "two forced refreshes, two token requests");
+    for body in bodies.iter() {
+        assert!(
+            body.contains("scope=read+write") || body.contains("scope=read%20write"),
+            "every refresh must send the recorded grant: {body}"
+        );
+        assert!(
+            !body.contains("admin"),
+            "the widened response scope must never enter a refresh request: {body}"
+        );
+    }
+    drop(bodies);
+    mock.task.abort();
+}
+
+#[tokio::test]
 async fn stored_tokens_still_load_when_the_authorization_server_omits_issuer() {
     let _env = crate::test_support::lock_test_env();
     let dir = tempfile::tempdir().unwrap();

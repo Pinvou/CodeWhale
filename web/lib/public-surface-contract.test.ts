@@ -437,7 +437,7 @@ done
       read: ["path", "offset?", "limit?"],
       write: ["path", "content"],
       edit: ["path", "edits"],
-      bash: ["command", "timeout?"],
+      bash: ["command", "timeout?", "justification?", "sandbox_permissions?"],
     });
     expect(matrix.toolSurface.deferred).toEqual({ Web: ["search", "fetch", "wait"] });
     expect(matrix.toolSurface.compatibility).toEqual({
@@ -470,6 +470,20 @@ done
     // always-active entry outside it), and the name loop below keeps the
     // matrix↔doc↔site alignment honest.
     expect(toolDoc).toContain("exactly seven model-facing names");
+    // Round-8 review fixes: the rlm action list gains its fifth model-facing
+    // action and the bash row gains its optional justification and
+    // sandbox_permissions parameters, both pinned against the source here so
+    // the doc cannot drift from ALL_ACTIONS / the BashTool schema again.
+    const toolDocFlat = toolDoc.replace(/\s+/g, " ");
+    expect(toolDocFlat).toContain(
+      "`rlm` owns `session_objects`, `open`, `eval`, `configure`, and `close` actions for a persistent sandboxed Python session",
+    );
+    expect(text("crates/tui/src/tools/rlm.rs")).toContain(
+      'const ALL_ACTIONS: &[&str] = &["session_objects", "open", "eval", "configure", "close"]',
+    );
+    expect(toolDocFlat).toContain(
+      "`command`, optional `timeout`, `justification`, `sandbox_permissions`",
+    );
     for (const name of matrix.toolSurface.defaultActive) {
       expect(toolDoc, name).toContain(`\`${name}\``);
       expect(toolsPage, name).toContain(name);

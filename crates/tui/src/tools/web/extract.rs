@@ -238,7 +238,9 @@ fn html_to_markdown_with_base_url(
                 // arm, and the Faithful-mode attribute serialization in
                 // htmd's anchor handling are not reproduced here, so the
                 // defaults must be pinned loudly instead of diverging
-                // silently.
+                // silently. The assert below pins this crate's `options()`
+                // call site; a changed htmd-side `Options::default()` value
+                // surfaces through the built-in-handler parity tests instead.
                 debug_assert_eq!(
                     handlers.options(),
                     &htmd::options::Options::default(),
