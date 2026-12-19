@@ -1559,11 +1559,14 @@ impl LiveRuntimeAuthority {
 struct LiveRuntimeAuthorityState {
     revision: u64,
     applied_revision: u64,
+    // Tracks full posture publications independently of guardrail-only edits.
+    full_mode_revision: u64,
     // Independent arming updates cannot replace an admitted mode.
     full_mode_pending: bool,
     authority: LiveRuntimeAuthority,
-    // While a bound message is running, approval observers must see its
-    // applied posture rather than the separately published next-turn state.
+    // While a bound message is running, observers see its applied posture
+    // unless an explicit full-mode update is pending. A pending full update
+    // is observable before it is applied, as on ordinary turns.
     bound_authority: Option<LiveRuntimeAuthority>,
 }
 
@@ -1572,11 +1575,17 @@ impl LiveRuntimeAuthorityState {
         Self {
             revision: 0,
             applied_revision: 0,
+            full_mode_revision: 0,
             full_mode_pending: false,
             authority,
             bound_authority: None,
         }
     }
+}
+
+enum PendingRuntimeAuthority {
+    Full(LiveRuntimeAuthority),
+    GuardrailArming(bool),
 }
 
 /// Runtime-facing view of the engine's exact live permission authority.
@@ -2124,6 +2133,7 @@ impl Engine {
         workspace: PathBuf,
         workspace_roots: Vec<PathBuf>,
         mode: AppMode,
+        observed_mode_revision: Option<u64>,
     ) {
         self.drop_all_steers().await;
         // Deferred tool activations belong to one
@@ -2229,7 +2239,22 @@ impl Engine {
         self.session.workspace = workspace.clone();
         self.session.workspace_roots =
             codewhale_core::normalize_workspace_roots(&workspace, &workspace_roots);
-        self.current_mode = mode;
+        {
+            let mut state = self
+                .live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if observed_mode_revision.is_some_and(|revision| revision != state.full_mode_revision) {
+                // A later explicit mode edit wins over the restored session's
+                // mode, even if an earlier mailbox drain consumed its wake.
+                self.current_mode = state.authority.mode;
+            } else {
+                self.current_mode = mode;
+                if !state.full_mode_pending {
+                    state.authority.mode = mode;
+                }
+            }
+        }
         self.config.model.clone_from(&self.session.model);
         self.config.workspace = workspace.clone();
         self.config.workspace_roots = self.session.workspace_roots.clone();
@@ -3001,7 +3026,7 @@ impl Engine {
         let _ = self.tx_event.send(Event::status(status)).await;
     }
 
-    fn take_pending_runtime_authority(&self) -> Option<LiveRuntimeAuthority> {
+    fn take_pending_runtime_authority(&self) -> Option<PendingRuntimeAuthority> {
         let mut state = self
             .live_runtime_authority
             .lock()
@@ -3009,24 +3034,23 @@ impl Engine {
         if state.applied_revision == state.revision {
             return None;
         }
-        let mut authority = state.authority.clone();
-        if !state.full_mode_pending {
-            // A guardrail-only publication must preserve the actual active
-            // posture and the resolved route's sandbox, including ordinary
-            // turns which installed a new mode while the update was pending.
-            authority.mode = self.current_mode;
-            authority.allow_shell = self.session.allow_shell;
-            authority.trust_mode = self.session.trust_mode;
-            authority.auto_approve = self.session.auto_approve;
-            authority.approval_mode = self.session.approval_mode;
-            authority.configured_sandbox_mode = self.api_config.sandbox_mode.clone();
-        }
+        let pending = if state.full_mode_pending {
+            PendingRuntimeAuthority::Full(state.authority.clone())
+        } else {
+            let armed = state
+                .authority
+                .ask_on_guardrail
+                .unwrap_or(self.session.ask_on_guardrail);
+            if let Some(bound) = state.bound_authority.as_mut() {
+                bound.ask_on_guardrail = Some(armed);
+            }
+            PendingRuntimeAuthority::GuardrailArming(armed)
+        };
         state.applied_revision = state.revision;
         state.full_mode_pending = false;
-        Some(authority)
+        Some(pending)
     }
 
-    #[cfg(test)]
     fn runtime_authority_snapshot(&self) -> LiveRuntimeAuthority {
         self.live_runtime_authority
             .lock()
@@ -3065,7 +3089,24 @@ impl Engine {
         let Some(authority) = self.take_pending_runtime_authority() else {
             return false;
         };
-        self.apply_runtime_authority(authority).await;
+        match authority {
+            PendingRuntimeAuthority::Full(authority) => {
+                self.apply_runtime_authority(authority).await
+            }
+            PendingRuntimeAuthority::GuardrailArming(armed) => {
+                if self.session.ask_on_guardrail != armed {
+                    self.session.ask_on_guardrail = armed;
+                    self.emit_session_updated().await;
+                    let state = if armed { "armed" } else { "disarmed" };
+                    let status = format!(
+                        "Runtime policy changed to: {} / {} (guardrail prompts {state})",
+                        self.current_mode.description(),
+                        self.session.approval_mode.permission_chip_label()
+                    );
+                    let _ = self.tx_event.send(Event::status(status)).await;
+                }
+            }
+        }
         true
     }
 
@@ -3641,15 +3682,24 @@ impl Engine {
                 self.apply_pending_runtime_authority().await;
             }
 
-            let (input, mode_bound) = match input {
+            let (input, mode_bound, observed_mode_revision) = match input {
                 EngineRunInput::Operation(op) => match *op {
                     Op::ModeBoundSendMessage(message) => (
                         EngineRunInput::Operation(Box::new(message.into_message())),
                         true,
+                        None,
                     ),
-                    other => (EngineRunInput::Operation(Box::new(other)), false),
+                    Op::SessionSyncModeObservation(sync) => {
+                        let (operation, revision) = sync.into_parts();
+                        (
+                            EngineRunInput::Operation(Box::new(operation)),
+                            false,
+                            Some(revision),
+                        )
+                    }
+                    other => (EngineRunInput::Operation(Box::new(other)), false, None),
                 },
-                other => (other, false),
+                other => (other, false, None),
             };
             match input {
                 EngineRunInput::IdleRetirement(request) => {
@@ -3687,6 +3737,9 @@ impl Engine {
                 EngineRunInput::Operation(op) => match *op {
                     Op::ModeBoundSendMessage(_) => {
                         unreachable!("mode-bound message already unpacked")
+                    }
+                    Op::SessionSyncModeObservation(_) => {
+                        unreachable!("session sync observation already unpacked")
                     }
                     Op::SendMessage {
                         content,
@@ -4092,9 +4145,16 @@ impl Engine {
                     }
                     Op::ChangeMode { .. } => {
                         // The mailbox payload may predate a newer posture that
-                        // was published while the channel was full. Apply the
-                        // single live snapshot so a stale queued ChangeMode
-                        // can never roll authority backward.
+                        // was published while the channel was full. Reapply
+                        // the live snapshot if an earlier operation (such as
+                        // SyncSession) consumed the pending change before
+                        // installing its own mode.
+                        if !self.apply_pending_runtime_authority().await {
+                            let authority = self.runtime_authority_snapshot();
+                            self.apply_runtime_authority(authority).await;
+                        }
+                    }
+                    Op::GuardrailArmingWake(_) => {
                         self.apply_pending_runtime_authority().await;
                     }
                     Op::SetDisallowedTools { tools } => {
@@ -4196,6 +4256,7 @@ impl Engine {
                             workspace,
                             workspace_roots,
                             mode,
+                            observed_mode_revision,
                         )
                         .await;
                     }

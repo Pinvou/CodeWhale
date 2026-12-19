@@ -926,6 +926,8 @@ pub fn op_to_protocol(op: &Op) -> wire_op::Op {
         // This binding is a process-local host guarantee, just like the
         // submission identity/security carrier. Project the message receipt.
         Op::ModeBoundSendMessage(message) => op_to_protocol(message.as_message()),
+        Op::GuardrailArmingWake(wake) => op_to_protocol(wake.as_receipt()),
+        Op::SessionSyncModeObservation(sync) => op_to_protocol(sync.as_operation()),
         Op::SendMessage {
             content,
             mode,
