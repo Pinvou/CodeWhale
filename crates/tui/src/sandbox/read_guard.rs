@@ -296,7 +296,11 @@ impl ReadDenylist {
     pub fn build(include_defaults: bool, extra: &[PathBuf], exempt: &[PathBuf]) -> Self {
         // Each exemption is kept in both spellings too, so exempting the path a
         // denial named (`/private/etc/sudoers` on macOS) reopens the rule it
-        // resolved from (`/etc/sudoers`), and vice versa.
+        // resolved from (`/etc/sudoers`), and vice versa. A firmlink-aliased
+        // exemption (`/System/Volumes/Data/…`) canonicalizes to itself on
+        // macOS, so no plain spelling is added and strict containment keeps
+        // plain-spelled rules armed — an alias exemption subtracts only rules
+        // under the alias itself (fail-closed).
         let exempt_normalized: Vec<PathBuf> = exempt
             .iter()
             .filter_map(|raw| configured_root(raw))
@@ -902,10 +906,12 @@ fn absolutize_raw(path: &Path) -> PathBuf {
 /// `canonicalize` fails on a path that does not exist, which is exactly the
 /// case for a read of a file that is about to be created — and also the case an
 /// evader would reach for. So on failure we walk up the RAW ancestor chain
-/// (each surviving `..` included) to the deepest ancestor that *does* exist,
-/// canonicalize that — resolving any symlinks, with the OS applying any `..`
-/// components above it in the secure order — and re-append the remaining
-/// components verbatim. The re-appended suffix comes from `components()`, not
+/// (each surviving `..` included) to the deepest ancestor that still
+/// canonicalizes — an existing ancestor whose canonicalization fails
+/// (`EACCES`, `ELOOP`) is skipped the same way, leaving the unverified rest
+/// verbatim, which can only under-match within the same privilege the caller
+/// already has — and re-append the remaining components verbatim, in original
+/// order. The re-appended suffix comes from `components()`, not
 /// `file_name()`: `file_name()` returns `None` for a `..`-terminated path, so
 /// a `file_name()` walk would silently drop a surviving `..` and fabricate a
 /// sibling of the resolved ancestor. A surviving `..` instead fails
@@ -919,16 +925,18 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     }
 
     let components: Vec<_> = absolute.components().collect();
+    // The walk visits ancestors leaf-first, so the remainder accumulates in
+    // reverse; the re-append below reverses it back into original order (a
+    // surviving `..` is order-insensitive — it is refused by the parser
+    // either way). Round 6: dropping that reversal scrambled every
+    // multi-component missing tail and mis-installed resolved spellings.
     let mut suffix: Vec<OsString> = Vec::new();
     for take in (1..components.len()).rev() {
-        // Collect the whole remainder below the candidate ancestor before
-        // testing it, so the suffix stays in original order with any `..`
-        // components intact.
         suffix.push(components[take].as_os_str().to_os_string());
         let parent: PathBuf = components[..take].iter().collect();
         if let Ok(resolved) = std::fs::canonicalize(&parent) {
             let mut out = resolved;
-            for name in &suffix {
+            for name in suffix.iter().rev() {
                 out.push(name);
             }
             return out;
@@ -938,7 +946,9 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 }
 
 /// Case-fold when — and only when — the platform's default filesystem is
-/// case-insensitive. Folding on Linux would deny `~/.SSH` on a system where
+/// case-insensitive (the same platform set execpolicy's private
+/// `platform_paths_are_case_insensitive` selects; keep the two in step).
+/// Folding on Linux would deny `~/.SSH` on a system where
 /// that is a genuinely different directory.
 fn fold_case_str(text: &str) -> String {
     if cfg!(any(target_os = "macos", target_os = "windows")) {
@@ -951,7 +961,10 @@ fn fold_case_str(text: &str) -> String {
 /// True when a machine-wide rule path contains the active home under any
 /// literal or canonicalized spelling. Used to keep the active root home (and
 /// any home beneath `/root` or `/var/root`) readable; comparing resolved
-/// spellings handles macOS `/private/var/root` and symlinked homes.
+/// spellings handles macOS `/private/var/root` and symlinked homes. The skip
+/// keys on the configured home directory, not the process euid: a non-root
+/// process with `HOME=/root` also skips those rules, and the OS's own
+/// permissions are what actually guard `/root` there.
 ///
 /// Containment includes equality, so a home set *inside* a machine-rule path
 /// (`HOME=/root/.ssh`) also skips that rule and lands the home-derived faces
@@ -975,7 +988,13 @@ fn machine_rule_contains_home(rule: &Path, home: &Path) -> bool {
             return false;
         };
         homes.iter().any(|home| {
-            parse_containment_path(home).is_ok_and(|home_parsed| rule_parsed.contains(&home_parsed))
+            parse_containment_path(home).is_ok_and(|home_parsed| {
+                // Non-strict `contains` on purpose: a rule containing an
+                // alias-prefix of the home (macOS firmlink spelling) masks
+                // the same workspace the plain spelling would, so the skip
+                // must fire for the alias too.
+                rule_parsed.contains(&home_parsed)
+            })
         })
     })
 }
@@ -1640,6 +1659,63 @@ mod tests {
             .expect_err("a not-yet-existing path under a denied root must still be denied");
     }
 
+    /// Round-6 regression pin: the raw-ancestor walk visits ancestors
+    /// leaf-first, so the re-append must reverse the accumulated remainder
+    /// back into original order. A multi-component missing tail resolved to
+    /// the scrambled reverse (`…/leaf/ccc/bb`) would mis-install a rule's
+    /// `parsed_resolved` spelling and mis-compare every candidate below it.
+    #[test]
+    fn canonicalize_best_effort_reappends_multi_component_tails_in_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("a");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let expected_base = std::fs::canonicalize(&base).expect("canonicalize base");
+
+        let missing_tail = base.join("bb").join("ccc").join("leaf");
+        let resolved = canonicalize_best_effort(&missing_tail);
+        assert_eq!(
+            resolved,
+            expected_base.join("bb").join("ccc").join("leaf"),
+            "a multi-component missing tail must be re-appended in original order, got {resolved:?}"
+        );
+        // The single-component tail is trivially order-stable; pin it too so
+        // a future rewrite keeps both shapes correct.
+        let single = base.join("only");
+        assert_eq!(
+            canonicalize_best_effort(&single),
+            expected_base.join("only")
+        );
+    }
+
+    /// End-to-end round-6 pin: a rule configured before its target exists,
+    /// spelled through a symlink alias, must still deny a direct read of the
+    /// true location once the tree appears. The rule's resolved spelling is
+    /// what carries the alias resolution — scrambled, it points somewhere
+    /// else and the read slips through (the literal spellings differ, so
+    /// nothing else catches it).
+    #[test]
+    #[cfg(unix)]
+    fn symlink_aliased_preconfigured_rule_with_missing_tail_still_denies() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).expect("mkdir");
+        let link = tmp.path().join("mylink");
+        std::os::unix::fs::symlink(&vault, &link).expect("symlink");
+
+        // Pre-configure the rule against the alias while `new/keys` does not
+        // exist yet — the deny list snapshots the rule's spellings here.
+        let rule = link.join("new").join("keys");
+        let list = denylist_for(std::slice::from_ref(&rule));
+
+        // The tree appears under the real location afterwards.
+        let seeded = vault.join("new").join("keys");
+        std::fs::create_dir_all(&seeded).expect("mkdir");
+        std::fs::write(seeded.join("id_ed25519"), "KEY").expect("write");
+
+        list.check(&seeded.join("id_ed25519"))
+            .expect_err("the pre-configured aliased rule must deny the true location");
+    }
+
     #[test]
     fn env_files_are_denied_but_committed_placeholders_are_not() {
         let list = ReadDenylist::build(true, &[], &[]);
@@ -1815,6 +1891,51 @@ mod tests {
             assert!(
                 list.check(Path::new(prefix)).is_err(),
                 "read_guard defaults must cover generic inventory absolute prefix {prefix:?}"
+            );
+        }
+    }
+
+    /// The home-rooted extras that ALSO exist as inventory component/tail
+    /// faces (`.config/gh/hosts.yml`, `.gradle/gradle.properties`, `_netrc`,
+    /// `.my.cnf`, `.pypirc`) are hand-maintained in both files on purpose:
+    /// the guard installs the `~/`-subtree face, the inventory carries the
+    /// component-anywhere/tail face for its own callers, and neither list can
+    /// derive the other (different match semantics). This pin fails when
+    /// either side is renamed or dropped without reconciling the other, so
+    /// the live drift this consolidation exists to close cannot silently
+    /// reopen between the two files.
+    #[test]
+    fn home_extras_with_inventory_counterparts_stay_in_sync() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let defaults = default_denied_subtrees_for_home(Some(home));
+        for (extra, face) in [
+            (".config/gh/hosts.yml", "tail"),
+            (".gradle/gradle.properties", "tail"),
+            ("_netrc", "component"),
+            (".my.cnf", "component"),
+            (".pypirc", "component"),
+        ] {
+            let rel = Path::new(extra);
+            assert!(
+                defaults.iter().any(|(path, _)| path.ends_with(rel)),
+                "read-guard extra {extra:?} vanished from the defaults; \
+                 reconcile the inventory {face} face"
+            );
+            let components: Vec<&str> = extra.split('/').collect();
+            let carried = match face {
+                "tail" => codewhale_execpolicy::sensitive_paths::SENSITIVE_PATH_TAILS
+                    .contains(&components.as_slice()),
+                _ => {
+                    components.len() == 1
+                        && codewhale_execpolicy::sensitive_paths::SENSITIVE_COMPONENT_NAMES
+                            .contains(&components[0])
+                }
+            };
+            assert!(
+                carried,
+                "inventory {face} face for {extra:?} vanished; reconcile the read-guard extra"
             );
         }
     }

@@ -1979,8 +1979,8 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
     Ordinary source, `Cargo.toml`, `~/.gitconfig`, and the package-manager
     directories `~/.cargo` and `~/.npm` stay readable so builds and tests
     still work; only the credential files inside them (`~/.cargo/credentials`,
-    `~/.cargo/credentials.toml`, and `~/.npmrc`) are denied. Set `false` to
-    restore the pre-0.9.12 full-disk-read behavior.
+    `~/.cargo/credentials.toml`) and the home-root `~/.npmrc` are denied. Set
+    `false` to restore the pre-0.9.12 full-disk-read behavior.
   - `sandbox_denied_read_paths` (list of paths): additional denied subpaths.
     `~` expands. These can never be exempted.
   - `sandbox_read_denylist_exempt` (list of paths): subtract a path from the
