@@ -1700,11 +1700,21 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
 /// bytes key, so it is still not recorded in the memo — the doctrine the
 /// next reader must preserve. (The witness work cap is per-call state and
 /// needs no guard here.)
+///
+/// Round 17 review: the xAI pair-proof pool joins the predicate. The
+/// strict gate's pinned-value judge charges it, but only the xAI lane
+/// refills it — a thread that ran the xAI lane earlier can reach the
+/// strict gate with the pool drained, and without this arm that
+/// drained-availability verdict WOULD be recorded in the bytes-keyed
+/// memo, freezing a state-dependent verdict behind a state-free key. The
+/// pool is deliberately not refilled here: a refill between xAI tools
+/// would reset the xAI walk's own budget mid-lane and unbound its work.
 fn strict_gate_budgets_drained() -> bool {
     PATTERN_BUDGET_EXHAUSTED_THIS_TOOL.with(|cell| cell.get())
         || PAIR_JUDGE_CALLS_LEFT.with(|cell| cell.get()) == 0
         || ANYOF_VALUE_CHASE_CALLS_LEFT.with(|cell| cell.get()) == 0
         || COVERAGE_PIN_CHASE_CALLS_LEFT.with(|cell| cell.get()) == 0
+        || XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.get()) == 0
 }
 
 /// Round 33 (fresh r6 review): one memoized gate verdict — a pure
@@ -6991,9 +7001,14 @@ fn parent_keyword_collides(obj: &Map<String, Value>, key: &str, branch_value: &V
     //     EMPTY and the `local_properties` arm (which requires a non-empty
     //     map) falls through to the authored-declaration arm.
     //
-    // Both collapses now refuse this shape: the authored union ships, the
-    // prune's universe is unchanged, and the widening is gone. Availability
-    // cost only — an over-collision keeps the authored union, never widens.
+    // Both collapses now refuse this shape: the authored union ships, and
+    // the widening is gone. (Round-17 truthing: "the prune's universe is
+    // unchanged" no longer holds verbatim — the r16 supplier-consulting
+    // prune resolves the union's own `required` in the same pass, and a
+    // branch whose properties map is empty keeps the founding bet, so the
+    // demand can drop there; founding-bet-consistent, availability only.)
+    // Availability cost only — an over-collision keeps the authored
+    // union, never widens.
     let required_covered_by_incoming =
         obj.get("required")
             .and_then(Value::as_array)
@@ -7883,8 +7898,12 @@ fn compile_documented_pattern_charging(
         // `[^\u0000-\uFFFF]` is empty over UTF-16 code units for the same
         // reason.
         || has_empty_ecma_class(pattern)
-        || normalize_short_hex_escapes(&pattern.to_ascii_lowercase())
-            .contains("[^\\u0000-\\uffff]")
+        // Round 17 review: the negated-full-BMP screen parses the class
+        // body instead of matching two byte spellings — any spelling of a
+        // class whose body covers the whole BMP range refuses (an extra
+        // class member, mixed-case hex, an extra range), and a body the
+        // parse cannot prove covering keeps the pre-r17 behavior.
+        || negated_class_covers_all_bmp_units(&normalize_short_hex_escapes(pattern))
     {
         return PatternCompileOutcome::Final(None);
     }
@@ -8190,6 +8209,140 @@ fn has_empty_ecma_class(pattern: &str) -> bool {
             _ => {}
         }
         index += 1;
+    }
+    false
+}
+
+/// Round 17 review (execution-proven): the wire-empty negated-class
+/// screen. Over UTF-16 code units a negated class `[^BODY]` matches
+/// nothing exactly when BODY's union covers every BMP code unit
+/// (surrogates included) — the wire cannot match any string, while the
+/// Rust scalar oracle judges astral members fine, so a pin-free node
+/// carrying `pattern: "[^\u0000-\uFFFF ]"` beside an astral `enum`
+/// member shipped `strict: true` callable by nothing (the r15 fix closed
+/// exactly two spellings with a byte needle; any other spelling of the
+/// same class slipped it). This screen parses each negated class body
+/// into `(lo, hi)` ranges — literal chars, `\uXXXX` escapes
+/// (case-insensitive), and `X-Y` ranges between literal endpoints — and
+/// refuses when the parseable elements alone already cover the full BMP
+/// range. Constructs the parse cannot bound (`\d`, `\w`, `\s`,
+/// `\p{…}`, `\cX`, backreferences, the braced `\u{…}` spelling) can only
+/// ENLARGE a class body's union — every ECMA class element adds to it —
+/// so a covering verdict from the parseable subset is sound, and a
+/// non-covering body gets no verdict here (the compile/parse machinery
+/// downstream keeps judging it as before). Ranges with escape endpoints
+/// are left unparsed for the same conservative reason.
+fn negated_class_covers_all_bmp_units(pattern: &str) -> bool {
+    /// One class element as an exactly-bounded code point: a literal char
+    /// or a `\uXXXX` escape (returned with its width in chars). Any other
+    /// escape is an element the parse cannot bound — `None`.
+    fn bounded_class_element(chars: &[char]) -> Option<(u32, usize)> {
+        match chars.first()? {
+            '\\' => {
+                if chars.get(1) == Some(&'u') {
+                    let hex: String = chars.get(2..6)?.iter().collect();
+                    let well_formed = hex.len() == 4 && hex.chars().all(|c| c.is_ascii_hexdigit());
+                    let value = u32::from_str_radix(&hex, 16).ok()?;
+                    well_formed.then_some((value, 6))
+                } else {
+                    None
+                }
+            }
+            c => Some((*c as u32, 1)),
+        }
+    }
+
+    const BMP_MAX: u32 = 0xFFFF;
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                index += 2;
+                continue;
+            }
+            '[' if chars.get(index + 1) == Some(&'^') => {
+                let mut ranges: Vec<(u32, u32)> = Vec::new();
+                let mut cursor = index + 2;
+                let mut terminated = false;
+                while cursor < chars.len() {
+                    if chars[cursor] == ']' {
+                        terminated = true;
+                        break;
+                    }
+                    match bounded_class_element(&chars[cursor..]) {
+                        Some((lo, width)) => {
+                            if chars.get(cursor + width) == Some(&'-')
+                                && chars
+                                    .get(cursor + width + 1)
+                                    .is_some_and(|next| *next != ']')
+                            {
+                                match bounded_class_element(&chars[cursor + width + 1..]) {
+                                    Some((hi, hi_width)) => {
+                                        if lo <= hi {
+                                            ranges.push((lo, hi));
+                                        }
+                                        cursor += width + 1 + hi_width;
+                                    }
+                                    None => {
+                                        // An unbounded endpoint: the `-` and
+                                        // it are elements the parse cannot
+                                        // bound — keep the bounded start
+                                        // alone and move on.
+                                        ranges.push((lo, lo));
+                                        cursor += width;
+                                    }
+                                }
+                            } else {
+                                ranges.push((lo, lo));
+                                cursor += width;
+                            }
+                        }
+                        None => {
+                            cursor += 2;
+                        }
+                    }
+                }
+                if terminated {
+                    // Sweep the merged ranges over the BMP: covering means
+                    // no gap below 0xFFFF survives.
+                    let mut next = 0u32;
+                    ranges.sort_unstable();
+                    for (lo, hi) in ranges {
+                        if lo > next {
+                            break;
+                        }
+                        next = next.max(hi);
+                        if next >= BMP_MAX {
+                            return true;
+                        }
+                    }
+                    // Not covering: keep scanning for a later class.
+                    index = cursor + 1;
+                    continue;
+                }
+                // Unterminated class: bail out of this pattern.
+                return false;
+            }
+            '[' => {
+                // A positive class is skipped wholesale; it contributes
+                // nothing to a negated-class verdict.
+                let mut cursor = index + 1;
+                while cursor < chars.len() {
+                    match chars[cursor] {
+                        '\\' => cursor += 2,
+                        ']' => break,
+                        _ => cursor += 1,
+                    }
+                }
+                index = if cursor < chars.len() {
+                    cursor + 1
+                } else {
+                    chars.len()
+                };
+            }
+            _ => index += 1,
+        }
     }
     false
 }
@@ -9357,13 +9510,23 @@ fn value_clears_bounds_with(
         // cleared both arms above (`{"enum":[3],"multipleOf":0.7}` probed
         // shipping strict with an empty wire value set; 3/0.7 = 30/7 is
         // not an integer under either the exact-rational or the IEEE
-        // reading). The verdict lands only when both readings agree;
-        // where they diverge — the representation-error zone the
-        // disclosed fractional residual describes — the arm abstains and
-        // the member keeps shipping.
+        // reading). The verdict lands only when both readings agree.
+        // Round 17 review (execution-proven): an ABSTAINING verdict here
+        // used to keep the member shipping — the old direction the r16
+        // window-scan fix (`Undecidable` refuses) deliberately left
+        // behind. The abstain zones are exactly the undecidable ones (a
+        // subnormal multiple, an edge shift past i128, a rounding
+        // disagreement): `{"type":"integer","enum":[5],"multipleOf":3e-320}`
+        // shipped strict with 5 the only candidate and 3e-320|5 provably
+        // false, and the wrapper witness's member funnel certified the
+        // same empty language through the coverage arm. An abstain now
+        // fails the member closed — the same unjudgeable-refuses line the
+        // window scans drew, availability-only under both wire models.
+        // The zero member stays exempt: `0` is a multiple of every
+        // nonzero multiple exactly, abstention or not (the r43 zero pin).
         if let Some(integral) = bounds_number(value)
-            && let Some(satisfies) = fractional_multiple_verdict(integral, number, multiple)
-            && !satisfies
+            && integral != 0
+            && !fractional_multiple_verdict(integral, number, multiple).unwrap_or(false)
         {
             return false;
         }
@@ -12566,19 +12729,6 @@ fn window_edge(
     }
 }
 
-/// Whether the documented numeric bounds of the two sides admit no common
-/// number: the lower edges and upper edges combine per side — the stricter
-/// of the two spellings when a node carries both forms — and the windows
-/// cross when the combined lower edge sits past the combined upper edge
-/// (inclusive/exclusive forms compare exactly at the boundary).
-/// Fractional/integer intersections are not chased here — the same
-/// disclosed line the per-node crossing arm draws (round 35 adds the
-/// joint-window `multipleOf` scan below; the fractional-EDGE joint
-/// window still abstains).
-/// (Round 35 doc repair, fresh r8 review: this block sat glued onto the
-/// `NumericForcing` enum's doc since the round-23 doc surgery — the
-/// stranded-foreign-paragraph class the round-30/31/33 doc waves
-/// believed finished.)
 /// The three-way verdict of the fractional-lattice decision below.
 ///
 /// Round-16 review P1 (live-proven): the round-6 overflow abstain from
@@ -12598,6 +12748,22 @@ enum FractionalLatticeDecision {
     Undecidable,
 }
 
+/// Whether the documented numeric bounds of the two sides admit no common
+/// number: the lower edges and upper edges combine per side — the stricter
+/// of the two spellings when a node carries both forms — and the windows
+/// cross when the combined lower edge sits past the combined upper edge
+/// (inclusive/exclusive forms compare exactly at the boundary).
+/// Fractional/integer intersections are not chased here — the same
+/// disclosed line the per-node crossing arm draws (round 35 adds the
+/// joint-window `multipleOf` scan below; the fractional-EDGE joint
+/// window still abstains).
+/// (Round 35 doc repair, fresh r8 review: this block sat glued onto the
+/// `NumericForcing` enum's doc since the round-23 doc surgery — the
+/// stranded-foreign-paragraph class the round-30/31/33 doc waves
+/// believed finished. Round 17 review: the block sat glued onto the
+/// `FractionalLatticeDecision` enum's doc after the r16 wave inserted the
+/// enum above this function — the same class again; the paragraph is back
+/// on its function.)
 fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     // One edge per side, combined from both documented spellings: the
     // window's true boundary is the stricter of `minimum`/`exclusiveMinimum`
@@ -12946,7 +13112,18 @@ fn numeric_windows_cross(a: &Map<String, Value>, b: &Map<String, Value>) -> bool
         return undecidable_bounded_multiple(a, b);
     };
     if let (Some(lower), Some(upper)) = (a_lower.exact, b_upper.exact) {
-        return lower > upper || (lower == upper && !(a_lower.inclusive && b_upper.inclusive));
+        if lower > upper || (lower == upper && !(a_lower.inclusive && b_upper.inclusive)) {
+            return true;
+        }
+        // Round 17 review (execution-proven): the exact-bounds spelling
+        // returned the bounds-only verdict directly, so the round-45 guard
+        // below never ran for it — a bounded window with a `multipleOf` no
+        // sound scan admitted certified (`{number,5,5,multipleOf:3e-40}`
+        // beside `{minimum:5,maximum:5}`: provably empty, certified). The
+        // guard itself stays silent when no `multipleOf` is in play or a
+        // sound scan admitted a witness, so every keep-side the shortcut
+        // served (`[5,5]×5`, the integral scan admits) is unchanged.
+        return undecidable_bounded_multiple(a, b);
     }
     let projected_crosses = a_lower.projected > b_upper.projected
         || (a_lower.projected == b_upper.projected && !(a_lower.inclusive && b_upper.inclusive));
@@ -13731,6 +13908,20 @@ fn inject_properties_on_bare_objects(schema: &mut Value) {
 /// narrowing count needs the prune to clear a `required` beside
 /// `additionalProperties: true` before the single-branch collapse can
 /// land (the r27 pin).
+///
+/// Round 17 review (execution-proven): a `not` body joins the abstention
+/// set. Its `properties`/`required` declarations apply to the same
+/// instance through the inversion — `not:{properties:{a:…}}` matches
+/// every `a`-absent instance vacuously, so the body DEMANDS `a`'s
+/// presence the node's own sources never declare — and its inverted
+/// match semantics are not a plain name supply the prune could resolve.
+/// `{"required":["a"],"not":{"required":["b"]}}` shipped with `a`
+/// silently dropped (authored FAIL on `{}`, shipped PASS, no note, on
+/// every non-strict lane; the strict gate refuses `not` wholesale, so
+/// strict lanes ship authored). Abstaining is the fail-closed direction:
+/// the authored `required` survives verbatim. The branch collector and
+/// the conditional-supplier read both route through this predicate, so
+/// branch-embedded and conditional-embedded `not` bodies abstain too.
 fn node_offers_unlisted_names(obj: &Map<String, Value>) -> bool {
     obj.iter().any(|(key, value)| match key.as_str() {
         "patternProperties" => matches!(value, Value::Object(map) if !map.is_empty()),
@@ -13738,6 +13929,7 @@ fn node_offers_unlisted_names(obj: &Map<String, Value>) -> bool {
             matches!(value, Value::Object(_) | Value::Bool(true))
         }
         "$ref" | "$dynamicRef" | "$recursiveRef" => true,
+        "not" => true,
         _ => false,
     })
 }
@@ -13774,11 +13966,12 @@ fn conditional_supplier_demand_names(value: &Value, out: &mut Vec<String>) -> bo
 /// Draft-7/2019-09 array-form conditional values contribute their entries
 /// directly. Returns true when the branch carries a source that can
 /// supply unlisted names (`additionalProperties` schema/`true`,
-/// `patternProperties`, `$ref`), in which case the prune must abstain
-/// entirely. Demand-side names of CONDITIONAL bodies (`required` arrays,
-/// array entries) are read by [`conditional_supplier_demand_names`], the
-/// entry point the conditional-supplier loops use — a composition
-/// branch's own bare `required` keeps the branch-level founding bet.
+/// `patternProperties`, `$ref`, a `not` body — the r17 abstention), in
+/// which case the prune must abstain entirely. Demand-side names of
+/// CONDITIONAL bodies (`required` arrays, array entries) are read by
+/// [`conditional_supplier_demand_names`], the entry point the
+/// conditional-supplier loops use — a composition branch's own bare
+/// `required` keeps the branch-level founding bet.
 fn collect_same_instance_branch_names(branch: &Value, out: &mut Vec<String>) -> bool {
     #[cfg(test)]
     BRANCH_NAME_WALKS.with(|cell| cell.set(cell.get() + 1));
@@ -28930,16 +29123,6 @@ fn merge_schema_intersection_bounded(
     if !narrow_instance_data_to_intersected_type(&mut merged) {
         return None;
     }
-    // Fresh r15 (P1-2): a merged `required` entry the merged `properties`
-    // map does not declare manufactures exactly the shape the next pass's
-    // dangling-required prune guts — the composition that made the name
-    // meaningful is gone, so the demand silently vanishes and the two
-    // documented passes disagree (pass 1 ships the exact authored
-    // contract, pass 2 the gutted one; live-proven at the r15 head).
-    // Declining keeps the authored composition, whose founding-bet
-    // resolution then applies ONCE, stably, instead of landing a shape
-    // that flips between passes. Availability only — the authored union
-    // ships.
     // Fresh r15 (P1-2): a merged `required` entry the merged `properties`
     // map does not declare manufactures exactly the shape the next pass's
     // dangling-required prune guts — the composition that made the name
@@ -51986,6 +52169,347 @@ mod strict_fixwave_r49 {
                 note.contains("`x`"),
                 "the genuine drop still carries its note: {note}"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod strict_fixwave_r17 {
+        use super::*;
+        use serde_json::json;
+
+        fn r17_tool(name: &str, input_schema: Value) -> Tool {
+            Tool {
+                tool_type: None,
+                name: name.to_string(),
+                description: name.to_string(),
+                input_schema,
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: Some(true),
+                cache_control: None,
+                strict_preparer_refusal: false,
+            }
+        }
+
+        fn r17_strict_of(schema: Value) -> Option<bool> {
+            let mut tools = vec![r17_tool("r17probe", schema)];
+            prepare_tools_for_strict_mode(&mut tools);
+            tools[0].strict
+        }
+
+        // ---- Round-17 review P1: the prune abstains beside a `not` body ------
+
+        #[test]
+        fn prune_spares_a_required_beside_a_not_required_body() {
+            // Round-17 review (execution-proven): the prune's supplier scan
+            // never consulted `not` bodies, so the authored demand beside one
+            // silently vanished (`{"required":["a"],"not":{"required":["b"]}}`
+            // shipped without `a`; authored FAIL on `{}`, shipped PASS, no
+            // note). `not` now joins `node_offers_unlisted_names`' abstention
+            // set — the branch collector and the conditional-supplier read
+            // route through the same predicate.
+            let mut doc = json!({
+                "type": "object",
+                "required": ["a"],
+                "not": {"required": ["b"]}
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc.get("required"),
+                Some(&json!(["a"])),
+                "a `not` sibling must spare the authored required"
+            );
+            // Control: the founding bet still fires without a `not` sibling.
+            let mut plain = json!({"type": "object", "required": ["a"]});
+            sanitize(&mut plain);
+            assert!(
+                plain.get("required").is_none(),
+                "the not-free founding bet still prunes"
+            );
+        }
+
+        #[test]
+        fn prune_spares_a_required_beside_a_not_properties_body() {
+            // The same hole with the properties spelling: the probe measured
+            // `{"required":["a"],"not":{"properties":{"b":{…}}}}` widening the
+            // contract (shipped PASS on `{"b":"s"}` which authored rejected).
+            let mut doc = json!({
+                "type": "object",
+                "required": ["a"],
+                "not": {"properties": {"b": {"type": "number"}}}
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc.get("required"),
+                Some(&json!(["a"])),
+                "a `not` properties sibling must spare the authored required"
+            );
+        }
+
+        #[test]
+        fn prune_spares_a_required_beside_a_not_inside_a_branch() {
+            // Branch-embedded: the collector descends allOf branches but not
+            // their `not` bodies; the shared predicate abstains for both.
+            let mut doc = json!({
+                "type": "object",
+                "required": ["a"],
+                "allOf": [{"not": {"required": ["b"]}}]
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc.get("required"),
+                Some(&json!(["a"])),
+                "a branch-embedded `not` must spare the authored required"
+            );
+        }
+
+        #[test]
+        fn prune_spares_a_required_beside_a_not_inside_a_conditional_body() {
+            // Conditional-embedded: the demand-side read delegates to the same
+            // predicate, so a `then` body carrying `not` abstains too.
+            let mut doc = json!({
+                "type": "object",
+                "required": ["a"],
+                "if": {"required": ["c"]},
+                "then": {"not": {"properties": {"a": {"type": "number"}}}}
+            });
+            sanitize(&mut doc);
+            assert_eq!(
+                doc.get("required"),
+                Some(&json!(["a"])),
+                "a conditional-embedded `not` must spare the authored required"
+            );
+        }
+
+        // ---- Round-17 review P1: the exact-bounds shortcut consults the guard
+
+        #[test]
+        fn pair_exact_bounds_fall_through_to_the_bounded_window_guard() {
+            // Round-17 review (execution-proven): the exact-bounds spelling of
+            // `numeric_windows_cross` returned the bounds-only verdict directly,
+            // so a bounded window with a `multipleOf` no sound scan admitted
+            // certified — provably empty (`3k = 5*10^40` has no integer k).
+            let a = json!({"type": "number", "minimum": 5, "maximum": 5, "multipleOf": 3e-40});
+            let b = json!({"minimum": 5, "maximum": 5});
+            let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+            assert!(
+                !schema_pair_satisfiable(&a, &b, &Value::Null, 0, &mut budget),
+                "a provably empty exact-bounds window must refuse"
+            );
+            // Keep-side: the integral scan admits `[5,5] x 5` exactly as before
+            // (the guard stays silent when a sound scan admitted).
+            let keep = json!({"type": "number", "minimum": 5, "maximum": 5, "multipleOf": 5});
+            let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+            assert!(
+                schema_pair_satisfiable(&keep, &b, &Value::Null, 0, &mut budget),
+                "the integral keep-side the shortcut served still certifies"
+            );
+        }
+
+        #[test]
+        fn coverage_arm_branch_lattice_never_ships_strict() {
+            // Round-17 review (execution-proven): the wrapper residual leaked
+            // END-TO-END through the coverage arm — a lattice hidden inside the
+            // wrapper's `anyOf` branch was invisible to the pairwise
+            // fall-through, and the funnel shipped `strict: Some(true)` on a
+            // parameter language that is provably empty ({5} ∩ 3e-40·k = ∅):
+            // every strict call 400s. The member funnel's abstain-keeps arm was
+            // the load-bearing witness tooth; both it and the shortcut now
+            // fail closed, and this pin holds the funnel verdict.
+            let schema = json!({
+                "type": "object",
+                "properties": {
+                    "cfg": {
+                        "type": "object",
+                        "properties": {
+                            "n": {"type": "integer", "minimum": 5, "maximum": 5}
+                        },
+                        "required": ["n"],
+                        "additionalProperties": false,
+                        "anyOf": [{
+                            "type": "object",
+                            "properties": {"n": {"type": "integer", "minimum": 5, "maximum": 5,
+                                "anyOf": [{"type": "integer", "minimum": 5, "maximum": 5,
+                                           "multipleOf": 3e-40}]}},
+                            "required": ["n"],
+                            "additionalProperties": false
+                        }]
+                    }
+                },
+                "required": ["cfg"],
+                "additionalProperties": false
+            });
+            assert_ne!(
+                r17_strict_of(schema),
+                Some(true),
+                "a callable-by-nothing branch-lattice coverage shape must never ship strict"
+            );
+        }
+
+        #[test]
+        fn nested_union_branch_lattice_refuses_even_when_a_common_multiple_exists() {
+            // Round-17 review: the M-D discriminating pin the r16 receipt
+            // claimed. The composition-borne side (its numeric domain lives
+            // behind its OWN `anyOf`) is invisible to the top-level joint
+            // window, so the `unprovable_domains >= 2` screen refuses even
+            // though 15 = 3 x 5 admits all three sides — the disclosed
+            // availability cost, and the verdict that flips under the
+            // blessing-revert mutant (every revert-shaped M-D mutant leaves
+            // the r16 fixture green because its verdict comes from the
+            // pairwise fall-through regardless of the screen).
+            let w = json!({
+                "type": "number", "minimum": 1, "maximum": 20,
+                "anyOf": [{"type": "number", "minimum": 1, "maximum": 20,
+                           "anyOf": [{"type": "number", "multipleOf": 3}]}]
+            });
+            let other = json!({"type": "number", "minimum": 1, "maximum": 20, "multipleOf": 5});
+            let mut budget = STRICT_PAIR_JUDGE_CALL_BUDGET;
+            assert!(
+                !schema_pair_satisfiable(&w, &other, &Value::Null, 0, &mut budget),
+                "a composition-borne domain must disqualify the trio blessing even when satisfiable"
+            );
+        }
+
+        #[test]
+        fn joint_window_undecidable_lattice_refuses_the_trio() {
+            // Round-17 review: the trio twin of the pair-level P1-A pin — the
+            // `Undecidable` arm exists in the trio closure too, and this pin
+            // holds it (the r16 wave pinned only the pair).
+            let sides = [
+                json!({"type": "integer", "minimum": 5, "maximum": 5})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                json!({"type": "integer", "minimum": 5, "maximum": 5})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                json!({"type": "integer", "minimum": 5, "maximum": 5, "multipleOf": 3e-40})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ];
+            let refs: Vec<&Map<String, Value>> = sides.iter().collect();
+            assert!(
+                joint_windows_cross(&refs),
+                "an undecidable lattice on the joint window must refuse the trio"
+            );
+            // Keep-side: the integral lattice the joint window admits stays.
+            let keep_sides = [
+                json!({"type": "integer", "minimum": 5, "maximum": 5})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                json!({"type": "integer", "minimum": 5, "maximum": 5})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                json!({"type": "integer", "minimum": 5, "maximum": 5, "multipleOf": 5})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ];
+            let keep_refs: Vec<&Map<String, Value>> = keep_sides.iter().collect();
+            assert!(
+                !joint_windows_cross(&keep_refs),
+                "a jointly-admitted integral lattice keeps the trio"
+            );
+        }
+
+        // ---- Round-17 review P2: the member funnel fails closed on abstention
+
+        #[test]
+        fn a_member_beside_an_undecidable_multiple_fails_closed() {
+            // Round-17 review (execution-proven): `fractional_multiple_verdict`'s
+            // abstention (subnormal multiple, edge shift past i128) used to KEEP
+            // the member shipping — `{"type":"integer","enum":[5],"multipleOf":3e-320}`
+            // shipped strict callable by nothing (3e-320|5 provably false). The
+            // member funnel now refuses on abstention, the same line the window
+            // scans drew in r16.
+            let obj = json!({"enum": [5], "multipleOf": 3e-320});
+            assert!(
+                !value_clears_bounds_with(&json!(5), obj.as_object().unwrap(), None),
+                "a member the exact-decimal read cannot decide must not clear"
+            );
+            let shifted = json!({"enum": [5], "multipleOf": 3e-40});
+            assert!(
+                !value_clears_bounds_with(&json!(5), shifted.as_object().unwrap(), None),
+                "the past-i128-shift abstain zone fails closed too"
+            );
+            // Keep-side: zero is a multiple of every nonzero multiple exactly.
+            let zero = json!({"enum": [0], "multipleOf": 1e300});
+            assert!(
+                value_clears_bounds_with(&json!(0), zero.as_object().unwrap(), None),
+                "the zero member keeps its exact exemption"
+            );
+            // End-to-end: the L3 trigger refuses strict.
+            let schema = json!({
+                "type": "object",
+                "properties": {"n": {"type": "integer", "enum": [5], "minimum": 5,
+                                     "maximum": 5, "multipleOf": 3e-320}},
+                "required": ["n"]
+            });
+            assert_ne!(
+                r17_strict_of(schema),
+                Some(true),
+                "a pinned member beside an undecidable multiple must not ship strict"
+            );
+        }
+
+        // ---- Round-17 review P2: the wire-empty negated-class screen parses
+
+        #[test]
+        fn negated_class_extra_member_spelling_fails_closed() {
+            // Round-17 review (execution-proven): the r15 byte needle closed
+            // exactly two spellings of the wire-empty negated-full-BMP class;
+            // any other spelling of the same class slipped it and shipped
+            // strict callable by nothing over UTF-16 (an astral enum member).
+            // The screen now parses the class body, so an extra class member,
+            // mixed-case hex, or an extra range refuses identically.
+            let schema = json!({
+                "type": "object",
+                "properties": {"q": {"type": "string",
+                                     "pattern": "[^\\u0000-\\uFFFF ]",
+                                     "enum": ["\u{1F600}"]}},
+                "required": ["q"]
+            });
+            assert_ne!(
+                r17_strict_of(schema),
+                Some(true),
+                "the extra-member spelling of the wire-empty class must not ship strict"
+            );
+            // Unit: the parser's verdict table.
+            assert!(negated_class_covers_all_bmp_units("[^\\u0000-\\uffff]"));
+            assert!(negated_class_covers_all_bmp_units("[^\\u0000-\\uFFFF ]"));
+            assert!(negated_class_covers_all_bmp_units("[^\\u0000-\\uFFFFa-z]"));
+            assert!(!negated_class_covers_all_bmp_units("[^a]"));
+            assert!(!negated_class_covers_all_bmp_units("[a-z]"));
+            assert!(!negated_class_covers_all_bmp_units("[^\\u0000-\\u00FF]"));
+            assert!(!negated_class_covers_all_bmp_units("[^]"));
+        }
+
+        // ---- Round-17 review: the xAI pool joins the drained predicate ------
+
+        #[test]
+        fn the_xai_pair_proof_pool_counts_as_drained_for_the_gate_memo() {
+            // Round-17 review: the strict gate's pinned-value judge charges the
+            // xAI pair-proof pool but only the xAI lane refills it — without
+            // this arm a drained-availability verdict was recorded in the
+            // bytes-keyed memo, freezing a state-dependent verdict behind a
+            // state-free key.
+            let before = XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.get());
+            XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.set(0));
+            assert!(
+                strict_gate_budgets_drained(),
+                "a drained xAI pool must count as drained for the memo guard"
+            );
+            // The restore asserts the CELL (the predicate's other arms hold
+            // whatever budget state the thread's prior tests left — only the
+            // drained direction is discriminating here: dropping the arm turns
+            // this pin red).
+            XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.set(before));
+            assert_eq!(XAI_PAIR_PROOF_WORK_LEFT.with(|cell| cell.get()), before);
         }
     }
 }

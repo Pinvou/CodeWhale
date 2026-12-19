@@ -1804,7 +1804,8 @@ than widening the wire schema. Explicit `function.strict = false` is the
 official non-strict API entry: Codewhale preserves its original schema and
 description when its parameters prove a JSON object root and stay within the
 local relaxed-lane resource budgets, and fails closed for a root that does
-not (or for a schema that exceeds those budgets). A keyword the local object proof accepts can still be
+not (or for a schema that exceeds those budgets, or whose parameters carry a
+keyword outside the reviewed keyword set the proof accepts). A keyword the local object proof accepts can still be
 rejected by Moonshot's server (the vendor's OpenAPI document requires
 `function.parameters` to conform to MFJS without qualification); on the
 relaxed lane that rejection fails the whole request rather than dropping the

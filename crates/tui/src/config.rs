@@ -3497,7 +3497,11 @@ pub struct Config {
     /// engine turn loop, the per-step rebuild, the child sub-agent, and the
     /// preview surface; the doctor reports the resolved wire and local DS4
     /// route) — there is no route-scoped gate:
-    /// `strict_tool_mode_for_route` survives for its tests only. The
+    /// `strict_tool_mode_for_route` survives for its tests only. The ACP
+    /// server's outbound tool listing does not pass through the funnel
+    /// (pre-existing shape: a strict flag set there ships neither reshaping
+    /// nor forced tool choice, with no diagnostic — round-17 review
+    /// disclosure). The
     /// reshaping follows DeepSeek's strict documents and would otherwise
     /// strip keywords other providers document (e.g. OpenAI's
     /// `minItems`/`maxItems`), so the flag is meant for routes whose wire
