@@ -20645,6 +20645,271 @@ async fn change_mode_refreshes_session_prompt_and_updates_session() {
 }
 
 #[tokio::test]
+async fn mode_bound_message_restores_profiles_before_idle_child_followup() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tools::subagent::SubAgentCompletion;
+    use crate::tui::approval::ApprovalMode;
+    use codewhale_execpolicy::{PermissionAction, Ruleset, ToolAskRule};
+
+    let workspace = tempdir().expect("workspace");
+    fs::write(
+        workspace.path().join("fixture.txt"),
+        "isolated policy fixture",
+    )
+    .unwrap();
+    let model = Arc::new(MockLlmClient::new(vec![
+        canned::tool_call_turn("bound-read", "read", r#"{"path":"fixture.txt"}"#),
+        canned::simple_text_turn("bound complete"),
+        canned::tool_call_turn("idle-read", "read", r#"{"path":"fixture.txt"}"#),
+        canned::simple_text_turn("idle complete"),
+    ]));
+    let config = deterministic_engine_config(workspace.path());
+    let mut deny = ToolAskRule::file_path("read_file", "fixture.txt");
+    deny.action = PermissionAction::Deny;
+    config.exec_policy_engine.set_approval_profile_rulesets(
+        Ruleset::user(vec![], vec![]).with_ask_rules(vec![deny]),
+        Ruleset::user(vec![], vec![]),
+    );
+    let api = Config::default();
+    let (engine, handle) = Engine::new_with_model_client(config, &api, model.clone());
+    let completion_tx = engine.tx_subagent_completion.clone();
+    let owner_session_id = engine.session.id.clone();
+    // The standing setting has changed before the user submission reaches the
+    // engine. The admitted message still requests bypass, and the next
+    // autonomous child-completion turn must use the standing profile.
+    handle
+        .try_send(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: true,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(false),
+        })
+        .unwrap();
+    let mut op = external_user_message_op("Read the isolated fixture", AppMode::Agent, &api);
+    if let Op::SendMessage {
+        auto_approve,
+        approval_mode,
+        ..
+    } = &mut op
+    {
+        *auto_approve = true;
+        *approval_mode = ApprovalMode::Bypass;
+    } else {
+        unreachable!()
+    }
+    assert!(
+        handle
+            .send_mode_bound_message(Op::ListSubAgents)
+            .await
+            .is_err()
+    );
+    handle.send_mode_bound_message(op).await.unwrap();
+    let run = tokio::spawn(engine.run());
+    let read_result = async |id: &str| {
+        let mut result = None;
+        let mut events = handle.rx_event.write().await;
+        loop {
+            let event = tokio::time::timeout(model_turn_event_timeout(), events.recv())
+                .await
+                .unwrap()
+                .expect("engine event");
+            match event {
+                Event::ToolCallComplete {
+                    id: observed,
+                    result: value,
+                    ..
+                } if observed == id => {
+                    result = Some(value.is_ok());
+                }
+                Event::TurnComplete { .. } => {
+                    break result.expect("the fixture read was evaluated");
+                }
+                _ => {}
+            }
+        }
+    };
+    assert!(
+        read_result("bound-read").await,
+        "admitted bypass profile permits the isolated fixture read"
+    );
+    // A queued snapshot acts as a barrier after the SendMessage processing,
+    // including restoration, without starting a replacement turn.
+    handle.get_session_snapshot().await.unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Suggest
+    );
+    completion_tx
+        .send(SubAgentCompletion {
+            owner_session_id,
+            agent_id: "fixture-child".into(),
+            payload: "isolated child result".into(),
+        })
+        .unwrap();
+    assert!(
+        !read_result("idle-read").await,
+        "idle follow-up must use the restored non-bypass profile"
+    );
+    assert_eq!(model.call_count(), 4);
+    handle.send(Op::Shutdown).await.unwrap();
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_bound_preparation_preserves_independent_controls_and_later_live_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let config = deterministic_engine_config(workspace.path());
+    let (mut engine, handle) = Engine::new(config, &Config::default());
+
+    // Simulate a setting publication while the admitted message prepares its
+    // route and emits pre-start events. Its independent controls still apply.
+    engine.mode_binding_active = true;
+    handle
+        .try_send(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: Some("read-only".to_string()),
+            ask_on_guardrail: Some(true),
+        })
+        .unwrap();
+    assert!(!engine.apply_pending_runtime_authority().await);
+    let admitted = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        true,
+        ApprovalMode::Bypass,
+    );
+    engine.start_bound_runtime_authority(&admitted);
+    engine.apply_runtime_mode_policy(&admitted);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
+    assert!(engine.session.allow_shell);
+    assert!(engine.session.ask_on_guardrail);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Bypass
+    );
+    assert!(!engine.apply_pending_runtime_authority().await);
+
+    // A guardrail-only update is not a request to apply the different
+    // standing mode to the running admitted message.
+    handle.try_set_runtime_guardrail_arming(false).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert!(!engine.session.ask_on_guardrail);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+
+    // A full publication after the bound start remains a normal live change.
+    handle
+        .try_send(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Auto,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(false),
+        })
+        .unwrap();
+    // A later arming-only publication must not erase the pending full mode.
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Auto
+    );
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Auto);
+    assert!(!engine.session.allow_shell);
+    assert!(engine.session.ask_on_guardrail);
+    assert_eq!(engine.api_config.sandbox_mode, None);
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Auto
+    );
+}
+
+#[tokio::test]
+async fn mode_bound_keeps_resolved_sandbox_and_does_not_elevate_on_arming() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    engine.mode_binding_active = true;
+    // The installed resolved-route Config may be more restrictive than the
+    // earlier standing default, even with no runtime setting publication.
+    engine.api_config.sandbox_mode = Some("read-only".to_string());
+    let admitted = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        true,
+        ApprovalMode::Bypass,
+    );
+    engine.start_bound_runtime_authority(&admitted);
+    engine.apply_runtime_mode_policy(&admitted);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+
+    // Simulate a separate preparing Auto turn while the standing mode is
+    // Yolo. A guardrail-only edit after start may not elevate it.
+    engine.mode_binding_active = false;
+    {
+        let mut state = engine.live_runtime_authority.lock().unwrap();
+        state.bound_authority = None;
+    }
+    let yolo = || Op::ChangeMode {
+        mode: AppMode::Agent,
+        allow_shell: true,
+        trust_mode: false,
+        auto_approve: true,
+        approval_mode: ApprovalMode::Bypass,
+        configured_sandbox_mode: None,
+        ask_on_guardrail: Some(false),
+    };
+    handle.try_send(yolo()).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    engine.mode_binding_active = true;
+    let admitted = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        false,
+        ApprovalMode::Auto,
+    );
+    engine.start_bound_runtime_authority(&admitted);
+    engine.apply_runtime_mode_policy(&admitted);
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Auto
+    );
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Auto);
+    assert!(engine.session.ask_on_guardrail);
+
+    // Explicit re-selection of the same standing mode is still a live edit.
+    handle.try_send(yolo()).unwrap();
+    assert_eq!(
+        handle.runtime_permission_authority().approval_mode,
+        ApprovalMode::Bypass
+    );
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
+    assert!(!engine.session.ask_on_guardrail);
+}
+
+#[tokio::test]
 async fn live_runtime_authority_applies_latest_posture_and_sandbox_before_tools() {
     use crate::sandbox::SandboxPolicy;
     use crate::tui::approval::ApprovalMode;
