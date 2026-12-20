@@ -3707,6 +3707,7 @@ impl DeepSeekClient {
         let response = call.send_json_with_retry(&url, &body).await?;
 
         let value: serde_json::Value = response.json().await?;
+        self.ensure_admission_current()?;
         let translated = value["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("translate: unexpected API response shape"))?
@@ -3739,6 +3740,7 @@ impl DeepSeekClient {
             .text()
             .await
             .context("Failed to read models response body")?;
+        self.ensure_admission_current()?;
 
         parse_models_response(&response_text)
             .map(|models| apply_provider_model_cutline(self.api_provider, models))
@@ -4098,6 +4100,7 @@ impl DeepSeekClient {
             .text()
             .await
             .context("Failed to read speech synthesis response body")?;
+        self.ensure_admission_current()?;
         let payload: Value = serde_json::from_str(&response_text)
             .context("Failed to parse speech synthesis response JSON")?;
         let (audio_bytes, transcript) = parse_speech_audio_response(&payload)?;
@@ -4286,6 +4289,17 @@ impl DeepSeekClient {
             return Err(Self::model_request_revoked());
         }
         Ok(())
+    }
+
+    /// Final-result admission boundary: re-check current authority after the
+    /// response body has been consumed and before the caller publishes the
+    /// result. The in-flight admission race only covers the request window;
+    /// the body read is a separate interval, so a result accepted here would
+    /// publish work the admission contract had already refused.
+    fn ensure_admission_current(&self) -> Result<()> {
+        self.check_model_request_admission()
+            .map_err(anyhow::Error::new)
+            .context("model request admission revoked before result acceptance")
     }
 
     /// Check route admission immediately before a single model HTTP attempt and
@@ -4975,13 +4989,15 @@ impl DeepSeekClient {
                 let call = self.for_operation(operation_id);
                 let _permit = call.acquire_provider_request_permit().await;
                 let response = call.send_json_with_retry(url, body).await?;
-                // Post-response admission recheck (see perform_message).
-                self.check_model_request_admission()
-                    .map_err(anyhow::Error::new)?;
-                response
+                let value = response
                     .json()
                     .await
-                    .context("Failed to parse auxiliary model response")
+                    .context("Failed to parse auxiliary model response")?;
+                // Final-result admission boundary: the check must sit after
+                // the body await — one before it would leave the body-read
+                // interval uncovered (see ensure_admission_current).
+                self.ensure_admission_current()?;
+                Ok(value)
             },
         )
         .await
@@ -6397,6 +6413,7 @@ impl DeepSeekClient {
             .text()
             .await
             .context("Failed to read FIM API response body")?;
+        self.ensure_admission_current()?;
         let value: serde_json::Value =
             serde_json::from_str(&response_text).context("Failed to parse FIM API response")?;
         let text = value
@@ -16427,6 +16444,166 @@ pub(crate) mod attached_observer_tests {
             runtime_id,
             counters,
         }
+    }
+
+    /// Socket server that sends the response headers and the first half of
+    /// the body immediately, sleeps, then finishes the body — opening a
+    /// controllable window INSIDE the body read, which is exactly the
+    /// interval the final-result admission boundary must cover.
+    async fn start_mid_body_delay_server(
+        body: Vec<u8>,
+        content_type: &'static str,
+        mid_delay: Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let address = listener.local_addr().expect("listener address");
+        let mid = body.len() / 2;
+        let (first, second) = (body[..mid].to_vec(), body[mid..].to_vec());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept test connection");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = tokio::io::AsyncReadExt::read(&mut socket, &mut chunk)
+                    .await
+                    .expect("read test request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            socket
+                .write_all(head.as_bytes())
+                .await
+                .expect("write response head");
+            for (index, part) in [first, second].iter().enumerate() {
+                socket
+                    .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                    .await
+                    .expect("write chunk header");
+                socket.write_all(part).await.expect("write chunk body");
+                socket.write_all(b"\r\n").await.expect("write chunk end");
+                if index == 0 {
+                    tokio::time::sleep(mid_delay).await;
+                }
+            }
+            socket
+                .write_all(b"0\r\n\r\n")
+                .await
+                .expect("write body end");
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{}", address), handle)
+    }
+
+    #[tokio::test]
+    async fn list_models_refuses_result_published_after_admission_withdrawal() {
+        // The final-result admission boundary: revocation landing INSIDE the
+        // body read (after the response headers admitted the request, before
+        // the parsed models are published) must fail the call instead of
+        // returning data the authority had already withdrawn. Without the
+        // boundary this request succeeds — the pre-dispatch check and the
+        // in-flight race both still pass, and nothing re-checks after the
+        // body lands.
+        let models_body = serde_json::to_vec(&json!({
+            "data": [
+                {"id": "deepseek-v4-pro", "object": "model"},
+                {"id": "deepseek-v4-lite", "object": "model"}
+            ]
+        }))
+        .expect("serialize models body");
+        let (url, server) = start_mid_body_delay_server(
+            models_body,
+            "application/json",
+            Duration::from_millis(800),
+        )
+        .await;
+        let mut client = DeepSeekClient::new(&Config {
+            provider: Some("deepseek".to_string()),
+            api_key: Some("admission-boundary-key".to_string()),
+            base_url: Some(url.clone()),
+            default_text_model: Some("deepseek-v4-pro".to_string()),
+            ..Config::default()
+        })
+        .expect("admission-boundary client");
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle = tokio::spawn(async move { client.list_models().await });
+        // The mock holds the second body half for 800ms; revoke inside that
+        // window, while the body read is still pending.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("list_models task");
+        let err = result.expect_err("a result published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    #[tokio::test]
+    async fn auxiliary_json_refuses_result_published_after_admission_withdrawal() {
+        // Same boundary for the auxiliary JSON path: its old post-response
+        // check sat BEFORE the body await, leaving the body-read interval
+        // uncovered. With the check moved after the body, mid-body
+        // revocation must refuse the result.
+        let payload_body =
+            serde_json::to_vec(&json!({"ok": true, "value": 7})).expect("serialize auxiliary body");
+        let (url, server) = start_mid_body_delay_server(
+            payload_body,
+            "application/json",
+            Duration::from_millis(800),
+        )
+        .await;
+        let mut client = DeepSeekClient::new(&Config {
+            provider: Some("deepseek".to_string()),
+            api_key: Some("admission-boundary-key".to_string()),
+            base_url: Some(url.clone()),
+            default_text_model: Some("deepseek-v4-pro".to_string()),
+            ..Config::default()
+        })
+        .expect("admission-boundary client");
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle = tokio::spawn(async move {
+            client
+                .request_auxiliary_json(
+                    &format!("{url}/auxiliary"),
+                    &json!({"prompt": "probe"}),
+                    uuid::Uuid::new_v4(),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("auxiliary task");
+        let err = result.expect_err("a result published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the auxiliary final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
     }
 
     #[tokio::test]
