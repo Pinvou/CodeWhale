@@ -3673,6 +3673,11 @@ impl DeepSeekClient {
                 WireDialect::AnthropicMessages => call.handle_anthropic_message(&prepared).await?,
                 WireDialect::ChatCompletions => unreachable!(),
             };
+            // Final-result admission boundary: the raw dialect handlers
+            // consume the response body themselves and return it, so the
+            // check has to sit between that consumption and publishing the
+            // translation.
+            call.ensure_admission_current()?;
             return translation_text_from_response(&response);
         }
 
@@ -5126,11 +5131,16 @@ impl DeepSeekClient {
         let _inference = isolated.acquire_remote_control_inference_permit().await;
         let _permit = isolated.acquire_provider_request_permit().await;
         let prepared = isolated.prepare_outbound_request(request, false)?;
-        match prepared.dialect {
-            WireDialect::OpenAiResponses => isolated.handle_responses_message(&prepared).await,
-            WireDialect::AnthropicMessages => isolated.handle_anthropic_message(&prepared).await,
-            WireDialect::ChatCompletions => isolated.create_message_chat(&prepared, false).await,
-        }
+        let response = match prepared.dialect {
+            WireDialect::OpenAiResponses => isolated.handle_responses_message(&prepared).await?,
+            WireDialect::AnthropicMessages => isolated.handle_anthropic_message(&prepared).await?,
+            WireDialect::ChatCompletions => isolated.create_message_chat(&prepared, false).await?,
+        };
+        // Final-result admission boundary: the raw dialect handlers consume
+        // the body and return their result, so the uncached preview entry
+        // point must re-check current authority before publishing it.
+        isolated.ensure_admission_current()?;
+        Ok(response)
     }
 
     /// The live-guardian variant: UNCACHED like the preview helper — a
@@ -5174,11 +5184,16 @@ impl DeepSeekClient {
         let _inference = self.acquire_remote_control_inference_permit().await;
         let _permit = self.acquire_provider_request_permit().await;
         let prepared = self.prepare_outbound_request(request, false)?;
-        match prepared.dialect {
-            WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
-            WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
-            WireDialect::ChatCompletions => self.create_message_chat(&prepared, false).await,
-        }
+        let response = match prepared.dialect {
+            WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await?,
+            WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await?,
+            WireDialect::ChatCompletions => self.create_message_chat(&prepared, false).await?,
+        };
+        // Final-result admission boundary: the raw dialect handlers consume
+        // the body and return their result, so the live-guardian uncached
+        // entry point must re-check current authority before publishing it.
+        self.ensure_admission_current()?;
+        Ok(response)
     }
 }
 
@@ -16357,6 +16372,7 @@ mod rate_limit_tests;
 #[cfg(test)]
 pub(crate) mod attached_observer_tests {
     use super::*;
+    use crate::config::{ProviderConfig, ProvidersConfig};
     use std::sync::Mutex;
 
     struct TestObserverCounters {
@@ -16604,6 +16620,200 @@ pub(crate) mod attached_observer_tests {
             "the auxiliary final-result boundary must name itself; got {message:#}"
         );
         server.await.expect("mid-body server task");
+    }
+
+    /// The raw non-Chat dialect handlers (`handle_responses_message`,
+    /// `handle_anthropic_message`) consume the body and return it, so the
+    /// non-Chat translate branch, the preview isolation entry point and the
+    /// live-guardian uncached entry point each have to apply the final
+    /// admission boundary themselves. These tests drive a revocation inside
+    /// the body read for those routes and require the refusal to name the
+    /// boundary; without it each call would publish the result.
+    #[tokio::test]
+    async fn translate_anthropic_refuses_result_published_after_admission_withdrawal() {
+        let body = serde_json::to_vec(&json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hola"}],
+            "model": "deepseek-chat",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        }))
+        .expect("serialize anthropic body");
+        let (url, server) =
+            start_mid_body_delay_server(body, "application/json", Duration::from_millis(800)).await;
+        let mut client = deepseek_anthropic_client_from_uri(&url);
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle =
+            tokio::spawn(
+                async move { client.translate("Hello", "deepseek-chat", "Spanish").await },
+            );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("translate task");
+        let err = result.expect_err("a translation published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the translate final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    /// Responses-dialect twin of the translate boundary test: the same raw
+    /// handler early return existed on the Responses branch, so the boundary
+    /// must hold there too.
+    #[tokio::test]
+    async fn translate_responses_refuses_result_published_after_admission_withdrawal() {
+        let body = responses_sse_fixture("gpt-6-sol").into_bytes();
+        let (url, server) =
+            start_mid_body_delay_server(body, "text/event-stream", Duration::from_millis(800))
+                .await;
+        let _ = url;
+        let mut client = concentrate_client_from_uri(&format!("{url}/v1"), "gpt-6-sol");
+        assert_eq!(client.wire_format, WireFormat::Responses);
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle =
+            tokio::spawn(async move { client.translate("Hello", "gpt-6-sol", "Spanish").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("translate task");
+        let err = result.expect_err("a translation published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the Responses translate final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    /// Minimal Responses SSE stream that reaches the terminal
+    /// `response.completed` event (the shape the raw Responses handler
+    /// decodes into a `MessageResponse`).
+    fn responses_sse_fixture(model: &str) -> String {
+        let completed = json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "model": model,
+            "output": [{
+                "type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Hola", "annotations": []}]
+            }],
+            "usage": {"input_tokens": 12, "output_tokens": 5, "total_tokens": 17,
+                      "input_tokens_details": {"cached_tokens": 0}}
+        });
+        let frame = |event: &str, payload: Value| format!("event: {event}\ndata: {}\n\n", payload);
+        [
+            frame("response.created", json!({"type": "response.created", "sequence_number": 0, "response": {"id": "resp_1", "status": "in_progress"}})),
+            frame("response.output_item.added", json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}})),
+            frame("response.output_text.delta", json!({"type": "response.output_text.delta", "sequence_number": 2, "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Hola"})),
+            frame("response.completed", json!({"type": "response.completed", "sequence_number": 3, "response": completed})),
+        ]
+        .concat()
+    }
+
+    fn concentrate_client_from_uri(uri: &str, model: &str) -> DeepSeekClient {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = Config {
+            provider: Some("concentrate".to_string()),
+            providers: Some(ProvidersConfig {
+                concentrate: ProviderConfig {
+                    api_key: Some("concentrate-test-key".to_string()),
+                    base_url: Some(uri.to_string()),
+                    model: Some(model.to_string()),
+                    ..ProviderConfig::default()
+                },
+                ..ProvidersConfig::default()
+            }),
+            ..Config::default()
+        };
+        DeepSeekClient::new(&config).expect("Concentrate client should resolve its route")
+    }
+
+    #[tokio::test]
+    async fn preview_and_guardian_uncached_anthropic_calls_refuse_result_after_withdrawal() {
+        let body = serde_json::to_vec(&json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "model": "deepseek-chat",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        }))
+        .expect("serialize anthropic body");
+        for live_guardian in [false, true] {
+            let (url, server) = start_mid_body_delay_server(
+                body.clone(),
+                "application/json",
+                Duration::from_millis(800),
+            )
+            .await;
+            let mut client = deepseek_anthropic_client_from_uri(&url);
+            let token = tokio_util::sync::CancellationToken::new();
+            client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+                || true,
+                token.clone(),
+            ));
+            let handle = tokio::spawn(async move {
+                let request = translation_message_request(
+                    "Hello",
+                    "deepseek-chat".to_string(),
+                    "Spanish",
+                    64,
+                );
+                if live_guardian {
+                    client
+                        .create_message_uncached_shared_scheduling(request)
+                        .await
+                } else {
+                    client.create_message_without_response_cache(request).await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            token.cancel();
+            let result = handle.await.expect("uncached task");
+            let err =
+                result.expect_err("an uncached result published after withdrawal must be refused");
+            let message = err.to_string();
+            assert!(
+                message.contains("admission revoked before result acceptance"),
+                "the uncached final-result boundary must name itself (live_guardian={live_guardian}); got {message:#}"
+            );
+            server.await.expect("mid-body server task");
+        }
+    }
+
+    fn deepseek_anthropic_client_from_uri(uri: &str) -> DeepSeekClient {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let providers = ProvidersConfig {
+            deepseek_anthropic: ProviderConfig {
+                api_key: Some("ds-test".to_string()),
+                base_url: Some(uri.to_string()),
+                ..ProviderConfig::default()
+            },
+            ..ProvidersConfig::default()
+        };
+        DeepSeekClient::new(&Config {
+            provider: Some("deepseek-anthropic".to_string()),
+            providers: Some(providers),
+            ..Config::default()
+        })
+        .expect("deepseek anthropic client")
     }
 
     #[tokio::test]
