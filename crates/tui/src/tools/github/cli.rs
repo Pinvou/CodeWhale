@@ -170,10 +170,25 @@ pub(super) async fn ensure_github_repo(context: &ToolContext) -> Result<(), Tool
 pub(super) async fn git_status_porcelain(context: &ToolContext) -> Result<String, ToolError> {
     let out = super::super::git::run_git_command(
         &context.workspace,
-        &["status".to_string(), "--porcelain".to_string()],
+        &[
+            // Pin collapsed untracked-directory semantics so a repo config
+            // cannot escalate the dirty-status string to individual files.
+            "-c".to_string(),
+            "status.showUntrackedFiles=normal".to_string(),
+            "status".to_string(),
+            "--porcelain".to_string(),
+        ],
     )
     .await?;
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if let Some(filtered) =
+        super::super::git::filter_protected_status_output(context, &context.workspace, &stdout)
+            .await?
+    {
+        Ok(filtered)
+    } else {
+        Ok(stdout)
+    }
 }
 
 #[cfg(test)]
