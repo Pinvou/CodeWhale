@@ -2638,8 +2638,10 @@ fn bare_moonshot_official_hosts_share_credentials_and_model_normalization() {
         "https://api.moonshot.ai/v1?preview=1",
         "https://api.moonshot.ai/v1#fragment",
         // The official matcher deliberately does NOT trim surrounding
-        // whitespace (unlike is_exact_moonshot_platform_route), so a padded
-        // URL that fails to dial must stay custom and keep credentials off.
+        // whitespace (unlike is_exact_moonshot_platform_route). WHATWG URL
+        // parsing strips surrounding whitespace, so a padded URL can actually
+        // dial; the classification is deliberately fail-closed so no provider
+        // credential is attached to such a spelling.
         " https://api.moonshot.ai",
         "https://api.moonshot.ai ",
         "  https://api.moonshot.ai  ",
