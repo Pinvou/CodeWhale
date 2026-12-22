@@ -5415,7 +5415,7 @@ fn readonly_command_has_powershell_provider_path(command: &str) -> bool {
                 // backslash refusal does not hinge on tokenizer behavior.
                 || command
                     .split_whitespace()
-                    .any(|token| readonly_token_is_powershell_provider_path(token))
+                    .any(readonly_token_is_powershell_provider_path)
         }
         None => command
             .split_whitespace()
