@@ -738,6 +738,194 @@ official GitHub API endpoint. If a configured `update_uri` cannot be fetched or
 parsed and a release mirror env var is set, the TUI falls back to that mirror
 instead of failing startup.
 
+### DeepSeek strict tool schema mode (`strict_tool_mode`)
+
+`strict_tool_mode = true` (root-level key, default `false`) opts a route into
+DeepSeek's beta strict tool contract only when `strict_tool_mode_for_route` passes
+on the bound transport client's facts (provider, `base_url`, `wire_format`, and
+`path_suffix`, not the model-less `provider_wire_format_for_config` approximation):
+
+- Provider is `deepseek` or `deepseek-cn` (not `deepseek-anthropic` or another family).
+- Bound wire is `ChatCompletions`. `deepseek-v4-flash` (and uncatalogued
+  `deepseek-v<digit>...` Responses-routed models) resolves to `WireFormat::Responses`
+  on `/beta` and posts to `https://api.deepseek.com/responses`; it therefore fails
+  the gate and receives no strict reshaping or `strict` flag from this mode.
+- Effective base URL is canonical `https://api.deepseek.com/beta` (ASCII case and
+  trailing slash folded).
+- `path_suffix` is unset (`None`). Any `Some(...)` override (even `""` or
+  `"/beta/chat/completions"`) diverts `chat/completions` through
+  `api_url_with_suffix` instead of canonical beta routing.
+
+On a gate-passing route strict projection runs in the engine turn surface and
+per-step rebuild, child sub-agent request schemas, and `/preview-request` (the ACP
+outbound tool listing uses the raw catalog). Out-of-route providers, wires, URLs,
+and `path_suffix` overrides never reshape tools from this setting and their
+`tool_choice` is not forced `required` by it (normal route rules apply).
+
+Strict projection under `tool_schema_policy = "auto"` is **all-or-nothing across
+the active request tool set** (`active_tools_for_request`):
+
+- `prepare_tools_for_strict_mode` runs on a temporary clone and its result is
+  committed only when **every** active tool ends with `strict == Some(true)` —
+  no schema refusal, no name-wall hit, and no author `strict: false` opt-out. Only
+  then does every active tool ship with `strict: true` on `/beta/chat/completions`.
+- Otherwise the whole active set ships unshaped with authored schemas and no wire
+  `strict` key on non-Moonshot Chat (the fallback also clears authored
+  `strict: Some(true)` flags, and non-Moonshot Chat strips `strict: false`). Those
+  non-strict requests route to standard `/v1/chat/completions` rather than
+  `/beta/chat/completions`.
+- DeepSeek `/beta` (`deepseek-recipe` `resolve_output_constraint` and strict guide
+  step 2) rejects mixed `strict: true` + non-strict tool arrays with HTTP 400
+  (`Cannot use strict tool with non-strict tool in the same request`) whenever
+  `tool_choice != "none"` (including omitted/`"auto"` and `"required"`, thinking on
+  or off), so `strict_tool_mode` never emits mixed sets. When every tool is strict,
+  combining them with `response_format` is also server-rejected (normal turns do
+  not set `response_format`).
+- With `tool_schema_policy = "relaxed"`, strict projection is skipped and engine
+  `Tool.strict = Some(false)` is set without additional strict-schema preparation
+  (non-Moonshot Chat strips it to no wire `strict` key).
+
+`tool_choice` on DeepSeek Chat follows the on-wire thinking state
+(`should_send_tool_choice_for_chat`):
+
+- Parent turns build `MessageRequest.tool_choice` from `turn_tool_choice` and
+  `strict_forced_tool_choice_enabled`: on `/beta` the wire sends `"required"`
+  only when `auto` policy projection **commits all-strict** (every active tool
+  is `strict == Some(true)`), tools are offered, and `reasoning_effort` maps to
+  `DeepseekEffortTier::Off` — `off`/`disabled`/`none`/`false` (case/whitespace
+  normalized). On unshaped fallback `turn_tool_choice` builds `{"type": "auto"}`.
+- When `reasoning_effort` is omitted (`None`, server defaults thinking on) or
+  set to a thinking tier, Chat omits `required`, named, and `auto` choices (the
+  server applies `auto`) **except `none`**: `tool_choice: "none"` (string or
+  `{"type": "none"}`) is still sent as `"none"` so an explicit tool prohibition
+  stays in force.
+- Child sub-agents set `tool_choice: {"type": "auto"}` when tools are offered:
+  sent as `"auto"` on the wire when thinking is disabled, and omitted while
+  thinking is enabled or unset (server default `auto`).
+
+On DeepSeek Anthropic Messages (`deepseek-anthropic`) routes — which do not
+enter this strict gate because their wire is `AnthropicMessages` — `tool_choice`
+also follows the final on-wire `thinking.type` (`build_anthropic_body`):
+
+- When `thinking.type` on the wire is not `"disabled"` (`adaptive`/`enabled`),
+  forced choices (`required`/`any`/named `tool`) and `auto` are omitted (`auto`
+  omission is behavior-neutral because server default is `auto`), while `none`
+  is still sent as `{"type": "none"}`. `auto` is omitted deliberately even
+  though DeepSeek documents `auto` as supported.
+- When `thinking.type` on the wire is `"disabled"`, or `tool_choice` is `none`,
+  the mapped choice is written; non-DeepSeek Messages lanes keep their mapped
+  `tool_choice` unchanged.
+
+Stock parent and child catalogs include name-wall or `strict: false` opt-out
+tools, so they normally take the unshaped fallback unless `allowed_tools` narrows
+the active set to strict-eligible tools.
+
+Shaping builds a closed schema directly from the `input_schema` passed to the
+builder (it never runs generic `sanitize` or manufactures `nullable`; native
+`ToolRegistry` catalogs may already have passed registry sanitization upstream):
+
+- Root must be an object. Every shipped object sets `additionalProperties: false`
+  and lists all surviving properties in `required`. Properties outside authored
+  `required` are removed and named in a tool description removal note (up to 20
+  names, then a count). Explicit `additionalProperties` other than `false` and
+  dangling `required` entries fail closed. A nested object — or a root object with
+  authored non-empty properties — that ends up with zero surviving properties
+  refuses.
+- Strings allow non-empty all-string `enum`, or string `const` rewritten to a
+  singleton `enum` (`const` together with `enum` or a non-string `const` refuses);
+  string `pattern` ships verbatim (the server's regex admission policy applies),
+  and `format` is whitelisted to `email`/`hostname`/`ipv4`/`ipv6`/`uuid` (`pattern`
+  and allowed `format` may coexist).
+- Numbers/integers allow numeric range keywords (`minimum`/`maximum` and
+  inclusive/exclusive forms), positive `multipleOf`, numeric `const` (`i64` for
+  `integer`), and `default` preserved **only** when non-null and valid for the type
+  (`number`: any number; `integer`: `i64`; invalid non-null `default` refuses, `null`
+  `default` is omitted). Numeric `enum` is refused (server numeric schemas do not
+  retain `enum`). Booleans ship `type: "boolean"` plus admitted annotations. Arrays
+  require a single schema object `items`.
+- Strict output copies **only** string `description` (a non-string `description`
+  refuses) plus the validated numeric `default` above. `title`, `$comment`,
+  `examples`, and `default` on non-numeric types are accepted as input annotations
+  without refusal but are **not** emitted in strict output.
+- `$ref` nodes reject sibling **constraint** keywords; annotation siblings
+  (`title`, `description`, `$comment`, `default`, `examples`) are accepted on
+  input but omitted from output: the emitted node is a bare rewritten `$ref` to
+  a single-name local definition (`#/$def/`, `#/$defs/`, or `#/definitions/`). The
+  name token permits only RFC 3986 fragment-safe ASCII characters plus `~0`/`~1`
+  escapes — raw spaces, controls, non-ASCII, `%`, `#`, multi-segment `/` paths,
+  and bare `~` are refused. Target names must exist in the root definition table.
+  At most one root `$def`/`$defs`/`definitions` table is accepted; output
+  normalizes it to `$def` with rewritten `#/$def/<escaped>` refs and keeps only
+  reachable definitions sorted by name.
+- Non-root `anyOf` rejects sibling constraint keywords (other annotation keys
+  are accepted on input; only `anyOf` and string `description` are emitted),
+  requires a non-empty branch array, and requires every branch to build with a
+  `type` tag (bare `$ref` or bare nested `anyOf` branches refuse).
+- Anything outside these allowlists refuses: root `anyOf`/`oneOf`/`allOf`/`not`/
+  conditionals, `nullable` or null types, non-whitelisted `format`,
+  `minLength`/`maxLength`/`minItems`/`maxItems`, `dependencies`, external or
+  multi-segment `$ref`, and over-depth schemas (structural depth 64 or value depth
+  256).
+
+Per-tool preparation refusal is atomic: a refused or name-walled tool is left
+unchanged at preparation with `strict: None`, and an author `strict: false` opt-out
+is skipped untouched before the wall check. Request-wide all-or-nothing commit in
+`active_tools_for_request` then decides whether any shaped tool is used.
+
+The name wall (`STRICT_UNUSABLE_TOOLS` in `tools/schema_sanitize.rs`) lists
+exactly nine model-visible tools: `Git`, `Run`, `bash`, `notify`, `read`,
+`read_media`, `start_registry_mcp_server`, `todo_write`, and `update_goal`. Their
+runtime contracts, continuation protocols, action-required semantics, or state
+machines consume schema-optional parameters that strict optional-removal would
+strip (matched by exact tool name, never parameter leaf names). `remember` is
+**not** on the wall (its all-optional root shape already refuses the builder's
+root-emptying guard); `send_later`, `agent`, and `Web` are examples of author
+`strict: false` opt-outs (skipped before the wall, and still triggering whole-set
+fallback); `agents/message` and `agents/followup` are `model_visible = false` and
+not in the model catalog.
+
+Because native registry catalogs pass through `ToolRegistry` sanitization before
+reaching the strict builder, the "verbatim" refusal guarantee is relative to the
+preparation/builder input, not necessarily raw `ToolSpec::input_schema()`.
+
+`codewhale doctor` builds launch-prepared config inputs for this verdict (user
+workspace config, project `model` overlay unless `--no-project-config`, and
+selected Fleet operator route for fresh launches — the same merge steps as
+interactive launch), resolves the launch-aware provider identity and model via
+the shared `launch_provider_identity` / `launch_model_for_identity` helpers and
+persisted read-only settings, and evaluates the 5-argument gate from resolved
+route facts (`candidate.endpoint().base_url`, `candidate.protocol()`, and
+provider-table `path_suffix`). If route resolution fails, `gate` is forced to
+`false` — doctor never reports `ready` for an unlaunchable model route. Human
+output prints `strict_tool_mode: <message>` plus any recommendation line; JSON
+emits `strict_tool_mode.status` and `strict_tool_mode.recommended_base_url`:
+
+- `disabled` (flag off; `function_strict_sent: false`).
+- `schema_relaxed` (`tool_schema_policy = "relaxed"`; `function_strict_sent: false`;
+  message states the relaxed `Tool.strict = Some(false)` behavior and thinking
+  rule on gate-passing routes, or normal route `tool_choice` rules on out-of-scope
+  routes).
+- `ready` (resolved route passes gate; `function_strict_sent: true` means the
+  route supports strict projection — message states that the per-request
+  all-or-nothing rule decides whether `strict: true` actually ships, and that
+  `tool_choice` is `required` only when that projection commits and thinking is
+  disabled).
+- `fallback_non_beta` (canonical non-beta DeepSeek URL is the remaining blocker:
+  DeepSeek/DeepseekCN provider, Chat wire, no `path_suffix`, resolved route;
+  `function_strict_sent: false`; `recommended_base_url` is full
+  `https://api.deepseek.com/beta` verbatim in human and JSON output).
+- `provider_mismatch` (canonical `/beta` that fails provider, model/wire, or
+  `path_suffix`, including unresolved model selectors and `deepseek-v4-flash`
+  Responses; an official DeepSeek URL that fails the gate for reasons beyond a
+  bare non-beta URL — e.g. Flash Responses, `path_suffix`, or non-DeepSeek
+  provider; an invalid selected Fleet operator route; or a non-canonical
+  official DeepSeek URL; `function_strict_sent: false`; no `recommended_base_url`).
+- `custom_endpoint` (any other non-official URL; `function_strict_sent: false`;
+  `strict_tool_mode` does not reshape schemas or force `tool_choice`).
+
+Non-`ready` verdicts describe `strict_tool_mode` reshaping and `strict: true`
+projection rather than unrelated author-supplied flags on individual tools.
+
 ## Workshop output budgets
 
 `[workshop]` still routes oversized tool results through the synthesis
@@ -1812,22 +2000,10 @@ tool. Only a built-in tool can declare
 it, through its implementation; it is not a TOML key. MCP-supplied tools
 declare it implicitly: every MCP tool takes the relaxed lane, because the
 supplying server — not Codewhale — owns its schema. The `strict: false` opt-out skips strict schema preparation on every provider,
-not only on Moonshot. `strict_tool_mode = true` itself is route-gated to
-DeepSeek (`deepseek` / legacy `deepseek-cn`) canonical `https://api.deepseek.com/beta`
-Chat Completions with `path_suffix` unset, so it is inert on Moonshot K2/K3 and
-never triggers local K2 forced-choice refusals. On canonical DeepSeek `/beta`,
-strict projection is request-wide all-or-nothing: any active `strict: false`
-tool (such as `tool_search`), wall-exempt tool (`read`/`bash`/`todo_write`,
-`read_media`, etc.), or refusing schema makes the whole active set ship unshaped
-with no wire `strict` key to standard `/v1/chat/completions`. Under
-`tool_schema_policy = "auto"`, parent `tool_choice` is `required` on the wire
-only when that set commits all-strict AND thinking is explicitly disabled
-(`off`/`disabled`/`none`/`false`); `Auto` fallback sends unforced `tool_choice`.
-When thinking is enabled or unset, `required` and named choices are omitted
-from the wire while `none` still ships (`auto` is also omitted because omitted
-choice defaults to `auto` on the server). Stock parent and child
-catalogs include wall or opt-out tools, so they normally take the unshaped
-fallback; narrowed `allowed_tools` sets without those can commit strict.
+not only on Moonshot. DeepSeek `strict_tool_mode`, its name wall and `strict: false`
+opt-outs, all-or-nothing fallback, and thinking-gated `tool_choice` rules are
+documented once in
+[DeepSeek strict tool schema mode](#deepseek-strict-tool-schema-mode-strict_tool_mode).
 The relaxed lane carries a residual risk: if Moonshot's server rejects a
 keyword the local object proof accepted, the whole request fails. The
 `moonshot_strict_tool_elimination` key (Moonshot-scoped, default false) is
