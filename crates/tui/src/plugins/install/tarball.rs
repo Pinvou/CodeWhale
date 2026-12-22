@@ -15,8 +15,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::skills::install::{
-    ENTRY_METADATA_ALLOWANCE_STEP, MAX_TARBALL_METADATA_ALLOWANCE, add_entry_size,
-    effective_entry_size, entry_type_is_link, is_safe_path, map_bounded_entry_read_error,
+    MAX_TARBALL_ENTRIES, add_entry_size, charge_tarball_entry, effective_entry_size,
+    entry_type_is_link, is_reserved_install_marker, is_safe_path, map_bounded_entry_read_error,
     read_entry_bounded, with_bounded_tar_archive,
 };
 
@@ -70,9 +70,13 @@ pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let entry = entry.context("failed to read tar entry")?;
-                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
-                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
-                    return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
+                if !charge_tarball_entry(metadata_allowance) {
+                    return Err(anyhow::Error::from(PluginInstallError::OversizedBundle {
+                        limit: max_size,
+                    })
+                    .context(format!(
+                        "archive exceeds the {MAX_TARBALL_ENTRIES} entry limit"
+                    )));
                 }
                 let header = entry.header().clone();
                 let path = entry
@@ -146,9 +150,13 @@ pub(super) fn extract_into(
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let mut entry = entry.context("failed to read tar entry")?;
-                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
-                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
-                    return Err(PluginInstallError::OversizedBundle { limit: max_size }.into());
+                if !charge_tarball_entry(metadata_allowance) {
+                    return Err(anyhow::Error::from(PluginInstallError::OversizedBundle {
+                        limit: max_size,
+                    })
+                    .context(format!(
+                        "archive exceeds the {MAX_TARBALL_ENTRIES} entry limit"
+                    )));
                 }
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
@@ -184,17 +192,20 @@ pub(super) fn extract_into(
                 if !is_safe_path(stripped_path) {
                     return Err(PluginInstallError::PathTraversal(stripped).into());
                 }
-                // Trust markers and every other dot-named component are
-                // excluded from the trust digest; skip them during
-                // extraction exactly like the digest does.
-                if stripped_path.components().any(|component| {
-                    matches!(component, std::path::Component::Normal(name)
-                        if name.to_string_lossy().starts_with('.'))
-                }) {
-                    continue;
-                }
+                // Links inside the selected subtree are rejected before any
+                // skip, so a dot-named symlink cannot evade link rejection.
                 if entry_type_is_link(entry_type) {
                     return Err(PluginInstallError::SymlinkRejected.into());
+                }
+                // Never materialize archive-shipped install/trust markers: a
+                // forged `.installed-from` would claim install provenance and
+                // a forged `.trusted` would look like an existing trust
+                // receipt. Only those reserved names are skipped; every other
+                // dot-named file (e.g. `.gitignore`) is extracted normally so
+                // the staged tree matches the local-copy path and the plugin
+                // content hash.
+                if is_reserved_install_marker(stripped_path) {
+                    continue;
                 }
 
                 let target = dest.join(stripped_path);

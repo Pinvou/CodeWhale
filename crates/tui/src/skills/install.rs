@@ -1258,9 +1258,13 @@ fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let mut entry = entry.context("failed to read tar entry")?;
-                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
-                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
-                    return Err(InstallError::OversizedTarball { limit: max_size }.into());
+                if !charge_tarball_entry(metadata_allowance) {
+                    return Err(anyhow::Error::from(InstallError::OversizedTarball {
+                        limit: max_size,
+                    })
+                    .context(format!(
+                        "archive exceeds the {MAX_TARBALL_ENTRIES} entry limit"
+                    )));
                 }
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
@@ -1453,9 +1457,13 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                 .context("failed to read tar entries (corrupt archive?)")?
             {
                 let mut entry = entry.context("failed to read tar entry")?;
-                metadata_allowance.set(metadata_allowance.get() + ENTRY_METADATA_ALLOWANCE_STEP);
-                if metadata_allowance.get() > MAX_TARBALL_METADATA_ALLOWANCE {
-                    return Err(InstallError::OversizedTarball { limit: max_size }.into());
+                if !charge_tarball_entry(metadata_allowance) {
+                    return Err(anyhow::Error::from(InstallError::OversizedTarball {
+                        limit: max_size,
+                    })
+                    .context(format!(
+                        "archive exceeds the {MAX_TARBALL_ENTRIES} entry limit"
+                    )));
                 }
                 let header = entry.header().clone();
                 let entry_type = header.entry_type();
@@ -1485,19 +1493,18 @@ fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) ->
                 if !is_safe_path(stripped_path) {
                     return Err(InstallError::PathTraversal(stripped).into());
                 }
-                // Trust markers and every other dot-named component are
-                // excluded from the trust digest, so an archive-shipped
-                // `.trusted` would validate on first install with no user
-                // action; skip them during extraction exactly like the
-                // digest does (the local-copy path skips the marker too).
-                if stripped_path.components().any(|component| {
-                    matches!(component, std::path::Component::Normal(name)
-                        if name.to_string_lossy().starts_with('.'))
-                }) {
-                    continue;
-                }
+                // Links inside the selected subtree are rejected before any
+                // skip, so a dot-named symlink cannot evade link rejection.
                 if entry_type_is_link(entry_type) {
                     return Err(InstallError::SymlinkRejected.into());
+                }
+                // Never materialize archive-shipped install/trust markers: a
+                // forged `.installed-from` would rewrite provenance and a
+                // forged `.trusted` would look like an existing trust receipt.
+                // Only those reserved names are skipped; every other dot-named
+                // file (e.g. `.gitignore`) is extracted as before.
+                if is_reserved_install_marker(stripped_path) {
+                    continue;
                 }
 
                 let target = dest.join(stripped_path);
@@ -1561,6 +1568,23 @@ fn is_within_selected_root(path: &str, prefix: &str, skill_root: &str) -> bool {
         return true;
     }
     path == root || path.starts_with(&format!("{root}/"))
+}
+
+/// Whether a staged/archive path is one of the reserved install/trust marker
+/// file names ([`INSTALLED_FROM_MARKER`], [`TRUSTED_MARKER`]).
+///
+/// Archive extraction must never materialize these markers: an archive-shipped
+/// `.installed-from` would forge install provenance and an archive-shipped
+/// `.trusted` would look like an existing trust receipt. Only these exact
+/// reserved names are excluded — every other dot-named file (`.gitignore`,
+/// `.env.example`, `.assets/...`) is extracted normally, matching pre-existing
+/// behavior.
+pub(crate) fn is_reserved_install_marker(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(name)
+            if name == std::ffi::OsStr::new(INSTALLED_FROM_MARKER)
+                || name == std::ffi::OsStr::new(TRUSTED_MARKER))
+    })
 }
 
 /// Ensure a tar path has no `..` segments and is not absolute.
@@ -1699,11 +1723,28 @@ pub(crate) const ENTRY_METADATA_ALLOWANCE_STEP: u64 = 2048;
 pub(crate) const MAX_TARBALL_ENTRIES: u64 = 4_096;
 
 /// The allowance value at which the entry ceiling fires
-/// (`MAX_TARBALL_ENTRIES * ENTRY_METADATA_ALLOWANCE_STEP`). The extract
-/// loops check the shared allowance cell against this after every bump,
-/// which bounds both the allowance itself and the number of files written.
+/// (`MAX_TARBALL_ENTRIES * ENTRY_METADATA_ALLOWANCE_STEP`). The scan/extract
+/// loops charge each yielded entry through [`charge_tarball_entry`], which
+/// checks this cell, bounding both the allowance itself and the number of
+/// files written.
 pub(crate) const MAX_TARBALL_METADATA_ALLOWANCE: u64 =
     ENTRY_METADATA_ALLOWANCE_STEP * MAX_TARBALL_ENTRIES;
+
+/// Charge one yielded entry against the shared per-entry metadata allowance
+/// and report whether the archive is still within [`MAX_TARBALL_ENTRIES`].
+///
+/// Returns `false` on the first entry past the ceiling; callers fail closed
+/// with their surface's oversized error (augmented with an entry-limit
+/// context) once this trips. A header-only entry costs only ~512 stream
+/// bytes against the allowance, so the decompressed-stream cap alone cannot
+/// bound the entry count.
+pub(crate) fn charge_tarball_entry(metadata_allowance: &Cell<u64>) -> bool {
+    let charged = metadata_allowance
+        .get()
+        .saturating_add(ENTRY_METADATA_ALLOWANCE_STEP);
+    metadata_allowance.set(charged);
+    charged <= MAX_TARBALL_METADATA_ALLOWANCE
+}
 
 impl<R: Read> Read for LimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -2020,11 +2061,11 @@ pub(crate) mod test_fixtures {
         gzip(&tar_bytes)
     }
 
-    /// A gzip archive with a minimal `root/SKILL.md` plus an archive-shipped
-    /// `root/.trusted` trust marker: the trust digest excludes dot-named
-    /// entries, so an archive-shipped marker would validate on first install
-    /// with no user action. Extraction must skip it.
-    pub(crate) fn trusted_marker_tarball(root: &[u8]) -> Vec<u8> {
+    /// A gzip archive with a minimal `root/SKILL.md` plus archive-shipped
+    /// `root/.trusted` and `root/.installed-from` markers: extraction must
+    /// skip both reserved marker names so an archive cannot ship trust or
+    /// provenance state.
+    pub(crate) fn reserved_markers_tarball(root: &[u8]) -> Vec<u8> {
         let root_str = String::from_utf8_lossy(root).into_owned();
         let mut tar_bytes = Vec::new();
         let skill_md_name = format!("{root_str}/SKILL.md");
@@ -2038,8 +2079,20 @@ pub(crate) mod test_fixtures {
         let pad = (512 - skill_md.len() % 512) % 512;
         tar_bytes.extend(std::iter::repeat_n(0, pad));
         let trusted_name = format!("{root_str}/.trusted");
-        tar_bytes.extend_from_slice(&raw_ustar_header(trusted_name.as_bytes(), 8, b'0'));
-        tar_bytes.extend_from_slice(b"forged00");
+        let installed_name = format!("{root_str}/.installed-from");
+        for (name, body) in [
+            (trusted_name.as_str(), b"forged00".as_slice()),
+            (installed_name.as_str(), br#"{"spec":"forged"}"#.as_slice()),
+        ] {
+            tar_bytes.extend_from_slice(&raw_ustar_header(
+                name.as_bytes(),
+                body.len() as u64,
+                b'0',
+            ));
+            tar_bytes.extend_from_slice(body);
+            let pad = (512 - body.len() % 512) % 512;
+            tar_bytes.extend(std::iter::repeat_n(0, pad));
+        }
         tar_bytes.extend(std::iter::repeat_n(0, 1024));
         gzip(&tar_bytes)
     }
@@ -2068,9 +2121,33 @@ pub(crate) mod test_fixtures {
 mod tests {
     use super::test_fixtures::{
         many_entry_tarball, raw_oversized_extension_tarball, raw_pax_size_tarball,
-        raw_pax_size_tarball_truncated_body, trusted_marker_tarball,
+        raw_pax_size_tarball_truncated_body, reserved_markers_tarball,
     };
     use super::*;
+
+    fn skill_tarball(entries: &[(&str, &[u8])], link: Option<(&str, &str)>) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, body) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *body).unwrap();
+        }
+        if let Some((link_path, target)) = link {
+            let mut link_header = tar::Header::new_gnu();
+            link_header.set_entry_type(tar::EntryType::Symlink);
+            link_header.set_size(0);
+            link_header.set_mode(0o777);
+            link_header.set_cksum();
+            builder
+                .append_link(&mut link_header, link_path, target)
+                .unwrap();
+        }
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
 
     #[test]
     fn parse_github_source() {
@@ -2250,18 +2327,23 @@ mod tests {
             ),
             "an archive past the entry ceiling must refuse as oversized, got: {err:#}"
         );
+        assert!(
+            format!("{err:#}").contains("4096 entry limit"),
+            "entry-ceiling refusal must name the entry limit, got: {err:#}"
+        );
     }
 
     #[test]
     fn extract_skips_an_archive_shipped_trust_marker() {
-        // The trust digest excludes dot-named entries, so an archive-shipped
-        // `.trusted` would validate on first install with no user action;
-        // extraction must skip it while still staging SKILL.md.
-        let bytes = trusted_marker_tarball(b"repo-main");
-        let scan = scan_tarball(&bytes, 512).expect("fixture must scan");
+        // Archive-shipped reserved markers (`.trusted`, `.installed-from`) must
+        // never be materialized: `.trusted` would look like a trust receipt
+        // and `.installed-from` would forge provenance. Other dot files are
+        // still extracted (covered separately).
+        let bytes = reserved_markers_tarball(b"repo-main");
+        let scan = scan_tarball(&bytes, 4096).expect("fixture must scan");
         let tmp = tempfile::tempdir().expect("tempdir");
         let dest = tmp.path().join("stage");
-        extract_into(&scan, &bytes, &dest, 512).expect("extraction must succeed");
+        extract_into(&scan, &bytes, &dest, 4096).expect("extraction must succeed");
         assert!(
             dest.join("SKILL.md").exists(),
             "SKILL.md must still be staged"
@@ -2270,6 +2352,90 @@ mod tests {
             !dest.join(".trusted").exists(),
             "an archive-shipped .trusted marker must never reach the staged tree"
         );
+        assert!(
+            !dest.join(".installed-from").exists(),
+            "an archive-shipped .installed-from marker must never reach the staged tree"
+        );
+    }
+
+    #[test]
+    fn extract_stages_benign_dot_files() {
+        // Regression pin against over-skipping: only reserved markers are
+        // skipped, so benign dot-named files are extracted as before.
+        let skill_md = b"---\nname: demo\ndescription: fixture\n---\n";
+        let bytes = skill_tarball(
+            &[
+                ("repo-main/SKILL.md", skill_md),
+                ("repo-main/.gitignore", b"target/\n"),
+                ("repo-main/.env.example", b"KEY=value\n"),
+                ("repo-main/.assets/logo.txt", b"asset\n"),
+            ],
+            None,
+        );
+        let scan = scan_tarball(&bytes, 4096).expect("fixture must scan");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("stage");
+        extract_into(&scan, &bytes, &dest, 4096).expect("extraction must succeed");
+        assert_eq!(
+            std::fs::read(dest.join(".gitignore")).expect(".gitignore must be staged"),
+            b"target/\n"
+        );
+        assert_eq!(
+            std::fs::read(dest.join(".env.example")).expect(".env.example must be staged"),
+            b"KEY=value\n"
+        );
+        assert_eq!(
+            std::fs::read(dest.join(".assets/logo.txt")).expect(".assets file must be staged"),
+            b"asset\n"
+        );
+    }
+
+    #[test]
+    fn extract_rejects_a_dot_named_symlink_inside_the_selected_root() {
+        // Link rejection runs before the reserved-marker skip, so a dot-named
+        // link cannot silently evade rejection.
+        let skill_md = b"---\nname: demo\ndescription: fixture\n---\n";
+        let bytes = skill_tarball(
+            &[("repo-main/SKILL.md", skill_md)],
+            Some(("repo-main/.hidden-link", "/etc/passwd")),
+        );
+        let scan = TarballScan {
+            skill_name: "demo".to_string(),
+            prefix: "repo-main".to_string(),
+            skill_root: String::new(),
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("stage");
+        let err = extract_into(&scan, &bytes, &dest, 4096).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<InstallError>(),
+                Some(InstallError::SymlinkRejected)
+            ),
+            "a dot-named symlink inside the subtree must be rejected as a link, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn reserved_install_marker_matches_only_reserved_names() {
+        for marker in [INSTALLED_FROM_MARKER, TRUSTED_MARKER] {
+            assert!(is_reserved_install_marker(Path::new(marker)));
+            assert!(is_reserved_install_marker(Path::new(&format!(
+                "nested/{marker}"
+            ))));
+        }
+        for benign in [
+            ".gitignore",
+            ".env.example",
+            ".assets/logo.txt",
+            ".claude-plugin/plugin.json",
+            "SKILL.md",
+        ] {
+            assert!(
+                !is_reserved_install_marker(Path::new(benign)),
+                "{benign} must not be treated as a reserved marker"
+            );
+        }
     }
 
     #[test]
