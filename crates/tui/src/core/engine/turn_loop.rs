@@ -7439,7 +7439,7 @@ pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> b
 /// catalog visibility through `plan_mode_catalog_visible` and are denied here
 /// or by the fail-closed admission gate below rather than by opting into
 /// non-read-only admission.
-fn mode_blocks_write_capable_tool(
+pub(super) fn mode_blocks_write_capable_tool(
     mode: AppMode,
     tool_name: &str,
     input: &Value,
@@ -7457,7 +7457,7 @@ fn mode_blocks_write_capable_tool(
 /// admission. This closes arbitrary-name plugins, host extra tools, and
 /// runtime dynamic tools that the historical name/alias gate never saw and is
 /// defense in depth for file-write aliases whose registry spec did not opt in.
-fn mode_blocks_unclassified_non_read_only_tool(
+pub(super) fn mode_blocks_unclassified_non_read_only_tool(
     mode: AppMode,
     read_only: bool,
     plan_mode_admitted: bool,

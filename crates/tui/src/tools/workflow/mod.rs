@@ -989,11 +989,12 @@ fn parse_workflow_action(input: &Value) -> Result<WorkflowAction, ToolError> {
 impl ToolSpec for WorkflowTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
         // Reviewed workflow orchestration surface: Plan uses it for bounded
-        // read-only fan-out. Every child spawn derives through the Plan
-        // Planner ceiling (read-only permissions, no shell), and `verify`
-        // completion gates are withheld in Plan (they would run shell) - see
-        // run_workflow_vm. No child or gate executes outside its own approval
-        // gate while in Plan.
+        // child fan-out. Every child spawn derives through the Plan Planner
+        // ceiling (read-only permissions, no shell); the run itself writes
+        // only its local `.codewhale/reports/<run_id>.md` report artifact;
+        // and `verify` completion gates are withheld in Plan (they would run
+        // shell) - see run_workflow_vm. No child or gate executes outside its
+        // own approval gate while in Plan.
         true
     }
 
@@ -1991,26 +1992,28 @@ async fn run_workflow_vm(
     // orchestration and child spawns, not gate shell execution. The run still
     // completes; `verification` stays unset and the omission is logged.
     let completion_gates_withheld = driver.runtime.parent_mode == crate::tui::app::AppMode::Plan;
-    if completion_gates_withheld && verify_on_complete {
-        tracing::warn!(
-            run_id = %run_id,
-            "workflow verify=true completion gates withheld in Plan mode"
-        );
-    } else if status == WorkflowRunStatus::Completed && verify_on_complete {
-        match run_workflow_completion_gates(&context).await {
-            Ok(verification) => {
-                if let Ok(mut runs_guard) = state.runs.lock()
-                    && let Some(record) = runs_guard.get_mut(&run_id)
-                {
-                    record.verification = Some(verification);
+    if status == WorkflowRunStatus::Completed && verify_on_complete {
+        if completion_gates_withheld {
+            tracing::warn!(
+                run_id = %run_id,
+                "workflow verify=true completion gates withheld in Plan mode"
+            );
+        } else {
+            match run_workflow_completion_gates(&context).await {
+                Ok(verification) => {
+                    if let Ok(mut runs_guard) = state.runs.lock()
+                        && let Some(record) = runs_guard.get_mut(&run_id)
+                    {
+                        record.verification = Some(verification);
+                    }
                 }
-            }
-            Err(err) => {
-                if let Ok(mut runs_guard) = state.runs.lock()
-                    && let Some(record) = runs_guard.get_mut(&run_id)
-                {
-                    record.status = WorkflowRunStatus::Failed;
-                    record.error = Some(format!("verification gates failed: {err}"));
+                Err(err) => {
+                    if let Ok(mut runs_guard) = state.runs.lock()
+                        && let Some(record) = runs_guard.get_mut(&run_id)
+                    {
+                        record.status = WorkflowRunStatus::Failed;
+                        record.error = Some(format!("verification gates failed: {err}"));
+                    }
                 }
             }
         }
@@ -9781,6 +9784,103 @@ reviewer = "reviewer"
         let status_payload: Value = serde_json::from_str(&status.content).expect("status json");
         assert_eq!(status_payload["run_id"], run_id);
         assert_eq!(status_payload["status"], "completed");
+    }
+
+    /// Empty git repository: `build_gate_plan` detects the `git-whitespace`
+    /// auto gate (`git diff --check`), which passes cleanly and spawns a real
+    /// process. Used to prove whether completion gates ran.
+    fn init_verify_gate_fixture(workspace: &Path) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(workspace)
+            .status()
+            .expect("git init should launch");
+        assert!(status.success(), "git init failed: {status}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn plan_parent_withholds_verify_completion_gates() {
+        let _retry_guard = workflow_test_retry_guard();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        init_verify_gate_fixture(tmp.path());
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 2);
+        let (client, _calls) = fake_chat_client("unused").await;
+        let runtime = SubAgentRuntime::new(
+            client,
+            "deepseek-v4-flash".to_string(),
+            ctx.clone(),
+            false,
+            None,
+            manager.clone(),
+        )
+        .with_parent_mode(crate::tui::app::AppMode::Plan);
+        let tool = WorkflowTool::new(manager, runtime);
+
+        let result = tool
+            .execute(
+                json!({
+                    "action": "run",
+                    "verify": true,
+                    "script": "return { ok: true };"
+                }),
+                &ctx,
+            )
+            .await
+            .expect("Plan workflow should complete without running completion gates");
+        let payload: Value = serde_json::from_str(&result.content).expect("json result");
+        assert_eq!(payload["status"], "completed", "{payload}");
+        assert_eq!(payload["verify_on_complete"], true, "{payload}");
+        assert!(
+            payload.get("verification").is_none(),
+            "Plan must withhold completion gates even when verify=true: {payload}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn work_parent_runs_verify_completion_gates() {
+        let _retry_guard = workflow_test_retry_guard();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        init_verify_gate_fixture(tmp.path());
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+        let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 2);
+        let (client, _calls) = fake_chat_client("unused").await;
+        let runtime = SubAgentRuntime::new(
+            client,
+            "deepseek-v4-flash".to_string(),
+            ctx.clone(),
+            true,
+            None,
+            manager.clone(),
+        )
+        .with_parent_mode(crate::tui::app::AppMode::Agent);
+        let tool = WorkflowTool::new(manager, runtime);
+
+        let result = tool
+            .execute(
+                json!({
+                    "action": "run",
+                    "verify": true,
+                    "script": "return { ok: true };"
+                }),
+                &ctx,
+            )
+            .await
+            .expect("Work workflow should run completion gates");
+        let payload: Value = serde_json::from_str(&result.content).expect("json result");
+        assert_eq!(payload["status"], "completed", "{payload}");
+        assert_eq!(payload["verify_on_complete"], true, "{payload}");
+        assert_eq!(
+            payload["verification"]["success"], true,
+            "Work must populate verification gates: {payload}"
+        );
+        assert_eq!(payload["verification"]["gate_count"], 1, "{payload}");
+        assert_eq!(
+            payload["verification"]["gates"][0]["name"], "git-whitespace",
+            "{payload}"
+        );
     }
 
     #[tokio::test]

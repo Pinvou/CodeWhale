@@ -1595,10 +1595,12 @@ pub trait ToolSpec: Send + Sync {
     ///
     /// Visibility is not execution admission: catalog entries carry no call
     /// input, so per-action tools (for example `tasks`, whose read actions
-    /// are safe and mutating actions are not) and legacy file spellings opt
-    /// in here to stay discoverable while every concrete non-read-only call
-    /// still has to pass [`Self::plan_mode_admits_non_read_only`] or the Plan
-    /// dispatch gate denies it.
+    /// are safe and mutating actions are not) and the canonical file
+    /// primitives `write`/`edit` opt in here to stay discoverable while every
+    /// concrete non-read-only call still has to pass
+    /// [`Self::plan_mode_admits_non_read_only`] or the Plan dispatch gate
+    /// denies it. The legacy file spellings (`write_file`/`edit_file`/
+    /// `apply_patch`) are dispatch-aliased and stay hidden and denied.
     fn plan_mode_catalog_visible(&self) -> bool {
         false
     }
