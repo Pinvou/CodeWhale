@@ -40723,7 +40723,13 @@ async fn plan_production_registry_matrix_pins_visibility_and_admission() {
 
     let mut expected_visible: HashSet<String> = table
         .iter()
-        .filter_map(|(name, &(expected_visible, _))| expected_visible.then(|| (*name).to_string()))
+        .filter_map(|(name, &(expected_visible, _))| {
+            if expected_visible {
+                Some((*name).to_string())
+            } else {
+                None
+            }
+        })
         .collect();
     // Synthetic engine-injected discovery tool has no registry handler.
     expected_visible.insert(super::tool_catalog::TOOL_SEARCH_NAME.to_string());
