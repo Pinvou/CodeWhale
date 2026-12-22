@@ -10209,6 +10209,79 @@ mod tests {
             assert_eq!(echoed["tool"], expected_name);
             assert_eq!(echoed["input"], expected_input);
         }
+
+        // An actionless `File` borrows the conservative `read` policy
+        // definition but must never collapse its dispatch name or input onto
+        // the host-enrolled `read`; the legacy handler refuses the call.
+        let mut name = "File".to_string();
+        let mut input = json!({});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("resolve actionless File");
+        assert_eq!(
+            tool_def.map(|def| def.name.as_str()),
+            Some("read"),
+            "actionless File must borrow the conservative read policy definition"
+        );
+        assert_eq!(
+            name, "File",
+            "actionless File must never collapse onto host read"
+        );
+        assert_eq!(
+            input,
+            json!({}),
+            "actionless File input must pass through untouched"
+        );
+        let error = registry
+            .execute_full(&name, input)
+            .await
+            .expect_err("legacy File handler must refuse a missing action");
+        assert!(
+            error.to_string().contains("requires an `action` parameter"),
+            "actionless File refusal must name the missing action: {error}"
+        );
+
+        // An unknown action likewise stays on the legacy handler and is
+        // refused there instead of being guessed onto a canonical tool.
+        let mut name = "File".to_string();
+        let mut input = json!({"action": "delete", "path": "notes.txt"});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("resolve unknown File action");
+        assert_eq!(
+            tool_def.map(|def| def.name.as_str()),
+            Some("read"),
+            "unknown File action must borrow the conservative read policy definition"
+        );
+        assert_eq!(
+            name, "File",
+            "unknown File action must not route to a canonical tool"
+        );
+        assert_eq!(
+            input,
+            json!({"action": "delete", "path": "notes.txt"}),
+            "unknown File action input must pass through untouched"
+        );
+        let error = registry
+            .execute_full(&name, input)
+            .await
+            .expect_err("legacy File handler must refuse an unknown action");
+        assert!(
+            error.to_string().contains("Unknown File action \"delete\""),
+            "unknown File action refusal must name the action: {error}"
+        );
     }
 
     #[tokio::test]

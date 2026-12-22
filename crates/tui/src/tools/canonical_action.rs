@@ -224,6 +224,36 @@ const CANONICAL_NATIVE_TOOL_NAMES: &[&str] = &[
     "github",
 ];
 
+/// Legacy file semantic names mapped to the standalone canonical tool that
+/// implements them.
+///
+/// `CANONICAL_ACTION_ALIASES` names the *policy* aliases for the `File`
+/// family; this table names the *canonical model-facing tools* those actions
+/// route and gate against. Keeping it separate lets both `file_action_canonical_tool`
+/// and `canonical_compat_tool_target` resolve through one list; the sync test
+/// below iterates every `File` row of `CANONICAL_ACTION_ALIASES` so a new row
+/// cannot silently skip gating by missing from this table.
+const FILE_ALIAS_CANONICAL_TOOLS: &[(&str, &str)] = &[
+    ("read_file", "read"),
+    ("write_file", "write"),
+    ("edit_file", "edit"),
+    ("list_dir", "list_dir"),
+    ("file_search", "file_search"),
+    ("grep_files", "grep_files"),
+    ("apply_patch", "apply_patch"),
+];
+
+/// Resolve a legacy file alias name to the standalone canonical tool that
+/// implements it, when the spelling differs from its canonical target.
+fn file_alias_canonical_target(alias_name: &str) -> Option<&'static str> {
+    FILE_ALIAS_CANONICAL_TOOLS
+        .iter()
+        .find_map(|(alias, target)| {
+            (alias_name.eq_ignore_ascii_case(alias) && !alias_name.eq_ignore_ascii_case(target))
+                .then_some(*target)
+        })
+}
+
 /// Resolve one legacy `File` action to the standalone canonical tool that
 /// implements it. A missing or unknown action returns `None` so the legacy
 /// handler can refuse the call itself instead of guessing an action.
@@ -234,16 +264,9 @@ pub(crate) fn file_action_canonical_tool(action: &str) -> Option<&'static str> {
         .find_map(|(family, candidate, alias)| {
             (*family == "File" && *candidate == action).then_some(*alias)
         })?;
-    match alias {
-        "read_file" => Some("read"),
-        "write_file" => Some("write"),
-        "edit_file" => Some("edit"),
-        "list_dir" => Some("list_dir"),
-        "file_search" => Some("file_search"),
-        "grep_files" => Some("grep_files"),
-        "apply_patch" => Some("apply_patch"),
-        _ => None,
-    }
+    FILE_ALIAS_CANONICAL_TOOLS
+        .iter()
+        .find_map(|(candidate, target)| (*candidate == alias).then_some(*target))
 }
 
 /// Model-facing canonical native tool for a hidden compatibility alias or a
@@ -265,14 +288,8 @@ pub(crate) fn canonical_compat_tool_target(
         let action = input?.get("action")?.as_str()?;
         return file_action_canonical_tool(action);
     }
-    if name.eq_ignore_ascii_case("read_file") {
-        return Some("read");
-    }
-    if name.eq_ignore_ascii_case("write_file") {
-        return Some("write");
-    }
-    if name.eq_ignore_ascii_case("edit_file") {
-        return Some("edit");
+    if let Some(target) = file_alias_canonical_target(name) {
+        return Some(target);
     }
     if name.eq_ignore_ascii_case("bash") {
         return (name != "bash").then_some("bash");
@@ -505,6 +522,54 @@ mod tests {
         }
         assert!(!is_action_family("read_file"));
         assert!(!is_action_family("future_tool"));
+    }
+
+    /// The `File` rows of the policy alias table are the source of truth for
+    /// which legacy actions exist. Every row must resolve all the way to a
+    /// live canonical tool through both routing entry points; a new row that
+    /// misses the canonical-target table would otherwise skip gating.
+    #[test]
+    fn every_file_action_alias_resolves_to_a_live_canonical_tool() {
+        use crate::tools::registry::ToolRegistryBuilder;
+        use crate::tools::spec::ToolContext;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = ToolRegistryBuilder::new()
+            .with_file_tools()
+            .with_search_tools()
+            .with_patch_tools()
+            .build(ToolContext::new(tmp.path().to_path_buf()));
+
+        let mut rows = 0;
+        for (family, action, alias) in CANONICAL_ACTION_ALIASES {
+            if *family != "File" {
+                continue;
+            }
+            rows += 1;
+            let target = file_action_canonical_tool(action).unwrap_or_else(|| {
+                panic!("File.{action} (alias `{alias}`) has no canonical routing/gating target")
+            });
+            assert_eq!(
+                canonical_compat_tool_target("File", Some(&json!({"action": action}))),
+                Some(target),
+                "File.{action} (alias `{alias}`) must route through canonical_compat_tool_target"
+            );
+            assert!(
+                registry.get(target).is_some(),
+                "File.{action} (alias `{alias}`) routes to `{target}`, which is not a live registered tool"
+            );
+            if !alias.eq_ignore_ascii_case(target) {
+                assert_eq!(
+                    canonical_compat_tool_target(alias, None),
+                    Some(target),
+                    "legacy file alias `{alias}` must route to `{target}`"
+                );
+            }
+        }
+        assert!(
+            rows > 0,
+            "File family has no rows in CANONICAL_ACTION_ALIASES"
+        );
     }
 
     #[test]

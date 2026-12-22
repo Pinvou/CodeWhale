@@ -259,6 +259,15 @@ routing is per explicit action (never collapsed onto `read`), and a missing or
 unknown action stays on the legacy handler's own refusal. Unknown or retired
 names still fail closed instead of guessing a destination.
 
+This routing and canonical-identity availability gating belong to the engine
+turn loop's tool resolution. Protocol surfaces do not share them: ACP
+(`crates/tui/src/acp_server.rs`) and MCP (`crates/tui/src/mcp_server.rs`)
+dispatch calls by exact registered name, without rewriting hidden compatibility
+spellings or `File` actions and without the engine's canonical-identity
+availability gate. A host tool enrolled under a legacy spelling therefore
+intercepts only that exact-name protocol call; callers targeting a host tool
+enrolled under a canonical name must call the canonical spelling.
+
 A host replacement that does not opt into runtime availability has no
 registry ownership signal, so it is treated as the built-in implementation;
 hidden compatibility routing requires the host tool to enroll via

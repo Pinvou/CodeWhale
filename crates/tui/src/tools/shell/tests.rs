@@ -42,6 +42,40 @@ fn lowercase_bash_schema_is_small_contract() {
 }
 
 #[test]
+fn legacy_bash_translation_bounds_and_validates_timeout_ms() {
+    let translated = translate_legacy_bash_input(
+        &json!({"action": "run", "command": "echo hi", "timeout_ms": 5_000}),
+        "Bash",
+    )
+    .expect("in-range timeout translates to seconds");
+    assert_eq!(translated, json!({"command": "echo hi", "timeout": 5.0}));
+
+    // Legacy foreground Bash clamped at 600000 ms; translation preserves that
+    // bound instead of passing an unbounded canonical timeout.
+    let clamped = translate_legacy_bash_input(
+        &json!({"action": "run", "command": "echo hi", "timeout_ms": 900_000}),
+        "Bash",
+    )
+    .expect("oversized timeout clamps like legacy Bash");
+    assert_eq!(clamped, json!({"command": "echo hi", "timeout": 600.0}));
+
+    for (input, needle) in [
+        (
+            json!({"action": "run", "command": "echo hi", "timeout_ms": 0}),
+            "must be positive",
+        ),
+        (
+            json!({"action": "run", "command": "echo hi", "timeout_ms": "5s"}),
+            "positive integer",
+        ),
+    ] {
+        let error = translate_legacy_bash_input(&input, "Bash")
+            .expect_err("invalid timeout_ms must fail closed");
+        assert!(error.to_string().contains(needle), "{error}");
+    }
+}
+
+#[test]
 fn lowercase_bash_description_pins_the_stream_and_persistence_claims() {
     // These sentences were corrected by the model-facing-copy audit against
     // the contract spawn path (shared_output_pipe + finish_contract_bash_result
