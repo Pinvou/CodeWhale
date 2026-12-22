@@ -18,7 +18,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::web::backend::SearchBackendChain;
-use super::web::body::{MAX_SEARCH_RESPONSE_BYTES, read_bounded_response_text};
+use super::web::body::{
+    MAX_SEARCH_RESPONSE_BYTES, read_bounded_response_bytes, read_bounded_response_text,
+};
 use super::web::cache;
 use super::web::contract::{
     BackendId, BackendSearch, DEFAULT_SEARCH_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS, DegradedReason,
@@ -335,9 +337,10 @@ impl WebSearchTool {
             })?;
         let status = response.status();
         let body =
-            read_bounded_response_text(response, MAX_SEARCH_RESPONSE_BYTES, "Firecrawl response")
+            read_bounded_response_bytes(response, MAX_SEARCH_RESPONSE_BYTES, "Firecrawl response")
                 .await?;
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let message = match status.as_u16() {
                 401 | 403 if api_key.is_none() => "Firecrawl rejected keyless search; set `[search] api_key` or FIRECRAWL_API_KEY".to_string(),
                 401 | 403 => "Firecrawl authentication was rejected; check `[search] api_key` or FIRECRAWL_API_KEY".to_string(),
@@ -347,7 +350,7 @@ impl WebSearchTool {
             };
             return Err(ToolError::execution_failed(message));
         }
-        let parsed: Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Firecrawl response: {e}"))
         })?;
         if parsed.get("success").and_then(Value::as_bool) == Some(false) {
@@ -396,7 +399,7 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = read_bounded_response_text(
+        let body = read_bounded_response_bytes(
             resp,
             MAX_SEARCH_RESPONSE_BYTES,
             &format!("SearXNG response from {host}"),
@@ -404,6 +407,7 @@ impl WebSearchTool {
         .await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             let msg = match status.as_u16() {
                 403 => format!(
@@ -417,7 +421,7 @@ impl WebSearchTool {
             return Err(ToolError::execution_failed(msg));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!(
                 "Failed to parse SearXNG JSON response from {host}: {e}. Ensure the instance supports format=json and JSON output is enabled."
             ))
@@ -476,9 +480,10 @@ impl WebSearchTool {
 
         let status = resp.status();
         let body =
-            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Tavily response").await?;
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Tavily response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             return Err(ToolError::execution_failed(format!(
                 "Tavily search failed: HTTP {} — {truncated}",
@@ -486,7 +491,7 @@ impl WebSearchTool {
             )));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Tavily response: {e}"))
         })?;
 
@@ -535,9 +540,10 @@ impl WebSearchTool {
 
         let status = resp.status();
         let body =
-            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Sofya response").await?;
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Sofya response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             return Err(ToolError::execution_failed(format!(
                 "Sofya search failed: HTTP {} — {truncated}",
@@ -545,7 +551,7 @@ impl WebSearchTool {
             )));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Sofya response: {e}"))
         })?;
 
@@ -593,9 +599,10 @@ impl WebSearchTool {
 
         let status = resp.status();
         let body =
-            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Bocha response").await?;
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Bocha response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             return Err(ToolError::execution_failed(format!(
                 "Bocha search failed: HTTP {} — {truncated}",
@@ -603,7 +610,7 @@ impl WebSearchTool {
             )));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Bocha response: {e}"))
         })?;
 
@@ -659,9 +666,10 @@ impl WebSearchTool {
 
         let status = resp.status();
         let body =
-            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Metaso response").await?;
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Metaso response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let msg = match status.as_u16() {
                 401 | 403 => "Metaso API key rejected — check METASO_API_KEY or set `[search] api_key` in config.toml, or get one at https://metaso.cn/search-api/playground".to_string(),
                 429 => "Metaso rate-limited — wait and retry, or get your own API key at https://metaso.cn/search-api/playground".to_string(),
@@ -673,7 +681,7 @@ impl WebSearchTool {
             return Err(ToolError::execution_failed(msg));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Metaso response: {e}"))
         })?;
 
@@ -755,9 +763,10 @@ impl WebSearchTool {
 
         let status = resp.status();
         let body =
-            read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Baidu response").await?;
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Baidu response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let msg = match status.as_u16() {
                 401 | 403 => "Baidu search API key rejected — check BAIDU_SEARCH_API_KEY or `[search] api_key` in config.toml".to_string(),
                 429 => "Baidu search rate-limited — wait and retry, or check your Baidu AI Search quota".to_string(),
@@ -769,7 +778,7 @@ impl WebSearchTool {
             return Err(ToolError::execution_failed(msg));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Baidu response: {e}"))
         })?;
 
@@ -856,7 +865,7 @@ impl WebSearchTool {
             match send_search_request(request, context).await {
                 Ok(resp) => {
                     let status = resp.status();
-                    let body = read_bounded_response_text(
+                    let body = read_bounded_response_bytes(
                         resp,
                         MAX_SEARCH_RESPONSE_BYTES,
                         "Volcengine response",
@@ -864,6 +873,7 @@ impl WebSearchTool {
                     .await?;
 
                     if !status.is_success() {
+                        let body = String::from_utf8_lossy(&body);
                         let msg = match status.as_u16() {
                             401 | 403 => "Volcengine API key rejected — check `[search] api_key` in config.toml or VOLCENGINE_API_KEY / VOLCENGINE_ARK_API_KEY / ARK_API_KEY".to_string(),
                             429 => "Volcengine API rate-limited — wait and retry, or check your quota".to_string(),
@@ -875,7 +885,7 @@ impl WebSearchTool {
                         return Err(ToolError::execution_failed(msg));
                     }
 
-                    let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
                         ToolError::execution_failed(format!(
                             "Failed to parse Volcengine response: {e}"
                         ))
@@ -4939,6 +4949,41 @@ mod tests {
             msg.contains("Failed to parse SearXNG JSON response")
                 && msg.contains("format=json")
                 && msg.contains("JSON output"),
+            "got `{msg}`"
+        );
+    }
+
+    #[tokio::test]
+    async fn searxng_invalid_utf8_json_body_is_rejected_not_lossily_decoded() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("q", "utf8"))
+            .and(query_param("format", "json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(
+                b"{\"results\":[{\"title\":\"bad \xff title\",\"url\":\"https://example.com/\",\"content\":\"snippet\"}]}"
+                    .to_vec(),
+            ))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut ctx = ToolContext::new(tmp.path().to_path_buf());
+        ctx.search_provider = SearchProvider::Searxng;
+        ctx.search_base_url = Some(server.uri());
+
+        let err = WebSearchTool
+            .run_searxng_search("utf8", 5, 5_000, &ctx)
+            .await
+            .expect_err("invalid UTF-8 JSON must be rejected, not lossily decoded");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Failed to parse SearXNG JSON response"),
             "got `{msg}`"
         );
     }
