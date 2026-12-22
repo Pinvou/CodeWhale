@@ -5277,6 +5277,20 @@ fn contains_powershell_smart_quote(command: &str) -> bool {
 /// - a single drive letter with `/` or `\` (`C:/ws/...`, `C:\...`) is an
 ///   ordinary filesystem path, while a bare `C:` or drive-relative `C:foo`
 ///   fails closed;
+/// - a pre-colon head that is not entirely ASCII fails closed: PowerShell
+///   resolves provider ids and drive names through .NET's
+///   `OrdinalIgnoreCase` dictionaries, which apply Unicode simple case
+///   folding (`ſ`→`s`, `ı`→`i`, KELVIN SIGN U+212A→`k`), so spellings such
+///   as `Fileſystem::…`, `Envıronment:…`, `aliaſ:…`, or `hK\u{212A}lm:…`
+///   resolve in PowerShell while an ASCII-only lowercase match would admit
+///   them. Provider and drive names themselves are ASCII, so no legitimate
+///   probe needs a non-ASCII head;
+/// - a pre-colon head containing `\` fails closed too: PowerShell
+///   module-qualified provider ids (`Microsoft.PowerShell.Core\Registry::…`)
+///   carry a backslash in the head, and refusing it here keeps the
+///   provider wall independent of the compound lane's separate backslash
+///   wall. The forward-slash module spelling is not a valid qualifier and
+///   stays inert;
 /// - recognized PowerShell provider/drive names (`env`, `environment`,
 ///   `variable`, `function`, `alias`, `hklm`, `hkcu`, `registry`, `cert`,
 ///   `certificate`, `wsman`, ...) refuse case-insensitively, including glob
@@ -5319,6 +5333,21 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     }
     if provider.len() == 1 && provider.as_bytes()[0].is_ascii_alphabetic() {
         return !(rest.starts_with('\\') || rest.starts_with('/'));
+    }
+    // Fail closed on any non-ASCII pre-colon head: PowerShell resolves
+    // provider ids and drive names with .NET `OrdinalIgnoreCase` simple case
+    // folding (`ſ` folds to `s`, `ı` to `i`, KELVIN SIGN U+212A to `k`), so
+    // `Fileſystem::…` or `Envıronment:…` resolves in PowerShell while the
+    // ASCII-only lowercase match below would admit it. Provider/drive names
+    // are ASCII; no legitimate probe needs a non-ASCII head.
+    if !provider.is_ascii() {
+        return true;
+    }
+    // Fold module-qualified provider ids (`Module\Registry::…`) into this
+    // wall explicitly instead of relying on the compound lane's separate
+    // backslash wall: a future softening of that wall must not reopen them.
+    if provider.contains('\\') {
+        return true;
     }
     let provider = provider.to_ascii_lowercase();
     if rest.starts_with("//")
@@ -5375,9 +5404,19 @@ fn readonly_command_has_powershell_provider_path(command: &str) -> bool {
         return false;
     }
     match shlex::split(command) {
-        Some(tokens) => tokens
-            .iter()
-            .any(|token| readonly_token_is_powershell_provider_path(token)),
+        Some(tokens) => {
+            tokens
+                .iter()
+                .any(|token| readonly_token_is_powershell_provider_path(token))
+                // shlex treats `\` as an escape and strips it from the judged
+                // word, so a raw module-qualified head (`Module\Registry::…`)
+                // loses its backslash before the predicate sees it. Re-check
+                // the raw whitespace words too so the provider wall's
+                // backslash refusal does not hinge on tokenizer behavior.
+                || command
+                    .split_whitespace()
+                    .any(|token| readonly_token_is_powershell_provider_path(token))
+        }
         None => command
             .split_whitespace()
             .any(readonly_token_is_powershell_provider_path),
