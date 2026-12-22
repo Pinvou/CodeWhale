@@ -772,7 +772,9 @@ fn build_summary_payload(
         "signal_lines": signal_lines,
         "head": head,
         "tail": tail,
-        "hint": "Use mode=head, tail, lines, or query to retrieve a narrower slice."
+        "hint": "This is the summary slice; calling again with only ref returns the same summary. \
+                 Pass mode and its selector for a different slice (see this tool's input schema \
+                 and description, e.g. mode=lines with lines, or mode=query with query)."
     }))
 }
 
@@ -1986,5 +1988,52 @@ mod tests {
     }
     fn scopeguard_for_test(prior: Option<PathBuf>) -> ArtifactRootGuard {
         ArtifactRootGuard { prior }
+    }
+
+    #[test]
+    fn summary_bare_ref_repeat_returns_same_summary_until_selector_is_passed() {
+        let _lock = test_lock();
+        let tmp = tempdir().unwrap();
+        let _guard = set_spillover_root(tmp.path().join("tool_outputs"));
+        let session_id = "session-summary-hint-repeat";
+        let body_text = (1..=120)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_owned_legacy("call-summary-repeat", &body_text, session_id);
+
+        let first = execute_tool_in_session(json!({"ref": "call-summary-repeat"}), session_id)
+            .expect("summary executes");
+        let repeat = execute_tool_in_session(json!({"ref": "call-summary-repeat"}), session_id)
+            .expect("repeat bare-ref summary executes");
+        let first_body: Value = serde_json::from_str(&first.content).unwrap();
+        let repeat_body: Value = serde_json::from_str(&repeat.content).unwrap();
+        assert_eq!(first_body["mode"], json!("summary"));
+        assert_eq!(
+            first_body, repeat_body,
+            "a bare-ref repeat deterministically returns the same summary"
+        );
+        let hint = first_body["hint"]
+            .as_str()
+            .expect("summary hint is a string");
+        assert!(hint.contains("returns the same summary"), "{hint}");
+        assert!(hint.contains("input schema"), "{hint}");
+
+        let lines = execute_tool_in_session(
+            json!({"ref": "call-summary-repeat", "mode": "lines", "lines": "41-80"}),
+            session_id,
+        )
+        .expect("lines selector executes");
+        let lines_body: Value = serde_json::from_str(&lines.content).unwrap();
+        let excerpt = lines_body["excerpt"].as_str().expect("lines excerpt");
+        assert!(
+            excerpt.contains("41: line-41") && excerpt.contains("80: line-80"),
+            "{excerpt}"
+        );
+        assert!(
+            !first_body["head"].to_string().contains("line-41"),
+            "fixture must place line 41 outside the summary head: {}",
+            first_body["head"]
+        );
     }
 }
