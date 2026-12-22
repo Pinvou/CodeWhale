@@ -630,8 +630,8 @@ fn secret_run_body_after_prefix(run: &str) -> &str {
         }
     }
     for prefix in AWS_KEY_ID_PREFIXES {
-        if run.starts_with(prefix) {
-            return &run[prefix.len()..];
+        if let Some(body) = run.strip_prefix(prefix) {
+            return body;
         }
     }
     run
