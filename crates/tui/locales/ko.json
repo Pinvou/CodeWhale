@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "/provider에서 P; C-t는 /models를 시험하며 2xx를 모델 준비 완료로 보지 않습니다",
   "ProviderConnectionChecked": "연결을 확인했습니다(/models가 2xx). 모델 사용 가능 여부는 확인하지 않았습니다.",
   "ProviderConnectionCheckedPickModel": "연결을 확인했습니다(/models가 2xx). 기본 모델을 고르세요. 모델 사용 가능 여부는 확인하지 않았습니다.",
+  "ProviderKeyAcceptedPickModel": "키가 수락되었습니다. 첫 번째 요청에서 검증됩니다. 기본 모델을 고르세요. 모델 사용 가능 여부는 확인하지 않았습니다.",
+  "ProviderTestConnectionWireProbeSkipped": "이 경로의 {provider}는 Messages 와이어를 사용하므로 /models 프로브를 건너뛰었고, 도달 여부를 확인하지 않았습니다.",
   "ProviderTestConnectionNeedKey": "{provider} API 키가 저장되어 있지 않습니다. 먼저 키를 입력한 뒤 T로 연결을 테스트하세요.",
   "ProviderTestConnectionFailed": "{provider} 연결 확인 실패: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider}에는 /models 엔드포인트가 없어 도달 여부를 조사하지 않았습니다.",

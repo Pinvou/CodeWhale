@@ -974,7 +974,6 @@ mod kimi_k31_work_graph_effort_tests {
 
     use super::ReasoningEffortTier;
 
-    /// The work-graph tier mirror must track `normalize_for_route`: K3.1
     /// The wire-selected minimax route (provider "minimax" +
     /// wire = "anthropic", endpoint identity = the vendor anthropic URL)
     /// routes through the same M3 gate as the legacy MinimaxAnthropic kind:
@@ -1049,6 +1048,7 @@ mod kimi_k31_work_graph_effort_tests {
         );
     }
 
+    /// The work-graph tier mirror must track `normalize_for_route`: K3.1
     /// keeps Low on the membership route and folds Medium onto High on the
     /// direct platform, exactly like its K3 siblings.
     #[test]

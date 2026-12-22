@@ -101,7 +101,6 @@ impl std::fmt::Display for ValidationReport {
 
 impl std::error::Error for ValidationReport {}
 
-/// Validate a whole snapshot. `Ok(())` or every violation found.
 /// Whether a recorded reasoning receipt predates the current route
 /// capabilities in a way that stays structurally valid: base-era snapshots
 /// recorded `Unavailable` for routes whose reasoning capability the current
@@ -120,6 +119,7 @@ fn recorded_unavailability_matches_upgraded_route(
         )
 }
 
+/// Validate a whole snapshot. `Ok(())` or every violation found.
 pub fn validate(snapshot: &WorkGraphSnapshot) -> Result<(), ValidationReport> {
     let mut violations = Vec::new();
 

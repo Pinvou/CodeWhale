@@ -3869,6 +3869,60 @@ fn create_test_app() -> App {
     app
 }
 
+/// A loaded session on a wire-selected dual-wire route (`wire = "anthropic"`
+/// on minimax) must install the Messages endpoint in the active route receipt;
+/// this is the TUI-side restore path (`resolve_loaded_session_route`) that
+/// feeds reasoning normalization and route display. A route without the wire
+/// override must instead install that route's Chat endpoint.
+#[test]
+fn resolve_loaded_session_route_threads_wire_selected_endpoint() {
+    let _home = SettingsHomeGuard::new();
+    let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+    let _minimax_anthropic_base =
+        crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+    let mut app = create_test_app();
+    app.set_provider_identity(ApiProvider::Minimax, "minimax");
+    app.model = "MiniMax-M3".to_string();
+    app.auto_model = false;
+
+    let anthropic: Config = toml::from_str(
+        r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+api_key = "session-restore-key"
+model = "MiniMax-M3"
+"#,
+    )
+    .expect("minimax wire config parses");
+    super::session_state::resolve_loaded_session_route(&mut app, &anthropic);
+    assert_eq!(
+        app.active_route_base_url,
+        crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        "restored wire-selected route must expose the vendor Anthropic endpoint"
+    );
+    assert!(
+        app.active_route_limits.is_some(),
+        "the restored route installs its resolved limits"
+    );
+
+    let chat: Config = toml::from_str(
+        r#"
+provider = "minimax"
+[providers.minimax]
+api_key = "session-restore-key"
+model = "MiniMax-M3"
+"#,
+    )
+    .expect("minimax chat config parses");
+    super::session_state::resolve_loaded_session_route(&mut app, &chat);
+    assert_eq!(
+        app.active_route_base_url,
+        crate::config::DEFAULT_MINIMAX_BASE_URL,
+        "an unchosen wire key keeps the Chat endpoint"
+    );
+}
+
 #[test]
 fn autosave_snapshot_sanitizes_a_poisoned_live_root_set() {
     // Round-39 minor 11: the autosave belt's non-identity case — a live set

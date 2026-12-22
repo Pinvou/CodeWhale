@@ -2359,4 +2359,123 @@ mod custom_wire_override_tests {
             "https://pinned_chat.example.test/v1"
         );
     }
+
+    /// Session restore and per-thread pins resolve through
+    /// `resolve_runtime_route_for_identity`, which must re-derive the
+    /// wire-selected Messages pair from the identity-scoped table just like
+    /// the ambient `resolve_runtime_route`. Pinned for minimax and both Model
+    /// Studio plans — the identity path previously had no direct wire pin.
+    #[test]
+    fn identity_pinned_fixed_dual_wire_routes_resolve_messages_endpoints() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let fixtures = [
+            (
+                r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+api_key = "identity-wire-key"
+model = "MiniMax-M3"
+"#,
+                ApiProvider::Minimax,
+                "MiniMax-M3",
+                crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+            ),
+            (
+                r#"
+provider = "modelstudio-token-plan"
+[providers.modelstudio_token_plan]
+wire = "anthropic"
+api_key = "identity-wire-key"
+model = "qwen3.8-max"
+"#,
+                ApiProvider::ModelstudioTokenPlan,
+                "qwen3.8-max",
+                crate::config::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+            ),
+            (
+                r#"
+provider = "modelstudio-coding-plan"
+[providers.modelstudio_coding_plan]
+wire = "anthropic"
+api_key = "identity-wire-key"
+model = "qwen3.8-max"
+"#,
+                ApiProvider::ModelstudioCodingPlan,
+                "qwen3.8-max",
+                crate::config::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+            ),
+        ];
+        for (body, provider, model, expected_url) in fixtures {
+            let config: Config = toml::from_str(body).expect("fixed dual-wire config parses");
+            let identity = config
+                .resolve_persisted_provider_identity(
+                    Some(provider.as_str()),
+                    Some(provider.as_str()),
+                )
+                .expect("persisted identity resolves");
+            assert_eq!(identity.provider, provider);
+            let route = resolve_runtime_route_for_identity(&config, &identity, Some(model))
+                .expect("identity-pinned fixed dual-wire route resolves");
+            assert_eq!(
+                route.candidate.protocol(),
+                WireFormat::AnthropicMessages,
+                "{provider:?}: identity-pinned restore must keep the Messages wire"
+            );
+            assert_eq!(route.candidate.endpoint().endpoint_key, "messages");
+            assert_eq!(
+                route.candidate.endpoint().base_url,
+                expected_url,
+                "{provider:?}: wire-selected endpoint must match the Messages wire"
+            );
+        }
+    }
+
+    /// An explicit `base_url` always wins over the wire-derived default, even
+    /// when it names the family's Chat host. The pair is then Messages at the
+    /// configured Chat URL (`wire = "anthropic"` + `base_url =
+    /// "https://api.minimax.io/v1"`): a deliberate mismatch that dials the
+    /// configured host's `/v1/messages` and fails loudly, rather than silently
+    /// rewriting the user's endpoint or quietly dropping back to Chat. The
+    /// guided probe skip is route-aware, so it skips here too.
+    #[test]
+    fn wire_anthropic_with_explicit_chat_host_base_url_keeps_messages_on_configured_url() {
+        let _env_lock = crate::test_support::lock_test_env();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let config: Config = toml::from_str(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+base_url = "https://api.minimax.io/v1"
+api_key = "explicit-chat-host-key"
+model = "MiniMax-M3"
+"#,
+        )
+        .expect("minimax mismatched config parses");
+        assert!(
+            crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                &config,
+                ApiProvider::Minimax
+            )
+        );
+        let route = resolve_runtime_route(&config, ApiProvider::Minimax, Some("MiniMax-M3"))
+            .expect("mismatched route still resolves");
+        assert_eq!(
+            route.candidate.protocol(),
+            WireFormat::AnthropicMessages,
+            "wire = anthropic keeps the Messages protocol"
+        );
+        assert_eq!(route.candidate.endpoint().endpoint_key, "messages");
+        assert_eq!(
+            route.candidate.endpoint().base_url,
+            "https://api.minimax.io/v1",
+            "the configured base_url wins over the wire-derived Anthropic default"
+        );
+    }
 }

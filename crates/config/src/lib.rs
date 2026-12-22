@@ -164,12 +164,14 @@ pub struct ProviderConfigToml {
     pub mode: Option<String>,
     /// Wire dialect override. Named custom-provider tables accept
     /// `responses`, `anthropic` (or `messages`/`claude`), and `chat` or
-    /// `openai` (the Chat Completions default); dual-protocol built-in
-    /// vendors (DeepSeek, MiniMax, Model Studio) accept `openai` (default)
-    /// or `anthropic` (Messages). An unrecognized value falls back to the
-    /// default policy and is logged as a warning against the owning table —
-    /// for custom tables and built-in vendors alike. Not a separate catalog
-    /// provider — a power-user toggle.
+    /// `openai` (the Chat Completions default). The fixed dual-wire built-in
+    /// vendors (MiniMax, Model Studio) accept `anthropic` (Messages) to select
+    /// the vendor Anthropic endpoint; other values are ignored. DeepSeek is
+    /// ModelAware and ignores this key — its vendor Messages opt-in is the
+    /// `deepseek-anthropic` provider identity/alias. Other built-in vendors
+    /// ignore the key. An unrecognized value falls back to the default policy
+    /// and is logged as a warning against the owning table. Not a separate
+    /// catalog provider — a power-user toggle.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

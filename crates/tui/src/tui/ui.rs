@@ -1521,6 +1521,142 @@ mod provider_key_validation_tests {
         );
     }
 
+    /// A wire-selected dual-wire route (`wire = "anthropic"` on minimax)
+    /// speaks Messages only, so the OpenAI-shaped `/models` probe is skipped.
+    /// The skip must not claim `/models` returned 2xx: the status line and the
+    /// picker header report key acceptance, the toast names the skipped probe,
+    /// and the readiness row stays attemptable because nothing was recorded.
+    #[tokio::test]
+    async fn provider_key_submit_wire_selected_route_skips_probe_and_reports_acceptance() {
+        let _config_env = ConfigPathEnvGuard::new();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let mut app = create_test_app();
+        let mut engine = mock_engine_handle();
+        let mut config: Config = toml::from_str(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+base_url = "https://api.minimax.io/anthropic"
+model = "MiniMax-M3"
+"#,
+        )
+        .expect("minimax wire config parses");
+        let verifier = MockProviderKeyVerifier::new(Ok(()));
+        let identity = picker_provider_identity(&config, ApiProvider::Minimax, None)
+            .expect("Minimax identity");
+
+        apply_provider_picker_api_key_with_verifier(
+            &mut app,
+            &mut engine.handle,
+            &mut config,
+            identity,
+            "sk-minimax".to_string(),
+            None,
+            &verifier,
+        )
+        .await;
+
+        assert!(
+            verifier.calls().is_empty(),
+            "wire-selected route must not run the OpenAI-shaped /models probe"
+        );
+        assert!(
+            app.status_message.as_deref().is_some_and(|status| {
+                status.contains("Key accepted; it is verified on the first request")
+                    && !status.contains("returned 2xx")
+            }),
+            "status must report key acceptance, not a probe 2xx: {:?}",
+            app.status_message
+        );
+        assert!(
+            app.status_toasts.iter().any(|toast| {
+                toast.text.contains("uses the Messages wire on this route")
+                    && !toast.text.contains("has no /models endpoint")
+            }),
+            "toast must name the skipped Messages-route probe: {:?}",
+            app.status_toasts
+        );
+        let route = crate::provider_readiness::route_identity_for_model(
+            &config,
+            ApiProvider::Minimax,
+            "MiniMax-M3",
+        );
+        assert_eq!(
+            crate::provider_readiness::resolve_with_identity(
+                &route,
+                crate::provider_readiness::CredentialState::Saved,
+                true,
+                &app.provider_health,
+            ),
+            crate::provider_readiness::ResolvedProviderReadiness::SavedUnchecked,
+            "skipped probe must not fabricate a connection-checked row"
+        );
+        let picker = app.view_stack.pop().expect("provider picker opened");
+        let area = Rect::new(0, 0, 90, 16);
+        let mut buf = Buffer::empty(area);
+        picker.render(area, &mut buf);
+        let rendered = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Key accepted; it is verified on the first request")
+                && !rendered.contains("returned 2xx"),
+            "picker header must not claim a probe ran, got:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connection_wire_selected_route_reports_skipped_probe() {
+        let _config_env = ConfigPathEnvGuard::new();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let mut app = create_test_app();
+        let mut engine = mock_engine_handle();
+        let mut config: Config = toml::from_str(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+base_url = "https://api.minimax.io/anthropic"
+model = "MiniMax-M3"
+api_key = "sk-saved"
+"#,
+        )
+        .expect("minimax wire config parses");
+        let verifier = MockProviderKeyVerifier::new(Ok(()));
+        let identity = picker_provider_identity(&config, ApiProvider::Minimax, None)
+            .expect("Minimax identity");
+
+        apply_provider_picker_test_connection_with_verifier(
+            &mut app,
+            &mut engine.handle,
+            &mut config,
+            identity,
+            false,
+            &verifier,
+        )
+        .await;
+
+        assert!(verifier.calls().is_empty());
+        assert!(
+            app.status_toasts.iter().any(|toast| {
+                toast.text.contains("uses the Messages wire on this route")
+                    && !toast.text.contains("has no /models endpoint")
+            }),
+            "test-connection skip toast must be accurate for a Messages route: {:?}",
+            app.status_toasts
+        );
+    }
+
     #[tokio::test]
     async fn test_connection_records_models_probe_not_ready() {
         let config_env = ConfigPathEnvGuard::new();

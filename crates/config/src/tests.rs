@@ -9382,6 +9382,7 @@ fn resolved_runtime_options_mints_a_route_candidate() {
 /// `wire_override` must fail this pin.
 #[test]
 fn resolved_runtime_options_threads_the_custom_tables_wire() {
+    let _lock = env_lock();
     let resolved = |wire: &str| -> crate::route::ReadyRouteCandidate {
         let config: ConfigToml = toml::from_str(&format!(
             r#"
@@ -9420,6 +9421,37 @@ model = "gpt-6-sol"
         crate::provider::WireFormat::ChatCompletions
     );
     assert_eq!(chat.endpoint().endpoint_key, "chat");
+}
+
+/// The per-provider `wire` key must survive a serialize/re-parse round trip
+/// verbatim, and an absent key must stay `None` (never materialize a default
+/// dialect string). A save path that drops or rewrites the key would silently
+/// move a fixed dual-wire table back to the Chat endpoint.
+#[test]
+fn provider_config_wire_round_trips_and_defaults_to_none() {
+    let parsed: ProviderConfigToml =
+        toml::from_str("wire = \"anthropic\"").expect("wire table parses");
+    assert_eq!(parsed.wire.as_deref(), Some("anthropic"));
+    let serialized = toml::to_string(&parsed).expect("wire table serializes");
+    let reparsed: ProviderConfigToml =
+        toml::from_str(&serialized).expect("serialized wire table reparses");
+    assert_eq!(
+        reparsed.wire.as_deref(),
+        Some("anthropic"),
+        "wire must round-trip verbatim: {serialized}"
+    );
+
+    let missing: ProviderConfigToml =
+        toml::from_str("model = \"m\"").expect("wire-less table parses");
+    assert_eq!(missing.wire, None);
+    let missing_serialized = toml::to_string(&missing).expect("wire-less table serializes");
+    let missing_reparsed: ProviderConfigToml =
+        toml::from_str(&missing_serialized).expect("serialized wire-less table reparses");
+    assert_eq!(missing_reparsed.wire, None);
+    assert!(
+        !missing_serialized.contains("wire"),
+        "missing wire must stay absent, not serialize a default: {missing_serialized}"
+    );
 }
 
 /// The receipt's unrecognized-dialect warning must name the table the
