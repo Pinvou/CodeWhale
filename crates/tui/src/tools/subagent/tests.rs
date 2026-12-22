@@ -6428,12 +6428,13 @@ fn provider_schema_sanitizers_preserve_the_closed_fleet_role_enum() {
         "chat completions sanitize must not erase or widen the role enum"
     );
 
-    // Strict-mode structured outputs pass.
+    // DeepSeek strict projection refuses `agent_schema`'s dependentSchemas
+    // atomically rather than partially rewriting the role schema.
     let mut strict = agent_schema.clone();
     schema_sanitize::sanitize_for_strict(&mut strict);
     assert_eq!(
-        strict["properties"]["type"]["enum"], expected,
-        "strict-mode sanitize must not erase or widen the role enum"
+        strict, agent_schema,
+        "strict projection must leave a refused schema byte-for-byte unchanged"
     );
 
     // Anthropic Messages and OpenAI Responses (and xAI, an alias of the
@@ -8085,13 +8086,39 @@ fn small_surface_starts_with_only_pi_head_and_search() {
         true,
         crate::config::ToolSchemaPolicy::Auto,
     );
-    assert_eq!(
-        strict
-            .iter()
-            .find(|tool| tool.name == "read")
-            .and_then(|tool| tool.strict),
-        Some(true)
+    assert!(
+        strict.iter().all(|tool| tool.strict != Some(true)),
+        "wall and opt-out tools in the child catalog force non-strict fallback"
     );
+    let strict_read = strict
+        .iter()
+        .find(|tool| tool.name == "read")
+        .expect("read stays in child catalog");
+    assert_eq!(strict_read.strict, None);
+    assert!(
+        strict_read.input_schema["properties"]
+            .get("offset")
+            .is_some()
+    );
+    assert!(
+        strict_read.input_schema["properties"]
+            .get("limit")
+            .is_some()
+    );
+
+    let eligible_catalog: Vec<_> = surface
+        .catalog
+        .iter()
+        .filter(|tool| matches!(tool.name.as_str(), "edit" | "write"))
+        .cloned()
+        .collect();
+    let eligible_strict = surface.request_tools(
+        eligible_catalog,
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    );
+    assert!(!eligible_strict.is_empty());
+    assert!(eligible_strict.iter().all(|tool| tool.strict == Some(true)));
 
     let relaxed = surface.request_tools(
         surface.catalog.clone(),

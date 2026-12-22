@@ -1050,13 +1050,18 @@ pub(super) fn mode_visible_catalog(
 /// Shared by [`ToolSurfacePolicy`] and the per-step rebuild inside the turn
 /// loop, so activating a deferred tool mid-turn goes through one code path.
 ///
-/// An explicit `strict: false` on a tool is a provider-independent opt-out
-/// from strict schema handling. Under `strict_tool_mode` the strict pass
-/// rewrites every strict-eligible schema into the strict subset and marks it
-/// `strict: true`; a relaxed tool is swapped out of that pass and restored
-/// verbatim behind its flag — on every provider, not only on Moonshot, whose
-/// Chat lane is the only one that transmits the flag. The other lanes strip
-/// it and ship the tool non-strict.
+/// The `strict_tool_mode` parameter is already route-scoped by the caller
+/// through `config::strict_tool_mode_for_route` (canonical DeepSeek `/beta`
+/// Chat route plus the user flag). Under `Auto` and `strict_tool_mode`, strict
+/// projection is all-or-nothing for the request: DeepSeek `/beta` (and the
+/// official strict converter) rejects a request that mixes `strict: true`
+/// tools with non-strict tools whenever `tool_choice != "none"` (including
+/// omitted/`"auto"` and `"required"`, with thinking on or off). The strict pass
+/// therefore runs on a temporary clone and is committed only when every active
+/// tool ends with `strict == Some(true)`. Otherwise the selected tools ship
+/// verbatim with their authored schemas and original `strict` flags. Non-Moonshot
+/// Chat strips `strict: false` from the wire body, so fallback entries ship
+/// with no wire `strict` flag and no strict reshaping.
 pub(crate) fn active_tools_for_request(
     catalog: &[Tool],
     active: &HashSet<String>,
@@ -1074,19 +1079,14 @@ pub(crate) fn active_tools_for_request(
             }
         }
         crate::config::ToolSchemaPolicy::Auto if strict_tool_mode => {
-            let explicit_non_strict: Vec<Option<Value>> = tools
-                .iter_mut()
-                .map(|tool| {
-                    (tool.strict == Some(false)).then(|| {
-                        std::mem::replace(&mut tool.input_schema, json!({"type": "object"}))
-                    })
-                })
-                .collect();
-            crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut tools);
-            for (tool, original) in tools.iter_mut().zip(explicit_non_strict) {
-                if let Some(schema) = original {
-                    tool.input_schema = schema;
-                    tool.strict = Some(false);
+            let mut prepared = tools.clone();
+            if crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut prepared) {
+                tools = prepared;
+            } else {
+                for tool in &mut tools {
+                    if tool.strict == Some(true) {
+                        tool.strict = None;
+                    }
                 }
             }
         }
@@ -2121,4 +2121,198 @@ fn plan_visibility_keeps_work_catalog_available() {
         active_tools_for_request(&work, &active, true, crate::config::ToolSchemaPolicy::Auto)
             .expect("Work tools");
     assert!(request.iter().any(|tool| tool.name == "bash"));
+}
+
+#[cfg(test)]
+fn strict_projection_probe_tool(
+    name: &str,
+    description: &str,
+    input_schema: serde_json::Value,
+    strict: Option<bool>,
+) -> Tool {
+    let mut value = serde_json::json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "input_schema": input_schema,
+    });
+    if let Some(strict) = strict {
+        value["strict"] = serde_json::json!(strict);
+    }
+    serde_json::from_value(value).expect("tool definition")
+}
+
+#[cfg(test)]
+fn clean_required_optional_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "limit": {"type": "integer"}
+        },
+        "required": ["path"]
+    })
+}
+
+#[cfg(test)]
+fn assert_unshaped_fallback(original: &[Tool], selected: Option<Vec<Tool>>) -> Vec<Tool> {
+    let selected = selected.expect("non-empty catalog yields a tool list");
+    assert_eq!(selected.len(), original.len());
+    assert!(
+        selected.iter().all(|tool| tool.strict != Some(true)),
+        "fallback must ship zero strict:true tools: {selected:?}"
+    );
+    for (original, selected) in original.iter().zip(&selected) {
+        assert_eq!(selected.name, original.name);
+        assert_eq!(selected.input_schema, original.input_schema);
+        assert_eq!(selected.description, original.description);
+        assert_eq!(selected.strict, original.strict);
+    }
+    selected
+}
+
+#[cfg(test)]
+#[test]
+fn active_tools_for_request_strict_auto_projects_all_eligible_catalog() {
+    let catalog = vec![
+        strict_projection_probe_tool(
+            "lookup_alpha",
+            "Find alpha records.",
+            clean_required_optional_schema(),
+            None,
+        ),
+        strict_projection_probe_tool(
+            "lookup_beta",
+            "Find beta records.",
+            clean_required_optional_schema(),
+            None,
+        ),
+    ];
+    let active = catalog.iter().map(|tool| tool.name.clone()).collect();
+    let selected = active_tools_for_request(
+        &catalog,
+        &active,
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("non-empty catalog yields a tool list");
+
+    assert_eq!(selected.len(), 2);
+    for tool in &selected {
+        assert_eq!(tool.strict, Some(true));
+        assert_eq!(
+            tool.input_schema["additionalProperties"],
+            serde_json::json!(false)
+        );
+        assert_eq!(tool.input_schema["required"], serde_json::json!(["path"]));
+        assert!(tool.input_schema["properties"].get("path").is_some());
+        assert!(tool.input_schema["properties"].get("limit").is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_tools_for_request_strict_auto_falls_back_all_or_nothing() {
+    let clean = strict_projection_probe_tool(
+        "lookup_alpha",
+        "Find alpha records.",
+        clean_required_optional_schema(),
+        None,
+    );
+    let non_strict_cases = [
+        // (a) Author opt-out.
+        strict_projection_probe_tool(
+            "lookup_beta",
+            "Find beta records.",
+            clean_required_optional_schema(),
+            Some(false),
+        ),
+        // (b) Schema refusal (`minLength` is outside the strict allowlist).
+        strict_projection_probe_tool(
+            "lookup_beta",
+            "Find beta records.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string", "minLength": 2}},
+                "required": ["query"]
+            }),
+            None,
+        ),
+        // (c) Wall tools with otherwise clean schemas.
+        strict_projection_probe_tool(
+            "update_goal",
+            "Update the goal.",
+            clean_required_optional_schema(),
+            None,
+        ),
+        strict_projection_probe_tool(
+            "read",
+            "Read a file.",
+            clean_required_optional_schema(),
+            None,
+        ),
+    ];
+
+    for non_strict in non_strict_cases {
+        let catalog = vec![clean.clone(), non_strict];
+        let active = catalog.iter().map(|tool| tool.name.clone()).collect();
+        assert_unshaped_fallback(
+            &catalog,
+            active_tools_for_request(
+                &catalog,
+                &active,
+                true,
+                crate::config::ToolSchemaPolicy::Auto,
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_tools_for_request_strict_fallback_keeps_wall_read_params_verbatim() {
+    let catalog = vec![
+        strict_projection_probe_tool(
+            "read",
+            "Read a file from disk.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["file_path"]
+            }),
+            None,
+        ),
+        strict_projection_probe_tool(
+            "lookup_alpha",
+            "Find alpha records.",
+            clean_required_optional_schema(),
+            None,
+        ),
+    ];
+    let active = catalog.iter().map(|tool| tool.name.clone()).collect();
+    let selected = assert_unshaped_fallback(
+        &catalog,
+        active_tools_for_request(
+            &catalog,
+            &active,
+            true,
+            crate::config::ToolSchemaPolicy::Auto,
+        ),
+    );
+
+    assert_eq!(selected[0].description, "Read a file from disk.");
+    assert!(
+        selected[0].input_schema["properties"]
+            .get("offset")
+            .is_some()
+    );
+    assert!(
+        selected[0].input_schema["properties"]
+            .get("limit")
+            .is_some()
+    );
 }

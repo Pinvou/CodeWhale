@@ -5931,13 +5931,22 @@ impl Engine {
         if self.config.features.enabled(Feature::Mcp) {
             apply_registry_first_shell_guidance(&mut catalog);
         }
+        let strict_tool_mode = route.client.as_ref().is_some_and(|client| {
+            crate::config::strict_tool_mode_for_route(
+                self.config.strict_tool_mode,
+                client.api_provider(),
+                client.base_url(),
+                client.wire_format(),
+                client.path_suffix(),
+            )
+        });
         let surface = ToolSurfacePolicy::new(
             tool_registry,
             Some(catalog),
             input_policy.mode,
             &always_load,
             &input_policy.dynamic_active_tools,
-            self.config.strict_tool_mode,
+            strict_tool_mode,
             self.config.tool_schema_policy,
             allowed_tools,
             self.config.disallowed_tools.clone(),
