@@ -2955,15 +2955,18 @@ pub(crate) async fn apply_provider_picker_test_connection_with_verifier(
     // explicitly — the readiness row stays attemptable instead of flipping
     // to a fabricated connection-checked state (round-2: the optimistic
     // probe acceptance returned the same Ok as a real 2xx and recorded it).
-    let skip_models_probe = !crate::client::provider_api_key_verification_is_observed(provider)
-        || crate::client::wire_selected_dual_wire_route_skips_models_probe(
-            &scoped_config,
-            provider,
-        );
+    let wire_selected =
+        crate::client::wire_selected_dual_wire_route_skips_models_probe(&scoped_config, provider);
+    let skip_models_probe =
+        !crate::client::provider_api_key_verification_is_observed(provider) || wire_selected;
     if skip_models_probe {
+        let skip_message = if wire_selected {
+            MessageId::ProviderTestConnectionWireProbeSkipped
+        } else {
+            MessageId::ProviderTestConnectionNoEndpoint
+        };
         app.push_status_toast(
-            app.tr(MessageId::ProviderTestConnectionNoEndpoint)
-                .replace("{provider}", &identity.key),
+            app.tr(skip_message).replace("{provider}", &identity.key),
             StatusToastLevel::Warning,
             Some(8_000),
         );
@@ -3062,20 +3065,23 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
     // This prevents a replacement Kimi Code API key from being probed against
     // the ordinary Moonshot endpoint.
     let base_url = scoped_config.deepseek_base_url();
-    let skip_models_probe = !crate::client::provider_api_key_verification_is_observed(provider)
-        || crate::client::wire_selected_dual_wire_route_skips_models_probe(
-            &scoped_config,
-            provider,
-        );
+    let wire_selected =
+        crate::client::wire_selected_dual_wire_route_skips_models_probe(&scoped_config, provider);
+    let skip_models_probe =
+        !crate::client::provider_api_key_verification_is_observed(provider) || wire_selected;
     if skip_models_probe {
         // Wire-selected dual-wire routes speak Messages only: the /models
         // probe would misrepresent the route, so report honestly, record
         // nothing (the readiness row stays attemptable), and continue the
         // guided flow on the optimistic acceptance — real verification
         // happens on dispatch through the wire-bound client.
+        let skip_message = if wire_selected {
+            MessageId::ProviderTestConnectionWireProbeSkipped
+        } else {
+            MessageId::ProviderTestConnectionNoEndpoint
+        };
         app.push_status_toast(
-            app.tr(MessageId::ProviderTestConnectionNoEndpoint)
-                .replace("{provider}", &identity.key),
+            app.tr(skip_message).replace("{provider}", &identity.key),
             StatusToastLevel::Warning,
             Some(8_000),
         );
@@ -3093,13 +3099,11 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
                 picker
                     .with_locale(app.ui_locale)
                     .with_provider_health(&app.provider_health)
+                    .with_models_probe_skipped(true)
             })
         {
             app.view_stack.push(picker);
-            app.status_message = Some(
-                app.tr(MessageId::ProviderConnectionCheckedPickModel)
-                    .into_owned(),
-            );
+            app.status_message = Some(app.tr(MessageId::ProviderKeyAcceptedPickModel).into_owned());
         }
         app.needs_redraw = true;
         return;

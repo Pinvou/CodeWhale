@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P в /provider; C-t проверяет /models и не считает 2xx готовностью модели",
   "ProviderConnectionChecked": "Соединение проверено (/models вернул 2xx). Доступность модели не проверена.",
   "ProviderConnectionCheckedPickModel": "Соединение проверено (/models вернул 2xx). Выберите модель по умолчанию; доступность модели не проверена.",
+  "ProviderKeyAcceptedPickModel": "Ключ принят; он будет проверен при первом запросе. Выберите модель по умолчанию; доступность модели не проверена.",
+  "ProviderTestConnectionWireProbeSkipped": "На этом маршруте {provider} использует протокол Messages; проверка /models была пропущена, поэтому доступность не проверялась.",
   "ProviderTestConnectionNeedKey": "Для {provider} не сохранён API-ключ. Введите ключ, затем нажмите T, чтобы проверить соединение.",
   "ProviderTestConnectionFailed": "Проверка соединения {provider} не удалась: {error}",
   "ProviderTestConnectionNoEndpoint": "У {provider} нет конечной точки /models; доступность не зондировалась.",

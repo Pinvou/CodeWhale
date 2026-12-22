@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P in /provider; C-t tests /models without treating 2xx as model-ready",
   "ProviderConnectionChecked": "Connection checked (/models returned 2xx). Model availability is not checked.",
   "ProviderConnectionCheckedPickModel": "Connection checked (/models returned 2xx). Pick a default model; model availability is not checked.",
+  "ProviderKeyAcceptedPickModel": "Key accepted; it is verified on the first request. Pick a default model; model availability is not checked.",
+  "ProviderTestConnectionWireProbeSkipped": "{provider} uses the Messages wire on this route; the /models probe was skipped, so reachability was not checked.",
   "ProviderTestConnectionNeedKey": "No API key saved for {provider}. Enter a key first, then press T to test the connection.",
   "ProviderTestConnectionFailed": "{provider} connection check failed: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} has no /models endpoint; reachability was not probed.",

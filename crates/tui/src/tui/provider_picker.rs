@@ -211,6 +211,10 @@ pub struct ProviderPickerView {
     selected_context_window: Option<u32>,
     kimi_code_plan_tier: KimiCodePlanTier,
     stepfun_billing_route: StepfunBillingRoute,
+    /// True when the guided key validation skipped the OpenAI-shaped `/models`
+    /// probe (for example a wire-selected dual-wire route that speaks
+    /// Messages only). The model-pick header must not claim a probe ran.
+    models_probe_skipped: bool,
     /// Endpoint chosen in the setup wizard, carried unpersisted through key
     /// validation and only written on confirm (#4526).
     pending_base_url: Option<String>,
@@ -1689,6 +1693,7 @@ impl ProviderPickerView {
             selected_context_window: None,
             kimi_code_plan_tier: KimiCodePlanTier::Safe262k,
             stepfun_billing_route: StepfunBillingRoute::PayAsYouGo,
+            models_probe_skipped: false,
             pending_base_url: None,
             custom_provider_field: CustomProviderField::Name,
             custom_provider_id: String::new(),
@@ -1715,6 +1720,14 @@ impl ProviderPickerView {
     #[must_use]
     pub(crate) fn with_locale(mut self, locale: Locale) -> Self {
         self.locale = locale;
+        self
+    }
+
+    /// Mark that no `/models` probe ran before opening the model pick, so the
+    /// header reports acceptance instead of a 2xx connection check.
+    #[must_use]
+    pub(crate) fn with_models_probe_skipped(mut self, skipped: bool) -> Self {
+        self.models_probe_skipped = skipped;
         self
     }
 
@@ -3508,8 +3521,13 @@ impl ProviderPickerView {
             ],
         );
 
+        let header_id = if self.models_probe_skipped {
+            MessageId::ProviderKeyAcceptedPickModel
+        } else {
+            MessageId::ProviderConnectionCheckedPickModel
+        };
         let header = Paragraph::new(Line::from(Span::styled(
-            self.tr(MessageId::ProviderConnectionCheckedPickModel),
+            self.tr(header_id),
             Style::default().fg(palette::TEXT_MUTED),
         )));
         let layout = Layout::default()

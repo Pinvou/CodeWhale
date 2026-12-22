@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "/provider で P。C-t は /models を試し、2xx をモデル準備完了とは見なしません",
   "ProviderConnectionChecked": "接続を確認しました（/models が 2xx）。モデルの利用可否は未確認です。",
   "ProviderConnectionCheckedPickModel": "接続を確認しました（/models が 2xx）。既定モデルを選んでください。モデルの利用可否は未確認です。",
+  "ProviderKeyAcceptedPickModel": "キーを受け付けました。初回リクエスト時に検証されます。既定モデルを選んでください。モデルの利用可否は未確認です。",
+  "ProviderTestConnectionWireProbeSkipped": "このルートでは {provider} が Messages ワイヤーを使用するため、/models プローブをスキップしました。到達性は確認していません。",
   "ProviderTestConnectionNeedKey": "{provider} の API キーが未保存です。先にキーを入力し、T で接続をテストしてください。",
   "ProviderTestConnectionFailed": "{provider} の接続確認に失敗しました: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} には /models エンドポイントがないため、到達性は調べていません。",

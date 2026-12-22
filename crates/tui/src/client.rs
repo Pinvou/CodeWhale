@@ -20,7 +20,7 @@ use codewhale_config::catalog::{
     CatalogOffering, CatalogRefreshError, CatalogSnapshot, CatalogSource, CatalogStatus,
     ProviderCatalogCache, ProviderCatalogDelta, base_url_fingerprint, now_unix,
 };
-use codewhale_config::provider::{WireFormat, wire_dialect_prefers_anthropic};
+use codewhale_config::provider::WireFormat;
 use codewhale_config::route::{
     LogicalModelRef, ReadyRouteCandidate, RouteLimits, RouteRequest, RouteResolver,
 };
@@ -3037,21 +3037,17 @@ pub(crate) fn provider_wire_format_for_config(
     {
         return override_wire;
     }
-    // The wire key selects the Anthropic dialect exactly where it also
-    // selects the endpoint: the Fixed(ChatCompletions) families, whose
-    // resolvers read the same key from the same table. ModelAware kinds are
-    // excluded, and since round 2 their resolver does not read the key
-    // either — see the round-23 note above.
-    let model_aware = api_provider.metadata().is_some_and(|provider| {
-        provider.wire_policy() == codewhale_config::provider::WirePolicy::ModelAware
-    });
+    // Legacy `*Anthropic` kinds force Messages regardless of `wire`. The
+    // wire-key arm for the Fixed(ChatCompletions) families already returned
+    // through the shared mapping above (which accepts only `anthropic` for
+    // those kinds); ModelAware kinds ignore the key end to end (round 2/23).
     let prefers_anthropic = matches!(
         api_provider,
         ApiProvider::DeepseekAnthropic
             | ApiProvider::MinimaxAnthropic
             | ApiProvider::ModelstudioTokenPlanAnthropic
             | ApiProvider::ModelstudioCodingPlanAnthropic
-    ) || (!model_aware && wire_dialect_prefers_anthropic(wire));
+    );
 
     if prefers_anthropic
         && matches!(

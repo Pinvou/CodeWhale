@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P di /provider; C-t menguji /models tanpa menganggap 2xx sebagai model siap",
   "ProviderConnectionChecked": "Koneksi diperiksa (/models mengembalikan 2xx). Ketersediaan model belum diperiksa.",
   "ProviderConnectionCheckedPickModel": "Koneksi diperiksa (/models mengembalikan 2xx). Pilih model bawaan; ketersediaan model belum diperiksa.",
+  "ProviderKeyAcceptedPickModel": "Kunci diterima; akan diverifikasi pada permintaan pertama. Pilih model bawaan; ketersediaan model belum diperiksa.",
+  "ProviderTestConnectionWireProbeSkipped": "{provider} menggunakan jalur Messages pada rute ini; probe /models dilewati, jadi keterjangkauan tidak diperiksa.",
   "ProviderTestConnectionNeedKey": "Belum ada API key tersimpan untuk {provider}. Masukkan kunci, lalu tekan T untuk menguji koneksi.",
   "ProviderTestConnectionFailed": "Pemeriksaan koneksi {provider} gagal: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} tidak punya endpoint /models; keterjangkauan tidak diselidiki.",

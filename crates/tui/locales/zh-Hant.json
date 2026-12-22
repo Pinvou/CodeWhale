@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "在 /provider 按 P；C-t 測試 /models，2xx 只表示可達，不表示模型可用",
   "ProviderConnectionChecked": "連線已檢查（/models 回傳 2xx）。未檢查模型是否可用。",
   "ProviderConnectionCheckedPickModel": "連線已檢查（/models 回傳 2xx）。請選擇預設模型；未檢查模型是否可用。",
+  "ProviderKeyAcceptedPickModel": "已接受金鑰；將於首次請求時驗證。請選擇預設模型；未檢查模型是否可用。",
+  "ProviderTestConnectionWireProbeSkipped": "此路由上的 {provider} 使用 Messages 協定，已略過 /models 探測，因此未檢查可達性。",
   "ProviderTestConnectionNeedKey": "尚未儲存 {provider} 的 API 金鑰。請先輸入金鑰，再按 T 測試連線。",
   "ProviderTestConnectionFailed": "{provider} 連線檢查失敗：{error}",
   "ProviderTestConnectionNoEndpoint": "{provider} 沒有 /models 端點，因此未探測可達性。",

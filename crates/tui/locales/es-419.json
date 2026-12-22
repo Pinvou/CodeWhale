@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P en /provider; C-t prueba /models sin tratar 2xx como modelo listo",
   "ProviderConnectionChecked": "Conexión comprobada (/models devolvió 2xx). No se comprobó la disponibilidad del modelo.",
   "ProviderConnectionCheckedPickModel": "Conexión comprobada (/models devolvió 2xx). Elige un modelo predeterminado; no se comprobó la disponibilidad del modelo.",
+  "ProviderKeyAcceptedPickModel": "Clave aceptada; se verificará en la primera solicitud. Elige un modelo predeterminado; no se comprobó la disponibilidad del modelo.",
+  "ProviderTestConnectionWireProbeSkipped": "En esta ruta, {provider} usa el protocolo Messages; se omitió la sonda de /models, por lo que no se comprobó la alcanzabilidad.",
   "ProviderTestConnectionNeedKey": "No hay API key guardada para {provider}. Introduce la clave y pulsa T para probar la conexión.",
   "ProviderTestConnectionFailed": "Falló la comprobación de conexión de {provider}: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} no tiene endpoint /models; no se sondeó la alcanzalidad.",
