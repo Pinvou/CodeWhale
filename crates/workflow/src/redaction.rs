@@ -552,17 +552,50 @@ fn is_credential_value_punctuation(ch: char) -> bool {
 /// follows them survive the substitution: `key=sk-live-abc123=tail`,
 /// `key=sk-live/path`, and `key=sk-live-abc.` keep their punctuation.
 fn is_embedded_secret_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        // Non-ASCII characters continue the run: an IME-typed full-width dash
-        // or CJK suffix inside a credential (`key=sk-live－abc123`) is part of
-        // the secret body, and stopping the run at it would leak the body
-        // remainder into the disclosure text (the pre-scan assignment branch
-        // redacted the whole value). Non-ASCII can never be one of the ASCII
-        // structure delimiters (`=:/@.`), so nothing structural is swallowed;
-        // trailing non-ASCII prose adjacent to a secret is over-redacted,
-        // which is the safe direction.
-        || !ch.is_ascii()
-        || (is_credential_value_punctuation(ch) && !matches!(ch, '.' | '/' | '='))
+    if ch.is_ascii_alphanumeric() {
+        return true;
+    }
+    if is_cjk_prose_punctuation(ch) {
+        return false;
+    }
+    // Non-ASCII characters continue the run: an IME-typed full-width dash
+    // or CJK suffix inside a credential (`key=sk-live－abc123`) is part of
+    // the secret body, and stopping the run at it would leak the body
+    // remainder into the disclosure text (the pre-scan assignment branch
+    // redacted the whole value). Non-ASCII can never be one of the ASCII
+    // structure delimiters (`=:/@.`), so nothing structural is swallowed;
+    // trailing non-ASCII prose glued onto a secret is over-redacted, which
+    // is the safe direction. Prose punctuation is the exception: full-width
+    // clause separators end the run so a space-free CJK sentence keeps its
+    // tail (`请看sk-map地图，还有导航和设置`), while the full-width hyphen
+    // `－` (U+FF0D) keeps continuing through the body.
+    !ch.is_ascii() || (is_credential_value_punctuation(ch) && !matches!(ch, '.' | '/' | '='))
+}
+
+/// CJK/fullwidth prose punctuation that terminates an embedded secret run.
+///
+/// These marks separate clauses in space-free CJK text; continuing a secret
+/// run through them would swallow the rest of the sentence into
+/// `<redacted>`. The full-width hyphen `－` (U+FF0D) is deliberately absent —
+/// it is credential-body punctuation, not prose punctuation.
+fn is_cjk_prose_punctuation(ch: char) -> bool {
+    // CJK Symbols and Punctuation (U+3000–U+303F), plus the full-width and
+    // curly prose marks: ， ： ； ！ ？ （ ） “ ” ‘ ’.
+    ('\u{3000}'..='\u{303F}').contains(&ch)
+        || matches!(
+            ch,
+            '\u{FF0C}'
+                | '\u{FF1A}'
+                | '\u{FF1B}'
+                | '\u{FF01}'
+                | '\u{FF1F}'
+                | '\u{FF08}'
+                | '\u{FF09}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '\u{2018}'
+                | '\u{2019}'
+        )
 }
 
 /// Boundary characters that sit inside prose and URLs (`.` `@` `/` and the
@@ -583,15 +616,21 @@ fn is_prose_adjacent_short_run(boundary: Option<char>, run: &str) -> bool {
 
 /// The part of a secret run after its recognized prefix (the whole run when
 /// no prefix matches).
+///
+/// Prefix matching delegates to the same case rules as the scanners:
+/// [`has_secret_value_prefix`] ignores ASCII case, while AWS key-id prefixes
+/// are matched case-sensitively like [`has_aws_key_id_prefix`].
 fn secret_run_body_after_prefix(run: &str) -> &str {
-    for prefix in SECRET_VALUE_PREFIXES
-        .iter()
-        .chain(AWS_KEY_ID_PREFIXES.iter())
-    {
+    for prefix in SECRET_VALUE_PREFIXES {
         if run
             .get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         {
+            return &run[prefix.len()..];
+        }
+    }
+    for prefix in AWS_KEY_ID_PREFIXES {
+        if run.starts_with(prefix) {
             return &run[prefix.len()..];
         }
     }
@@ -657,10 +696,18 @@ fn redact_embedded_secret_subtokens(
     let mut out: Option<String> = None;
     let mut first_run: Option<(usize, usize)> = None;
     let mut previous: Option<char> = None;
+    // The end of a consumed secret run is itself a boundary: a second secret
+    // glued straight after the first (`key=AKIA…sk-…`) has no delimiter or
+    // non-ASCII character to authorize its start, and without this flag the
+    // remainder would leak into the disclosure.
+    let mut force_boundary = false;
     let mut index = 0usize;
     while index < token.len() {
-        let ch = token[index..].chars().next()?;
-        if is_embedded_secret_boundary(previous)
+        let ch = token[index..]
+            .chars()
+            .next()
+            .expect("scan index always lands on a char boundary inside token");
+        if (force_boundary || is_embedded_secret_boundary(previous))
             && let Some(end) = embedded_secret_end(token, index)
             && !is_prose_adjacent_short_run(previous, &token[index..end])
         {
@@ -676,6 +723,7 @@ fn redact_embedded_secret_subtokens(
             }
             previous = token[index..end].chars().next_back();
             index = end;
+            force_boundary = true;
             continue;
         }
         if let Some(buffer) = out.as_mut() {
@@ -683,6 +731,7 @@ fn redact_embedded_secret_subtokens(
         }
         previous = Some(ch);
         index += ch.len_utf8();
+        force_boundary = false;
     }
     out.map(|redacted| (redacted, first_run))
 }
@@ -1426,6 +1475,70 @@ mod tests {
         let redaction = redact_for_disclosure("token=ghp_0123456789abcdef已完成");
         assert_eq!(redaction.text(), "token=<redacted>");
         assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+    }
+
+    #[test]
+    fn cjk_prose_punctuation_ends_a_run_and_preserves_the_sentence() {
+        // Full-width punctuation inside space-free CJK prose is a clause
+        // boundary, not secret body: the tail after `，` must survive.
+        let redaction = redact_for_disclosure("请看sk-map地图，还有导航和设置");
+        assert_eq!(redaction.text(), "请看<redacted>，还有导航和设置");
+        assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+
+        // Every listed CJK/full-width prose punctuation mark stops the run.
+        for (text, expected) in [
+            ("请看sk-map地图：还有导航", "请看<redacted>：还有导航"),
+            ("请看sk-map地图；还有导航", "请看<redacted>；还有导航"),
+            ("请看sk-map地图！还有导航", "请看<redacted>！还有导航"),
+            ("请看sk-map地图？还有导航", "请看<redacted>？还有导航"),
+            ("请看sk-map地图（还有导航）", "请看<redacted>（还有导航）"),
+            ("请看sk-map地图“还有导航”", "请看<redacted>“还有导航”"),
+            ("请看sk-map地图、还有导航", "请看<redacted>、还有导航"),
+            ("请看sk-map地图。还有导航", "请看<redacted>。还有导航"),
+        ] {
+            let redaction = redact_for_disclosure(text);
+            assert_eq!(redaction.text(), expected, "{text}");
+            assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+        }
+
+        // CJK ideographs glued to a secret still continue the run: this
+        // over-redaction is the pinned intended behavior (safe direction).
+        let redaction = redact_for_disclosure("部署到sk-test环境");
+        assert_eq!(redaction.text(), "部署到<redacted>");
+
+        // The full-width hyphen stays credential body punctuation even though
+        // full-width prose marks now terminate runs.
+        let redaction = redact_for_disclosure("key=sk-live\u{FF0D}abc123");
+        assert_eq!(redaction.text(), "key=<redacted>");
+    }
+
+    #[test]
+    fn zero_delimiter_double_secret_shape_is_fully_redacted() {
+        // After the AWS run ends, the glued `sk-` run starts at the run's end
+        // boundary and is redacted too — no residual secret prefix body leaks.
+        let text = fixture(&["key=", "AKIA", "IOSFODNN7EXAMPLE", "sk-", "abc123"]);
+        let redaction = redact_for_disclosure(&text);
+        assert_eq!(redaction.text(), "key=<redacted><redacted>", "{text}");
+        assert_eq!(redaction.kinds(), vec![REDACTION_SECRET.to_string()]);
+
+        // Normal adjacent tokens and delimiters are unaffected.
+        for (text, expected) in [
+            (
+                fixture(&["key=sk-", "live=adjacent"]),
+                "key=<redacted>=adjacent",
+            ),
+            (
+                fixture(&["key=sk-", "live-abc123/next"]),
+                "key=<redacted>/next",
+            ),
+            (
+                "mail@sk-gmbh.de is a Sparkassen domain".to_string(),
+                "mail@sk-gmbh.de is a Sparkassen domain",
+            ),
+        ] {
+            let redaction = redact_for_disclosure(&text);
+            assert_eq!(redaction.text(), expected, "{text}");
+        }
     }
 
     #[test]
