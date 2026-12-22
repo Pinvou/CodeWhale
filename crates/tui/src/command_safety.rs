@@ -2937,15 +2937,14 @@ fn is_safe_command(command: &str) -> bool {
     // classifier — admitted forms still fall through to the prefix table
     // unchanged — and refuse the malformed 3+-dash spelling for every other
     // prefix-admitted npm command (`npm list`, `npm ls`, `npm outdated`).
-    if let Some(start) = primary_token_index(&tokens) {
-        if command_word(&tokens[start]) == "npm" {
-            if is_npm_metadata_read_invocation(&tokens, start) {
-                if !is_agent_readonly_npm(&tokens[start..]) {
-                    return false;
-                }
-            } else if has_multi_dash_npm_token(&tokens[start + 1..]) {
-                return false;
-            }
+    if let Some(start) = primary_token_index(&tokens)
+        && command_word(&tokens[start]) == "npm"
+    {
+        let metadata_read = is_npm_metadata_read_invocation(&tokens, start);
+        if (metadata_read && !is_agent_readonly_npm(&tokens[start..]))
+            || (!metadata_read && has_multi_dash_npm_token(&tokens[start + 1..]))
+        {
+            return false;
         }
     }
 
