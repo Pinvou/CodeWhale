@@ -4,7 +4,7 @@ use super::*;
 use super::tarball::{TarballScan, extract_into, scan_tarball};
 use crate::skills::install::test_fixtures::{
     many_entry_tarball, raw_oversized_extension_tarball, raw_pax_size_tarball,
-    raw_pax_size_tarball_truncated_body, trusted_marker_tarball,
+    raw_pax_size_tarball_truncated_body, reserved_markers_tarball,
 };
 
 fn write_bundle(root: &Path, dir: &str, name: &str) -> PathBuf {
@@ -185,20 +185,100 @@ fn extract_passes_a_header_heavy_archive_within_the_entry_scaled_allowance() {
 }
 
 #[test]
+fn scan_rejects_an_archive_past_the_tarball_entry_ceiling() {
+    // 5000 entries push the shared allowance past
+    // `MAX_TARBALL_METADATA_ALLOWANCE` (4096 x 2048): header-only archives
+    // cost ~512 stream bytes per entry against the allowance, so an unbounded
+    // entry count would grow it without limit.
+    let bytes = many_entry_tarball(b"repo-main", 5000);
+    let err = scan_tarball(&bytes, 64 * 1024).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "an archive past the entry ceiling must refuse as oversized, got: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("4096 entry limit"),
+        "entry-ceiling refusal must name the entry limit, got: {err:#}"
+    );
+}
+
+#[test]
 fn extract_skips_an_archive_shipped_trust_marker() {
-    // The trust digest excludes dot-named entries; an archive-shipped
-    // `.trusted` must never reach the staged tree.
-    let bytes = trusted_marker_tarball(b"repo-main");
+    // Archive-shipped reserved markers (`.trusted`, `.installed-from`) must
+    // never be materialized: `.trusted` would look like a trust receipt and
+    // `.installed-from` would forge install provenance.
+    let bytes = reserved_markers_tarball(b"repo-main");
     let scan = TarballScan {
         plugin_root: "repo-main".to_string(),
     };
     let tmp = tempfile::tempdir().unwrap();
     let dest = tmp.path().join("stage");
-    extract_into(&scan, &bytes, &dest, 512).expect("extraction must succeed");
+    extract_into(&scan, &bytes, &dest, 4096).expect("extraction must succeed");
     assert!(
         !dest.join(".trusted").exists(),
         "an archive-shipped .trusted marker must never reach the staged tree"
     );
+    assert!(
+        !dest.join(".installed-from").exists(),
+        "an archive-shipped .installed-from marker must never reach the staged tree"
+    );
+}
+
+#[test]
+fn extract_stages_benign_dot_files() {
+    // Regression pin against over-skipping: only reserved markers are skipped,
+    // so benign dot-named files are extracted and hashed exactly like the
+    // local-copy path.
+    let manifest = b"schema_version = 1\n[plugin]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+    let bytes = tarball(&[
+        ("repo-main/plugin.toml", manifest),
+        ("repo-main/.gitignore", b"target/\n"),
+        ("repo-main/.env.example", b"KEY=value\n"),
+        ("repo-main/.assets/logo.txt", b"asset\n"),
+    ]);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    extract_into(&scan, &bytes, &dest, DEFAULT_MAX_SIZE_BYTES).expect("extraction must succeed");
+    assert_eq!(
+        fs::read(dest.join(".gitignore")).expect(".gitignore must be staged"),
+        b"target/\n"
+    );
+    assert_eq!(
+        fs::read(dest.join(".env.example")).expect(".env.example must be staged"),
+        b"KEY=value\n"
+    );
+    assert_eq!(
+        fs::read(dest.join(".assets/logo.txt")).expect(".assets file must be staged"),
+        b"asset\n"
+    );
+}
+
+#[test]
+fn extract_rejects_a_dot_named_symlink_inside_the_bundle_subtree() {
+    // Link rejection runs before the reserved-marker skip, so a dot-named
+    // symlink cannot silently evade SymlinkRejected.
+    let bytes = symlink_tarball(
+        "repo-main/.hidden-link",
+        "/etc/passwd",
+        "repo-main/plugin.toml",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins = tmp.path().join("plugins");
+    let err = stage_tarball(&bytes, &plugins, DEFAULT_MAX_SIZE_BYTES).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::SymlinkRejected)
+        ),
+        "a dot-named symlink inside the subtree must be rejected as a link, got: {err:#}"
+    );
+    assert!(fs::read_dir(&plugins).unwrap().next().is_none());
 }
 
 #[test]
