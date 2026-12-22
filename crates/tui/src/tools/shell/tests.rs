@@ -7311,6 +7311,14 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat HKCC:Software",
             "cat HKU:Software",
             "cat FileSystem::C:/ws/ok.txt",
+            // .NET `OrdinalIgnoreCase` simple case folding resolves these
+            // non-ASCII provider/drive heads in PowerShell (`ſ`→`s`, `ı`→`i`,
+            // U+212A KELVIN SIGN→`k`) while the ASCII-only lowercase match
+            // would admit them; the wall fails closed on any non-ASCII head.
+            "cat File\u{017F}ystem::C:/Windows/win.ini",
+            "cat Env\u{0131}ronment:PATH",
+            "cat alia\u{017F}:ls",
+            "cat hK\u{212A}lm:/Software",
         ] {
             let reason = readonly_compound_refused_by_shell_kind(kind, command);
             assert!(
@@ -7338,23 +7346,77 @@ fn readonly_shell_lane_powershell_provider_paths() {
                 "{kind:?} must refuse smart-quoted path {command:?}: {reason:?}"
             );
         }
+        // Backslash-bearing provider heads: on the compound lane the
+        // any-`\` wall refuses first, and the provider predicate must refuse
+        // the raw token on its own so the refusal does not hinge on that
+        // separate wall (module-qualified ids such as
+        // `Microsoft.PowerShell.Core\Registry::HKLM\Software`).
+        for (command, token) in [
+            (
+                "cat Reg\u{0131}stry::HKLM\\Software",
+                "Reg\u{0131}stry::HKLM\\Software",
+            ),
+            (
+                "cat Microsoft.PowerShell.Core\\Registry::HKLM\\Software",
+                "Microsoft.PowerShell.Core\\Registry::HKLM\\Software",
+            ),
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some(),
+                "{kind:?} must refuse backslash provider path {command:?}: {reason:?}"
+            );
+            assert!(
+                readonly_token_is_powershell_provider_path(token),
+                "{kind:?} provider wall must refuse the raw backslash token {token:?} independently of the backslash wall"
+            );
+        }
+        // The forward-slash module spelling is not a valid module qualifier
+        // and stays inert; the backslash module spelling is refused by the
+        // provider predicate itself even without the compound backslash wall.
+        assert!(
+            readonly_token_is_powershell_provider_path(
+                "Microsoft.PowerShell.Core\\Registry::HKLM\\Software"
+            ),
+            "{kind:?} provider wall must refuse a module-qualified backslash head"
+        );
+        assert!(
+            !readonly_token_is_powershell_provider_path(
+                "Microsoft.PowerShell.Core/Registry::HKLM/Software"
+            ),
+            "{kind:?} provider wall must keep the forward-slash module form inert"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(
+                kind,
+                "cat Microsoft.PowerShell.Core/Registry::HKLM/Software"
+            )
+            .is_none(),
+            "{kind:?} must keep the forward-slash module form inert"
+        );
         // PowerShell tokenizes arguments on the full Unicode separator set
         // while the gate's tokenizers split only ASCII space/tab/newline:
         // `cat a\u{00A0}env:PATH` glues the provider path onto one judged
         // word here but parses as three arguments under pwsh. Any occurrence
-        // refuses, fail-closed.
-        for command in [
-            "cat a\u{00A0}env:PATH | wc -c",
-            "pwd; ls a\u{3000}env:*",
-            "cat a\u{2028}env:PATH | head",
-            // VT/FF split pwsh arguments too while shlex keeps them glued.
-            "cat a\u{000B}env:PATH | wc -c",
-            "cat a\u{000C}env:PATH | wc -c",
-        ] {
-            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+        // refuses, fail-closed. Every code point the wall function names is
+        // pinned here, so dropping one from the wall fails this test.
+        let unicode_separators = [
+            '\u{000B}', '\u{000C}', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}',
+            '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
+            '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+        ];
+        for separator in unicode_separators {
+            let command = format!("cat a{separator}env:PATH | wc -c");
+            assert!(
+                contains_powershell_unicode_separator(&command),
+                "{kind:?} separator wall must cover U+{:04X}",
+                separator as u32
+            );
+            let reason = readonly_compound_refused_by_shell_kind(kind, &command);
             assert!(
                 reason.is_some_and(|reason| reason.contains("Unicode space separators")),
-                "{kind:?} must refuse Unicode-separator command {command:?}: {reason:?}"
+                "{kind:?} must refuse Unicode-separator command {command:?} (U+{:04X}): {reason:?}",
+                separator as u32
             );
         }
         // Depth safety of the iterated `-parameter:` walk: a bounded hostile
@@ -7399,6 +7461,24 @@ fn readonly_shell_lane_powershell_provider_paths() {
             !readonly_token_is_powershell_provider_path("C:\\ws\\ok.txt"),
             "{kind:?} provider wall must admit a backslash drive path (the backslash wall handles it)"
         );
+        // Direct-token pins for the admitted shapes the ASCII/backslash walls
+        // must not over-refuse: drive paths, real URL schemes, and ordinary
+        // colon operands/parameters.
+        for token in [
+            "C:/ws/ok.txt",
+            "http://example.com/x",
+            "https://example.com/x",
+            "HEAD:README.md",
+            "is:open",
+            "--foo:bar",
+            "-Encoding:utf8",
+            "Microsoft.PowerShell.Core/Registry::HKLM/Software",
+        ] {
+            assert!(
+                !readonly_token_is_powershell_provider_path(token),
+                "{kind:?} provider wall must keep ordinary token {token:?} admitted"
+            );
+        }
     }
     for kind in [ShellKind::Sh, ShellKind::Bash, ShellKind::Cmd] {
         assert!(
