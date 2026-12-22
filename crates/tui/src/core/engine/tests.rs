@@ -40532,3 +40532,203 @@ async fn plan_dispatch_admits_hidden_agents_replay_aliases() {
         );
     }
 }
+
+/// Exhaustive Plan visibility/admission matrix over the production Plan
+/// registry and catalog. The table is explicit (not derived from the tool
+/// trait methods), so a future capability flip or a new unannotated built-in
+/// changes the Plan surface only by failing this test.
+///
+/// `(catalog_visible, plan_admitted)`: `catalog_visible` is membership in the
+/// mode-visible Plan catalog and `plan_admitted` evaluates the production Plan
+/// dispatch gate family (command-execution, file-write, and fail-closed
+/// non-read-only admission) for an actionless/read-default call. Per-action
+/// mutating calls are pinned separately by the dispatch-gate tests.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn plan_production_registry_matrix_pins_visibility_and_admission() {
+    let _env_lock = lock_test_env();
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("create isolated home");
+    let _home = EnvVarGuard::set("HOME", &home);
+    let _userprofile = EnvVarGuard::set("USERPROFILE", &home);
+    let _codewhale_home = EnvVarGuard::set("CODEWHALE_HOME", home.join(".codewhale"));
+    let _path = EnvVarGuard::set("PATH", tmp.path().join("no-host-interpreters"));
+    let _ocr = EnvVarGuard::set("CODEWHALE_LOCAL_OCR_UNAVAILABLE", "1");
+    let api_config = Config {
+        api_key: Some("local-runtime-contract-fixture".to_string()),
+        default_text_model: Some(DEFAULT_TEXT_MODEL.to_string()),
+        ..Config::default()
+    };
+    let workspace = tmp.path().join("plan-matrix");
+    fs::create_dir_all(&workspace).expect("create isolated mode workspace");
+    let engine_config = EngineConfig {
+        workspace,
+        allow_shell: true,
+        ..EngineConfig::default()
+    };
+    let (mut engine, _handle) = Engine::new(engine_config, &api_config);
+    engine.config.features.disable(Feature::Mcp);
+    let route = TurnRouteContext {
+        provider: ApiProvider::Deepseek,
+        model: DEFAULT_TEXT_MODEL.to_string(),
+        capabilities: codewhale_config::route::RouteCapabilities::default(),
+        limits: None,
+        client: engine.deepseek_client.clone(),
+        api_config: Box::new(api_config.clone()),
+        locale_tag: engine.config.locale_tag.clone(),
+        role_models: engine.subagent_role_models(),
+        auto_model: false,
+        reasoning_effort: None,
+        reasoning_effort_auto: false,
+    };
+    let policy = crate::core::authority::TurnAuthority::from_effective_fields(
+        AppMode::Plan,
+        true,
+        false,
+        false,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let build = engine
+        .build_turn_tool_registry_and_catalog(
+            &policy,
+            &[],
+            None,
+            SubAgentWiring::Inert,
+            McpAccess::PassiveSnapshot,
+            route,
+            "",
+        )
+        .await;
+    let surface = &build.surface;
+
+    // Explicit expectation table: name -> (catalog_visible, plan_admitted).
+    let table: HashMap<&str, (bool, bool)> = HashMap::from([
+        // Visible and admitted: read-only inspection built-ins.
+        ("Git", (true, true)),
+        ("Web", (true, true)),
+        ("automation", (true, true)),
+        ("diagnostics", (true, true)),
+        ("file_search", (true, true)),
+        ("get_goal", (true, true)),
+        ("github", (true, true)),
+        ("grep_files", (true, true)),
+        ("handle_read", (true, true)),
+        ("list_dir", (true, true)),
+        ("load_skill", (true, true)),
+        ("notify", (true, true)),
+        ("read", (true, true)),
+        ("read_media", (true, true)),
+        ("request_plugin_install", (true, true)),
+        ("request_user_input", (true, true)),
+        ("retrieve_tool_result", (true, true)),
+        ("review", (true, true)),
+        ("send_later", (true, true)),
+        ("tasks", (true, true)),
+        ("validate_data", (true, true)),
+        ("web.run", (true, true)),
+        // Visible and admitted: reviewed non-read-only opt-ins (bounded
+        // session state / delegation).
+        ("agent", (true, true)),
+        ("create_goal", (true, true)),
+        ("todo_write", (true, true)),
+        ("update_goal", (true, true)),
+        ("workflow", (true, true)),
+        // Visible but denied in Plan: file-write primitives stay advertised
+        // for mode-stable tool identity and are stopped at dispatch.
+        ("edit", (true, false)),
+        ("write", (true, false)),
+        // Hidden but admitted: compatibility/replay aliases and state tools.
+        ("File", (false, true)),
+        ("TodoWrite", (false, true)),
+        ("agents/coordinate", (false, true)),
+        ("agents/followup", (false, true)),
+        ("agents/interrupt", (false, true)),
+        ("agents/list", (false, true)),
+        ("agents/message", (false, true)),
+        ("agents/wait", (false, true)),
+        ("checklist_update", (false, true)),
+        ("checklist_write", (false, true)),
+        ("read_file", (false, true)),
+        ("todo", (false, true)),
+        ("update_plan", (false, true)),
+        ("work_update", (false, true)),
+        // Hidden and denied: shell execution and legacy write spellings.
+        ("Bash", (false, false)),
+        ("bash", (false, false)),
+        ("edit_file", (false, false)),
+        ("write_file", (false, false)),
+    ]);
+    assert_eq!(
+        table.len(),
+        47,
+        "Plan registry matrix table must stay explicit"
+    );
+
+    let registered: HashSet<String> = surface
+        .registry
+        .names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for name in &registered {
+        assert!(
+            table.contains_key(name.as_str()),
+            "new registered Plan tool {name:?} is missing from the explicit matrix table"
+        );
+    }
+    for name in table.keys() {
+        assert!(
+            registered.contains(*name),
+            "matrix table lists {name:?}, which is not registered in the production Plan registry"
+        );
+    }
+
+    let visible = super::tool_catalog::mode_visible_catalog(
+        &surface.catalog,
+        AppMode::Plan,
+        &surface.registry,
+    );
+    let visible_names: HashSet<String> = visible.iter().map(|tool| tool.name.clone()).collect();
+    for (name, &(expected_visible, expected_admitted)) in &table {
+        assert_eq!(
+            visible_names.contains(*name),
+            expected_visible,
+            "Plan catalog visibility drifted for {name}"
+        );
+        let spec = surface
+            .registry
+            .get(name)
+            .unwrap_or_else(|| panic!("registered Plan tool {name} is missing"));
+        let input = json!({});
+        let read_only = spec.is_read_only_for(&input);
+        let plan_mode_admitted = spec.plan_mode_admits_non_read_only();
+        let blocked = super::turn_loop::mode_blocks_command_execution(AppMode::Plan, name)
+            || super::turn_loop::mode_blocks_write_capable_tool(
+                AppMode::Plan,
+                name,
+                &input,
+                read_only,
+            )
+            || super::turn_loop::mode_blocks_unclassified_non_read_only_tool(
+                AppMode::Plan,
+                read_only,
+                plan_mode_admitted,
+            );
+        assert_eq!(
+            !blocked, expected_admitted,
+            "Plan dispatch admission drifted for {name} (read_only={read_only}, opt_in={plan_mode_admitted})"
+        );
+    }
+
+    let mut expected_visible: HashSet<String> = table
+        .iter()
+        .filter_map(|(name, &(expected_visible, _))| expected_visible.then(|| (*name).to_string()))
+        .collect();
+    // Synthetic engine-injected discovery tool has no registry handler.
+    expected_visible.insert(super::tool_catalog::TOOL_SEARCH_NAME.to_string());
+    assert_eq!(
+        visible_names, expected_visible,
+        "Plan mode-visible catalog must match the explicit matrix table plus tool_search"
+    );
+}
