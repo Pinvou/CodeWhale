@@ -629,26 +629,38 @@ pub fn is_exact_zai_chat_route(kind: ProviderKind, base_url: &str) -> bool {
             || is_exact_https_route(base_url, "open.bigmodel.cn", "api/paas/v4"))
 }
 
+/// The official bare MiniMax API authorities, lowercase with no scheme or
+/// path.
+///
+/// Single source for both the exact-route gate
+/// ([`is_exact_minimax_chat_route`]) and officialness
+/// ([`crate::provider_base_url_is_official`]): each authority owns both its
+/// bare `https://<authority>` and `https://<authority>/v1` spellings, so an
+/// edit here reaches both gates. The two gates keep their own normalization:
+/// the exact route gate trims surrounding whitespace, while officialness
+/// deliberately does not.
+pub const MINIMAX_OFFICIAL_AUTHORITIES: &[&str] = &["api.minimax.io", "api.minimaxi.com"];
+
 /// Whether a configured route is one of MiniMax's exact first-party OpenAI
 /// Chat Completions endpoints.
 ///
 /// This deliberately excludes the `/anthropic` routes: those use the native
 /// Messages adapter and do not share Chat Completions token-limit fields.
-/// The bare official hosts (`https://api.minimax.io`, `https://api.minimaxi.com`,
-/// no path) count as first-party too: the client normalizes a version-less
-/// base URL by appending `/v1`, so a bare-host configuration dials the same
-/// documented endpoint as its `/v1` spelling and must not be classified as
-/// a gateway. Repeated trailing slashes count too: the transport trims them
-/// all before appending `/v1`, so their classification must match what is
-/// actually dialed. Neighboring spellings — explicit ports, other paths,
-/// HTTP downgrades — stay fail-closed like the rest of the exact-route family.
+/// The bare official hosts ([`MINIMAX_OFFICIAL_AUTHORITIES`], no path) count
+/// as first-party too: the client normalizes a version-less base URL by
+/// appending `/v1`, so a bare-host configuration dials the same documented
+/// endpoint as its `/v1` spelling and must not be classified as a gateway.
+/// Repeated trailing slashes count too: the transport trims them all before
+/// appending `/v1`, so their classification must match what is actually
+/// dialed. Neighboring spellings — explicit ports, other paths, HTTP
+/// downgrades — stay fail-closed like the rest of the exact-route family.
 #[must_use]
 pub fn is_exact_minimax_chat_route(kind: ProviderKind, base_url: &str) -> bool {
     kind == ProviderKind::Minimax
-        && (is_exact_https_route(base_url, "api.minimax.io", "v1")
-            || is_exact_https_route(base_url, "api.minimaxi.com", "v1")
-            || is_bare_https_authority(base_url, "api.minimax.io")
-            || is_bare_https_authority(base_url, "api.minimaxi.com"))
+        && MINIMAX_OFFICIAL_AUTHORITIES.iter().any(|authority| {
+            is_exact_https_route(base_url, authority, "v1")
+                || is_bare_https_authority(base_url, authority)
+        })
 }
 
 /// Whether a configured route is one of MiniMax's exact first-party
@@ -2528,6 +2540,40 @@ mod tests {
             ProviderKind::Openai,
             "https://open.bigmodel.cn/api/paas/v4"
         ));
+    }
+
+    #[test]
+    fn minimax_authorities_are_shared_between_officialness_and_exact_route_gates() {
+        for authority in MINIMAX_OFFICIAL_AUTHORITIES {
+            assert_eq!(
+                authority.to_ascii_lowercase(),
+                *authority,
+                "authority must be canonical lowercase: {authority}"
+            );
+            assert!(
+                !authority.contains('/') && !authority.contains(':'),
+                "authority must be a bare host: {authority}"
+            );
+            for route in [
+                format!("https://{authority}"),
+                format!("https://{authority}/v1"),
+            ] {
+                assert!(
+                    is_exact_minimax_chat_route(ProviderKind::Minimax, &route),
+                    "{route} must satisfy the exact MiniMax route gate"
+                );
+                assert!(
+                    crate::provider_base_url_is_official(ProviderKind::Minimax, &route),
+                    "{route} must be an official MiniMax route"
+                );
+            }
+        }
+        assert!(
+            MINIMAX_OFFICIAL_AUTHORITIES
+                .iter()
+                .any(|authority| format!("https://{authority}/v1") == DEFAULT_MINIMAX_BASE_URL),
+            "the default MiniMax base URL must be one of the shared official authorities"
+        );
     }
 
     #[test]
