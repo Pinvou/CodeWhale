@@ -1101,6 +1101,7 @@ pub fn op_to_protocol(op: &Op) -> wire_op::Op {
         Op::SetToolSchemaPolicy { policy } => wire_op::Op::SetToolSchemaPolicy {
             policy: policy.as_str().to_string(),
         },
+        Op::SetStrictToolMode { enabled } => wire_op::Op::SetStrictToolMode { enabled: *enabled },
         Op::SetSearchProvider { provider } => wire_op::Op::SetSearchProvider {
             provider: provider.as_str().to_string(),
         },
@@ -1447,6 +1448,7 @@ mod tests {
             Op::SetToolSchemaPolicy {
                 policy: crate::config::ToolSchemaPolicy::Relaxed,
             },
+            Op::SetStrictToolMode { enabled: true },
             Op::CancelCompaction { id: "cmp".into() },
             Op::GetSessionSnapshot {
                 tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1495,7 +1497,7 @@ mod tests {
             json!({"kind": "set_goal_status", "status": "paused", "clear": false})
         );
         assert_eq!(
-            serde_json::to_value(ops[9].to_protocol()).unwrap(),
+            serde_json::to_value(ops[10].to_protocol()).unwrap(),
             json!({"kind": "get_session_snapshot"}),
             "reply channels must not leak onto the wire"
         );
