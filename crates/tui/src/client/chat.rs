@@ -5991,7 +5991,24 @@ fn parse_chat_message_for_route_with_owners(
                 function
                     .and_then(|f| f.get("arguments"))
                     .and_then(Value::as_str)
-                    .map(|raw| serde_json::from_str(raw).unwrap_or(Value::String(raw.to_string())))
+                    .map(|raw| {
+                        // Malformed non-JSON arguments stay a string input for
+                        // non-Moonshot providers, but must be bounded like the
+                        // Moonshot sentinel: the blocking child loop stores
+                        // this value in assistant history, checkpoints, and
+                        // replayed requests, so a hostile multi-megabyte
+                        // buffer would flood all three. Small payloads stay
+                        // verbatim; oversized ones keep a 4 KiB char-boundary
+                        // prefix plus the byte-count receipt. The repair ladder
+                        // (`arg_repair::MAX_ARG_LEN` 1 MiB) only runs in the
+                        // streaming `parse_tool_input`, never on this blocking
+                        // fallback, so clamping here loses no repairable input.
+                        serde_json::from_str(raw).unwrap_or_else(|_| {
+                            Value::String(
+                                crate::core::engine::bounded_malformed_tool_arguments_payload(raw),
+                            )
+                        })
+                    })
                     .unwrap_or(Value::Null)
             };
             let caller = call.get("caller").and_then(|v| {
@@ -14608,6 +14625,94 @@ mod image_block_wire_tests {
         assert_eq!(wire[0]["tool_calls"][1]["id"], json!("call-b"));
         assert_eq!(wire[1]["tool_call_id"], json!("call-a"));
         assert_eq!(wire[2]["tool_call_id"], json!("call-b"));
+    }
+
+    /// [P2 follow-up] The blocking decoder's non-Moonshot fallback keeps
+    /// malformed arguments as a raw string input; that string is persisted in
+    /// child history and replayed, so it must share the malformed-arguments
+    /// sentinel's 4 KiB prefix + byte-count receipt bound instead of carrying
+    /// a multi-megabyte provider payload at full size.
+    #[test]
+    fn non_moonshot_blocking_decoder_bounds_oversized_malformed_tool_arguments() {
+        let raw = format!("{{\"path\":\"unterminated{}", "x".repeat(64 * 1024));
+        assert!(raw.len() > 64 * 1024);
+        for (provider, base_url) in [
+            (ApiProvider::Openai, ""),
+            (
+                ApiProvider::Openrouter,
+                crate::config::DEFAULT_OPENROUTER_BASE_URL,
+            ),
+        ] {
+            let payload = json!({
+                "choices": [{"message": {"tool_calls": [
+                    {"id": "call-huge", "function": {"name": "read", "arguments": raw.clone()}}
+                ]}}]
+            });
+            let parsed = super::parse_chat_message_for_route(&payload, provider, base_url)
+                .expect("the blocking response parses");
+            assert!(
+                parsed.malformed_tool_arguments.is_none(),
+                "{provider:?}: non-Moonshot keeps its existing contract"
+            );
+            let ContentBlock::ToolUse { input, .. } = &parsed.content[0] else {
+                panic!("expected a tool_use block: {parsed:?}");
+            };
+            let stored = input
+                .as_str()
+                .expect("non-Moonshot malformed arguments stay a string input");
+            assert_eq!(
+                stored,
+                format!("{}…[truncated: {} bytes total]", &raw[..4096], raw.len()),
+                "{provider:?}: oversized malformed raw arguments must be bounded \
+                 with the original byte count announced"
+            );
+            assert!(stored.len() < 8 * 1024, "{provider:?}: {stored:?}");
+
+            // The same bounded value is what child history replays on the
+            // follow-up request, so the wire arguments stay bounded too.
+            let messages = vec![
+                Message {
+                    role: Role::Assistant,
+                    content: parsed.content.clone(),
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "call-huge".to_string(),
+                        content: "invalid input".to_string(),
+                        is_error: Some(true),
+                        content_blocks: None,
+                    }],
+                },
+            ];
+            let wire = build_chat_messages(None, &messages, "gpt-4o");
+            let wire_args = wire[0]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .expect("assistant tool-call arguments");
+            assert!(
+                wire_args.len() < 16 * 1024,
+                "{provider:?}: replayed arguments must stay bounded, got {} bytes",
+                wire_args.len()
+            );
+            assert!(
+                wire_args.contains(&format!("…[truncated: {} bytes total]", raw.len())),
+                "{provider:?}: replayed arguments must carry the original-size receipt"
+            );
+        }
+
+        // Control: sub-cap malformed payloads stay verbatim (no receipt).
+        let small = "{\"path\":\"unterminated";
+        let payload = json!({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-small", "function": {"name": "read", "arguments": small}}
+            ]}}]
+        });
+        let parsed = super::parse_chat_message_for_route(&payload, ApiProvider::Openai, "")
+            .expect("the blocking response parses");
+        let ContentBlock::ToolUse { input, .. } = &parsed.content[0] else {
+            panic!("expected a tool_use block: {parsed:?}");
+        };
+        assert_eq!(input, &serde_json::Value::String(small.to_string()));
     }
 
     fn text_block(text: &str) -> ContentBlock {

@@ -533,18 +533,31 @@ fn schema_declares_type(schema: &serde_json::Value, expected: &str) -> bool {
     }
 }
 
-/// 4 KiB prefix cap for the malformed-arguments sentinel persisted in
-/// assistant history and replayed on every later request. A broken/hostile
-/// provider can stream multi-megabyte arguments; keeping the full buffer here
+/// 4 KiB prefix cap for malformed raw tool arguments persisted in assistant
+/// history and replayed on every later request. A broken/hostile provider can
+/// stream or return multi-megabyte arguments; keeping the full buffer here
 /// duplicates it into the session transcript, the live `ToolCallStarted`
-/// event, and every subsequent provider request. In-bound payloads stay
+/// event, and every subsequent provider request (streaming path), or into
+/// child history and checkpoints (the blocking decoder's non-Moonshot string
+/// fallback carries the same class of raw payload). In-bound payloads stay
 /// verbatim so small recovery replays keep re-parsing the original text;
 /// oversized payloads keep at most this 4 KiB prefix (backed off to a char
 /// boundary) plus the truncation receipt, so the stored payload is slightly
 /// larger than 4 KiB when truncated.
+///
+/// The 4 KiB bound is independent of the 1 MiB `arg_repair::MAX_ARG_LEN`
+/// ladder cap: `arg_repair::repair` runs only inside the streaming
+/// `parse_tool_input` over the accumulated buffer, before finalization bounds
+/// the sentinel. The blocking decoder's non-JSON fallback never feeds the
+/// repair ladder — the blocking child loop stores it straight into tool input
+/// and history — so clamping here loses no repairable payload.
 const MAX_MALFORMED_TOOL_ARGUMENTS_PREFIX_BYTES: usize = 4 * 1024;
 
-fn bounded_malformed_tool_arguments_payload(buffer: &str) -> String {
+/// Bound a raw malformed-arguments payload to the shared 4 KiB cap plus the
+/// `…[truncated: N bytes total]` receipt. `pub(crate)` so the blocking
+/// response decoder's non-Moonshot fallback bounds its raw string input with
+/// the exact same contract as the malformed-arguments sentinel.
+pub(crate) fn bounded_malformed_tool_arguments_payload(buffer: &str) -> String {
     if buffer.len() <= MAX_MALFORMED_TOOL_ARGUMENTS_PREFIX_BYTES {
         return buffer.to_string();
     }
