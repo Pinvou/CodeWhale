@@ -342,9 +342,22 @@ async fn run_in_vm(
         .await
         .map_err(|err| WorkflowJsError::VmInit(err.to_string()))?;
 
+    let run_cancel = cancel.clone();
     let result = context
-        .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, cancel).await)
+        .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, run_cancel).await)
         .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(job_error) => Err(context
+            .with(|ctx| {
+                let caught = match job_error.into_value(&ctx) {
+                    Ok(value) => CaughtError::from_error(&ctx, ctx.throw(value)),
+                    Err(error) => CaughtError::Error(error),
+                };
+                script_error(&cancel, caught)
+            })
+            .await),
+    };
     drop(context);
     runtime.run_gc().await;
     result

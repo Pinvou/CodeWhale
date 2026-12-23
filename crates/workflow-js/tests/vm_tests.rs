@@ -1657,6 +1657,22 @@ async fn script_error_rejects_cleanly_and_cancels_children() {
 }
 
 #[tokio::test]
+async fn queued_job_error_preserves_script_diagnostic_and_cancels_children() {
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        r#"queueMicrotask(() => { throw new Error("queued workflow fixture"); });
+           await Promise.resolve();
+           return 7;"#,
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(message.contains("queued workflow fixture"), "{message}");
+    assert!(driver.cancel_all_calls() >= 1);
+}
+
+#[tokio::test]
 async fn log_and_phase_events_reach_the_driver_in_order() {
     let driver = Arc::new(FakeDriver::new());
     run(

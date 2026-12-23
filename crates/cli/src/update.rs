@@ -1032,7 +1032,7 @@ fn ensure_supported_release_target(os: &str, arch: &str) -> Result<()> {
     if os == "linux" && arch == "riscv64" {
         bail!(
             "Linux riscv64 release assets are temporarily unavailable because \
-             rquickjs-sys 0.12.0 does not ship riscv64gc-unknown-linux-gnu bindings. \
+             the release target has not yet been validated. \
              See docs/INSTALL.md for the current platform matrix."
         );
     }
@@ -2069,7 +2069,7 @@ mod tests {
             .expect_err("linux riscv64 should not claim a release asset");
         let message = err.to_string();
         assert!(message.contains("Linux riscv64 release assets are temporarily unavailable"));
-        assert!(message.contains("rquickjs-sys 0.12.0"));
+        assert!(message.contains("release target has not yet been validated"));
         ensure_supported_release_target("linux", "aarch64").unwrap();
         ensure_supported_release_target("macos", "aarch64").unwrap();
     }

@@ -80,8 +80,7 @@ preview support pending real-device QA. See the support table in
 
 HarmonyOS PC (`openharmony`) is treated as `linux`, so it gets the Linux
 binaries matching your CPU architecture (x64 or arm64). Linux riscv64 prebuilts
-are temporarily paused while the locked `rquickjs-sys` dependency lacks
-`riscv64gc-unknown-linux-gnu` bindings. Other platform/architecture combinations
+are temporarily paused pending release-target validation. Other platform/architecture combinations
 (FreeBSD, Linux riscv64, …) aren't shipped as prebuilts. Unsupported platforms,
 checksum failures, and glibc compatibility problems still fail with a clear
 error pointing you at the full

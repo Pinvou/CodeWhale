@@ -118,8 +118,7 @@ function unsupportedBuildHint() {
 function unsupportedRiscvHint() {
   return [
     "Linux riscv64 prebuilt binaries are temporarily unavailable.",
-    "CodeWhale currently depends on rquickjs-sys, which does not ship",
-    "riscv64gc-unknown-linux-gnu bindings in the locked dependency set.",
+    "Release-target validation for this architecture is still pending.",
     "",
     "Track the release notes and docs/INSTALL.md for the next RISC-V support update.",
   ].join("\n");

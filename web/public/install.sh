@@ -199,7 +199,7 @@ detect_platform() {
   case "$arch" in
     x86_64|amd64) cpu="x64" ;;
     arm64|aarch64) cpu="arm64" ;;
-    riscv64) fail "Linux riscv64 prebuilt assets are temporarily unavailable because the locked rquickjs-sys dependency does not ship riscv64gc bindings." ;;
+    riscv64) fail "Linux riscv64 prebuilt assets are temporarily unavailable pending release-target validation." ;;
     *) fail "unsupported CPU architecture: $arch. Use Cargo or build from source." ;;
   esac
 

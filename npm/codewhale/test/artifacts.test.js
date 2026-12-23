@@ -88,15 +88,14 @@ test("Windows arm64 resolves the complete native binary family", () => {
   });
 });
 
-test("linux riscv64 reports the temporary upstream binding blocker", () => {
+test("linux riscv64 reports the pending release-target validation", () => {
   withMockedOs("linux", "riscv64", () => {
     const { detectBinaryNames } = require(ARTIFACTS_PATH);
     assert.throws(
       () => detectBinaryNames(),
       (err) => {
         assert.match(err.message, /Unsupported architecture: riscv64 on platform linux/);
-        assert.match(err.message, /rquickjs-sys/);
-        assert.match(err.message, /riscv64gc-unknown-linux-gnu/);
+        assert.match(err.message, /Release-target validation for this architecture is still pending/);
         return true;
       },
     );
