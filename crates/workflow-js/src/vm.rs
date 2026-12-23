@@ -531,46 +531,83 @@ fn line_leading_export_default(source: &str) -> Option<usize> {
 
 fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError {
     if cancel.is_cancelled() {
-        return WorkflowJsError::Cancelled;
-    }
-    // Rendering the exception runs user getters (`message`/`stack`), the same
-    // re-entrancy boundary as the queued-job path below: a cancel landing
-    // mid-render must win over the script-error classification, so re-check
-    // after extraction before classifying.
-    let rendered = err.to_string();
-    if cancel.is_cancelled() {
         WorkflowJsError::Cancelled
     } else {
-        WorkflowJsError::Script(rendered)
+        WorkflowJsError::Script(err.to_string())
     }
 }
 
-/// Convert a JS value through `ToString` semantics and decode WTF-8 lossily,
-/// so lone surrogates become U+FFFD instead of discarding the whole message.
-/// Object properties that are null/undefined are filtered out by
-/// `object_property_lossy_string`'s `Option<Value>` read before reaching this.
-/// Note that the `ToString` coercion itself can invoke user `toString`/
-/// `valueOf` getters — callers must hold the same cancellation boundary as
-/// property reads (re-check the cancel flag after extraction).
-fn value_to_lossy_string<'js>(value: Value<'js>) -> Option<String> {
-    let coerced = value
-        .get::<rquickjs::Coerced<rquickjs::String<'js>>>()
-        .ok()?;
-    coerced.0.to_string_lossy().ok()
+fn clear_pending_exception(ctx: &Ctx<'_>) {
+    if ctx.has_exception() {
+        ctx.catch();
+    }
 }
 
-/// Read a property through JS `ToString` semantics, preserving lone
-/// surrogates via lossy UTF-8 decoding.
+/// Convert a JS value to a string and decode WTF-8 lossily, so lone
+/// surrogates become U+FFFD instead of discarding the whole message. Symbols
+/// go through the global `String` builtin (plain `ToString` throws on them);
+/// other values use `Coerced<String>` (`ToString`). Object properties that are
+/// null/undefined are filtered out by `object_property_lossy_string`'s
+/// `Option<Value>` read before reaching this. Coercion can invoke user
+/// `toString`/`valueOf`; failures clear any pending exception and return `None`.
+fn value_to_lossy_string<'js>(value: Value<'js>) -> Option<String> {
+    let string = if value.is_symbol() {
+        let result = value
+            .ctx()
+            .globals()
+            .get::<_, rquickjs::Function>("String")
+            .and_then(|string_fn| string_fn.call::<_, Value>((value.clone(),)));
+        match result {
+            Ok(value) => value.into_string(),
+            Err(_) => {
+                clear_pending_exception(value.ctx());
+                return None;
+            }
+        }
+    } else {
+        match value.get::<rquickjs::Coerced<rquickjs::String<'js>>>() {
+            Ok(coerced) => Some(coerced.0),
+            Err(_) => {
+                clear_pending_exception(value.ctx());
+                return None;
+            }
+        }
+    };
+    match string {
+        Some(string) => match string.to_string_lossy() {
+            Ok(text) => Some(text),
+            Err(_) => {
+                clear_pending_exception(value.ctx());
+                None
+            }
+        },
+        None => {
+            clear_pending_exception(value.ctx());
+            None
+        }
+    }
+}
+
+/// Read a property through JS string coercion, preserving lone surrogates
+/// via lossy UTF-8 decoding and clearing pending exceptions on failure.
 fn object_property_lossy_string<'js>(object: &rquickjs::Object<'js>, key: &str) -> Option<String> {
-    let value = object.get::<_, Option<Value<'js>>>(key).ok().flatten()?;
+    let value = match object.get::<_, Option<Value<'js>>>(key) {
+        Ok(value) => value,
+        Err(_) => {
+            clear_pending_exception(object.ctx());
+            return None;
+        }
+    }?;
     value_to_lossy_string(value)
 }
 
 /// Recover the thrown exception behind a failed pending job while the
 /// context is still alive. Error objects render as `Name: message` (or the
-/// name alone for a message-less error) plus their stack; strings verbatim;
-/// other objects via a string `message` property; primitives through JS string
-/// coercion. Only an unavailable value or an unrecoverable object falls back
+/// name alone when the coerced `message` is empty; non-empty messages are
+/// kept verbatim without trimming) plus their stack; strings verbatim;
+/// Symbols via the global `String` builtin; other primitives through JS
+/// string coercion; non-Error objects via a non-empty coerced `message`
+/// property. Only an unavailable value or an unrecoverable object falls back
 /// to `job_err`'s own Display text.
 ///
 /// Boundary: reading `name`/`message`/`stack` invokes user getters with the
@@ -590,7 +627,6 @@ fn job_exception_message(ctx: &Ctx<'_>, job_err: JobError) -> String {
                 .filter(|name| !name.is_empty());
             let message =
                 object_property_lossy_string(exception.as_object(), "message").unwrap_or_default();
-            let message = message.trim();
             let headline = match (name.as_deref(), message.is_empty()) {
                 (Some(name), true) => name.to_string(),
                 (Some(name), false) if message != name => format!("{name}: {message}"),

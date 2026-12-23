@@ -478,9 +478,14 @@ done
     expect(toolDocFlat).toContain(
       "`rlm` owns `session_objects`, `open`, `eval`, `configure`, and `close` actions for a persistent sandboxed Python session",
     );
-    expect(text("crates/tui/src/tools/rlm.rs")).toContain(
-      'const ALL_ACTIONS: &[&str] = &["session_objects", "open", "eval", "configure", "close"]',
+    const allActionsMatch = text("crates/tui/src/tools/rlm.rs").match(
+      /ALL_ACTIONS\s*:[^=]*=\s*&\[([^\]]*)\]/,
     );
+    expect(allActionsMatch).not.toBeNull();
+    const allActions = [...(allActionsMatch?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(
+      (match) => match[1],
+    );
+    expect(allActions).toEqual(["session_objects", "open", "eval", "configure", "close"]);
     expect(toolDocFlat).toContain(
       "`command`, optional `timeout`, `justification`, `sandbox_permissions`",
     );

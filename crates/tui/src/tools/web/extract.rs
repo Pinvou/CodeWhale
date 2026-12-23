@@ -4,6 +4,7 @@
 //! fetched bytes and turns them into one normalized document so `fetch_url`
 //! and `web.run` cannot disagree about HTML, Markdown, PDF, or media handling.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
@@ -230,35 +231,20 @@ fn html_to_markdown_with_base_url(
     htmd::HtmlToMarkdown::builder()
         .add_handler(
             vec!["a"],
+            // Mirrors htmd 0.7's built-in anchor handler under its default
+            // options (link_style Inlined, translation_mode Pure).
             move |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
-                // This closure mirrors htmd 0.7's built-in anchor handler only
-                // under its default options. The dormant
-                // `LinkStyle::InlinedPreferAutolinks` autolink early-return,
-                // the `LinkStyle::Referenced` `build_referenced_anchor` match
-                // arm, and the Faithful-mode attribute serialization in
-                // htmd's anchor handling are not reproduced here, so the
-                // defaults must be pinned loudly instead of diverging
-                // silently. The assert below pins this crate's `options()`
-                // call site; a changed htmd-side `Options::default()` value
-                // surfaces through the built-in-handler parity tests instead.
-                debug_assert_eq!(
-                    handlers.options(),
-                    &htmd::options::Options::default(),
-                    "relative-anchor handler only mirrors htmd's default-option anchor behavior",
-                );
                 // htmd's built-in anchor handler keeps the last matching
                 // href/title attribute; SVG <a> can expose both href and
                 // xlink:href with local name "href", so iteration order matters.
-                let href = element
-                    .node
-                    .attrs()
+                let attrs = element.node.attrs();
+                let href = attrs
                     .iter()
                     .rev()
                     .find(|(name, _)| *name == "href")
-                    .map(|(_, value)| value.to_string());
-                let Some(destination) = href
-                    .as_deref()
-                    .and_then(|href| resolve_relative_http_href(&base_url, href))
+                    .map(|(_, value)| value);
+                let Some(destination) =
+                    href.and_then(|href| resolve_relative_http_href(&base_url, href))
                 else {
                     return handlers.fallback(element);
                 };
@@ -270,20 +256,33 @@ fn html_to_markdown_with_base_url(
                     },
                 );
                 let content = if element.context.literal {
-                    std::borrow::Cow::Borrowed(content.as_str())
+                    Cow::Borrowed(content.as_str())
                 } else {
                     encode_line_endings(&content)
                 };
                 let destination = escape_link_destination(&destination);
-                let title = element
-                    .node
-                    .attrs()
+                let title = attrs
                     .iter()
                     .rev()
                     .find(|(name, _)| *name == "title")
-                    .map(|(_, title)| escape_link_title(title))
-                    .map_or_else(String::new, |title| format!(" \"{title}\""));
-                Some(format!("[{content}]({destination}{title})").into())
+                    .map(|(_, title)| escape_link_title(title));
+                let mut out = String::with_capacity(
+                    content.len()
+                        + destination.len()
+                        + title.as_ref().map_or(0, |t| t.len() + 3)
+                        + 4,
+                );
+                out.push('[');
+                out.push_str(&content);
+                out.push_str("](");
+                out.push_str(&destination);
+                if let Some(title) = title {
+                    out.push_str(" \"");
+                    out.push_str(&title);
+                    out.push('"');
+                }
+                out.push(')');
+                Some(out.into())
             },
         )
         .build()
@@ -292,9 +291,9 @@ fn html_to_markdown_with_base_url(
 
 /// Match htmd 0.7's CommonMark link-destination escaping so relative links
 /// and the built-in fallback emit the same Markdown for the same value.
-fn escape_link_destination(destination: &str) -> String {
+fn escape_link_destination(destination: &str) -> Cow<'_, str> {
     if destination.is_empty() {
-        return "<>".to_string();
+        return Cow::Borrowed("<>");
     }
     let bytes = destination.as_bytes();
     let mut needs_brackets = bytes[0] == b'<';
@@ -312,7 +311,7 @@ fn escape_link_destination(destination: &str) -> String {
         }
     }
     if !needs_escape {
-        return destination.to_string();
+        return Cow::Borrowed(destination);
     }
     let mut escaped = String::with_capacity(destination.len() + usize::from(needs_brackets) * 2);
     if needs_brackets {
@@ -334,14 +333,14 @@ fn escape_link_destination(destination: &str) -> String {
     if needs_brackets {
         escaped.push('>');
     }
-    escaped
+    Cow::Owned(escaped)
 }
 
 /// Encode line endings as character references, matching htmd 0.7's built-in
 /// anchor handler so relative and absolute links emit the same Markdown.
-fn encode_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+fn encode_line_endings(text: &str) -> Cow<'_, str> {
     if !text.contains(['\r', '\n']) {
-        return std::borrow::Cow::Borrowed(text);
+        return Cow::Borrowed(text);
     }
     let mut encoded = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -351,12 +350,15 @@ fn encode_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
             _ => encoded.push(ch),
         }
     }
-    std::borrow::Cow::Owned(encoded)
+    Cow::Owned(encoded)
 }
 
 /// Match htmd 0.7's quoted link-title escaping: backslashes and ampersands
 /// must not escape/decoded their way out of the title.
-fn escape_link_title(title: &str) -> String {
+fn escape_link_title(title: &str) -> Cow<'_, str> {
+    if !title.contains(['"', '\\', '&', '\r', '\n']) {
+        return Cow::Borrowed(title);
+    }
     let mut escaped = String::with_capacity(title.len());
     for ch in title.chars() {
         match ch {
@@ -368,7 +370,7 @@ fn escape_link_title(title: &str) -> String {
             _ => escaped.push(ch),
         }
     }
-    escaped
+    Cow::Owned(escaped)
 }
 
 fn resolve_relative_http_href(base_url: &reqwest::Url, href: &str) -> Option<String> {
@@ -1099,6 +1101,16 @@ b</a></code></pre>"#,
             let expected = builtin.convert(html).expect("built-in markdown");
             assert_eq!(custom, expected, "html: {html}");
         }
+    }
+
+    #[test]
+    fn default_htmd_options_match_anchor_handler_assumptions() {
+        let options = htmd::options::Options::default();
+        assert_eq!(options.link_style, htmd::options::LinkStyle::Inlined);
+        assert_eq!(
+            options.translation_mode,
+            htmd::options::TranslationMode::Pure
+        );
     }
 
     #[test]

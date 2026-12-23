@@ -13,6 +13,7 @@ use rmcp::transport::AuthorizationSession;
 use rmcp::transport::auth::{
     AuthError, AuthorizationRequest, OAuthClientConfig, OAuthState, OAuthTokenResponse,
 };
+use rmcp::transport::{CredentialStore, InMemoryCredentialStore, StoredCredentials};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -164,13 +165,10 @@ pub struct StoredMcpOAuthTokens {
 fn normalize_scope_list(scopes: impl IntoIterator<Item = String>) -> Option<Vec<String>> {
     let mut normalized = Vec::new();
     for scope in scopes {
-        let scope = scope.trim();
-        if scope.is_empty() {
-            continue;
-        }
-        let scope = scope.to_string();
-        if !normalized.contains(&scope) {
-            normalized.push(scope);
+        for token in scope.split_whitespace() {
+            if !normalized.iter().any(|seen| seen == token) {
+                normalized.push(token.to_string());
+            }
         }
     }
     (!normalized.is_empty()).then_some(normalized)
@@ -313,6 +311,37 @@ impl std::fmt::Display for OAuthProviderError {
 
 impl std::error::Error for OAuthProviderError {}
 
+/// Wraps rmcp's in-memory credential store so blank `granted_scopes` entries
+/// never survive inside rmcp. rmcp ingests the raw oauth2 `scope` from a token
+/// response during `refresh_token()` before CodeWhale's `normalized_token_response`
+/// runs: `"scope": ""` becomes `[""]` and `"scope": "   "` becomes `["", ...]`.
+/// Because rmcp treats any non-empty grant as immutable across refreshes, that
+/// blank grant would later reject newly adopted refresh scopes as disjoint.
+struct NormalizingCredentialStore {
+    inner: InMemoryCredentialStore,
+}
+
+#[async_trait::async_trait]
+impl CredentialStore for NormalizingCredentialStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        self.inner.load().await
+    }
+
+    async fn save(&self, mut credentials: StoredCredentials) -> Result<(), AuthError> {
+        credentials.granted_scopes = credentials
+            .granted_scopes
+            .iter()
+            .flat_map(|scope| scope.split_whitespace())
+            .map(str::to_owned)
+            .collect();
+        self.inner.save(credentials).await
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        self.inner.clear().await
+    }
+}
+
 /// Build the rmcp `AuthorizationManager` every OAuth path in this module
 /// starts from, routed through the given client.
 ///
@@ -327,6 +356,10 @@ async fn new_authorization_manager(
 ) -> Result<AuthorizationManager> {
     let mut manager = AuthorizationManager::new(url).await?;
     manager.set_allow_missing_issuer(true);
+    // Install before `with_client` or any credential population writes to the store.
+    manager.set_credential_store(NormalizingCredentialStore {
+        inner: InMemoryCredentialStore::new(),
+    });
     manager.with_client(client)?;
     Ok(manager)
 }
@@ -1926,6 +1959,10 @@ mod tests {
                 "read".to_string(),
                 "   ".to_string(),
             ]),
+            Some(vec!["read".to_string(), "write".to_string()])
+        );
+        assert_eq!(
+            normalize_scope_list(["read\twrite".to_string(), "read".to_string()]),
             Some(vec!["read".to_string(), "write".to_string()])
         );
         assert_eq!(normalize_scope_list(Vec::<String>::new()), None);

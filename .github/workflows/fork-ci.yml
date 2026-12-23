@@ -65,6 +65,10 @@ jobs:
         # Path-patched dependency outside the workspace members; nextest never
         # runs its unit or restored upstream integration tests otherwise.
         run: cargo test -p unicode-width --locked
+      - name: Check OHOS dependency graph
+        # Runs both the /bin/sh and pwsh OHOS environment smokes (pwsh ships
+        # on ubuntu-latest) plus the locked OHOS dependency graph checks.
+        run: ./scripts/release/check-ohos-deps.sh
       - uses: actions/setup-node@v7
         with:
           node-version: 22

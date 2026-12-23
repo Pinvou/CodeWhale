@@ -2,12 +2,11 @@
 # fail early with a clear message if it is missing, and put it on PATH.
 $ErrorActionPreference = "Stop"
 
-# This script only serves the aarch64-pc-windows-msvc build leg, so the
-# driver must itself default to an ARM64 target: aws-lc-sys's CMake does not
-# pass --target per file, it relies on the clang-cl default matching. The
-# default target triple from `--version` is the only reliable discriminator —
-# on windows-11-arm an emulated x64 clang-cl.exe first on PATH would
-# otherwise be selected and silently misdirect the ARM64 assembly.
+# This script only serves the aarch64-pc-windows-msvc build leg. aws-lc-sys's
+# default Windows `cc` builder passes --target, so the real risks are having
+# no ARM64-capable driver at all (e.g. only an emulated x64 clang-cl on an
+# ARM64 runner, or a CMake-forced build relying on the default triple). Fail
+# early if no driver defaults to ARM64 and put the selected one first on PATH.
 function Get-ClangClTarget([string]$Path) {
     try {
         $output = & $Path --version 2>$null
@@ -21,9 +20,9 @@ function Get-ClangClTarget([string]$Path) {
 }
 
 $candidates = @()
-$onPath = Get-Command clang-cl.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($onPath) {
-    $candidates += $onPath.Source
+$onPath = Get-Command clang-cl.exe -All -ErrorAction SilentlyContinue
+foreach ($cmd in $onPath) {
+    $candidates += $cmd.Source
 }
 
 $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
@@ -59,7 +58,7 @@ if (${env:ProgramFiles(x86)}) {
 
 $selected = $null
 $inspected = @()
-foreach ($candidate in ($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) })) {
+foreach ($candidate in ($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique)) {
     $target = Get-ClangClTarget $candidate
     if ($target) {
         $inspected += "$candidate [$target]"
@@ -80,7 +79,7 @@ if (-not $selected) {
 
 $clangClPath = $selected
 $binDir = Split-Path -Parent $clangClPath
-if ($env:GITHUB_PATH -and (($env:PATH -split ';') -notcontains $binDir)) {
+if ($env:GITHUB_PATH) {
     $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 }
 & $clangClPath --version

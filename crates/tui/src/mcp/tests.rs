@@ -7568,7 +7568,7 @@ async fn restart_with_an_empty_scope_token_and_a_retained_grant_sends_the_grant(
         "cw-test-access",
         "rt-live",
         Some(1),
-        Some("read write"),
+        Some(""),
     );
     // The exact regression shape this pins: legacy persistence kept a
     // non-empty `granted_scopes` record alongside a token response whose raw
@@ -7579,6 +7579,10 @@ async fn restart_with_an_empty_scope_token_and_a_retained_grant_sends_the_grant(
     let mut stored = oauth::load_oauth_tokens("wikiserver", &url)
         .unwrap()
         .expect("seeded tokens load");
+    stored
+        .token_response
+        .0
+        .set_scopes(Some(vec![oauth2::Scope::new(String::new())]));
     stored.granted_scopes = Some(vec!["read".to_string(), "write".to_string()]);
     stored.expires_at = Some(1);
     oauth::save_oauth_tokens(&stored).unwrap();
@@ -7633,35 +7637,135 @@ async fn in_session_refresh_scopes_follow_a_scope_qualified_refresh_response() {
             .unwrap()
             .expect("stored tokens build a runtime");
 
-    // Refresh #1 runs with an empty grant (no scope parameter); the mock
+    // Refresh #1 runs with an empty grant (no scope parameter) and gets an
+    // explicit blank scope back: it must hit HTTP and leave the grant unknown
+    // rather than recording a bogus `[""]` grant.
+    runtime
+        .force_refresh()
+        .await
+        .expect("blank-scope refresh succeeds");
+    assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 1);
+    let stored = oauth::load_oauth_tokens("wikiserver", &url)
+        .unwrap()
+        .expect("blank refresh persists tokens");
+    assert_eq!(
+        stored.granted_scopes, None,
+        "blank response scope must not become a persisted grant"
+    );
+
+    // Refresh #2 still has no known grant before it runs, but the mock now
     // answers with a scope-qualified response, which persist_if_needed must
     // turn into the persisted grant.
     mock.set_token_scope("read write");
     runtime
         .force_refresh()
         .await
-        .expect("first refresh succeeds");
+        .expect("scope-qualified refresh succeeds");
+    assert_eq!(mock.token_requests.load(AtomicOrdering::SeqCst), 2);
 
-    // Refresh #2 on the SAME runtime: only the live-manager
+    // Refresh #3 on the SAME runtime: only the live-manager
     // set_refresh_scopes update makes the request carry the new grant.
     runtime
         .force_refresh()
         .await
-        .expect("second refresh succeeds");
+        .expect("third refresh succeeds");
     let bodies = mock.token_request_bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 2, "two forced refreshes, two token requests");
-    let first = &bodies[0];
-    let second = &bodies[1];
-    assert!(
-        !first.contains("scope="),
-        "the legacy empty-grant runtime must not invent a scope: {first}"
+    assert_eq!(
+        bodies.len(),
+        3,
+        "three forced refreshes, three token requests"
     );
+    for body in &bodies[..2] {
+        assert!(
+            !body.contains("scope="),
+            "an empty-grant runtime must not invent a scope: {body}"
+        );
+    }
+    let third = &bodies[2];
     assert!(
-        second.contains("scope=read+write") || second.contains("scope=read%20write"),
-        "the live manager must adopt the refreshed grant in-session: {second}"
+        third.contains("scope=read+write") || third.contains("scope=read%20write"),
+        "the live manager must adopt the refreshed grant in-session: {third}"
     );
     drop(bodies);
     mock.task.abort();
+}
+
+#[tokio::test]
+async fn live_runtime_refresh_survives_a_blank_scope_response_before_a_qualified_grant() {
+    use oauth2::TokenResponse as _;
+
+    let _env = crate::test_support::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", dir.path());
+    let _backend = crate::test_support::EnvVarGuard::set("CODEWHALE_SECRET_BACKEND", "file");
+    let _loopback = lock_mcp_loopback_tests().await;
+
+    for (seed_scope, refresh1_scope) in
+        [(Some(""), ""), (None, ""), (Some(""), "   "), (None, "   ")]
+    {
+        let mock = OAuthMcpMock::spawn().await;
+        let url = mock.url();
+        seed_oauth_tokens_with_scope(
+            "wikiserver",
+            &url,
+            "cw-test-access",
+            "rt-live",
+            Some(1),
+            seed_scope,
+        );
+        let config = mock_oauth_server_config(mock.addr);
+        let runtime =
+            oauth::McpOAuthRuntime::from_server_config("wikiserver", &config, Default::default())
+                .await
+                .unwrap()
+                .expect("stored tokens build a runtime");
+
+        for (step, scope) in [(1, refresh1_scope), (2, "read write"), (3, "read write")] {
+            mock.set_token_scope(scope);
+            runtime.force_refresh().await.unwrap_or_else(|err| {
+                panic!(
+                    "refresh #{step} (seed={seed_scope:?}, r1={refresh1_scope:?}) must succeed: {err:#}"
+                )
+            });
+            assert_eq!(
+                mock.token_requests.load(AtomicOrdering::SeqCst),
+                step,
+                "refresh #{step} must reach the token endpoint, not fail locally"
+            );
+            let stored = oauth::load_oauth_tokens("wikiserver", &url)
+                .unwrap()
+                .expect("refreshed tokens persisted");
+            let token_scopes = stored
+                .token_response
+                .0
+                .scopes()
+                .map(|scopes| scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            if step == 1 {
+                assert_eq!(stored.granted_scopes, None);
+                assert_eq!(token_scopes, None);
+            } else {
+                assert_eq!(
+                    stored.granted_scopes.as_deref(),
+                    Some(&["read".to_string(), "write".to_string()][..]),
+                    "persisted grant after refresh #{step}"
+                );
+                assert_eq!(
+                    token_scopes,
+                    Some(vec!["read".to_string(), "write".to_string()])
+                );
+            }
+        }
+
+        let bodies = mock.token_request_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        let third = &bodies[2];
+        assert!(
+            third.contains("scope=read+write") || third.contains("scope=read%20write"),
+            "the third refresh must send the adopted grant: {third}"
+        );
+        drop(bodies);
+        mock.task.abort();
+    }
 }
 
 #[tokio::test]

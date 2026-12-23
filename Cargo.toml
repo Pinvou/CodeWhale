@@ -55,24 +55,24 @@ warnings = "deny"
 [workspace.dependencies]
 # RUSTSEC-2026-0190 patched floor (>=1.0.103).
 anyhow = "1.0.103"
-async-trait = "0.1"
-axum = { version = "0.8", features = ["json"] }
+async-trait = "0.1.89"
+axum = { version = "0.8.5", features = ["json"] }
 chrono = { version = "0.4.43", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6.12"
-dirs = "7"
-encoding_rs = "0.8"
+dirs = "7.0.0"
+encoding_rs = "0.8.35"
 # Sole production user is crates/workflow-js (schemaui is gone; the tui
 # exercises it under dev-dependencies); keep the jsonschema/referencing/
 # jsonschema-regex stack aligned (syntect still carries its own fancy-regex
 # 0.16 line, documented in deny.toml). jsonschema 0.61 unconditionally enables
-# serde_json/float_roundtrip, so Cargo feature unification applies exact
-# float round-tripping in every build graph containing jsonschema (all
-# workspace/shipping binaries; isolated package builds that exclude it do
-# not get the feature) — about 2x float parse cost, fixing 1-ULP roundtrip
-# errors; this is unavoidable with jsonschema 0.61.
+# serde_json/float_roundtrip, so Cargo feature unification enables exact
+# float round-tripping in build graphs containing jsonschema (including
+# TUI/CLI binaries; app-server excludes it). Impact on SSE string-delta
+# parsing is negligible; hard float-heavy inputs cost up to ~1.5-1.9x,
+# while 1-ULP round-trip parse errors are fixed (unavoidable on 0.61).
 jsonschema = { version = "0.61", default-features = false, features = ["idna"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
+reqwest = { version = "0.13.1", default-features = false, features = ["json", "rustls-no-provider", "socks"] }
 # NOT "parallel": the Workflow VM stays single-threaded and bridges to the
 # multi-thread engine over channels (see crates/workflow-js).
 rquickjs = { version = "0.15", features = ["futures"] }
@@ -82,18 +82,18 @@ rquickjs = { version = "0.15", features = ["futures"] }
 # and aws-lc-sys adds ~2x C/asm build cost/binary size plus CMake (OHOS) /
 # clang-cl (Windows ARM64) build requirements.
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
-serde = { version = "1.0", features = ["derive"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
 # 1.0.157 is the group patched floor for RUSTSEC-2026-0649/0650 (0659's
 # individual minimum is 1.0.156).
 serde_json = "1.0.157"
-semver = "1.0"
+semver = "1.0.28"
 thiserror = "2.0"
 tempfile = "3.27"
 # 1.54.1 is the RUSTSEC-2026-0384 patched floor (1.54.0 is yanked).
 tokio = { version = "1.54.1", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1.2"
-toml_edit = "0.25"
+toml_edit = "0.25.12"
 sha2 = "0.11"
 tower-http = { version = "0.6", features = ["cors"] }
 # Advisory-patched floors: RUSTSEC-2023-0078 (>=0.1.40) and RUSTSEC-2025-0055 (>=0.3.20).

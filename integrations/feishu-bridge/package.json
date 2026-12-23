@@ -12,7 +12,7 @@
     "validate:config": "node scripts/validate-config.mjs"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.77.0"
+    "@larksuiteoapi/node-sdk": "^1.52.0"
   },
   "overrides": {
     "axios": "^1.22.0",

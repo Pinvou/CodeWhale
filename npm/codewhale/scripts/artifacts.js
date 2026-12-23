@@ -119,7 +119,7 @@ function unsupportedRiscvHint() {
   return [
     "Linux riscv64 prebuilt binaries are not published yet.",
     "The release pipeline builds no riscv64 target; source builds work",
-    "with the riscv64gc-unknown-linux-gnu bindings shipped by rquickjs-sys 0.15.",
+    "with the riscv64gc-unknown-linux-gnu bindings shipped by rquickjs-sys.",
     "",
     "See docs/INSTALL.md for source-build instructions and the next RISC-V support update.",
   ].join("\n");

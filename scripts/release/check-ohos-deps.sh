@@ -154,18 +154,20 @@ if command -v pwsh >/dev/null 2>&1; then
   : > "$ohos_pwsh_sdk/build/cmake/ohos.toolchain.cmake"
   ohos_pwsh_rc=0
   (cd "$ohos_pwsh_parent" && OHOS_NATIVE_SDK="ps sdk with spaces" \
-    OHOS_PWSH_EXPECT_SDK="$ohos_pwsh_sdk" \
     OHOS_PWSH_SCRIPT="$repo_root/scripts/ohos-env.ps1" pwsh -NoProfile -Command '
 . "$env:OHOS_PWSH_SCRIPT"
 if ($env:CMAKE_GENERATOR -ne "Ninja") { exit 2 }
 $toolchain = $env:CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos
 if (-not $toolchain) { exit 3 }
-# Exact canonical equality (implies rooted): a rooted-but-wrong absolute
-# path must fail, not pass. The dot-source is quoted so a spaced checkout
-# path stays one argument.
-if ($toolchain -ne (Join-Path $env:OHOS_PWSH_EXPECT_SDK "build/cmake/ohos.toolchain.cmake")) { exit 4 }
+# Canonicalize with PowerShell Resolve-Path just like ohos-env.ps1 does (macOS
+# /var is a symlink to /private/var, which mktemp -d does not resolve).
+$expectedSdk = (Resolve-Path -LiteralPath (Join-Path (Get-Location).Path "ps sdk with spaces")).Path
+$normExpected = $expectedSdk.Replace("\", "/")
+$normToolchain = $toolchain.Replace("\", "/")
+$normExpectedToolchain = (Join-Path $expectedSdk "build/cmake/ohos.toolchain.cmake").Replace("\", "/")
+if ($normToolchain -ne $normExpectedToolchain) { exit 4 }
 if ((Split-Path -Leaf $toolchain) -ne "ohos.toolchain.cmake") { exit 5 }
-if ($env:OHOS_NATIVE_SDK -ne $env:OHOS_PWSH_EXPECT_SDK) { exit 6 }
+if ($env:OHOS_NATIVE_SDK.Replace("\", "/") -ne $normExpected) { exit 6 }
 $linker = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER
 if (-not $linker -or -not (Split-Path -Leaf $linker).StartsWith("ohos-clang")) { exit 7 }
 exit 0

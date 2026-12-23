@@ -26,7 +26,7 @@
     "cf-typegen": "wrangler types"
   },
   "dependencies": {
-    "next": "^16.5.1",
+    "next": "^16.5.3",
     "react": "^19.3.0",
     "react-dom": "^19.3.0"
   },
@@ -37,8 +37,8 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "eslint": "^10.15.0",
-    "eslint-config-next": "^16.5.1",
-    "gt": "2.29.0",
+    "eslint-config-next": "^16.5.3",
+    "gt": "2.26.3",
     "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
@@ -52,6 +52,7 @@
     "cross-spawn": "^7.1.1",
     "esbuild": "0.28.2",
     "nanoid": "^3.3.17",
-    "sharp": "^0.35.6"
+    "sharp": "0.35.5",
+    "terser": "^5.51.3"
   }
 }

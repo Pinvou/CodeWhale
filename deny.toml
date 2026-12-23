@@ -75,7 +75,8 @@ ignore = [
 # - windows-link 0.101.0 vs 0.2.1 — 0.101.0 arrived with console 0.16.8 and
 #   windows-sys 0.101.0; 0.2.1 is reached through the same skip-tree roots.
 # - getrandom 0.2/0.3/0.4 and base64 0.22/0.23 — oauth2's skip-tree root below
-#   hides getrandom 0.2 and base64 0.22; getrandom 0.3 is wasm32-only via
+#   hides getrandom 0.2 and base64 0.22 (base64 0.22 also has a dev-only
+#   wiremock parent); getrandom 0.3 is wasm32-only via
 #   jsonschema and outside the [graph] target union; getrandom 0.4/base64 0.23
 #   are the surviving versions.
 # The following duplicates need NO versioned skip because every occurrence is
@@ -103,8 +104,8 @@ ignore = [
 # the lock-only windows-sys 0.52.0 / ring 0.17.14 residue from rustls-webpki's
 # weak optional ring edge is unreachable, as is x509-parser 0.18.1 /
 # untrusted 0.7.1 from rcgen's weak x509-parser edge plus aws-lc-rs's optional
-# ring-io/ring-sig-verify untrusted dependency; 0.42.0 is reached only through
-# the dev-only rio-vt/corcovado edge, so none needs a skip.
+# ring-io/ring-sig-verify untrusted dependency; windows-sys 0.42.0 is reached
+# only through the dev-only rio-vt/corcovado edge, so none needs a skip.
 multiple-versions = "warn"
 wildcards = "deny"
 # Explicitly allow the surviving duplicates so `cargo deny` does not warn

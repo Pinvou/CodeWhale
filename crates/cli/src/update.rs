@@ -1032,7 +1032,7 @@ fn ensure_supported_release_target(os: &str, arch: &str) -> Result<()> {
     if os == "linux" && arch == "riscv64" {
         bail!(
             "Linux riscv64 release assets are not published: the release \
-             pipeline builds no riscv64 target (rquickjs-sys 0.15 ships \
+             pipeline builds no riscv64 target (rquickjs-sys ships \
              riscv64gc bindings, so the engine is no longer the blocker). \
              See docs/INSTALL.md for the current platform matrix."
         );
@@ -2070,6 +2070,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("Linux riscv64 release assets are not published"));
         assert!(message.contains("the release pipeline builds no riscv64 target"));
+        assert!(message.contains("rquickjs-sys ships riscv64gc bindings"));
         ensure_supported_release_target("linux", "aarch64").unwrap();
         ensure_supported_release_target("macos", "aarch64").unwrap();
     }
