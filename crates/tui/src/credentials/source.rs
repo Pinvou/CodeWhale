@@ -75,11 +75,15 @@ impl CredentialSource {
     }
 
     /// Short human-readable label, in pi's spirit: the name of the place, not
-    /// a sentence. Safe to render anywhere — never contains a secret.
+    /// a sentence. Safe to render anywhere — never contains a secret. URL-shaped
+    /// labels (keyless route endpoints) are redacted before display.
     pub(crate) fn label(&self) -> Cow<'static, str> {
         match self {
             Self::AuthModeNone => Cow::Borrowed("auth_mode = \"none\""),
-            Self::KeylessRoute { base_url } => Cow::Owned(format!("keyless route {base_url}")),
+            Self::KeylessRoute { base_url } => Cow::Owned(format!(
+                "keyless route {}",
+                crate::client::redact_url_for_display(base_url)
+            )),
             Self::CliOverride => Cow::Borrowed("--api-key"),
             Self::RootConfigApiKey => Cow::Borrowed("config api_key"),
             Self::ProviderConfigApiKey { table } => Cow::Owned(format!("[{table}] api_key")),
@@ -145,5 +149,26 @@ impl CredentialResolution {
             .probed()
             .iter()
             .find_map(|probe| probe.fix.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyless_route_label_redacts_url_credentials() {
+        let source = CredentialSource::KeylessRoute {
+            base_url: "https://user:hunter2@llama.internal:8080/v1?api_key=sk-secret&mode=local"
+                .to_string(),
+        };
+        let label = source.label();
+        assert!(!label.contains("hunter2"), "{label}");
+        assert!(!label.contains("sk-secret"), "{label}");
+        assert!(label.contains("***"), "{label}");
+        assert!(
+            label.contains("llama.internal:8080/v1"),
+            "non-secret endpoint parts remain readable: {label}"
+        );
     }
 }
