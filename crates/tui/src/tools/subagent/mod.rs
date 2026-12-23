@@ -13806,13 +13806,17 @@ async fn run_subagent(
             messages.push(child_completion_runtime_message(&child_completions));
         }
 
+        // Read the bound client's transport facts: `rebound_for_model_protocol`
+        // at spawn can switch the child wire to Responses without changing
+        // `api_config`, and `path_suffix` excludes the canonical beta route.
+        let child_strict_tool_mode = runtime.api_config.as_deref().is_some_and(|config| {
+            runtime
+                .client
+                .deepseek_strict_tools_route_ok(config.strict_tool_mode.unwrap_or(false))
+        });
         let tools = tool_surface.request_tools(
             tool_registry.deferred_catalog_for_model(&agent_type),
-            runtime
-                .api_config
-                .as_ref()
-                .and_then(|config| config.strict_tool_mode)
-                .unwrap_or(false),
+            child_strict_tool_mode,
             runtime.tool_schema_policy,
         );
         let request_active_tool_names = tool_surface.active_names.clone();

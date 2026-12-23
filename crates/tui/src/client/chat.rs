@@ -2392,8 +2392,8 @@ pub(crate) fn build_chat_wire_body_with_policy(
             body["tools"] = json!(chat_tools);
         }
     }
-    if should_send_tool_choice_for_chat(provider, request.reasoning_effort.as_deref())
-        && let Some(choice) = request.tool_choice.as_ref()
+    if let Some(choice) = request.tool_choice.as_ref()
+        && should_send_tool_choice_for_chat(provider, request.reasoning_effort.as_deref(), choice)
         && let Some(mut mapped) = map_tool_choice_for_chat(
             choice,
             matches!(provider, crate::config::ApiProvider::Moonshot)
@@ -4710,9 +4710,9 @@ fn deepseek_base_url_supports_strict_tools(base_url: &str) -> bool {
     // classifier (`known_deepseek_base_url_kind`) and the beta routing, so the
     // strip set cannot drift from the surfaces that report on it. Only the
     // beta endpoints document strict mode, so the strip fires on canonical
-    // non-beta URLs only. Official paths outside the canonical sets keep the
-    // flag the route gate set, and the doctor reports the flag as sent on such
-    // routes (its out-of-canonical verdict).
+    // non-beta URLs only. Non-canonical paths keep whatever authored `strict`
+    // flag is on the `Tool`; strict-mode schema projection itself only runs
+    // behind `strict_tool_mode_for_route` on canonical beta.
     let is_beta = crate::config::deepseek_base_url_is_canonical_beta(base_url);
     let is_canonical_deepseek = crate::config::deepseek_base_url_is_canonical(base_url);
     !is_canonical_deepseek || is_beta
@@ -4923,11 +4923,31 @@ fn map_tool_choice_for_chat(choice: &Value, map_any_to_required: bool) -> Option
     }
 }
 
-fn should_send_tool_choice_for_chat(provider: ApiProvider, effort: Option<&str>) -> bool {
+/// DeepSeek defaults omitted `thinking` fields to thinking enabled, where
+/// `"required"` and named `tool_choice` are rejected with HTTP 400 while
+/// `"none"` remains supported. Send `tool_choice` when a known `deepseek_effort`
+/// tier explicitly disables thinking on Chat — the exact tier for which
+/// `apply_deepseek_chat_reasoning_effort` writes `thinking: {"type": "disabled"}`
+/// — and otherwise send only `"none"`. Omitting `"none"` would silently turn
+/// an explicit tool prohibition into the server's default `"auto"`; omitting
+/// `"auto"` has identical server semantics to sending it (server defaults to
+/// `auto` when tools are present), and omitting `"required"`/named avoids 400.
+/// Non-DeepSeek providers keep sending `tool_choice` unchanged.
+fn should_send_tool_choice_for_chat(
+    provider: ApiProvider,
+    effort: Option<&str>,
+    choice: &Value,
+) -> bool {
     if !matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN) {
         return true;
     }
-    !reasoning_effort_enables_thinking(effort)
+    if effort
+        .and_then(super::deepseek_effort::deepseek_effort_tier)
+        .is_some_and(|tier| !tier.chat_thinking_enabled())
+    {
+        return true;
+    }
+    choice.as_str() == Some("none") || choice.get("type").and_then(Value::as_str) == Some("none")
 }
 
 fn reasoning_effort_enables_thinking(effort: Option<&str>) -> bool {
@@ -7044,33 +7064,197 @@ mod stream_diagnostics_tests {
 
     #[test]
     fn deepseek_thinking_omits_tool_choice() {
-        for effort in [Some("high"), Some("max"), Some("medium"), Some("")] {
+        let required_choice = json!("required");
+        for effort in [
+            None,
+            Some("high"),
+            Some("max"),
+            Some("medium"),
+            Some(""),
+            Some("unknown"),
+        ] {
             assert!(
-                !should_send_tool_choice_for_chat(ApiProvider::Deepseek, effort),
-                "DeepSeek thinking rejects explicit tool_choice for {effort:?}"
+                !should_send_tool_choice_for_chat(ApiProvider::Deepseek, effort, &required_choice),
+                "DeepSeek thinking rejects required tool_choice for {effort:?}"
             );
             assert!(
-                !should_send_tool_choice_for_chat(ApiProvider::DeepseekCN, effort),
-                "DeepSeek CN thinking rejects explicit tool_choice for {effort:?}"
+                !should_send_tool_choice_for_chat(
+                    ApiProvider::DeepseekCN,
+                    effort,
+                    &required_choice
+                ),
+                "DeepSeek CN thinking rejects required tool_choice for {effort:?}"
             );
         }
 
         for effort in [
-            None,
             Some("off"),
             Some("disabled"),
             Some("none"),
             Some("false"),
+            Some(" OFF "),
         ] {
             assert!(should_send_tool_choice_for_chat(
                 ApiProvider::Deepseek,
-                effort
+                effort,
+                &required_choice
+            ));
+            assert!(should_send_tool_choice_for_chat(
+                ApiProvider::DeepseekCN,
+                effort,
+                &required_choice
             ));
         }
-        assert!(should_send_tool_choice_for_chat(
-            ApiProvider::Openrouter,
-            Some("high")
-        ));
+        for effort in [None, Some("high")] {
+            for provider in [ApiProvider::Openrouter, ApiProvider::Openai] {
+                assert!(should_send_tool_choice_for_chat(
+                    provider,
+                    effort,
+                    &required_choice
+                ));
+            }
+            assert!(should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!("none")
+            ));
+            assert!(should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!({"type": "none"})
+            ));
+            assert!(!should_send_tool_choice_for_chat(
+                ApiProvider::DeepseekCN,
+                effort,
+                &json!("auto")
+            ));
+            assert!(!should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!({"type": "auto"})
+            ));
+            assert!(!should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!({"type": "function", "function": {"name": "probe"}})
+            ));
+        }
+    }
+
+    #[test]
+    fn deepseek_tool_choice_wire_matches_explicit_thinking_disable() {
+        let request_with_effort = |effort: Option<&str>| MessageRequest {
+            model: "deepseek-chat".to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "probe".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(vec![Tool {
+                tool_type: Some("function".to_string()),
+                name: "probe".to_string(),
+                description: "Probe tool.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: None,
+                cache_control: None,
+            }]),
+            tool_choice: Some(json!("required")),
+            metadata: None,
+            thinking: None,
+            reasoning_effort: effort.map(str::to_owned),
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+
+        for effort in [None, Some("high"), Some("low"), Some("unknown")] {
+            let body = build_chat_wire_body(
+                &request_with_effort(effort),
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                false,
+            )
+            .expect("DeepSeek wire body")
+            .body;
+            assert!(body.get("tool_choice").is_none(), "{effort:?}: {body}");
+        }
+
+        for effort in [Some("off"), Some("disabled"), Some("none"), Some("false")] {
+            let body = build_chat_wire_body(
+                &request_with_effort(effort),
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                false,
+            )
+            .expect("DeepSeek wire body")
+            .body;
+            assert_eq!(body["tool_choice"], json!("required"), "{effort:?}");
+            assert_eq!(body["thinking"], json!({"type": "disabled"}), "{effort:?}");
+            assert!(body.get("reasoning_effort").is_none(), "{effort:?}");
+        }
+
+        let request_with = |effort: Option<&str>, choice: serde_json::Value| MessageRequest {
+            tool_choice: Some(choice),
+            reasoning_effort: effort.map(str::to_owned),
+            ..request_with_effort(effort)
+        };
+        for effort in [None, Some("high")] {
+            for choice in [json!("none"), json!({"type": "none"})] {
+                let body = build_chat_wire_body(
+                    &request_with(effort, choice.clone()),
+                    ApiProvider::Deepseek,
+                    "https://api.deepseek.com/beta",
+                    false,
+                )
+                .expect("DeepSeek wire body")
+                .body;
+                assert_eq!(
+                    body["tool_choice"],
+                    json!("none"),
+                    "{effort:?} {choice}: {body}"
+                );
+            }
+            for suppressed in [
+                json!("required"),
+                json!("auto"),
+                json!({"type": "auto"}),
+                json!({"type": "function", "function": {"name": "probe"}}),
+            ] {
+                let body = build_chat_wire_body(
+                    &request_with(effort, suppressed.clone()),
+                    ApiProvider::Deepseek,
+                    "https://api.deepseek.com/beta",
+                    false,
+                )
+                .expect("DeepSeek wire body")
+                .body;
+                assert!(
+                    body.get("tool_choice").is_none(),
+                    "{effort:?} {suppressed}: {body}"
+                );
+            }
+        }
+        let padded_off = build_chat_wire_body(
+            &request_with(Some(" OFF "), json!("required")),
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            false,
+        )
+        .expect("DeepSeek wire body")
+        .body;
+        assert_eq!(padded_off["tool_choice"], json!("required"));
+        assert_eq!(padded_off["thinking"], json!({"type": "disabled"}));
     }
 
     #[test]

@@ -3254,6 +3254,24 @@ impl DeepSeekClient {
         &self.base_url
     }
 
+    pub(crate) fn wire_format(&self) -> WireFormat {
+        self.wire_format
+    }
+
+    pub(crate) fn path_suffix(&self) -> Option<&str> {
+        self.path_suffix.as_deref()
+    }
+
+    pub(crate) fn deepseek_strict_tools_route_ok(&self, flag: bool) -> bool {
+        crate::config::strict_tool_mode_for_route(
+            flag,
+            self.api_provider(),
+            self.base_url(),
+            self.wire_format(),
+            self.path_suffix(),
+        )
+    }
+
     /// Prepare — but do not send — the exact outbound request for `request`.
     ///
     /// This is *the* outbound seam (#1004). Production dispatch
@@ -8809,14 +8827,11 @@ mod tests {
         );
     }
 
-    // Round-9 review: `strict: false` is a provider-independent opt-out from
-    // strict schema handling, not a Moonshot-only marker. Under
-    // `strict_tool_mode` a strict-ELIGIBLE relaxed tool (bounds and a nested
-    // union both pass the strict gate) must stay out of the strict pass on
-    // every lane: the engine keeps its schema verbatim behind the flag, the
-    // Moonshot lane transmits the flag, and every other Chat lane strips it
-    // and never sends `strict: true` for it — while an undeclared tool on
-    // the same request still goes strict.
+    // `strict: false` opts a tool out of strict schema handling on every lane.
+    // On DeepSeek `/beta` strict mode is request-wide all-or-nothing: an active
+    // opt-out forces the whole set back to unshaped tools with no wire `strict`
+    // key rather than shipping a mixed set. A catalog of only eligible tools
+    // still shapes to `strict: true`.
     #[test]
     fn strict_false_opts_out_of_strict_mode_on_every_provider() {
         let relaxed_schema = json!({
@@ -8856,13 +8871,26 @@ mod tests {
             .iter()
             .find(|tool| tool.name == "plain_strict_eligible")
             .expect("the plain tool stays on the request");
-        // The engine stage is provider-agnostic.
-        assert_eq!(plain.strict, Some(true));
-        assert_eq!(plain.input_schema["additionalProperties"], json!(false));
+        assert_eq!(plain.strict, None);
+        assert_eq!(plain.input_schema, plain_schema);
         assert_eq!(relaxed.strict, Some(false));
         assert_eq!(relaxed.input_schema, relaxed_schema);
 
-        let request = MessageRequest {
+        let all_eligible = crate::core::engine::tool_catalog::active_tools_for_request(
+            &catalog,
+            &std::collections::HashSet::from(["plain_strict_eligible".to_string()]),
+            true,
+            crate::config::ToolSchemaPolicy::Auto,
+        )
+        .expect("eligible-only subset yields a request tool list");
+        assert_eq!(all_eligible.len(), 1);
+        assert_eq!(all_eligible[0].strict, Some(true));
+        assert_eq!(
+            all_eligible[0].input_schema["additionalProperties"],
+            json!(false)
+        );
+
+        let strict_request = MessageRequest {
             model: crate::config::MOONSHOT_KIMI_K3_MODEL.to_string(),
             messages: vec![Message {
                 role: Role::User,
@@ -8873,7 +8901,7 @@ mod tests {
             }],
             max_tokens: 64,
             system: None,
-            tools: Some(active),
+            tools: Some(all_eligible),
             tool_choice: None,
             metadata: None,
             thinking: None,
@@ -8881,6 +8909,22 @@ mod tests {
             stream: None,
             temperature: None,
             top_p: None,
+        };
+        let strict_wire = build_chat_wire_body(
+            &strict_request,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            false,
+        )
+        .expect("DeepSeek beta strict wire");
+        assert_eq!(
+            strict_wire.body["tools"][0]["function"]["strict"],
+            json!(true)
+        );
+
+        let request = MessageRequest {
+            tools: Some(active),
+            ..strict_request
         };
         let mut normalized = relaxed_schema.clone();
         crate::tools::schema_sanitize::sanitize(&mut normalized);
@@ -8913,12 +8957,8 @@ mod tests {
                 "{label}: the bounds survive"
             );
             let plain = wire_function(&wire.body, "plain_strict_eligible");
-            assert_eq!(plain["strict"], json!(true), "{label}");
-            assert_eq!(
-                plain["parameters"]["additionalProperties"],
-                json!(false),
-                "{label}"
-            );
+            assert!(plain.get("strict").is_none(), "{label}: {plain}");
+            assert_eq!(plain["parameters"], plain_schema, "{label}");
         }
         let moonshot = build_chat_wire_body(
             &request,
@@ -8931,7 +8971,7 @@ mod tests {
         assert_eq!(relaxed["strict"], json!(false));
         assert_eq!(relaxed["parameters"], relaxed_schema);
         let plain = wire_function(&moonshot.body, "plain_strict_eligible");
-        assert_eq!(plain["strict"], json!(true));
+        assert_eq!(plain.get("strict"), None);
     }
 
     #[test]
@@ -16040,6 +16080,37 @@ mod tests {
                 .is_none(),
             "a matching protocol must not rebuild the client"
         );
+    }
+
+    #[test]
+    fn deepseek_strict_tools_route_ok_tracks_bound_transport_facts() {
+        let (_config, route) =
+            deepseek_route_for_test("https://api.deepseek.com/beta", "deepseek-v4-pro");
+        let client = DeepSeekClient::new(&route.config).expect("pro client resolves");
+        assert!(client.deepseek_strict_tools_route_ok(true));
+        assert!(!client.deepseek_strict_tools_route_ok(false));
+
+        let mut cn_client = client.clone();
+        cn_client.api_provider = ApiProvider::DeepseekCN;
+        assert!(cn_client.deepseek_strict_tools_route_ok(true));
+        assert!(!cn_client.deepseek_strict_tools_route_ok(false));
+
+        let mut suffix_client = client.clone();
+        suffix_client.path_suffix = Some("/custom/chat".to_string());
+        assert!(!suffix_client.deepseek_strict_tools_route_ok(true));
+
+        let rebound = client
+            .rebound_for_model_protocol(Some(&route.config), "deepseek-v4-flash")
+            .expect("flash rebind resolves")
+            .expect("flash changes protocol");
+        assert_eq!(rebound.wire_format(), WireFormat::Responses);
+        assert!(!rebound.deepseek_strict_tools_route_ok(true));
+
+        let (_non_beta_cfg, non_beta_route) =
+            deepseek_route_for_test("https://api.deepseek.com", "deepseek-v4-pro");
+        let non_beta_client =
+            DeepSeekClient::new(&non_beta_route.config).expect("non-beta client resolves");
+        assert!(!non_beta_client.deepseek_strict_tools_route_ok(true));
     }
 
     #[test]

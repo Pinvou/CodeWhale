@@ -13935,107 +13935,66 @@ fn kimi_k31_model_spelling_normalizes_case_and_padding() {
 }
 
 #[test]
-fn strict_pipeline_scope_is_official_deepseek_family_routes() {
-    // The DeepSeek strict pipeline reshapes schemas per DeepSeek's strict
-    // documents, so only provider-typed DeepSeek family routes on the
-    // official hosts may act on it — a misconfigured provider or a lookalike
-    // host must not receive the reshaping.
-    for provider in [
-        ApiProvider::Deepseek,
-        ApiProvider::DeepseekCN,
-        ApiProvider::DeepseekAnthropic,
+fn official_host_gate_pins_url_and_host_boundaries() {
+    for base_url in [
+        "https://api.deepseek.com",
+        "https://api.deepseek.com/",
+        "https://api.deepseek.com/v1",
+        "https://api.deepseek.com/beta",
+        "https://api.deepseek.com/anthropic",
+        "HTTPS://API.DEEPSEEK.COM/V1",
     ] {
-        for base_url in [
-            "https://api.deepseek.com",
-            "https://api.deepseek.com/",
-            "https://api.deepseek.com/v1",
-            "https://api.deepseek.com/beta",
-            "https://api.deepseek.com/anthropic",
-            // Case-insensitive host matching is the documented gate behavior;
-            // pin the unpadded uppercase form so the lowercase branch keeps a
-            // positive case of its own (the padded negatives below exercise
-            // it only via the whitespace rejection that precedes them).
-            "HTTPS://API.DEEPSEEK.COM/V1",
-        ] {
-            assert!(
-                super::route_is_official_deepseek_family(provider, base_url),
-                "{provider:?} on {base_url} is an official family route"
-            );
-        }
+        assert!(
+            url_is_official_deepseek_host(base_url),
+            "{base_url} is an official DeepSeek host URL"
+        );
     }
 
-    for (provider, base_url, why) in [
+    for (base_url, why) in [
         (
-            ApiProvider::Openai,
-            "https://api.deepseek.com/beta",
-            "a DeepSeek URL under a non-DeepSeek provider stays out of scope",
-        ),
-        (
-            ApiProvider::Deepseek,
             "https://llm.example.com/v1",
-            "a custom endpoint is not an official family route",
+            "a custom endpoint is not an official DeepSeek host",
         ),
         (
-            ApiProvider::Deepseek,
             "https://api.deepseek.com.evil.example/beta",
             "a lookalike host must not pass the host-boundary check",
         ),
         (
-            ApiProvider::Deepseek,
             "http://api.deepseek.com/beta",
             "plaintext http is not the official endpoint",
         ),
         (
-            ApiProvider::Moonshot,
-            "https://api.moonshot.ai/v1",
-            "unrelated providers stay out of scope",
-        ),
-        (
-            ApiProvider::Deepseek,
             "  HTTPS://API.DEEPSEEK.COM/BETA  ",
-            "a whitespace-padded URL matches no surface that string-compares the base URL \
-             (this gate, the doctor classifier, the wire strip set), so admitting it here \
-             alone would leak the strict flag past the non-beta strip; it stays out of scope",
+            "a whitespace-padded URL is matched without trimming",
         ),
         (
-            ApiProvider::Deepseek,
             "https://api.deepseek.com/beta\t",
-            "whitespace padding after a path fails the same no-trim boundary check — \
-             the strip set string-compares this exact text and would not strip, \
-             so admitting it here alone would leak the strict flag",
+            "trailing tab whitespace fails the no-trim boundary check",
         ),
         (
-            ApiProvider::Deepseek,
             "https://api.deepseek.com/v1 ",
-            "trailing whitespace after a path degrades the route out of scope",
+            "trailing space fails the no-trim boundary check",
         ),
         (
-            ApiProvider::Deepseek,
             "https:// api.deepseek.com/beta",
-            "interior whitespace is rejected without any trimming",
+            "interior whitespace is rejected",
         ),
         (
-            ApiProvider::Deepseek,
             "https://api.deepseek.com:8443/beta",
-            "an explicit port is outside the scheme-and-host prefix the wire strip and \
-             the doctor classifier string-match, so the gate must not admit it",
+            "an explicit port is outside the scheme-and-host prefix",
         ),
         (
-            ApiProvider::Deepseek,
             "https://api.deepseek.com:443/v1",
-            "even the WHATWG-default port folds away on the wire while the gate \
-             string-matches the configured text, so it conservatively withholds \
-             instead of guessing at the fold",
+            "an explicit default port is withheld conservatively",
         ),
         (
-            ApiProvider::Deepseek,
             "https://user@api.deepseek.com/beta",
-            "userinfo before the host defeats the prefix match and must stay out of scope",
+            "userinfo before the host defeats the prefix match",
         ),
     ] {
         assert!(
-            !super::route_is_official_deepseek_family(provider, base_url),
-            "{why}: {provider:?} on {base_url}"
+            !url_is_official_deepseek_host(base_url),
+            "{why}: {base_url}"
         );
     }
 }
@@ -14062,7 +14021,9 @@ fn official_host_gate_rejects_query_and_fragment_urls() {
     assert!(!strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
-        "https://api.deepseek.com/beta?x=1"
+        "https://api.deepseek.com/beta?x=1",
+        codewhale_config::provider::WireFormat::ChatCompletions,
+        None
     ));
     // The canonical URLs stay admitted.
     assert!(url_is_official_deepseek_host(
@@ -14181,29 +14142,113 @@ fn deepseek_canonical_url_sets_stay_inside_the_official_host_gate() {
 
 #[test]
 fn strict_tool_mode_for_route_combines_the_flag_with_the_official_route_gate() {
-    // One composition answers for the engine turn surface, the child
-    // sub-agent surface, and the doctor — the user flag alone must never
-    // enable the pipeline, and an official URL alone must not either.
-    assert!(super::strict_tool_mode_for_route(
-        true,
-        ApiProvider::Deepseek,
-        "https://api.deepseek.com/beta"
-    ));
+    use codewhale_config::provider::WireFormat;
+
+    for provider in [ApiProvider::Deepseek, ApiProvider::DeepseekCN] {
+        for base_url in [
+            "https://api.deepseek.com/beta",
+            "https://api.deepseek.com/beta/",
+            "HTTPS://API.DEEPSEEK.COM/BETA",
+        ] {
+            assert!(
+                super::strict_tool_mode_for_route(
+                    true,
+                    provider,
+                    base_url,
+                    WireFormat::ChatCompletions,
+                    None,
+                ),
+                "{provider:?} on canonical beta {base_url} with ChatCompletions and no path_suffix must pass"
+            );
+        }
+    }
+
     assert!(!super::strict_tool_mode_for_route(
         false,
         ApiProvider::Deepseek,
-        "https://api.deepseek.com/beta"
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None,
     ));
-    assert!(!super::strict_tool_mode_for_route(
-        true,
+    for provider in [
         ApiProvider::Openai,
-        "https://api.deepseek.com/beta"
-    ));
+        ApiProvider::Custom,
+        ApiProvider::Moonshot,
+    ] {
+        assert!(!super::strict_tool_mode_for_route(
+            true,
+            provider,
+            "https://api.deepseek.com/beta",
+            WireFormat::ChatCompletions,
+            None,
+        ));
+    }
     assert!(!super::strict_tool_mode_for_route(
         true,
         ApiProvider::Deepseek,
-        "https://llm.example.com/v1"
+        "https://llm.example.com/v1",
+        WireFormat::ChatCompletions,
+        None,
     ));
+    // Non-beta official URLs strip `strict` on the wire, so reshaping must
+    // not run there either; Anthropic-family DeepSeek providers are excluded.
+    for non_beta in super::DEEPSEEK_CANONICAL_NON_BETA_URLS {
+        for provider in [ApiProvider::Deepseek, ApiProvider::DeepseekCN] {
+            assert!(!super::strict_tool_mode_for_route(
+                true,
+                provider,
+                non_beta,
+                WireFormat::ChatCompletions,
+                None,
+            ));
+        }
+    }
+    assert!(!super::strict_tool_mode_for_route(
+        true,
+        ApiProvider::DeepseekAnthropic,
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None,
+    ));
+
+    for non_canonical in [
+        "https://api.deepseek.com:443/beta",
+        "https://api.deepseek.com/beta?x=1",
+        "https://api.deepseek.com/beta#frag",
+        "https://api.deepseek.com/beta ",
+    ] {
+        assert!(
+            !super::strict_tool_mode_for_route(
+                true,
+                ApiProvider::Deepseek,
+                non_canonical,
+                WireFormat::ChatCompletions,
+                None,
+            ),
+            "non-canonical beta spelling must fail closed: {non_canonical}"
+        );
+    }
+}
+
+#[test]
+fn strict_tool_mode_for_route_rejects_any_path_suffix() {
+    for suffix in [
+        "/v1/chat/completions",
+        "/custom/chat",
+        "",
+        "/beta/chat/completions",
+    ] {
+        assert!(
+            !super::strict_tool_mode_for_route(
+                true,
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                codewhale_config::provider::WireFormat::ChatCompletions,
+                Some(suffix),
+            ),
+            "any path_suffix diverts off canonical beta routing: {suffix:?}"
+        );
+    }
 }
 
 #[test]
@@ -14367,4 +14412,25 @@ fn opencode_zen_wire_key_stays_out_of_the_model_aware_answer() {
         codewhale_config::provider::WireFormat::Responses,
         "the key must not flip a ModelAware kind's family answer"
     );
+}
+
+#[test]
+fn strict_tool_mode_for_route_excludes_non_chat_wires() {
+    use codewhale_config::provider::WireFormat;
+    for wire in [WireFormat::Responses, WireFormat::AnthropicMessages] {
+        assert!(!super::strict_tool_mode_for_route(
+            true,
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            wire,
+            None,
+        ));
+    }
+    assert!(super::strict_tool_mode_for_route(
+        true,
+        ApiProvider::Deepseek,
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None,
+    ));
 }
