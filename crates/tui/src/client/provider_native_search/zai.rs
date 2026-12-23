@@ -12,7 +12,10 @@ pub(super) fn build_body(request: &ProviderNativeSearchRequest, base_url: &str) 
     let search_engine = match normalized.as_str() {
         "https://api.z.ai/api/paas/v4" => "search-prime",
         "https://open.bigmodel.cn/api/paas/v4" => "search_std",
-        _ => bail!("unsupported Z.AI web-search endpoint: {base_url}"),
+        _ => {
+            let display_base_url = crate::client::redact_url_for_display(base_url);
+            bail!("unsupported Z.AI web-search endpoint: {display_base_url}")
+        }
     };
     Ok(json!({
         "search_engine": search_engine,
@@ -81,6 +84,19 @@ mod tests {
     #[test]
     fn request_rejects_unproven_product_surface() {
         assert!(build_body(&request(), "https://api.z.ai/api/coding/paas/v4").is_err());
+    }
+
+    #[test]
+    fn error_redacts_unsupported_endpoint_credentials() {
+        let err = build_body(
+            &request(),
+            "https://user:hunter2@api.z.ai/api/coding/paas/v4?api_key=sk-secret",
+        )
+        .expect_err("unproven product surface");
+        let message = err.to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("sk-secret"), "{message}");
+        assert!(message.contains("***"), "{message}");
     }
 
     #[test]

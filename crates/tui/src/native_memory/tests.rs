@@ -369,6 +369,18 @@ fn sensitive_notes_are_refused_at_the_write_path() {
         "the deploy-key entry holds hunter2horse",
         "the old password was hunter2",
         "password -> hunter2",
+        "key=sk-live-abc123",
+        "openai_key=sk-proj-abc123",
+        "key:ghp_0123456789abcdef",
+        "{\"key\":\"sk-live-abc123\"}",
+        "令牌ghp_0123456789abcdef",
+        "contact alice@example.org.",
+        "email: alice@example.org.",
+        "`alice@example.org`.",
+        "my email is alice@example.中国",
+        "call her at +86 (138) 1234 5678",
+        "call her at (138) 1234-5678",
+        "call her at 138/1234/5678",
     ] {
         let result = store.remember(MemoryScope::Global, None, note);
         let error = result.expect_err(&format!("must refuse: {note}"));
@@ -412,11 +424,31 @@ fn ordinary_notes_still_pass_the_sensitivity_gate() {
         // Bare "key" is not a needle (keybindings, key-value stores): only
         // the compound kinds are refused on sight.
         "the key insight is that builds are cached",
+        "Use react@18.2.0 and vite@5.0.0 with python@3.12",
+        "Use react@18.2.0-beta for prerelease checks",
+        "sum (1+2+...+10)",
+        "add 10 + 20 + 30 + 40 + 50 + 60",
+        "`Bearer` tokens are rotated weekly in the runbook",
     ] {
         store
             .remember(MemoryScope::Global, None, note)
             .unwrap_or_else(|error| panic!("must accept {note}: {error}"));
     }
+}
+
+/// Digit-run boundary policy: grouping separators bridge phone-style
+/// number groups, `+` does not bridge arithmetic, and the remaining
+/// parenthesis/slash over-refusals are pinned as deliberate inner-gate cost.
+#[test]
+fn digit_run_separator_boundaries_are_intentional() {
+    assert!(has_digit_run("call her at +86 (138) 1234 5678", 11));
+    assert!(has_digit_run("call her at (138) 1234-5678", 11));
+    assert!(has_digit_run("call her at 138/1234/5678", 11));
+    assert!(!has_digit_run("sum (1+2+...+10)", 11));
+    assert!(!has_digit_run("add 10 + 20 + 30 + 40 + 50 + 60", 11));
+    assert!(has_digit_run("Release v1.2.3 (20240115)", 11));
+    assert!(has_digit_run("Deploy 2024/01/15 1430 UTC", 11));
+    assert!(has_digit_run("subnet 192.168.100.0/24", 11));
 }
 
 /// The import path is part of the store surface: a legacy file written
