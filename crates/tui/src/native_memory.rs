@@ -994,12 +994,15 @@ fn split_note_segments(content: &str) -> Vec<&str> {
 /// Refused families:
 /// - a run of 11 or more ASCII digits, bridging the separators grouped
 ///   numbers are conventionally written with (spaces, hyphen/dash variants,
-///   and dots) — CN mobile numbers are 11 digits and resident ID cards 18.
-///   The boundary is the bridged digit count, not a semantic date/version
-///   notion: date-like shapes stay under it (`2024-02-01` bridges to 8)
-///   while long version strings do not (`130.0.6723.116` bridges to 11 and
-///   is refused) (adapted from the embedder's total-digit count, which
-///   false-positives on date/version-heavy full-sentence notes)
+///   dots, parentheses, and slashes) — CN mobile numbers are 11 digits and
+///   resident ID cards 18. `+` is deliberately not a bridge: it leads an
+///   international prefix before the first digit and otherwise only joins
+///   arithmetic terms, so `1+2+...+10` stays accepted. The boundary is the
+///   bridged digit count, not a semantic date/version notion: date-like
+///   shapes stay under it (`2024-02-01` bridges to 8) while long version
+///   strings do not (`130.0.6723.116` bridges to 11 and is refused)
+///   (adapted from the embedder's total-digit count, which false-positives
+///   on date/version-heavy full-sentence notes)
 /// - credential needles, including the Chinese markers 身份证 / 手机号 /
 ///   密码 / 口令 / 密钥 / 私钥 — kept deliberately: they are the real-world
 ///   secret markers in the locales the source heuristics run in production;
@@ -1042,6 +1045,10 @@ fn split_note_segments(content: &str) -> Vec<&str> {
 /// digits (`192.168.100.100`), and a credential word anywhere near an
 /// unrelated colon (`rotate the github token every 90 days: set a
 /// reminder`); long order or epoch-millisecond numbers trip the digit rule.
+/// Parentheses and slashes still bridge adjacent number groups, so
+/// `Release v1.2.3 (20240115)`, `Deploy 2024/01/15 1430 UTC`, and
+/// `subnet 192.168.100.0/24` are over-refused; narrowing those would lose
+/// the grouped-phone shapes `(138) 1234-5678` and `138/1234/5678`.
 ///
 /// The gate runs where content enters the store: append, the revise
 /// replacement, and `import_legacy` (screened as a whole, refusing
@@ -1132,10 +1139,15 @@ fn collapse_whitespace(value: &str) -> String {
 
 /// Digits forming a run of `min_run`, bridging the separators grouped
 /// numbers are conventionally written with (spaces, hyphen/dash variants,
-/// dots). Any other character breaks the run, so punctuation between
-/// unrelated numbers does not accumulate: `2024-02-01` bridges to 8
-/// digits, and a comma-separated list stays flat.
-const DIGIT_RUN_SEPARATORS: [char; 6] = [' ', '-', '－', '–', '—', '.'];
+/// dots, parentheses, slashes). `+` is not included: it either precedes the
+/// first digit of an international prefix or separates arithmetic terms,
+/// which must not accumulate. Any other character breaks the run, so
+/// punctuation between unrelated numbers does not accumulate: `2024-02-01`
+/// bridges to 8 digits, and a comma-separated list stays flat. Parentheses
+/// and slashes still bridge adjacent groups; the accepted cost is
+/// over-refusing `Release v1.2.3 (20240115)`, `Deploy 2024/01/15 1430 UTC`,
+/// and CIDR `192.168.100.0/24`.
+const DIGIT_RUN_SEPARATORS: [char; 9] = [' ', '-', '－', '–', '—', '.', '(', ')', '/'];
 
 fn has_digit_run(value: &str, min_run: usize) -> bool {
     let mut run = 0;
@@ -1184,7 +1196,16 @@ fn looks_like_email(value: &str) -> bool {
             let Some((left, right)) = token.split_once('@') else {
                 return false;
             };
-            !left.is_empty() && right.contains('.') && right.len() >= 3
+            let domain = right.trim_end_matches('.');
+            let last_label = domain.rsplit('.').next().unwrap_or("");
+            // A final label containing a letter is TLD-shaped; bare numeric
+            // labels (`react@18.2.0`) and version suffixes that start with a
+            // digit (`react@18.2.0-beta`) are package versions, not emails.
+            !left.is_empty()
+                && domain.contains('.')
+                && domain.len() >= 3
+                && !last_label.starts_with(|ch: char| ch.is_ascii_digit())
+                && last_label.chars().any(char::is_alphabetic)
         })
 }
 
