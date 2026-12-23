@@ -16797,7 +16797,7 @@ pub(crate) mod attached_observer_tests {
     }
 
     fn concentrate_client_from_uri(uri: &str, model: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = Config {
             provider: Some("concentrate".to_string()),
             providers: Some(ProvidersConfig {
@@ -16870,7 +16870,7 @@ pub(crate) mod attached_observer_tests {
     }
 
     fn deepseek_anthropic_client_from_uri(uri: &str) -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let providers = ProvidersConfig {
             deepseek_anthropic: ProviderConfig {
                 api_key: Some("ds-test".to_string()),
