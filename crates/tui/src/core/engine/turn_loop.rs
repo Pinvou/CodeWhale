@@ -8788,11 +8788,12 @@ fn reject_non_object_moonshot_tool_inputs(provider: ApiProvider, tool_uses: &mut
     }
     for tool in tool_uses {
         if tool.input_parse_error.is_none() && !tool.input.is_object() {
+            let serialized = tool.input.to_string();
             tool.input_parse_error = Some(format!(
                 "malformed tool arguments from model: expected a JSON object, got {}",
-                bounded_raw_arguments_excerpt(&tool.input.to_string())
+                bounded_raw_arguments_excerpt(&serialized)
             ));
-            tool.input = malformed_tool_arguments_input(&tool.input.to_string());
+            tool.input = malformed_tool_arguments_input(&serialized);
         }
     }
 }
