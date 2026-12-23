@@ -4,6 +4,7 @@
 //! module so security and parsing behavior cannot drift between tools.
 
 pub(crate) mod backend;
+pub(crate) mod body;
 pub(crate) mod cache;
 pub(crate) mod citations;
 pub(crate) mod contract;

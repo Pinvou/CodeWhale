@@ -473,7 +473,11 @@ impl Engine {
         // reporting a preparation failure the live turn never hits.
         let tool_choice = super::turn_loop::turn_tool_choice(
             surface.active.is_some(),
-            surface.strict_tool_mode,
+            super::tool_catalog::strict_forced_tool_choice_enabled(
+                surface.strict_tool_mode,
+                surface.tool_schema_policy,
+                surface.active.as_deref(),
+            ),
             provider,
             &base_url,
             &model,

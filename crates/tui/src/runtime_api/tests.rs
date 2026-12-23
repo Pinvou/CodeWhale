@@ -9687,25 +9687,58 @@ async fn tool_schema_policy_config_validates_persists_and_reloads() -> Result<()
             .same_channel(&runtime_threads.get_engine(&thread_id).await?.tx_op)
     );
 
+    // The fixture route is a custom `openai-compatible` provider on a local mock
+    // URL, which `strict_tool_mode_for_route` gates OUT of DeepSeek beta strict
+    // mode on both sides of the reload. Strict mode never activates on this
+    // route, so `tool_choice` stays `"auto"` and no wire tool carries `strict`.
+    // The reload contract under test is that the persisted `relaxed` policy is
+    // read back into memory (`get_config` above) while the cached engine and
+    // its channel survive reload unchanged and both turns complete.
     let requests = provider.received_requests().await.unwrap_or_default();
     assert_eq!(requests.len(), 2);
-    let strict_values = requests
-        .iter()
-        .map(|request| {
-            let body: serde_json::Value = serde_json::from_slice(&request.body)?;
-            assert_eq!(body["tool_choice"], json!("required"));
-            let tools = body["tools"].as_array().context("missing tools")?;
-            let probe = tools
-                .iter()
-                .find(|tool| tool["function"]["name"] == "read")
-                .context("missing read tool")?;
-            Ok::<Option<bool>, anyhow::Error>(probe["function"]["strict"].as_bool())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    assert_eq!(strict_values, vec![Some(true), None]);
+    for request in &requests {
+        let body: serde_json::Value = serde_json::from_slice(&request.body)?;
+        assert_eq!(body["tool_choice"], json!("auto"), "body: {body}");
+        let tools = body["tools"].as_array().context("missing tools")?;
+        let probe = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "read")
+            .context("missing read tool")?;
+        assert!(
+            probe["function"].get("strict").is_none(),
+            "custom route must not ship wire strict flags: {probe}"
+        );
+    }
 
     handle.abort();
     Ok(())
+}
+
+#[test]
+fn strict_tool_mode_for_route_custom_fixture_gate_stays_closed() {
+    use codewhale_config::provider::WireFormat;
+
+    assert!(crate::config::strict_tool_mode_for_route(
+        true,
+        ApiProvider::Deepseek,
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        None,
+    ));
+    assert!(!crate::config::strict_tool_mode_for_route(
+        true,
+        ApiProvider::Custom,
+        "http://127.0.0.1:12345/v1",
+        WireFormat::ChatCompletions,
+        None,
+    ));
+    assert!(!crate::config::strict_tool_mode_for_route(
+        true,
+        ApiProvider::Deepseek,
+        "https://api.deepseek.com/beta",
+        WireFormat::ChatCompletions,
+        Some("beta/chat/completions"),
+    ));
 }
 
 // ---------------------------------------------------------------------------

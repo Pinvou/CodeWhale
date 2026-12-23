@@ -10238,6 +10238,80 @@ fn contract_bash_legacy_input(input: &serde_json::Value) -> Result<serde_json::V
     Ok(translated)
 }
 
+/// Translate a legacy hidden `Bash` call into the lowercase foreground `bash`
+/// contract when that canonical tool is host-enrolled or a case variant
+/// rewrites to it. Only a stateless `action="run"` payload whose fields all
+/// exist on the canonical schema translates; stateful actions and wider
+/// shell features fail closed with an explicit compatibility error.
+pub(crate) fn translate_legacy_bash_input(
+    input: &serde_json::Value,
+    legacy_name: &str,
+) -> Result<serde_json::Value, ToolError> {
+    let object = input.as_object().ok_or_else(|| {
+        ToolError::invalid_input(format!(
+            "Legacy compatibility call `{legacy_name}` cannot be translated to canonical `bash`: input must be an object. Nothing was run."
+        ))
+    })?;
+    let action = match object.get("action") {
+        None | Some(serde_json::Value::Null) => "run",
+        Some(serde_json::Value::String(action)) => action.as_str(),
+        Some(other) => {
+            return Err(ToolError::invalid_input(format!(
+                "Legacy compatibility call `{legacy_name}` cannot be translated to canonical `bash`: `action` must be a string, got {other}. Nothing was run."
+            )));
+        }
+    };
+    if action != "run" {
+        return Err(ToolError::invalid_input(format!(
+            "Legacy compatibility call `{legacy_name}` action=\"{action}\" cannot be translated to canonical `bash`: lowercase `bash` is a foreground-only primitive. Use the discovered shell-session tools for `wait`/`interact`/`cancel`. Nothing was run."
+        )));
+    }
+    let unsupported: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| {
+            !matches!(
+                *key,
+                "action" | "command" | "timeout_ms" | "sandbox_permissions" | "justification"
+            )
+        })
+        .collect();
+    if !unsupported.is_empty() {
+        return Err(ToolError::invalid_input(format!(
+            "Legacy compatibility call `{legacy_name}` cannot be translated to canonical `bash`: unsupported parameter(s): {}. Canonical `bash` accepts `command`, `timeout` (seconds), `sandbox_permissions`, and `justification`. Nothing was run.",
+            unsupported.join(", ")
+        )));
+    }
+    let command = required_str(input, "command").map_err(|error| {
+        ToolError::invalid_input(format!(
+            "Legacy compatibility call `{legacy_name}` cannot be translated to canonical `bash`: {error}. Nothing was run."
+        ))
+    })?;
+    let mut translated = json!({"command": command});
+    if let Some(timeout_ms) = object.get("timeout_ms").filter(|value| !value.is_null()) {
+        let millis = timeout_ms.as_u64().ok_or_else(|| {
+            ToolError::invalid_input(format!(
+                "Legacy compatibility call `{legacy_name}` cannot be translated to canonical `bash`: `timeout_ms` must be a positive integer. Nothing was run."
+            ))
+        })?;
+        if millis == 0 {
+            return Err(ToolError::invalid_input(format!(
+                "Legacy compatibility call `{legacy_name}` cannot be translated to canonical `bash`: `timeout_ms` must be positive. Nothing was run."
+            )));
+        }
+        // Legacy foreground Bash capped `timeout_ms` at 600000; preserve that
+        // bound while converting to the canonical schema's seconds field.
+        let bounded_ms = millis.min(600_000);
+        translated["timeout"] = json!(bounded_ms as f64 / 1000.0);
+    }
+    for field in ["sandbox_permissions", "justification"] {
+        if let Some(value) = object.get(field).filter(|value| !value.is_null()) {
+            translated[field] = value.clone();
+        }
+    }
+    Ok(translated)
+}
+
 /// Compatibility shell tool retained for saved v0.9.x transcripts and the
 /// background/session control surface. It is hidden from new model catalogs.
 pub struct BashTool {

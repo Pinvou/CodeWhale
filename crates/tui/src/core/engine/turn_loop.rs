@@ -21,7 +21,7 @@ use crate::runtime_handoff::{
     shell_completion_runtime_message, subagent_completion_runtime_message,
     subagent_failure_runtime_message, waiting_for_subagents_runtime_message,
 };
-use crate::tools::canonical_action::canonical_action_alias;
+use crate::tools::canonical_action::{canonical_action_alias, canonical_compat_tool_target};
 use crate::tools::spec::ToolTerminalStatus;
 use crate::tools::tool_call_budget::ToolCallBudget;
 use codewhale_core::request::{PrimaryTurnRequest, prepare_primary_turn_request};
@@ -2492,7 +2492,11 @@ impl Engine {
                 tools: active_tools.clone(),
                 tool_choice: turn_tool_choice(
                     active_tools.is_some(),
-                    strict_tool_mode,
+                    super::tool_catalog::strict_forced_tool_choice_enabled(
+                        strict_tool_mode,
+                        tool_policy.tool_schema_policy,
+                        active_tools.as_deref(),
+                    ),
                     self.api_provider,
                     &route_base_url,
                     &route_wire_model,
@@ -4158,13 +4162,21 @@ impl Engine {
             ));
 
             let requested_tool_name = tool_name.clone();
-            let tool_def = resolve_tool_definition(
+            let mut resolution_error = None;
+            let tool_def = match resolve_tool_definition(
                 &mut tool_name,
+                &mut tool_input,
                 tool_catalog,
                 tool_registry,
                 matches!(self.api_provider, ApiProvider::Moonshot),
                 Some(&turn.moonshot_mint_owners),
-            );
+            ) {
+                Ok(tool_def) => tool_def,
+                Err(error) => {
+                    resolution_error = Some(error);
+                    None
+                }
+            };
             if requested_tool_name != tool_name {
                 tool.name = tool_name.clone();
             }
@@ -4205,7 +4217,7 @@ impl Engine {
             let mut read_only = false;
             let mut detached_start = false;
             let mut resources = vec![ResourceClaim::GlobalExclusive];
-            let mut blocked_error: Option<ToolError> = None;
+            let mut blocked_error: Option<ToolError> = resolution_error;
             let mut guard_result: Option<ToolResult> = None;
             // #3026: set by a hook `ask` decision; applied AFTER the
             // registry-based approval computation below so it cannot be
@@ -4299,7 +4311,7 @@ impl Engine {
             }
 
             if blocked_error.is_none()
-                && tool_policy.native_tool_unavailable(&tool_name, tool_catalog)
+                && tool_policy.native_tool_unavailable(&tool_name, &tool_input, tool_catalog)
             {
                 blocked_error = Some(ToolError::not_available(format!(
                     "Tool '{tool_name}' is currently unavailable"
@@ -8122,11 +8134,12 @@ fn command_denies_tool(disallowed_tools: Option<&[String]>, tool_name: &str) -> 
 
 fn resolve_tool_definition<'a>(
     tool_name: &mut String,
+    tool_input: &mut Value,
     tool_catalog: &'a [Tool],
     tool_registry: Option<&crate::tools::ToolRegistry>,
     moonshot_wire: bool,
     moonshot_mint_owners: Option<&std::collections::HashMap<String, String>>,
-) -> Option<&'a Tool> {
+) -> Result<Option<&'a Tool>, ToolError> {
     let mut tool_def = None;
 
     // Moonshot mint ownership (reviews 5914916765 + 5915692444): a
@@ -8183,15 +8196,22 @@ fn resolve_tool_definition<'a>(
         && tool_name.starts_with('_')
         && tool_name.as_bytes()[1].is_ascii_digit()
     {
-        return None;
+        return Ok(None);
     }
 
     // Resolve hallucinated tool names before policy gates run. Hidden legacy
-    // handlers keep their executable name, while policy uses the canonical
-    // model-facing family definition. There is deliberately no engine-wide
-    // `_<digit>` stripping fallback: only this request's owner map may restore
-    // a minted identity; an unowned spelling must fail rather than being
-    // rebound to a same-named current registry entry.
+    // handlers keep their executable name only while the canonical
+    // implementation is not host-enrolled; a host runtime-enrolled canonical
+    // tool owns the legacy spelling/action, and the legacy input is either
+    // translated to that canonical schema or refused with an explicit
+    // compatibility error. `File` is routed per explicit action rather than
+    // collapsed onto `read`. There is deliberately no engine-wide `_<digit>`
+    // stripping fallback: only this request's owner map may restore a minted
+    // identity; an unowned spelling must fail rather than being rebound to a
+    // same-named current registry entry. A host replacement that does not opt
+    // into `runtime_availability` has no ownership signal in the registry and
+    // stays on the built-in path; that limitation is documented in
+    // docs/TOOL_SURFACE.md.
     if tool_def.is_none()
         && let Some(registry) = tool_registry
         && let Some(canonical) = registry.resolve(tool_name.as_str())
@@ -8200,24 +8220,110 @@ fn resolve_tool_definition<'a>(
         crate::logging::info(format!(
             "Resolved hallucinated tool name '{tool_name}' -> '{canonical}'"
         ));
-        let catalog_name = match canonical {
-            "File" | "read_file" => "read",
-            "write_file" => "write",
-            "edit_file" => "edit",
-            "Bash" => "bash",
-            "list_dir" | "grep_files" | "file_search" | "apply_patch" => canonical,
-            "git_status" | "git_diff" | "git_log" | "git_show" | "git_blame" => "Git",
-            "run_tests" | "run_verifiers" => "Run",
-            "web_search" | "fetch_url" | "wait_for_dev_server" => "Web",
-            _ => canonical,
+        let input_ref = Some(&*tool_input);
+        let is_file_family = tool_name.eq_ignore_ascii_case("file");
+        let explicit_file_action = tool_input.get("action").and_then(Value::as_str);
+        let compat_target = canonical_compat_tool_target(tool_name.as_str(), input_ref)
+            .or_else(|| canonical_compat_tool_target(canonical, input_ref));
+
+        // Policy/catalog keeps the model-facing definition: an actionless
+        // `File` borrows its conservative `read` family definition without
+        // being routed to the host `read` handler (execution still refuses
+        // the missing action on the legacy handler).
+        let definition_target: std::borrow::Cow<'_, str> = if is_file_family {
+            std::borrow::Cow::Borrowed(compat_target.unwrap_or("read"))
+        } else if let Some(target) = compat_target {
+            std::borrow::Cow::Borrowed(target)
+        } else {
+            std::borrow::Cow::Borrowed(canonical)
         };
-        tool_def = tool_catalog.iter().find(|d| d.name == catalog_name);
-        if tool_def.is_some() && !exact_hidden_handler {
-            *tool_name = catalog_name.to_string();
+        tool_def = tool_catalog
+            .iter()
+            .find(|d| d.name == definition_target.as_ref());
+
+        let route_target: std::borrow::Cow<'_, str> = if is_file_family {
+            match compat_target {
+                Some(target) => std::borrow::Cow::Borrowed(target),
+                None => std::borrow::Cow::Borrowed("File"),
+            }
+        } else if let Some(target) = compat_target {
+            std::borrow::Cow::Borrowed(target)
+        } else {
+            std::borrow::Cow::Borrowed(canonical)
+        };
+        let host_enrolled = route_target.as_ref() != "File"
+            && registry.checks_runtime_availability(route_target.as_ref());
+        let should_rewrite = !exact_hidden_handler || host_enrolled;
+        if tool_def.is_some() && should_rewrite && route_target.as_ref() != tool_name.as_str() {
+            if let Some(translated) = translate_legacy_compat_input(
+                tool_name.as_str(),
+                canonical,
+                explicit_file_action,
+                route_target.as_ref(),
+                tool_input,
+            )? {
+                *tool_input = translated;
+            }
+            *tool_name = route_target.into_owned();
         }
     }
 
-    tool_def
+    Ok(tool_def)
+}
+
+/// Translate a hidden compatibility call into the canonical tool schema it
+/// was routed to. Returns `Ok(None)` when the source/action needs no schema
+/// translation (canonical names, `todo_write` aliases, or actionless `File`).
+fn translate_legacy_compat_input(
+    source: &str,
+    canonical: &str,
+    explicit_file_action: Option<&str>,
+    target: &str,
+    input: &Value,
+) -> Result<Option<Value>, ToolError> {
+    if source.eq_ignore_ascii_case("file") || canonical.eq_ignore_ascii_case("file") {
+        let Some(action) = explicit_file_action else {
+            return Ok(None);
+        };
+        if !matches!(
+            target,
+            "read" | "write" | "edit" | "list_dir" | "file_search" | "grep_files" | "apply_patch"
+        ) {
+            return Ok(None);
+        }
+        let legacy_name = if source.eq_ignore_ascii_case("file") {
+            source
+        } else {
+            canonical
+        };
+        return crate::tools::file::translate_legacy_file_input(
+            legacy_name,
+            Some(action),
+            target,
+            input,
+        )
+        .map(Some);
+    }
+    if source.eq_ignore_ascii_case("read_file") || canonical.eq_ignore_ascii_case("read_file") {
+        return crate::tools::file::translate_legacy_file_input(source, None, "read", input)
+            .map(Some);
+    }
+    if source.eq_ignore_ascii_case("write_file") || canonical.eq_ignore_ascii_case("write_file") {
+        return crate::tools::file::translate_legacy_file_input(source, None, "write", input)
+            .map(Some);
+    }
+    if source.eq_ignore_ascii_case("edit_file") || canonical.eq_ignore_ascii_case("edit_file") {
+        return crate::tools::file::translate_legacy_file_input(source, None, "edit", input)
+            .map(Some);
+    }
+    if (source.eq_ignore_ascii_case("bash") && source != "bash")
+        || (!source.eq_ignore_ascii_case("bash")
+            && canonical.eq_ignore_ascii_case("bash")
+            && canonical != "bash")
+    {
+        return crate::tools::shell::translate_legacy_bash_input(input, source).map(Some);
+    }
+    Ok(None)
 }
 
 /// Decide whether a no-sendable-content provider step must fail the turn.
@@ -8465,15 +8571,15 @@ pub(super) fn resolve_auto_effort(
     }
 }
 
-/// The `tool_choice` this turn sends.
+/// The `tool_choice` selector this turn builds for `MessageRequest`.
 ///
-/// `strict_tool_mode` forces `required` on every tool-bearing turn. On a
-/// route whose contract cannot express a forced choice, emitting it anyway
-/// failed the whole request LOCALLY before transport (the validator refuses
-/// rather than weakening the semantics), so the turn never ran. Those routes
-/// send the same unforced default a non-strict turn sends and the turn
-/// proceeds. Every other route — including all non-Moonshot providers and the
-/// Moonshot K3/K3.1 routes — keeps `required` exactly as before.
+/// `strict_tool_mode` forces `required` on tool-bearing turns. Callers pass
+/// the route-gated, commit-aware value (`strict_forced_tool_choice_enabled`)
+/// rather than the raw config flag. On a route whose contract cannot express
+/// a forced choice (`moonshot_route_refuses_forced_tool_choice`), the turn
+/// sends the same unforced default a non-strict turn sends. On DeepSeek Chat,
+/// the wire serializer (`should_send_tool_choice_for_chat`) still withholds
+/// `required` when thinking is enabled or default-on.
 pub(super) fn turn_tool_choice(
     has_tools: bool,
     strict_tool_mode: bool,
@@ -8504,8 +8610,14 @@ pub(super) fn turn_tool_choice(
 /// `strict_tool_mode` expecting forced tool use. `None` on every turn that
 /// kept its semantics: a tool-less turn, a non-strict turn, and every route
 /// that can still express `required` (including the Moonshot K3/K3.1 rows).
-/// `Some` names the resolved provider/route/model so the user can tell why —
-/// the base URL is safe to print, credentials are never part of this.
+/// `Some` names the resolved provider/route/model so the user can tell why.
+/// The URL is formatted through [`crate::client::redact_url_for_display`],
+/// which masks userinfo and a fixed list of sensitive query keys; the path,
+/// fragment, and other query keys are preserved, and unparseable URLs pass
+/// through unchanged. The exact Moonshot route gate only accepts canonical
+/// URLs without userinfo or query parameters, so that pass-through is
+/// unreachable on this path today, but the formatter keeps credentials masked
+/// if the gate ever widens.
 pub(super) fn forced_tool_choice_downgrade_diagnostic(
     has_tools: bool,
     strict_tool_mode: bool,
@@ -8521,9 +8633,20 @@ pub(super) fn forced_tool_choice_downgrade_diagnostic(
     {
         return None;
     }
-    Some(format!(
-        "strict_tool_mode is on, but route {provider:?} {base_url} (model {model}) cannot express a forced tool_choice; sending the unforced default for this turn"
+    Some(format_forced_tool_choice_downgrade_diagnostic(
+        provider, base_url, model,
     ))
+}
+
+fn format_forced_tool_choice_downgrade_diagnostic(
+    provider: crate::config::ApiProvider,
+    base_url: &str,
+    model: &str,
+) -> String {
+    let display_base_url = crate::client::redact_url_for_display(base_url);
+    format!(
+        "strict_tool_mode is on, but route {provider:?} {display_base_url} (model {model}) cannot express a forced tool_choice; sending the unforced default for this turn"
+    )
 }
 
 fn is_turn_metadata_text(text: &str) -> bool {
@@ -8669,11 +8792,12 @@ fn reject_non_object_moonshot_tool_inputs(provider: ApiProvider, tool_uses: &mut
     }
     for tool in tool_uses {
         if tool.input_parse_error.is_none() && !tool.input.is_object() {
+            let serialized = tool.input.to_string();
             tool.input_parse_error = Some(format!(
                 "malformed tool arguments from model: expected a JSON object, got {}",
-                bounded_raw_arguments_excerpt(&tool.input.to_string())
+                bounded_raw_arguments_excerpt(&serialized)
             ));
-            tool.input = malformed_tool_arguments_input(&tool.input.to_string());
+            tool.input = malformed_tool_arguments_input(&serialized);
         }
     }
 }
@@ -8710,6 +8834,25 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    fn resolve_without_input<'a>(
+        tool_name: &mut String,
+        tool_catalog: &'a [Tool],
+        tool_registry: Option<&crate::tools::ToolRegistry>,
+        moonshot_wire: bool,
+        moonshot_mint_owners: Option<&std::collections::HashMap<String, String>>,
+    ) -> Option<&'a Tool> {
+        let mut input = json!({});
+        resolve_tool_definition(
+            tool_name,
+            &mut input,
+            tool_catalog,
+            tool_registry,
+            moonshot_wire,
+            moonshot_mint_owners,
+        )
+        .expect("tool resolution")
+    }
 
     /// The credential-shaped markers a log line must never carry. The
     /// redaction pins below assert on these in addition to the tool identity
@@ -8825,6 +8968,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn downgrade_diagnostic_redacts_url_userinfo_and_sensitive_query_values() {
+        let secret = "secret-token-abc123";
+        let message = format_forced_tool_choice_downgrade_diagnostic(
+            crate::config::ApiProvider::Moonshot,
+            &format!("https://user:{secret}@api.moonshot.ai/v1?api_key=sk-live-xyz&x=1"),
+            "kimi-k2.6",
+        );
+        assert_eq!(
+            message,
+            "strict_tool_mode is on, but route Moonshot https://***:***@api.moonshot.ai/v1?api_key=***&x=1 (model kimi-k2.6) cannot express a forced tool_choice; sending the unforced default for this turn"
+        );
+        for forbidden in [secret, "sk-live-xyz", "user:"] {
+            assert!(
+                !message.contains(forbidden),
+                "diagnostic leaked `{forbidden}`: {message}"
+            );
+        }
+
+        // A password-only userinfo (`https://:pw@host`) must still be masked.
+        let password_only = format_forced_tool_choice_downgrade_diagnostic(
+            crate::config::ApiProvider::Moonshot,
+            "https://:pw-secret-456@api.moonshot.ai/v1",
+            "kimi-k2.6",
+        );
+        assert_eq!(
+            password_only,
+            "strict_tool_mode is on, but route Moonshot https://***:***@api.moonshot.ai/v1 (model kimi-k2.6) cannot express a forced tool_choice; sending the unforced default for this turn"
+        );
+        assert!(!password_only.contains("pw-secret-456"));
+    }
+
     /// Wiring pin for the strict-tool-mode downgrade diagnostic.
     #[test]
     fn downgrade_diagnostic_is_emitted_at_the_request_build_site() {
@@ -8836,6 +9011,17 @@ mod tests {
         assert!(
             source.contains("crate::logging::warn(diagnostic)"),
             "the downgrade diagnostic must actually be emitted, not just computed"
+        );
+        // Pin the redaction wiring: the helper must delegate to the extracted
+        // formatter, and the formatter must route the URL through the redaction
+        // helper. Reverting to an inline raw `format!` would drop these.
+        assert!(
+            source.contains("Some(format_forced_tool_choice_downgrade_diagnostic("),
+            "the downgrade helper must delegate to the redaction formatter"
+        );
+        assert!(
+            source.contains("crate::client::redact_url_for_display(base_url)"),
+            "the downgrade formatter must redact the base URL"
         );
     }
 
@@ -9838,6 +10024,639 @@ mod tests {
         assert!(command_denies_tool(Some(&disallowed), "exec_shell"));
     }
 
+    struct HostAvailabilityProbe {
+        name: &'static str,
+        available: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::spec::ToolSpec for HostAvailabilityProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "host availability probe"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn capabilities(&self) -> Vec<crate::tools::spec::ToolCapability> {
+            vec![crate::tools::spec::ToolCapability::ReadOnly]
+        }
+        fn runtime_availability(&self) -> Option<bool> {
+            Some(self.available)
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &crate::tools::spec::ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(format!("host:{}", self.name)))
+        }
+    }
+
+    struct HostEchoProbe {
+        name: &'static str,
+        available: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::spec::ToolSpec for HostEchoProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "host echo probe"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn capabilities(&self) -> Vec<crate::tools::spec::ToolCapability> {
+            vec![crate::tools::spec::ToolCapability::WritesFiles]
+        }
+        fn runtime_availability(&self) -> Option<bool> {
+            Some(self.available)
+        }
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            _: &crate::tools::spec::ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(
+                json!({"tool": self.name, "input": input}).to_string(),
+            ))
+        }
+    }
+
+    fn register_host_echoes(registry: &mut crate::tools::ToolRegistry, names: &[&'static str]) {
+        for name in names {
+            registry.register(std::sync::Arc::new(HostEchoProbe {
+                name,
+                available: true,
+            }));
+        }
+    }
+
+    fn echoed_execution(result: &ToolResult) -> serde_json::Value {
+        serde_json::from_str(&result.content).expect("host echo JSON")
+    }
+
+    #[test]
+    fn hidden_legacy_alias_routes_to_host_enrolled_canonical_tool() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .with_foreground_shell_tools()
+            .build(context);
+        registry.register(std::sync::Arc::new(HostAvailabilityProbe {
+            name: "read",
+            available: true,
+        }));
+        registry.register(std::sync::Arc::new(HostAvailabilityProbe {
+            name: "bash",
+            available: true,
+        }));
+        let catalog = registry.to_api_tools();
+        for (alias, canonical, input) in [
+            ("read_file", "read", json!({"path": "notes.txt"})),
+            ("Bash", "bash", json!({"action": "run", "command": "true"})),
+        ] {
+            let mut name = alias.to_string();
+            let mut input = input;
+            let tool_def = resolve_tool_definition(
+                &mut name,
+                &mut input,
+                &catalog,
+                Some(&registry),
+                false,
+                None,
+            )
+            .expect("resolve");
+            assert!(tool_def.is_some(), "{alias} must resolve");
+            assert_eq!(
+                name, canonical,
+                "{alias} must route to the host canonical tool"
+            );
+            assert!(
+                registry.checks_runtime_availability(canonical),
+                "precondition: host canonical tool is runtime-enrolled"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_todo_aliases_route_to_host_enrolled_todo_write() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_todo_tool(crate::tools::todo::new_shared_todo_list())
+            .build(context);
+        register_host_echoes(&mut registry, &["todo_write"]);
+        let catalog = registry.to_api_tools();
+        for alias in [
+            "TodoWrite",
+            "work_update",
+            "todo",
+            "checklist_write",
+            "checklist_update",
+            "TODOWRITE",
+        ] {
+            let mut name = alias.to_string();
+            let mut input = json!({"todos": []});
+            let tool_def = resolve_tool_definition(
+                &mut name,
+                &mut input,
+                &catalog,
+                Some(&registry),
+                false,
+                None,
+            )
+            .expect("resolve");
+            assert!(tool_def.is_some(), "{alias} must resolve");
+            assert_eq!(name, "todo_write", "{alias} must route to host todo_write");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_file_actions_route_and_translate_to_host_handlers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(context);
+        register_host_echoes(
+            &mut registry,
+            &[
+                "read",
+                "write",
+                "edit",
+                "list_dir",
+                "file_search",
+                "grep_files",
+                "apply_patch",
+            ],
+        );
+        let catalog = registry.to_api_tools();
+        for (action, input, expected_name, expected_input) in [
+            (
+                "read",
+                json!({"action": "read", "path": "notes.txt", "start_line": 2, "max_lines": 5}),
+                "read",
+                json!({"path": "notes.txt", "offset": 2, "limit": 5}),
+            ),
+            (
+                "write",
+                json!({"action": "write", "path": "out.txt", "content": "hello"}),
+                "write",
+                json!({"path": "out.txt", "content": "hello"}),
+            ),
+            (
+                "edit",
+                json!({"action": "edit", "path": "notes.txt", "search": "old", "replace": "new"}),
+                "edit",
+                json!({"path": "notes.txt", "edits": [{"oldText": "old", "newText": "new"}]}),
+            ),
+            (
+                "list",
+                json!({"action": "list", "file_path": "src"}),
+                "list_dir",
+                json!({"path": "src"}),
+            ),
+            (
+                "search_name",
+                json!({"action": "search_name", "query": "needle", "max_results": 3}),
+                "file_search",
+                json!({"query": "needle", "limit": 3}),
+            ),
+            (
+                "search_content",
+                json!({"action": "search_content", "query": "needle", "limit": 4}),
+                "grep_files",
+                json!({"pattern": "needle", "max_results": 4}),
+            ),
+            (
+                "patch",
+                json!({
+                    "action": "patch",
+                    "file_path": "notes.txt",
+                    "replace": [{"path": "notes.txt", "content": "x"}]
+                }),
+                "apply_patch",
+                json!({
+                    "path": "notes.txt",
+                    "replace": [{"path": "notes.txt", "content": "x"}]
+                }),
+            ),
+        ] {
+            let mut name = "File".to_string();
+            let mut actual_input = input;
+            let tool_def = resolve_tool_definition(
+                &mut name,
+                &mut actual_input,
+                &catalog,
+                Some(&registry),
+                false,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("File action {action} must resolve: {error}"));
+            assert!(tool_def.is_some(), "File action {action} must resolve");
+            assert_eq!(name, expected_name, "File action {action} target");
+            assert_eq!(
+                actual_input, expected_input,
+                "File action {action} translated input"
+            );
+            let result = registry
+                .execute_full(&name, actual_input)
+                .await
+                .unwrap_or_else(|error| panic!("host handler {expected_name}: {error}"));
+            let echoed = echoed_execution(&result);
+            assert_eq!(echoed["tool"], expected_name);
+            assert_eq!(echoed["input"], expected_input);
+        }
+
+        // An actionless `File` borrows the conservative `read` policy
+        // definition but must never collapse its dispatch name or input onto
+        // the host-enrolled `read`; the legacy handler refuses the call.
+        let mut name = "File".to_string();
+        let mut input = json!({});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("resolve actionless File");
+        assert_eq!(
+            tool_def.map(|def| def.name.as_str()),
+            Some("read"),
+            "actionless File must borrow the conservative read policy definition"
+        );
+        assert_eq!(
+            name, "File",
+            "actionless File must never collapse onto host read"
+        );
+        assert_eq!(
+            input,
+            json!({}),
+            "actionless File input must pass through untouched"
+        );
+        let error = registry
+            .execute_full(&name, input)
+            .await
+            .expect_err("legacy File handler must refuse a missing action");
+        assert!(
+            error.to_string().contains("requires an `action` parameter"),
+            "actionless File refusal must name the missing action: {error}"
+        );
+
+        // An unknown action likewise stays on the legacy handler and is
+        // refused there instead of being guessed onto a canonical tool.
+        let mut name = "File".to_string();
+        let mut input = json!({"action": "delete", "path": "notes.txt"});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("resolve unknown File action");
+        assert_eq!(
+            tool_def.map(|def| def.name.as_str()),
+            Some("read"),
+            "unknown File action must borrow the conservative read policy definition"
+        );
+        assert_eq!(
+            name, "File",
+            "unknown File action must not route to a canonical tool"
+        );
+        assert_eq!(
+            input,
+            json!({"action": "delete", "path": "notes.txt"}),
+            "unknown File action input must pass through untouched"
+        );
+        let error = registry
+            .execute_full(&name, input)
+            .await
+            .expect_err("legacy File handler must refuse an unknown action");
+        assert!(
+            error.to_string().contains("Unknown File action \"delete\""),
+            "unknown File action refusal must name the action: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_action_never_routes_to_host_read_or_bypasses_host_write() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(context);
+        // Only the write family is host-enrolled; read stays the built-in.
+        register_host_echoes(&mut registry, &["write", "edit"]);
+        let catalog = registry.to_api_tools();
+        for (input, expected_name, expected_input) in [
+            (
+                json!({"action": "write", "path": "out.txt", "content": "host"}),
+                "write",
+                json!({"path": "out.txt", "content": "host"}),
+            ),
+            (
+                json!({"action": "edit", "path": "out.txt", "search": "a", "replace": "b"}),
+                "edit",
+                json!({"path": "out.txt", "edits": [{"oldText": "a", "newText": "b"}]}),
+            ),
+        ] {
+            let mut name = "File".to_string();
+            let mut actual_input = input;
+            let tool_def = resolve_tool_definition(
+                &mut name,
+                &mut actual_input,
+                &catalog,
+                Some(&registry),
+                false,
+                None,
+            )
+            .expect("resolve");
+            assert!(tool_def.is_some());
+            assert_eq!(name, expected_name);
+            let result = registry
+                .execute_full(&name, actual_input)
+                .await
+                .expect("host write family handler");
+            let echoed = echoed_execution(&result);
+            assert_eq!(echoed["tool"], expected_name);
+            assert_eq!(echoed["input"], expected_input);
+        }
+
+        // Enrolling only `read` must not pull a write action onto either the
+        // host read handler or the lowercase read tool.
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(context);
+        register_host_echoes(&mut registry, &["read"]);
+        let catalog = registry.to_api_tools();
+        let mut name = "File".to_string();
+        let mut input = json!({"action": "write", "path": "out.txt", "content": "legacy"});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("resolve");
+        assert!(tool_def.is_some());
+        assert_eq!(name, "File", "write action must not be routed to host read");
+        assert_eq!(input["action"], "write");
+    }
+
+    #[tokio::test]
+    async fn legacy_payloads_translate_or_fail_closed_for_host_enrolled_canonicals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .with_foreground_shell_tools()
+            .build(context);
+        register_host_echoes(&mut registry, &["read", "write", "edit", "bash"]);
+        let catalog = registry.to_api_tools();
+
+        let mut name = "read_file".to_string();
+        let mut input = json!({"file_path": "notes.txt", "start_line": 3, "max_lines": 7});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("read_file resolves");
+        assert!(tool_def.is_some());
+        assert_eq!(name, "read");
+        assert_eq!(input, json!({"path": "notes.txt", "offset": 3, "limit": 7}));
+        let result = registry
+            .execute_full(&name, input)
+            .await
+            .expect("host read handler executes translated payload");
+        let echoed = echoed_execution(&result);
+        assert_eq!(echoed["tool"], "read");
+        assert_eq!(
+            echoed["input"],
+            json!({"path": "notes.txt", "offset": 3, "limit": 7})
+        );
+
+        let mut name = "Bash".to_string();
+        let mut input = json!({"action": "run", "command": "printf ok", "timeout_ms": 5000});
+        let tool_def = resolve_tool_definition(
+            &mut name,
+            &mut input,
+            &catalog,
+            Some(&registry),
+            false,
+            None,
+        )
+        .expect("Bash action=run resolves");
+        assert!(tool_def.is_some());
+        assert_eq!(name, "bash");
+        assert_eq!(input["command"], "printf ok");
+        assert_eq!(input["timeout"], json!(5.0));
+        assert!(input.get("action").is_none());
+        let result = registry
+            .execute_full(&name, input)
+            .await
+            .expect("host bash handler executes translated payload");
+        assert_eq!(echoed_execution(&result)["tool"], "bash");
+
+        for (tool, input, needle) in [
+            (
+                "read_file",
+                json!({"path": "manual.pdf", "pages": "1-2"}),
+                "pages",
+            ),
+            (
+                "File",
+                json!({"action": "read", "path": "manual.pdf", "pages": "1-2"}),
+                "pages",
+            ),
+            (
+                "write_file",
+                json!({"path": "a.txt", "content": "x", "expected_hash": "sha256:abc"}),
+                "expected_hash",
+            ),
+            (
+                "File",
+                json!({
+                    "action": "write",
+                    "path": "a.txt",
+                    "content": "x",
+                    "expected_hash": "sha256:abc"
+                }),
+                "expected_hash",
+            ),
+            (
+                "edit_file",
+                json!({
+                    "path": "a.txt",
+                    "search": "a",
+                    "replace": "b",
+                    "expected_hash": "sha256:abc"
+                }),
+                "expected_hash",
+            ),
+            (
+                "File",
+                json!({
+                    "action": "edit",
+                    "path": "a.txt",
+                    "search": "a",
+                    "replace": "b",
+                    "expected_hash": "sha256:abc"
+                }),
+                "expected_hash",
+            ),
+            (
+                "Bash",
+                json!({"action": "wait", "task_id": "task-1"}),
+                "action=\"wait\"",
+            ),
+            (
+                "Bash",
+                json!({"action": "interact", "task_id": "task-1"}),
+                "action=\"interact\"",
+            ),
+            (
+                "Bash",
+                json!({"action": "cancel", "task_id": "task-1"}),
+                "action=\"cancel\"",
+            ),
+            (
+                "Bash",
+                json!({"action": "run", "command": "x", "background": true}),
+                "background",
+            ),
+            (
+                "Bash",
+                json!({"action": "run", "command": "x", "cwd": "sub"}),
+                "cwd",
+            ),
+        ] {
+            let mut name = tool.to_string();
+            let mut actual_input = input.clone();
+            let error = resolve_tool_definition(
+                &mut name,
+                &mut actual_input,
+                &catalog,
+                Some(&registry),
+                false,
+                None,
+            )
+            .expect_err("untranslatable legacy payload must fail closed");
+            let message = error.to_string();
+            assert!(
+                message.contains("Legacy compatibility call"),
+                "{tool} refusal must be explicit: {message}"
+            );
+            assert!(
+                message.contains(needle),
+                "{tool} refusal must name `{needle}`: {message}"
+            );
+            assert_eq!(name, tool, "failed translation must not change the name");
+            assert_eq!(
+                actual_input, input,
+                "failed translation must not mutate input"
+            );
+        }
+    }
+
+    #[test]
+    fn routed_file_writes_preserve_policy_identity_and_resource_claims() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::spec::ToolContext::new(tmp.path().to_path_buf());
+        let mut registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(context);
+        register_host_echoes(&mut registry, &["read", "write", "edit", "apply_patch"]);
+        let catalog = registry.to_api_tools();
+        for (input, expected_name, expected_path, semantic_rule) in [
+            (
+                json!({"action": "write", "path": "out.txt", "content": "x"}),
+                "write",
+                "out.txt",
+                "write_file",
+            ),
+            (
+                json!({"action": "edit", "path": "out.txt", "search": "a", "replace": "b"}),
+                "edit",
+                "out.txt",
+                "edit_file",
+            ),
+            (
+                json!({
+                    "action": "patch",
+                    "replace": [{"path": "out.txt", "content": "x"}]
+                }),
+                "apply_patch",
+                "out.txt",
+                "apply_patch",
+            ),
+        ] {
+            let mut name = "File".to_string();
+            let mut actual_input = input;
+            let tool_def = resolve_tool_definition(
+                &mut name,
+                &mut actual_input,
+                &catalog,
+                Some(&registry),
+                false,
+                None,
+            )
+            .expect("resolve");
+            assert!(tool_def.is_some());
+            assert_eq!(name, expected_name);
+            let disallowed = vec![semantic_rule.to_string()];
+            assert!(
+                command_denies_tool(Some(&disallowed), &name),
+                "disallowed {semantic_rule} must still block routed {expected_name}"
+            );
+            let allowed = vec![semantic_rule.to_string()];
+            assert!(
+                command_allows_tool(Some(&allowed), &name),
+                "allow-list {semantic_rule} must still admit routed {expected_name}"
+            );
+            let wrong_allow = vec!["read".to_string()];
+            assert!(
+                !command_allows_tool(Some(&wrong_allow), &name),
+                "unrelated allow-list must not admit routed {expected_name}"
+            );
+            assert!(
+                mode_blocks_write_capable_tool(AppMode::Plan, &name, &actual_input, false),
+                "Plan must block routed {expected_name}"
+            );
+            let prepared = prepare_tool_call(&name, actual_input, Some(&registry), false)
+                .expect("prepare routed write");
+            let expected_path = registry
+                .context()
+                .resolve_path(expected_path)
+                .expect("resolve expected path");
+            assert!(
+                prepared
+                    .call
+                    .resources
+                    .contains(&ResourceClaim::WritePath(expected_path)),
+                "routed {expected_name} must path-bind its write claim: {:?}",
+                prepared.call.resources
+            );
+        }
+    }
+
     #[test]
     fn hidden_legacy_name_keeps_its_executable_handler() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -9849,7 +10668,7 @@ mod tests {
         let mut tool_name = "read_file".to_string();
 
         let tool_def =
-            resolve_tool_definition(&mut tool_name, &catalog, Some(&registry), false, None);
+            resolve_without_input(&mut tool_name, &catalog, Some(&registry), false, None);
 
         assert!(tool_def.is_some());
         assert_eq!(tool_name, "read_file");
@@ -9869,8 +10688,7 @@ mod tests {
         for legacy in ["File", "read_file", "write_file", "edit_file"] {
             let mut name = legacy.to_string();
             assert!(
-                resolve_tool_definition(&mut name, &catalog, Some(&registry), false, None)
-                    .is_some()
+                resolve_without_input(&mut name, &catalog, Some(&registry), false, None).is_some()
             );
             assert_eq!(name, legacy);
         }
@@ -9928,7 +10746,7 @@ mod tests {
 
         let mut name = "_3d_render".to_string();
         assert!(
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None).is_none(),
+            resolve_without_input(&mut name, &catalog, Some(&registry), true, None).is_none(),
             "an unowned mint must not be guessed from the current registry"
         );
         assert_eq!(name, "_3d_render");
@@ -9937,7 +10755,7 @@ mod tests {
             .into_iter()
             .collect();
         let tool_def =
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, Some(&owners));
+            resolve_without_input(&mut name, &catalog, Some(&registry), true, Some(&owners));
         assert!(tool_def.is_some(), "the request-owned mint must resolve");
         assert_eq!(name, "3d_render");
         assert!(registry.get(&name).is_some());
@@ -9945,9 +10763,7 @@ mod tests {
         // A genuinely underscore-led name resolves exactly as itself; the
         // fallback must never strip it.
         let mut name = "_flat_tool".to_string();
-        assert!(
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None).is_none()
-        );
+        assert!(resolve_without_input(&mut name, &catalog, Some(&registry), true, None).is_none());
         assert_eq!(name, "_flat_tool");
     }
 
@@ -9966,7 +10782,7 @@ mod tests {
 
         let mut name = "_3d_render".to_string();
         assert!(
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), false, None).is_none(),
+            resolve_without_input(&mut name, &catalog, Some(&registry), false, None).is_none(),
             "a non-Moonshot provider must not resolve the prefixed spelling"
         );
         assert_eq!(
@@ -9977,9 +10793,7 @@ mod tests {
         // The bare digit-led name itself still resolves by exact lookup on
         // any provider — the gate only closes the underscore fallback.
         let mut bare = "3d_render".to_string();
-        assert!(
-            resolve_tool_definition(&mut bare, &catalog, Some(&registry), false, None).is_some()
-        );
+        assert!(resolve_without_input(&mut bare, &catalog, Some(&registry), false, None).is_some());
         assert_eq!(bare, "3d_render");
     }
 
@@ -9996,7 +10810,7 @@ mod tests {
         let catalog = registry.to_api_tools();
 
         let mut name = "_3d_render".to_string();
-        let tool_def = resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None);
+        let tool_def = resolve_without_input(&mut name, &catalog, Some(&registry), true, None);
         assert!(tool_def.is_some());
         assert_eq!(name, "_3d_render");
     }
@@ -10032,7 +10846,7 @@ mod tests {
         assert_eq!(projected[0].name, "_3d_render");
 
         let mut name = "_3d_render".to_string();
-        let tool_def = resolve_tool_definition(&mut name, &projected, Some(&registry), true, None);
+        let tool_def = resolve_without_input(&mut name, &projected, Some(&registry), true, None);
         assert!(tool_def.is_some(), "the surviving wire name must dispatch");
         assert_eq!(
             name, "_3d_render",
@@ -10046,7 +10860,7 @@ mod tests {
 
         let mut name = "3d_render".to_string();
         assert!(
-            resolve_tool_definition(&mut name, &projected, Some(&registry), true, None).is_none(),
+            resolve_without_input(&mut name, &projected, Some(&registry), true, None).is_none(),
             "a hallucinated call for the dropped tool must fail dispatch"
         );
     }
@@ -10070,7 +10884,7 @@ mod tests {
 
         let mut name = "_3d_render".to_string();
         assert!(
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None).is_none(),
+            resolve_without_input(&mut name, &catalog, Some(&registry), true, None).is_none(),
             "an unowned mint must not fuzzy-alias the case-variant sibling"
         );
 
@@ -10078,7 +10892,7 @@ mod tests {
             .into_iter()
             .collect();
         let tool_def =
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, Some(&owners));
+            resolve_without_input(&mut name, &catalog, Some(&registry), true, Some(&owners));
         assert!(
             tool_def.is_some(),
             "the minted wire spelling must dispatch to its own tool"
@@ -10095,7 +10909,7 @@ mod tests {
 
         // The sibling's own wire spelling still resolves exactly to itself.
         let mut name = "_3D_render".to_string();
-        let tool_def = resolve_tool_definition(&mut name, &catalog, Some(&registry), true, None);
+        let tool_def = resolve_without_input(&mut name, &catalog, Some(&registry), true, None);
         assert!(tool_def.is_some());
         assert_eq!(name, "_3D_render");
         assert_eq!(tool_def.expect("resolved").name, "_3D_render");
@@ -10280,7 +11094,7 @@ mod tests {
 
         let mut name = "_3d_render".to_string();
         let tool_def =
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, Some(&owners));
+            resolve_without_input(&mut name, &catalog, Some(&registry), true, Some(&owners));
         assert!(
             tool_def.is_some(),
             "the mint owner must dispatch under its advertised spelling"
@@ -10317,7 +11131,7 @@ mod tests {
 
         let mut name = "_3d_render".to_string();
         let tool_def =
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), true, Some(&owners));
+            resolve_without_input(&mut name, &catalog, Some(&registry), true, Some(&owners));
         assert!(tool_def.is_some());
         assert_eq!(
             name, "_3d_render",
@@ -10354,8 +11168,7 @@ mod tests {
         ] {
             let mut name = "File".to_string();
             assert!(
-                resolve_tool_definition(&mut name, &catalog, Some(&registry), false, None)
-                    .is_some()
+                resolve_without_input(&mut name, &catalog, Some(&registry), false, None).is_some()
             );
             assert_eq!(name, "File");
             registry
@@ -10373,9 +11186,7 @@ mod tests {
         );
 
         let mut name = "Bash".to_string();
-        assert!(
-            resolve_tool_definition(&mut name, &catalog, Some(&registry), false, None).is_some()
-        );
+        assert!(resolve_without_input(&mut name, &catalog, Some(&registry), false, None).is_some());
         assert_eq!(name, "Bash");
         let command = if cfg!(windows) {
             "echo legacy-bash"
@@ -10419,8 +11230,7 @@ mod tests {
         ] {
             let mut name = "File".to_string();
             assert!(
-                resolve_tool_definition(&mut name, &catalog, Some(&registry), false, None)
-                    .is_some()
+                resolve_without_input(&mut name, &catalog, Some(&registry), false, None).is_some()
             );
             let prepared = prepare_tool_call(&name, input.clone(), Some(&registry), false)
                 .expect("saved File call prepares through its hidden handler");

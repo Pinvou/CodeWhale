@@ -427,6 +427,227 @@ impl ActionParams {
     }
 }
 
+// === Legacy compatibility translation ===
+
+fn legacy_file_call_label(legacy_name: &str, action: Option<&str>) -> String {
+    match action {
+        Some(action) => format!("`{legacy_name}` action=\"{action}\""),
+        None => format!("`{legacy_name}`"),
+    }
+}
+
+fn legacy_file_compat_error(
+    legacy_name: &str,
+    action: Option<&str>,
+    target: &str,
+    detail: impl AsRef<str>,
+) -> ToolError {
+    ToolError::invalid_input(format!(
+        "Legacy compatibility call {} cannot be translated to canonical `{target}`: {}. Nothing was run.",
+        legacy_file_call_label(legacy_name, action),
+        detail.as_ref()
+    ))
+}
+
+fn legacy_file_reject_unknown(
+    input: &Value,
+    params: &ActionParams,
+    legacy_name: &str,
+    action: Option<&str>,
+    target: &str,
+) -> Result<(), ToolError> {
+    let Some(object) = input.as_object() else {
+        return Err(legacy_file_compat_error(
+            legacy_name,
+            action,
+            target,
+            "input must be an object",
+        ));
+    };
+    let unexpected: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !params.allowed.contains(key))
+        .collect();
+    if unexpected.is_empty() {
+        Ok(())
+    } else {
+        Err(legacy_file_compat_error(
+            legacy_name,
+            action,
+            target,
+            format!("unsupported parameter(s): {}", unexpected.join(", ")),
+        ))
+    }
+}
+
+fn legacy_file_required_str<'a>(
+    input: &'a Value,
+    key: &str,
+    legacy_name: &str,
+    action: Option<&str>,
+    target: &str,
+) -> Result<&'a str, ToolError> {
+    required_str(input, key).map_err(|error| {
+        legacy_file_compat_error(
+            legacy_name,
+            action,
+            target,
+            format!("missing or invalid `{key}` ({error})"),
+        )
+    })
+}
+
+/// Translate a legacy hidden file call into the canonical standalone tool's
+/// schema when the canonical tool is host-enrolled or a case variant rewrites
+/// to it. Every field the canonical schema cannot faithfully express fails
+/// closed with an explicit compatibility error instead of being dropped or
+/// passed through to a handler that would reject it for an unrelated reason.
+///
+/// `action` is `Some(action)` for a `File` family call and `None` for the
+/// retired single-operation names (`read_file`, `write_file`, `edit_file`).
+pub(crate) fn translate_legacy_file_input(
+    legacy_name: &str,
+    action: Option<&str>,
+    target: &str,
+    input: &Value,
+) -> Result<Value, ToolError> {
+    let mut value = input.clone();
+    let object = value.as_object_mut().ok_or_else(|| {
+        legacy_file_compat_error(legacy_name, action, target, "input must be an object")
+    })?;
+    if action.is_some() {
+        object.remove("action");
+    }
+
+    match target {
+        "read" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File read")
+                .and_then(|()| apply_param_aliases(&mut value, READ_ALIASES, "legacy File read"))
+                .map_err(|error| {
+                    legacy_file_compat_error(legacy_name, action, target, error.to_string())
+                })?;
+            legacy_file_reject_unknown(&value, &READ_PARAMS, legacy_name, action, target)?;
+            if value.get("pages").is_some_and(|pages| !pages.is_null()) {
+                return Err(legacy_file_compat_error(
+                    legacy_name,
+                    action,
+                    target,
+                    "PDF `pages` selection is not supported by canonical `read`",
+                ));
+            }
+            let path = legacy_file_required_str(&value, "path", legacy_name, action, target)?;
+            let mut translated = serde_json::Map::new();
+            translated.insert("path".to_string(), Value::String(path.to_string()));
+            if let Some(offset) = value.get("start_line") {
+                translated.insert("offset".to_string(), offset.clone());
+            }
+            if let Some(limit) = value.get("max_lines") {
+                translated.insert("limit".to_string(), limit.clone());
+            }
+            Ok(Value::Object(translated))
+        }
+        "write" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File write").map_err(
+                |error| legacy_file_compat_error(legacy_name, action, target, error.to_string()),
+            )?;
+            legacy_file_reject_unknown(&value, &WRITE_PARAMS, legacy_name, action, target)?;
+            if value
+                .get("expected_hash")
+                .is_some_and(|hash| !hash.is_null())
+            {
+                return Err(legacy_file_compat_error(
+                    legacy_name,
+                    action,
+                    target,
+                    "`expected_hash` snapshots are not supported by canonical `write`",
+                ));
+            }
+            let path = legacy_file_required_str(&value, "path", legacy_name, action, target)?;
+            let content = legacy_file_required_str(&value, "content", legacy_name, action, target)?;
+            Ok(json!({"path": path, "content": content}))
+        }
+        "edit" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File edit")
+                .and_then(|()| apply_param_aliases(&mut value, EDIT_ALIASES, "legacy File edit"))
+                .map_err(|error| {
+                    legacy_file_compat_error(legacy_name, action, target, error.to_string())
+                })?;
+            legacy_file_reject_unknown(&value, &EDIT_PARAMS, legacy_name, action, target)?;
+            if value
+                .get("expected_hash")
+                .is_some_and(|hash| !hash.is_null())
+            {
+                return Err(legacy_file_compat_error(
+                    legacy_name,
+                    action,
+                    target,
+                    "`expected_hash` snapshots are not supported by canonical `edit`",
+                ));
+            }
+            let path = legacy_file_required_str(&value, "path", legacy_name, action, target)?;
+            let search = legacy_file_required_str(&value, "search", legacy_name, action, target)?;
+            let replace = legacy_file_required_str(&value, "replace", legacy_name, action, target)?;
+            Ok(json!({
+                "path": path,
+                "edits": [{"oldText": search, "newText": replace}],
+            }))
+        }
+        "list_dir" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File list").map_err(|error| {
+                legacy_file_compat_error(legacy_name, action, target, error.to_string())
+            })?;
+            legacy_file_reject_unknown(&value, &LIST_PARAMS, legacy_name, action, target)?;
+            Ok(value)
+        }
+        "file_search" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File search_name")
+                .and_then(|()| {
+                    apply_param_aliases(&mut value, SEARCH_NAME_ALIASES, "legacy File search_name")
+                })
+                .map_err(|error| {
+                    legacy_file_compat_error(legacy_name, action, target, error.to_string())
+                })?;
+            legacy_file_reject_unknown(&value, &SEARCH_NAME_PARAMS, legacy_name, action, target)?;
+            Ok(value)
+        }
+        "grep_files" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File search_content")
+                .and_then(|()| {
+                    apply_param_aliases(
+                        &mut value,
+                        SEARCH_CONTENT_ALIASES,
+                        "legacy File search_content",
+                    )
+                })
+                .map_err(|error| {
+                    legacy_file_compat_error(legacy_name, action, target, error.to_string())
+                })?;
+            legacy_file_reject_unknown(
+                &value,
+                &SEARCH_CONTENT_PARAMS,
+                legacy_name,
+                action,
+                target,
+            )?;
+            Ok(value)
+        }
+        "apply_patch" => {
+            apply_param_aliases(&mut value, PATH_ALIASES, "legacy File patch").map_err(
+                |error| legacy_file_compat_error(legacy_name, action, target, error.to_string()),
+            )?;
+            legacy_file_reject_unknown(&value, &PATCH_PARAMS, legacy_name, action, target)?;
+            Ok(value)
+        }
+        other => Err(legacy_file_compat_error(
+            legacy_name,
+            action,
+            other,
+            "no canonical translation is defined for this action",
+        )),
+    }
+}
+
 // === ReadFileTool ===
 
 fn canonical_path_for_credential_guard(path: &Path) -> PathBuf {

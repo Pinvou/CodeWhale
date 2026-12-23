@@ -552,7 +552,7 @@ Moonshot 请求整形只覆盖 OpenAI 兼容 Chat Completions。有两块共享�
 显式 `strict: false` 是对严格 schema 处理的、与提供商无关的退出开关，而不是仅限 Moonshot 的标记：
 
 - **Moonshot Chat Completions** 走上述宽松泳道：声明式 schema 在其根能证明为 JSON object 时发送，且该标志会被传输。
-- **其他所有提供商**都不会对该工具应用严格 schema 处理。开启 `strict_tool_mode = true` 时，每个符合严格条件的 schema 会被改写为严格子集，并在相应方言支持时以严格形式发送；声明了 `strict: false` 的工具在所有提供商上都豁免该处理，并保留其声明式 schema。该标志本身不会在 Moonshot Chat Completions 之外传输——非 Moonshot 的 Chat Completions 会剥离它，Anthropic Messages 只为 `true` 发送 `strict`，Responses 对所有工具均为非严格——因此该工具以普通的非严格函数发送，其 schema 按请求做一次规范化（共享注册表基线）。在非 beta 主机上无法接收 `strict` 键的本地 DeepSeek V4 方言（beta 为严格条件工具保留该键）会在剥离该标志*之前*运行同样的按请求规范化，因此该类工具在该泳道上发送的也是规范化后的 schema，而非原始声明形式。
+- **其他所有提供商**都不会对该工具应用严格 schema 处理。DeepSeek 的 `strict_tool_mode = true` 只在规范 `https://api.deepseek.com/beta` Chat Completions（`path_suffix` 未设置、绑定 wire 为 `ChatCompletions`）上改写 schema。其 `strict: true` 投影按请求全有或全无：任一活跃工具声明 `strict: false`（或属于墙豁免、或超出严格子集）会让**整组**活跃工具以未整形 schema 发送，而不是只让该工具豁免并与 `strict: true` 工具混发，且请求不带 wire `strict` 键发往标准 `/v1/chat/completions`。在非 DeepSeek 严格提交路径上，`strict: false` 是逐工具的退出标记：非 Moonshot Chat Completions 会对该退出工具的 schema 做通用基线规范化（`normalized_explicit_non_strict_tool`）并从 wire 剥离 `strict: false`，Anthropic Messages 只为 `true` 发送 `strict`，Responses 对所有工具均为非严格。
 
 只有内置工具可以通过其实现（`ToolSpec::strict`）声明它；没有对应的 TOML 键。MCP 提供的工具隐式声明它：每个 MCP 工具都走宽松泳道，因为拥有其 schema 的是提供它的服务器，而不是 Codewhale。
 
