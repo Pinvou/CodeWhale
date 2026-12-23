@@ -10690,9 +10690,10 @@ async fn moonshot_unclosed_tool_blocks_fail_closed_and_replay_raw_arguments() {
                 _ => None,
             })
             .expect("raw_arguments object on the next replay");
-        // The sentinel must carry the ORIGINAL raw buffer verbatim so a
-        // follow-up turn can re-parse it; pin the exact payload, not just
-        // the key's presence.
+        // The sentinel must carry the raw buffer verbatim so a follow-up
+        // turn can re-parse it; this fixture stays under the 4 KiB
+        // malformed-arguments prefix cap, where verbatim replay is exact.
+        // Pin the exact payload, not just the key's presence.
         assert_eq!(
             replayed.get("raw_arguments"),
             Some(&json!(arguments)),
@@ -39096,7 +39097,7 @@ fn run_completion_real_factories_observe_shutdown_and_direct_handles_do_not() {
 // the schema is unsupported. The pipeline never auto-relaxes an undeclared
 // tool to `strict: false`.
 #[test]
-fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
+fn active_tools_for_request_strict_mode_falls_back_or_projects_cleanly() {
     let relaxed_union = crate::models::Tool {
         tool_type: Some("function".to_string()),
         name: "relaxed_union".to_string(),
@@ -39172,7 +39173,6 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
         strict: None,
         cache_control: None,
     };
-    let original_relaxed_schema = relaxed_union.input_schema.clone();
     let catalog = vec![
         relaxed_union,
         plain_object,
@@ -39189,56 +39189,39 @@ fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
     )
     .expect("a non-empty catalog yields a request tool list");
 
-    let relaxed = selected
-        .iter()
-        .find(|tool| tool.name == "relaxed_union")
-        .expect("the relaxed tool stays on the request");
-    assert_eq!(relaxed.strict, Some(false));
-    assert_eq!(
-        relaxed.input_schema, original_relaxed_schema,
-        "the relaxed lane must ship the original schema verbatim"
-    );
-
-    let plain = selected
-        .iter()
-        .find(|tool| tool.name == "plain_object")
-        .expect("the plain tool stays on the request");
-    assert_eq!(plain.strict, Some(true));
-    assert_eq!(plain.input_schema["additionalProperties"], json!(false));
-    assert_eq!(plain.input_schema["required"], json!(["path"]));
-
-    // Bounds are strict-ELIGIBLE on this lane: `sanitize_for_strict` strips
-    // them and the tool is marked `strict: true`. The pipeline only ever
-    // outputs `Some(true)` or `None` for a `strict: None` tool — it never
-    // auto-relaxes one to `Some(false)`.
-    let bounded = selected
-        .iter()
-        .find(|tool| tool.name == "bounded_string")
-        .expect("the bounded tool stays on the request");
-    assert_eq!(bounded.strict, Some(true));
     assert!(
-        bounded.input_schema["properties"]["query"]
-            .get("maxLength")
-            .is_none(),
-        "strict sanitization strips unsupported bounds: {bounded:?}"
+        selected.iter().all(|tool| tool.strict != Some(true)),
+        "a mixed catalog must fall back all-or-nothing rather than ship mixed strict flags"
     );
+    for original in &catalog {
+        let shipped = selected
+            .iter()
+            .find(|tool| tool.name == original.name)
+            .expect("catalog tool stays on the request");
+        assert_eq!(shipped.input_schema, original.input_schema);
+        assert_eq!(shipped.description, original.description);
+        assert_eq!(shipped.strict, original.strict);
+    }
 
-    // A schema the strict pipeline cannot support keeps `strict: None` —
-    // the undeclared tool is never auto-relaxed to `Some(false)`.
-    let unsupported = selected
+    let clean_only: Vec<_> = catalog
         .iter()
-        .find(|tool| tool.name == "nested_composition")
-        .expect("the nested-composition tool stays on the request");
+        .filter(|tool| tool.name == "plain_object")
+        .cloned()
+        .collect();
+    let clean_selected = active_tools_for_request(
+        &clean_only,
+        &HashSet::from(["plain_object".to_string()]),
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("eligible-only catalog yields a request tool list");
+    assert_eq!(clean_selected.len(), 1);
+    assert_eq!(clean_selected[0].strict, Some(true));
     assert_eq!(
-        unsupported.strict, None,
-        "an unsupported schema stays strict:None — never auto-relaxed"
+        clean_selected[0].input_schema["additionalProperties"],
+        json!(false)
     );
-    assert!(
-        unsupported.input_schema["properties"]["value"]
-            .get("oneOf")
-            .is_some(),
-        "an unsupported schema is passed through unmodified: {unsupported:?}"
-    );
+    assert_eq!(clean_selected[0].input_schema["required"], json!(["path"]));
 }
 
 // Review 6061318874: one Moonshot response can carry TWO parallel tool_calls

@@ -2605,6 +2605,106 @@ fn kimi_code_loose_route_recognition_covers_both_membership_hosts() {
 }
 
 #[test]
+fn bare_moonshot_official_hosts_share_credentials_and_model_normalization() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for base in [
+        "https://api.moonshot.ai",
+        "https://api.moonshot.ai/",
+        "https://api.moonshot.ai///",
+        "https://api.moonshot.cn",
+        "https://api.moonshot.cn/",
+        "HTTPS://API.MOONSHOT.AI",
+    ] {
+        assert!(
+            crate::provider_base_url_is_official(ProviderKind::Moonshot, base),
+            "bare host must be official: {base}"
+        );
+        assert!(
+            !crate::provider_preserves_custom_base_url_model(ProviderKind::Moonshot, base),
+            "bare host must share the provider model namespace: {base}"
+        );
+    }
+    for custom in [
+        "https://api.moonshot.ai/v1/preview",
+        "http://api.moonshot.ai",
+        "https://api.moonshot.ai:443",
+        "https://api.moonshot.ai:8443",
+        "https://api.moonshot.ai.example/v1",
+        "https://user@api.moonshot.ai",
+        "https://user:pass@api.moonshot.ai",
+        "https://api.moonshot.ai?preview=1",
+        "https://api.moonshot.ai#fragment",
+        "https://api.moonshot.ai/v1?preview=1",
+        "https://api.moonshot.ai/v1#fragment",
+        // The official matcher deliberately does NOT trim surrounding
+        // whitespace (unlike is_exact_moonshot_platform_route). WHATWG URL
+        // parsing strips surrounding whitespace, so a padded URL can actually
+        // dial; the classification is deliberately fail-closed so no provider
+        // credential is attached to such a spelling.
+        " https://api.moonshot.ai",
+        "https://api.moonshot.ai ",
+        "  https://api.moonshot.ai  ",
+        " https://api.moonshot.ai/v1",
+    ] {
+        assert!(
+            !crate::provider_base_url_is_official(ProviderKind::Moonshot, custom),
+            "non-official route must stay custom: {custom}"
+        );
+    }
+    // Safely: ENV_LOCK serializes env mutation in tests.
+    unsafe { env::set_var("MOONSHOT_API_KEY", "ambient-moonshot-key") };
+
+    // Official bare host: provider credentials come from the Moonshot slot
+    // and the alias resolves through `normalize_model_for_provider`.
+    let store = Arc::new(RecordingSecretsStore::with_entries(&[(
+        "moonshot",
+        "saved-moonshot-key",
+    )]));
+    let secrets = Secrets::new(store.clone());
+    let mut config = ConfigToml {
+        provider: ProviderKind::Moonshot,
+        ..ConfigToml::default()
+    };
+    config.providers.moonshot.base_url = Some("https://api.moonshot.ai".to_string());
+    config.providers.moonshot.model = Some("kimi".to_string());
+    let resolved =
+        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(resolved.provider, ProviderKind::Moonshot);
+    assert_eq!(resolved.base_url, "https://api.moonshot.ai");
+    assert_eq!(resolved.api_key.as_deref(), Some("saved-moonshot-key"));
+    assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Keyring));
+    assert_eq!(resolved.model, crate::DEFAULT_MOONSHOT_MODEL);
+    assert_eq!(store.gets.lock().unwrap().as_slice(), ["moonshot"]);
+
+    // Custom boundary route: keeps the raw model id and never consumes the
+    // stored or ambient Moonshot credential.
+    let custom_store = Arc::new(RecordingSecretsStore::with_entries(&[(
+        "moonshot",
+        "must-not-be-read",
+    )]));
+    let custom_secrets = Secrets::new(custom_store.clone());
+    let mut custom_config = ConfigToml {
+        provider: ProviderKind::Moonshot,
+        ..ConfigToml::default()
+    };
+    custom_config.providers.moonshot.base_url =
+        Some("https://api.moonshot.ai/v1/preview".to_string());
+    custom_config.providers.moonshot.model = Some("kimi".to_string());
+    let custom_resolved = custom_config
+        .resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &custom_secrets);
+    assert_eq!(custom_resolved.provider, ProviderKind::Moonshot);
+    assert_eq!(
+        custom_resolved.base_url,
+        "https://api.moonshot.ai/v1/preview"
+    );
+    assert_eq!(custom_resolved.model, "kimi");
+    assert_eq!(custom_resolved.api_key, None);
+    assert_eq!(custom_resolved.api_key_source, None);
+    assert!(custom_store.gets.lock().unwrap().is_empty());
+}
+
+#[test]
 fn moonshot_provider_config_values_round_trip() -> Result<()> {
     let mut config = ConfigToml::default();
 

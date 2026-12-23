@@ -988,34 +988,6 @@ pub fn requested_model_for_provider(provider: ApiProvider, model: &str) -> Optio
     }
 }
 
-/// Whether the route is an official DeepSeek-family endpoint — the only place
-/// the DeepSeek strict tool pipeline may act on the wire.
-///
-/// The pipeline (`prepare_tools_for_strict_mode` plus
-/// `tool_choice: "required"`) encodes DeepSeek's beta strict contract: every
-/// property required, `additionalProperties: false`, optional properties
-/// removed, `minItems`/`maxItems`/`minLength`/`maxLength`/`dependentRequired`
-/// stripped, and schemas carrying undocumented `nullable`/null-type union
-/// shapes left non-strict. Applied
-/// anywhere else it would strip keywords the other provider's documents
-/// explicitly support (OpenAI, for one, documents `minItems`/`maxItems`) and
-/// remove optional properties no other provider's contract asks to remove.
-/// Provider typing plus the official host keeps a misconfigured
-/// `provider`/`base_url` entry from receiving DeepSeek-only reshaping.
-///
-/// Source: the DeepSeek strict function-calling contract, "`strict` Mode
-/// (Beta)" (<https://api-docs.deepseek.com/guides/tool_calls/>, fetched
-/// 2026-11-05).
-pub fn route_is_official_deepseek_family(provider: ApiProvider, base_url: &str) -> bool {
-    if !matches!(
-        provider,
-        ApiProvider::Deepseek | ApiProvider::DeepseekCN | ApiProvider::DeepseekAnthropic
-    ) {
-        return false;
-    }
-    url_is_official_deepseek_host(base_url)
-}
-
 // The canonical DeepSeek URL sets live in the config crate as the single
 // source (`codewhale_config::DEEPSEEK_CANONICAL_*`), and the official
 // matcher there derives from the same lists, so the two crates cannot drift
@@ -1122,24 +1094,44 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
     official_host("https://api.deepseek.com")
 }
 
-/// Whether the DeepSeek strict tool pipeline (schema reshaping plus
-/// `tool_choice: "required"`) acts on a route: the user flag AND the
-/// official-route gate. The engine turn-surface build, the child sub-agent
-/// surface, and the doctor are all meant to answer through this one
-/// predicate — at this layer the predicate and its pins land first, and
-/// their call sites land with this stack's engine, subagent, and doctor
-/// layers — so there is no second
-/// composition to drift. The surfaces still choose their own
-/// ARGUMENTS: the engine feeds the session provider with the resolved
-/// route's URL, the child feeds its own config's provider and URL (the
-/// per-turn children receive the route-scoped config, off-turn follow-ups
-/// the engine session config), the doctor the launch identity. Every
-/// divergence so far fails closed (an out-of-scope judgment only ever
-/// strips reshaping or downgrades `tool_choice`), and the doctor's route
-/// report names which surface it answered from — but "the surfaces can
-/// never disagree" holds for the predicate, not for the arguments.
-pub fn strict_tool_mode_for_route(flag: bool, provider: ApiProvider, base_url: &str) -> bool {
-    flag && route_is_official_deepseek_family(provider, base_url)
+/// Whether the DeepSeek beta strict pipeline acts on a route.
+///
+/// Requires the user flag, a Chat DeepSeek provider type (`Deepseek` or
+/// `DeepseekCN`, excluding `DeepseekAnthropic`), the bound transport client's
+/// `ChatCompletions` wire format (excluding `Responses` and `AnthropicMessages`
+/// wires, whose serializers do not carry beta Chat `strict: true` semantics),
+/// the canonical beta base URL (`https://api.deepseek.com/beta`), and
+/// `path_suffix` unset (`None`). Using the canonical beta predicate keeps this
+/// gate aligned with the Chat serializer's strict-flag retention rule, so
+/// reshaping can never run on a URL that strips `strict`. Custom relays/gateways
+/// on non-canonical URLs are excluded.
+///
+/// `path_suffix` must be `None` because `chat_completions_url` selects
+/// `beta/chat/completions` only when `path_suffix.is_none()`. The gate also
+/// conservatively refuses every explicit `Some(...)` suffix — even `""` or
+/// `"/beta/chat/completions"`, which `api_url_with_suffix` would spell onto
+/// the canonical beta path — so explicit path overrides never opt in.
+///
+/// Callers MUST pass the transport client's bound `wire_format`, effective
+/// `base_url`, and `path_suffix`, not `provider_wire_format_for_config` (which
+/// returns `ChatCompletions` for ModelAware `Deepseek`/`DeepseekCN` even when a
+/// model like `deepseek-v4-flash` resolves to Responses on `/responses`).
+///
+/// Strict schema projection is also request-wide all-or-nothing at the catalog
+/// funnel (`active_tools_for_request`): `strict: true` tools are shipped only
+/// when every active tool shapes cleanly; otherwise the unshaped non-strict
+/// catalog is sent.
+pub fn strict_tool_mode_for_route(
+    flag: bool,
+    provider: ApiProvider,
+    base_url: &str,
+    wire: codewhale_config::provider::WireFormat,
+    path_suffix: Option<&str>,
+) -> bool {
+    flag && matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN)
+        && wire == codewhale_config::provider::WireFormat::ChatCompletions
+        && path_suffix.is_none()
+        && deepseek_base_url_is_canonical_beta(base_url)
 }
 
 /// Reject a provider/model tuple that we can be confident is invalid *before*
@@ -3505,36 +3497,68 @@ pub struct Config {
     pub mcp_oauth_callback_url: Option<String>,
     pub notes_path: Option<String>,
     pub memory_path: Option<String>,
-    /// When true, set `tool_choice: "required"` and opt compatible function
-    /// schemas into DeepSeek beta strict mode — meant to be effective only
-    /// on official DeepSeek-family routes (provider-typed DeepSeek on the
-    /// `api.deepseek.com` host; the scope gate is
-    /// `strict_tool_mode_for_route`), because the schema reshaping
-    /// follows DeepSeek's strict documents and would otherwise strip
-    /// keywords other providers document (e.g. OpenAI's
-    /// `minItems`/`maxItems`). At this stack layer every consuming surface
-    /// still keys on the bare flag — the route-gated wiring lands with this
-    /// stack's engine, subagent, and doctor layers. On gated routes
-    /// optional parameters are removed from the schema (reported in the
-    /// tool description), non-numeric `const` values land on `enum`, and
-    /// `dependentRequired` tables are stripped, per the strict contract.
-    /// Schemas the strict subset cannot represent faithfully — root
-    /// alternatives, required nullables (`nullable` / null-type union
-    /// branches), or tools whose runtime demands schema-optional parameters
-    /// (`update_goal`, `send_later`, `agents/message`, `agents/followup`,
-    /// `agent`, `Web`) — stay non-strict: they keep their original schema,
-    /// and a tool that declares `strict: false` is exempt on every
-    /// provider: it keeps its declared schema and is never sent as strict.
-    /// `tool_choice` is to follow the route gate on the parent turn
-    /// surface, not per-tool outcomes: it stays `required` on an in-scope
-    /// route even when some tools fail closed, and falls back to `auto`
-    /// only when the route itself is out of scope. (The child sub-agent
-    /// surface requests with `auto`, thinking-mode chat requests may drop
-    /// `tool_choice` entirely, and the `/preview-request` surface keys on
-    /// the bare flag at this layer — pre-existing surfaces this field does
-    /// not change. The schema-reshaping contract already exists and is
-    /// flag-gated today; only the route-gated wiring of it lands with the
-    /// stack's later layers.)
+    /// When true, opt compatible tool sets into DeepSeek beta strict mode on
+    /// canonical `/beta` Chat-only routes (`strict_tool_mode_for_route`):
+    /// provider `Deepseek` or `DeepseekCN`, the bound transport client's wire
+    /// format is `ChatCompletions` (never Responses or Anthropic Messages),
+    /// the effective base URL is canonical `https://api.deepseek.com/beta`,
+    /// and `path_suffix` is unset. The gate is wired into the engine turn
+    /// surface and its per-step rebuild, the child sub-agent request surface,
+    /// and `/preview-request`. Out-of-route providers, hosts, non-beta URLs,
+    /// and non-Chat wires never run DeepSeek strict reshaping. The ACP outbound
+    /// tool listing uses the raw catalog and does not pass through the funnel.
+    ///
+    /// Strict schema projection applies per active request tool set on an
+    /// all-or-nothing basis at the catalog funnel (`active_tools_for_request`):
+    /// `strict: true` is sent only when every active tool shapes cleanly and
+    /// none opts out or is wall-exempt. If any active tool refuses, is
+    /// wall-exempted, or declares `strict: Some(false)`, the whole active set
+    /// ships unshaped with no wire `strict` key on non-Moonshot Chat; a mixed
+    /// `strict: true` + non-strict set is never shipped. Because fallback has
+    /// no `strict: true` function, `chat_completions_url` routes fallback
+    /// requests to standard `/v1/chat/completions` rather than
+    /// `beta/chat/completions`. Stock parent and child catalogs normally fall
+    /// back: `tool_search` always carries `strict: false`, wall tools
+    /// (`read`/`bash`/`todo_write`) are eager by default, and `agent` and MCP
+    /// tools declare `strict: false`. Strict `strict: true` projection applies
+    /// to active sets narrowed (for example via `allowed_tools`) to exclude
+    /// wall, opt-out, and refusing tools. When the active set shapes cleanly,
+    /// optional properties are removed and reported in the tool description,
+    /// string `const` values land on singleton `enum`, and every shipped object
+    /// sets `additionalProperties: false` with all remaining properties in
+    /// `required`.
+    ///
+    /// Schemas outside the documented strict allowlist (root unions/`anyOf`,
+    /// `oneOf`/`allOf`/`not`/conditionals, `nullable`/null types, non-whitelisted
+    /// formats, length/count bounds, explicit non-false `additionalProperties`,
+    /// unsupported `dependencies`, unresolved or non-local `$ref`, bare-`$ref`
+    /// alias definitions, dangling `required`, etc.) fail closed with
+    /// `strict: None`, keeping their input schema and description unchanged at
+    /// preparation time. Annotation-only siblings (`title`, `$comment`,
+    /// `default`, `examples` on typed nodes; `title`/`$comment`/`default`/
+    /// `examples` on `$ref`/`anyOf` — plus `description` on `$ref`) are dropped
+    /// rather than refused, matching server normalization. Native registry
+    /// catalogs are sanitized by `ToolRegistry` before reaching the strict
+    /// builder, so this fail-closed "verbatim" guarantee refers to the builder
+    /// input / catalog at preparation time, not raw `ToolSpec::input_schema()`.
+    ///
+    /// The wall-exempt `STRICT_UNUSABLE_TOOLS` (`Git`, `Run`, `bash`, `notify`,
+    /// `read`, `read_media`, `start_registry_mcp_server`, `todo_write`,
+    /// `update_goal`) are tools whose runtime contracts consume schema-optional
+    /// parameters or self-instructed continuation/zoom fields; they skip strict
+    /// shaping. Author `strict: Some(false)` opt-outs are likewise skipped
+    /// verbatim by the strict pass, and on Chat their wire schemas still go
+    /// through the serializer's explicit non-strict normalization (non-Moonshot
+    /// Chat strips `strict: false`).
+    ///
+    /// On an in-scope parent turn under `Auto`, `tool_choice` is `required` on
+    /// the wire only when strict projection committed AND DeepSeek thinking is
+    /// explicitly disabled on the wire (`off`/`disabled`/`none`/`false` tiers);
+    /// `Auto` fallback sends unforced `tool_choice` (`auto`). When thinking is
+    /// enabled or omitted/defaulted on, `required` and named `tool_choice` are
+    /// omitted from the wire while `"none"` still ships (omitted `"auto"` is
+    /// identical to the server default `auto`). Child sub-agents keep `auto`
+    /// when `tool_choice` is sent.
     pub strict_tool_mode: Option<bool>,
     /// Kill switch for the Moonshot relaxed tool lane (round-10 review
     /// disposition): when true, tools declaring `strict: false` lose the

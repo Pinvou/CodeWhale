@@ -187,6 +187,9 @@ impl ProviderNativeSearchClient {
             .json::<Value>()
             .await
             .context("provider-native web search returned invalid JSON")?;
+        // Final-result admission boundary after the body read (see
+        // `DeepSeekClient::ensure_admission_current`).
+        self.inner.ensure_admission_current()?;
         let mut parsed = match self.inner.api_provider {
             ApiProvider::Openai
             | ApiProvider::Xai
@@ -227,10 +230,12 @@ impl ProviderNativeSearchClient {
             })
             .await
             .context("provider-native web search request failed")?;
-        response
+        let payload = response
             .json::<Value>()
             .await
-            .context("provider-native web search returned invalid JSON")
+            .context("provider-native web search returned invalid JSON")?;
+        self.inner.ensure_admission_current()?;
+        Ok(payload)
     }
 
     pub(super) async fn get_json(&self, url: &str) -> Result<Value> {
@@ -252,10 +257,12 @@ impl ProviderNativeSearchClient {
             })
             .await
             .context("provider-native web search request failed")?;
-        response
+        let payload = response
             .json::<Value>()
             .await
-            .context("provider-native web search returned invalid JSON")
+            .context("provider-native web search returned invalid JSON")?;
+        self.inner.ensure_admission_current()?;
+        Ok(payload)
     }
 }
 

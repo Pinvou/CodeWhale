@@ -4955,7 +4955,21 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
             matches!(
                 normalized.as_str(),
                 DEFAULT_MOONSHOT_BASE_URL | MOONSHOT_CN_BASE_URL
-            ) || moonshot_base_url_uses_kimi_code(base_url)
+            )
+                // Bare official Moonshot authorities are the same first-party
+                // route: the client appends `/v1` before dialing, matching
+                // `is_exact_moonshot_platform_route`. Both gates consume the
+                // same authority list; unlike that exact gate, this matcher
+                // deliberately rejects surrounding whitespace (see the
+                // comment above).
+                || provider::MOONSHOT_BARE_OFFICIAL_AUTHORITIES
+                    .iter()
+                    .any(|authority| {
+                        normalized
+                            .strip_prefix("https://")
+                            .is_some_and(|host| host.eq_ignore_ascii_case(authority))
+                    })
+                || moonshot_base_url_uses_kimi_code(base_url)
         }
         ProviderKind::Minimax => {
             matches!(normalized.as_str(), DEFAULT_MINIMAX_BASE_URL)

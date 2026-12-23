@@ -125,14 +125,24 @@ reasoning_effort = "max"
 #   show_tool_details = false
 
 # ─────────────────────────────────────────────────────────────────────────────────
-# Moonshot tool-schema handling (root-level keys — keep them above any [table])
+# Tool-schema handling (root-level keys — keep them above any [table])
 # ─────────────────────────────────────────────────────────────────────────────────
-# Opt every strict-eligible tool into the stricter tool schema handling
-# across providers (default false). A tool that declares
-# `strict: false` in its implementation opts out on EVERY provider, not only
-# on Moonshot. Note the deliberate conflict: with this on, every tool-bearing
-# turn sends `tool_choice: "required"`, which the legacy Moonshot K2 routes
-# refuse locally — pair this setting with a K3-series model.
+# DeepSeek strict tool mode (default false). Active only for `deepseek` or
+# `deepseek-cn` whose bound client wire is Chat Completions at canonical
+# https://api.deepseek.com/beta with no `path_suffix` override — never Responses
+# routes such as `deepseek-v4-flash` on `/beta`. Strict shaping is all-or-nothing
+# across the active request tools: every active tool ships `strict: true` only
+# when all of them shape cleanly without wall hits or `strict: false` opt-outs;
+# otherwise the whole active set ships unshaped without a wire `strict` key (mixed
+# sets are rejected by DeepSeek with HTTP 400) and goes to `/v1/chat/completions`.
+# Stock catalogs (wall `read`/`bash`/`todo_write` and `tool_search`/`agent` opt-outs)
+# normally fall back; narrow `allowed_tools` excluding those can commit strict.
+# Out-of-route routes are not reshaped. Under `tool_schema_policy = "auto"`,
+# parent `tool_choice` is `required` on the wire only when strict commits and
+# thinking is explicitly disabled (`off`/`disabled`/`none`/`false`); `Auto`
+# fallback is unforced. While thinking is on or unset, `required`, named, and
+# `auto` `tool_choice` are omitted (server default `auto`) and `none` ships; child
+# sub-agents send `auto` when thinking is off and omit it while thinking is on.
 # strict_tool_mode = false
 
 # Kill switch for the Moonshot relaxed tool lane (Moonshot only, default

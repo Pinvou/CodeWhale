@@ -2392,8 +2392,8 @@ pub(crate) fn build_chat_wire_body_with_policy(
             body["tools"] = json!(chat_tools);
         }
     }
-    if should_send_tool_choice_for_chat(provider, request.reasoning_effort.as_deref())
-        && let Some(choice) = request.tool_choice.as_ref()
+    if let Some(choice) = request.tool_choice.as_ref()
+        && should_send_tool_choice_for_chat(provider, request.reasoning_effort.as_deref(), choice)
         && let Some(mut mapped) = map_tool_choice_for_chat(
             choice,
             matches!(provider, crate::config::ApiProvider::Moonshot)
@@ -4710,9 +4710,9 @@ fn deepseek_base_url_supports_strict_tools(base_url: &str) -> bool {
     // classifier (`known_deepseek_base_url_kind`) and the beta routing, so the
     // strip set cannot drift from the surfaces that report on it. Only the
     // beta endpoints document strict mode, so the strip fires on canonical
-    // non-beta URLs only. Official paths outside the canonical sets keep the
-    // flag the route gate set, and the doctor reports the flag as sent on such
-    // routes (its out-of-canonical verdict).
+    // non-beta URLs only. Non-canonical paths keep whatever authored `strict`
+    // flag is on the `Tool`; strict-mode schema projection itself only runs
+    // behind `strict_tool_mode_for_route` on canonical beta.
     let is_beta = crate::config::deepseek_base_url_is_canonical_beta(base_url);
     let is_canonical_deepseek = crate::config::deepseek_base_url_is_canonical(base_url);
     !is_canonical_deepseek || is_beta
@@ -4923,11 +4923,31 @@ fn map_tool_choice_for_chat(choice: &Value, map_any_to_required: bool) -> Option
     }
 }
 
-fn should_send_tool_choice_for_chat(provider: ApiProvider, effort: Option<&str>) -> bool {
+/// DeepSeek defaults omitted `thinking` fields to thinking enabled, where
+/// `"required"` and named `tool_choice` are rejected with HTTP 400 while
+/// `"none"` remains supported. Send `tool_choice` when a known `deepseek_effort`
+/// tier explicitly disables thinking on Chat — the exact tier for which
+/// `apply_deepseek_chat_reasoning_effort` writes `thinking: {"type": "disabled"}`
+/// — and otherwise send only `"none"`. Omitting `"none"` would silently turn
+/// an explicit tool prohibition into the server's default `"auto"`; omitting
+/// `"auto"` has identical server semantics to sending it (server defaults to
+/// `auto` when tools are present), and omitting `"required"`/named avoids 400.
+/// Non-DeepSeek providers keep sending `tool_choice` unchanged.
+fn should_send_tool_choice_for_chat(
+    provider: ApiProvider,
+    effort: Option<&str>,
+    choice: &Value,
+) -> bool {
     if !matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN) {
         return true;
     }
-    !reasoning_effort_enables_thinking(effort)
+    if effort
+        .and_then(super::deepseek_effort::deepseek_effort_tier)
+        .is_some_and(|tier| !tier.chat_thinking_enabled())
+    {
+        return true;
+    }
+    choice.as_str() == Some("none") || choice.get("type").and_then(Value::as_str) == Some("none")
 }
 
 fn reasoning_effort_enables_thinking(effort: Option<&str>) -> bool {
@@ -5991,7 +6011,24 @@ fn parse_chat_message_for_route_with_owners(
                 function
                     .and_then(|f| f.get("arguments"))
                     .and_then(Value::as_str)
-                    .map(|raw| serde_json::from_str(raw).unwrap_or(Value::String(raw.to_string())))
+                    .map(|raw| {
+                        // Malformed non-JSON arguments stay a string input for
+                        // non-Moonshot providers, but must be bounded like the
+                        // Moonshot sentinel: the blocking child loop stores
+                        // this value in assistant history, checkpoints, and
+                        // replayed requests, so a hostile multi-megabyte
+                        // buffer would flood all three. Small payloads stay
+                        // verbatim; oversized ones keep a 4 KiB char-boundary
+                        // prefix plus the byte-count receipt. The repair ladder
+                        // (`arg_repair::MAX_ARG_LEN` 1 MiB) only runs in the
+                        // streaming `parse_tool_input`, never on this blocking
+                        // fallback, so clamping here loses no repairable input.
+                        serde_json::from_str(raw).unwrap_or_else(|_| {
+                            Value::String(
+                                crate::core::engine::bounded_malformed_tool_arguments_payload(raw),
+                            )
+                        })
+                    })
                     .unwrap_or(Value::Null)
             };
             let caller = call.get("caller").and_then(|v| {
@@ -7027,33 +7064,197 @@ mod stream_diagnostics_tests {
 
     #[test]
     fn deepseek_thinking_omits_tool_choice() {
-        for effort in [Some("high"), Some("max"), Some("medium"), Some("")] {
+        let required_choice = json!("required");
+        for effort in [
+            None,
+            Some("high"),
+            Some("max"),
+            Some("medium"),
+            Some(""),
+            Some("unknown"),
+        ] {
             assert!(
-                !should_send_tool_choice_for_chat(ApiProvider::Deepseek, effort),
-                "DeepSeek thinking rejects explicit tool_choice for {effort:?}"
+                !should_send_tool_choice_for_chat(ApiProvider::Deepseek, effort, &required_choice),
+                "DeepSeek thinking rejects required tool_choice for {effort:?}"
             );
             assert!(
-                !should_send_tool_choice_for_chat(ApiProvider::DeepseekCN, effort),
-                "DeepSeek CN thinking rejects explicit tool_choice for {effort:?}"
+                !should_send_tool_choice_for_chat(
+                    ApiProvider::DeepseekCN,
+                    effort,
+                    &required_choice
+                ),
+                "DeepSeek CN thinking rejects required tool_choice for {effort:?}"
             );
         }
 
         for effort in [
-            None,
             Some("off"),
             Some("disabled"),
             Some("none"),
             Some("false"),
+            Some(" OFF "),
         ] {
             assert!(should_send_tool_choice_for_chat(
                 ApiProvider::Deepseek,
-                effort
+                effort,
+                &required_choice
+            ));
+            assert!(should_send_tool_choice_for_chat(
+                ApiProvider::DeepseekCN,
+                effort,
+                &required_choice
             ));
         }
-        assert!(should_send_tool_choice_for_chat(
-            ApiProvider::Openrouter,
-            Some("high")
-        ));
+        for effort in [None, Some("high")] {
+            for provider in [ApiProvider::Openrouter, ApiProvider::Openai] {
+                assert!(should_send_tool_choice_for_chat(
+                    provider,
+                    effort,
+                    &required_choice
+                ));
+            }
+            assert!(should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!("none")
+            ));
+            assert!(should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!({"type": "none"})
+            ));
+            assert!(!should_send_tool_choice_for_chat(
+                ApiProvider::DeepseekCN,
+                effort,
+                &json!("auto")
+            ));
+            assert!(!should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!({"type": "auto"})
+            ));
+            assert!(!should_send_tool_choice_for_chat(
+                ApiProvider::Deepseek,
+                effort,
+                &json!({"type": "function", "function": {"name": "probe"}})
+            ));
+        }
+    }
+
+    #[test]
+    fn deepseek_tool_choice_wire_matches_explicit_thinking_disable() {
+        let request_with_effort = |effort: Option<&str>| MessageRequest {
+            model: "deepseek-chat".to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "probe".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            max_tokens: 64,
+            system: None,
+            tools: Some(vec![Tool {
+                tool_type: Some("function".to_string()),
+                name: "probe".to_string(),
+                description: "Probe tool.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }),
+                allowed_callers: None,
+                defer_loading: None,
+                input_examples: None,
+                strict: None,
+                cache_control: None,
+            }]),
+            tool_choice: Some(json!("required")),
+            metadata: None,
+            thinking: None,
+            reasoning_effort: effort.map(str::to_owned),
+            stream: None,
+            temperature: None,
+            top_p: None,
+        };
+
+        for effort in [None, Some("high"), Some("low"), Some("unknown")] {
+            let body = build_chat_wire_body(
+                &request_with_effort(effort),
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                false,
+            )
+            .expect("DeepSeek wire body")
+            .body;
+            assert!(body.get("tool_choice").is_none(), "{effort:?}: {body}");
+        }
+
+        for effort in [Some("off"), Some("disabled"), Some("none"), Some("false")] {
+            let body = build_chat_wire_body(
+                &request_with_effort(effort),
+                ApiProvider::Deepseek,
+                "https://api.deepseek.com/beta",
+                false,
+            )
+            .expect("DeepSeek wire body")
+            .body;
+            assert_eq!(body["tool_choice"], json!("required"), "{effort:?}");
+            assert_eq!(body["thinking"], json!({"type": "disabled"}), "{effort:?}");
+            assert!(body.get("reasoning_effort").is_none(), "{effort:?}");
+        }
+
+        let request_with = |effort: Option<&str>, choice: serde_json::Value| MessageRequest {
+            tool_choice: Some(choice),
+            reasoning_effort: effort.map(str::to_owned),
+            ..request_with_effort(effort)
+        };
+        for effort in [None, Some("high")] {
+            for choice in [json!("none"), json!({"type": "none"})] {
+                let body = build_chat_wire_body(
+                    &request_with(effort, choice.clone()),
+                    ApiProvider::Deepseek,
+                    "https://api.deepseek.com/beta",
+                    false,
+                )
+                .expect("DeepSeek wire body")
+                .body;
+                assert_eq!(
+                    body["tool_choice"],
+                    json!("none"),
+                    "{effort:?} {choice}: {body}"
+                );
+            }
+            for suppressed in [
+                json!("required"),
+                json!("auto"),
+                json!({"type": "auto"}),
+                json!({"type": "function", "function": {"name": "probe"}}),
+            ] {
+                let body = build_chat_wire_body(
+                    &request_with(effort, suppressed.clone()),
+                    ApiProvider::Deepseek,
+                    "https://api.deepseek.com/beta",
+                    false,
+                )
+                .expect("DeepSeek wire body")
+                .body;
+                assert!(
+                    body.get("tool_choice").is_none(),
+                    "{effort:?} {suppressed}: {body}"
+                );
+            }
+        }
+        let padded_off = build_chat_wire_body(
+            &request_with(Some(" OFF "), json!("required")),
+            ApiProvider::Deepseek,
+            "https://api.deepseek.com/beta",
+            false,
+        )
+        .expect("DeepSeek wire body")
+        .body;
+        assert_eq!(padded_off["tool_choice"], json!("required"));
+        assert_eq!(padded_off["thinking"], json!({"type": "disabled"}));
     }
 
     #[test]
@@ -14608,6 +14809,94 @@ mod image_block_wire_tests {
         assert_eq!(wire[0]["tool_calls"][1]["id"], json!("call-b"));
         assert_eq!(wire[1]["tool_call_id"], json!("call-a"));
         assert_eq!(wire[2]["tool_call_id"], json!("call-b"));
+    }
+
+    /// [P2 follow-up] The blocking decoder's non-Moonshot fallback keeps
+    /// malformed arguments as a raw string input; that string is persisted in
+    /// child history and replayed, so it must share the malformed-arguments
+    /// sentinel's 4 KiB prefix + byte-count receipt bound instead of carrying
+    /// a multi-megabyte provider payload at full size.
+    #[test]
+    fn non_moonshot_blocking_decoder_bounds_oversized_malformed_tool_arguments() {
+        let raw = format!("{{\"path\":\"unterminated{}", "x".repeat(64 * 1024));
+        assert!(raw.len() > 64 * 1024);
+        for (provider, base_url) in [
+            (ApiProvider::Openai, ""),
+            (
+                ApiProvider::Openrouter,
+                crate::config::DEFAULT_OPENROUTER_BASE_URL,
+            ),
+        ] {
+            let payload = json!({
+                "choices": [{"message": {"tool_calls": [
+                    {"id": "call-huge", "function": {"name": "read", "arguments": raw.clone()}}
+                ]}}]
+            });
+            let parsed = super::parse_chat_message_for_route(&payload, provider, base_url)
+                .expect("the blocking response parses");
+            assert!(
+                parsed.malformed_tool_arguments.is_none(),
+                "{provider:?}: non-Moonshot keeps its existing contract"
+            );
+            let ContentBlock::ToolUse { input, .. } = &parsed.content[0] else {
+                panic!("expected a tool_use block: {parsed:?}");
+            };
+            let stored = input
+                .as_str()
+                .expect("non-Moonshot malformed arguments stay a string input");
+            assert_eq!(
+                stored,
+                format!("{}…[truncated: {} bytes total]", &raw[..4096], raw.len()),
+                "{provider:?}: oversized malformed raw arguments must be bounded \
+                 with the original byte count announced"
+            );
+            assert!(stored.len() < 8 * 1024, "{provider:?}: {stored:?}");
+
+            // The same bounded value is what child history replays on the
+            // follow-up request, so the wire arguments stay bounded too.
+            let messages = vec![
+                Message {
+                    role: Role::Assistant,
+                    content: parsed.content.clone(),
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "call-huge".to_string(),
+                        content: "invalid input".to_string(),
+                        is_error: Some(true),
+                        content_blocks: None,
+                    }],
+                },
+            ];
+            let wire = build_chat_messages(None, &messages, "gpt-4o");
+            let wire_args = wire[0]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .expect("assistant tool-call arguments");
+            assert!(
+                wire_args.len() < 16 * 1024,
+                "{provider:?}: replayed arguments must stay bounded, got {} bytes",
+                wire_args.len()
+            );
+            assert!(
+                wire_args.contains(&format!("…[truncated: {} bytes total]", raw.len())),
+                "{provider:?}: replayed arguments must carry the original-size receipt"
+            );
+        }
+
+        // Control: sub-cap malformed payloads stay verbatim (no receipt).
+        let small = "{\"path\":\"unterminated";
+        let payload = json!({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "call-small", "function": {"name": "read", "arguments": small}}
+            ]}}]
+        });
+        let parsed = super::parse_chat_message_for_route(&payload, ApiProvider::Openai, "")
+            .expect("the blocking response parses");
+        let ContentBlock::ToolUse { input, .. } = &parsed.content[0] else {
+            panic!("expected a tool_use block: {parsed:?}");
+        };
+        assert_eq!(input, &serde_json::Value::String(small.to_string()));
     }
 
     fn text_block(text: &str) -> ContentBlock {
