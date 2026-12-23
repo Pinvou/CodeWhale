@@ -5932,13 +5932,7 @@ impl Engine {
             apply_registry_first_shell_guidance(&mut catalog);
         }
         let strict_tool_mode = route.client.as_ref().is_some_and(|client| {
-            crate::config::strict_tool_mode_for_route(
-                self.config.strict_tool_mode,
-                client.api_provider(),
-                client.base_url(),
-                client.wire_format(),
-                client.path_suffix(),
-            )
+            client.deepseek_strict_tools_route_ok(self.config.strict_tool_mode)
         });
         let surface = ToolSurfacePolicy::new(
             tool_registry,

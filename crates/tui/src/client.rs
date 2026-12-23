@@ -3259,6 +3259,16 @@ impl DeepSeekClient {
         self.path_suffix.as_deref()
     }
 
+    pub(crate) fn deepseek_strict_tools_route_ok(&self, flag: bool) -> bool {
+        crate::config::strict_tool_mode_for_route(
+            flag,
+            self.api_provider(),
+            self.base_url(),
+            self.wire_format(),
+            self.path_suffix(),
+        )
+    }
+
     /// Prepare — but do not send — the exact outbound request for `request`.
     ///
     /// This is *the* outbound seam (#1004). Production dispatch
@@ -15976,6 +15986,37 @@ mod tests {
                 .is_none(),
             "a matching protocol must not rebuild the client"
         );
+    }
+
+    #[test]
+    fn deepseek_strict_tools_route_ok_tracks_bound_transport_facts() {
+        let (_config, route) =
+            deepseek_route_for_test("https://api.deepseek.com/beta", "deepseek-v4-pro");
+        let client = DeepSeekClient::new(&route.config).expect("pro client resolves");
+        assert!(client.deepseek_strict_tools_route_ok(true));
+        assert!(!client.deepseek_strict_tools_route_ok(false));
+
+        let mut cn_client = client.clone();
+        cn_client.api_provider = ApiProvider::DeepseekCN;
+        assert!(cn_client.deepseek_strict_tools_route_ok(true));
+        assert!(!cn_client.deepseek_strict_tools_route_ok(false));
+
+        let mut suffix_client = client.clone();
+        suffix_client.path_suffix = Some("/custom/chat".to_string());
+        assert!(!suffix_client.deepseek_strict_tools_route_ok(true));
+
+        let rebound = client
+            .rebound_for_model_protocol(Some(&route.config), "deepseek-v4-flash")
+            .expect("flash rebind resolves")
+            .expect("flash changes protocol");
+        assert_eq!(rebound.wire_format(), WireFormat::Responses);
+        assert!(!rebound.deepseek_strict_tools_route_ok(true));
+
+        let (_non_beta_cfg, non_beta_route) =
+            deepseek_route_for_test("https://api.deepseek.com", "deepseek-v4-pro");
+        let non_beta_client =
+            DeepSeekClient::new(&non_beta_route.config).expect("non-beta client resolves");
+        assert!(!non_beta_client.deepseek_strict_tools_route_ok(true));
     }
 
     #[test]

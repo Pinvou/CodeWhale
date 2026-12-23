@@ -491,10 +491,20 @@ const STRICT_UNUSABLE_TOOLS: &[&str] = &[
     "bash",
     "notify",
     "read",
+    "read_media",
     "start_registry_mcp_server",
     "todo_write",
     "update_goal",
 ];
+
+/// True when at least one tool is guaranteed to make strict preparation fail
+/// (`strict: Some(false)` or wall membership), letting callers skip the
+/// clone-and-build pass without changing fallback results.
+pub(crate) fn has_strict_opt_out_or_wall(tools: &[Tool]) -> bool {
+    tools.iter().any(|tool| {
+        tool.strict == Some(false) || STRICT_UNUSABLE_TOOLS.contains(&tool.name.as_str())
+    })
+}
 
 /// The five `format` values DeepSeek's strict document enumerates for strings.
 const STRICT_STRING_FORMATS: &[&str] = &["email", "hostname", "ipv4", "ipv6", "uuid"];
@@ -572,6 +582,7 @@ pub fn prepare_tools_for_strict_mode(tools: &mut [Tool]) -> bool {
 /// `active_tools_for_request` owns request-wide all-or-nothing strict gating;
 /// tool callers that need per-tool `strict` flags, the tool-name wall, or
 /// removal notes should use [`prepare_tools_for_strict_mode`].
+#[cfg(test)]
 pub fn sanitize_for_strict(schema: &mut Value) {
     if let Some((built, _)) = build_strict_tool_schema(schema) {
         *schema = built;
@@ -675,13 +686,14 @@ fn build_strict_tool_schema(schema: &Value) -> Option<(Value, Option<String>)> {
     let defs_map = builder.definitions;
     while let Some(name) = builder.pending_defs.pop_front() {
         let def_value = defs_map?.get(&name)?;
-        if !def_value.is_object() {
+        // Bare-`$ref` definitions only alias another reference. Refusing them
+        // keeps every `$ref` one hop from a concrete schema and rules out pure
+        // reference cycles or long alias chains downstream validators recurse on.
+        if !def_value.is_object() || def_value.get("$ref").is_some() {
             return None;
         }
-        builder.path.push("$def".to_string());
         builder.path.push(name.clone());
         let built = builder.build_node(def_value, false)?;
-        builder.path.pop();
         builder.path.pop();
         built_defs.insert(name, built);
     }
@@ -776,10 +788,7 @@ impl<'a> StrictSchemaBuilder<'a> {
         let obj = schema.as_object()?;
 
         if obj.contains_key("anyOf") {
-            if is_root || !ensure_strict_keys(obj, &["anyOf", "description"], false) {
-                return None;
-            }
-            if obj.get("description").is_some_and(|v| !v.is_string()) {
+            if is_root || !ensure_strict_keys(obj, &["anyOf"], true) {
                 return None;
             }
             let branches = obj.get("anyOf")?.as_array()?;
@@ -803,7 +812,10 @@ impl<'a> StrictSchemaBuilder<'a> {
         }
 
         if obj.contains_key("$ref") {
-            if !ensure_strict_keys(obj, &["$ref"], false) {
+            // Annotation siblings are ignored by server `$ref` normalization;
+            // emit a bare canonical `$ref` rather than refusing the whole set.
+            // Constraint siblings (e.g. `type`, `enum`, `pattern`) still refuse.
+            if !ensure_strict_keys(obj, &["$ref"], true) {
                 return None;
             }
             let reference = obj.get("$ref")?.as_str()?;
@@ -1014,9 +1026,7 @@ impl<'a> StrictSchemaBuilder<'a> {
                 }
                 Some(Value::Bool(false)) => emit_inclusive = inclusive,
                 Some(Value::Number(_)) => {
-                    if inclusive.is_some() {
-                        return None;
-                    }
+                    emit_inclusive = inclusive;
                     emit_exclusive = exclusive;
                 }
                 Some(_) => return None,
@@ -1102,7 +1112,9 @@ fn note_safe_fragment(raw: &str) -> String {
             || ch.is_whitespace()
             || matches!(
                 ch,
-                '\u{200b}'..='\u{200f}'
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
                     | '\u{2028}'..='\u{202e}'
                     | '\u{2060}'..='\u{206f}'
                     | '\u{feff}'
@@ -1125,6 +1137,7 @@ fn strict_removal_note(removed: &[String]) -> Option<String> {
         .map(|name| note_safe_fragment(name))
         .collect();
     names.sort();
+    names.dedup();
     let omitted = names.len().saturating_sub(STRICT_NOTE_MAX_NAMES);
     names.truncate(STRICT_NOTE_MAX_NAMES);
     let listed = names
@@ -18800,7 +18813,7 @@ mod strict_core_allowlist_tests {
             !defs.contains_key("UnusedBad"),
             "unreferenced definition omitted, not shaped"
         );
-        assert!(tools[0].description.contains("$def.Item.opt"));
+        assert!(tools[0].description.contains("`Item.opt`"));
 
         assert_strict_valid(
             shipped,
@@ -19059,15 +19072,44 @@ mod strict_core_allowlist_tests {
     }
 
     #[test]
-    fn strict_dual_inclusive_and_exclusive_bounds_fail_closed() {
-        for bound_pair in [
-            json!({"type": "number", "minimum": 10, "exclusiveMinimum": 6}),
-            json!({"type": "number", "maximum": 3, "exclusiveMaximum": 6}),
-        ] {
-            let s = json!({"type": "object", "properties": {"p": bound_pair}, "required": ["p"]});
+    fn strict_dual_inclusive_and_numeric_exclusive_bounds_emit_both() {
+        let valid_cases = [
+            (
+                json!({"type": "number", "minimum": 5, "exclusiveMinimum": 6}),
+                json!({"minimum": 5, "exclusiveMinimum": 6}),
+                json!({"p": 7}),
+                vec![json!({"p": 6}), json!({"p": 5})],
+            ),
+            (
+                json!({"type": "integer", "maximum": 10, "exclusiveMaximum": 6}),
+                json!({"maximum": 10, "exclusiveMaximum": 6}),
+                json!({"p": 5}),
+                vec![json!({"p": 6}), json!({"p": 10})],
+            ),
+        ];
+        for (node, expected_keys, good, bad_list) in valid_cases {
+            let s = json!({"type": "object", "properties": {"p": node}, "required": ["p"]});
             let mut t = vec![tool("dual_bounds", s)];
+            assert!(prepare_tools_for_strict_mode(&mut t));
+            for key in expected_keys.as_object().unwrap().keys() {
+                assert_eq!(
+                    t[0].input_schema["properties"]["p"][key],
+                    expected_keys[key]
+                );
+            }
+            let invalid: Vec<Value> = bad_list;
+            assert_strict_valid(&t[0].input_schema, &[good], &invalid);
+        }
+
+        for bad_node in [
+            json!({"type": "number", "exclusiveMinimum": true}),
+            json!({"type": "number", "minimum": "5", "exclusiveMinimum": 6}),
+        ] {
+            let s = json!({"type": "object", "properties": {"p": bad_node}, "required": ["p"]});
+            let mut t = vec![tool("dual_bad", s.clone())];
             assert!(!prepare_tools_for_strict_mode(&mut t));
             assert_eq!(t[0].strict, None);
+            assert_eq!(t[0].input_schema, s);
         }
     }
 
@@ -19178,6 +19220,7 @@ mod strict_core_allowlist_tests {
                 "bash",
                 "notify",
                 "read",
+                "read_media",
                 "start_registry_mcp_server",
                 "todo_write",
                 "update_goal",
@@ -19554,7 +19597,11 @@ mod strict_core_allowlist_tests {
                 "n": {"type": "number", "title": "num title", "examples": [1, 2], "default": 7},
                 "u": {
                     "anyOf": [{"type": "string"}, {"type": "integer"}],
-                    "description": "union doc"
+                    "description": "union doc",
+                    "title": "union title",
+                    "$comment": "union comment",
+                    "default": "dropped union default",
+                    "examples": ["dropped union example"]
                 }
             },
             "required": ["s", "b", "arr", "n", "u"]
@@ -19748,5 +19795,199 @@ mod strict_core_allowlist_tests {
             .map(String::as_str)
             .collect();
         assert_eq!(def_keys, vec!["Alpha", "Zeta"]);
+    }
+
+    #[test]
+    fn strict_read_media_wall_preserves_clean_zoom_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "crop": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "integer"},
+                        "y": {"type": "integer"}
+                    },
+                    "required": ["x", "y"]
+                },
+                "detail": {"type": "string", "enum": ["auto", "low", "high", "original"]}
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        let mut non_wall_name = vec![tool("renamed_clean_media", schema.clone())];
+        assert!(prepare_tools_for_strict_mode(&mut non_wall_name));
+        assert_eq!(non_wall_name[0].strict, Some(true));
+
+        let mut media_tools = vec![tool("read_media", schema.clone())];
+        assert!(!prepare_tools_for_strict_mode(&mut media_tools));
+        assert_eq!(media_tools[0].strict, None);
+        assert_eq!(media_tools[0].input_schema, schema);
+    }
+
+    #[test]
+    fn strict_ref_annotation_siblings_dropped_constraints_refuse() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "item": {
+                    "$ref": "#/$defs/Item",
+                    "description": "item doc",
+                    "title": "item title",
+                    "$comment": "comment",
+                    "default": {"a": "ignored"},
+                    "examples": [{"a": "ignored"}]
+                }
+            },
+            "required": ["item"],
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": ["a"]
+                }
+            }
+        });
+        let mut tools = vec![tool("ref_ann", schema)];
+        assert!(prepare_tools_for_strict_mode(&mut tools));
+        assert_eq!(
+            tools[0].input_schema["properties"]["item"],
+            json!({"$ref": "#/$def/Item"})
+        );
+        assert_strict_valid(
+            &tools[0].input_schema,
+            &[json!({"item": {"a": "ok"}})],
+            &[json!({"item": {}}), json!({"item": {"a": "ok", "b": 1}})],
+        );
+
+        for key in [
+            "type",
+            "enum",
+            "const",
+            "pattern",
+            "minimum",
+            "additionalProperties",
+        ] {
+            let mut constraint = Map::new();
+            constraint.insert("$ref".into(), json!("#/$defs/Item"));
+            let val = match key {
+                "type" => json!("object"),
+                "enum" => json!(["x"]),
+                "const" => json!("x"),
+                "pattern" => json!("^a$"),
+                "minimum" => json!(1),
+                _ => json!(false),
+            };
+            constraint.insert(key.into(), val);
+            let bad = json!({
+                "type": "object",
+                "properties": {"item": Value::Object(constraint)},
+                "required": ["item"],
+                "$def": {"Item": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}}
+            });
+            let mut bad_tools = vec![tool("ref_constraint", bad.clone())];
+            assert!(
+                !prepare_tools_for_strict_mode(&mut bad_tools),
+                "constraint sibling {key} must refuse"
+            );
+            assert_eq!(bad_tools[0].input_schema, bad);
+            assert_eq!(bad_tools[0].strict, None);
+        }
+    }
+
+    #[test]
+    fn strict_bare_ref_definition_bodies_fail_closed() {
+        for (label, defs, prop_ref) in [
+            ("self cycle", json!({"A": {"$ref": "#/$def/A"}}), "#/$def/A"),
+            (
+                "mutual cycle",
+                json!({"A": {"$ref": "#/$def/B"}, "B": {"$ref": "#/$def/A"}}),
+                "#/$def/A",
+            ),
+            (
+                "alias chain",
+                json!({"Alias": {"$ref": "#/$defs/Real"}, "Real": {"type": "string"}}),
+                "#/$def/Alias",
+            ),
+        ] {
+            let schema = json!({
+                "type": "object",
+                "properties": {"p": {"$ref": prop_ref}},
+                "required": ["p"],
+                "$def": defs
+            });
+            let mut tools = vec![tool("ref_alias", schema.clone())];
+            assert!(
+                !prepare_tools_for_strict_mode(&mut tools),
+                "{label} must refuse"
+            );
+            assert_eq!(tools[0].input_schema, schema, "{label} input unchanged");
+            assert_eq!(tools[0].strict, None);
+        }
+    }
+
+    #[test]
+    fn strict_whole_value_depth_cap_bounds_literal_defaults() {
+        let nested_array = |depth: usize| {
+            let mut value = Value::String("leaf".to_string());
+            for _ in 0..depth {
+                value = Value::Array(vec![value]);
+            }
+            value
+        };
+        let schema_for = |default_value: Value| {
+            json!({
+                "type": "object",
+                "properties": {"p": {"type": "string", "default": default_value}},
+                "required": ["p"]
+            })
+        };
+        let shallow_default = schema_for(nested_array(100));
+        assert!(build_strict_tool_schema(&shallow_default).is_some());
+
+        let deep_default = schema_for(nested_array(STRICT_MAX_VALUE_DEPTH + 20));
+        let mut tools = vec![tool("deep_default", deep_default.clone())];
+        assert!(!prepare_tools_for_strict_mode(&mut tools));
+        assert_eq!(tools[0].input_schema, deep_default);
+        assert_eq!(tools[0].strict, None);
+    }
+
+    #[test]
+    fn strict_removal_note_dedupes_labels_and_neutralizes_remaining_format_chars() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a.b": {"type": "string"},
+                "d\u{61c}x\u{ad}y": {"type": "string"},
+                "a": {
+                    "type": "object",
+                    "properties": {
+                        "c": {"type": "string"},
+                        "b": {"type": "string"}
+                    },
+                    "required": ["c"]
+                }
+            },
+            "required": ["a"]
+        });
+        let mut tools = vec![tool("dedup_note", schema)];
+        assert!(prepare_tools_for_strict_mode(&mut tools));
+        let note = tools[0].description.split_once("\n\n").unwrap().1;
+        assert_eq!(
+            note.matches('`').count(),
+            4,
+            "two distinct deduped labels: {note}"
+        );
+        assert!(note.contains("`a.b`"), "{note}");
+        assert!(note.contains("`d x y`"), "{note}");
+        assert!(
+            !note.contains('\u{61c}') && !note.contains('\u{ad}'),
+            "{note}"
+        );
+        assert!(
+            note.ends_with('.'),
+            "no remainder suffix for 2 labels: {note}"
+        );
     }
 }

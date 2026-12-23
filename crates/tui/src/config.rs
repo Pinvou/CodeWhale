@@ -1107,9 +1107,10 @@ pub fn url_is_official_deepseek_host(base_url: &str) -> bool {
 /// on non-canonical URLs are excluded.
 ///
 /// `path_suffix` must be `None` because `chat_completions_url` selects
-/// `beta/chat/completions` only when `path_suffix.is_none()`; any `Some(...)`
-/// suffix — even `""` or `"/beta/chat/completions"` — diverts the request URL
-/// off canonical beta routing through `api_url_with_suffix`.
+/// `beta/chat/completions` only when `path_suffix.is_none()`. The gate also
+/// conservatively refuses every explicit `Some(...)` suffix — even `""` or
+/// `"/beta/chat/completions"`, which `api_url_with_suffix` would spell onto
+/// the canonical beta path — so explicit path overrides never opt in.
 ///
 /// Callers MUST pass the transport client's bound `wire_format`, effective
 /// `base_url`, and `path_suffix`, not `provider_wire_format_for_config` (which
@@ -3510,37 +3511,54 @@ pub struct Config {
     /// Strict schema projection applies per active request tool set on an
     /// all-or-nothing basis at the catalog funnel (`active_tools_for_request`):
     /// `strict: true` is sent only when every active tool shapes cleanly and
-    /// none opts out. If any active tool refuses, is wall-exempted, or declares
-    /// `strict: Some(false)`, the whole active set ships unshaped with no wire
-    /// `strict` key on non-Moonshot Chat; a mixed `strict: true` + non-strict set
-    /// is never shipped. When the active set shapes cleanly, optional properties
-    /// are removed and reported in the tool description, string `const` values
-    /// land on singleton `enum`, and every shipped object sets
-    /// `additionalProperties: false` with all remaining properties in `required`.
+    /// none opts out or is wall-exempt. If any active tool refuses, is
+    /// wall-exempted, or declares `strict: Some(false)`, the whole active set
+    /// ships unshaped with no wire `strict` key on non-Moonshot Chat; a mixed
+    /// `strict: true` + non-strict set is never shipped. Because fallback has
+    /// no `strict: true` function, `chat_completions_url` routes fallback
+    /// requests to standard `/v1/chat/completions` rather than
+    /// `beta/chat/completions`. Stock parent and child catalogs normally fall
+    /// back: `tool_search` always carries `strict: false`, wall tools
+    /// (`read`/`bash`/`todo_write`) are eager by default, and `agent` and MCP
+    /// tools declare `strict: false`. Strict `strict: true` projection applies
+    /// to active sets narrowed (for example via `allowed_tools`) to exclude
+    /// wall, opt-out, and refusing tools. When the active set shapes cleanly,
+    /// optional properties are removed and reported in the tool description,
+    /// string `const` values land on singleton `enum`, and every shipped object
+    /// sets `additionalProperties: false` with all remaining properties in
+    /// `required`.
     ///
     /// Schemas outside the documented strict allowlist (root unions/`anyOf`,
     /// `oneOf`/`allOf`/`not`/conditionals, `nullable`/null types, non-whitelisted
     /// formats, length/count bounds, explicit non-false `additionalProperties`,
-    /// unsupported `dependencies`, unresolved or non-local `$ref`, dangling
-    /// `required`, etc.) fail closed with `strict: None`, keeping their input
-    /// schema and description unchanged at preparation time. Native registry
+    /// unsupported `dependencies`, unresolved or non-local `$ref`, bare-`$ref`
+    /// alias definitions, dangling `required`, etc.) fail closed with
+    /// `strict: None`, keeping their input schema and description unchanged at
+    /// preparation time. Annotation-only siblings (`title`, `$comment`,
+    /// `default`, `examples` on typed nodes; `title`/`$comment`/`default`/
+    /// `examples` on `$ref`/`anyOf` — plus `description` on `$ref`) are dropped
+    /// rather than refused, matching server normalization. Native registry
     /// catalogs are sanitized by `ToolRegistry` before reaching the strict
     /// builder, so this fail-closed "verbatim" guarantee refers to the builder
     /// input / catalog at preparation time, not raw `ToolSpec::input_schema()`.
     ///
     /// The wall-exempt `STRICT_UNUSABLE_TOOLS` (`Git`, `Run`, `bash`, `notify`,
-    /// `read`, `start_registry_mcp_server`, `todo_write`, `update_goal`) are
-    /// tools whose runtime contracts consume schema-optional parameters; they
-    /// skip strict shaping. Author `strict: Some(false)` opt-outs are likewise
-    /// skipped verbatim by the strict pass, and on Chat their wire schemas
-    /// still go through the serializer's explicit non-strict normalization
-    /// (non-Moonshot Chat strips `strict: false`).
+    /// `read`, `read_media`, `start_registry_mcp_server`, `todo_write`,
+    /// `update_goal`) are tools whose runtime contracts consume schema-optional
+    /// parameters or self-instructed continuation/zoom fields; they skip strict
+    /// shaping. Author `strict: Some(false)` opt-outs are likewise skipped
+    /// verbatim by the strict pass, and on Chat their wire schemas still go
+    /// through the serializer's explicit non-strict normalization (non-Moonshot
+    /// Chat strips `strict: false`).
     ///
-    /// On an in-scope parent turn, `tool_choice` is `required` only when
-    /// DeepSeek thinking is explicitly disabled on the wire (`off`/`disabled`/
-    /// `none`/`false` tiers); when thinking is enabled or omitted/defaulted on,
-    /// `tool_choice` is omitted from the wire (the server defaults to `auto`).
-    /// Child sub-agents keep `auto` when `tool_choice` is sent.
+    /// On an in-scope parent turn under `Auto`, `tool_choice` is `required` on
+    /// the wire only when strict projection committed AND DeepSeek thinking is
+    /// explicitly disabled on the wire (`off`/`disabled`/`none`/`false` tiers);
+    /// `Auto` fallback sends unforced `tool_choice` (`auto`). When thinking is
+    /// enabled or omitted/defaulted on, `required` and named `tool_choice` are
+    /// omitted from the wire while `"none"` still ships (omitted `"auto"` is
+    /// identical to the server default `auto`). Child sub-agents keep `auto`
+    /// when `tool_choice` is sent.
     pub strict_tool_mode: Option<bool>,
     /// Kill switch for the Moonshot relaxed tool lane (round-10 review
     /// disposition): when true, tools declaring `strict: false` lose the

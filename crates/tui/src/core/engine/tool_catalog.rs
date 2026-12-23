@@ -1059,9 +1059,10 @@ pub(super) fn mode_visible_catalog(
 /// omitted/`"auto"` and `"required"`, with thinking on or off). The strict pass
 /// therefore runs on a temporary clone and is committed only when every active
 /// tool ends with `strict == Some(true)`. Otherwise the selected tools ship
-/// verbatim with their authored schemas and original `strict` flags. Non-Moonshot
-/// Chat strips `strict: false` from the wire body, so fallback entries ship
-/// with no wire `strict` flag and no strict reshaping.
+/// unshaped with their authored schemas and non-`true` `strict` flags (authored
+/// `strict: true` is cleared to `None` so fallback cannot mix strict flags).
+/// Non-Moonshot Chat strips `strict: false` from the wire body, so fallback
+/// entries ship with no wire `strict` flag and no strict reshaping.
 pub(crate) fn active_tools_for_request(
     catalog: &[Tool],
     active: &HashSet<String>,
@@ -1079,20 +1080,42 @@ pub(crate) fn active_tools_for_request(
             }
         }
         crate::config::ToolSchemaPolicy::Auto if strict_tool_mode => {
-            let mut prepared = tools.clone();
-            if crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut prepared) {
-                tools = prepared;
-            } else {
-                for tool in &mut tools {
-                    if tool.strict == Some(true) {
-                        tool.strict = None;
-                    }
+            if !crate::tools::schema_sanitize::has_strict_opt_out_or_wall(&tools) {
+                let mut prepared = tools.clone();
+                if crate::tools::schema_sanitize::prepare_tools_for_strict_mode(&mut prepared) {
+                    return Some(prepared);
+                }
+            }
+            for tool in &mut tools {
+                if tool.strict == Some(true) {
+                    tool.strict = None;
                 }
             }
         }
         crate::config::ToolSchemaPolicy::Auto => {}
     }
     Some(tools)
+}
+
+/// Whether a strict-mode parent turn should force `tool_choice: "required"` on
+/// `MessageRequest`. Under `Auto`, forcing `required` only makes sense when
+/// strict projection actually committed on a non-empty tool set: on fallback
+/// the tools are unshaped and unforced (`auto`). `Relaxed` keeps its documented
+/// independence from `tool_choice`.
+pub(super) fn strict_forced_tool_choice_enabled(
+    strict_tool_mode: bool,
+    tool_schema_policy: crate::config::ToolSchemaPolicy,
+    active_tools: Option<&[Tool]>,
+) -> bool {
+    if !strict_tool_mode {
+        return false;
+    }
+    if matches!(tool_schema_policy, crate::config::ToolSchemaPolicy::Relaxed) {
+        return true;
+    }
+    active_tools.is_some_and(|tools| {
+        !tools.is_empty() && tools.iter().all(|tool| tool.strict == Some(true))
+    })
 }
 
 fn tool_search_haystack(tool: &Tool) -> String {
@@ -2315,4 +2338,101 @@ fn active_tools_for_request_strict_fallback_keeps_wall_read_params_verbatim() {
             .get("limit")
             .is_some()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn active_tools_for_request_strict_fallback_clears_authored_strict_true() {
+    let authored_strict = strict_projection_probe_tool(
+        "authored_strict",
+        "Already strict authored tool.",
+        clean_required_optional_schema(),
+        Some(true),
+    );
+    let refusing = strict_projection_probe_tool(
+        "lookup_refuses",
+        "Tool outside strict subset.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "string", "minLength": 2}},
+            "required": ["query"]
+        }),
+        None,
+    );
+    let catalog = vec![authored_strict, refusing];
+    let active = catalog.iter().map(|tool| tool.name.clone()).collect();
+    let selected = active_tools_for_request(
+        &catalog,
+        &active,
+        true,
+        crate::config::ToolSchemaPolicy::Auto,
+    )
+    .expect("non-empty catalog yields a tool list");
+    assert!(selected.iter().all(|tool| tool.strict != Some(true)));
+    assert_eq!(selected[0].strict, None);
+    for (original, selected) in catalog.iter().zip(&selected) {
+        assert_eq!(selected.input_schema, original.input_schema);
+        assert_eq!(selected.description, original.description);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn strict_forced_tool_choice_tracks_commit_under_auto_and_preserves_relaxed() {
+    use crate::config::ToolSchemaPolicy;
+
+    let shaped = strict_projection_probe_tool(
+        "shaped",
+        "Strict shaped tool.",
+        clean_required_optional_schema(),
+        Some(true),
+    );
+    let unshaped = strict_projection_probe_tool(
+        "unshaped",
+        "Unshaped fallback tool.",
+        clean_required_optional_schema(),
+        None,
+    );
+    let relaxed = strict_projection_probe_tool(
+        "relaxed",
+        "Relaxed tool.",
+        clean_required_optional_schema(),
+        Some(false),
+    );
+
+    assert!(!strict_forced_tool_choice_enabled(
+        false,
+        ToolSchemaPolicy::Auto,
+        Some(std::slice::from_ref(&shaped))
+    ));
+    assert!(strict_forced_tool_choice_enabled(
+        true,
+        ToolSchemaPolicy::Auto,
+        Some(std::slice::from_ref(&shaped))
+    ));
+    assert!(strict_forced_tool_choice_enabled(
+        true,
+        ToolSchemaPolicy::Relaxed,
+        Some(std::slice::from_ref(&relaxed))
+    ));
+    assert!(!strict_forced_tool_choice_enabled(
+        true,
+        ToolSchemaPolicy::Auto,
+        Some(&[shaped.clone(), unshaped])
+    ));
+    assert!(!strict_forced_tool_choice_enabled(
+        true,
+        ToolSchemaPolicy::Auto,
+        Some(&[shaped, relaxed])
+    ));
+    assert!(!strict_forced_tool_choice_enabled(
+        true,
+        ToolSchemaPolicy::Auto,
+        Some(&[])
+    ));
+    assert!(!strict_forced_tool_choice_enabled(
+        true,
+        ToolSchemaPolicy::Auto,
+        None
+    ));
 }

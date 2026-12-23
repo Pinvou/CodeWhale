@@ -9708,7 +9708,6 @@ async fn tool_schema_policy_config_validates_persists_and_reloads() -> Result<()
             probe["function"].get("strict").is_none(),
             "custom route must not ship wire strict flags: {probe}"
         );
-        assert_eq!(probe["function"]["strict"].as_bool(), None);
     }
 
     handle.abort();

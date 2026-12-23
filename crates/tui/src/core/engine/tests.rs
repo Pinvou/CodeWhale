@@ -39096,7 +39096,7 @@ fn run_completion_real_factories_observe_shutdown_and_direct_handles_do_not() {
 // the schema is unsupported. The pipeline never auto-relaxes an undeclared
 // tool to `strict: false`.
 #[test]
-fn active_tools_for_request_strict_mode_swap_restore_preserves_relaxed_lane() {
+fn active_tools_for_request_strict_mode_falls_back_or_projects_cleanly() {
     let relaxed_union = crate::models::Tool {
         tool_type: Some("function".to_string()),
         name: "relaxed_union".to_string(),

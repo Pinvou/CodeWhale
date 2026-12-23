@@ -2492,7 +2492,11 @@ impl Engine {
                 tools: active_tools.clone(),
                 tool_choice: turn_tool_choice(
                     active_tools.is_some(),
-                    strict_tool_mode,
+                    super::tool_catalog::strict_forced_tool_choice_enabled(
+                        strict_tool_mode,
+                        tool_policy.tool_schema_policy,
+                        active_tools.as_deref(),
+                    ),
                     self.api_provider,
                     &route_base_url,
                     &route_wire_model,
@@ -8465,15 +8469,15 @@ pub(super) fn resolve_auto_effort(
     }
 }
 
-/// The `tool_choice` this turn sends.
+/// The `tool_choice` selector this turn builds for `MessageRequest`.
 ///
-/// `strict_tool_mode` forces `required` on every tool-bearing turn. On a
-/// route whose contract cannot express a forced choice, emitting it anyway
-/// failed the whole request LOCALLY before transport (the validator refuses
-/// rather than weakening the semantics), so the turn never ran. Those routes
-/// send the same unforced default a non-strict turn sends and the turn
-/// proceeds. Every other route — including all non-Moonshot providers and the
-/// Moonshot K3/K3.1 routes — keeps `required` exactly as before.
+/// `strict_tool_mode` forces `required` on tool-bearing turns. Callers pass
+/// the route-gated, commit-aware value (`strict_forced_tool_choice_enabled`)
+/// rather than the raw config flag. On a route whose contract cannot express
+/// a forced choice (`moonshot_route_refuses_forced_tool_choice`), the turn
+/// sends the same unforced default a non-strict turn sends. On DeepSeek Chat,
+/// the wire serializer (`should_send_tool_choice_for_chat`) still withholds
+/// `required` when thinking is enabled or default-on.
 pub(super) fn turn_tool_choice(
     has_tools: bool,
     strict_tool_mode: bool,
