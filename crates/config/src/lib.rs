@@ -4925,6 +4925,8 @@ pub fn deepseek_base_url_is_canonical(base_url: &str) -> bool {
 /// canonicalization and credential scoping cannot disagree. The DeepSeek arm
 /// consumes the canonical lists directly, so a list edit reaches officialness
 /// automatically and cannot drift from the wire surfaces reading the same sets.
+/// The Minimax arm likewise consumes [`provider::MINIMAX_OFFICIAL_AUTHORITIES`]
+/// so its bare and `/v1` official hosts stay aligned with the exact-route gate.
 #[must_use]
 pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> bool {
     // No `trim()` of leading/trailing whitespace: the TUI's strict route
@@ -4968,6 +4970,26 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
                             .is_some_and(|host| host.eq_ignore_ascii_case(authority))
                     })
                 || moonshot_base_url_uses_kimi_code(base_url)
+        }
+        ProviderKind::Minimax => {
+            matches!(normalized.as_str(), DEFAULT_MINIMAX_BASE_URL)
+                // The bare official MiniMax authorities and their `/v1`
+                // spellings are the same first-party route: the client
+                // appends `/v1` to a version-less base URL before dialing,
+                // matching `is_exact_minimax_chat_route`. Both gates consume
+                // the same authority list; unlike that exact gate, this
+                // matcher deliberately rejects surrounding whitespace (see
+                // the comment above).
+                || provider::MINIMAX_OFFICIAL_AUTHORITIES
+                    .iter()
+                    .any(|authority| {
+                        normalized.strip_prefix("https://").is_some_and(|host| {
+                            host.eq_ignore_ascii_case(authority)
+                                || host
+                                    .strip_suffix("/v1")
+                                    .is_some_and(|bare| bare.eq_ignore_ascii_case(authority))
+                        })
+                    })
         }
         ProviderKind::Zai => matches!(
             normalized.as_str(),
