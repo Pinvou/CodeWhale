@@ -298,8 +298,15 @@ impl WorkerRuntimeProfile {
     /// When such a profile replaces a freshly stamped runtime on resume,
     /// every ambiguous entry is treated as operator-explicit — the bounded
     /// read-only bash carve-out may override the automatic role clamps,
-    /// never an untraceable restriction. Records that already carry explicit
-    /// entries (fresh dual-stamped saves) pass through unchanged.
+    /// never an untraceable restriction.
+    ///
+    /// A record written by the intermediate base (`a4ece58d9e`) already
+    /// booked operator denies into `explicit_denied_tools` but never stamped
+    /// the ledger, so an unstamped non-empty explicit set is treated as
+    /// recorded provenance: it is preserved verbatim (never widened with
+    /// clamp-owned `denied_tools`) and stamped so later resumes trust it.
+    /// A record without the stamp and with both ledgers empty stays
+    /// unstamped.
     ///
     /// A record stamped `explicit_denies_persisted` (saved by the dual-ledger
     /// code) skips the migration entirely: its empty explicit set is
@@ -307,16 +314,25 @@ impl WorkerRuntimeProfile {
     /// carve-outs exactly as they were before the save (review 6033553944).
     #[must_use]
     pub fn with_ambiguous_denies_treated_explicit(mut self) -> Self {
+        self.treat_ambiguous_denies_as_explicit();
+        self
+    }
+
+    /// In-place form of [`Self::with_ambiguous_denies_treated_explicit`] for
+    /// callers that already own a mutable profile.
+    pub fn treat_ambiguous_denies_as_explicit(&mut self) {
         if self.explicit_denies_persisted {
-            return self;
+            return;
         }
         if self.explicit_denied_tools.is_empty() && !self.denied_tools.is_empty() {
             self.explicit_denied_tools = self.denied_tools.clone();
-            // The promoted ledger is now recorded on this profile and is
-            // persisted with it, so later resumes see a non-ambiguous record.
+        }
+        if !self.explicit_denied_tools.is_empty() {
+            // The ledger (promoted, or already recorded by the base format)
+            // is now known provenance; stamp it so later resumes do not treat
+            // it as ambiguous.
             self.explicit_denies_persisted = true;
         }
-        self
     }
 
     /// Stamp this profile as carrying a persisted explicit ledger. Applied
@@ -515,15 +531,60 @@ mod tests {
             "every ambiguous entry must land in the explicit set: {:?}",
             migrated.explicit_denied_tools
         );
+        assert!(
+            migrated.explicit_denies_persisted,
+            "the promoted ledger must be stamped as recorded provenance"
+        );
 
-        // A fresh dual-stamped record (explicit entries already present) is
-        // not rewritten by the migration.
+        // A profile with no denies and no explicit ledger has nothing to
+        // promote and stays unstamped.
         let fresh = WorkerRuntimeProfile::for_role(FleetRole::Verifier);
         let untouched = fresh.clone().with_ambiguous_denies_treated_explicit();
-        assert_eq!(
-            untouched.explicit_denied_tools, fresh.explicit_denied_tools,
-            "a record carrying explicit provenance passes through unchanged"
+        assert_eq!(untouched, fresh);
+    }
+
+    /// Base format (`a4ece58d9e`) persisted non-empty `explicit_denied_tools`
+    /// without the ledger stamp: the migration must trust the recorded explicit
+    /// ledger, stamp it, and never widen it with clamp-owned `denied_tools`.
+    /// A stamped empty ledger is intentional provenance and must stay empty.
+    #[test]
+    fn base_format_explicit_ledger_restamps_and_stamped_empty_is_preserved() {
+        let mut base_format = WorkerRuntimeProfile::for_role(FleetRole::Verifier);
+        base_format.denied_tools = vec!["exec_shell".to_string(), "bash".to_string()];
+        base_format.explicit_denied_tools = vec!["exec_shell".to_string()];
+        base_format.explicit_denies_persisted = false;
+
+        let migrated = base_format.with_ambiguous_denies_treated_explicit();
+        assert!(
+            migrated.explicit_denies_persisted,
+            "an existing explicit ledger must be stamped as recorded provenance"
         );
+        assert_eq!(
+            migrated.explicit_denied_tools,
+            vec!["exec_shell".to_string()],
+            "the base-format explicit ledger must not absorb clamp-owned denies"
+        );
+        assert_eq!(
+            migrated.denied_tools,
+            vec!["exec_shell".to_string(), "bash".to_string()],
+            "migration must never remove an enforced deny"
+        );
+
+        // Stamped empty ledger: clamp-owned denies stay liftable and are
+        // never re-promoted on resume.
+        let mut stamped_empty =
+            WorkerRuntimeProfile::for_role(FleetRole::Verifier).with_persisted_explicit_denies();
+        stamped_empty.denied_tools = vec!["bash".to_string()];
+        stamped_empty.explicit_denied_tools.clear();
+        let preserved = stamped_empty
+            .clone()
+            .with_ambiguous_denies_treated_explicit();
+        assert_eq!(preserved, stamped_empty);
+        assert!(
+            preserved.explicit_denied_tools.is_empty(),
+            "a stamped empty explicit ledger must not be re-promoted"
+        );
+        assert!(preserved.explicit_denies_persisted);
     }
 
     /// (review 6033553944: resuming an ordinary workflow removed a

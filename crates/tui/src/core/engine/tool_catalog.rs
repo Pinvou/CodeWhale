@@ -873,11 +873,25 @@ impl ToolSurfacePolicy {
         changed
     }
 
-    pub(super) fn native_tool_unavailable(&self, name: &str, catalog: &[Tool]) -> bool {
+    pub(super) fn native_tool_unavailable(
+        &self,
+        name: &str,
+        input: &Value,
+        catalog: &[Tool],
+    ) -> bool {
+        if self.live_native_tools.is_empty() {
+            return false;
+        }
+        // Match exact registry identities only: the requested spelling itself
+        // or the canonical tool a known compatibility alias/action maps to.
+        // A distinct live tool whose name merely differs in case is never
+        // conflated with its lowercase sibling.
+        let canonical =
+            crate::tools::canonical_action::canonical_compat_tool_target(name, Some(input));
         self.live_native_tools.iter().any(|(tool, spec)| {
-            tool.name == name
+            (tool.name == name || canonical.is_some_and(|target| tool.name == target))
                 && (spec.runtime_availability() != Some(true)
-                    || !catalog.iter().any(|offered| offered.name == name))
+                    || !catalog.iter().any(|offered| offered.name == tool.name))
         })
     }
 
