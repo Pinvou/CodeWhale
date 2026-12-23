@@ -18,6 +18,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::web::backend::SearchBackendChain;
+use super::web::body::{
+    MAX_SEARCH_RESPONSE_BYTES, read_bounded_response_bytes, read_bounded_response_text,
+};
 use super::web::cache;
 use super::web::contract::{
     BackendId, BackendSearch, DEFAULT_SEARCH_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS, DegradedReason,
@@ -333,10 +336,11 @@ impl WebSearchTool {
                 error.into_tool_error(|error| format!("Firecrawl search request failed: {error}"))
             })?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Firecrawl response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_bytes(response, MAX_SEARCH_RESPONSE_BYTES, "Firecrawl response")
+                .await?;
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let message = match status.as_u16() {
                 401 | 403 if api_key.is_none() => "Firecrawl rejected keyless search; set `[search] api_key` or FIRECRAWL_API_KEY".to_string(),
                 401 | 403 => "Firecrawl authentication was rejected; check `[search] api_key` or FIRECRAWL_API_KEY".to_string(),
@@ -346,7 +350,7 @@ impl WebSearchTool {
             };
             return Err(ToolError::execution_failed(message));
         }
-        let parsed: Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Firecrawl response: {e}"))
         })?;
         if parsed.get("success").and_then(Value::as_bool) == Some(false) {
@@ -395,11 +399,15 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read SearXNG response from {host}: {e}"))
-        })?;
+        let body = read_bounded_response_bytes(
+            resp,
+            MAX_SEARCH_RESPONSE_BYTES,
+            &format!("SearXNG response from {host}"),
+        )
+        .await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             let msg = match status.as_u16() {
                 403 => format!(
@@ -413,7 +421,7 @@ impl WebSearchTool {
             return Err(ToolError::execution_failed(msg));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!(
                 "Failed to parse SearXNG JSON response from {host}: {e}. Ensure the instance supports format=json and JSON output is enabled."
             ))
@@ -471,11 +479,11 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Tavily response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Tavily response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             return Err(ToolError::execution_failed(format!(
                 "Tavily search failed: HTTP {} — {truncated}",
@@ -483,7 +491,7 @@ impl WebSearchTool {
             )));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Tavily response: {e}"))
         })?;
 
@@ -531,11 +539,11 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Sofya response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Sofya response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             return Err(ToolError::execution_failed(format!(
                 "Sofya search failed: HTTP {} — {truncated}",
@@ -543,7 +551,7 @@ impl WebSearchTool {
             )));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Sofya response: {e}"))
         })?;
 
@@ -590,11 +598,11 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Bocha response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Bocha response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let truncated = truncate_error_body(&body);
             return Err(ToolError::execution_failed(format!(
                 "Bocha search failed: HTTP {} — {truncated}",
@@ -602,7 +610,7 @@ impl WebSearchTool {
             )));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Bocha response: {e}"))
         })?;
 
@@ -657,11 +665,11 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Metaso response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Metaso response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let msg = match status.as_u16() {
                 401 | 403 => "Metaso API key rejected — check METASO_API_KEY or set `[search] api_key` in config.toml, or get one at https://metaso.cn/search-api/playground".to_string(),
                 429 => "Metaso rate-limited — wait and retry, or get your own API key at https://metaso.cn/search-api/playground".to_string(),
@@ -673,7 +681,7 @@ impl WebSearchTool {
             return Err(ToolError::execution_failed(msg));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Metaso response: {e}"))
         })?;
 
@@ -754,11 +762,11 @@ impl WebSearchTool {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            ToolError::execution_failed(format!("Failed to read Baidu response: {e}"))
-        })?;
+        let body =
+            read_bounded_response_bytes(resp, MAX_SEARCH_RESPONSE_BYTES, "Baidu response").await?;
 
         if !status.is_success() {
+            let body = String::from_utf8_lossy(&body);
             let msg = match status.as_u16() {
                 401 | 403 => "Baidu search API key rejected — check BAIDU_SEARCH_API_KEY or `[search] api_key` in config.toml".to_string(),
                 429 => "Baidu search rate-limited — wait and retry, or check your Baidu AI Search quota".to_string(),
@@ -770,7 +778,7 @@ impl WebSearchTool {
             return Err(ToolError::execution_failed(msg));
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             ToolError::execution_failed(format!("Failed to parse Baidu response: {e}"))
         })?;
 
@@ -857,13 +865,15 @@ impl WebSearchTool {
             match send_search_request(request, context).await {
                 Ok(resp) => {
                     let status = resp.status();
-                    let body = resp.text().await.map_err(|e| {
-                        ToolError::execution_failed(format!(
-                            "Failed to read Volcengine response: {e}"
-                        ))
-                    })?;
+                    let body = read_bounded_response_bytes(
+                        resp,
+                        MAX_SEARCH_RESPONSE_BYTES,
+                        "Volcengine response",
+                    )
+                    .await?;
 
                     if !status.is_success() {
+                        let body = String::from_utf8_lossy(&body);
                         let msg = match status.as_u16() {
                             401 | 403 => "Volcengine API key rejected — check `[search] api_key` in config.toml or VOLCENGINE_API_KEY / VOLCENGINE_ARK_API_KEY / ARK_API_KEY".to_string(),
                             429 => "Volcengine API rate-limited — wait and retry, or check your quota".to_string(),
@@ -875,7 +885,7 @@ impl WebSearchTool {
                         return Err(ToolError::execution_failed(msg));
                     }
 
-                    let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
                         ToolError::execution_failed(format!(
                             "Failed to parse Volcengine response: {e}"
                         ))
@@ -1545,9 +1555,7 @@ async fn run_scrape_search_with_endpoints(
             error.into_tool_error(|error| format!("Web search request failed: {error}"))
         })?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|error| {
-        ToolError::execution_failed(format!("Failed to read response: {error}"))
-    })?;
+    let body = read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "response").await?;
     if !status.is_success() {
         return Err(ToolError::execution_failed(format!(
             "Web search failed: HTTP {}",
@@ -1953,23 +1961,38 @@ pub(super) fn search_http_client(
     mut builder: reqwest::ClientBuilder,
     context: &ToolContext,
 ) -> Result<reqwest::Client, ToolError> {
-    if let Some(admission) = context.model_request_admission.clone() {
+    let admission = context.model_request_admission.clone();
+    if admission.is_some() {
         // Explicit retries go through send_search_request. Reqwest's protocol
         // retries would resend inside one attempt without consulting the host.
         builder = builder.retry(reqwest::retry::never());
-        if !context.search_configured_only {
-            let redirects = reqwest::redirect::Policy::default();
-            builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if admission.check() {
-                    redirects.redirect(attempt)
-                } else {
-                    attempt.stop()
-                }
-            }));
-        }
     }
     if context.search_configured_only {
         builder = builder.redirect(reqwest::redirect::Policy::none());
+    } else {
+        // Search policy validates only the original endpoint host. Reqwest's
+        // default redirect policy would follow a 302 to any host (including
+        // private/metadata services) while forwarding query/headers; keep
+        // redirects on the exact same origin, and re-check admission first.
+        let redirects = reqwest::redirect::Policy::default();
+        builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if let Some(admission) = admission.as_ref()
+                && !admission.check()
+            {
+                return attempt.stop();
+            }
+            let Some(previous) = attempt.previous().last() else {
+                return attempt.stop();
+            };
+            let same_origin = previous.scheme() == attempt.url().scheme()
+                && previous.host_str() == attempt.url().host_str()
+                && previous.port_or_known_default() == attempt.url().port_or_known_default();
+            if same_origin {
+                redirects.redirect(attempt)
+            } else {
+                attempt.stop()
+            }
+        }));
     }
     builder.build().map_err(|error| {
         ToolError::execution_failed(format!("Failed to build HTTP client: {error}"))
@@ -2798,9 +2821,8 @@ async fn bing_get(
             error.into_tool_error(|error| format!("Bing search request failed: {error}"))
         })?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.map_err(|e| {
-        ToolError::execution_failed(format!("Failed to read Bing search response: {e}"))
-    })?;
+    let body =
+        read_bounded_response_text(resp, MAX_SEARCH_RESPONSE_BYTES, "Bing search response").await?;
     Ok((status, body))
 }
 
@@ -4927,6 +4949,41 @@ mod tests {
             msg.contains("Failed to parse SearXNG JSON response")
                 && msg.contains("format=json")
                 && msg.contains("JSON output"),
+            "got `{msg}`"
+        );
+    }
+
+    #[tokio::test]
+    async fn searxng_invalid_utf8_json_body_is_rejected_not_lossily_decoded() {
+        use crate::config::SearchProvider;
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("q", "utf8"))
+            .and(query_param("format", "json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(
+                b"{\"results\":[{\"title\":\"bad \xff title\",\"url\":\"https://example.com/\",\"content\":\"snippet\"}]}"
+                    .to_vec(),
+            ))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut ctx = ToolContext::new(tmp.path().to_path_buf());
+        ctx.search_provider = SearchProvider::Searxng;
+        ctx.search_base_url = Some(server.uri());
+
+        let err = WebSearchTool
+            .run_searxng_search("utf8", 5, 5_000, &ctx)
+            .await
+            .expect_err("invalid UTF-8 JSON must be rejected, not lossily decoded");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Failed to parse SearXNG JSON response"),
             "got `{msg}`"
         );
     }
@@ -7696,5 +7753,115 @@ mod tests {
             "attached Volcengine search must invoke ATTACHED_INFERENCE_OBSERVER"
         );
         assert_eq!(observer.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn forkguard_search_redirects_stay_on_the_original_origin() {
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let origin = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/results", target.uri())),
+            )
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/results"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ol><li class="b_algo"><h2><a href="https://example.invalid/fixture">Fixture</a></h2></li></ol>"#,
+            ))
+            .mount(&target)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(temp.path());
+        let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
+        let result = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(5_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/entry", origin.uri()),
+                allow_bing_fallback: None,
+            },
+        )
+        .await;
+        let error = result.expect_err("a cross-origin redirect must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("HTTP 302"),
+            "blocked redirect should surface the redirect status: {message}"
+        );
+        let origin_requests = origin.received_requests().await.unwrap_or_default();
+        assert!(
+            !origin_requests.is_empty(),
+            "the original origin must have been contacted"
+        );
+        assert!(
+            origin_requests
+                .iter()
+                .all(|request| request.url.path() == "/entry"),
+            "only the original entry URL may be requested"
+        );
+        assert!(
+            target
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a search redirect to a different origin must not be followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn forkguard_search_redirects_follow_same_origin_without_admission() {
+        use crate::tools::spec::ToolContext;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/results"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/results"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ol><li class="b_algo"><h2><a href="https://example.invalid/fixture">Fixture</a></h2></li></ol>"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let context = ToolContext::new(temp.path());
+        assert!(
+            context.model_request_admission.is_none(),
+            "this test exercises the no-admission redirect policy"
+        );
+        let query = SearchQuery::new("fixture".to_string(), 3, None, Vec::new(), None);
+        let outcome = run_scrape_search_with_endpoints(
+            SearchProvider::Bing,
+            &query,
+            deadline_ms(5_000),
+            &context,
+            ScrapeEndpoints {
+                bing: &format!("{}/entry", server.uri()),
+                allow_bing_fallback: None,
+            },
+        )
+        .await
+        .expect("same-origin redirect must still be followed");
+        assert_eq!(outcome.results.len(), 1);
+        server.verify().await;
     }
 }
