@@ -117,7 +117,7 @@ cat <<EOF
 Base server setup complete.
 
 Next:
-1. Install Rust 1.88+ for ${CODEWHALE_USER}; rustup is the usual path.
+1. Install Rust 1.89+ for ${CODEWHALE_USER}; rustup is the usual path.
 2. Build/install both binaries:
    sudo -iu ${CODEWHALE_USER}
    cd ${WHALEBRO_ROOT}/codewhale

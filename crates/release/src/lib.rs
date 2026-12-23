@@ -65,7 +65,7 @@ const RELEASE_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 /// so native CLI/TUI HTTPS works without a JNI host. Other platforms keep
 /// reqwest's platform verifier.
 pub fn platform_http_client_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let builder = reqwest::Client::builder();
     #[cfg(target_os = "android")]
     {
@@ -79,7 +79,7 @@ pub fn platform_http_client_builder() -> reqwest::ClientBuilder {
 
 /// Blocking counterpart of [`platform_http_client_builder`].
 pub fn platform_blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let builder = reqwest::blocking::Client::builder();
     #[cfg(target_os = "android")]
     {

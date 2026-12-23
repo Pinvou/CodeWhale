@@ -11196,7 +11196,7 @@ FINAL RECEIPT
     }
 
     fn stub_client() -> DeepSeekClient {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             api_key: Some("test-key".to_string()),
             ..crate::config::Config::default()

@@ -63,6 +63,17 @@ impl Endpoint {
             while tls.conn.is_handshaking() {
                 tls.conn.complete_io(&mut tls.sock)?;
             }
+            // The aws-lc-rs provider must negotiate a real TLS version; a
+            // provider regression that broke 1.2/1.3 selection would
+            // otherwise surface only as an opaque connection failure.
+            let version = tls.conn.protocol_version();
+            assert!(
+                matches!(
+                    version,
+                    Some(rustls::ProtocolVersion::TLSv1_2) | Some(rustls::ProtocolVersion::TLSv1_3)
+                ),
+                "expected TLS 1.2 or 1.3, got {version:?}"
+            );
             let protocol = tls.conn.alpn_protocol().map(<[u8]>::to_vec);
             if protocol.as_deref() == Some(b"h2") {
                 // ALPN is the evidence here, not a hand-written HTTP/2 server.

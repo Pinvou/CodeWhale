@@ -1,13 +1,63 @@
 //! End-to-end tests for the Workflow JS runtime against a fake driver.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use codewhale_workflow_js::testing::{FakeDriver, FakeReply};
 use codewhale_workflow_js::{
-    ProgressEvent, WORKFLOW_LIFETIME_CAP, WorkflowJsError, WorkflowRunCancel, WorkflowVm,
+    BudgetSnapshot, DriverError, ProgressEvent, SpawnedTask, TaskRequest, WORKFLOW_LIFETIME_CAP,
+    WorkflowDriver, WorkflowJsError, WorkflowRunCancel, WorkflowVm,
 };
 use serde_json::json;
+
+/// Cancel the run synchronously when the script emits a specific log line.
+/// Used to prove cancellation lands before diagnostic getters run.
+struct CancelOnLogDriver {
+    inner: Arc<FakeDriver>,
+    cancel: WorkflowRunCancel,
+    trigger: &'static str,
+    fired: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl WorkflowDriver for CancelOnLogDriver {
+    async fn spawn_task(&self, request: TaskRequest) -> Result<SpawnedTask, DriverError> {
+        self.inner.spawn_task(request).await
+    }
+
+    fn cancel_all(&self) {
+        self.inner.cancel_all();
+    }
+
+    fn budget(&self) -> BudgetSnapshot {
+        self.inner.budget()
+    }
+
+    fn progress(&self, event: ProgressEvent) {
+        if matches!(&event, ProgressEvent::Log { message } if message == self.trigger)
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            self.cancel.cancel();
+        }
+        self.inner.progress(event);
+    }
+}
+
+async fn wait_for_log(driver: &Arc<FakeDriver>, message: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if driver.events().iter().any(
+                |event| matches!(event, ProgressEvent::Log { message: seen } if seen == message),
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected log event {message:?}"));
+}
 
 async fn run(
     driver: &Arc<FakeDriver>,
@@ -2394,5 +2444,452 @@ async fn the_dropped_slot_breadcrumb_names_the_kind_and_the_slot() {
         )),
         "the breadcrumb must name the kind and the slot: {:?}",
         driver.events()
+    );
+}
+
+#[tokio::test]
+async fn a_thrown_queued_job_surfaces_as_a_script_error_carrying_the_exception() {
+    let driver = Arc::new(FakeDriver::new());
+    // The `await null` keeps the run's closure pending across the job pump,
+    // so the queued throw fails a pump the VM is driving (a post-return
+    // microtask would simply never run).
+    let result = run(
+        &driver,
+        "queueMicrotask(() => { throw new Error('job boom'); });\nawait null;\nreturn 'unreachable';",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("job boom"),
+        "the queued job's exception text must reach the operator: {message}"
+    );
+    assert!(
+        message.contains("Error: job boom"),
+        "the error name and message headline should be preserved: {message}"
+    );
+    assert!(
+        message.contains("at "),
+        "the exception stack should be preserved: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_less_error_from_a_queued_job_keeps_its_error_name() {
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        "queueMicrotask(() => { throw new TypeError(); });\nawait null;\nreturn 'unreachable';",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("TypeError"),
+        "message-less errors must keep their type name instead of a blank line: {message}"
+    );
+    assert!(
+        !message.contains("unhandled exception in a queued job: \n"),
+        "the headline must not be empty: {message}"
+    );
+}
+
+#[tokio::test]
+async fn non_error_throwables_from_a_queued_job_keep_their_payload() {
+    for (script, expected) in [
+        (
+            "queueMicrotask(() => { throw { message: 'obj boom' }; });\nawait null;",
+            "obj boom",
+        ),
+        ("queueMicrotask(() => { throw 42; });\nawait null;", "42"),
+        (
+            "queueMicrotask(() => { throw 'a\\uD800b'; });\nawait null;",
+            "\u{fffd}",
+        ),
+    ] {
+        let driver = Arc::new(FakeDriver::new());
+        let result = run(&driver, script, json!(null)).await;
+        let message = script_message(result);
+        assert!(
+            message.contains(expected),
+            "throwable payload {expected:?} must reach the operator: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_fails_while_the_run_awaits_the_driver_is_attributed_to_the_job() {
+    let driver = Arc::new(FakeDriver::new());
+    // Queued after resumption and thrown while the closure is parked on the
+    // driver reply: this is the `async_with` JobError surface itself.
+    let result = run(
+        &driver,
+        "await null;\nqueueMicrotask(() => { throw new Error('pump boom'); });\nreturn await task({ description: 'pump boom' });",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("pump boom"),
+        "the queued job's exception text must reach the operator: {message}"
+    );
+    assert!(
+        message.contains("queued job"),
+        "the failure must be attributed to the queued job, not VM init: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_string_thrown_from_a_queued_job_is_reported_verbatim() {
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        "queueMicrotask(() => { throw 'plain boom'; });\nawait null;\nreturn 'unreachable';",
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert_eq!(message, "unhandled exception in a queued job: plain boom");
+}
+
+#[tokio::test]
+async fn null_and_undefined_queued_job_throws_stringify() {
+    for (script, expected) in [
+        (
+            r#"queueMicrotask(() => { throw null; }); await null;"#,
+            "null",
+        ),
+        (
+            r#"queueMicrotask(() => { throw undefined; }); await null;"#,
+            "undefined",
+        ),
+    ] {
+        let driver = Arc::new(FakeDriver::new());
+        let result = run(&driver, script, json!(null)).await;
+        let message = script_message(result);
+        let payload = message
+            .strip_prefix("unhandled exception in a queued job: ")
+            .unwrap_or_else(|| panic!("missing queued-job prefix: {message}"));
+        assert_eq!(payload, expected);
+    }
+}
+
+#[tokio::test]
+async fn lone_surrogate_error_messages_are_decoded_lossily() {
+    let driver = Arc::new(FakeDriver::new());
+    let error_message = script_message(
+        run(
+            &driver,
+            r#"queueMicrotask(() => { throw new Error('a\uD800b'); }); await null;"#,
+            json!(null),
+        )
+        .await,
+    );
+    let error_payload = error_message
+        .strip_prefix("unhandled exception in a queued job: ")
+        .unwrap_or_else(|| panic!("missing queued-job prefix: {error_message}"));
+    assert_eq!(
+        error_payload.lines().next(),
+        Some("Error: a\u{fffd}\u{fffd}\u{fffd}b")
+    );
+
+    let driver = Arc::new(FakeDriver::new());
+    let object_message = script_message(
+        run(
+            &driver,
+            r#"queueMicrotask(() => { throw { message: 'a\uD800b' }; }); await null;"#,
+            json!(null),
+        )
+        .await,
+    );
+    let object_payload = object_message
+        .strip_prefix("unhandled exception in a queued job: ")
+        .unwrap_or_else(|| panic!("missing queued-job prefix: {object_message}"));
+    assert_eq!(object_payload, "a\u{fffd}\u{fffd}\u{fffd}b");
+}
+
+#[tokio::test]
+async fn a_symbol_thrown_from_a_queued_job_uses_the_string_builtin() {
+    for (script, expected) in [
+        (
+            r#"queueMicrotask(() => { throw Symbol('sym-reason'); }); await null;"#,
+            "Symbol(sym-reason)",
+        ),
+        (
+            r#"queueMicrotask(() => { throw Symbol(); }); await null;"#,
+            "Symbol()",
+        ),
+    ] {
+        let driver = Arc::new(FakeDriver::new());
+        let result = run(&driver, script, json!(null)).await;
+        assert_eq!(
+            script_message(result),
+            format!("unhandled exception in a queued job: {expected}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn error_messages_from_queued_jobs_keep_surrounding_whitespace() {
+    let driver = Arc::new(FakeDriver::new());
+    let message = script_message(
+        run(
+            &driver,
+            r#"queueMicrotask(() => { throw new Error('  padded  '); }); await null;"#,
+            json!(null),
+        )
+        .await,
+    );
+    let payload = message
+        .strip_prefix("unhandled exception in a queued job: ")
+        .unwrap_or_else(|| panic!("missing queued-job prefix: {message}"));
+    assert_eq!(payload.lines().next(), Some("Error:   padded  "));
+}
+
+#[tokio::test]
+async fn a_throwing_message_getter_in_a_queued_job_still_returns_a_script_error() {
+    let driver = Arc::new(FakeDriver::new());
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        run(
+            &driver,
+            r#"
+            const err = new Error('original-message');
+            Object.defineProperty(err, 'message', {
+                get() { throw new Error('getter-boom'); },
+            });
+            queueMicrotask(() => { throw err; });
+            await null;
+            "#,
+            json!(null),
+        ),
+    )
+    .await
+    .expect("a throwing message getter must not hang queued-job error reporting");
+    let message = script_message(result);
+    let payload = message
+        .strip_prefix("unhandled exception in a queued job: ")
+        .unwrap_or_else(|| panic!("missing queued-job prefix: {message}"));
+    assert_eq!(payload.lines().next(), Some("Error"), "{payload}");
+    assert!(payload.contains("at "), "{payload}");
+    assert!(!payload.contains("getter-boom"), "{payload}");
+}
+
+#[tokio::test]
+async fn unrecoverable_payload_surfaces_the_job_error_fallback() {
+    // `{}` is a non-Error object with no usable `message`, so neither the
+    // name nor the payload path can recover anything: the operator must see
+    // the JobError fallback Display rather than an empty headline.
+    let driver = Arc::new(FakeDriver::new());
+    let result = run(
+        &driver,
+        r#"queueMicrotask(() => { throw {}; }); await null;"#,
+        json!(null),
+    )
+    .await;
+    let message = script_message(result);
+    assert!(
+        message.contains("a queued job threw an exception"),
+        "unrecoverable payload must fall back to the JobError Display: {message}"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_wins_over_a_pending_queued_job() {
+    let driver = Arc::new(FakeDriver::new());
+    // Both the run's closure and its queued job park on driver calls that
+    // never reply, so the job cannot fail before the cancel lands — the only
+    // way it fails is the cancelled teardown itself (the interrupt aborts the
+    // pending pump). Whichever arm the engine takes on the way out, the run
+    // must stay `Cancelled`: classifying the queued-job failure first would
+    // report a cancelled run as a script error.
+    driver.on("park until cancelled", FakeReply::Never);
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                queueMicrotask(async () => {
+                    await task({ description: "park until cancelled" });
+                    throw new Error("job boom during cancellation");
+                });
+                return await task({ description: "park until cancelled" });
+                "#,
+                json!(null),
+                run_driver as Arc<dyn codewhale_workflow_js::WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while driver.spawn_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the run and its queued job should both park on the driver");
+    cancel.cancel();
+
+    let result = handle.await.expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancelled run must stay Cancelled even though its pending queued job \
+         fails on the way out: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_before_extraction_skips_diagnostic_getters() {
+    let inner = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let driver = Arc::new(CancelOnLogDriver {
+        inner: inner.clone(),
+        cancel: cancel.clone(),
+        trigger: "cancel-before-throw",
+        fired: AtomicBool::new(false),
+    });
+    let result = WorkflowVm::new()
+        .run_script_with_cancel(
+            r#"
+            queueMicrotask(() => {
+                log('cancel-before-throw');
+                throw { get message() { log('extracted'); return 'boom'; } };
+            });
+            await null;
+            return 'unreachable';
+            "#,
+            json!(null),
+            driver as Arc<dyn WorkflowDriver>,
+            cancel,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancelled run must stay Cancelled: {result:?}"
+    );
+    assert!(
+        !inner
+            .events()
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::Log { message } if message == "extracted")),
+        "cancellation must win before diagnostic getters run: {:?}",
+        inner.events()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_during_queued_job_exception_extraction_stays_cancelled() {
+    let driver = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                queueMicrotask(() => {
+                    throw { get message() { log('getter-started'); while (true) {} } };
+                });
+                await null;
+                return 'unreachable';
+                "#,
+                json!(null),
+                run_driver as Arc<dyn WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    wait_for_log(&driver, "getter-started").await;
+    cancel.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the busy diagnostic getter should be interrupted")
+        .expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "cancellation arriving while extracting a queued-job exception must stay Cancelled: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_interrupting_a_busy_queued_job_stays_cancelled() {
+    let driver = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let run_cancel = cancel.clone();
+    let run_driver = driver.clone();
+    let handle = tokio::spawn(async move {
+        WorkflowVm::new()
+            .run_script_with_cancel(
+                r#"
+                queueMicrotask(() => { log('job-started'); while (true) {} });
+                await null;
+                return 'unreachable';
+                "#,
+                json!(null),
+                run_driver as Arc<dyn WorkflowDriver>,
+                run_cancel,
+            )
+            .await
+    });
+
+    wait_for_log(&driver, "job-started").await;
+    cancel.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the busy queued job should be interrupted")
+        .expect("VM task should join");
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "an interrupt-aborted queued job during cancellation must stay Cancelled: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_before_script_error_skips_diagnostic_getters() {
+    // `script_error` checks cancellation before `err.to_string()` runs any
+    // `message`/`stack` getters on a real `Error`. The cancel lands
+    // synchronously inside the `log` host call before the throw, so the
+    // diagnostic getter must never run during rejection handling.
+    let inner = Arc::new(FakeDriver::new());
+    let cancel = WorkflowRunCancel::new();
+    let driver = Arc::new(CancelOnLogDriver {
+        inner: inner.clone(),
+        cancel: cancel.clone(),
+        trigger: "cancel-before-render",
+        fired: AtomicBool::new(false),
+    });
+    let result = WorkflowVm::new()
+        .run_script_with_cancel(
+            r#"
+            await null;
+            const boom = new Error('unused');
+            Object.defineProperty(boom, 'message', {
+                get() { log('extracted'); return 'rendered-boom'; },
+            });
+            log('cancel-before-render');
+            throw boom;
+            "#,
+            json!(null),
+            driver as Arc<dyn WorkflowDriver>,
+            cancel,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WorkflowJsError::Cancelled)),
+        "a cancelled run must stay Cancelled: {result:?}"
+    );
+    assert!(
+        !inner
+            .events()
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::Log { message } if message == "extracted")),
+        "cancellation must win before the script error's diagnostic getters run: {:?}",
+        inner.events()
     );
 }

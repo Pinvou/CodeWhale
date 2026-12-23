@@ -134,8 +134,9 @@ test("glibc preflight message is Codewhale-branded and actionable", () => {
   assert.match(message, /cargo install codewhale-cli --locked/);
   assert.match(message, /ln -sf .*codewhale.*codew/);
   assert.doesNotMatch(message, /cargo install codewhale-tui/);
-  assert.match(message, /Linux x64 release asset is a static \(musl\) build/);
-  assert.match(message, /Linux arm64 asset is a GNU libc build/);
+  assert.match(message, /Current Linux release assets are static \(musl\) builds/);
+  assert.match(message, /older Linux arm64 assets were GNU libc builds/);
+  assert.match(message, /Requires Rust 1\.89\+/);
   assert.match(message, /CODEWHALE_SKIP_GLIBC_CHECK=1/);
 });
 

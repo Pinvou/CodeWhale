@@ -88,15 +88,18 @@ test("Windows arm64 resolves the complete native binary family", () => {
   });
 });
 
-test("linux riscv64 reports the temporary upstream binding blocker", () => {
+test("linux riscv64 explains the missing prebuilt and points at source builds", () => {
   withMockedOs("linux", "riscv64", () => {
     const { detectBinaryNames } = require(ARTIFACTS_PATH);
     assert.throws(
       () => detectBinaryNames(),
       (err) => {
         assert.match(err.message, /Unsupported architecture: riscv64 on platform linux/);
+        assert.match(err.message, /prebuilt binaries are not published/);
         assert.match(err.message, /rquickjs-sys/);
         assert.match(err.message, /riscv64gc-unknown-linux-gnu/);
+        assert.doesNotMatch(err.message, /rquickjs-sys\s+\d/);
+        assert.match(err.message, /docs\/INSTALL\.md/);
         return true;
       },
     );

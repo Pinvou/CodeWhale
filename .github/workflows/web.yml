@@ -2,9 +2,9 @@ name: Web Frontend
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, pinvou3-clean]
   pull_request:
-    branches: [master, main]
+    branches: [master, main, pinvou3-clean]
   workflow_dispatch:
 
 permissions:
@@ -40,6 +40,13 @@ jobs:
         # v0.9.11 was live, and the post-deploy comparison below failed on
         # latestPublishedRelease.tag AFTER the site had already shipped. Gate it
         # here so the mismatch is caught before deploying, not after.
+        #
+        # The freshness gate compares against upstream Hmbown/CodeWhale and
+        # conflicts with the public-surface contract (published <= source
+        # candidate) on the fork maintenance branch, which tracks its own
+        # 0.9.x release line. Skip only on pinvou3-clean; main/master keep the
+        # upstream freshness gate.
+        if: github.base_ref != 'pinvou3-clean' && github.ref != 'refs/heads/pinvou3-clean'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: npm run check:latest-release

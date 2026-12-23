@@ -20,7 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rquickjs::function::{Async, Func};
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Promise, Value};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, JobError, Promise,
+    Value,
+};
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
@@ -342,9 +345,41 @@ async fn run_in_vm(
         .await
         .map_err(|err| WorkflowJsError::VmInit(err.to_string()))?;
 
-    let result = context
-        .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, cancel).await)
-        .await;
+    let result = match context
+        .async_with(async |ctx| run_in_ctx(ctx, source, args_json, driver, cancel.clone()).await)
+        .await
+    {
+        Ok(result) => result,
+        // rquickjs 0.15 wraps `async_with` in its own Result: a failed
+        // pending-job pump surfaces here as `JobError`. A queued job's throw
+        // is script-visible, so it is reported as a script error carrying the
+        // real exception — never as a VM-init failure.
+        Err(job_err) => {
+            // Cancellation wins over any job failure, mirroring
+            // `script_error`: the interrupt handler fires mid-cancel and
+            // aborts the pending pump, so a cancelled run usually fails its
+            // last queued job on the way out.
+            if cancel.is_cancelled() {
+                Err(WorkflowJsError::Cancelled)
+            } else {
+                let fallback = job_err.to_string();
+                let message = context
+                    .async_with(async |ctx| job_exception_message(&ctx, job_err))
+                    .await
+                    .unwrap_or(fallback);
+                // Extracting name/message/stack runs user getters while the
+                // context is alive; cancellation may arrive during one of them
+                // and abort it, so re-check before classifying the failure.
+                if cancel.is_cancelled() {
+                    Err(WorkflowJsError::Cancelled)
+                } else {
+                    Err(WorkflowJsError::Script(format!(
+                        "unhandled exception in a queued job: {message}"
+                    )))
+                }
+            }
+        }
+    };
     drop(context);
     runtime.run_gc().await;
     result
@@ -500,6 +535,126 @@ fn script_error(cancel: &CancelHandle, err: CaughtError<'_>) -> WorkflowJsError 
     } else {
         WorkflowJsError::Script(err.to_string())
     }
+}
+
+fn clear_pending_exception(ctx: &Ctx<'_>) {
+    if ctx.has_exception() {
+        ctx.catch();
+    }
+}
+
+/// Convert a JS value to a string and decode WTF-8 lossily, so lone
+/// surrogates become U+FFFD instead of discarding the whole message. Symbols
+/// go through the global `String` builtin (plain `ToString` throws on them);
+/// other values use `Coerced<String>` (`ToString`). Object properties that are
+/// null/undefined are filtered out by `object_property_lossy_string`'s
+/// `Option<Value>` read before reaching this. Coercion can invoke user
+/// `toString`/`valueOf`; failures clear any pending exception and return `None`.
+fn value_to_lossy_string<'js>(value: Value<'js>) -> Option<String> {
+    let string = if value.is_symbol() {
+        let result = value
+            .ctx()
+            .globals()
+            .get::<_, rquickjs::Function>("String")
+            .and_then(|string_fn| string_fn.call::<_, Value>((value.clone(),)));
+        match result {
+            Ok(value) => value.into_string(),
+            Err(_) => {
+                clear_pending_exception(value.ctx());
+                return None;
+            }
+        }
+    } else {
+        match value.get::<rquickjs::Coerced<rquickjs::String<'js>>>() {
+            Ok(coerced) => Some(coerced.0),
+            Err(_) => {
+                clear_pending_exception(value.ctx());
+                return None;
+            }
+        }
+    };
+    match string {
+        Some(string) => match string.to_string_lossy() {
+            Ok(text) => Some(text),
+            Err(_) => {
+                clear_pending_exception(value.ctx());
+                None
+            }
+        },
+        None => {
+            clear_pending_exception(value.ctx());
+            None
+        }
+    }
+}
+
+/// Read a property through JS string coercion, preserving lone surrogates
+/// via lossy UTF-8 decoding and clearing pending exceptions on failure.
+fn object_property_lossy_string<'js>(object: &rquickjs::Object<'js>, key: &str) -> Option<String> {
+    let value = match object.get::<_, Option<Value<'js>>>(key) {
+        Ok(value) => value,
+        Err(_) => {
+            clear_pending_exception(object.ctx());
+            return None;
+        }
+    }?;
+    value_to_lossy_string(value)
+}
+
+/// Recover the thrown exception behind a failed pending job while the
+/// context is still alive. Error objects render as `Name: message` (or the
+/// name alone when the coerced `message` is empty; non-empty messages are
+/// kept verbatim without trimming) plus their stack; strings verbatim;
+/// Symbols via the global `String` builtin; other primitives through JS
+/// string coercion; non-Error objects via a non-empty coerced `message`
+/// property. Only an unavailable value or an unrecoverable object falls back
+/// to `job_err`'s own Display text.
+///
+/// Boundary: reading `name`/`message`/`stack` invokes user getters with the
+/// run's host globals still installed, so a throwing getter can still emit a
+/// synchronous host event; no async job is pumped after the failed `JobError`.
+fn job_exception_message(ctx: &Ctx<'_>, job_err: JobError) -> String {
+    let fallback = job_err.to_string();
+    let Ok(value) = job_err.into_value(ctx) else {
+        return fallback;
+    };
+    if value.is_object() {
+        let Some(object) = value.into_object() else {
+            return fallback;
+        };
+        if let Some(exception) = Exception::from_object(object.clone()) {
+            let name = object_property_lossy_string(exception.as_object(), "name")
+                .filter(|name| !name.is_empty());
+            let message =
+                object_property_lossy_string(exception.as_object(), "message").unwrap_or_default();
+            let headline = match (name.as_deref(), message.is_empty()) {
+                (Some(name), true) => name.to_string(),
+                (Some(name), false) if message != name => format!("{name}: {message}"),
+                (_, false) => message.to_string(),
+                (None, true) => "Error".to_string(),
+            };
+            let stack = object_property_lossy_string(exception.as_object(), "stack");
+            return match stack {
+                Some(stack) if !stack.is_empty() => format!("{headline}\n{stack}"),
+                _ => headline,
+            };
+        }
+        if let Some(message) = object_property_lossy_string(&object, "message")
+            && !message.is_empty()
+        {
+            return message;
+        }
+        return fallback;
+    }
+    if let Some(text) = value.clone().into_string()
+        && let Ok(text) = text.to_string_lossy()
+    {
+        return text;
+    }
+    if let Some(text) = value_to_lossy_string(value) {
+        return text;
+    }
+    fallback
 }
 
 fn js_value_to_json<'js>(

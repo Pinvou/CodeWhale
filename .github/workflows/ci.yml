@@ -31,6 +31,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -Dwarnings
+  # Pin the macOS runtime floor for C/asm dependencies instead of inheriting
+  # the runner SDK's minimum.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
   # Test threads share a process and tokio/async frames run deep; the default
   # 2 MiB stack overflowed sporadically in runtime_api::tests::start_turn_*
   # under load and aborted the whole lib suite (signal 6). 8 MiB is the
@@ -194,7 +197,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
       - name: Check version drift
         # Checks 7 and 12 audit the previous-tag..HEAD commit range, not this
         # tree, so a receipt another merge forgot reddens every open PR. They
@@ -220,6 +223,8 @@ jobs:
           node .github/scripts/release-workflows.test.js
           node --test scripts/release/assemble-release-assets.test.js
           node --test scripts/release/ensure-release-assets-absent.test.js
+          node --test npm/codewhale/test/*.test.js
+          node --test scripts/release/install-safety.test.js
       - name: Run runtime web client tests
         # crates/tui/tests/runtime_web_client.test.mjs exercises the embedded
         # web client's event/snapshot state machine; it ran nowhere before.
@@ -618,6 +623,13 @@ jobs:
       - name: Run doctests
         if: needs.changes.outputs.heavy == 'true' && (matrix.os != 'ubuntu-latest' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
         run: cargo test --workspace --all-features --locked --doc
+        env:
+          RUST_MIN_STACK: '16777216'
+      - name: Test vendored unicode-width patch
+        # Path-patched dependency outside the workspace members; nextest never
+        # runs its unit or restored upstream integration tests otherwise.
+        if: needs.changes.outputs.heavy == 'true' && (matrix.os != 'ubuntu-latest' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
+        run: cargo test -p unicode-width --locked
         env:
           RUST_MIN_STACK: '16777216'
       # The Ubuntu lint lane validates non-RSS backlog fields. Run the same

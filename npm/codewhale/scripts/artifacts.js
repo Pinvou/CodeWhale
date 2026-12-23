@@ -101,7 +101,7 @@ function unsupportedBuildHint() {
     "No prebuilt binary is available for this platform/architecture combo.",
     "You can still run codewhale by building from source with Cargo (single binary):",
     "",
-    "  # Requires Rust 1.88+ (https://rustup.rs)",
+    "  # Requires Rust 1.89+ (https://rustup.rs)",
     "  cargo install codewhale-cli --locked   # provides `codewhale`",
     "",
     "Or build from a checkout:",
@@ -117,11 +117,11 @@ function unsupportedBuildHint() {
 
 function unsupportedRiscvHint() {
   return [
-    "Linux riscv64 prebuilt binaries are temporarily unavailable.",
-    "CodeWhale currently depends on rquickjs-sys, which does not ship",
-    "riscv64gc-unknown-linux-gnu bindings in the locked dependency set.",
+    "Linux riscv64 prebuilt binaries are not published yet.",
+    "The release pipeline builds no riscv64 target; source builds work",
+    "with the riscv64gc-unknown-linux-gnu bindings shipped by rquickjs-sys.",
     "",
-    "Track the release notes and docs/INSTALL.md for the next RISC-V support update.",
+    "See docs/INSTALL.md for source-build instructions and the next RISC-V support update.",
   ].join("\n");
 }
 

@@ -24,6 +24,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -Dwarnings
+  # Pin the macOS runtime floor for C/asm dependencies (aws-lc-sys,
+  # rquickjs-sys, etc.) instead of inheriting the runner SDK's minimum.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
   # Build identity is the trusted workflow SHA. Callers pass source_sha only
   # so `pin` can refuse a mismatch; it must not retarget checkout or caches.
   CODEWHALE_BUILD_SHA: ${{ github.sha }}
@@ -53,9 +56,14 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     timeout-minutes: 90
-    # FreeBSD is a source-build target validated via `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked`
-    # (see packaging/freebsd/README.md and docs/INSTALL.md#freebsd). The 7×1 prebuilt matrix stays 7 targets;
-    # FreeBSD has no prebuilt asset, no npm binary, and no matrix bloat — it builds from source.
+    # FreeBSD is a source-build target with no CI leg: no workflow runs the
+    # `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked`
+    # probe. aws-lc-sys uses its universal pregenerated bindings and cc builder
+    # on FreeBSD, so CMake is not required there (OpenHarmony is the target
+    # that forces the CMake fallback). See packaging/freebsd/README.md and
+    # docs/INSTALL.md#freebsd-14-source-build-workaround-1097. The 7×1
+    # prebuilt matrix stays 7 targets; FreeBSD has no prebuilt asset, no npm
+    # binary, and no matrix bloat — it builds from source.
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +153,13 @@ jobs:
         with:
           cache-bin: false
           prefix-key: v1-${{ runner.os }}-${{ runner.arch }}-stable
+      # aws-lc-sys assembles Windows ARM64 sources with clang-cl; find the
+      # runner-provided LLVM/VS clang-cl and fail early with a clear error if
+      # it is missing instead of failing inside the C build.
+      - name: Ensure clang-cl for Windows ARM64 assembly
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: ./.github/scripts/ensure-clang-cl.ps1
       - name: Build static Linux binaries (musl)
         if: endsWith(matrix.target, '-unknown-linux-musl')
         shell: bash

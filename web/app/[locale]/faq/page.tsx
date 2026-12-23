@@ -50,7 +50,7 @@ ${GETTING_STARTED_STEPS[0].commands[0]}
 # npm alternative — no Rust toolchain needed
 npm install -g codewhale
 
-# Cargo (needs Rust 1.88+; installs the codewhale command)
+# Cargo (needs Rust 1.89+; installs the codewhale command)
 cargo install codewhale-cli --locked
 
 # Homebrew (macOS)
@@ -423,7 +423,7 @@ ${GETTING_STARTED_STEPS[0].commands[0]}
 # npm 其他方式 — 无需 Rust 工具链
 npm install -g codewhale
 
-# Cargo（需要 Rust 1.88+；安装 codewhale 命令）
+# Cargo（需要 Rust 1.89+；安装 codewhale 命令）
 cargo install codewhale-cli --locked
 
 # Homebrew（macOS）

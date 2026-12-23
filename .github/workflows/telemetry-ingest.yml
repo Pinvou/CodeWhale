@@ -17,6 +17,7 @@ on:
       - 'telemetry-ingest/**'
       - 'docs/TELEMETRY.md'
       - 'crates/telemetry/**'
+      - 'web/lib/node-engines.test.ts'
       - '.github/workflows/telemetry-ingest.yml'
   pull_request:
     branches: [master, main, pinvou3-clean]
@@ -24,6 +25,7 @@ on:
       - 'telemetry-ingest/**'
       - 'docs/TELEMETRY.md'
       - 'crates/telemetry/**'
+      - 'web/lib/node-engines.test.ts'
       - '.github/workflows/telemetry-ingest.yml'
   workflow_dispatch:
 

@@ -221,3 +221,113 @@ test("website: Termux never downloads a Linux binary", t => {
   assert.equal(fs.existsSync(path.join(f.destination, "codewhale")), false);
   f.untouched();
 });
+
+function useLinuxHost(f, arch, glibc) {
+  executable(path.join(f.bin, "uname"), `#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo ${arch} ;; esac\n`);
+  executable(path.join(f.bin, "getconf"), `#!/bin/sh\n[ "$1" = "GNU_LIBC_VERSION" ] && echo "glibc ${glibc}"\nexit 0\n`);
+  executable(path.join(f.bin, "curl"), '#!/bin/sh\nprintf "called\\n" >> "$INSTALL_TEST_CURL_SENTINEL"\nexit 42\n');
+  f.env.INSTALL_TEST_CURL_SENTINEL = path.join(f.root, "curl-sentinel");
+}
+
+test("website: riscv64 fails at platform detection before any download", t => {
+  const f = fixture(t, "website");
+  useLinuxHost(f, "riscv64", "2.39");
+  const result = f.run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.notEqual(result.status, 42);
+  assert.match(result.stderr, /Linux riscv64 prebuilt assets are not published/);
+  assert.match(result.stderr, /release pipeline builds no riscv64 target/);
+  assert.match(result.stderr, /rquickjs-sys/);
+  assert.equal(fs.existsSync(f.env.INSTALL_TEST_CURL_SENTINEL), false);
+  assert.equal(fs.existsSync(f.env.INSTALL_TEST_DOWNLOADS), false);
+  assert.equal(fs.existsSync(path.join(f.destination, "codewhale")), false);
+  f.untouched();
+});
+
+test("website: Linux arm64 v0.9.5 on glibc 2.35 fails glibc preflight before download", t => {
+  const f = fixture(t, "website");
+  useLinuxHost(f, "arm64", "2.35");
+  f.env.CODEWHALE_VERSION = "v0.9.5";
+  const result = f.run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.notEqual(result.status, 42);
+  assert.match(result.stderr, /Codewhale v0\.9\.5 linux-arm64 assets require glibc 2\.39/);
+  assert.match(result.stderr, /This system reports glibc 2\.35/);
+  assert.match(result.stderr, /static musl builds/);
+  assert.match(result.stderr, /source with Cargo/);
+  assert.equal(fs.existsSync(f.env.INSTALL_TEST_CURL_SENTINEL), false);
+  assert.equal(fs.existsSync(path.join(f.destination, "codewhale")), false);
+  f.untouched();
+});
+
+for (const [version, glibc] of [["v0.9.5", "2.39"], ["v0.9.6", "2.35"]]) {
+  test(`website: Linux arm64 ${version} on glibc ${glibc} passes preflight and reaches download`, t => {
+    const f = fixture(t, "website");
+    useLinuxHost(f, "arm64", glibc);
+    f.env.CODEWHALE_VERSION = version;
+    const result = f.run();
+    assert.equal(result.status, 42, result.stderr);
+    assert.ok(fs.readFileSync(f.env.INSTALL_TEST_CURL_SENTINEL, "utf8").includes("called"));
+    assert.ok(result.stdout.includes("Installing Codewhale for linux-arm64"), result.stdout);
+    assert.equal(fs.existsSync(path.join(f.destination, "codewhale")), false);
+    f.untouched();
+  });
+}
+
+// The GLIBC preflight is unreachable through the end-to-end fixtures above
+// (they install on a faked Darwin host), so exercise it directly: a fixture
+// binary carrying GLIBC_99.9 always loses against any real host glibc, which
+// drives the error path whose wording distinguishes the current static-musl
+// assets from the older GNU arm64 builds (round-5 review: that wording had
+// no coverage). The installer is a straight-through script with no main
+// guard, so the harness sources its function preamble only, cut at the
+// first executable statement of the install flow.
+test("archive: glibc preflight reports the musl-static guidance for too-old hosts", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cw-glibc-preflight-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, "codewhale-glibc-fixture");
+  // 2.35 and 99.9 both appear: the preflight must reject on the HIGHEST
+  // requirement, not the first one it happens to scan.
+  fs.writeFileSync(bin, "\x7fELF-fixture\x00GLIBC_2.35\x00GLIBC_99.9\x00");
+  const script = path.join(repo, "scripts", "release", "install.sh");
+  const lines = fs.readFileSync(script, "utf8").split("\n");
+  const mainAt = lines.findIndex((line) => line.startsWith('case "$BIN_DIR" in'));
+  assert.ok(mainAt > 0, "release installer layout changed; update this harness");
+  const preamble = lines.slice(0, mainAt).join("\n");
+  // Pin the detected host so the too-old branch is deterministic on any
+  // machine (macOS/Windows dev boxes, musl containers): fake `uname` reports
+  // Linux and fake `getconf` reports glibc 2.39, which loses to the
+  // fixture's GLIBC_99.9 requirement. The exported bypass vars are dropped
+  // here too (same cleanup as fixture() above) so a developer's environment
+  // cannot silence the fixture.
+  const fakeHostBin = path.join(root, "fake-host");
+  fs.mkdirSync(fakeHostBin);
+  executable(path.join(fakeHostBin, "uname"), '#!/bin/sh\necho Linux\n');
+  executable(path.join(fakeHostBin, "getconf"), '#!/bin/sh\necho "glibc 2.39"\n');
+  function preflight(extraEnv, target) {
+    const env = { ...process.env, PATH: `${fakeHostBin}:${process.env.PATH}` };
+    for (const key of ["CODEWHALE_SKIP_GLIBC_CHECK", "DEEPSEEK_TUI_SKIP_GLIBC_CHECK", "DEEPSEEK_SKIP_GLIBC_CHECK"]) {
+      delete env[key];
+    }
+    return spawnSync(
+      "bash",
+      ["-c", `${preamble}\npreflight_glibc '${target}'`],
+      { env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 10000 },
+    );
+  }
+
+  const blocked = preflight({}, bin);
+  assert.equal(blocked.status, 1, blocked.stderr);
+  assert.match(blocked.stderr, /requires GLIBC_99\.9/);
+  assert.match(blocked.stderr, /static \(musl\) builds/);
+  assert.match(blocked.stderr, /GNU libc builds linked against glibc 2\.39/);
+  assert.match(blocked.stderr, /cargo install codewhale-cli --locked/);
+
+  const bypassed = preflight({ CODEWHALE_SKIP_GLIBC_CHECK: "1" }, bin);
+  assert.equal(bypassed.status, 0, bypassed.stderr);
+
+  const clean = path.join(root, "codewhale-clean-fixture");
+  fs.writeFileSync(clean, "\x7fELF-fixture without glibc markers");
+  const passThrough = preflight({}, clean);
+  assert.equal(passThrough.status, 0, passThrough.stderr);
+});

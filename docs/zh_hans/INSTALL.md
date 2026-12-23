@@ -50,14 +50,14 @@ command -v codewhale codew
 包含 Linux、macOS、Windows 的 x64/arm64 资源及 Android arm64 资源。
 资源存在不等于真机验收；下表的包管理器支持和静态构建说明仍属于 v0.9.12 源码候选版。
 
-已发布的 Codewhale 版本会为受支持的平台/架构组合提供配套的 `codewhale` 和 `codew` 预编译二进制。下表是 v0.9.12 候选版的预期矩阵；Android/Termux 为预览状态，等待真机 QA。Linux ARM64 自 v0.8.8 起可用。Linux RISC-V 预编译暂时暂停，因为锁定的 `rquickjs-sys` 依赖没有提供 `riscv64gc-unknown-linux-gnu` 绑定。
+已发布的 Codewhale 版本会为受支持的平台/架构组合提供配套的 `codewhale` 和 `codew` 预编译二进制。下表是 v0.9.12 候选版的预期矩阵；Android/Termux 为预览状态，等待真机 QA。Linux ARM64 自 v0.8.8 起可用。Linux RISC-V 预编译已暂停，因为发布流水线尚未构建 riscv64 目标；引擎已不再阻塞（锁定的 `rquickjs-sys` 0.15 提供 `riscv64gc-unknown-linux-gnu` 绑定），因此支持从源码构建，但当前没有针对该目标的 CI 作业。
 
 | 平台 | 架构 | GitHub 发布资源 | npm install | `cargo install` |
 | ------------ | ------------ | ----------------------------------------------------- | :---------: | :-------------: |
 | Linux | x64 (x86_64) | `codewhale-linux-x64`, `codew-linux-x64` | ✅ | ✅ |
 | Linux | arm64 | `codewhale-linux-arm64`, `codew-linux-arm64` | ✅ | ✅ |
 | Android / Termux | arm64 (aarch64) | `codewhale-android-arm64.tar.gz`（v0.9.11 已发布；真机支持仍为预览） | ⚠️⁴ 预览版 | ⚠️⁴ 预览版 |
-| Linux | riscv64 | 暂时不支持，待上游绑定落地 | ❌¹ | ❌³ |
+| Linux | riscv64 | 无预编译（支持源码构建；无 CI 作业；绑定已提供） | ❌¹ | ✅³ |
 | macOS | x64 | `codewhale-macos-x64`, `codew-macos-x64` | ✅ | ✅ |
 | macOS | arm64 (M 系列) | `codewhale-macos-arm64`, `codew-macos-arm64` | ✅ | ✅ |
 | Windows | x64 | `codewhale-windows-x64.exe`, `codew-windows-x64.exe` | ✅ | ✅ |
@@ -67,8 +67,8 @@ command -v codewhale codew
 | FreeBSD 14+ / OpenBSD | x64, arm64 | `cargo install codewhale-cli --locked`（无预编译；见 § FreeBSD） | ❌ | ✅² |
 
 ¹ npm 包会以明确错误退出，并引导你到这里。
-² 前提是你的工具链能编译较新的 Rust workspace；见下文[从源码构建](#7-从源码构建)。
-³ RISC-V 源码构建目前需要上游 `rquickjs-sys` 的 RISC-V 绑定，或启用 bindgen 的依赖构建。
+² 前提是你的工具链能编译较新的 Rust workspace，并为 `rquickjs-sys` bindgen 提供 `libclang`（FreeBSD 与 OpenBSD 均启用 `crates/workflow-js/Cargo.toml` 中的 bindgen 开关；两者均无 CI 探针或预编译资源）。见下文[从源码构建](#7-从源码构建)。
+³ 前提是你的工具链能编译较新的 Rust workspace；锁定的 `rquickjs-sys` 0.15 已提供 RISC-V 绑定。见下文[从源码构建](#7-从源码构建)。
 ⁴ v0.9.12 源码候选版的 npm 包装器能识别 Android arm64，并解析匹配的 `codewhale` 和 `codew` Android 资源。npm 安装仅对 GitHub Release 已发布的、匹配的包版本有效。在 #4236 和 #4242 跟踪的真机编译、启动、审批、文件工具与更新检查完成之前，Android/Termux 路径仍为预览。
 
 Android / Termux 与 Linux arm64 不是同一个目标。不要在 Termux 里安装 Linux 的 `codewhale-linux-arm64` 压缩包；当某个发布版或候选版发布了 Termux 专用的 Android 压缩包时请使用它，或在 Termux 内从源码构建。
@@ -233,7 +233,7 @@ CNB 只发布 Linux x64；其他目标保持仅 GitHub 路径。所选来源会�
 只需要一个 Cargo 包：`codewhale-cli` 会安装 `codewhale` 命令。npm 与预编译发布版还会把 `codew` 作为同一编译运行时的便捷名称暴露出来；Cargo 不会创建该别名，所以如果你想要更短的名字，请自行定义 shell 别名。
 
 ```bash
-# 需要 Rust 1.88+（https://rustup.rs）
+# 需要 Rust 1.89+（https://rustup.rs）
 cargo install codewhale-cli --locked   # 安装 codewhale
 codewhale --version
 ```
@@ -514,18 +514,18 @@ makensis /DVERSION=<version> codewhale.nsi
 
 ## 7. 从源码构建
 
-这是面向我们不提供二进制平台的兜底方案，包括 musl 非 x64、LoongArch、FreeBSD 以及 2024 年以前的 ARM64 发行版。Linux RISC-V 目前也需要上游 `rquickjs-sys` 的 RISC-V 绑定或启用 bindgen 的依赖构建，源码构建才能预期可用。
+这是面向我们不提供二进制平台的兜底方案，包括 musl 非 x64、LoongArch、FreeBSD 以及 2024 年以前的 ARM64 发行版。Linux RISC-V 源码构建使用 `rquickjs-sys` 0.15 起提供的 `riscv64gc-unknown-linux-gnu` 绑定；发布流水线仍不发布 riscv64 目标，也没有 CI 作业构建该目标。
 
 ### 前置条件
 
-- **Rust** 1.88 或更高版本——用 [rustup](https://rustup.rs) 安装。
+- **Rust** 1.89 或更高版本——用 [rustup](https://rustup.rs) 安装。
 - **Linux 构建期依赖**（Debian/Ubuntu/openEuler/Kylin）：
   ```bash
   sudo apt-get install -y build-essential pkg-config
   # openEuler / RHEL 系列：
   # sudo dnf install -y gcc make pkgconf-pkg-config
   ```
-- 不需要 `cmake`。
+- 主流 Linux/macOS/Windows 的 cc 构建路径不需要 `cmake`。OpenHarmony 源码构建会让 `aws-lc-sys` 走 CMake 路径，需要宿主机上有 `cmake` 可执行文件（见 [HarmonyOS.md](../HarmonyOS.md)）。
 
 ### 构建并安装
 
@@ -545,14 +545,13 @@ codewhale --version
 FreeBSD 没有预编译的 GitHub Release 资源——`npm install -g codewhale` 会故意失败，提示 `Unsupported platform: freebsd` 并指向 Cargo。从源码安装：
 
 ```bash
-pkg install -y rust pkgconf git
+pkg install -y rust pkgconf git llvm   # llvm 提供 rquickjs bindgen 所需的 libclang
 cargo install codewhale-cli --locked   # 安装 codewhale
 codewhale --version
 codewhale doctor
 ```
 
-`rquickjs` 的 FreeBSD 绑定在构建时通过 `bindgen` 生成（见 `1582ba965`/`5eb0385e8`）。
-目前还没有单独的 `pkg install codewhale` 端口——原生端口作为 #1097 的后续工作记录在 `packaging/freebsd/` 下（欢迎贡献）。请在 release 分支上用 `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked` 验证；7×1 发布矩阵（Linux musl x64/arm64、Android arm64、macOS x64/arm64、Windows x64/arm64）仍是 7 个目标——FreeBSD 是源码构建目标，不是预编译资源。
+`rquickjs` 的 FreeBSD 绑定在构建时通过 `bindgen` 生成（FreeBSD 开关位于 `crates/workflow-js/Cargo.toml`，需要 `libclang`）。`aws-lc-sys` 在 FreeBSD 上使用 cc 构建器与通用绑定，不需要 CMake。目前还没有单独的 `pkg install codewhale` 端口——原生端口作为 #1097 的后续工作记录在 `packaging/freebsd/` 下（欢迎贡献）。目前没有 CI 工作流运行 `cargo check --target x86_64-unknown-freebsd -p codewhale-cli --locked` 探针，请在本地验证改动；7×1 发布矩阵（Linux musl x64/arm64、Android arm64、macOS x64/arm64、Windows x64/arm64）仍是 7 个目标——FreeBSD 是源码构建目标，不是预编译资源。
 
 ### 从 x64 交叉编译到 ARM64 Linux
 
@@ -592,8 +591,10 @@ cargo build --release --target aarch64-unknown-linux-gnu -p codewhale-cli   # �
 **前置条件（Windows）**
 
 1. 安装 Visual Studio 2022 Build Tools——选择 **"使用 C++ 的桌面开发（Desktop development with C++）"** 工作负载。
-2. 安装 [Rust](https://rustup.rs) 1.88+（如果从中国大陆下载，参见上文[中国/镜像友好安装](#中国镜像友好安装)）。
+2. 安装 [Rust](https://rustup.rs) 1.89+（如果从中国大陆下载，参见上文[中国/镜像友好安装](#中国镜像友好安装)）。
 3. 安装 [Git for Windows](https://git-scm.com/download/win)（提供 `git` 和 `git-bash` 终端）。
+
+**Windows ARM64：** `aws-lc-sys` 需要汇编 ARMv8 源文件，MSVC 的 `cl.exe` 无法完成，因此源码构建需要 `clang-cl`（在 Visual Studio Build Tools 中安装 LLVM/Clang 组件，或安装适用于 Windows ARM64 的 LLVM，并确保 `clang-cl` 在 `PATH` 中）。在 ARM64 上**不要**设置 `CC=...\cl.exe`，这会禁用 `aws-lc-sys` 对 `clang-cl` 的自动选择。Windows x64 使用 MSVC 与内置的预编译 NASM 对象，不需要额外的汇编器。
 
 **推荐的终端**：Windows Terminal、`git-bash` 或 PowerShell。`cmd.exe` 可用，但缓冲区较小且 PATH 行为有限。
 

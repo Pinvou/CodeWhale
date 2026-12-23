@@ -131,7 +131,10 @@ export function MobileMenu({
     // Tailwind's xl boundary hides the compact controls. Close immediately
     // when a live resize crosses it so an invisible sheet cannot retain the
     // body's scroll lock.
-    const desktop = window.matchMedia("(min-width: 1280px)");
+    // Match Tailwind's `xl` breakpoint (80rem), not a fixed 1280px: CSS
+    // media-query `rem` follows the browser's initial font size, so a
+    // hardcoded px query can disagree with the stylesheet's breakpoint.
+    const desktop = window.matchMedia("(min-width: 80rem)");
     const onDesktop = (event: MediaQueryListEvent | MediaQueryList) => {
       if (event.matches) closeImmediately();
     };
@@ -185,7 +188,7 @@ export function MobileMenu({
         createPortal(<div
           ref={menuRef}
           id="mobile-menu"
-          className={`mm-panel xl:hidden fixed inset-0 z-40 bg-paper overflow-y-auto${closing ? " mm-closing" : ""}`}
+          className={`mm-panel xl:hidden fixed inset-0 z-40 bg-paper overflow-y-auto ${closing ? "mm-closing" : ""}`}
           role="dialog"
           aria-modal="true"
           aria-label={navAria}

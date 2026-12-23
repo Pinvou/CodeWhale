@@ -134,10 +134,34 @@ describe("web workflow deploy trigger contract", () => {
   const deployReminder = jobBlock(workflow, "deploy-reminder");
 
   it("still runs lint on pushes and pull requests", () => {
-    expect(workflow).toContain("  push:\n    branches: [master, main]");
-    expect(workflow).toContain("  pull_request:\n    branches: [master, main]");
+    expect(workflow).toContain("  push:\n    branches: [master, main, pinvou3-clean]");
+    expect(workflow).toContain("  pull_request:\n    branches: [master, main, pinvou3-clean]");
     expect(workflow).toContain("  workflow_dispatch:");
-    expect(jobBlock(workflow, "lint")).not.toContain("if:");
+    const lint = jobBlock(workflow, "lint");
+    // No job-level `if:` anywhere in the lint job (not just the first lines).
+    expect(lint.split("\n").some((line) => /^ {4}if:/.test(line))).toBe(false);
+  });
+
+  it("keeps the upstream release freshness gate off the fork branch", () => {
+    const lint = jobBlock(workflow, "lint");
+    // pinvou3-clean tracks the fork's 0.9.x source candidate while the
+    // freshness gate compares against upstream's latest release; running it
+    // there fails before tests/build and conflicts with the published <=
+    // source-candidate contract. The rest of the lint job still runs.
+    const freshnessStart = lint.indexOf("      - name: Check published-release fact is current");
+    expect(freshnessStart).toBeGreaterThanOrEqual(0);
+    const freshnessEnd = lint.indexOf("\n      - ", freshnessStart + 1);
+    const freshnessStep =
+      freshnessEnd === -1 ? lint.slice(freshnessStart) : lint.slice(freshnessStart, freshnessEnd);
+    expect(freshnessStep).toContain(
+      "        if: github.base_ref != 'pinvou3-clean' && github.ref != 'refs/heads/pinvou3-clean'",
+    );
+    expect(freshnessStep).toContain("        run: npm run check:latest-release");
+    const steps = lint.slice(lint.indexOf("    steps:\n"));
+    const forkConditionalSteps = steps
+      .split(/\n(?=      - )/)
+      .filter((block) => /^ {8}if: github\.base_ref != 'pinvou3-clean'/m.test(block));
+    expect(forkConditionalSteps).toHaveLength(1);
   });
 
   it("gates deploy on a manual dispatch of main only", () => {

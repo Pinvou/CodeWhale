@@ -20,6 +20,9 @@
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Pin the macOS runtime floor for C/asm dependencies on the macOS leg as
+  # well, matching .github/workflows/ci.yml.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
   # Matches .github/workflows/ci.yml: the product's thread stack, not a default.
   RUST_MIN_STACK: "16777216"
 

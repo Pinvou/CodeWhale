@@ -47,11 +47,15 @@ codewhale-workflow = { path = "../workflow", version = "0.9.12" }
 codewhale-workflow-js = { path = "../workflow-js", version = "0.9.12" }
 async-stream = "0.3.6"
 async-trait.workspace = true
-base64 = "0.22.1"
+# Keep the direct feature list minimal (`std` only). Workspace feature
+# unification still enables base64's default `simd-unsafe` through reqwest /
+# hyper-util / plist / serde-saphyr; CodeWhale calls only scalar presets
+# (STANDARD, URL_SAFE_NO_PAD) via GeneralPurpose.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 axum.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-colored = "3.0.0"
+colored = "3.1"
 crossterm = "0.29"
 dotenvy = "0.15.7"
 encoding_rs.workspace = true
@@ -65,17 +69,20 @@ oauth2 = { version = "5", default-features = false }
 # No ratatui-core pin: ColorCompatBackend answers `get_cursor_position()`
 # from tracked state (ratatui#2640's recommended workaround), so the CPR query
 # inside `Terminal::clear()` no longer races the input loop. See
-# `tui/color_compat.rs`.
-ratatui = { version = "=0.30.2", features = ["unstable-rendered-line-info"] }
+# `tui/color_compat.rs`. The facade crate itself stays exact-pinned: the
+# workaround is version-sensitive, so a patch bump must be a deliberate act.
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
 regex = "1.11"
 reqwest = { workspace = true, features = ["blocking", "stream", "form", "http2"] }
 rusqlite.workspace = true
-rmcp = { version = "3.7.0", default-features = false, features = ["auth", "client"] }
+# RUSTSEC-2026-0462 patched floor (>=3.9.0): unbounded Streamable HTTP
+# response-body buffering.
+rmcp = { version = "3.13", default-features = false, features = ["auth", "client"] }
 rustls.workspace = true
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 similar = { version = "3", features = ["unicode"] }
-ansi-to-tui = { version = "8.0.1", default-features = false }
-syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+ansi-to-tui = { version = "9", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 shellexpand = "3"
@@ -86,7 +93,7 @@ tokio.workspace = true
 # an empty alias in tokio-util 0.7 and pulls nothing, so it is not declared.
 tokio-util = "0.7.16"
 unicode-width = "0.2"
-unicode-segmentation = "1.12"
+unicode-segmentation = "1.14"
 unicode-normalization = "0.1"
 urlencoding = "2.1"
 uuid.workspace = true
@@ -97,16 +104,18 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tower-http.workspace = true
 wait-timeout = "0.2"
-webbrowser = "1.0"
+# RUSTSEC-2026-0257 patched floor (>=1.2.2).
+webbrowser = "1.2.2"
 shlex = "2"
 globset = "0.4"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-htmd = "0.5.4"
+htmd = "0.7"
 # lru >= 0.18.2 fixes RUSTSEC-2026-0253 (panic-unsafe `pop()`).
-lru = "0.18"
+lru = "0.18.2"
 parking_lot = "0.12"
-tar = "0.4"
+# RUSTSEC-2026-0067/0068 patched floor (>=0.4.45).
+tar = "0.4.45"
 flate2 = "1.1"
 # Vendored static liblzma keeps the full-fidelity session archive export
 # (`session_export`) hermetic on every release target; no system xz headers.
@@ -114,7 +123,7 @@ flate2 = "1.1"
 liblzma = { version = "0.4", features = ["static"] }
 sha2.workspace = true
 semver.workspace = true
-rust-i18n = "4.1.0"
+rust-i18n = "4.1"
 mimalloc.workspace = true
 
 [build-dependencies]
@@ -122,13 +131,17 @@ codewhale-build-support = { path = "../build-support", version = "0.9.12" }
 
 [dev-dependencies]
 # Generate ephemeral loopback TLS fixtures without checking private keys into Git.
-rcgen = "0.14.9"
+# aws_lc_rs provider: keeps rcgen off the ring crate entirely, matching the
+# workspace rustls provider switch.
+rcgen = { version = "0.14.9", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio = { workspace = true, features = ["test-util"] }
 cucumber = "0.23.0"
 jsonschema.workspace = true
 wiremock = "0.6"
 tiny_http = "0.12"
-rio-vt = "0.5.1"
+# RUSTSEC-2026-0430 patched floor (>=0.5.29): Kitty graphics handler path
+# traversal / out-of-bounds delete+read.
+rio-vt = "0.5.32"
 
 # rio-vt is imported only by the long-running-tests PTY harness
 # (tests/cucumber/main.rs -> qa_harness/frame.rs) and the files below are
