@@ -9827,21 +9827,94 @@ fn normalize_kimi_compatibility(
         && !obj.contains_key("const")
         && !in_typed_union_branch
     {
-        let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
-        if names.len() != types.len()
-            || names.is_empty()
-            || !names.iter().all(|name| is_mfjs_concrete_type(name))
-        {
+        // JSON Schema `type` arrays are sets: duplicates are invalid and
+        // must not multiply branches (each branch deep-clones its projected
+        // siblings, so an uncapped duplicate array was a clone-amplification
+        // vector bounded only by the document byte budget). Deduplicate
+        // preserving first-seen order and reject non-string/non-concrete
+        // members fail-closed.
+        let mut names: Vec<&str> = Vec::with_capacity(types.len().min(8));
+        for schema_type in types {
+            let Some(name) = schema_type.as_str() else {
+                return Err(KimiParameterSchemaError::InvalidKeywordValue);
+            };
+            if !is_mfjs_concrete_type(name) {
+                return Err(KimiParameterSchemaError::InvalidKeywordValue);
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
             return Err(KimiParameterSchemaError::InvalidKeywordValue);
         }
+        // The distinct concrete types number at most seven, so this can only
+        // trip if the concrete-type set ever outgrows the validator's cap;
+        // keep the explicit guard beside the branch construction it bounds.
+        if names.len() > MFJS_MAX_ANY_OF_ITEMS {
+            return Err(KimiParameterSchemaError::ResourceLimitExceeded);
+        }
         let mut branches: Vec<Value> = names
-            .into_iter()
+            .iter()
             .map(|name| serde_json::json!({"type": name}))
             .collect();
         if is_root {
-            branches.retain(|branch| branch["type"] == "object");
+            branches.retain(|branch| branch.get("type").and_then(Value::as_str) == Some("object"));
             if branches.is_empty() {
                 return Err(KimiParameterSchemaError::RootMustBeObject);
+            }
+        }
+        // MFJS-supported type-specific siblings (properties/required/
+        // additionalProperties on object, items on array) belong on the
+        // matching branch: leaving them beside the expanded anyOf made the
+        // union-sibling whitelist reject nullable object/array properties
+        // whose type-specific siblings triggered it with InvalidKeywordValue
+        // (bare nullable unions already shipped). The projection predicate is
+        // the validator's own per-type placement rule
+        // (`mfjs_keyword_allowed_for_type`), so only keywords the strict lane
+        // would accept on that branch move and everything else stays on the
+        // node to keep the base fail-closed verdict and error classification.
+        let sibling_keys: Vec<String> = obj
+            .keys()
+            .filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "type"
+                        | "description"
+                        | "default"
+                        | "enum"
+                        | "$defs"
+                        | "anyOf"
+                        | "oneOf"
+                        | "allOf"
+                        | "$ref"
+                        | "const"
+                )
+            })
+            .cloned()
+            .collect();
+        for key in sibling_keys {
+            let admits = |branch: &Value| {
+                branch
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| mfjs_keyword_allowed_for_type(&key, name, false))
+            };
+            // Check applicability before cloning: a keyword no surviving
+            // branch supports stays untouched on the node (fail-closed).
+            if !branches.iter().any(&admits) {
+                continue;
+            }
+            let Some(value) = obj.remove(&key) else {
+                continue;
+            };
+            for branch in &mut branches {
+                if admits(branch) {
+                    branch
+                        .as_object_mut()
+                        .expect("expanded branches are objects")
+                        .insert(key.clone(), value.clone());
+                }
             }
         }
         obj.shift_remove("type");
@@ -16653,6 +16726,278 @@ mod review_wave_tests {
         assert!(
             landed.get("nullable").is_none(),
             "the root nullable marker drops exactly, like the root nullable arm"
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_properties_and_items_project_onto_matching_branches() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"]
+                },
+                "tags": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"}
+                }
+            },
+            "required": ["config", "tags"]
+        }))
+        .expect("nullable object/array properties must ship with their type-specific siblings");
+        assert_eq!(
+            wire["properties"]["config"],
+            json!({
+                "anyOf": [
+                    {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+                    {"type": "null"}
+                ]
+            })
+        );
+        assert_eq!(
+            wire["properties"]["tags"],
+            json!({
+                "anyOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_inapplicable_sibling_still_fails_closed() {
+        let err = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "properties": {"x": {"type": "string"}},
+                    "minLength": 1
+                }
+            }
+        }))
+        .expect_err("a keyword matching no surviving branch must keep the fail-closed verdict");
+        assert_eq!(err, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn nullable_type_array_reversed_order_preserves_first_seen_branch_order() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["null", "object"],
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "additionalProperties": false
+                }
+            }
+        }))
+        .expect("reversed type-array order must ship with the same projection");
+        assert_eq!(
+            wire["properties"]["config"],
+            json!({
+                "anyOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_multi_branch_projects_each_keyword_to_its_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": ["object", "array"],
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "items": {"type": "string"}
+                }
+            }
+        }))
+        .expect("an object/array union projects object keywords to the object branch and items to the array branch");
+        assert_eq!(
+            wire["properties"]["value"],
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"]
+                    },
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_additional_properties_projects_onto_the_object_branch() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "additionalProperties": false
+                }
+            }
+        }))
+        .expect(
+            "additionalProperties is an MFJS object keyword and projects onto the object branch",
+        );
+        assert_eq!(
+            wire["properties"]["config"],
+            json!({
+                "anyOf": [
+                    {"type": "object", "additionalProperties": false},
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_unsupported_scalar_keyword_keeps_base_error_variant() {
+        let scalar = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": ["string", "null"],
+                    "minLength": 1
+                }
+            }
+        }))
+        .expect_err("minLength is not MFJS-supported on a string branch and must stay fail-closed");
+        assert_eq!(scalar, KimiParameterSchemaError::InvalidKeywordValue);
+
+        let object = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "type": ["object", "null"],
+                    "minProperties": 1
+                }
+            }
+        }))
+        .expect_err(
+            "minProperties is not MFJS-supported on an object branch and must stay fail-closed",
+        );
+        assert_eq!(object, KimiParameterSchemaError::InvalidKeywordValue);
+    }
+
+    #[test]
+    fn nullable_type_array_duplicate_members_do_not_amplify_branches() {
+        let mut types = vec![json!("object"); 550];
+        types.push(json!("null"));
+        let properties: serde_json::Map<String, Value> = (0..512)
+            .map(|index| (format!("field_{index}"), json!({"type": "string"})))
+            .collect();
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": types,
+                    "properties": properties
+                }
+            }
+        }))
+        .expect("550 duplicate object members collapse to the two-member set");
+        let payload = &wire["properties"]["payload"];
+        let branches = payload["anyOf"]
+            .as_array()
+            .expect("the deduplicated type array expands to anyOf branches");
+        assert_eq!(
+            branches.len(),
+            2,
+            "duplicate type members must not amplify branches"
+        );
+        assert_eq!(
+            branches[0]["type"],
+            json!("object"),
+            "first-seen order is preserved"
+        );
+        assert_eq!(
+            branches[0]["properties"].as_object().map(|map| map.len()),
+            Some(512),
+            "the large properties payload is cloned only onto the single matching branch"
+        );
+        assert_eq!(branches[1], json!({"type": "null"}));
+    }
+
+    #[test]
+    fn nullable_type_array_three_members_route_keywords_per_type() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": ["object", "array", "null"],
+                    "properties": {"x": {"type": "string"}},
+                    "items": {"type": "string"}
+                }
+            }
+        }))
+        .expect("a three-member type array projects each keyword to its own surviving branch");
+        assert_eq!(
+            wire["properties"]["value"],
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}}
+                    },
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn nullable_type_array_nested_inside_projected_properties_reenters_the_expansion() {
+        let wire = strict_lane(json!({
+            "type": "object",
+            "properties": {
+                "outer": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "inner": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("a nullable union nested inside a projected properties value expands the same way");
+        assert_eq!(
+            wire["properties"]["outer"],
+            json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "inner": {
+                                "anyOf": [
+                                    {"type": "array", "items": {"type": "string"}},
+                                    {"type": "null"}
+                                ]
+                            }
+                        }
+                    },
+                    {"type": "null"}
+                ]
+            })
         );
     }
 

@@ -577,26 +577,38 @@ pub fn migrates_legacy_ollama_cloud_route(kind: ProviderKind, base_url: &str) ->
     kind == ProviderKind::Ollama && is_exact_ollama_cloud_route(kind, base_url)
 }
 
+/// The official bare Moonshot API authorities, lowercase with no scheme or
+/// path.
+///
+/// Single source for both the exact-route gate
+/// ([`is_exact_moonshot_platform_route`]) and officialness
+/// ([`crate::provider_base_url_is_official`]): each authority owns both its
+/// bare `https://<authority>` and `https://<authority>/v1` spellings, so an
+/// edit here reaches both gates. The two gates keep their own normalization:
+/// the exact route gate trims surrounding whitespace, while officialness
+/// deliberately does not.
+pub const MOONSHOT_BARE_OFFICIAL_AUTHORITIES: &[&str] = &["api.moonshot.ai", "api.moonshot.cn"];
+
 /// Whether a configured route is exactly Moonshot's direct API endpoint.
 ///
 /// Direct K3 owns a different reasoning-control dialect from the Kimi Code
 /// membership endpoint. Keep this route guard exact so custom gateways and
 /// neighboring Moonshot paths do not inherit direct-K3 wire semantics.
 ///
-/// The bare official hosts (`https://api.moonshot.ai`, `https://api.moonshot.cn`,
-/// no path) count as first-party too, mirroring the MiniMax arm: the client
-/// normalizes a version-less base URL by appending `/v1`, so a bare-host
-/// configuration dials the same documented endpoint as its `/v1` spelling and
-/// must not be classified as a gateway. Repeated trailing slashes count too,
-/// because the transport trims them all before appending `/v1`. Neighboring
-/// spellings — explicit ports, other paths, HTTP downgrades — stay fail-closed.
+/// The bare official hosts ([`MOONSHOT_BARE_OFFICIAL_AUTHORITIES`], no path)
+/// count as first-party too, mirroring the MiniMax arm: the client normalizes
+/// a version-less base URL by appending `/v1`, so a bare-host configuration
+/// dials the same documented endpoint as its `/v1` spelling and must not be
+/// classified as a gateway. Repeated trailing slashes count too, because the
+/// transport trims them all before appending `/v1`. Neighboring spellings —
+/// explicit ports, other paths, HTTP downgrades — stay fail-closed.
 #[must_use]
 pub fn is_exact_moonshot_platform_route(kind: ProviderKind, base_url: &str) -> bool {
     kind == ProviderKind::Moonshot
-        && (is_exact_https_route(base_url, "api.moonshot.ai", "v1")
-            || is_exact_https_route(base_url, "api.moonshot.cn", "v1")
-            || is_bare_https_authority(base_url, "api.moonshot.ai")
-            || is_bare_https_authority(base_url, "api.moonshot.cn"))
+        && MOONSHOT_BARE_OFFICIAL_AUTHORITIES.iter().any(|authority| {
+            is_exact_https_route(base_url, authority, "v1")
+                || is_bare_https_authority(base_url, authority)
+        })
 }
 
 /// Whether a configured route is exactly xAI's first-party OpenAI-compatible
@@ -2382,6 +2394,34 @@ mod tests {
         assert_eq!(local.acquisition, CredentialAcquisition::LocalOptional);
         assert_eq!(local.credential_url, None);
         assert!(local.guidance.contains("keyless by default"));
+    }
+
+    #[test]
+    fn moonshot_bare_authorities_are_shared_between_officialness_and_exact_route_gates() {
+        for authority in MOONSHOT_BARE_OFFICIAL_AUTHORITIES {
+            assert_eq!(
+                authority.to_ascii_lowercase(),
+                *authority,
+                "authority must be canonical lowercase: {authority}"
+            );
+            assert!(
+                !authority.contains('/') && !authority.contains(':'),
+                "authority must be a bare host: {authority}"
+            );
+            for route in [
+                format!("https://{authority}"),
+                format!("https://{authority}/v1"),
+            ] {
+                assert!(
+                    is_exact_moonshot_platform_route(ProviderKind::Moonshot, &route),
+                    "{route} must satisfy the exact Moonshot route gate"
+                );
+                assert!(
+                    crate::provider_base_url_is_official(ProviderKind::Moonshot, &route),
+                    "{route} must be an official Moonshot route"
+                );
+            }
+        }
     }
 
     #[test]

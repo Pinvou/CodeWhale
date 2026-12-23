@@ -971,6 +971,124 @@ fn headless_worker_records_persist_with_subagent_state() {
     );
 }
 #[test]
+fn normalize_worker_record_migrates_legacy_and_base_format_deny_ledgers_on_load() {
+    let tmp = tempdir().expect("tempdir");
+    let workspace = tmp.path().to_path_buf();
+
+    // Schema-1 legacy spec: explicit ledger absent, denied rules ambiguous.
+    let mut legacy_spec = make_write_worker_spec("agent_legacy", workspace.clone(), "src");
+    legacy_spec.runtime_profile.denied_tools = vec!["exec_shell".to_string(), "bash".to_string()];
+    legacy_spec.runtime_profile.explicit_denied_tools.clear();
+    legacy_spec.runtime_profile.explicit_denies_persisted = false;
+    let legacy_manifest = legacy_spec
+        .launch_manifest
+        .as_mut()
+        .expect("legacy manifest");
+    legacy_manifest.profile.denied_tools = vec!["write_file".to_string()];
+    legacy_manifest.profile.explicit_denied_tools.clear();
+    legacy_manifest.profile.explicit_denies_persisted = false;
+
+    // Base a4ece58d9e format: explicit ledger present, stamp absent.
+    let mut base_spec = make_write_worker_spec("agent_base_format", workspace.clone(), "src");
+    base_spec.runtime_profile.denied_tools = vec!["exec_shell".to_string(), "bash".to_string()];
+    base_spec.runtime_profile.explicit_denied_tools = vec!["exec_shell".to_string()];
+    base_spec.runtime_profile.explicit_denies_persisted = false;
+    let base_manifest = base_spec.launch_manifest.as_mut().expect("base manifest");
+    base_manifest.profile.denied_tools = vec!["write_file".to_string(), "bash".to_string()];
+    base_manifest.profile.explicit_denied_tools = vec!["write_file".to_string()];
+    base_manifest.profile.explicit_denies_persisted = false;
+
+    let state = PersistedSubAgentState {
+        workers: vec![
+            AgentWorkerRecord::new(legacy_spec, 1),
+            AgentWorkerRecord::new(base_spec, 1),
+        ],
+        ..Default::default()
+    };
+    let mut json = serde_json::to_value(&state).expect("serialize state");
+    let workers = json
+        .get_mut("workers")
+        .and_then(Value::as_array_mut)
+        .expect("workers array");
+    for (worker, remove_explicit) in workers.iter_mut().zip([true, false]) {
+        for pointer in ["/spec/runtime_profile", "/spec/launch_manifest/profile"] {
+            let profile = worker
+                .pointer_mut(pointer)
+                .and_then(Value::as_object_mut)
+                .expect("profile object");
+            if remove_explicit {
+                profile.remove("explicit_denied_tools");
+            }
+            profile.remove("explicit_denies_persisted");
+        }
+    }
+    let state_path = default_state_path(&workspace).expect("state path");
+    std::fs::create_dir_all(state_path.parent().expect("state dir")).expect("create state dir");
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&json).expect("encode state"),
+    )
+    .expect("write legacy state json");
+
+    let loaded = read_persisted_agent_worker_records(&workspace).expect("read persisted records");
+    let legacy = loaded
+        .iter()
+        .find(|record| record.spec.worker_id == "agent_legacy")
+        .expect("legacy record");
+    assert_eq!(
+        legacy.spec.runtime_profile.explicit_denied_tools,
+        vec!["exec_shell".to_string(), "bash".to_string()],
+        "schema-1 ambiguous denies must promote into the explicit ledger"
+    );
+    assert!(
+        legacy.spec.runtime_profile.explicit_denies_persisted,
+        "the promoted runtime ledger must be stamped"
+    );
+    let legacy_manifest_profile = &legacy
+        .spec
+        .launch_manifest
+        .as_ref()
+        .expect("legacy manifest")
+        .profile;
+    assert_eq!(
+        legacy_manifest_profile.explicit_denied_tools,
+        vec!["write_file".to_string()],
+        "schema-1 manifest-profile denies must promote too"
+    );
+    assert!(
+        legacy_manifest_profile.explicit_denies_persisted,
+        "the promoted manifest-profile ledger must be stamped"
+    );
+
+    let base = loaded
+        .iter()
+        .find(|record| record.spec.worker_id == "agent_base_format")
+        .expect("base-format record");
+    assert_eq!(
+        base.spec.runtime_profile.explicit_denied_tools,
+        vec!["exec_shell".to_string()],
+        "base-format explicit ledger must be re-stamped without absorbing clamp denies"
+    );
+    assert_eq!(
+        base.spec.runtime_profile.denied_tools,
+        vec!["exec_shell".to_string(), "bash".to_string()],
+        "migration must never remove an enforced deny"
+    );
+    assert!(base.spec.runtime_profile.explicit_denies_persisted);
+    let base_manifest_profile = &base
+        .spec
+        .launch_manifest
+        .as_ref()
+        .expect("base manifest")
+        .profile;
+    assert_eq!(
+        base_manifest_profile.explicit_denied_tools,
+        vec!["write_file".to_string()]
+    );
+    assert!(base_manifest_profile.explicit_denies_persisted);
+}
+
+#[test]
 fn persisted_subagent_state_has_bounded_serialized_size() {
     // #3885 / item 4: `subagents.v1.json` is transitively bounded but had no
     // explicit regression assertion. This test verifies the on-disk size stays
