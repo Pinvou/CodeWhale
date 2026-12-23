@@ -5931,13 +5931,16 @@ impl Engine {
         if self.config.features.enabled(Feature::Mcp) {
             apply_registry_first_shell_guidance(&mut catalog);
         }
+        let strict_tool_mode = route.client.as_ref().is_some_and(|client| {
+            client.deepseek_strict_tools_route_ok(self.config.strict_tool_mode)
+        });
         let surface = ToolSurfacePolicy::new(
             tool_registry,
             Some(catalog),
             input_policy.mode,
             &always_load,
             &input_policy.dynamic_active_tools,
-            self.config.strict_tool_mode,
+            strict_tool_mode,
             self.config.tool_schema_policy,
             allowed_tools,
             self.config.disallowed_tools.clone(),
@@ -10090,7 +10093,10 @@ use self::dispatch::{
 };
 // The blocking response decoder represents one malformed Moonshot tool call
 // through the same per-tool sentinel instead of failing the whole response
-// (review 4689524205); aliased re-export beside the engine's private import.
+// (review 4689524205), and bounds its non-Moonshot malformed raw-arguments
+// string fallback with the same 4 KiB payload contract; re-exported beside
+// the engine's private import.
+pub(crate) use self::dispatch::bounded_malformed_tool_arguments_payload;
 pub(crate) use self::dispatch::malformed_tool_arguments_input as malformed_tool_arguments_sentinel;
 #[cfg(test)]
 use self::dispatch::{format_tool_error, parse_tool_input, should_parallelize_tool_batch};

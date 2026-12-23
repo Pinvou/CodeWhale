@@ -337,11 +337,12 @@ fn no_event_field_is_ever_omitted() {
 
 /// Run the workflow crate's disclosure redactor over **each string leaf**.
 ///
-/// Never over the serialized document: `redact_for_disclosure` tokenizes with
-/// `input.split(' ')`, and a compact `serde_json` batch has no spaces, so the
-/// whole document would be one token and every classifier would fail on it. A
-/// batch containing an absolute path, a live-looking key, and a whole prompt
-/// would report clean. The gate would detect nothing while appearing to pass.
+/// Never over the serialized document: `redact_for_disclosure` tokenizes on
+/// whitespace boundaries (preserving the original separators), and a compact
+/// `serde_json` batch has no whitespace, so the whole document would be one
+/// token and every classifier would fail on it. A batch containing an
+/// absolute path, a live-looking key, and a whole prompt would report clean.
+/// The gate would detect nothing while appearing to pass.
 fn redaction_kinds_over_leaves(json: &Value) -> Vec<String> {
     let mut kinds = Vec::new();
     for (_, value) in string_leaves(json) {

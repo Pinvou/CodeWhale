@@ -643,6 +643,19 @@ pub struct AgentWorkerSpec {
     pub launch_manifest: Option<ChildLaunchManifest>,
 }
 
+impl AgentWorkerSpec {
+    /// Conservatively migrate ambiguous deny provenance on this spec (and
+    /// its snapshotted launch-manifest profile) so pre-dual-ledger records and
+    /// base-format records with an unstamped explicit ledger compare equal to
+    /// a freshly hardened expected spec. Idempotent.
+    pub(crate) fn migrate_ambiguous_deny_ledgers(&mut self) {
+        self.runtime_profile.treat_ambiguous_denies_as_explicit();
+        if let Some(manifest) = self.launch_manifest.as_mut() {
+            manifest.profile.treat_ambiguous_denies_as_explicit();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRunFollowUpDelivery {
     pub delivered: bool,
@@ -1463,6 +1476,12 @@ fn normalize_worker_record(mut record: AgentWorkerRecord) -> AgentWorkerRecord {
     if record.spec.runtime_profile == WorkerRuntimeProfile::default() {
         record.spec.runtime_profile = worker_profile_from_spec(&record.spec);
     }
+    // Legacy persisted specs (pre-dual-ledger) lack explicit_denied_tools, and
+    // base-format specs persisted an unstamped explicit ledger: conservatively
+    // migrate both the runtime profile and the snapshotted launch-manifest
+    // profile so a reloaded launch spec matches the freshly hardened expected
+    // spec (and the resumed runtime never lets a carve-out lift an old deny).
+    record.spec.migrate_ambiguous_deny_ledgers();
     let run_id = agent_worker_run_id(&record.spec);
     if record.actor_kind.is_empty() {
         record.actor_kind = default_subagent_actor_kind();
@@ -13787,13 +13806,17 @@ async fn run_subagent(
             messages.push(child_completion_runtime_message(&child_completions));
         }
 
+        // Read the bound client's transport facts: `rebound_for_model_protocol`
+        // at spawn can switch the child wire to Responses without changing
+        // `api_config`, and `path_suffix` excludes the canonical beta route.
+        let child_strict_tool_mode = runtime.api_config.as_deref().is_some_and(|config| {
+            runtime
+                .client
+                .deepseek_strict_tools_route_ok(config.strict_tool_mode.unwrap_or(false))
+        });
         let tools = tool_surface.request_tools(
             tool_registry.deferred_catalog_for_model(&agent_type),
-            runtime
-                .api_config
-                .as_ref()
-                .and_then(|config| config.strict_tool_mode)
-                .unwrap_or(false),
+            child_strict_tool_mode,
             runtime.tool_schema_policy,
         );
         let request_active_tool_names = tool_surface.active_names.clone();

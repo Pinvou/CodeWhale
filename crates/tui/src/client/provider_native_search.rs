@@ -194,6 +194,9 @@ impl ProviderNativeSearchClient {
         .context("provider-native web search response read failed")?;
         let payload: Value = serde_json::from_slice(&bytes)
             .context("provider-native web search returned invalid JSON")?;
+        // Final-result admission boundary after the body read (see
+        // `DeepSeekClient::ensure_admission_current`).
+        self.inner.ensure_admission_current()?;
         let mut parsed = match self.inner.api_provider {
             ApiProvider::Openai
             | ApiProvider::Xai
@@ -241,7 +244,10 @@ impl ProviderNativeSearchClient {
         )
         .await
         .context("provider-native web search response read failed")?;
-        serde_json::from_slice(&bytes).context("provider-native web search returned invalid JSON")
+        let payload: Value = serde_json::from_slice(&bytes)
+            .context("provider-native web search returned invalid JSON")?;
+        self.inner.ensure_admission_current()?;
+        Ok(payload)
     }
 
     pub(super) async fn get_json(&self, url: &str) -> Result<Value> {
@@ -270,7 +276,10 @@ impl ProviderNativeSearchClient {
         )
         .await
         .context("provider-native web search response read failed")?;
-        serde_json::from_slice(&bytes).context("provider-native web search returned invalid JSON")
+        let payload: Value = serde_json::from_slice(&bytes)
+            .context("provider-native web search returned invalid JSON")?;
+        self.inner.ensure_admission_current()?;
+        Ok(payload)
     }
 }
 

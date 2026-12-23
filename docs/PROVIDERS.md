@@ -1024,19 +1024,18 @@ schema handling, not a Moonshot-only marker:
   declared schema ships when its root proves a JSON object, and the flag is
   transmitted.
 - **Every other provider** never applies strict schema handling to the tool.
-  With `strict_tool_mode = true`, each strict-eligible schema is rewritten
-  into the strict subset and sent as strict where the dialect supports it; a
-  tool that declares `strict: false` is exempt from that pass on every
-  provider and keeps its declared schema. The flag itself is not transmitted
-  outside Moonshot Chat Completions — non-Moonshot Chat Completions strips
-  it, Anthropic Messages emits `strict` only for `true`, and Responses is
-  non-strict for every tool — so the tool ships as an ordinary non-strict
-  function whose schema is normalized (the shared registry baseline) per
-  request. The local DeepSeek V4 dialect, which on non-beta hosts cannot receive the
-  `strict` key (the beta keeps it for strict-eligible tools), runs that same
-  per-request normalization BEFORE it strips the flag, so a `strict: false`
-  tool ships the normalized schema on that lane too rather than its raw
-  declared form.
+  DeepSeek `strict_tool_mode = true` reshapes schemas only on canonical
+  `https://api.deepseek.com/beta` Chat Completions (`path_suffix` unset, bound
+  wire `ChatCompletions`). Its `strict: true` projection is request-wide
+  all-or-nothing: an active tool declaring `strict: false` (or wall-exempt or
+  outside the strict subset) makes the **entire** active tool set ship unshaped
+  rather than keeping that tool alone exempt beside `strict: true` tools, and
+  the request goes to standard `/v1/chat/completions` without wire `strict`
+  keys. Outside DeepSeek strict commit, `strict: false` is a per-tool opt-out
+  marker — non-Moonshot Chat Completions strips `strict: false` from the wire
+  while running generic baseline normalization on that opted-out tool's schema
+  (`normalized_explicit_non_strict_tool`), Anthropic Messages emits `strict`
+  only for `true`, and Responses is non-strict for every tool.
 
 Only a built-in tool can declare it, through the tool's implementation
 (`ToolSpec::strict`); there is no TOML key for it. MCP-supplied tools declare

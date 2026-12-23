@@ -125,7 +125,7 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
     assert_eq!(active, HashSet::from(["live_tool".into()]));
     assert!(policy.denies_tool("denied_tool"));
     assert!(!policy.passes_allow_list("outside_command"));
-    assert!(!policy.native_tool_unavailable("live_tool", &catalog));
+    assert!(!policy.native_tool_unavailable("live_tool", &json!({}), &catalog));
     assert_eq!(
         policy
             .registry
@@ -136,7 +136,7 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
         "executed"
     );
     ready.store(false, Ordering::SeqCst);
-    assert!(policy.native_tool_unavailable("live_tool", &catalog));
+    assert!(policy.native_tool_unavailable("live_tool", &json!({}), &catalog));
     assert!(
         policy
             .registry
@@ -153,6 +153,53 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
     ));
     assert_eq!(names(&catalog), ["a_static", "z_static"]);
     assert_eq!(active, HashSet::from(["a_static".into()]));
+
+    // Hidden compatibility aliases must inherit the canonical host tool's
+    // live availability; otherwise `Bash`/`read_file` bypass an unavailable
+    // host `bash`/`read` implementation.
+    let mut registry = crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+    registry.register(Arc::new(LiveTool("bash", ready.clone())));
+    let policy = super::ToolSurfacePolicy::new(
+        registry,
+        Some(vec![tool("bash")]),
+        AppMode::Agent,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        None,
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    assert!(
+        policy.native_tool_unavailable("Bash", &json!({}), &policy.catalog),
+        "hidden Bash alias must see canonical bash as unavailable"
+    );
+    ready.store(true, Ordering::SeqCst);
+    let policy = super::ToolSurfacePolicy::new(
+        {
+            let mut registry =
+                crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+            registry.register(Arc::new(LiveTool("bash", ready.clone())));
+            registry
+        },
+        Some(vec![tool("bash")]),
+        AppMode::Agent,
+        &HashSet::new(),
+        &[],
+        false,
+        crate::config::ToolSchemaPolicy::Auto,
+        None,
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    assert!(
+        !policy.native_tool_unavailable("Bash", &json!({}), &policy.catalog),
+        "hidden Bash alias can run while canonical bash is available"
+    );
+    ready.store(false, Ordering::SeqCst);
 
     // A live eager shell becoming available must leave Plan's ordinary
     // deferred fallback on the wire while the shell is hidden by that mode.
@@ -200,6 +247,139 @@ async fn forkguard_live_native_availability_preserves_static_denials() {
         names(&super::active_tools_for_step(&catalog, &active)),
         ["bash"]
     );
+}
+
+#[test]
+fn native_availability_alias_and_action_identity_is_exact() {
+    use crate::tools::spec::{ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct IdentTool {
+        name: &'static str,
+        ready: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSpec for IdentTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "identity availability fixture"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type":"object"})
+        }
+        fn capabilities(&self) -> Vec<ToolCapability> {
+            vec![ToolCapability::ReadOnly]
+        }
+        fn runtime_availability(&self) -> Option<bool> {
+            Some(self.ready.load(Ordering::SeqCst))
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success("executed"))
+        }
+    }
+
+    let build_policy = |pairs: &[(&'static str, bool)], offered: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry =
+            crate::tools::ToolRegistry::new(ToolContext::new(dir.path().to_path_buf()));
+        for (name, ready) in pairs {
+            registry.register(Arc::new(IdentTool {
+                name,
+                ready: Arc::new(AtomicBool::new(*ready)),
+            }));
+        }
+        let tools: Vec<_> = offered.iter().map(|name| tool(name)).collect();
+        let policy = super::ToolSurfacePolicy::new(
+            registry,
+            Some(tools),
+            AppMode::Agent,
+            &HashSet::new(),
+            &[],
+            false,
+            crate::config::ToolSchemaPolicy::Auto,
+            None,
+            None,
+            None,
+            crate::tui::approval::ApprovalMode::Suggest,
+        );
+        (dir, policy)
+    };
+
+    // An unavailable distinct `Bash` identity must not block lowercase `bash`.
+    let (_dir, policy) = build_policy(&[("bash", true), ("Bash", false)], &["bash", "Bash"]);
+    assert!(
+        !policy.native_tool_unavailable("bash", &json!({}), &policy.catalog),
+        "unavailable live `Bash` must not block lowercase `bash`"
+    );
+    assert!(
+        policy.native_tool_unavailable("Bash", &json!({}), &policy.catalog),
+        "exact unavailable `Bash` stays unavailable"
+    );
+
+    // Hidden Bash aliases and case variants inherit canonical `bash`.
+    let (_dir, policy) = build_policy(&[("bash", false)], &["bash"]);
+    for alias in ["bash", "Bash", "BASH"] {
+        assert!(
+            policy.native_tool_unavailable(alias, &json!({}), &policy.catalog),
+            "unavailable canonical bash must block `{alias}`"
+        );
+    }
+
+    // File action routing is action-aware for availability.
+    let (_dir, policy) = build_policy(&[("read", true), ("write", false)], &["read", "write"]);
+    assert!(
+        policy.native_tool_unavailable("File", &json!({"action": "write"}), &policy.catalog),
+        "unavailable host write must block File action=write"
+    );
+    assert!(
+        policy.native_tool_unavailable("write_file", &json!({}), &policy.catalog),
+        "write_file alias must see host write unavailable"
+    );
+    assert!(
+        !policy.native_tool_unavailable("File", &json!({"action": "read"}), &policy.catalog),
+        "available host read lets File action=read run"
+    );
+    assert!(
+        !policy.native_tool_unavailable("read_file", &json!({}), &policy.catalog),
+        "read_file alias sees available host read"
+    );
+    assert!(
+        !policy.native_tool_unavailable("File", &json!({"action": "edit"}), &policy.catalog),
+        "unrelated missing live edit target must not block File action=edit"
+    );
+
+    // todo_write replay aliases inherit canonical todo_write availability.
+    let todo_aliases = [
+        "todo_write",
+        "TodoWrite",
+        "work_update",
+        "todo",
+        "checklist_write",
+        "checklist_update",
+        "TODO_WRITE",
+    ];
+    let (_dir, policy) = build_policy(&[("todo_write", false)], &["todo_write"]);
+    for alias in todo_aliases {
+        assert!(
+            policy.native_tool_unavailable(alias, &json!({}), &policy.catalog),
+            "unavailable todo_write must block `{alias}`"
+        );
+    }
+    let (_dir, policy) = build_policy(&[("todo_write", true)], &["todo_write"]);
+    for alias in todo_aliases {
+        assert!(
+            !policy.native_tool_unavailable(alias, &json!({}), &policy.catalog),
+            "available todo_write must allow `{alias}`"
+        );
+    }
 }
 
 #[test]

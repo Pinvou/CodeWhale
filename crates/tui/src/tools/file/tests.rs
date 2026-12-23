@@ -2,6 +2,31 @@ use super::*;
 use serde_json::json;
 use std::time::Duration;
 
+#[test]
+fn translate_legacy_file_input_fails_closed_on_unknown_target_and_non_object() {
+    let error = translate_legacy_file_input(
+        "File",
+        Some("read"),
+        "delete",
+        &json!({"path": "notes.txt"}),
+    )
+    .expect_err("unknown canonical target must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("no canonical translation is defined"),
+        "{error}"
+    );
+
+    let error =
+        translate_legacy_file_input("read_file", None, "read", &json!(["not", "an", "object"]))
+            .expect_err("non-object input must fail closed");
+    assert!(
+        error.to_string().contains("input must be an object"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn missing_pdf_path_precedes_unavailable_helper() {
     let temporary = tempfile::tempdir().expect("tempdir");
