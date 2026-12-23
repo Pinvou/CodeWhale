@@ -2282,9 +2282,12 @@ impl DeepSeekClient {
                 })
             }
         };
-        let http_client = build_client(false, None)?;
+        // Route-level admission (host-installed ModelHttpPolicy) must guard
+        // redirects on the base clients too, not only the per-call guarded
+        // twins: otherwise a 307/308 after revocation can resend the body.
+        let http_client = build_client(false, model_request_admission.as_ref())?;
         // Keep an HTTP/1.1 twin for stream-header fallback when H2 stalls.
-        let http1_client = build_client(true, None)?;
+        let http1_client = build_client(true, model_request_admission.as_ref())?;
         let guarded_http_clients: GuardedHttpClients = Arc::new(move |admission| {
             Ok((
                 build_client(false, Some(admission))?,
@@ -3688,6 +3691,11 @@ impl DeepSeekClient {
                 WireDialect::AnthropicMessages => call.handle_anthropic_message(&prepared).await?,
                 WireDialect::ChatCompletions => unreachable!(),
             };
+            // Final-result admission boundary: the raw dialect handlers
+            // consume the response body themselves and return it, so the
+            // check has to sit between that consumption and publishing the
+            // translation.
+            call.ensure_admission_current()?;
             return translation_text_from_response(&response);
         }
 
@@ -3722,6 +3730,7 @@ impl DeepSeekClient {
         let response = call.send_json_with_retry(&url, &body).await?;
 
         let value: serde_json::Value = response.json().await?;
+        self.ensure_admission_current()?;
         let translated = value["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("translate: unexpected API response shape"))?
@@ -3754,6 +3763,7 @@ impl DeepSeekClient {
             .text()
             .await
             .context("Failed to read models response body")?;
+        self.ensure_admission_current()?;
 
         parse_models_response(&response_text)
             .map(|models| apply_provider_model_cutline(self.api_provider, models))
@@ -3781,6 +3791,9 @@ impl DeepSeekClient {
     /// model, capabilities, or pricing, per the #3385 contract.
     pub async fn fetch_catalog_delta(&self) -> Result<ProviderCatalogDelta, CatalogRefreshError> {
         let url = api_url(&self.base_url, "models");
+        if self.check_model_request_admission().is_err() {
+            return Err(CatalogRefreshError::Network);
+        }
         // A catalog refresh is non-fatal and must produce a *typed* outcome, so
         // it issues a single request and maps the raw status. This intentionally
         // does NOT route through `send_with_retry` like `list_models` does: that
@@ -3788,12 +3801,19 @@ impl DeepSeekClient {
         // non-retryable auth failures, neither of which suits a typed refresh.
         // Auth headers are baked into `http_client` (the key is used but never
         // persisted into the delta or cache).
-        let response = self
+        let request = self
             .http_client
             .get(&url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
+            .send();
+        let response = self
+            .await_guarded_model_request(request)
             .await
+            .map_err(|_| CatalogRefreshError::Network)?
+            .map_err(|_| CatalogRefreshError::Network)?;
+        // Closure-only revocation can flip without cancelling the token; reject
+        // a response that arrived after the host withdrew admission.
+        self.check_model_request_admission()
             .map_err(|_| CatalogRefreshError::Network)?;
 
         let status = response.status();
@@ -3819,11 +3839,17 @@ impl DeepSeekClient {
         }
         let mut response = response;
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| CatalogRefreshError::Network)?
-        {
+        loop {
+            self.check_model_request_admission()
+                .map_err(|_| CatalogRefreshError::Network)?;
+            let chunk = self
+                .await_guarded_model_request(response.chunk())
+                .await
+                .map_err(|_| CatalogRefreshError::Network)?
+                .map_err(|_| CatalogRefreshError::Network)?;
+            let Some(chunk) = chunk else { break };
+            self.check_model_request_admission()
+                .map_err(|_| CatalogRefreshError::Network)?;
             if body.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
                 return Err(CatalogRefreshError::InvalidResponse);
             }
@@ -4097,6 +4123,7 @@ impl DeepSeekClient {
             .text()
             .await
             .context("Failed to read speech synthesis response body")?;
+        self.ensure_admission_current()?;
         let payload: Value = serde_json::from_str(&response_text)
             .context("Failed to parse speech synthesis response JSON")?;
         let (audio_bytes, transcript) = parse_speech_audio_response(&payload)?;
@@ -4178,22 +4205,14 @@ impl DeepSeekClient {
             return;
         }
         let health_url = api_url(&self.base_url, "models");
-        if self.check_model_request_admission().is_err() {
-            return;
-        }
         let probe = self
             .http_client
             .get(health_url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
             .send();
-        let probe = if let Some(admission) = &self.model_request_admission {
-            tokio::select! {
-                biased;
-                () = admission.revoked() => return,
-                response = probe => response,
-            }
-        } else {
-            probe.await
+        let probe = match self.await_guarded_model_request(probe).await {
+            Ok(probe) => probe,
+            Err(_) => return,
         };
         match probe {
             Ok(resp) if resp.status().is_success() => {
@@ -4293,6 +4312,40 @@ impl DeepSeekClient {
             return Err(Self::model_request_revoked());
         }
         Ok(())
+    }
+
+    /// Final-result admission boundary: re-check current authority after the
+    /// response body has been consumed and before the caller publishes the
+    /// result. The in-flight admission race only covers the request window;
+    /// the body read is a separate interval, so a result accepted here would
+    /// publish work the admission contract had already refused.
+    fn ensure_admission_current(&self) -> Result<()> {
+        self.check_model_request_admission()
+            .map_err(anyhow::Error::new)
+            .context("model request admission revoked before result acceptance")
+    }
+
+    /// Check route admission immediately before a single model HTTP attempt and
+    /// abort the attempt if the revocation token fires while it is in flight.
+    /// Closure-only revocation does not cancel the token, so callers still
+    /// re-check admission after the attempt resolves.
+    async fn await_guarded_model_request<F, T>(
+        &self,
+        request: F,
+    ) -> std::result::Result<T, LlmError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        self.check_model_request_admission()?;
+        if let Some(admission) = &self.model_request_admission {
+            tokio::select! {
+                biased;
+                () = admission.revoked() => Err(Self::model_request_revoked()),
+                result = request => Ok(result),
+            }
+        } else {
+            Ok(request.await)
+        }
     }
 
     async fn remember_retry_minimum(&self, error: &LlmError) -> std::result::Result<(), LlmError> {
@@ -4959,10 +5012,15 @@ impl DeepSeekClient {
                 let call = self.for_operation(operation_id);
                 let _permit = call.acquire_provider_request_permit().await;
                 let response = call.send_json_with_retry(url, body).await?;
-                response
+                let value = response
                     .json()
                     .await
-                    .context("Failed to parse auxiliary model response")
+                    .context("Failed to parse auxiliary model response")?;
+                // Final-result admission boundary: the check must sit after
+                // the body await — one before it would leave the body-read
+                // interval uncovered (see ensure_admission_current).
+                self.ensure_admission_current()?;
+                Ok(value)
             },
         )
         .await
@@ -5091,11 +5149,16 @@ impl DeepSeekClient {
         let _inference = isolated.acquire_remote_control_inference_permit().await;
         let _permit = isolated.acquire_provider_request_permit().await;
         let prepared = isolated.prepare_outbound_request(request, false)?;
-        match prepared.dialect {
-            WireDialect::OpenAiResponses => isolated.handle_responses_message(&prepared).await,
-            WireDialect::AnthropicMessages => isolated.handle_anthropic_message(&prepared).await,
-            WireDialect::ChatCompletions => isolated.create_message_chat(&prepared, false).await,
-        }
+        let response = match prepared.dialect {
+            WireDialect::OpenAiResponses => isolated.handle_responses_message(&prepared).await?,
+            WireDialect::AnthropicMessages => isolated.handle_anthropic_message(&prepared).await?,
+            WireDialect::ChatCompletions => isolated.create_message_chat(&prepared, false).await?,
+        };
+        // Final-result admission boundary: the raw dialect handlers consume
+        // the body and return their result, so the uncached preview entry
+        // point must re-check current authority before publishing it.
+        isolated.ensure_admission_current()?;
+        Ok(response)
     }
 
     /// The live-guardian variant: UNCACHED like the preview helper — a
@@ -5139,11 +5202,16 @@ impl DeepSeekClient {
         let _inference = self.acquire_remote_control_inference_permit().await;
         let _permit = self.acquire_provider_request_permit().await;
         let prepared = self.prepare_outbound_request(request, false)?;
-        match prepared.dialect {
-            WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
-            WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
-            WireDialect::ChatCompletions => self.create_message_chat(&prepared, false).await,
-        }
+        let response = match prepared.dialect {
+            WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await?,
+            WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await?,
+            WireDialect::ChatCompletions => self.create_message_chat(&prepared, false).await?,
+        };
+        // Final-result admission boundary: the raw dialect handlers consume
+        // the body and return their result, so the live-guardian uncached
+        // entry point must re-check current authority before publishing it.
+        self.ensure_admission_current()?;
+        Ok(response)
     }
 }
 
@@ -5276,11 +5344,16 @@ impl DeepSeekClient {
         if let Some(warning) = Self::blocking_tool_projection_warning(&prepared) {
             logging::warn(warning);
         }
-        match prepared.dialect {
+        let response = match prepared.dialect {
             WireDialect::OpenAiResponses => self.handle_responses_message(&prepared).await,
             WireDialect::AnthropicMessages => self.handle_anthropic_message(&prepared).await,
             WireDialect::ChatCompletions => self.create_message_chat(&prepared, cacheable).await,
-        }
+        }?;
+        // Post-response admission recheck, mirroring the stream and
+        // direct-read guards: a response that landed after a closure-only
+        // revocation is refused instead of consumed.
+        self.check_model_request_admission()?;
+        Ok(response)
     }
 
     async fn perform_message_stream(
@@ -5339,6 +5412,12 @@ impl DeepSeekClient {
             return Ok(Box::pin(async_stream::stream! {
                 let _binding = binding;
                 loop {
+                    // Closure-only admission can flip without cancelling the
+                    // token; re-check per event as well as awaiting the token.
+                    if !admission.check() {
+                        yield Err(Self::model_request_revoked().into());
+                        break;
+                    }
                     tokio::select! {
                         biased;
                         () = admission.revoked() => {
@@ -5346,7 +5425,13 @@ impl DeepSeekClient {
                             break;
                         }
                         event = stream.next() => match event {
-                            Some(event) => yield event,
+                            Some(event) => {
+                                if !admission.check() {
+                                    yield Err(Self::model_request_revoked().into());
+                                    break;
+                                }
+                                yield event;
+                            }
                             None => break,
                         },
                     }
@@ -5393,16 +5478,24 @@ impl LlmClient for DeepSeekClient {
         }
         let health_url = api_url(&self.base_url, "models");
         self.wait_for_rate_limit().await;
-        let response = self
+        // Admission can be withdrawn while the rate-limit wait sleeps; check
+        // after throttling and before the HTTP attempt, as the trait requires.
+        let request = self
             .http_client
             .get(health_url)
             .timeout(NON_STREAMING_HTTP_TIMEOUT)
-            .send()
-            .await;
+            .send();
+        let response = self.await_guarded_model_request(request).await?;
+        // Closure-only revocation can flip while the request is in flight;
+        // reject the result before reporting success or updating health.
+        self.check_model_request_admission()?;
         match response {
             Ok(resp) if resp.status().is_success() => {
                 // Consume the response body so the connection can be returned to the pool.
                 let _ = resp.text().await;
+                // Re-check after the body read so a revocation during the body
+                // cannot be reported as a healthy connection.
+                self.check_model_request_admission()?;
                 self.mark_request_success().await;
                 Ok(true)
             }
@@ -6353,6 +6446,7 @@ impl DeepSeekClient {
             .text()
             .await
             .context("Failed to read FIM API response body")?;
+        self.ensure_admission_current()?;
         let value: serde_json::Value =
             serde_json::from_str(&response_text).context("Failed to parse FIM API response")?;
         let text = value
@@ -16349,6 +16443,7 @@ mod rate_limit_tests;
 #[cfg(test)]
 pub(crate) mod attached_observer_tests {
     use super::*;
+    use crate::config::{ProviderConfig, ProvidersConfig};
     use std::sync::Mutex;
 
     struct TestObserverCounters {
@@ -16436,6 +16531,360 @@ pub(crate) mod attached_observer_tests {
             runtime_id,
             counters,
         }
+    }
+
+    /// Socket server that sends the response headers and the first half of
+    /// the body immediately, sleeps, then finishes the body — opening a
+    /// controllable window INSIDE the body read, which is exactly the
+    /// interval the final-result admission boundary must cover.
+    async fn start_mid_body_delay_server(
+        body: Vec<u8>,
+        content_type: &'static str,
+        mid_delay: Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let address = listener.local_addr().expect("listener address");
+        let mid = body.len() / 2;
+        let (first, second) = (body[..mid].to_vec(), body[mid..].to_vec());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept test connection");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = tokio::io::AsyncReadExt::read(&mut socket, &mut chunk)
+                    .await
+                    .expect("read test request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            socket
+                .write_all(head.as_bytes())
+                .await
+                .expect("write response head");
+            for (index, part) in [first, second].iter().enumerate() {
+                socket
+                    .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                    .await
+                    .expect("write chunk header");
+                socket.write_all(part).await.expect("write chunk body");
+                socket.write_all(b"\r\n").await.expect("write chunk end");
+                if index == 0 {
+                    tokio::time::sleep(mid_delay).await;
+                }
+            }
+            socket
+                .write_all(b"0\r\n\r\n")
+                .await
+                .expect("write body end");
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{}", address), handle)
+    }
+
+    #[tokio::test]
+    async fn list_models_refuses_result_published_after_admission_withdrawal() {
+        // The final-result admission boundary: revocation landing INSIDE the
+        // body read (after the response headers admitted the request, before
+        // the parsed models are published) must fail the call instead of
+        // returning data the authority had already withdrawn. Without the
+        // boundary this request succeeds — the pre-dispatch check and the
+        // in-flight race both still pass, and nothing re-checks after the
+        // body lands.
+        let models_body = serde_json::to_vec(&json!({
+            "data": [
+                {"id": "deepseek-v4-pro", "object": "model"},
+                {"id": "deepseek-v4-lite", "object": "model"}
+            ]
+        }))
+        .expect("serialize models body");
+        let (url, server) = start_mid_body_delay_server(
+            models_body,
+            "application/json",
+            Duration::from_millis(800),
+        )
+        .await;
+        let mut client = DeepSeekClient::new(&Config {
+            provider: Some("deepseek".to_string()),
+            api_key: Some("admission-boundary-key".to_string()),
+            base_url: Some(url.clone()),
+            default_text_model: Some("deepseek-v4-pro".to_string()),
+            ..Config::default()
+        })
+        .expect("admission-boundary client");
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle = tokio::spawn(async move { client.list_models().await });
+        // The mock holds the second body half for 800ms; revoke inside that
+        // window, while the body read is still pending.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("list_models task");
+        let err = result.expect_err("a result published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    #[tokio::test]
+    async fn auxiliary_json_refuses_result_published_after_admission_withdrawal() {
+        // Same boundary for the auxiliary JSON path: its old post-response
+        // check sat BEFORE the body await, leaving the body-read interval
+        // uncovered. With the check moved after the body, mid-body
+        // revocation must refuse the result.
+        let payload_body =
+            serde_json::to_vec(&json!({"ok": true, "value": 7})).expect("serialize auxiliary body");
+        let (url, server) = start_mid_body_delay_server(
+            payload_body,
+            "application/json",
+            Duration::from_millis(800),
+        )
+        .await;
+        let mut client = DeepSeekClient::new(&Config {
+            provider: Some("deepseek".to_string()),
+            api_key: Some("admission-boundary-key".to_string()),
+            base_url: Some(url.clone()),
+            default_text_model: Some("deepseek-v4-pro".to_string()),
+            ..Config::default()
+        })
+        .expect("admission-boundary client");
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle = tokio::spawn(async move {
+            client
+                .request_auxiliary_json(
+                    &format!("{url}/auxiliary"),
+                    &json!({"prompt": "probe"}),
+                    uuid::Uuid::new_v4(),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("auxiliary task");
+        let err = result.expect_err("a result published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the auxiliary final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    /// The raw non-Chat dialect handlers (`handle_responses_message`,
+    /// `handle_anthropic_message`) consume the body and return it, so the
+    /// non-Chat translate branch, the preview isolation entry point and the
+    /// live-guardian uncached entry point each have to apply the final
+    /// admission boundary themselves. These tests drive a revocation inside
+    /// the body read for those routes and require the refusal to name the
+    /// boundary; without it each call would publish the result.
+    #[tokio::test]
+    async fn translate_anthropic_refuses_result_published_after_admission_withdrawal() {
+        let body = serde_json::to_vec(&json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hola"}],
+            "model": "deepseek-chat",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        }))
+        .expect("serialize anthropic body");
+        let (url, server) =
+            start_mid_body_delay_server(body, "application/json", Duration::from_millis(800)).await;
+        let mut client = deepseek_anthropic_client_from_uri(&url);
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle =
+            tokio::spawn(
+                async move { client.translate("Hello", "deepseek-chat", "Spanish").await },
+            );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("translate task");
+        let err = result.expect_err("a translation published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the translate final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    /// Responses-dialect twin of the translate boundary test: the same raw
+    /// handler early return existed on the Responses branch, so the boundary
+    /// must hold there too.
+    #[tokio::test]
+    async fn translate_responses_refuses_result_published_after_admission_withdrawal() {
+        let body = responses_sse_fixture("gpt-6-sol").into_bytes();
+        let (url, server) =
+            start_mid_body_delay_server(body, "text/event-stream", Duration::from_millis(800))
+                .await;
+        let _ = url;
+        let mut client = concentrate_client_from_uri(&format!("{url}/v1"), "gpt-6-sol");
+        assert_eq!(client.wire_format, WireFormat::Responses);
+        let token = tokio_util::sync::CancellationToken::new();
+        client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+            || true,
+            token.clone(),
+        ));
+
+        let handle =
+            tokio::spawn(async move { client.translate("Hello", "gpt-6-sol", "Spanish").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+        let result = handle.await.expect("translate task");
+        let err = result.expect_err("a translation published after withdrawal must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("admission revoked before result acceptance"),
+            "the Responses translate final-result boundary must name itself; got {message:#}"
+        );
+        server.await.expect("mid-body server task");
+    }
+
+    /// Minimal Responses SSE stream that reaches the terminal
+    /// `response.completed` event (the shape the raw Responses handler
+    /// decodes into a `MessageResponse`).
+    fn responses_sse_fixture(model: &str) -> String {
+        let completed = json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "model": model,
+            "output": [{
+                "type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Hola", "annotations": []}]
+            }],
+            "usage": {"input_tokens": 12, "output_tokens": 5, "total_tokens": 17,
+                      "input_tokens_details": {"cached_tokens": 0}}
+        });
+        let frame = |event: &str, payload: Value| format!("event: {event}\ndata: {}\n\n", payload);
+        [
+            frame("response.created", json!({"type": "response.created", "sequence_number": 0, "response": {"id": "resp_1", "status": "in_progress"}})),
+            frame("response.output_item.added", json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}})),
+            frame("response.output_text.delta", json!({"type": "response.output_text.delta", "sequence_number": 2, "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Hola"})),
+            frame("response.completed", json!({"type": "response.completed", "sequence_number": 3, "response": completed})),
+        ]
+        .concat()
+    }
+
+    fn concentrate_client_from_uri(uri: &str, model: &str) -> DeepSeekClient {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = Config {
+            provider: Some("concentrate".to_string()),
+            providers: Some(ProvidersConfig {
+                concentrate: ProviderConfig {
+                    api_key: Some("concentrate-test-key".to_string()),
+                    base_url: Some(uri.to_string()),
+                    model: Some(model.to_string()),
+                    ..ProviderConfig::default()
+                },
+                ..ProvidersConfig::default()
+            }),
+            ..Config::default()
+        };
+        DeepSeekClient::new(&config).expect("Concentrate client should resolve its route")
+    }
+
+    #[tokio::test]
+    async fn preview_and_guardian_uncached_anthropic_calls_refuse_result_after_withdrawal() {
+        let body = serde_json::to_vec(&json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "model": "deepseek-chat",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        }))
+        .expect("serialize anthropic body");
+        for live_guardian in [false, true] {
+            let (url, server) = start_mid_body_delay_server(
+                body.clone(),
+                "application/json",
+                Duration::from_millis(800),
+            )
+            .await;
+            let mut client = deepseek_anthropic_client_from_uri(&url);
+            let token = tokio_util::sync::CancellationToken::new();
+            client.model_request_admission = Some(crate::config::ModelRequestAdmission::new(
+                || true,
+                token.clone(),
+            ));
+            let handle = tokio::spawn(async move {
+                let request = translation_message_request(
+                    "Hello",
+                    "deepseek-chat".to_string(),
+                    "Spanish",
+                    64,
+                );
+                if live_guardian {
+                    client
+                        .create_message_uncached_shared_scheduling(request)
+                        .await
+                } else {
+                    client.create_message_without_response_cache(request).await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            token.cancel();
+            let result = handle.await.expect("uncached task");
+            let err =
+                result.expect_err("an uncached result published after withdrawal must be refused");
+            let message = err.to_string();
+            assert!(
+                message.contains("admission revoked before result acceptance"),
+                "the uncached final-result boundary must name itself (live_guardian={live_guardian}); got {message:#}"
+            );
+            server.await.expect("mid-body server task");
+        }
+    }
+
+    fn deepseek_anthropic_client_from_uri(uri: &str) -> DeepSeekClient {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let providers = ProvidersConfig {
+            deepseek_anthropic: ProviderConfig {
+                api_key: Some("ds-test".to_string()),
+                base_url: Some(uri.to_string()),
+                ..ProviderConfig::default()
+            },
+            ..ProvidersConfig::default()
+        };
+        DeepSeekClient::new(&Config {
+            provider: Some("deepseek-anthropic".to_string()),
+            providers: Some(providers),
+            ..Config::default()
+        })
+        .expect("deepseek anthropic client")
     }
 
     #[tokio::test]

@@ -10690,9 +10690,10 @@ async fn moonshot_unclosed_tool_blocks_fail_closed_and_replay_raw_arguments() {
                 _ => None,
             })
             .expect("raw_arguments object on the next replay");
-        // The sentinel must carry the ORIGINAL raw buffer verbatim so a
-        // follow-up turn can re-parse it; pin the exact payload, not just
-        // the key's presence.
+        // The sentinel must carry the raw buffer verbatim so a follow-up
+        // turn can re-parse it; this fixture stays under the 4 KiB
+        // malformed-arguments prefix cap, where verbatim replay is exact.
+        // Pin the exact payload, not just the key's presence.
         assert_eq!(
             replayed.get("raw_arguments"),
             Some(&json!(arguments)),

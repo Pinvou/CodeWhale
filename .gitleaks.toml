@@ -43,7 +43,13 @@ regexes = ['''^sk-receipt-secret-1234567890$''']
 description = "Synthetic memory-refusal test fixtures"
 condition = "AND"
 paths = ['''^crates/tui/src/native_memory/tests\.rs$''']
-regexes = ['''^sk-live-abc123$''', '''^ghp_0123456789abcdef$''']
+regexes = ['''^sk-live-abc123$''', '''^ghp_0123456789abcdef$''', '''^sk-proj-abc123$''']
+
+[[rules.allowlists]]
+description = "Synthetic workflow-redaction embedded-secret fixtures (history-range scan)"
+condition = "AND"
+paths = ['''^crates/workflow/src/redaction\.rs$''']
+regexes = ['''^sk-live-abc123$''', '''^sk-live-abc123=tail$''', '''^sk-proj-abc123$''', '''^ghp_0123456789abcdef$''', '''^ghp_0123456789abcdef=1$''', '''^sk-live-abc123=x$''', '''^sk-live=adjacent$''']
 
 [[rules]]
 id = "aws-access-token"
@@ -53,6 +59,12 @@ description = "Synthetic ASIA memory-refusal test fixture"
 condition = "AND"
 paths = ['''^crates/tui/src/native_memory/tests\.rs$''']
 regexes = ['''^ASIAIOSFODNN7EXAMPLE$''']
+
+[[rules.allowlists]]
+description = "Synthetic AWS punctuation fixtures in the workflow redaction tests (history-range scan)"
+condition = "AND"
+paths = ['''^crates/workflow/src/redaction\.rs$''']
+regexes = ['''^AKIAIOSFODNN7EXAMPLE$''', '''^ASIAIOSFODNN7EXAMPLE$''']
 
 [[rules]]
 id = "jwt"

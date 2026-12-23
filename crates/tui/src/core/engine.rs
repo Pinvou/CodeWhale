@@ -10093,7 +10093,10 @@ use self::dispatch::{
 };
 // The blocking response decoder represents one malformed Moonshot tool call
 // through the same per-tool sentinel instead of failing the whole response
-// (review 4689524205); aliased re-export beside the engine's private import.
+// (review 4689524205), and bounds its non-Moonshot malformed raw-arguments
+// string fallback with the same 4 KiB payload contract; re-exported beside
+// the engine's private import.
+pub(crate) use self::dispatch::bounded_malformed_tool_arguments_payload;
 pub(crate) use self::dispatch::malformed_tool_arguments_input as malformed_tool_arguments_sentinel;
 #[cfg(test)]
 use self::dispatch::{format_tool_error, parse_tool_input, should_parallelize_tool_batch};
