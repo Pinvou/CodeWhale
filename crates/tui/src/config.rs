@@ -5456,6 +5456,13 @@ impl Config {
         );
     }
 
+    /// Whether the exempt-list validation applies to the selected profile:
+    /// built-in defaults are active and the list is non-empty.
+    fn sandbox_exempt_validation_active(&self) -> bool {
+        self.sandbox_read_denylist_defaults.unwrap_or(true)
+            && !self.sandbox_read_denylist_exempt.is_empty()
+    }
+
     /// Validate that critical config fields are present.
     pub fn validate(&self) -> Result<()> {
         if self
@@ -5503,6 +5510,39 @@ impl Config {
                     anyhow::bail!("Unknown feature flag: {key}");
                 }
             }
+        }
+        // Reject a deny root the read-guard comparison cannot represent
+        // before the policy installs (review 6254878069): an unrepresentable
+        // configured root would turn every ordinary read's fail-closed
+        // comparison into a matching denial. Validate what `read_denylist()`
+        // will install — same `~` expansion and normalization, literal plus
+        // any representable resolved spelling (mirroring DenyRule::subtree).
+        if !self.sandbox_denied_read_paths.is_empty() {
+            crate::sandbox::read_guard::validate_configured_deny_roots(
+                &self.sandbox_denied_read_paths,
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!("Invalid sandbox_denied_read_paths entry: {reason}")
+            })?;
+        }
+        // Same posture for the exempt list — but only while the list is
+        // active. The runtime consumes the exempt list exclusively inside the
+        // built-in-defaults branch of `ReadDenyList::build`, so with
+        // `sandbox_read_denylist_defaults = false` an entry has no effect in
+        // the selected profile: a profile can disable the defaults and
+        // inherit an exemption list it never applies (review 6291923072), and
+        // rejecting such an inactive, unsupported entry here would refuse to
+        // load an existing configuration after an upgrade. The loud error
+        // stays for lists that can actually bite. The deny-root validation
+        // above is deliberately unconditional — `build` appends those roots
+        // regardless of the switch.
+        if self.sandbox_exempt_validation_active() {
+            crate::sandbox::read_guard::validate_configured_denylist_exempt(
+                &self.sandbox_read_denylist_exempt,
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!("Invalid sandbox_read_denylist_exempt entry: {reason}")
+            })?;
         }
         // Validate the model against the *active provider's* name space, not
         // against DeepSeek's. `canonical_model_id_for_provider` is the
