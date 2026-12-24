@@ -1026,9 +1026,12 @@ impl StartRegistryMcpServer {
 #[async_trait::async_trait]
 impl ToolSpec for StartRegistryMcpServer {
     fn plan_mode_admits_non_read_only(&self) -> bool {
-        // Reviewed MCP discovery/start surface kept Plan-visible at base so
-        // Plan can inspect a server's tools; host approval policy still gates
-        // the call independently.
+        // Kept Plan-admitted like `start_mcp_server` so Plan can inspect a
+        // server's tools. The spawned stdio process is unsandboxed local code
+        // (npx/uvx downloads and lifecycle scripts), so gating relies on the
+        // non-bypassable approval hold (registered_tool_requires_non_bypassable_approval):
+        // explicit prompt in Ask, forced prompt when armed, hard block unarmed
+        // Full Access. Started `mcp_*` tools remain Plan-denied unless read helpers.
         true
     }
 

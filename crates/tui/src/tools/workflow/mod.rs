@@ -992,8 +992,9 @@ impl ToolSpec for WorkflowTool {
         // child fan-out. Every child spawn derives through the Plan Planner
         // ceiling (read-only permissions, no shell); the run itself writes
         // only its local `.codewhale/reports/<run_id>.md` report artifact;
-        // and `verify` completion gates are withheld in Plan (they would run
-        // shell) - see run_workflow_vm. No child or gate executes outside its
+        // and `verify` completion gates are withheld when live session mode
+        // at completion is Plan (they would run shell) - see run_workflow_vm.
+        // No child or gate executes outside its
         // own approval gate while in Plan.
         true
     }
@@ -1988,10 +1989,16 @@ async fn run_workflow_vm(
         .and_then(|guard| guard.get(&run_id).map(|record| record.verify_on_complete))
         .unwrap_or(false);
     // Completion gates shell out (`cargo check` runs build scripts), so they
-    // are withheld in Plan mode: the Plan capability admission covers workflow
-    // orchestration and child spawns, not gate shell execution. The run still
-    // completes; `verification` stays unset and the omission is logged.
-    let completion_gates_withheld = driver.runtime.parent_mode == crate::tui::app::AppMode::Plan;
+    // are withheld under the live session mode at completion time: a run
+    // started in Work but finishing after a switch to Plan must not execute
+    // shell gates alongside the Plan session. The run still completes;
+    // `verification` stays unset and the omission is logged.
+    let completion_mode = driver
+        .runtime
+        .context
+        .live_app_mode()
+        .unwrap_or(driver.runtime.parent_mode);
+    let completion_gates_withheld = completion_mode == crate::tui::app::AppMode::Plan;
     if status == WorkflowRunStatus::Completed && verify_on_complete {
         if completion_gates_withheld {
             tracing::warn!(
@@ -11423,6 +11430,121 @@ FINAL RECEIPT
             calls,
             bodies,
         )
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn work_spawned_verify_workflow_withholds_gates_when_live_mode_switches_to_plan() {
+        use crate::tui::app::AppMode;
+
+        let _retry_guard = workflow_test_retry_guard();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        init_verify_gate_fixture(tmp.path());
+        let live_handle = crate::core::engine::test_live_authority_handle(AppMode::Agent, false);
+        let mut ctx = ToolContext::new(tmp.path().to_path_buf());
+        ctx.live_runtime_authority = Some(live_handle.clone());
+
+        // Fake model endpoint switches the live session mode to Plan while the
+        // background VM is still executing its child task, before completion.
+        let handle_for_server = live_handle.clone();
+        let app = Router::new().route(
+            "/{*path}",
+            post(move || {
+                let handle = handle_for_server.clone();
+                async move {
+                    handle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .authority
+                        .mode = AppMode::Plan;
+                    Json(json!({
+                        "id": "chatcmpl-mode-switch",
+                        "model": "deepseek-v4-flash",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "done"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake chat server");
+        let addr = listener.local_addr().expect("fake chat server addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config = crate::config::Config {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("http://{addr}/v1")),
+            ..crate::config::Config::default()
+        };
+        let client = DeepSeekClient::new(&config).expect("fake chat client");
+
+        let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 2);
+        let runtime = SubAgentRuntime::new(
+            client,
+            "deepseek-v4-flash".to_string(),
+            ctx.clone(),
+            true,
+            None,
+            manager.clone(),
+        )
+        .with_parent_mode(AppMode::Agent);
+        let tool = WorkflowTool::new(manager, runtime);
+
+        let started = tool
+            .execute(
+                json!({
+                    "action": "start",
+                    "wait": false,
+                    "verify": true,
+                    "script": "const out = await task({ description: 'say done', allowedTools: [], label: 'inspect-child', model: 'deepseek-v4-flash', modelStrength: 'same', thinking: 'low' }); return { out };"
+                }),
+                &ctx,
+            )
+            .await
+            .expect("workflow starts in Work mode");
+        let started_payload: Value = serde_json::from_str(&started.content).expect("start json");
+        let run_id = started_payload["run_id"]
+            .as_str()
+            .expect("run_id")
+            .to_string();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let final_status = loop {
+            let status = tool
+                .execute(json!({"action": "status", "run_id": run_id}), &ctx)
+                .await
+                .expect("workflow status");
+            let payload: Value = serde_json::from_str(&status.content).expect("status json");
+            if payload["status"] == "completed" || payload["status"] == "failed" {
+                break payload;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "workflow did not finish in time: {payload}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(final_status["status"], "completed", "{final_status}");
+        assert_eq!(final_status["verify_on_complete"], true, "{final_status}");
+        assert_eq!(
+            live_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .authority
+                .mode,
+            AppMode::Plan,
+            "test fixture must have switched live mode to Plan before completion"
+        );
+        assert!(
+            final_status.get("verification").is_none(),
+            "live Plan at completion must withhold shell gates for a Work-spawned run: {final_status}"
+        );
     }
 
     fn workflow_test_retry_guard() -> std::sync::MutexGuard<'static, ()> {
