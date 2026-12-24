@@ -5277,14 +5277,8 @@ fn contains_powershell_smart_quote(command: &str) -> bool {
 /// - a single drive letter with `/` or `\` (`C:/ws/...`, `C:\...`) is an
 ///   ordinary filesystem path, while a bare `C:` or drive-relative `C:foo`
 ///   fails closed;
-/// - a pre-colon head that is not entirely ASCII fails closed: PowerShell
-///   resolves provider ids and drive names through .NET's
-///   `OrdinalIgnoreCase` dictionaries, which apply Unicode simple case
-///   folding (`ſ`→`s`, `ı`→`i`, KELVIN SIGN U+212A→`k`), so spellings such
-///   as `Fileſystem::…`, `Envıronment:…`, `aliaſ:…`, or `hK\u{212A}lm:…`
-///   resolve in PowerShell while an ASCII-only lowercase match would admit
-///   them. Provider and drive names themselves are ASCII, so no legitimate
-///   probe needs a non-ASCII head;
+/// - a pre-colon head that is not entirely ASCII fails closed (provider and
+///   drive names are ASCII, so no legitimate probe needs a non-ASCII head);
 /// - a pre-colon head containing `\` fails closed too: PowerShell
 ///   module-qualified provider ids (`Microsoft.PowerShell.Core\Registry::…`)
 ///   carry a backslash in the head, and refusing it here keeps the
@@ -5295,10 +5289,9 @@ fn contains_powershell_smart_quote(command: &str) -> bool {
 ///   `variable`, `function`, `alias`, `hklm`, `hkcu`, `registry`, `cert`,
 ///   `certificate`, `wsman`, ...) refuse case-insensitively, including glob
 ///   and redundant-separator spellings (`env:*`, `env://PATH`);
-/// - only real URL schemes with `//` (`http://`, `https://`, `ssh://`,
-///   `git://`, ...) are exempted. Ordinary colon operands such as
-///   `HEAD:README.md`, `is:open`, `--foo:bar`, `http:foo`, and `urn:isbn`
-///   are not provider names and stay admitted.
+/// - non-provider heads (`http`, `urn`, `HEAD`, `is`, ...) are not provider
+///   names and stay admitted, covering `http://…`, `http:foo`, `urn:isbn`,
+///   `HEAD:README.md`, and `is:open` alike.
 fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     let token = token.trim_matches(['(', ')', '"', '\'', '`']);
     if token.is_empty() {
@@ -5306,16 +5299,14 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     }
     // PowerShell parameter-colon syntax (`-Path:env:PATH`): judge the suffix
     // after each leading `-parameter:` layer as a standalone path spelling.
-    // Iterated rather than recursed: a hostile `-a:-a:-a:...` token is bounded
-    // by the 64 KiB command cap, and a recursive descent once grew ~22k stack
-    // frames against the spawned-thread stack limit. The loop re-trims the
-    // candidate on every layer exactly like the recursion's re-entry did
-    // (innermost suffix wins; an empty suffix stops), so a quoted suffix such
-    // as `-Path:'env:PATH'` arriving quote-intact through the tokenizer
-    // fallback is still judged as `env:PATH`.
+    // Iterated rather than recursed so a hostile `-a:-a:…` chain cannot grow
+    // the stack. Leading quotes are re-trimmed on every layer (so a quoted
+    // suffix like `-Path:'env:PATH'` reaches `env:PATH`), and trailing quotes
+    // once after the loop; each iteration consumes a non-empty `name:` layer,
+    // keeping the walk O(n).
     let mut candidate = token;
     loop {
-        candidate = candidate.trim_matches(['(', ')', '"', '\'', '`']);
+        candidate = candidate.trim_start_matches(['(', ')', '"', '\'', '`']);
         let Some(stripped) = candidate.strip_prefix('-') else {
             break;
         };
@@ -5324,7 +5315,7 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
             _ => break,
         }
     }
-    let token = candidate;
+    let token = candidate.trim_matches(['(', ')', '"', '\'', '`']);
     let Some((provider, rest)) = token.split_once(':') else {
         return false;
     };
@@ -5334,12 +5325,6 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
     if provider.len() == 1 && provider.as_bytes()[0].is_ascii_alphabetic() {
         return !(rest.starts_with('\\') || rest.starts_with('/'));
     }
-    // Fail closed on any non-ASCII pre-colon head: PowerShell resolves
-    // provider ids and drive names with .NET `OrdinalIgnoreCase` simple case
-    // folding (`ſ` folds to `s`, `ı` to `i`, KELVIN SIGN U+212A to `k`), so
-    // `Fileſystem::…` or `Envıronment:…` resolves in PowerShell while the
-    // ASCII-only lowercase match below would admit it. Provider/drive names
-    // are ASCII; no legitimate probe needs a non-ASCII head.
     if !provider.is_ascii() {
         return true;
     }
@@ -5350,14 +5335,6 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
         return true;
     }
     let provider = provider.to_ascii_lowercase();
-    if rest.starts_with("//")
-        && matches!(
-            provider.as_str(),
-            "http" | "https" | "ssh" | "git" | "ftp" | "ftps" | "file"
-        )
-    {
-        return false;
-    }
     matches!(
         provider.as_str(),
         "alias"
@@ -5386,9 +5363,9 @@ fn readonly_token_is_powershell_provider_path(token: &str) -> bool {
 /// tokenizer treats as argument separators (engine `CharTraits`: NBSP,
 /// next-line, ideographic space, the U+2000–U+200A en/(em)-space run, line and
 /// paragraph separators, and the narrow/medium/mathematical spaces, plus the
-/// ASCII vertical tab and form feed). The read-only gate's tokenizers split
-/// only ASCII space/tab/newline, so such a character can glue a provider-path
-/// word onto its neighbor and smuggle it past this wall.
+/// ASCII vertical tab and form feed). Such a character can split a command
+/// into arguments under PowerShell that ASCII-whitespace tokenization glues
+/// into one word, hiding a provider path inside the merged token.
 fn contains_powershell_unicode_separator(command: &str) -> bool {
     command.chars().any(|ch| {
         matches!(
@@ -5399,28 +5376,148 @@ fn contains_powershell_unicode_separator(command: &str) -> bool {
     })
 }
 
+fn is_powershell_token_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ';' | '|' | '&' | '(' | ')' | '{' | '}' | '<' | '>' | ','
+    )
+}
+
+fn push_powershell_backtick_escape(chars: &[char], i: &mut usize, out: &mut String) {
+    *i += 1;
+    let Some(&next) = chars.get(*i) else {
+        out.push('`');
+        return;
+    };
+    if next == '\n' || (next == '\r' && chars.get(*i + 1) == Some(&'\n')) {
+        *i += if next == '\r' { 2 } else { 1 };
+        return;
+    }
+    let escaped = match next {
+        '0' => '\0',
+        'a' => '\u{7}',
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\u{b}',
+        // Windows PowerShell 5.1 lacks `e (it reads a literal `e`); reading
+        // `e` here also keeps `env:PATH` spelled with a leading backtick
+        // failing closed instead of folding to a non-provider head.
+        'e' => 'e',
+        other => other,
+    };
+    out.push(escaped);
+    *i += 1;
+}
+
+/// Read one PowerShell quoted run starting at `chars[*i] == quote` (or after
+/// `-Parameter:`), returning the unquoted/unescaped value and advancing `i`
+/// past the closing quote (or to EOF for an unclosed quote). PowerShell reads
+/// doubled delimiters (`""` inside double quotes, `''` inside single quotes)
+/// as one literal delimiter rather than a close followed by a new open.
+fn parse_powershell_quoted(chars: &[char], i: &mut usize, quote: char) -> String {
+    *i += 1;
+    let mut value = String::new();
+    while *i < chars.len() {
+        let ch = chars[*i];
+        if ch == quote {
+            if chars.get(*i + 1) == Some(&quote) {
+                value.push(quote);
+                *i += 2;
+                continue;
+            }
+            *i += 1;
+            break;
+        }
+        if quote == '"' && ch == '`' {
+            push_powershell_backtick_escape(chars, i, &mut value);
+        } else {
+            value.push(ch);
+            *i += 1;
+        }
+    }
+    value
+}
+
+/// Tokenize a PowerShell command line with PowerShell's own argument-token
+/// boundaries, returning unquoted/unescaped token values. POSIX `shlex` and
+/// `split_whitespace` diverge from PowerShell on three boundaries that decide
+/// whether a provider-qualified path or `-Parameter:value` operand is judged:
+/// - a quote that starts a token closes that token at its closing delimiter,
+///   and an immediately adjacent non-separator character starts a NEW token
+///   (`"utf8"env:PATH` -> `utf8`, `env:PATH`; `"*"-Path:Temp:` -> `*`,
+///   `-Path:`, `Temp:`), whereas a quote appearing mid-token (`foo"bar"`)
+///   groups into the one surrounding token (`foobar`);
+/// - `-Parameter:` is its own token and the text after its colon is a fresh
+///   value token (`-Path:"utf8"env:PATH` binds `utf8` to `-Path` and leaves
+///   `env:PATH` as the next argument);
+/// - `#` begins a line comment at a token start (including right after a
+///   closing quote), but is an ordinary character mid-token (`foo#bar`).
+fn powershell_argument_tokens(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() || is_powershell_token_separator(ch) {
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            tokens.push(parse_powershell_quoted(&chars, &mut i, ch));
+            continue;
+        }
+        if ch == '-' {
+            let mut colon = i + 1;
+            while colon < chars.len()
+                && chars[colon] != ':'
+                && !chars[colon].is_whitespace()
+                && !is_powershell_token_separator(chars[colon])
+                && !matches!(chars[colon], '\'' | '"' | '#')
+            {
+                colon += 1;
+            }
+            if chars.get(colon) == Some(&':') {
+                tokens.push(chars[i..=colon].iter().collect());
+                i = colon + 1;
+                continue;
+            }
+        }
+        let mut value = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace() || is_powershell_token_separator(c) {
+                break;
+            }
+            if c == '`' {
+                push_powershell_backtick_escape(&chars, &mut i, &mut value);
+            } else if c == '\'' || c == '"' {
+                value.push_str(&parse_powershell_quoted(&chars, &mut i, c));
+            } else {
+                value.push(c);
+                i += 1;
+            }
+        }
+        tokens.push(value);
+    }
+    tokens
+}
+
 fn readonly_command_has_powershell_provider_path(command: &str) -> bool {
     if !command.contains(':') {
         return false;
     }
-    match shlex::split(command) {
-        Some(tokens) => {
-            tokens
-                .iter()
-                .any(|token| readonly_token_is_powershell_provider_path(token))
-                // shlex treats `\` as an escape and strips it from the judged
-                // word, so a raw module-qualified head (`Module\Registry::…`)
-                // loses its backslash before the predicate sees it. Re-check
-                // the raw whitespace words too so the provider wall's
-                // backslash refusal does not hinge on tokenizer behavior.
-                || command
-                    .split_whitespace()
-                    .any(readonly_token_is_powershell_provider_path)
-        }
-        None => command
-            .split_whitespace()
-            .any(readonly_token_is_powershell_provider_path),
-    }
+    powershell_argument_tokens(command)
+        .iter()
+        .any(|token| readonly_token_is_powershell_provider_path(token))
 }
 
 fn readonly_compound_refused_by_shell_kind(
@@ -5552,8 +5649,13 @@ fn readonly_compound_refused_by_shell_kind(
     // the `ls` alias prints environment variables). Refuse recognized
     // provider/drive names (case-insensitive) plus parameter-colon values
     // (`-Path:env:PATH`) on both PowerShell kinds, including glob and
-    // redundant-separator spellings; ordinary colon operands and ordinary
-    // drive-letter paths stay admitted.
+    // redundant-separator spellings. Tokens come from
+    // `powershell_argument_tokens` rather than POSIX `shlex`, matching
+    // PowerShell's quote-boundary, `-Parameter:` and `#`-comment rules so
+    // quote-spliced tokens like `"utf8"env:PATH` or `"*"` immediately followed
+    // by `-Path:Temp:` cannot hide a provider path behind an adjacent quoted
+    // piece. Ordinary colon operands and ordinary drive-letter paths stay
+    // admitted.
     if kind.is_powershell() && readonly_command_has_powershell_provider_path(command) {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] PowerShell provider-qualified paths (for example `env:PATH` or `env:*`) are resolved by the PowerShell provider, not the workspace filesystem, so a read-only probe could read environment variables or other provider content the gate never judged; run the probe without provider-qualified paths.",
