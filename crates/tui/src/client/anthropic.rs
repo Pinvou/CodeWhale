@@ -281,7 +281,7 @@ impl DeepSeekClient {
         // server default is already `auto`) choices when thinking is on the
         // wire, but always keep `none` — dropping `none` would turn an explicit
         // tool prohibition into server-default `auto` (cache warmup with tools
-        // sends `none` under default thinking). Thinking-off requests ship the
+        // sends `none` with thinking disabled). Thinking-off requests ship the
         // mapped value; non-DeepSeek Messages lanes are unchanged. Written
         // after thinking shaping so the on-wire thinking state is final.
         if let Some(tool_choice) = request.tool_choice.as_ref() {
@@ -1539,11 +1539,20 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_anthropic_cache_warmup_keeps_none_tool_choice_with_default_thinking() {
+    fn deepseek_anthropic_cache_warmup_keeps_none_tool_choice_with_thinking_disabled() {
+        // `build_cache_warmup_request` forces `reasoning_effort = "off"` so the
+        // tiny warmup answer cannot spend its budget on hidden reasoning. The
+        // thinking-on `none` guard is pinned separately by
+        // `deepseek_anthropic_keeps_none_tool_choice_while_thinking_on`.
         let client = deepseek_test_client(crate::config::DEFAULT_DEEPSEEK_ANTHROPIC_BASE_URL);
         let mut request = request_with_declared_tools("deepseek-v4-pro", None);
         request.reasoning_effort = None;
         let warmup = crate::client::build_cache_warmup_request(&request);
+        assert_eq!(
+            warmup.reasoning_effort.as_deref(),
+            Some("off"),
+            "cache warmup builder forces reasoning off"
+        );
         assert_eq!(
             warmup.tool_choice,
             Some(serde_json::json!("none")),
@@ -1552,9 +1561,9 @@ mod tests {
         let prepared = client
             .prepare_outbound_request(warmup, false)
             .expect("DeepSeek Messages warmup prepares");
-        assert!(
-            prepared.body.get("thinking").is_some(),
-            "warmup thinking on wire: {}",
+        assert_eq!(
+            prepared.body["thinking"]["type"], "disabled",
+            "warmup must put thinking disabled on the wire: {}",
             prepared.body
         );
         assert_eq!(
