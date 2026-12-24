@@ -816,8 +816,8 @@ impl std::ops::DerefMut for ToolContext {
 
 impl ToolContext {
     /// Raw sub-agent transcript protection attached by the host projection,
-    /// shared cheaply (one `Arc` clone, no path-list copy) by direct path
-    /// resolution and directory/file-search/project-map walkers.
+    /// shared cheaply (one `Arc` clone, no path-list copy) by directory/file-search/
+    /// project-map walkers and git path gates.
     pub(crate) fn protected_subagent_transcripts(
         &self,
     ) -> Option<Arc<crate::tools::subagent::ProtectedTranscripts>> {
@@ -1271,7 +1271,9 @@ impl ToolContext {
 
     fn resolve_candidate_path(&self, candidate: PathBuf) -> Result<PathBuf, ToolError> {
         if self
-            .protected_subagent_transcripts()
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.as_deref())
             .is_some_and(|transcripts| transcripts.protects(&candidate))
         {
             return Err(ToolError::permission_denied(

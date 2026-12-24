@@ -212,4 +212,279 @@ mod tests {
             .collect();
         assert_eq!(advertised, GitTool::ACTIONS);
     }
+
+    use std::fs;
+    use std::path::Path;
+
+    use crate::compaction::ModelHistoryProjection;
+    use crate::dependencies::ExternalTool as _;
+
+    fn git_available() -> bool {
+        crate::dependencies::Git::available()
+    }
+
+    fn run_git_ok(root: &Path, args: &[&str]) {
+        let status = crate::dependencies::Git::status(args, root).expect("git should spawn");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn protected_context(root: &Path) -> ToolContext {
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                root.to_path_buf(),
+                context.state_namespace.clone(),
+            ),
+        );
+        context
+    }
+
+    #[tokio::test]
+    async fn protected_transcripts_are_excluded_from_git_diff_and_show() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        run_git_ok(root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(root, &["config", "user.name", "Test User"]);
+
+        let archive = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&archive).expect("mkdir archive");
+        fs::write(
+            archive.join("aaa111.jsonl"),
+            "TRANSCRIPT_SECRET_COMMITTED\n",
+        )
+        .expect("write transcript");
+        fs::write(root.join(".codewhale/state/ordinary.txt"), "ordinary v1\n")
+            .expect("write ordinary state");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").expect("write lib");
+        run_git_ok(root, &["add", "."]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+
+        // Unstaged tracked modification, staged addition, and intent-to-add.
+        fs::write(archive.join("aaa111.jsonl"), "TRANSCRIPT_SECRET_MODIFIED\n")
+            .expect("modify transcript");
+        fs::write(archive.join("bbb222.jsonl"), "TRANSCRIPT_SECRET_STAGED\n")
+            .expect("write staged transcript");
+        run_git_ok(
+            root,
+            &["add", ".codewhale/state/subagent-transcripts/bbb222.jsonl"],
+        );
+        fs::write(archive.join("ccc333.jsonl"), "TRANSCRIPT_SECRET_INTENT\n")
+            .expect("write intent transcript");
+        run_git_ok(
+            root,
+            &[
+                "add",
+                "-N",
+                ".codewhale/state/subagent-transcripts/ccc333.jsonl",
+            ],
+        );
+        fs::write(root.join(".codewhale/state/ordinary.txt"), "ordinary v2\n")
+            .expect("modify ordinary state");
+        fs::write(root.join("src/lib.rs"), "pub fn two() {}\n").expect("modify lib");
+        fs::write(root.join("src/staged.rs"), "pub fn staged() {}\n").expect("write staged");
+        run_git_ok(root, &["add", "src/staged.rs"]);
+
+        let git = GitTool::new("Git");
+        let bare = ToolContext::new(root.to_path_buf());
+        let bare_diff = git
+            .execute(json!({"action": "diff"}), &bare)
+            .await
+            .expect("bare diff executes");
+        assert!(
+            bare_diff.content.contains("TRANSCRIPT_SECRET"),
+            "fixture must actually contain leaking transcript diffs without the projection"
+        );
+
+        let context = protected_context(root);
+
+        let diff = git
+            .execute(json!({"action": "diff"}), &context)
+            .await
+            .expect("diff executes");
+        assert!(diff.success, "{}", diff.content);
+        assert!(diff.content.contains("src/lib.rs"), "{}", diff.content);
+        assert!(diff.content.contains("ordinary v2"), "{}", diff.content);
+        assert!(
+            !diff.content.contains("subagent-transcripts"),
+            "{}",
+            diff.content
+        );
+        assert!(
+            !diff.content.contains("TRANSCRIPT_SECRET"),
+            "{}",
+            diff.content
+        );
+        assert!(!diff.content.contains("bbb222"), "{}", diff.content);
+        assert!(!diff.content.contains("ccc333"), "{}", diff.content);
+
+        let cached = git
+            .execute(json!({"action": "diff", "cached": true}), &context)
+            .await
+            .expect("cached diff executes");
+        assert!(cached.success, "{}", cached.content);
+        assert!(
+            cached.content.contains("src/staged.rs"),
+            "{}",
+            cached.content
+        );
+        assert!(
+            !cached.content.contains("subagent-transcripts"),
+            "{}",
+            cached.content
+        );
+        assert!(
+            !cached.content.contains("TRANSCRIPT_SECRET"),
+            "{}",
+            cached.content
+        );
+        assert!(!cached.content.contains("bbb222"), "{}", cached.content);
+
+        let scoped_diff = git
+            .execute(json!({"action": "diff", "path": ".codewhale"}), &context)
+            .await
+            .expect("scoped diff executes");
+        assert!(scoped_diff.success, "{}", scoped_diff.content);
+        assert!(
+            scoped_diff.content.contains("ordinary v2"),
+            "{}",
+            scoped_diff.content
+        );
+        assert!(
+            !scoped_diff.content.contains("subagent-transcripts"),
+            "{}",
+            scoped_diff.content
+        );
+        assert!(
+            !scoped_diff.content.contains("TRANSCRIPT_SECRET"),
+            "{}",
+            scoped_diff.content
+        );
+
+        for (input, expected) in [
+            (json!({"action": "show", "rev": "HEAD"}), "src/lib.rs"),
+            (
+                json!({"action": "show", "rev": "HEAD", "path": ".codewhale"}),
+                ".codewhale/state/ordinary.txt",
+            ),
+        ] {
+            let shown = git
+                .execute(input.clone(), &context)
+                .await
+                .expect("show executes");
+            assert!(shown.success, "{}", shown.content);
+            assert!(
+                shown.content.contains(expected),
+                "{input}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("subagent-transcripts"),
+                "{input}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("aaa111"),
+                "{input}: {}",
+                shown.content
+            );
+            assert!(
+                !shown.content.contains("TRANSCRIPT_SECRET"),
+                "{input}: {}",
+                shown.content
+            );
+        }
+
+        let normal_show = git
+            .execute(
+                json!({"action": "show", "rev": "HEAD", "path": "src"}),
+                &context,
+            )
+            .await
+            .expect("ordinary show executes");
+        assert!(normal_show.success, "{}", normal_show.content);
+        assert!(
+            normal_show.content.contains("src/lib.rs"),
+            "{}",
+            normal_show.content
+        );
+
+        for rev in [
+            "HEAD:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD:./.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            ":0:.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            ":.codewhale/state/subagent-transcripts/aaa111.jsonl",
+            "HEAD:.codewhale/state/subagent-transcripts",
+        ] {
+            let err = git
+                .execute(json!({"action": "show", "rev": rev}), &context)
+                .await
+                .expect_err("protected rev:path must be refused");
+            assert!(
+                err.to_string().contains("reserved for the host"),
+                "rev {rev}: {err}"
+            );
+        }
+
+        // Ordinary blob-by-rev with no archive path stays usable.
+        let blob_rev = "HEAD:src/lib.rs";
+        let blob = git
+            .execute(json!({"action": "show", "rev": blob_rev}), &context)
+            .await
+            .expect("ordinary blob show executes");
+        assert!(blob.success, "{}", blob.content);
+        assert!(blob.content.contains("pub fn one()"), "{}", blob.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_status_filters_archive_when_repo_root_has_trailing_space_and_newline() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path().join("repo-trail \n");
+        fs::create_dir(&root).expect("mkdir repo");
+        run_git_ok(&root, &["init", "-q"]);
+        run_git_ok(&root, &["config", "core.autocrlf", "false"]);
+        run_git_ok(&root, &["config", "user.email", "test@example.com"]);
+        run_git_ok(&root, &["config", "user.name", "Test User"]);
+        fs::create_dir_all(root.join(".codewhale/state/subagent-transcripts"))
+            .expect("mkdir archive");
+        fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write sibling");
+        run_git_ok(&root, &["add", ".codewhale/state/constitution.json"]);
+        run_git_ok(&root, &["commit", "-q", "-m", "init"]);
+        fs::write(
+            root.join(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+            "{}",
+        )
+        .expect("write transcript");
+
+        let toplevel = crate::tools::git::repo_toplevel(&root)
+            .await
+            .expect("repo root resolves");
+        assert_eq!(
+            toplevel.file_name().map(|name| name.to_os_string()),
+            root.file_name().map(|name| name.to_os_string()),
+            "repo root filename must survive byte-exact without trimming"
+        );
+
+        let context = protected_context(&root);
+        let status = GitTool::new("Git")
+            .execute(json!({"action": "status"}), &context)
+            .await
+            .expect("status executes");
+        assert!(status.success, "{}", status.content);
+        assert!(
+            !status.content.contains("subagent-transcripts"),
+            "{}",
+            status.content
+        );
+        assert!(!status.content.contains("abc123"), "{}", status.content);
+    }
 }

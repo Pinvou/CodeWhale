@@ -234,9 +234,14 @@ impl ToolSpec for GitShowTool {
             args.push("--stat".to_string());
         }
         args.push(rev.to_string());
-        if let Some(pathspec) = &git_ctx.pathspec {
+        let exclusions =
+            super::git::guard_git_output_paths(context, &git_ctx.working_dir, Some(rev)).await?;
+        if git_ctx.pathspec.is_some() || !exclusions.is_empty() {
             args.push("--".to_string());
-            args.push(pathspec.display().to_string());
+            if let Some(pathspec) = &git_ctx.pathspec {
+                args.push(pathspec.display().to_string());
+            }
+            args.extend(exclusions);
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);

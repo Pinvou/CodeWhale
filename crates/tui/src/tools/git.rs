@@ -205,9 +205,13 @@ impl ToolSpec for GitDiffTool {
         if cached {
             args.push("--cached".to_string());
         }
-        if let Some(pathspec) = &git_ctx.pathspec {
+        let exclusions = guard_git_output_paths(context, &git_ctx.working_dir, None).await?;
+        if git_ctx.pathspec.is_some() || !exclusions.is_empty() {
             args.push("--".to_string());
-            args.push(pathspec.display().to_string());
+            if let Some(pathspec) = &git_ctx.pathspec {
+                args.push(pathspec.display().to_string());
+            }
+            args.extend(exclusions);
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
@@ -340,12 +344,83 @@ pub(super) async fn filter_protected_status_output(
             "git status output could not be filtered: repository root is unavailable",
         )
     })?;
-    Ok(Some(
-        transcripts.filter_git_status_output(status_output, &repo_root),
-    ))
+    let filtered = transcripts
+        .filter_git_status_output(status_output, &repo_root)
+        .ok_or_else(|| {
+            ToolError::execution_failed(
+                "git status output could not be filtered: protected path mapping failed",
+            )
+        })?;
+    Ok(Some(filtered))
 }
 
-async fn repo_toplevel(working_dir: &Path) -> Option<PathBuf> {
+/// Guard `git diff` / `git show` path exposure when the host projection is
+/// attached: returns `:(top,exclude,literal)` pathspecs excluding the archive
+/// from the repository diff/commit patch, and refuses `<rev>:<path>` (and
+/// index `:path` / `:<stage>:path`) arguments naming a protected blob/tree.
+/// Returns an empty vec with zero extra subprocesses when no projection is
+/// attached; fails closed when the repository root or prefix mapping cannot
+/// be resolved safely. Exclusion-only pathspecs apply repo-wide without
+/// narrowing `git diff` or `git show` to the current directory.
+pub(super) async fn guard_git_output_paths(
+    context: &ToolContext,
+    working_dir: &Path,
+    rev: Option<&str>,
+) -> Result<Vec<String>, ToolError> {
+    let Some(transcripts) = context.protected_subagent_transcripts() else {
+        return Ok(Vec::new());
+    };
+    let repo_root = repo_toplevel(working_dir).await.ok_or_else(|| {
+        ToolError::execution_failed(
+            "git diff/show could not be filtered: repository root is unavailable",
+        )
+    })?;
+    if transcripts.protects(&repo_root) {
+        return Err(transcript_permission_error());
+    }
+    if let Some(rev) = rev
+        && let Some(path_part) = rev_colon_path(rev)
+        && !path_part.is_empty()
+    {
+        let root_relative = repo_root.join(path_part.trim_start_matches('/'));
+        let cwd_relative = working_dir.join(path_part);
+        if transcripts.protects(&root_relative) || transcripts.protects(&cwd_relative) {
+            return Err(transcript_permission_error());
+        }
+    }
+    let prefixes = transcripts.archive_prefixes_relative_to(&repo_root);
+    if prefixes.is_empty() && !transcripts.archive_is_outside_repo(&repo_root) {
+        return Err(ToolError::execution_failed(
+            "git diff/show could not be filtered: protected path mapping failed",
+        ));
+    }
+    Ok(prefixes
+        .into_iter()
+        .map(|prefix| format!(":(top,exclude,literal){prefix}"))
+        .collect())
+}
+
+/// Extract the path side of `<rev>:<path>` / `:<path>` / `:<stage>:<path>`.
+/// `:/regex` searches commit messages rather than naming a tree path.
+fn rev_colon_path(rev: &str) -> Option<&str> {
+    if let Some(rest) = rev.strip_prefix(':') {
+        if rest.starts_with('/') {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && matches!(bytes[0], b'0'..=b'3') && bytes[1] == b':' {
+            return Some(&rest[2..]);
+        }
+        return Some(rest);
+    }
+    rev.split_once(':').map(|(_, path)| path)
+}
+
+fn transcript_permission_error() -> ToolError {
+    ToolError::permission_denied("The raw sub-agent transcript is reserved for the host.")
+}
+
+pub(super) async fn repo_toplevel(working_dir: &Path) -> Option<PathBuf> {
     let out = run_git_command(
         working_dir,
         &["rev-parse".to_string(), "--show-toplevel".to_string()],
@@ -355,9 +430,24 @@ async fn repo_toplevel(working_dir: &Path) -> Option<PathBuf> {
     if !out.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let path = stdout.lines().next()?.trim();
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    // `git rev-parse --show-toplevel` appends one '\n' to the raw path. Paths
+    // may legally end in spaces/tabs or contain '\n'; trimming or splitting
+    // lines corrupts repo_root and breaks archive prefix alignment.
+    let bytes = out.stdout.strip_suffix(b"\n")?;
+    #[cfg(windows)]
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(std::str::from_utf8(bytes).ok()?))
+    }
 }
 
 /// Run one read-only git subprocess under a wall-clock budget.
@@ -644,6 +734,17 @@ mod tests {
             "ordinary state siblings stay visible: {}",
             result.content
         );
+    }
+
+    #[test]
+    fn rev_colon_path_extracts_blob_and_stage_paths_and_skips_message_search() {
+        assert_eq!(rev_colon_path("HEAD:foo/bar"), Some("foo/bar"));
+        assert_eq!(rev_colon_path("HEAD:./foo"), Some("./foo"));
+        assert_eq!(rev_colon_path(":foo/bar"), Some("foo/bar"));
+        assert_eq!(rev_colon_path(":0:foo/bar"), Some("foo/bar"));
+        assert_eq!(rev_colon_path(":2:.codewhale/x"), Some(".codewhale/x"));
+        assert_eq!(rev_colon_path(":/search msg"), None);
+        assert_eq!(rev_colon_path("HEAD~1"), None);
     }
 
     #[test]
