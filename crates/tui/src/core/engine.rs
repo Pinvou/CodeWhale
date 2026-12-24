@@ -2294,7 +2294,37 @@ impl Engine {
             .await;
     }
 
-    /// Create a new engine with the given configuration
+    /// Install the working-set discovery boundary from the host transcript
+    /// projection. The always-on system-prompt pipeline (working-set path
+    /// list and cache-maximal resident contents) reads the same workspace
+    /// files the tool walks do; without this boundary a protected transcript
+    /// path seeded by a by-design receipt would be re-injected into the
+    /// prompt (and, in cache-maximal mode, have its raw bytes materialized)
+    /// even though every tool walk and direct read refuses it.
+    ///
+    /// The boundary is frozen at construction and deliberately survives
+    /// session switches: no `Op` mutates the host projection today, so a
+    /// re-install at sync time would be a no-op. A future per-session
+    /// projection would need to re-run this install on sync.
+    fn install_working_set_discovery_boundary(
+        session: &mut crate::core::session::Session,
+        config: &EngineConfig,
+    ) {
+        let Some(transcripts) = config
+            .host
+            .model_history_projection
+            .as_ref()
+            .and_then(|projection| projection.subagent_transcripts.clone())
+        else {
+            return;
+        };
+        session.working_set.discovery_filter =
+            Some(crate::working_set::WorkingSetDiscoveryBoundary::new(
+                move |path: &std::path::Path| !transcripts.protects(path),
+            ));
+    }
+
+    /// Create a new engine with the given configuration.
     pub fn new(mut config: EngineConfig, api_config: &Config) -> (Self, EngineHandle) {
         crate::tls::ensure_rustls_crypto_provider();
 
@@ -2406,6 +2436,7 @@ impl Engine {
         config.workspace_roots =
             codewhale_core::normalize_workspace_roots(&config.workspace, &config.workspace_roots);
         session.workspace_roots = config.workspace_roots.clone();
+        Self::install_working_set_discovery_boundary(&mut session, &config);
         // Set up stable system prompt with project context (default to agent mode).
         // Per-turn working-set metadata is injected into the latest user
         // message at request time so file churn does not rewrite this prefix.
@@ -10133,3 +10164,74 @@ use crate::tools::js_execution::execute_js_execution_tool;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod working_set_boundary_install_tests {
+    use super::*;
+
+    #[test]
+    fn install_wires_the_host_projection_boundary_into_the_working_set() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_root = tmp.path().to_path_buf();
+        let archive = state_root
+            .join(".codewhale/state/subagent-transcripts")
+            .join("abc123.jsonl");
+        std::fs::create_dir_all(archive.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&archive, "secret marker").expect("write");
+
+        let mut config = EngineConfig::default();
+        config.host.model_history_projection = Some(
+            crate::compaction::ModelHistoryProjection::new(|_| {})
+                .with_protected_subagent_transcripts(
+                    state_root.clone(),
+                    "host-session".to_string(),
+                ),
+        );
+
+        let mut session = Session::new(
+            config.model.clone(),
+            config.workspace.clone(),
+            config.allow_shell,
+            config.trust_mode,
+            config.notes_path.clone(),
+            config.mcp_config_path.clone(),
+        );
+        assert!(
+            session.working_set.discovery_filter.is_none(),
+            "Session::new must not pre-install a boundary"
+        );
+        Engine::install_working_set_discovery_boundary(&mut session, &config);
+        let boundary = session
+            .working_set
+            .discovery_filter
+            .as_ref()
+            .expect("the host projection boundary must be installed");
+        assert!(
+            boundary.hides(&archive),
+            "the installed boundary must hide the transcript archive"
+        );
+        let ordinary = tmp.path().join("Cargo.toml");
+        std::fs::write(&ordinary, "[package]").expect("write");
+        assert!(
+            !boundary.hides(&ordinary),
+            "the installed boundary must admit ordinary workspace files"
+        );
+
+        // Without a projection the boundary stays absent (historical
+        // behavior for projection-less hosts).
+        let bare = EngineConfig::default();
+        let mut session = Session::new(
+            bare.model.clone(),
+            bare.workspace.clone(),
+            bare.allow_shell,
+            bare.trust_mode,
+            bare.notes_path.clone(),
+            bare.mcp_config_path.clone(),
+        );
+        Engine::install_working_set_discovery_boundary(&mut session, &bare);
+        assert!(
+            session.working_set.discovery_filter.is_none(),
+            "a projection-less host installs no boundary"
+        );
+    }
+}

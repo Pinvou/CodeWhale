@@ -87,6 +87,12 @@ impl ToolSpec for GitStatusTool {
         let mut args = vec![
             "-c".to_string(),
             "core.quotepath=false".to_string(),
+            // Pin the collapsed untracked-directory semantics: a repo config
+            // `status.showUntrackedFiles=all` would otherwise escalate the
+            // admitted root status to listing every untracked file name,
+            // including transcript filenames inside the protected archive.
+            "-c".to_string(),
+            "status.showUntrackedFiles=normal".to_string(),
             "status".to_string(),
             "--porcelain=v1".to_string(),
             "-b".to_string(),
@@ -109,8 +115,11 @@ impl ToolSpec for GitStatusTool {
             })));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let (content, truncated, omitted_chars) = truncate_with_note(&stdout, MAX_OUTPUT_CHARS);
+        let raw_stdout = String::from_utf8_lossy(&output.stdout);
+        let filtered_stdout =
+            filter_protected_status_output(context, &git_ctx.working_dir, &raw_stdout).await?;
+        let stdout = filtered_stdout.as_deref().unwrap_or(raw_stdout.as_ref());
+        let (content, truncated, omitted_chars) = truncate_with_note(stdout, MAX_OUTPUT_CHARS);
         // A drain grace that gave up on a pipe still holding output means the
         // stdout above is partial; surface that like any other truncation.
         let truncated = truncated || drain_truncated(&output);
@@ -196,9 +205,13 @@ impl ToolSpec for GitDiffTool {
         if cached {
             args.push("--cached".to_string());
         }
-        if let Some(pathspec) = &git_ctx.pathspec {
+        let exclusions = guard_git_output_paths(context, &git_ctx.working_dir, None).await?;
+        if git_ctx.pathspec.is_some() || !exclusions.is_empty() {
             args.push("--".to_string());
-            args.push(pathspec.display().to_string());
+            if let Some(pathspec) = &git_ctx.pathspec {
+                args.push(pathspec.display().to_string());
+            }
+            args.extend(exclusions);
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
@@ -263,6 +276,26 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
         }
     }
 
+    // A scoped `git status` at or below the state directory - including the
+    // protected transcript archive itself - would surface the protected
+    // subtree by name through the collapsed untracked entry (`??
+    // subagent-transcripts/`) or list entries inside the archive: the same
+    // discovery class the walks hide. Scoped walks above that level (workspace
+    // root, `.codewhale`) stay admitted; their status output is filtered to
+    // drop entries at or within the archive subtree (a tracked sibling under
+    // `.codewhale/state/` can make a root-scoped status print the archive
+    // directory name even though gitignore cannot hide tracked files). Note
+    // the predicate is a REACH check, not `protects(working_dir)`: every input
+    // inside the archive is already refused by `resolve_candidate_path`
+    // before this line, so an inside-only check could never fire.
+    if let Some(transcripts) = context.protected_subagent_transcripts()
+        && transcripts.scoped_status_reveals_transcripts(&working_dir)
+    {
+        return Err(ToolError::permission_denied(
+            "The raw sub-agent transcript is reserved for the host.",
+        ));
+    }
+
     if !working_dir.exists() {
         return Err(ToolError::invalid_input(format!(
             "Working directory does not exist: {}",
@@ -287,6 +320,133 @@ fn pathspec_from(working_dir: &Path, resolved: &Path) -> PathBuf {
         Ok(rel) if rel.as_os_str().is_empty() => PathBuf::from("."),
         Ok(rel) => rel.to_path_buf(),
         Err(_) => PathBuf::from("."),
+    }
+}
+
+/// Filter protected transcript archive paths out of `git status --porcelain`
+/// output when the host projection is attached. Porcelain paths are relative
+/// to the repository top level, so resolve that root (under the same bounded
+/// runner) to compute the archive's relative spelling. Returns `None` when no
+/// projection is attached so callers keep the historical unfiltered behavior.
+pub(super) async fn filter_protected_status_output(
+    context: &ToolContext,
+    working_dir: &Path,
+    status_output: &str,
+) -> Result<Option<String>, ToolError> {
+    let Some(transcripts) = context.protected_subagent_transcripts() else {
+        return Ok(None);
+    };
+    if status_output.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let repo_root = repo_toplevel(working_dir).await.ok_or_else(|| {
+        ToolError::execution_failed(
+            "git status output could not be filtered: repository root is unavailable",
+        )
+    })?;
+    let filtered = transcripts
+        .filter_git_status_output(status_output, &repo_root)
+        .ok_or_else(|| {
+            ToolError::execution_failed(
+                "git status output could not be filtered: protected path mapping failed",
+            )
+        })?;
+    Ok(Some(filtered))
+}
+
+/// Guard `git diff` / `git show` path exposure when the host projection is
+/// attached: returns `:(top,exclude,literal)` pathspecs excluding the archive
+/// from the repository diff/commit patch, and refuses `<rev>:<path>` (and
+/// index `:path` / `:<stage>:path`) arguments naming a protected blob/tree.
+/// Returns an empty vec with zero extra subprocesses when no projection is
+/// attached; fails closed when the repository root or prefix mapping cannot
+/// be resolved safely. Exclusion-only pathspecs apply repo-wide without
+/// narrowing `git diff` or `git show` to the current directory.
+pub(super) async fn guard_git_output_paths(
+    context: &ToolContext,
+    working_dir: &Path,
+    rev: Option<&str>,
+) -> Result<Vec<String>, ToolError> {
+    let Some(transcripts) = context.protected_subagent_transcripts() else {
+        return Ok(Vec::new());
+    };
+    let repo_root = repo_toplevel(working_dir).await.ok_or_else(|| {
+        ToolError::execution_failed(
+            "git diff/show could not be filtered: repository root is unavailable",
+        )
+    })?;
+    if transcripts.protects(&repo_root) {
+        return Err(transcript_permission_error());
+    }
+    if let Some(rev) = rev
+        && let Some(path_part) = rev_colon_path(rev)
+        && !path_part.is_empty()
+    {
+        let root_relative = repo_root.join(path_part.trim_start_matches('/'));
+        let cwd_relative = working_dir.join(path_part);
+        if transcripts.protects(&root_relative) || transcripts.protects(&cwd_relative) {
+            return Err(transcript_permission_error());
+        }
+    }
+    let prefixes = transcripts.archive_prefixes_relative_to(&repo_root);
+    if prefixes.is_empty() && !transcripts.archive_is_outside_repo(&repo_root) {
+        return Err(ToolError::execution_failed(
+            "git diff/show could not be filtered: protected path mapping failed",
+        ));
+    }
+    Ok(prefixes
+        .into_iter()
+        .map(|prefix| format!(":(top,exclude,literal){prefix}"))
+        .collect())
+}
+
+/// Extract the path side of `<rev>:<path>` / `:<path>` / `:<stage>:<path>`.
+/// `:/regex` searches commit messages rather than naming a tree path.
+fn rev_colon_path(rev: &str) -> Option<&str> {
+    if let Some(rest) = rev.strip_prefix(':') {
+        if rest.starts_with('/') {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && matches!(bytes[0], b'0'..=b'3') && bytes[1] == b':' {
+            return Some(&rest[2..]);
+        }
+        return Some(rest);
+    }
+    rev.split_once(':').map(|(_, path)| path)
+}
+
+fn transcript_permission_error() -> ToolError {
+    ToolError::permission_denied("The raw sub-agent transcript is reserved for the host.")
+}
+
+pub(super) async fn repo_toplevel(working_dir: &Path) -> Option<PathBuf> {
+    let out = run_git_command(
+        working_dir,
+        &["rev-parse".to_string(), "--show-toplevel".to_string()],
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // `git rev-parse --show-toplevel` appends one '\n' to the raw path. Paths
+    // may legally end in spaces/tabs or contain '\n'; trimming or splitting
+    // lines corrupts repo_root and breaks archive prefix alignment.
+    let bytes = out.stdout.strip_suffix(b"\n")?;
+    #[cfg(windows)]
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(std::str::from_utf8(bytes).ok()?))
     }
 }
 
@@ -367,6 +527,225 @@ mod tests {
     // under newer toolchains); the exact values stay runtime pins.
     const _: () = assert!(GIT_COMMAND_BUDGET.as_secs() <= 120);
     const _: () = assert!(MAX_OUTPUT_CHARS == 100_000);
+
+    #[tokio::test]
+    async fn git_status_scoped_into_the_state_directory_refuses() {
+        use crate::compaction::ModelHistoryProjection;
+
+        let workspace = tempdir().expect("tempdir");
+        let root = workspace.path();
+        let state = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "{}").expect("write");
+        // A repo root, so an admitted scoped status would print the collapsed
+        // untracked entry naming the archive.
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+
+        let state_root = root.to_path_buf();
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                state_root.clone(),
+                context.state_namespace.clone(),
+            ),
+        );
+
+        // At or below the state directory: the scoped walk would print the
+        // archive's name and refuses.
+        let err = resolve_git_context(&context, Some(".codewhale/state"))
+            .err()
+            .expect("scoped status at the state directory must refuse");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "scoped status at the state directory must refuse: {err:?}"
+        );
+        let err = resolve_git_context(
+            &context,
+            Some(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+        )
+        .err()
+        .expect("a file inside the archive must refuse");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "a file inside the archive must refuse: {err:?}"
+        );
+
+        // Above the state directory only the generic runtime directory names
+        // are visible; those scopes stay admitted.
+        resolve_git_context(&context, None).expect("workspace-root status stays admitted");
+        resolve_git_context(&context, Some(".codewhale"))
+            .expect("`.codewhale`-scoped status stays admitted");
+
+        // Without the projection attached the gate is inert (historical
+        // behavior): the same scope resolves.
+        let bare = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        resolve_git_context(&bare, Some(".codewhale/state"))
+            .expect("a projection-less context keeps the historical behavior");
+    }
+
+    #[tokio::test]
+    async fn git_status_filters_protected_transcript_archive_entries() {
+        use crate::compaction::ModelHistoryProjection;
+
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        init_git_repo(root);
+        fs::create_dir_all(root.join(".codewhale/state/subagent-transcripts")).expect("mkdir");
+        fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write");
+        fs::write(root.join("notes.txt"), "one\n").expect("write notes");
+        commit_all(root, "init");
+
+        fs::write(
+            root.join(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+            "{}",
+        )
+        .expect("write transcript");
+        fs::write(root.join("notes.txt"), "one\ntwo\n").expect("modify notes");
+        fs::write(root.join("ordinary.txt"), "new\n").expect("write untracked");
+
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                root.to_path_buf(),
+                context.state_namespace.clone(),
+            ),
+        );
+        let tool = GitStatusTool;
+
+        let root_status = tool.execute(json!({}), &context).await.expect("execute");
+        assert!(root_status.success, "{}", root_status.content);
+        assert!(
+            !root_status.content.contains("subagent-transcripts"),
+            "projection-attached status must filter the archive path: {}",
+            root_status.content
+        );
+        assert!(
+            !root_status.content.contains("abc123"),
+            "projection-attached status must filter archive filenames: {}",
+            root_status.content
+        );
+        assert!(
+            root_status.content.contains("notes.txt"),
+            "ordinary modifications stay visible: {}",
+            root_status.content
+        );
+        assert!(
+            root_status.content.contains("ordinary.txt"),
+            "ordinary untracked entries stay visible: {}",
+            root_status.content
+        );
+
+        let scoped_status = tool
+            .execute(json!({ "path": ".codewhale" }), &context)
+            .await
+            .expect("execute");
+        assert!(scoped_status.success, "{}", scoped_status.content);
+        assert!(
+            !scoped_status.content.contains("subagent-transcripts"),
+            "`.codewhale`-scoped status must filter the archive path: {}",
+            scoped_status.content
+        );
+
+        // Without the projection attached the historical output still names
+        // the archive directory (a tracked sibling under `.codewhale/state/`
+        // prevents git collapsing it away).
+        let bare = ToolContext::new(root.to_path_buf());
+        let bare_status = tool.execute(json!({}), &bare).await.expect("execute");
+        assert!(
+            bare_status.content.contains("subagent-transcripts"),
+            "projection-less status keeps historical behavior: {}",
+            bare_status.content
+        );
+    }
+
+    #[tokio::test]
+    async fn git_status_pins_collapsed_untracked_directory_semantics() {
+        use crate::compaction::ModelHistoryProjection;
+
+        if !git_available() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        init_git_repo(root);
+        crate::dependencies::Git::status(&["config", "status.showUntrackedFiles", "all"], root)
+            .expect("git config");
+        fs::create_dir_all(root.join(".codewhale/state")).expect("mkdir state");
+        fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write");
+        commit_all(root, "init");
+
+        fs::create_dir_all(root.join("untracked/sub")).expect("mkdir untracked");
+        fs::write(root.join("untracked/sub/file.txt"), "x").expect("write");
+        fs::create_dir_all(root.join(".codewhale/state/subagent-transcripts")).expect("mkdir");
+        fs::create_dir_all(root.join(".codewhale/state/other")).expect("mkdir");
+        fs::write(root.join(".codewhale/state/other/ordinary.txt"), "x").expect("write");
+        fs::write(
+            root.join(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+            "{}",
+        )
+        .expect("write transcript");
+
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                root.to_path_buf(),
+                context.state_namespace.clone(),
+            ),
+        );
+        let result = GitStatusTool
+            .execute(json!({}), &context)
+            .await
+            .expect("execute");
+        assert!(result.success, "{}", result.content);
+        assert!(
+            result
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("command"))
+                .and_then(Value::as_str)
+                .is_some_and(|command| command.contains("-c status.showUntrackedFiles=normal")),
+            "status argv must pin collapsed untracked semantics: {:?}",
+            result.metadata
+        );
+        assert!(
+            result.content.contains("?? untracked/"),
+            "untracked directories stay collapsed: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("untracked/sub/file.txt"),
+            "repo config must not escalate to individual filenames: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("subagent-transcripts"),
+            "archive path stays filtered: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("?? .codewhale/state/other/"),
+            "ordinary state siblings stay visible: {}",
+            result.content
+        );
+    }
+
+    #[test]
+    fn rev_colon_path_extracts_blob_and_stage_paths_and_skips_message_search() {
+        assert_eq!(rev_colon_path("HEAD:foo/bar"), Some("foo/bar"));
+        assert_eq!(rev_colon_path("HEAD:./foo"), Some("./foo"));
+        assert_eq!(rev_colon_path(":foo/bar"), Some("foo/bar"));
+        assert_eq!(rev_colon_path(":0:foo/bar"), Some("foo/bar"));
+        assert_eq!(rev_colon_path(":2:.codewhale/x"), Some(".codewhale/x"));
+        assert_eq!(rev_colon_path(":/search msg"), None);
+        assert_eq!(rev_colon_path("HEAD~1"), None);
+    }
 
     #[test]
     fn git_budgets_pin_the_audited_literals() {

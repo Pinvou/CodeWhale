@@ -234,9 +234,14 @@ impl ToolSpec for GitShowTool {
             args.push("--stat".to_string());
         }
         args.push(rev.to_string());
-        if let Some(pathspec) = &git_ctx.pathspec {
+        let exclusions =
+            super::git::guard_git_output_paths(context, &git_ctx.working_dir, Some(rev)).await?;
+        if git_ctx.pathspec.is_some() || !exclusions.is_empty() {
             args.push("--".to_string());
-            args.push(pathspec.display().to_string());
+            if let Some(pathspec) = &git_ctx.pathspec {
+                args.push(pathspec.display().to_string());
+            }
+            args.extend(exclusions);
         }
 
         let command_str = format_command(&git_ctx.working_dir, &args);
@@ -434,6 +439,20 @@ fn resolve_git_context(context: &ToolContext, path: Option<&str>) -> Result<GitC
             working_dir = parent.to_path_buf();
             pathspec = Some(pathspec_from(&working_dir, &resolved));
         }
+    }
+
+    // Scoped `log`/`show`/`blame` runs rooted inside the protected
+    // transcript subtree are refused for parity with the status resolver:
+    // they do not list untracked entries today, but the gating belongs at
+    // the resolver so a future pathspec cannot walk the archive. As with the
+    // status resolver, the reach predicate canonicalizes both sides so a
+    // symlinked/non-normalized state root still fires.
+    if let Some(transcripts) = context.protected_subagent_transcripts()
+        && transcripts.scoped_status_reveals_transcripts(&working_dir)
+    {
+        return Err(ToolError::permission_denied(
+            "The raw sub-agent transcript is reserved for the host.",
+        ));
     }
 
     if !working_dir.exists() {
@@ -695,6 +714,60 @@ mod tests {
             .expect_err("whitespace rev payload should fail before git runs");
         assert!(matches!(err, ToolError::InvalidInput { .. }));
         assert!(err.to_string().contains("must not contain whitespace"));
+    }
+
+    #[tokio::test]
+    async fn git_history_scoped_into_the_state_directory_refuses() {
+        use crate::compaction::ModelHistoryProjection;
+
+        let workspace = tempdir().expect("tempdir");
+        let root = workspace.path();
+        let state = root.join(".codewhale/state/subagent-transcripts");
+        fs::create_dir_all(&state).expect("mkdir");
+        fs::write(state.join("abc123.jsonl"), "{}").expect("write");
+        if git_available() {
+            init_git_repo(root);
+        }
+
+        let state_root = root.to_path_buf();
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                state_root.clone(),
+                context.state_namespace.clone(),
+            ),
+        );
+
+        let err = resolve_git_context(&context, Some(".codewhale/state"))
+            .err()
+            .expect("scoped history at the state directory must refuse");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "expected a permission refusal, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "scoped history at the state directory must refuse: {err:?}"
+        );
+
+        let err = resolve_git_context(
+            &context,
+            Some(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+        )
+        .err()
+        .expect("a file inside the archive must refuse");
+        assert!(
+            err.to_string().contains("reserved for the host"),
+            "a file inside the archive must refuse: {err:?}"
+        );
+
+        resolve_git_context(&context, None).expect("workspace-root history stays admitted");
+        resolve_git_context(&context, Some(".codewhale"))
+            .expect("`.codewhale`-scoped history stays admitted");
+
+        let bare = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        resolve_git_context(&bare, Some(".codewhale/state"))
+            .expect("a projection-less context keeps the historical behavior");
     }
 
     #[tokio::test]

@@ -571,4 +571,68 @@ mod tests {
             "dry run must not invoke gh"
         );
     }
+
+    #[tokio::test]
+    async fn dirty_status_hides_protected_transcript_archive_paths() {
+        use crate::compaction::ModelHistoryProjection;
+        use crate::dependencies::ExternalTool as _;
+
+        if !crate::dependencies::Git::available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run = |args: &[&str]| {
+            let status = crate::dependencies::Git::status(args, root).expect("git spawn");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+
+        std::fs::create_dir_all(root.join(".codewhale/state/subagent-transcripts")).expect("mkdir");
+        std::fs::write(root.join(".codewhale/state/constitution.json"), "{}\n").expect("write");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        std::fs::write(
+            root.join(".codewhale/state/subagent-transcripts/abc123.jsonl"),
+            "{}",
+        )
+        .expect("write transcript");
+        std::fs::write(root.join("notes.txt"), "ordinary\n").expect("write notes");
+
+        let mut context = ToolContext::new(root.to_path_buf()).with_state_namespace("host-session");
+        context.model_history_projection = Some(
+            ModelHistoryProjection::new(|_| {}).with_protected_subagent_transcripts(
+                root.to_path_buf(),
+                context.state_namespace.clone(),
+            ),
+        );
+
+        let status = super::cli::git_status_porcelain(&context)
+            .await
+            .expect("dirty status");
+        assert!(
+            !status.contains("subagent-transcripts"),
+            "dirty status must filter the archive path: {status}"
+        );
+        assert!(
+            !status.contains("abc123"),
+            "dirty status must filter archive filenames: {status}"
+        );
+        assert!(
+            status.contains("notes.txt"),
+            "ordinary untracked entries stay visible: {status}"
+        );
+
+        let bare = ToolContext::new(root.to_path_buf());
+        let status = super::cli::git_status_porcelain(&bare)
+            .await
+            .expect("dirty status");
+        assert!(
+            status.contains("subagent-transcripts"),
+            "projection-less dirty status keeps historical behavior: {status}"
+        );
+    }
 }

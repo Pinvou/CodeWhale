@@ -9318,6 +9318,9 @@ fn subagent_transcript_artifact_relative_path(agent_id: &str) -> PathBuf {
 #[derive(Clone)]
 pub(crate) struct ProtectedTranscripts {
     state_root: PathBuf,
+    /// `<state_root>/.codewhale/state` with symlinks resolved (best effort),
+    /// matching the canonical spelling the git resolvers pass as working dirs.
+    state_directory: PathBuf,
     owner_session_id: String,
     raw_paths: crate::sandbox::read_guard::ReadDenylist,
 }
@@ -9330,6 +9333,9 @@ impl PartialEq for ProtectedTranscripts {
 
 impl ProtectedTranscripts {
     pub(crate) fn new(state_root: PathBuf, owner_session_id: String) -> Self {
+        let state_directory = crate::sandbox::read_guard::canonicalize_for_check(
+            &subagent_state_directory(&state_root),
+        );
         let raw_paths = crate::sandbox::read_guard::ReadDenylist::build(
             false,
             &[subagent_transcript_directory(&state_root)],
@@ -9337,6 +9343,7 @@ impl ProtectedTranscripts {
         );
         Self {
             state_root,
+            state_directory,
             owner_session_id,
             raw_paths,
         }
@@ -9346,6 +9353,89 @@ impl ProtectedTranscripts {
         self.raw_paths.check(path).is_err()
     }
 
+    /// Whether a git-style scoped walk rooted at `dir` would surface the
+    /// protected transcript subtree by name: true when `dir` sits at or below
+    /// the state directory that contains the archive (a collapsed untracked
+    /// entry prints `subagent-transcripts/`, and a scoped status inside the
+    /// archive prints its entries). Scoped walks above that level stay
+    /// admitted; their porcelain output still filters out archive entries
+    /// (`filter_git_status_output`) because a tracked sibling under
+    /// `.codewhale/state/` can make a root-scoped status print the archive
+    /// directory name. Both sides are canonicalized (best effort) so a
+    /// symlinked/non-normalized state root still matches the resolved working
+    /// directory a resolver passes.
+    pub(crate) fn scoped_status_reveals_transcripts(&self, dir: &Path) -> bool {
+        let dir = crate::sandbox::read_guard::canonicalize_for_check(dir);
+        dir.starts_with(&self.state_directory)
+    }
+
+    /// Filter `git status --porcelain` lines whose path field is at or within
+    /// the protected transcript archive. `repo_root` is the repository top
+    /// level that porcelain paths are relative to. Handles the `XY path`
+    /// format (including collapsed untracked directory entries such as
+    /// `?? .codewhale/state/subagent-transcripts/`) and rename/copy lines
+    /// (`R  old -> new`), dropping the line when either side names the
+    /// protected subtree. Quoted paths are decoded before matching.
+    /// Returns `None` (fail closed) when the archive overlaps `repo_root` but
+    /// no repo-relative prefix could be computed; `Some(output)` unchanged is
+    /// only returned when the archive lies entirely outside the repository.
+    pub(crate) fn filter_git_status_output(
+        &self,
+        output: &str,
+        repo_root: &Path,
+    ) -> Option<String> {
+        let prefixes = self.archive_prefixes_relative_to(repo_root);
+        if prefixes.is_empty() {
+            return self
+                .archive_is_outside_repo(repo_root)
+                .then(|| output.to_string());
+        }
+        let mut filtered = String::with_capacity(output.len());
+        for line in output.split_inclusive('\n') {
+            if !status_line_touches_protected_archive(line, &prefixes) {
+                filtered.push_str(line);
+            }
+        }
+        Some(filtered)
+    }
+
+    pub(crate) fn archive_is_outside_repo(&self, repo_root: &Path) -> bool {
+        let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
+        let archive_canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
+        let archive_literal = subagent_transcript_directory(&self.state_root);
+        [archive_canonical.as_path(), archive_literal.as_path()]
+            .into_iter()
+            .all(|archive| !archive.starts_with(repo_root) && !archive.starts_with(&repo_canonical))
+            && !self.protects(repo_root)
+    }
+
+    pub(crate) fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Vec<String> {
+        let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
+        let archive_canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
+        let archive_literal = subagent_transcript_directory(&self.state_root);
+        let mut prefixes = Vec::new();
+        for (archive, repo) in [
+            (archive_canonical.as_path(), repo_canonical.as_path()),
+            (archive_literal.as_path(), repo_root),
+            (archive_canonical.as_path(), repo_root),
+            (archive_literal.as_path(), repo_canonical.as_path()),
+        ] {
+            if let Ok(rel) = archive.strip_prefix(repo) {
+                let rel = slash_separated_relative(rel);
+                if !prefixes.contains(&rel) {
+                    prefixes.push(rel);
+                }
+            }
+        }
+        prefixes
+    }
+
+    /// Protection check using a canonical target already resolved for this
+    /// path, so callers checking several deny-lists resolve it only once.
+    pub(crate) fn protects_with_resolved(&self, path: &Path, resolved: &Path) -> bool {
+        self.raw_paths.check_with_resolved(path, resolved).is_err()
+    }
+
     pub(super) fn belongs_to_session(&self, session_id: &str) -> bool {
         self.owner_session_id == session_id
     }
@@ -9353,6 +9443,163 @@ impl ProtectedTranscripts {
     pub(super) fn read_denylist(&self) -> &crate::sandbox::read_guard::ReadDenylist {
         &self.raw_paths
     }
+}
+
+fn slash_separated_relative(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn status_line_touches_protected_archive(line: &str, prefixes: &[String]) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.starts_with("##") {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || bytes[2] != b' ' {
+        return false;
+    }
+    let Some(field) = line.get(3..) else {
+        return false;
+    };
+    status_field_paths(field)
+        .into_iter()
+        .map(decode_git_status_path)
+        .any(|path| {
+            prefixes
+                .iter()
+                .any(|prefix| status_path_is_protected(&path, prefix))
+        })
+}
+
+/// Split the path field of a porcelain v1 status line into its path(s): one
+/// for ordinary entries, `old` and `new` for rename/copy entries separated by
+/// an unquoted ` -> `.
+fn status_field_paths(field: &str) -> Vec<&str> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in field.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && field[index..].starts_with(" -> ") {
+            return vec![&field[..index], &field[index + 4..]];
+        }
+    }
+    vec![field]
+}
+
+/// Decode the C-style path quoting git applies to paths with special bytes
+/// (contrary to `core.quotepath`, which only controls non-ASCII octets).
+/// Quoting is always applied by git when needed, independent of the repo
+/// config, so a path under the archive can arrive wrapped in quotes and with
+/// octal escapes for later components; the archive prefix itself is ASCII.
+fn decode_git_status_path(raw: &str) -> String {
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return raw.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&escaped) = bytes.get(index) else {
+            decoded.push(b'\\');
+            break;
+        };
+        match escaped {
+            b'\\' => {
+                decoded.push(b'\\');
+                index += 1;
+            }
+            b'"' => {
+                decoded.push(b'"');
+                index += 1;
+            }
+            b'n' => {
+                decoded.push(b'\n');
+                index += 1;
+            }
+            b't' => {
+                decoded.push(b'\t');
+                index += 1;
+            }
+            b'r' => {
+                decoded.push(b'\r');
+                index += 1;
+            }
+            b'b' => {
+                decoded.push(0x08);
+                index += 1;
+            }
+            b'f' => {
+                decoded.push(0x0c);
+                index += 1;
+            }
+            b'v' => {
+                decoded.push(0x0b);
+                index += 1;
+            }
+            b'a' => {
+                decoded.push(0x07);
+                index += 1;
+            }
+            b'0'..=b'7' => {
+                let mut value = 0u8;
+                let mut digits = 0;
+                while digits < 3 {
+                    let Some(&digit @ b'0'..=b'7') = bytes.get(index) else {
+                        break;
+                    };
+                    value = value.wrapping_mul(8).wrapping_add(digit - b'0');
+                    index += 1;
+                    digits += 1;
+                }
+                decoded.push(value);
+            }
+            other => {
+                decoded.push(other);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn status_path_is_protected(path: &str, archive_relative: &str) -> bool {
+    if archive_relative.is_empty() {
+        // The repository root itself sits inside the archive: every path is
+        // within the protected subtree.
+        return true;
+    }
+    let path = path.trim_end_matches('/');
+    path == archive_relative
+        || path
+            .strip_prefix(archive_relative)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts> {
@@ -9365,7 +9612,7 @@ fn owned_transcript_scope(context: &ToolContext) -> Option<&ProtectedTranscripts
         .model_history_projection
         .as_ref()?
         .subagent_transcripts
-        .as_ref()?;
+        .as_deref()?;
     scope
         .belongs_to_session(&context.state_namespace)
         .then_some(scope)
