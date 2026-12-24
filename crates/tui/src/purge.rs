@@ -542,7 +542,12 @@ pub fn build_purge_tool() -> Tool {
         allowed_callers: None,
         defer_loading: None,
         input_examples: None,
-        strict: Some(true),
+        // `run_purge` builds its own `MessageRequest` and never passes through
+        // `active_tools_for_request`/`prepare_tools_for_strict_mode`, so
+        // `strict: true` here would ship optional operation fields unshaped on
+        // DeepSeek strict routes. Source-level `Some(false)` opts out verbatim;
+        // non-Moonshot Chat strips `strict: false` on the wire (normal lane).
+        strict: Some(false),
         cache_control: None,
     }
 }
@@ -883,6 +888,11 @@ mod tests {
     fn build_purge_tool_has_correct_shape() {
         let tool = build_purge_tool();
         assert_eq!(tool.name, "purge_context");
+        assert_eq!(
+            tool.strict,
+            Some(false),
+            "run_purge bypasses strict catalog preparation, so source must opt out"
+        );
         let schema = &tool.input_schema;
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["operations"]["type"] == "array");
@@ -1104,5 +1114,65 @@ mod tests {
             err.len()
         );
         assert!(err.ends_with('…'), "truncation is marked");
+    }
+
+    #[test]
+    fn purge_context_on_canonical_beta_ships_non_strict_to_v1_chat_completions() {
+        let client = crate::client::DeepSeekClient::new(&crate::config::Config {
+            provider: Some("deepseek".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                deepseek: crate::config::ProviderConfig {
+                    api_key: Some("purge-wire-test-key".to_string()),
+                    base_url: Some("https://api.deepseek.com/beta".to_string()),
+                    model: Some("deepseek-v4-pro".to_string()),
+                    ..crate::config::ProviderConfig::default()
+                },
+                ..crate::config::ProvidersConfig::default()
+            }),
+            ..Default::default()
+        })
+        .expect("canonical beta DeepSeek client resolves");
+
+        let request = MessageRequest {
+            model: "deepseek-v4-pro".to_string(),
+            messages: vec![msg_text("user", "purge stale context")],
+            max_tokens: 256,
+            system: None,
+            tools: Some(vec![build_purge_tool()]),
+            tool_choice: None,
+            metadata: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: Some(false),
+            temperature: None,
+            top_p: None,
+        };
+        let prepared = client
+            .prepare_outbound_request(request, false)
+            .expect("purge request prepares on canonical beta");
+
+        assert!(
+            prepared.endpoint.url.ends_with("/v1/chat/completions"),
+            "non-strict purge must use /v1, not /beta strict endpoint: {}",
+            prepared.endpoint.url
+        );
+        assert!(
+            !prepared.endpoint.url.contains("/beta/chat/completions"),
+            "unexpected beta strict endpoint: {}",
+            prepared.endpoint.url
+        );
+        assert!(
+            prepared.body.pointer("/tools/0/function/strict").is_none(),
+            "non-Moonshot Chat must strip wire strict for purge: {}",
+            prepared.body
+        );
+        let item_props = &prepared.body["tools"][0]["function"]["parameters"]["properties"]["operations"]
+            ["items"]["properties"];
+        for field in ["op", "msg", "block", "pattern", "with"] {
+            assert!(
+                item_props[field].is_object(),
+                "missing {field} in wire schema"
+            );
+        }
     }
 }
