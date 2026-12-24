@@ -7246,6 +7246,335 @@ fn readonly_shell_lane_decisions_per_shell_kind() {
         "pwd; wc -c f"
     );
 }
+
+/// PowerShell provider-qualified paths resolve through the provider
+/// namespace rather than the workspace filesystem: `env:PATH` is skipped as
+/// a nonexistent relative operand by the path walker, while PowerShell
+/// expands it (and `ls` → Get-ChildItem prints environment variables). The
+/// provider wall is narrow enough to keep valid colon operands, drive-letter
+/// paths and URL schemes admitted, and refuses Unicode smart-quote spellings
+/// whose tokenization diverges from the gate's tokenizer.
+#[test]
+fn readonly_shell_lane_powershell_provider_paths() {
+    use crate::shell_dispatcher::ShellKind;
+    let powershell_kinds = [ShellKind::Pwsh, ShellKind::WindowsPowerShell];
+    for kind in &powershell_kinds {
+        for command in [
+            "ls env:PATH",
+            "ls env:*",
+            "pwd; ls env:PATH",
+            "cat variable:foo",
+            "cat Function:Get-ChildItem",
+            "cat env:PATH | wc -c",
+            "cat env:",
+            "cat Env:/PATH",
+            "cat Environment:PATH",
+            "cat Alias:ls",
+            "cat HKLM:Software",
+            "cat HKCU:Software",
+            "cat Cert:CurrentUser",
+            "cat Certificate:CurrentUser",
+            "cat WSMan:localhost",
+            "cat Registry::HKEY_LOCAL_MACHINE",
+            // `Temp:` is a default PSDrive (Windows PowerShell 5.1: $env:TEMP,
+            // PowerShell 7: /tmp); it resolves outside the workspace like the
+            // hive drives and must refuse alongside them.
+            "cat Temp:settings.json",
+            "ls Temp:*",
+            "cat env://PATH",
+            "cat env://*",
+            "cat env:///PATH",
+            "cat \"env:PATH\"",
+            "cat 'env:*'",
+            "cat \"env:\"PATH",
+            "cat -Path:env:PATH",
+            "cat -Path:env://PATH",
+            "cat -Path:\"env:PATH\"",
+            "cat -Path:'env:PATH'",
+            "cat -Path:C:",
+            "cat C:",
+            "cat C:foo",
+            // Multi-layer `-parameter:` stripping: the innermost suffix is
+            // judged, so `-a:-b:env:PATH` refuses while a trailing empty
+            // suffix stops the walk and the bare `-a:` shape stays admitted
+            // (the old recursion judged `""` and admitted too).
+            "cat -a:-b:env:PATH",
+            // `# don't` is a PowerShell line comment (its apostrophe is inert
+            // after `#`) and PowerShell binds `-Path` to the quoted value
+            // `env:PATH`; the PowerShell lexer tokenizes it as `-Path:` plus
+            // the unquoted value token `env:PATH`.
+            "cat -Path:'env:PATH' # don't",
+            // Quote-spliced adjacent argument parts (P1): PowerShell ends a
+            // token-start quoted string at its closing quote and starts a new
+            // token at the immediately adjacent character, so `"utf8"env:PATH`
+            // passes `env:PATH` as a separate argument and `"*"` followed by
+            // `-Path:Temp:` passes parameter `-Path` with value `Temp:`.
+            "cat -E \"utf8\"env:PATH; pwd",
+            "cat -E 'utf8'env:PATH; pwd",
+            "cat -E \"utf8\"env:*; pwd",
+            "cat -E 'utf8'env:*; pwd",
+            "pwd; cat -E \"utf8\"env:PATH",
+            "ls \"*\"-Path:Temp:; pwd",
+            "ls '*'-Path:Temp:; pwd",
+            "ls \"*\"-LiteralPath:Temp:; pwd",
+            "ls \"*\"-LiteralPath:env:PATH; pwd",
+            "ls \"*\"-Path:env:*; pwd",
+            "ls \"a\"Alias:ls; pwd",
+            "ls \"a\"HKLM:Software; pwd",
+            // Quote splicing after `-Parameter:`: PowerShell binds `-Path`
+            // to the first quoted value (`utf8`) and receives the trailing
+            // `env:PATH` as a separate argument token rather than glued on.
+            "cat -Path:\"utf8\"env:PATH; pwd",
+            "cat -Path:'utf8'env:PATH; pwd",
+            "cat -Path:Temp:\"x\"; pwd",
+            // Backtick escape of `:` inside or outside quotes produces
+            // `env:PATH` at runtime in PowerShell.
+            "cat \"env`:PATH\" | wc -c",
+            "cat env`:PATH | wc -c",
+            "cat -Path:env`:PATH | wc -c",
+            // Unclosed quote at EOF still passes its inner text as the argument
+            // (`env:PATH` after the opening quote).
+            "cat \"env:PATH | wc -c",
+            "cat TEMP:settings.json",
+            "cat HKCR:Software",
+            "cat HKCC:Software",
+            "cat HKU:Software",
+            "cat FileSystem::C:/ws/ok.txt",
+            // Non-ASCII pre-colon heads fail closed conservatively (provider
+            // and drive names are ASCII). Live pwsh 7.7.1 did not resolve
+            // these case-fold lookalikes; they are pinned here as conservative
+            // fail-closed policy, not as live resolution.
+            "cat File\u{017F}ystem::C:/Windows/win.ini",
+            "cat Env\u{0131}ronment:PATH",
+            "cat alia\u{017F}:ls",
+            "cat hK\u{212A}lm:/Software",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("provider-qualified")),
+                "{kind:?} must refuse provider path {command:?}: {reason:?}"
+            );
+        }
+        for command in [
+            "pwd; ls \u{201C}env:PATH\u{201D}",
+            "pwd; ls \u{2018}env:PATH\u{2019}",
+            "ls \u{201C}env:*\u{201D}",
+            "ls \u{2018}env:*\u{2019}",
+            "ls \u{201C}env:\u{201D}PATH",
+            "ls \u{2018}env:\u{2019}PATH",
+            "ls \u{201D}env:PATH\u{201C}",
+            "ls \u{201A}env:PATH\u{201B}",
+            // U+201E/U+201F are members of PowerShell's quote-delimiter set
+            // the smart-quote wall carries but the earlier rows never named.
+            "ls \u{201E}env:PATH\u{201D}",
+            "ls \u{201F}env:PATH\u{201D}",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("smart quote")),
+                "{kind:?} must refuse smart-quoted path {command:?}: {reason:?}"
+            );
+        }
+        // Backslash-bearing provider heads: on the compound lane the
+        // any-`\` wall refuses first, and the provider predicate must refuse
+        // the raw token on its own so the refusal does not hinge on that
+        // separate wall (module-qualified ids such as
+        // `Microsoft.PowerShell.Core\Registry::HKLM\Software`).
+        for (command, token) in [
+            (
+                "cat Reg\u{0131}stry::HKLM\\Software",
+                "Reg\u{0131}stry::HKLM\\Software",
+            ),
+            (
+                "cat Microsoft.PowerShell.Core\\Registry::HKLM\\Software",
+                "Microsoft.PowerShell.Core\\Registry::HKLM\\Software",
+            ),
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some(),
+                "{kind:?} must refuse backslash provider path {command:?}: {reason:?}"
+            );
+            assert!(
+                readonly_token_is_powershell_provider_path(token),
+                "{kind:?} provider wall must refuse the raw backslash token {token:?} independently of the backslash wall"
+            );
+        }
+        // The forward-slash module spelling is not a valid module qualifier
+        // and stays inert; the backslash module spelling is refused by the
+        // provider predicate itself even without the compound backslash wall.
+        assert!(
+            readonly_token_is_powershell_provider_path(
+                "Microsoft.PowerShell.Core\\Registry::HKLM\\Software"
+            ),
+            "{kind:?} provider wall must refuse a module-qualified backslash head"
+        );
+        assert!(
+            !readonly_token_is_powershell_provider_path(
+                "Microsoft.PowerShell.Core/Registry::HKLM/Software"
+            ),
+            "{kind:?} provider wall must keep the forward-slash module form inert"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(
+                kind,
+                "cat Microsoft.PowerShell.Core/Registry::HKLM/Software"
+            )
+            .is_none(),
+            "{kind:?} must keep the forward-slash module form inert"
+        );
+        // PowerShell tokenizes arguments on the full Unicode separator set
+        // while the upstream POSIX segment tokenizer glues such a character
+        // into one word: `cat a\u{00A0}env:PATH` is one judged `shlex` word
+        // but parses as `a` and `env:PATH` under pwsh. Any occurrence
+        // refuses, fail-closed. Every code point the wall function names is
+        // pinned here, so dropping one from the wall fails this test.
+        let unicode_separators = [
+            '\u{000B}', '\u{000C}', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}',
+            '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}',
+            '\u{2009}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+        ];
+        for separator in unicode_separators {
+            let command = format!("cat a{separator}env:PATH | wc -c");
+            assert!(
+                contains_powershell_unicode_separator(&command),
+                "{kind:?} separator wall must cover U+{:04X}",
+                separator as u32
+            );
+            let reason = readonly_compound_refused_by_shell_kind(kind, &command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("Unicode space separators")),
+                "{kind:?} must refuse Unicode-separator command {command:?} (U+{:04X}): {reason:?}",
+                separator as u32
+            );
+        }
+        // Depth safety of the iterated `-parameter:` walk: a bounded hostile
+        // chain must complete (no recursion) and still refuse via its
+        // innermost suffix.
+        let deep = format!("cat {}env:PATH | wc -c", "-a:".repeat(8_000));
+        let reason = readonly_compound_refused_by_shell_kind(kind, &deep);
+        assert!(
+            reason.is_some_and(|reason| reason.contains("provider-qualified")),
+            "{kind:?} must refuse a deep -parameter: chain without recursing: {reason:?}"
+        );
+        for command in [
+            // P2: quoted strings containing provider-looking substrings and
+            // `#` line comments are not provider-path operands to PowerShell;
+            // token-aware analysis (with PowerShell comment/quote rules)
+            // admits them instead of splitting raw whitespace words.
+            "git log --grep \"see env:PATH\" | head",
+            "gh pr list --search \"is:open env:PATH\" | head",
+            "cat README.md | head # env:PATH",
+            "pwd; ls README.md # note env:PATH",
+            "cat \"a\"#env:PATH | head",
+            "cat foo#env:PATH | head",
+            // Genuinely reachable compound admissions for ordinary colons.
+            "cut -d: -f1 foo.txt | head",
+            "gh pr list --search repo:owner/name | head",
+            "cat C:/ws/ok.txt",
+            "pwd; cat C:/ws/ok.txt | wc -c",
+            "git show HEAD:README.md",
+            "git show HEAD:README.md | head",
+            "gh pr list --search is:open | head",
+            "cat -Encoding:utf8 f.txt | wc -c",
+            "cat -Path:C:/ws/ok.txt",
+            "cat --foo:bar",
+            "cat http:foo",
+            "cat urn:isbn",
+            "cat http://example.com/x",
+            "cat https://example.com/x | head",
+            "cat ssh://example.com/x",
+            "cat file:///C:/ws/ok.txt",
+            // Accented Latin-1 letters are not separator code points; the
+            // Unicode-separator wall must not refuse ordinary non-ASCII
+            // filenames.
+            "cat café.txt | wc -c",
+        ] {
+            assert!(
+                readonly_compound_refused_by_shell_kind(kind, command).is_none(),
+                "{kind:?} must keep ordinary colon operand {command:?} admitted"
+            );
+        }
+        assert!(
+            !readonly_token_is_powershell_provider_path("C:/ws/ok.txt"),
+            "{kind:?} provider wall must admit an ordinary forward-slash drive path"
+        );
+        assert!(
+            !readonly_token_is_powershell_provider_path("C:\\ws\\ok.txt"),
+            "{kind:?} provider wall must admit a backslash drive path (the backslash wall handles it)"
+        );
+        // Direct-token pins for the admitted shapes the ASCII/backslash walls
+        // must not over-refuse: drive paths, real URL schemes, and ordinary
+        // colon operands/parameters.
+        for token in [
+            "C:/ws/ok.txt",
+            "http://example.com/x",
+            "https://example.com/x",
+            "HEAD:README.md",
+            "is:open",
+            "--foo:bar",
+            "-Encoding:utf8",
+            "Microsoft.PowerShell.Core/Registry::HKLM/Software",
+        ] {
+            assert!(
+                !readonly_token_is_powershell_provider_path(token),
+                "{kind:?} provider wall must keep ordinary token {token:?} admitted"
+            );
+        }
+    }
+    // Direct predicate pin for per-layer quote re-trim (round-2): a quoted
+    // suffix survives entry-only trim (`-Path:'env:PATH'` -> candidate
+    // `'env:PATH'`, whose leading quote hides provider `env`), so removing
+    // per-layer `trim_start_matches` flips this assertion to false.
+    assert!(
+        readonly_token_is_powershell_provider_path("-Path:'env:PATH'"),
+        "parameter loop must re-trim quoted suffix on every layer"
+    );
+    assert!(
+        readonly_token_is_powershell_provider_path("-Path:\"'env:PATH'\""),
+        "parameter loop must re-trim nested double and single quotes"
+    );
+
+    // `Custom` `$SHELL` resolving to a pwsh binary also resolves PowerShell
+    // providers: both refusal and false-positive admission apply there.
+    let custom_pwsh = ShellKind::Custom {
+        binary: "/usr/local/bin/pwsh".to_string(),
+        flag: "-Command".to_string(),
+    };
+    assert!(custom_pwsh.is_powershell());
+    for command in [
+        "ls env:PATH",
+        "cat -E \"utf8\"env:PATH; pwd",
+        "ls \"*\"-Path:Temp:; pwd",
+    ] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(&custom_pwsh, command)
+                .is_some_and(|reason| reason.contains("provider-qualified")),
+            "Custom pwsh must refuse provider path {command:?}"
+        );
+    }
+    for command in [
+        "git log --grep \"see env:PATH\" | head",
+        "cat README.md | head # env:PATH",
+    ] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(&custom_pwsh, command).is_none(),
+            "Custom pwsh must keep {command:?} admitted"
+        );
+    }
+
+    for kind in [ShellKind::Sh, ShellKind::Bash, ShellKind::Cmd] {
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, "cat env:PATH").is_none(),
+            "{kind:?} does not resolve PowerShell providers"
+        );
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, "ls \u{201C}env:PATH\u{201D}").is_none(),
+            "{kind:?} reads smart quotes literally rather than as PowerShell delimiters"
+        );
+    }
+}
+
 /// The compound lane executes the `$SHELL` binary itself, and the lane's
 /// own program rules distrust workspace binaries — the direct lane
 /// resolves programs through the sanitized PATH, while `$SHELL` is taken
