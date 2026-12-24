@@ -252,6 +252,13 @@ impl TodoWriteTool {
 
 #[async_trait]
 impl ToolSpec for TodoWriteTool {
+    fn plan_mode_catalog_visible(&self) -> bool {
+        // Mutates only the caller-owned progress list (`is_read_only_for` is
+        // always true, so dispatch admission already passes on read_only);
+        // keep it visible in the Plan catalog without a non-read-only opt-in.
+        true
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }

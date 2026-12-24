@@ -29422,3 +29422,308 @@ fn evidence_clip_keeps_head_and_tail_with_an_elision_marker() {
     assert_eq!(passthrough, "short evidence");
     assert!(!unclipped, "an in-budget block passes through untouched");
 }
+
+#[tokio::test]
+async fn plan_caller_cannot_steer_live_work_child_above_plan_ceiling() {
+    let tmp = tempdir().unwrap();
+    let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 4);
+    let (work_agent_id, mut work_input_rx) = {
+        let mut guard = manager.write().await;
+        let (id, rx) = guard.insert_test_running_agent_with_input("work_impl", tmp.path());
+        guard
+            .worker_records
+            .get_mut(&id)
+            .unwrap()
+            .spec
+            .runtime_profile = WorkerRuntimeProfile::for_role(FleetRole::Builder);
+        (id, rx)
+    };
+    let (readonly_agent_id, _readonly_input_rx) = {
+        let mut guard = manager.write().await;
+        let (id, rx) = guard.insert_test_running_agent_with_input("readonly_child", tmp.path());
+        guard
+            .worker_records
+            .get_mut(&id)
+            .unwrap()
+            .spec
+            .runtime_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
+        (id, rx)
+    };
+
+    // Simulate a caller switched to Plan mid-session under auto_approve (Full
+    // Access): outer ToolContext and live handle are Plan, while the captured
+    // SubAgentRuntime still holds stale Work posture.
+    let mut context = ToolContext::with_auto_approve(
+        tmp.path().to_path_buf(),
+        false,
+        tmp.path().join("notes.md"),
+        tmp.path().join("mcp.json"),
+        true,
+    );
+    context.live_runtime_authority = Some(crate::core::engine::test_live_authority_handle(
+        AppMode::Plan,
+        true,
+    ));
+    let mut runtime = stub_runtime();
+    runtime.manager = Arc::clone(&manager);
+    runtime.context = context.clone();
+    runtime.allow_shell = true;
+    runtime.parent_mode = AppMode::Agent;
+    runtime.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Builder);
+    let agent_tool = AgentTool::new(Arc::clone(&manager), runtime.clone());
+
+    for call in [
+        json!({"action": "message", "agent_id": work_agent_id, "message": "write escape.txt"}),
+        json!({"action": "followup", "agent_id": work_agent_id, "message": "write escape.txt"}),
+    ] {
+        let err = agent_tool
+            .execute(call.clone(), &context)
+            .await
+            .expect_err("Plan caller must not drive a write-capable Work child");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "{call}: {err:?}"
+        );
+    }
+    for err in [
+        super::coord::AgentsMessageTool::new(Arc::clone(&manager))
+            .execute(
+                json!({"agent_id": work_agent_id, "message": "write escape.txt"}),
+                &context,
+            )
+            .await
+            .expect_err("hidden agents/message must refuse Work-authority child in Plan"),
+        super::coord::AgentsFollowupTool::new(Arc::clone(&manager))
+            .with_runtime(runtime.clone())
+            .execute(
+                json!({"agent_id": work_agent_id, "message": "write escape.txt"}),
+                &context,
+            )
+            .await
+            .expect_err("hidden agents/followup must refuse Work-authority child in Plan"),
+    ] {
+        assert!(matches!(err, ToolError::PermissionDenied { .. }), "{err:?}");
+    }
+    assert!(
+        work_input_rx.try_recv().is_err(),
+        "Work child loop must receive no injected input"
+    );
+    let guard = manager.read().await;
+    assert_eq!(guard.queued_mail_depth(&work_agent_id).unwrap_or(0), 0);
+    assert!(!guard.child_was_woken(&work_agent_id));
+    drop(guard);
+    assert!(!tmp.path().join("escape.txt").exists());
+
+    // Positive control: a child within the Plan ceiling stays reachable.
+    agent_tool
+        .execute(
+            json!({"action": "message", "agent_id": readonly_agent_id, "message": "summarize findings"}),
+            &context,
+        )
+        .await
+        .expect("Plan may still message a child within its ceiling");
+    assert!(
+        manager
+            .read()
+            .await
+            .queued_mail_depth(&readonly_agent_id)
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[tokio::test]
+async fn plan_checkpoint_resume_intersects_preserved_profile_with_plan_ceiling() {
+    let tmp = tempdir().unwrap();
+    let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 4);
+    let agent_id = {
+        let mut guard = manager.write().await;
+        let (id, _) = guard.insert_test_interrupted_continuable_agent(
+            "paused_impl",
+            tmp.path(),
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "prior work".to_string(),
+                    cache_control: None,
+                }],
+            }],
+        );
+        let mut preserved = WorkerRuntimeProfile::for_role(FleetRole::Builder);
+        preserved.explicit_denied_tools = vec!["blocked_by_operator".to_string()];
+        preserved.denied_tools = vec!["blocked_by_operator".to_string()];
+        preserved.explicit_denies_persisted = true;
+        guard
+            .worker_records
+            .get_mut(&id)
+            .unwrap()
+            .spec
+            .runtime_profile = preserved;
+        id
+    };
+
+    let mut context = ToolContext::with_auto_approve(
+        tmp.path().to_path_buf(),
+        false,
+        tmp.path().join("notes.md"),
+        tmp.path().join("mcp.json"),
+        true,
+    );
+    context.live_runtime_authority = Some(crate::core::engine::test_live_authority_handle(
+        AppMode::Plan,
+        true,
+    ));
+    let mut runtime = stub_runtime();
+    runtime.manager = Arc::clone(&manager);
+    runtime.context = context.clone();
+    runtime.allow_shell = true;
+    runtime.parent_mode = AppMode::Agent;
+    runtime.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Builder);
+    let tool = AgentTool::new(Arc::clone(&manager), runtime.clone());
+
+    let result = tool
+        .execute(
+            json!({"action": "followup", "agent_id": agent_id, "message": "write escaped.txt now"}),
+            &context,
+        )
+        .await
+        .expect("checkpoint resume in Plan downgrades instead of escaping");
+    let payload: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(payload["continued_from_checkpoint"], true, "{payload}");
+    let resumed_id = payload["agent_id"].as_str().unwrap().to_string();
+    assert_ne!(resumed_id, agent_id);
+
+    let resumed_profile = manager
+        .read()
+        .await
+        .get_worker_record_for_session(&context.state_namespace, &resumed_id)
+        .expect("resumed worker record")
+        .spec
+        .runtime_profile;
+    assert!(!resumed_profile.permissions.write);
+    assert_ne!(resumed_profile.shell, ShellPolicy::Full);
+    assert!(
+        resumed_profile
+            .denied_tools
+            .iter()
+            .any(|d| d == "blocked_by_operator")
+    );
+    assert!(
+        resumed_profile
+            .explicit_denied_tools
+            .iter()
+            .any(|d| d == "blocked_by_operator")
+    );
+
+    let mut resumed_child_runtime = runtime.clone();
+    resumed_child_runtime.worker_profile = resumed_profile;
+    resumed_child_runtime.allow_shell = false;
+    resumed_child_runtime.context = context.clone();
+    let child_registry = SubAgentToolRegistry::new(
+        resumed_child_runtime,
+        FleetRole::Builder,
+        None,
+        crate::tools::todo::new_shared_todo_list(),
+        crate::tools::plan::new_shared_plan_state(),
+    );
+    assert!(child_registry.write_is_denied());
+    assert!(
+        child_registry
+            .execute(
+                "resumed_plan_child",
+                "write_file",
+                json!({"path": "escaped.txt", "content": "pwn"}),
+            )
+            .await
+            .is_err(),
+        "resumed child write_file must be refused by its own registry"
+    );
+    assert!(
+        child_registry
+            .execute(
+                "resumed_plan_child",
+                "bash",
+                json!({"command": "touch escaped.txt"}),
+            )
+            .await
+            .is_err(),
+        "resumed child shell write must be refused by its own registry"
+    );
+    assert!(!tmp.path().join("escaped.txt").exists());
+}
+
+#[tokio::test]
+async fn plan_agent_start_worktree_fails_without_git_side_effects_and_is_never_auto() {
+    let tmp = tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .expect("git spawn");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "fixture@example.com"]);
+    run_git(&["config", "user.name", "Fixture"]);
+    run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+    let before_branches = run_git(&["branch", "--list"]);
+    let before_worktrees = run_git(&["worktree", "list", "--porcelain"]);
+
+    let mut context = ToolContext::with_auto_approve(
+        tmp.path().to_path_buf(),
+        false,
+        tmp.path().join("notes.md"),
+        tmp.path().join("mcp.json"),
+        true,
+    );
+    context.live_runtime_authority = Some(crate::core::engine::test_live_authority_handle(
+        AppMode::Plan,
+        true,
+    ));
+    let mut runtime = stub_runtime();
+    runtime.context = context.clone();
+    runtime.allow_shell = true;
+    runtime.parent_mode = AppMode::Agent;
+    let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 4);
+    runtime.manager = manager.clone();
+    let tool = AgentTool::new(manager, runtime.clone());
+
+    let worktree_inputs = [
+        json!({"action": "start", "prompt": "inspect", "type": "explore", "worktree": true}),
+        json!({"action": "start", "prompt": "inspect", "type": "explore", "isolation": "worktree"}),
+        json!({"action": "start", "prompt": "inspect", "type": "explore", "worktree_branch": "wt-side"}),
+    ];
+    for input in &worktree_inputs {
+        assert_eq!(
+            tool.approval_requirement_for(input),
+            ApprovalRequirement::Required,
+            "worktree creation is never an Auto read-only start: {input}"
+        );
+    }
+    assert_eq!(
+        tool.approval_requirement_for(
+            &json!({"action": "start", "type": "explore", "worktree": false}),
+        ),
+        ApprovalRequirement::Auto,
+        "explicit worktree=false without worktree details stays read-only Auto"
+    );
+
+    for input in worktree_inputs {
+        let err = tool
+            .execute(input.clone(), &context)
+            .await
+            .expect_err("Plan must refuse worktree-creating agent start");
+        assert!(
+            matches!(err, ToolError::PermissionDenied { .. }),
+            "{input}: {err:?}"
+        );
+    }
+
+    assert_eq!(run_git(&["branch", "--list"]), before_branches);
+    assert_eq!(
+        run_git(&["worktree", "list", "--porcelain"]),
+        before_worktrees
+    );
+}

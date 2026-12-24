@@ -1182,7 +1182,12 @@ fn incomplete_tool_result(reason: &str) -> ToolResult {
 fn registered_tool_requires_non_bypassable_approval(tool_name: &str) -> bool {
     // `rlm_eval` (and the unified `rlm` tool whose eval action inherits the
     // same Required approval) must never bypass explicit approval (#3866).
-    matches!(tool_name, "rlm_eval" | "rlm" | "start_mcp_server")
+    // MCP stdio server launches spawn unsandboxed local processes (npx/uvx),
+    // so both start surfaces share the non-bypassable hold.
+    matches!(
+        tool_name,
+        "rlm_eval" | "rlm" | "start_mcp_server" | "start_registry_mcp_server"
+    )
 }
 
 /// Replace the runtime-MCP slice of the tool catalog wholesale. An additive
@@ -2246,7 +2251,11 @@ impl Engine {
                 );
             }
             let active_tools = active_tools_for_request(
-                &super::tool_catalog::mode_visible_catalog(&tool_catalog, mode),
+                &super::tool_catalog::mode_visible_catalog(
+                    &tool_catalog,
+                    mode,
+                    &tool_policy.registry,
+                ),
                 &active_tool_names,
                 strict_tool_mode,
                 tool_schema_policy,
@@ -4520,7 +4529,18 @@ impl Engine {
                 && mode_blocks_write_capable_tool(mode, &tool_name, &tool_input, read_only)
             {
                 blocked_error = Some(ToolError::permission_denied(format!(
-                    "'{tool_name}' is not available in Plan mode - switch to Work mode (`/mode work`) to modify files or run write-capable tools."
+                    "'{tool_name}' is not available in Plan mode — switch to Work mode (`/mode work`) to modify files or run write-capable tools."
+                )));
+            }
+
+            let plan_mode_admitted = tool_registry
+                .and_then(|registry| registry.get(&tool_name))
+                .is_some_and(|spec| spec.plan_mode_admits_non_read_only());
+            if blocked_error.is_none()
+                && mode_blocks_unclassified_non_read_only_tool(mode, read_only, plan_mode_admitted)
+            {
+                blocked_error = Some(ToolError::permission_denied(format!(
+                    "'{tool_name}' is not available in Plan mode — switch to Work mode (`/mode work`) to run mutating or executable tools."
                 )));
             }
 
@@ -5460,6 +5480,7 @@ impl Engine {
                             &tool_input,
                             tool_catalog,
                             *mode,
+                            &tool_policy.registry,
                             active_tool_names,
                             &mut self.session.tool_activation_cache,
                             connecting_mcp_servers.as_deref(),
@@ -7417,7 +7438,13 @@ pub(super) fn mode_blocks_command_execution(mode: AppMode, tool_name: &str) -> b
         )
 }
 
-fn mode_blocks_write_capable_tool(
+/// Pinvou fork: legacy Plan write gate for the file-write family (including
+/// hidden replay spellings `write_file`, `edit_file`, and `apply_patch`) and
+/// mutating MCP tools. Reviewed built-ins that opt into Plan visibility keep
+/// catalog visibility through `plan_mode_catalog_visible` and are denied here
+/// or by the fail-closed admission gate below rather than by opting into
+/// non-read-only admission.
+pub(super) fn mode_blocks_write_capable_tool(
     mode: AppMode,
     tool_name: &str,
     input: &Value,
@@ -7428,6 +7455,19 @@ fn mode_blocks_write_capable_tool(
             canonical_action_alias(tool_name, input),
             "write_file" | "edit_file" | "apply_patch"
         ) || (McpPool::is_mcp_tool(tool_name) && !read_only))
+}
+
+/// Pinvou fork: Plan fails closed for every concrete call that is not
+/// read-only unless the registered built-in explicitly opted into non-read-only
+/// admission. This closes arbitrary-name plugins, host extra tools, and
+/// runtime dynamic tools that the historical name/alias gate never saw and is
+/// defense in depth for file-write aliases whose registry spec did not opt in.
+pub(super) fn mode_blocks_unclassified_non_read_only_tool(
+    mode: AppMode,
+    read_only: bool,
+    plan_mode_admitted: bool,
+) -> bool {
+    mode == AppMode::Plan && !read_only && !plan_mode_admitted
 }
 
 /// Synthesize the tool result recorded for a tool call that never executed
@@ -7650,6 +7690,30 @@ mod pre_tool_snapshot_gate_tests {
             AppMode::Plan,
             "request_user_input",
             &json!({}),
+            false
+        ));
+    }
+
+    #[test]
+    fn plan_gate_fails_closed_for_unclassified_non_read_only_tools() {
+        assert!(mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Plan,
+            false,
+            false
+        ));
+        assert!(!mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Plan,
+            true,
+            false
+        ));
+        assert!(!mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Plan,
+            false,
+            true
+        ));
+        assert!(!mode_blocks_unclassified_non_read_only_tool(
+            AppMode::Operate,
+            false,
             false
         ));
     }

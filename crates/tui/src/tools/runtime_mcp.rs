@@ -219,6 +219,13 @@ impl StartRuntimeMcpServer {
 
 #[async_trait::async_trait]
 impl ToolSpec for StartRuntimeMcpServer {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Reviewed MCP discovery/start surface kept Plan-visible at base so
+        // Plan can inspect a server's tools; host approval policy still gates
+        // the call independently.
+        true
+    }
+
     fn name(&self) -> &str {
         "start_mcp_server"
     }
