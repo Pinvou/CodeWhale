@@ -205,7 +205,9 @@ pub(crate) fn guarded_environment_provides_state_paths() -> bool {
 /// Elements drop in declaration order — temp dir, home guard, ambient
 /// guards, env lock — so every variable is restored while the lock is
 /// still held (the temp directory is deleted first, under that lock,
-/// before `CODEWHALE_HOME` points anywhere else).
+/// before `CODEWHALE_HOME` points anywhere else). Bind the tuple to one
+/// variable (`let sealed = ...`): destructuring into separate `let` bindings
+/// drops bindings in reverse order, releasing the env lock before restoring.
 pub(crate) fn sealed_empty_settings_env() -> (
     tempfile::TempDir,
     EnvVarGuard,

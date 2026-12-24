@@ -4717,7 +4717,7 @@ async fn run_doctor(
     // session launched NOW would resolve. It cannot see inside an already
     // running session, which keeps the route it resolved at its own launch.
     println!(
-        "  · scope: configured route — what a session launched now would use; a running session keeps the route it resolved at launch (its TUI header shows the live route)"
+        "  · scope: configured base route for provider/model/base_url (strict_tool_mode below adds launch-prepared workspace, project, and Fleet merges); a running session keeps the route it resolved at launch (its TUI header shows the live route)"
     );
     println!("  · provider: {}", api_target.provider);
     println!(
@@ -7094,9 +7094,10 @@ fn run_doctor_json(
         "dsh_integration": doctor_dsh_integration_json(config, workspace),
         "base_url": crate::doctor::structural_url_authority(&api_target.base_url),
         "default_text_model": api_target.model,
-        // DGF-01: this report describes the route a session launched now
-        // would resolve; a running session keeps its launch-time route.
-        "route_scope": "configured_at_launch",
+        // DGF-01: sibling route fields describe the base config route; only
+        // strict_tool_mode applies project/Fleet launch merges. A running
+        // session keeps its launch-time route.
+        "route_scope": "configured_base_route",
         "model_resolution": match api_target.resolution {
             DoctorModelResolution::Resolved => "resolved",
             DoctorModelResolution::ConfiguredOnly => "configured_unresolved",
@@ -7548,6 +7549,11 @@ fn doctor_strict_tool_mode_status_for_launch(
     config_path_override: Option<&Path>,
     no_project_config: bool,
 ) -> DoctorStrictToolModeStatus {
+    // Launch merges never turn `strict_tool_mode` on, so a flag-off verdict is
+    // `disabled` even when workspace, project, or Fleet operator I/O fails.
+    if !config.strict_tool_mode.unwrap_or(false) {
+        return doctor_strict_tool_mode_status(config);
+    }
     // Mirror the fresh-launch config preparation in `run_interactive_with_notice`
     // before reading launch identity/model via the shared `config.rs` helpers.
     let mut launch_config = config.clone();
@@ -7656,6 +7662,16 @@ fn doctor_strict_tool_mode_status(config: &Config) -> DoctorStrictToolModeStatus
     } else {
         ""
     };
+
+    if gate && model.trim().eq_ignore_ascii_case("auto") {
+        return DoctorStrictToolModeStatus {
+            enabled: true,
+            status: "auto_model",
+            function_strict_sent: false,
+            message: "model = \"auto\" routes turns dynamically: strict_tool_mode applies only on turns routed to DeepSeek Chat on canonical /beta, not on Flash/Responses turns; on gate-passing Chat turns tool_choice is forced required only per policy commit and thinking rules".to_string(),
+            recommended_base_url: None,
+        };
+    }
 
     if config.tool_schema_policy.unwrap_or_default() == crate::config::ToolSchemaPolicy::Relaxed {
         let message = if gate {
@@ -14382,8 +14398,8 @@ mod doctor_endpoint_tests {
 
     #[test]
     fn strict_tool_mode_doctor_never_ready_when_route_resolution_fails() {
-        let (tmp, _home, _ambient, _lock) = crate::test_support::sealed_empty_settings_env();
-        let settings_path = tmp.path().join(".codewhale").join("settings.toml");
+        let sealed = crate::test_support::sealed_empty_settings_env();
+        let settings_path = sealed.0.path().join(".codewhale").join("settings.toml");
         let config = Config {
             provider: Some("deepseek".to_string()),
             base_url: Some("https://api.deepseek.com/beta".to_string()),
@@ -14490,6 +14506,69 @@ mod doctor_endpoint_tests {
         let without_project =
             doctor_strict_tool_mode_status_for_launch(&config, workspace.path(), None, true);
         assert_eq!(without_project.status, "ready");
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_for_launch_handles_broken_fleet_by_flag_state() {
+        let _sealed = crate::test_support::sealed_empty_settings_env();
+        let workspace = tempfile::tempdir().unwrap();
+        let fleets = workspace.path().join(".codewhale").join("fleets");
+        std::fs::create_dir_all(&fleets).unwrap();
+        std::fs::write(fleets.join("selected"), "MissingFleet\n").unwrap();
+
+        let flag_off = Config::default();
+        assert!(!flag_off.strict_tool_mode.unwrap_or(false));
+        assert!(
+            apply_selected_fleet_operator_for_launch(
+                &mut flag_off.clone(),
+                workspace.path(),
+                false,
+                false,
+            )
+            .is_err(),
+            "fixture must fail Fleet operator selection"
+        );
+
+        let off_status =
+            doctor_strict_tool_mode_status_for_launch(&flag_off, workspace.path(), None, false);
+        assert!(!off_status.enabled);
+        assert_eq!(off_status.status, "disabled");
+        assert!(!off_status.function_strict_sent);
+        assert!(off_status.recommended_base_url.is_none());
+        assert_eq!(
+            doctor_strict_tool_mode_report_json(&off_status)["enabled"],
+            false
+        );
+
+        let flag_on = Config {
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+        let on_status =
+            doctor_strict_tool_mode_status_for_launch(&flag_on, workspace.path(), None, false);
+        assert!(on_status.enabled);
+        assert_eq!(on_status.status, "provider_mismatch");
+        assert!(!on_status.function_strict_sent);
+        assert!(on_status.message.contains("Fleet"));
+    }
+
+    #[test]
+    fn strict_tool_mode_doctor_auto_model_caveats_turn_dependent_gate() {
+        let _sealed = crate::test_support::sealed_empty_settings_env();
+        let config = Config {
+            default_text_model: Some("auto".to_string()),
+            strict_tool_mode: Some(true),
+            ..Default::default()
+        };
+
+        let status = doctor_strict_tool_mode_status(&config);
+
+        assert!(status.enabled);
+        assert_eq!(status.status, "auto_model");
+        assert!(!status.function_strict_sent);
+        assert!(status.message.contains("Chat"));
+        assert!(status.message.contains("Flash/Responses"));
+        assert!(status.recommended_base_url.is_none());
     }
 
     #[test]
