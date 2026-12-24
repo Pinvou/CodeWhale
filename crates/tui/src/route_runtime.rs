@@ -2371,6 +2371,10 @@ mod custom_wire_override_tests {
         let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
         let _minimax_anthropic_base =
             crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let _modelstudio_token_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_TOKEN_PLAN_BASE_URL");
+        let _modelstudio_coding_base =
+            crate::test_support::EnvVarGuard::remove("MODELSTUDIO_CODING_PLAN_BASE_URL");
         let fixtures = [
             (
                 r#"

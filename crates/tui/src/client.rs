@@ -3110,11 +3110,17 @@ pub(crate) fn wire_selected_dual_wire_route_skips_models_probe(
     config: &crate::config::Config,
     provider: ApiProvider,
 ) -> bool {
-    matches!(
-        provider,
-        ApiProvider::Minimax
-            | ApiProvider::ModelstudioTokenPlan
-            | ApiProvider::ModelstudioCodingPlan
+    // Custom tables can also carry `wire = "anthropic"` but must keep their
+    // probe; this skip is only for the fixed dual-wire family kinds.
+    if provider == ApiProvider::Custom {
+        return false;
+    }
+    let Some(kind) = provider.kind() else {
+        return false;
+    };
+    codewhale_config::provider::provider_kind_accepts_wire_protocol(
+        kind,
+        codewhale_config::provider::WireFormat::AnthropicMessages,
     ) && crate::route_runtime::route_wire_override_for(config, provider)
         == Some(codewhale_config::provider::WireFormat::AnthropicMessages)
 }
