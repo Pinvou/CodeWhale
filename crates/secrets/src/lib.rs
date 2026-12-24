@@ -1297,6 +1297,7 @@ impl Secrets {
 /// | `siliconflow` / `siliconflow-cn` | `SILICONFLOW_API_KEY` |
 /// | `arcee` / `arcee-ai` | `ARCEE_API_KEY` |
 /// | `moonshot` / `kimi` | `MOONSHOT_API_KEY`, `KIMI_API_KEY` |
+/// | `minimax` / `minimax-anthropic` | `MINIMAX_API_KEY` |
 /// | `sglang` | `SGLANG_API_KEY` |
 /// | `vllm` | `VLLM_API_KEY` |
 /// | `tachyon` | `TACHYON_API_KEY` |
@@ -1331,6 +1332,7 @@ pub fn env_for(name: &str) -> Option<String> {
         | "silicon-flow-cn" | "silicon_flow_cn" | "siliconflow-china" => &["SILICONFLOW_API_KEY"],
         "arcee" | "arcee-ai" | "arcee_ai" => &["ARCEE_API_KEY"],
         "moonshot" | "moonshot-ai" | "kimi" | "kimi-k2" => &["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+        "minimax" | "minimax-anthropic" | "minimax_anthropic" => &["MINIMAX_API_KEY"],
         "sglang" | "sg-lang" => &["SGLANG_API_KEY"],
         "vllm" | "v-llm" => &["VLLM_API_KEY"],
         // Pinvou fork: Tachyon key env (honored only when the route opts
@@ -1449,6 +1451,7 @@ mod tests {
             "DEEPINFRA_TOKEN",
             "SILICONFLOW_API_KEY",
             "ARCEE_API_KEY",
+            "MINIMAX_API_KEY",
             "SGLANG_API_KEY",
             "VLLM_API_KEY",
             "OLLAMA_API_KEY",
@@ -2320,6 +2323,20 @@ mod tests {
         assert_eq!(env_for("kimi-k2").as_deref(), Some("kimi-key"));
         // Safety: env mutation guarded by env_lock().
         unsafe { std::env::remove_var("KIMI_API_KEY") };
+    }
+
+    #[test]
+    fn minimax_env_aliases_resolve() {
+        let _lock = env_lock();
+        clear_known_envs();
+        // Safety: env mutation guarded by env_lock().
+        unsafe { std::env::set_var("MINIMAX_API_KEY", "minimax-key") };
+
+        assert_eq!(env_for("minimax").as_deref(), Some("minimax-key"));
+        assert_eq!(env_for("minimax-anthropic").as_deref(), Some("minimax-key"));
+        assert_eq!(env_for("minimax_anthropic").as_deref(), Some("minimax-key"));
+        // Safety: env mutation guarded by env_lock().
+        unsafe { std::env::remove_var("MINIMAX_API_KEY") };
     }
 
     #[test]

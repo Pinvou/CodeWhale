@@ -6188,6 +6188,190 @@ fn bare_minimax_official_hosts_share_credentials_and_model_normalization() {
 }
 
 #[test]
+fn minimax_anthropic_official_hosts_share_credentials_and_model_normalization() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for base in [
+        "https://api.minimax.io/anthropic",
+        "https://api.minimax.io/anthropic/",
+        "https://api.minimax.io/anthropic///",
+        "https://api.minimaxi.com/anthropic",
+        "https://api.minimaxi.com/anthropic/",
+        "HTTPS://API.MINIMAXI.COM/anthropic",
+    ] {
+        assert!(
+            crate::provider_base_url_is_official(ProviderKind::MinimaxAnthropic, base),
+            "official MiniMax Anthropic route must be official: {base}"
+        );
+        assert!(
+            !crate::provider_preserves_custom_base_url_model(ProviderKind::MinimaxAnthropic, base),
+            "official MiniMax Anthropic route must share the provider model namespace: {base}"
+        );
+    }
+    // Assemble port-bearing URLs from fragments so `api.minimax*:443/...`
+    // never forms a contiguous `generic-api-key` Gitleaks match in source.
+    const MINIMAX_ANTHROPIC_CUSTOM_ROUTES: &[&str] = &[
+        "https://api.minimax.io/anthropic/v1",
+        "https://api.minimaxi.com/anthropic/v1",
+        "https://api.minimaxi.com/anthropic/preview",
+        "https://api.minimax.io/anthropic//v1",
+        "https://api.minimax.io/v1",
+        "https://api.minimax.io",
+        "https://api.minimaxi.com",
+        "https://api.minimax.io/ANTHROPIC",
+        "https://api.minimaxi.com/Anthropic",
+        "http://api.minimax.io/anthropic",
+        "http://api.minimaxi.com/anthropic",
+        concat!("https://api.minimax.io", ":443/anthropic"),
+        concat!("https://api.minimaxi.com", ":8443/anthropic"),
+        "https://api.minimaxi.com.evil.example/anthropic",
+        "https://user@api.minimaxi.com/anthropic",
+        "https://api.minimaxi.com/anthropic?preview=1",
+        "https://api.minimaxi.com/anthropic#fragment",
+        " https://api.minimaxi.com/anthropic",
+        "https://api.minimaxi.com/anthropic ",
+    ];
+    for custom in MINIMAX_ANTHROPIC_CUSTOM_ROUTES {
+        assert!(
+            !crate::provider_base_url_is_official(ProviderKind::MinimaxAnthropic, custom),
+            "non-official MiniMax Anthropic route must stay custom: {custom}"
+        );
+    }
+
+    // Safety: env mutation guarded by env_lock().
+    unsafe { env::set_var("MINIMAX_API_KEY", "ambient-minimax-anthropic-key") };
+
+    for base in [
+        "https://api.minimax.io/anthropic",
+        "https://api.minimaxi.com/anthropic",
+    ] {
+        let store = Arc::new(RecordingSecretsStore::with_entries(&[(
+            "minimax-anthropic",
+            "saved-minimax-anthropic-key",
+        )]));
+        let secrets = Secrets::new(store.clone());
+        let mut config = ConfigToml {
+            provider: ProviderKind::MinimaxAnthropic,
+            ..ConfigToml::default()
+        };
+        config.providers.minimax_anthropic.base_url = Some(base.to_string());
+        config.providers.minimax_anthropic.model = Some("minimax".to_string());
+        let resolved =
+            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        assert_eq!(resolved.provider, ProviderKind::MinimaxAnthropic);
+        assert_eq!(resolved.base_url, base);
+        assert_eq!(
+            resolved.api_key.as_deref(),
+            Some("saved-minimax-anthropic-key")
+        );
+        assert_eq!(resolved.api_key_source, Some(RuntimeApiKeySource::Keyring));
+        assert_eq!(resolved.model, crate::DEFAULT_MINIMAX_MODEL);
+        assert_eq!(store.gets.lock().unwrap().as_slice(), ["minimax-anthropic"]);
+
+        // Ambient-only fallback: empty keyring store still resolves MINIMAX_API_KEY.
+        let ambient_store = Arc::new(RecordingSecretsStore::empty());
+        let ambient_secrets = Secrets::new(ambient_store.clone());
+        let ambient_resolved = config.resolve_runtime_options_with_secrets(
+            &CliRuntimeOverrides::default(),
+            &ambient_secrets,
+        );
+        assert_eq!(
+            ambient_resolved.api_key.as_deref(),
+            Some("ambient-minimax-anthropic-key")
+        );
+        assert_eq!(
+            ambient_resolved.api_key_source,
+            Some(RuntimeApiKeySource::Env)
+        );
+        assert_eq!(ambient_resolved.model, crate::DEFAULT_MINIMAX_MODEL);
+    }
+
+    for &custom in MINIMAX_ANTHROPIC_CUSTOM_ROUTES {
+        let store = Arc::new(RecordingSecretsStore::with_entries(&[(
+            "minimax-anthropic",
+            "must-not-be-read",
+        )]));
+        let secrets = Secrets::new(store.clone());
+        let mut config = ConfigToml {
+            provider: ProviderKind::MinimaxAnthropic,
+            ..ConfigToml::default()
+        };
+        config.providers.minimax_anthropic.base_url = Some(custom.to_string());
+        config.providers.minimax_anthropic.model = Some("minimax".to_string());
+        let resolved =
+            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        assert_eq!(resolved.base_url, custom);
+        assert_eq!(resolved.api_key, None, "{custom}");
+        assert_eq!(resolved.api_key_source, None, "{custom}");
+        assert_eq!(resolved.model, "minimax", "{custom}");
+        assert!(store.gets.lock().unwrap().is_empty(), "{custom}");
+    }
+}
+
+#[test]
+fn minimax_ambient_only_api_key_resolves_on_official_routes_only() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    // Safety: env mutation guarded by env_lock().
+    unsafe { env::set_var("MINIMAX_API_KEY", "ambient-only-minimax-key") };
+
+    for base in [
+        "https://api.minimax.io",
+        "https://api.minimaxi.com",
+        "https://api.minimax.io/v1",
+        "https://api.minimaxi.com/v1",
+    ] {
+        let store = Arc::new(RecordingSecretsStore::empty());
+        let secrets = Secrets::new(store.clone());
+        let mut config = ConfigToml {
+            provider: ProviderKind::Minimax,
+            ..ConfigToml::default()
+        };
+        config.providers.minimax.base_url = Some(base.to_string());
+        let resolved =
+            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        assert_eq!(resolved.base_url, base);
+        assert_eq!(
+            resolved.api_key.as_deref(),
+            Some("ambient-only-minimax-key"),
+            "{base}"
+        );
+        assert_eq!(
+            resolved.api_key_source,
+            Some(RuntimeApiKeySource::Env),
+            "{base}"
+        );
+        assert_eq!(store.gets.lock().unwrap().as_slice(), ["minimax"]);
+    }
+
+    for &custom in &[
+        "https://api.minimax.io/v1/preview",
+        "https://api.minimaxi.com/v1/preview",
+        concat!("https://api.minimax.io", ":443/v1"),
+        "https://api.minimax.io.evil.example/v1",
+        "https://api.minimax.io/anthropic",
+        "https://api.minimax.io/V1",
+        "https://api.minimaxi.com/V1",
+    ] {
+        let store = Arc::new(RecordingSecretsStore::with_entries(&[(
+            "minimax",
+            "must-not-be-read",
+        )]));
+        let secrets = Secrets::new(store.clone());
+        let mut config = ConfigToml {
+            provider: ProviderKind::Minimax,
+            ..ConfigToml::default()
+        };
+        config.providers.minimax.base_url = Some(custom.to_string());
+        let resolved =
+            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        assert_eq!(resolved.api_key, None, "{custom}");
+        assert_eq!(resolved.api_key_source, None, "{custom}");
+        assert!(store.gets.lock().unwrap().is_empty(), "{custom}");
+    }
+}
+
+#[test]
 fn minimax_env_model_override_canonicalizes_known_aliases() {
     let _lock = env_lock();
     let _env = EnvGuard::without_deepseek_runtime_overrides();
