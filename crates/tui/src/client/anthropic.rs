@@ -2513,7 +2513,7 @@ mod tests {
         // The wire-selected identity: provider table `minimax` with
         // `wire = "anthropic"` — the same client shape the route resolver
         // mints for a fixed dual-wire family honoring the override.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = crate::config::Config {
             provider: Some("minimax".to_string()),
             providers: Some(crate::config::ProvidersConfig {

@@ -6104,11 +6104,42 @@ fn bare_minimax_official_hosts_share_credentials_and_model_normalization() {
             "official MiniMax host must share the provider model namespace: {base}"
         );
     }
+    // `wire = "anthropic"` makes `/anthropic` a first-party Messages endpoint
+    // sharing MiniMax credentials and model namespace, while
+    // `is_exact_minimax_chat_route` still excludes it from the Chat gate.
+    for anthropic_official in [
+        "https://api.minimax.io/anthropic",
+        "https://api.minimaxi.com/anthropic",
+        "https://api.minimax.io/anthropic/",
+        "HTTPS://API.MINIMAX.IO/anthropic",
+    ] {
+        assert!(
+            crate::provider_base_url_is_official(ProviderKind::Minimax, anthropic_official),
+            "official MiniMax Anthropic endpoint must be official: {anthropic_official}"
+        );
+        assert!(
+            !crate::provider_preserves_custom_base_url_model(
+                ProviderKind::Minimax,
+                anthropic_official
+            ),
+            "official MiniMax Anthropic endpoint must share model namespace: {anthropic_official}"
+        );
+        assert!(
+            !crate::provider::is_exact_minimax_chat_route(
+                ProviderKind::Minimax,
+                anthropic_official
+            ),
+            "/anthropic stays outside the exact Chat route gate: {anthropic_official}"
+        );
+    }
     for custom in [
         "https://api.minimax.io/v1/preview",
         "https://api.minimaxi.com/v1/preview",
-        "https://api.minimax.io/anthropic",
-        "https://api.minimaxi.com/anthropic",
+        "https://api.minimax.io/Anthropic",
+        "https://api.minimaxi.com/ANTHROPIC",
+        " https://api.minimax.io/anthropic",
+        "https://api.minimax.io/anthropic ",
+        " https://api.minimaxi.com/anthropic ",
         "https://api.minimax.io/v1/v1",
         "https://api.minimax.io//v1",
         "http://api.minimax.io",
@@ -6420,6 +6451,85 @@ fn wire_selected_anthropic_endpoints_are_official_and_keep_secret_store_credenti
         );
         assert_eq!(route.endpoint().endpoint_key, "messages", "{kind:?}");
     }
+}
+
+#[test]
+fn modelstudio_cross_plan_urls_share_officialness_and_keep_keys() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for kind in [
+        ProviderKind::ModelstudioTokenPlan,
+        ProviderKind::ModelstudioCodingPlan,
+    ] {
+        for official in [
+            DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+            MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+            DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+            MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ] {
+            assert!(
+                provider_base_url_is_official(kind, official),
+                "{kind:?}: cross-plan URL {official} must be official"
+            );
+            assert!(
+                !provider_preserves_custom_base_url_model(kind, official),
+                "{kind:?}: cross-plan URL {official} must keep model namespace"
+            );
+            let padded = format!(" {official} ");
+            assert!(
+                !provider_base_url_is_official(kind, &padded),
+                "{kind:?}: padded URL must not be official"
+            );
+            let upper_path = official.replace("apps/anthropic", "Apps/Anthropic");
+            if upper_path != official {
+                assert!(
+                    !provider_base_url_is_official(kind, &upper_path),
+                    "{kind:?}: case-changed path must not be official: {upper_path}"
+                );
+            }
+        }
+    }
+
+    let mut config: ConfigToml = toml::from_str(
+        r#"
+provider = "modelstudio-token-plan"
+
+[providers.modelstudio_token_plan]
+mode = "coding-plan"
+wire = "anthropic"
+api_key = "cross-plan-literal-key"
+model = "qwen3.8-max"
+"#,
+    )
+    .expect("cross-plan modelstudio config parses");
+    let secrets = Secrets::new(Arc::new(RecordingSecretsStore::with_entries(&[(
+        "modelstudio-token-plan",
+        "modelstudio-store-key",
+    )])));
+    let resolved =
+        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(
+        resolved.base_url,
+        MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
+    );
+    assert_eq!(
+        resolved.api_key.as_deref(),
+        Some("cross-plan-literal-key"),
+        "cross-plan official URL must not drop literal config api_key"
+    );
+    assert!(!provider_preserves_custom_base_url_model(
+        ProviderKind::ModelstudioTokenPlan,
+        &resolved.base_url
+    ));
+
+    config.providers.modelstudio_token_plan.api_key = None;
+    let resolved_keyring =
+        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(
+        resolved_keyring.api_key.as_deref(),
+        Some("modelstudio-store-key"),
+        "cross-plan official URL must read the shared Model Studio secret slot"
+    );
 }
 
 #[test]

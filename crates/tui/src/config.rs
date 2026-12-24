@@ -4329,9 +4329,12 @@ pub struct ProviderConfig {
     )]
     pub context_window: Option<u32>,
     pub mode: Option<String>,
-    /// Dual-wire dialect toggle: `openai` (default) or `anthropic`.
-    /// Not a separate catalog provider — config only (DeepSeek / MiniMax /
-    /// Model Studio).
+    /// Per-table wire dialect toggle: Custom tables accept `responses`,
+    /// `anthropic`, or `chat`/`openai` (default); MiniMax and Model Studio
+    /// fixed dual-wire tables accept `anthropic` to select the vendor
+    /// Anthropic endpoint. Other values keep the default policy (typos warn).
+    /// DeepSeek TUI routes do not take this key (use the `deepseek-anthropic`
+    /// provider identity). Not a separate catalog provider.
     #[serde(
         default,
         alias = "apiStyle",

@@ -318,14 +318,29 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             // `/model` normally resolves against the active provider's
             // catalog-default endpoint so it retains the existing local
             // provider/model validation. The endpoint-sensitive Moonshot
-            // model selections must be checked against the committed
-            // Moonshot endpoint before any default-route fallback (a
-            // membership route must not silently validate a direct-platform
-            // id against the direct catalog). Other providers retain their
-            // catalog-default resolution.
-            let route_base_url = (app.api_provider == ApiProvider::Moonshot)
-                .then(|| app.active_route_base_url.clone())
-                .filter(|base_url| !base_url.trim().is_empty());
+            // model selections and per-config `wire`-overridden routes must
+            // resolve against their committed endpoint and wire so the
+            // candidate's base URL/protocol do not flip back to Chat defaults.
+            let loaded_config =
+                crate::config::Config::load(app.config_path.clone(), app.config_profile.as_deref())
+                    .ok()
+                    .map(|mut config| {
+                        config.provider = Some(app.provider_identity_for_persistence().to_string());
+                        config
+                    });
+            let wire_override = loaded_config.as_ref().and_then(|config| {
+                crate::route_runtime::route_wire_override_for(config, app.api_provider)
+            });
+            let route_base_url = if wire_override.is_some() {
+                loaded_config.as_ref().and_then(|config| {
+                    let base_url = config.base_url_for_route(app.api_provider);
+                    (!base_url.trim().is_empty()).then_some(base_url)
+                })
+            } else {
+                (app.api_provider == ApiProvider::Moonshot)
+                    .then(|| app.active_route_base_url.clone())
+                    .filter(|base_url| !base_url.trim().is_empty())
+            };
             match crate::route_runtime::resolve_route_candidate_with_context_metadata(
                 app.api_provider,
                 Some(&model_id),
@@ -333,9 +348,7 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
                 route_base_url,
                 app.active_context_window_override,
                 None,
-                // This receipt feeds only base_url/limits below; the static
-                // policy is fine because protocol is never consumed here.
-                None,
+                wire_override,
             ) {
                 Ok(resolution) => Some(resolution),
                 Err(reason) => return CommandResult::error(reason),
@@ -1151,6 +1164,56 @@ mod tests {
         assert_eq!(app.model, "deepseek-v4-flash");
         assert_eq!(app.session.last_prompt_tokens, None);
         assert_eq!(app.session.last_completion_tokens, None);
+    }
+
+    #[test]
+    fn model_command_preserves_wire_selected_minimax_anthropic_endpoint() {
+        let _settings = SettingsPathGuard::new();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let config_path = std::env::var_os("DEEPSEEK_CONFIG_PATH")
+            .map(PathBuf::from)
+            .expect("settings guard config path");
+        std::fs::write(
+            &config_path,
+            r#"
+provider = "minimax"
+
+[providers.minimax]
+wire = "anthropic"
+api_key = "slash-model-wire-key"
+model = "MiniMax-M3"
+"#,
+        )
+        .expect("write minimax wire config");
+
+        let mut app = create_test_app();
+        app.config_path = Some(config_path.clone());
+        app.set_provider_identity(ApiProvider::Minimax, "minimax");
+        app.model = "MiniMax-M3".to_string();
+        app.auto_model = false;
+        app.active_route_base_url = crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string();
+
+        let result = model(&mut app, Some("MiniMax-M2.7"));
+        assert!(
+            !result.is_error,
+            "/model should resolve on minimax wire=anthropic: {result:?}"
+        );
+        assert_eq!(app.model, "MiniMax-M2.7");
+        assert_eq!(
+            app.active_route_base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+            "/model must not overwrite the wire-selected Anthropic URL with Chat /v1"
+        );
+
+        let config = Config::load(Some(config_path), None).expect("reload minimax config");
+        let replay = crate::tui::ui::resolve_cache_replay_route(&app, &config)
+            .expect("cache replay route still matches after /model");
+        assert_eq!(
+            replay.candidate.endpoint().base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+        );
     }
 
     #[test]

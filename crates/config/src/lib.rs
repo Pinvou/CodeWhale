@@ -166,12 +166,14 @@ pub struct ProviderConfigToml {
     /// `responses`, `anthropic` (or `messages`/`claude`), and `chat` or
     /// `openai` (the Chat Completions default). The fixed dual-wire built-in
     /// vendors (MiniMax, Model Studio) accept `anthropic` (Messages) to select
-    /// the vendor Anthropic endpoint; other values are ignored. DeepSeek is
-    /// ModelAware and ignores this key — its vendor Messages opt-in is the
-    /// `deepseek-anthropic` provider identity/alias. Other built-in vendors
-    /// ignore the key. An unrecognized value falls back to the default policy
-    /// and is logged as a warning against the owning table. Not a separate
-    /// catalog provider — a power-user toggle.
+    /// the vendor Anthropic endpoint; other values are ignored. DeepSeek's TUI
+    /// route and dispatch do not take this override — its vendor Messages
+    /// opt-in is the `deepseek-anthropic` provider identity/alias — although
+    /// config-crate `resolve_deepseek_base_url` still uses `wire = "anthropic"`
+    /// to select the config `base_url`. Other built-in vendors ignore the key.
+    /// An unrecognized value falls back to the default policy and is logged
+    /// as a warning against the owning table. Not a separate catalog provider
+    /// — a power-user toggle.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -3243,7 +3245,7 @@ impl ConfigToml {
                 explicit_api_key_for_endpoint,
                 xiaomi_mimo_mode.as_deref(),
             )
-        } else if is_modelstudio_family(provider) {
+        } else if provider::is_modelstudio_family(provider) {
             resolve_modelstudio_base_url(
                 configured_base_url,
                 provider,
@@ -4635,20 +4637,6 @@ fn moonshot_base_url_uses_kimi_code(base_url: &str) -> bool {
         || normalized.starts_with("https://api.kimi.ai/coding/")
 }
 
-/// Pure Model Studio kind-family classifier (legacy `*Anthropic` aliases
-/// included). This fn takes no `wire` and classifies nothing about dialects;
-/// the dual-wire contract is documented on
-/// [`wire_prefers_anthropic`], the helper that implements it.
-fn is_modelstudio_family(kind: ProviderKind) -> bool {
-    matches!(
-        kind,
-        ProviderKind::ModelstudioTokenPlan
-            | ProviderKind::ModelstudioTokenPlanAnthropic
-            | ProviderKind::ModelstudioCodingPlan
-            | ProviderKind::ModelstudioCodingPlanAnthropic
-    )
-}
-
 fn resolve_modelstudio_base_url(
     configured: Option<String>,
     kind: ProviderKind,
@@ -4972,7 +4960,15 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
                                     .is_some_and(|bare| bare.eq_ignore_ascii_case(authority))
                         })
                     })
-                || provider::is_minimax_anthropic_base_url(&normalized)
+                // `wire = "anthropic"` makes `/anthropic` a first-party
+                // Messages endpoint sharing MiniMax credentials and model
+                // namespace. Match `base_url` directly (not `normalized`,
+                // which lowercases the case-sensitive path) without `.trim()`
+                // so padded URLs and `/Anthropic` stay fail-closed, unlike
+                // `provider::is_minimax_anthropic_base_url` (whose transport
+                // route predicate intentionally trims surrounding space).
+                || official_https_route_matches(base_url, "api.minimax.io", "anthropic")
+                || official_https_route_matches(base_url, "api.minimaxi.com", "anthropic")
         }
         ProviderKind::Zai => matches!(
             normalized.as_str(),
@@ -4994,14 +4990,26 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
             "https://api.edenai.run/v3" | "https://api.eu.edenai.run/v3"
         ),
         ProviderKind::Concentrate => normalized == DEFAULT_CONCENTRATE_BASE_URL,
-        ProviderKind::ModelstudioTokenPlan => matches!(
-            normalized.as_str(),
-            DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL | MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL
-        ),
-        ProviderKind::ModelstudioCodingPlan => matches!(
-            normalized.as_str(),
-            DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL | MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
-        ),
+        // Both Model Studio plan kinds can select either plan's Chat or
+        // Anthropic URL via `mode`/`wire` (all share one credential slot), so
+        // the family officialness set must include all four first-party URLs
+        // to avoid dropping even literal config keys on cross-plan `mode`.
+        ProviderKind::ModelstudioTokenPlan | ProviderKind::ModelstudioCodingPlan => {
+            official_https_route_matches(
+                base_url,
+                "token-plan.ap-southeast-1.maas.aliyuncs.com",
+                "compatible-mode/v1",
+            ) || official_https_route_matches(
+                base_url,
+                "token-plan.ap-southeast-1.maas.aliyuncs.com",
+                "apps/anthropic",
+            ) || official_https_route_matches(base_url, "coding-intl.dashscope.aliyuncs.com", "v1")
+                || official_https_route_matches(
+                    base_url,
+                    "coding-intl.dashscope.aliyuncs.com",
+                    "apps/anthropic",
+                )
+        }
         // Custom routes have no Codewhale-owned official endpoint. The
         // descriptor URL is a schema placeholder, never a credential scope.
         ProviderKind::Custom => false,
@@ -5013,6 +5021,30 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
                     .to_ascii_lowercase()
         }
     }
+}
+
+/// Non-trimming counterpart to `provider::is_exact_https_route` for
+/// `provider_base_url_is_official`: scheme and authority compare
+/// ASCII-case-insensitively, path compares case-sensitively, trailing slashes
+/// are ignored, and leading/trailing whitespace is rejected outright.
+fn official_https_route_matches(
+    base_url: &str,
+    expected_authority: &str,
+    expected_path: &str,
+) -> bool {
+    if base_url.trim() != base_url {
+        return false;
+    }
+    let normalized = base_url.trim_end_matches('/');
+    let Some((scheme, authority_and_path)) = normalized.split_once("://") else {
+        return false;
+    };
+    let Some((authority, path)) = authority_and_path.split_once('/') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https")
+        && authority.eq_ignore_ascii_case(expected_authority)
+        && path == expected_path
 }
 
 fn base_url_is_custom_for_provider(provider: ProviderKind, base_url: &str) -> bool {

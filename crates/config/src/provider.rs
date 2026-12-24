@@ -1862,7 +1862,9 @@ pub fn wire_dialect_prefers_anthropic(wire: Option<&str>) -> bool {
 /// dual-wire families (MiniMax, Model Studio Token/Coding Plan) have a native
 /// Anthropic Messages endpoint alongside their Chat Completions endpoint, so
 /// only [`WireFormat::AnthropicMessages`] is meaningful there. Other built-ins
-/// keep their descriptor policy and ignore stray overrides.
+/// keep their descriptor policy and ignore stray overrides. Exported across
+/// crates so TUI wire-route consumers reuse this kind gate instead of
+/// duplicating the fixed dual-wire family list.
 #[must_use]
 pub fn provider_kind_accepts_wire_protocol(kind: ProviderKind, protocol: WireFormat) -> bool {
     match kind {
@@ -1897,12 +1899,25 @@ pub fn provider_wire_override_for(
 ) -> Option<WireFormat> {
     match kind {
         ProviderKind::Custom => wire_dialect_override(table, wire),
-        ProviderKind::Minimax
-        | ProviderKind::ModelstudioTokenPlan
-        | ProviderKind::ModelstudioCodingPlan => wire_dialect_override(table, wire)
-            .filter(|protocol| provider_kind_accepts_wire_protocol(kind, *protocol)),
+        _ if provider_kind_accepts_wire_protocol(kind, WireFormat::AnthropicMessages) => {
+            wire_dialect_override(table, wire)
+                .filter(|protocol| provider_kind_accepts_wire_protocol(kind, *protocol))
+        }
         _ => None,
     }
+}
+
+/// Whether `kind` is in the Model Studio plan family (legacy `*Anthropic`
+/// aliases included). Pure kind classifier; plan `mode` and `wire` dialect
+/// selection live in [`fixed_dual_wire_default_base_url`].
+pub(crate) fn is_modelstudio_family(kind: ProviderKind) -> bool {
+    matches!(
+        kind,
+        ProviderKind::ModelstudioTokenPlan
+            | ProviderKind::ModelstudioTokenPlanAnthropic
+            | ProviderKind::ModelstudioCodingPlan
+            | ProviderKind::ModelstudioCodingPlanAnthropic
+    )
 }
 
 /// Whether a Model Studio `mode` value selects the Coding Plan endpoint.

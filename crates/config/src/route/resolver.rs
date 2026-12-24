@@ -72,7 +72,9 @@ pub struct RouteRequest {
     /// endpoint key as the base-URL resolver. The Fixed dual-wire families
     /// accept only [`RequestProtocol::AnthropicMessages`]; their `Responses`
     /// and `ChatCompletions` values fall back to the descriptor policy. Other
-    /// built-in kinds ignore stray overrides.
+    /// built-in kinds ignore stray overrides. Combined with an explicit
+    /// `base_url_override`, the explicit URL is kept and the protocol and
+    /// endpoint key follow the override.
     pub wire_override: Option<RequestProtocol>,
 }
 
@@ -282,27 +284,22 @@ impl RouteResolver {
             selected.endpoint_key = match protocol_override {
                 RequestProtocol::Responses => "responses".to_string(),
                 RequestProtocol::AnthropicMessages => "messages".to_string(),
-                RequestProtocol::ChatCompletions => selected.endpoint_key,
+                RequestProtocol::ChatCompletions => "chat".to_string(),
             };
         }
-        if matches!(
-            provider_kind,
-            ProviderKind::ModelstudioTokenPlan
-                | ProviderKind::ModelstudioTokenPlanAnthropic
-                | ProviderKind::ModelstudioCodingPlan
-                | ProviderKind::ModelstudioCodingPlanAnthropic
-        ) {
+        if crate::provider::is_modelstudio_family(provider_kind) {
             // Model Studio's documented server-side search is a Token Plan
-            // Chat/Responses capability. The wire-selected Anthropic
-            // endpoint is official for credentials, but it must not inherit
-            // that Responses-only claim.
+            // Chat/Responses capability on the exact Token Plan Chat
+            // endpoint. Official cross-plan URLs, Anthropic endpoints, and
+            // custom URLs must not inherit that capability.
             let effective_base_url = req
                 .base_url_override
                 .as_deref()
                 .unwrap_or_else(|| descriptor.default_base_url());
-            if wire_override == Some(RequestProtocol::AnthropicMessages)
-                || crate::provider::is_modelstudio_anthropic_base_url(effective_base_url)
-            {
+            let token_plan_chat_url = effective_base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL);
+            if wire_override == Some(RequestProtocol::AnthropicMessages) || !token_plan_chat_url {
                 selected.capabilities.server_side_web_search = super::CapabilityState::Unknown;
             }
         }

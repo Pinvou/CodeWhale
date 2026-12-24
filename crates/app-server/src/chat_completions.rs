@@ -132,7 +132,11 @@ fn resolve_endpoint(
         // instead of forwarding a chat body to an endpoint for another wire.
         wire_override: provider_wire_override_for(
             provider_kind,
-            provider_kind.as_str(),
+            if provider_kind == ProviderKind::Custom {
+                config.named_custom_provider_id().unwrap_or("custom")
+            } else {
+                provider_kind.as_str()
+            },
             provider_cfg.wire.as_deref(),
         ),
     })?;
