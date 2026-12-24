@@ -1251,8 +1251,8 @@ primary-turn user `off` to enabled `low` (K3.1 also maps `off` to
   page](https://www.kimi.com/code/docs/en/kimi-code/models.html) ("Before you
   switch", not the model table). Besides raw caller-supplied request bodies /
   `MessageRequest` values, that unnormalized path also occurs when the opt-in
-  background advisor makes its review call (hardcoded `reasoning_effort: "off"` when its model
-  resolves to `k3`/`k3-256k`, the default) or when a subagent checkpoint
+  background advisor makes its review call (hardcoded `reasoning_effort: "off"` when its model,
+  defaulting to the session model, resolves to `k3`/`k3-256k`) or when a subagent checkpoint
   resume inherits a disabling parent session effort (e.g. parent on `kimi-for-coding`
   with `off`) for a resumed `k3` child, because checkpoint resume
   does not re-run `normalize_for_route` for the child's model. Omitted or unhandled raw
@@ -1271,10 +1271,10 @@ primary-turn user `off` to enabled `low` (K3.1 also maps `off` to
 - **K3.1 family, both routes** (membership `model = "k3.1-pro"` or
   `model = "k3.1-pro-highspeed"` on either membership host, and direct
   `model = "kimi-k3.1-pro"` or `model = "kimi-k3.1-pro-highspeed"`) — the same
-  lowest-tier normalization applies, but by *documented* contract: the vendor
-  publishes K3.1 Pro as always-reasoning and refuses `off`/`none`/`disabled`
-  with HTTP 400, so the clamp preserves a documented fixed-thinking identity
-  rather than an assumed one.
+  lowest-tier normalization applies as Codewhale's defensive `off`-to-`low`
+  remap: the vendor publishes K3.1 Pro as always-reasoning and refuses
+  `off`/`none`/`disabled` with HTTP 400, so Codewhale remaps `off` to the lowest
+  tier instead of sending a payload the vendor rejects.
 
 On exact direct `kimi-k2.7-code[-highspeed]` routes a legacy `off` becomes
 `thinking: {type: enabled}`: the platform documents `enabled` as the only
@@ -1302,7 +1302,7 @@ Providers marked "omitted" receive no reasoning fields at all for that tier.
 | Direct Moonshot `kimi-k3` at exact `https://api.moonshot.ai/v1` | top-level `reasoning_effort: "low"` (effective normalization) | top-level `reasoning_effort: "low"` / `"high"` (`medium` becomes `high`) | top-level `reasoning_effort: "max"` |
 | Kimi Code membership `k3`, `k3-256k` at exact Kimi Code endpoints (`https://api.kimi.com/coding/v1` and `https://api.kimi.ai/coding/v1`) | `thinking: {type: enabled, effort: "low"}` (user-level `off` normalizes to `low`; an unnormalized disabling string reaching `MessageRequest` — raw body, advisor `off`, or resumed subagent inheriting `off` — sends `thinking: {type: disabled}`, routed by the vendor to K2.8 Preview without thinking) | `thinking: {type: enabled, effort: "low"}` / `"high"` | `thinking: {type: enabled, effort: "max"}` |
 | Kimi Code membership `k3.1-pro`, `k3.1-pro-highspeed` at the exact membership endpoint (both hosts) | `thinking: {type: enabled, effort: "low"}` (Codewhale `off`-to-`low` remap; vendor refuses disabled thinking) | `thinking: {type: enabled, effort: "low"}` / `"high"` | `thinking: {type: enabled, effort: "max"}` |
-| Direct Moonshot `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` at the exact direct endpoint | top-level `reasoning_effort: "low"` (documented normalization) | top-level `reasoning_effort: "low"` / `"high"` (`medium` becomes `high`) | top-level `reasoning_effort: "max"` |
+| Direct Moonshot `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` at the exact direct endpoint | top-level `reasoning_effort: "low"` (Codewhale `off`-to-`low` remap; vendor refuses disabled thinking with HTTP 400) | top-level `reasoning_effort: "low"` / `"high"` (`medium` becomes `high`) | top-level `reasoning_effort: "max"` |
 | Direct Moonshot `kimi-k2.7-code[-highspeed]` at the exact direct platform endpoint | `thinking: {type: enabled}` (documented: the only `thinking.type` accepted; legacy `off` normalization) | `thinking: {type: enabled}`; no adjustable effort field | `thinking: {type: enabled}`; no adjustable effort field |
 | Direct Moonshot `kimi-k2.6` and Kimi Code membership `kimi-for-coding[-highspeed]` at their exact product endpoints | `thinking: {type: disabled}` (legacy `off` normalization; models-overview documents the disabled form for K2.6, and the Kimi Code model-configuration page's "Check thinking behavior" note routes the membership ids to K2.8 Preview without thinking when thinking is disabled — [Kimi Code model configuration](https://www.kimi.com/code/docs/en/kimi-code/models.html), fetched 2026-12-07; the model table's own Reasoning row lists `kimi-for-coding-highspeed` as `Thinking: ON`, so the routing note, not the table, is the source) | `thinking: {type: enabled}`; no adjustable effort field | `thinking: {type: enabled}`; no adjustable effort field |
 | Other `moonshot` routes | `thinking: {type: disabled}` | `thinking: {type: enabled}` | `thinking: {type: enabled}` |
