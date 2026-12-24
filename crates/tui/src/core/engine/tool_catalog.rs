@@ -1114,8 +1114,8 @@ pub(crate) fn active_tools_for_request(
 /// Whether a strict-mode parent turn should force `tool_choice: "required"` on
 /// `MessageRequest`. Under `Auto`, forcing `required` only makes sense when
 /// strict projection actually committed on a non-empty tool set: on fallback
-/// the tools are unshaped and unforced (`auto`). `Relaxed` keeps its documented
-/// independence from `tool_choice`.
+/// the tools are unshaped and unforced (`auto`). `Relaxed` forces `required`
+/// whenever route-gated `strict_tool_mode` is on, without an all-strict commit.
 pub(super) fn strict_forced_tool_choice_enabled(
     strict_tool_mode: bool,
     tool_schema_policy: crate::config::ToolSchemaPolicy,

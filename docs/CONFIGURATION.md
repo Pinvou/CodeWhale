@@ -738,6 +738,207 @@ official GitHub API endpoint. If a configured `update_uri` cannot be fetched or
 parsed and a release mirror env var is set, the TUI falls back to that mirror
 instead of failing startup.
 
+## DeepSeek strict tool schema mode (`strict_tool_mode`)
+
+`strict_tool_mode = true` (root-level key, default `false`) opts a route into
+DeepSeek's beta strict tool contract only when `strict_tool_mode_for_route` passes
+on the bound transport client's facts (provider, `base_url`, `wire_format`, and
+`path_suffix`, not the model-less `provider_wire_format_for_config` approximation):
+
+- Provider is `deepseek` or `deepseek-cn` (not `deepseek-anthropic` or another family).
+- Bound wire is `ChatCompletions`. `deepseek-v4-flash` (and uncatalogued
+  `deepseek-v<digit>...` Responses-routed models) resolves to `WireFormat::Responses`
+  on `/beta` and posts to `https://api.deepseek.com/responses`; it therefore fails
+  the gate and receives no strict reshaping or `strict` flag from this mode.
+- Effective base URL is canonical `https://api.deepseek.com/beta` (ASCII case and
+  trailing slash folded).
+- `path_suffix` is unset (`None`). Any `Some(...)` override (even `""` or
+  `"/beta/chat/completions"`) diverts `chat/completions` through
+  `api_url_with_suffix` instead of canonical beta routing.
+
+On a gate-passing route strict projection runs in the engine turn surface and
+per-step rebuild, child sub-agent request schemas, and `/preview-request` (the ACP
+outbound tool listing uses the raw catalog). Out-of-route providers, wires, URLs,
+and `path_suffix` overrides never reshape tools from this setting and their
+`tool_choice` is not forced `required` by it (normal route rules apply).
+
+Strict projection under `tool_schema_policy = "auto"` is **all-or-nothing across
+the active request tool set** (`active_tools_for_request`):
+
+- `prepare_tools_for_strict_mode` runs on a temporary clone and its result is
+  committed only when **every** active tool ends with `strict == Some(true)` —
+  no schema refusal, no name-wall hit, and no author `strict: false` opt-out. Only
+  then does every active tool ship with `strict: true` on `/beta/chat/completions`.
+- Otherwise the whole active set ships unshaped with authored schemas and no wire
+  `strict` key on non-Moonshot Chat (the fallback also clears authored
+  `strict: Some(true)` flags, and non-Moonshot Chat strips `strict: false`). Those
+  non-strict requests route to standard `/v1/chat/completions` rather than
+  `/beta/chat/completions`.
+- DeepSeek `/beta` (`deepseek-recipe` `resolve_output_constraint` and strict guide
+  step 2) rejects mixed `strict: true` + non-strict tool arrays with HTTP 400
+  (`Cannot use strict tool with non-strict tool in the same request`) whenever
+  `tool_choice != "none"` (including omitted/`"auto"` and `"required"`, thinking on
+  or off), so `strict_tool_mode` never emits mixed sets. When every tool is strict,
+  combining them with `response_format` is also server-rejected (normal turns do
+  not set `response_format`).
+- With `tool_schema_policy = "relaxed"`, strict projection is skipped and engine
+  `Tool.strict = Some(false)` is set without additional strict-schema preparation
+  (non-Moonshot Chat strips it to no wire `strict` key).
+
+`tool_choice` on DeepSeek Chat follows the on-wire thinking state
+(`should_send_tool_choice_for_chat`):
+
+- Parent turns build `MessageRequest.tool_choice` from `turn_tool_choice` and
+  `strict_forced_tool_choice_enabled`. On a gate-passing `/beta` route with
+  `auto` policy, the wire sends `"required"` only when projection **commits
+  all-strict** (non-empty active tools, every active tool `strict == Some(true)`)
+  and `reasoning_effort` maps to `DeepseekEffortTier::Off` —
+  `off`/`disabled`/`none`/`false` (case/whitespace normalized). On unshaped
+  fallback `turn_tool_choice` builds `{"type": "auto"}`. With `relaxed` policy,
+  `strict_forced_tool_choice_enabled` returns `true` whenever route-gated
+  `strict_tool_mode` is on (no all-strict commit check), so parent
+  `tool_choice` is forced `"required"` and ships on the wire when thinking is
+  disabled, and is omitted (server default `auto`) while thinking is enabled
+  or unset.
+- When `reasoning_effort` is omitted (`None`, server defaults thinking on) or
+  set to a thinking tier, Chat omits `required`, named, and `auto` choices (the
+  server applies `auto`) **except `none`**: `tool_choice: "none"` (string or
+  `{"type": "none"}`) is still sent as `"none"` so an explicit tool prohibition
+  stays in force.
+- Child sub-agents set `tool_choice: {"type": "auto"}` when tools are offered:
+  sent as `"auto"` on the wire when thinking is disabled, and omitted while
+  thinking is enabled or unset (server default `auto`).
+
+On DeepSeek Anthropic Messages (`deepseek-anthropic`) routes — which do not
+enter this strict gate because their wire is `AnthropicMessages` — `tool_choice`
+also follows the final on-wire `thinking.type` (`build_anthropic_body`):
+
+- When `thinking.type` on the wire is not `"disabled"` (`adaptive`/`enabled`),
+  forced choices (`required`/`any`/named `tool`) and `auto` are omitted (`auto`
+  omission is behavior-neutral because server default is `auto`), while `none`
+  is still sent as `{"type": "none"}`. `auto` is omitted deliberately even
+  though DeepSeek documents `auto` as supported.
+- When `thinking.type` on the wire is `"disabled"`, or `tool_choice` is `none`,
+  the mapped choice is written; non-DeepSeek Messages lanes keep their mapped
+  `tool_choice` unchanged.
+
+Stock parent and child catalogs include name-wall or `strict: false` opt-out
+tools, so they normally take the unshaped fallback unless `allowed_tools` narrows
+the active set to strict-eligible tools.
+
+Shaping builds a closed schema directly from the `input_schema` passed to the
+builder (it never runs generic `sanitize` or manufactures `nullable`; native
+`ToolRegistry` catalogs may already have passed registry sanitization upstream):
+
+- Root must be an object. Every shipped object sets `additionalProperties: false`
+  and lists all surviving properties in `required`. Properties outside authored
+  `required` are removed and named in a tool description removal note (up to 20
+  names, then a count). Explicit `additionalProperties` other than `false` and
+  dangling `required` entries fail closed. A nested object — or a root object with
+  authored non-empty properties — that ends up with zero surviving properties
+  refuses.
+- Strings allow non-empty all-string `enum`, or string `const` rewritten to a
+  singleton `enum` (`const` together with `enum` or a non-string `const` refuses);
+  string `pattern` ships verbatim (the server's regex admission policy applies),
+  and `format` is whitelisted to `email`/`hostname`/`ipv4`/`ipv6`/`uuid` (`pattern`
+  and allowed `format` may coexist).
+- Numbers/integers allow numeric range keywords (`minimum`/`maximum` and
+  inclusive/exclusive forms), positive `multipleOf`, numeric `const` (`i64` for
+  `integer`), and `default` preserved **only** when non-null and valid for the type
+  (`number`: any number; `integer`: `i64`; invalid non-null `default` refuses, `null`
+  `default` is omitted). Numeric `enum` is refused (server numeric schemas do not
+  retain `enum`). Booleans ship `type: "boolean"` plus admitted annotations. Arrays
+  require a single schema object `items`.
+- Strict output copies **only** string `description` on non-`$ref` nodes (a
+  non-string `description` refuses on typed and `anyOf` nodes; on `$ref` nodes
+  `description` is ignored and omitted without type validation) plus the
+  validated numeric `default` above. `title`, `$comment`,
+  `examples`, and `default` on non-numeric types are accepted as input annotations
+  without refusal but are **not** emitted in strict output.
+- `$ref` nodes reject sibling **constraint** keywords; annotation siblings
+  (`title`, `description`, `$comment`, `default`, `examples`) are accepted on
+  input but omitted from output: the emitted node is a bare rewritten `$ref` to
+  a single-name local definition (`#/$def/`, `#/$defs/`, or `#/definitions/`). The
+  name token permits only RFC 3986 fragment-safe ASCII characters plus `~0`/`~1`
+  escapes — raw spaces, controls, non-ASCII, `%`, `#`, multi-segment `/` paths,
+  and bare `~` are refused. Target names must exist in the root definition table.
+  At most one root `$def`/`$defs`/`definitions` table is accepted; output
+  normalizes it to `$def` with rewritten `#/$def/<escaped>` refs and keeps only
+  reachable definitions sorted by name.
+- Non-root `anyOf` rejects sibling constraint keywords (other annotation keys
+  are accepted on input; only `anyOf` and string `description` are emitted),
+  requires a non-empty branch array, and requires every branch to build with a
+  `type` tag (bare `$ref` or bare nested `anyOf` branches refuse).
+- Anything outside these allowlists refuses: root `anyOf`/`oneOf`/`allOf`/`not`/
+  conditionals, `nullable` or null types, non-whitelisted `format`,
+  `minLength`/`maxLength`/`minItems`/`maxItems`, `dependencies`, external or
+  multi-segment `$ref`, and over-depth schemas (structural depth 64 or value depth
+  256).
+
+Per-tool preparation refusal is atomic: a refused or name-walled tool is left
+unchanged at preparation with `strict: None`, and an author `strict: false` opt-out
+is skipped untouched before the wall check. Request-wide all-or-nothing commit in
+`active_tools_for_request` then decides whether any shaped tool is used.
+
+The name wall (`STRICT_UNUSABLE_TOOLS` in `tools/schema_sanitize.rs`) lists
+exactly nine model-visible tools: `Git`, `Run`, `bash`, `notify`, `read`,
+`read_media`, `start_registry_mcp_server`, `todo_write`, and `update_goal`. Their
+runtime contracts, continuation protocols, action-required semantics, or state
+machines consume schema-optional parameters that strict optional-removal would
+strip (matched by exact tool name, never parameter leaf names). `remember` is
+**not** on the wall (its all-optional root shape already refuses the builder's
+root-emptying guard); `send_later`, `agent`, and `Web` are examples of author
+`strict: false` opt-outs (skipped before the wall, and still triggering whole-set
+fallback); `agents/message` and `agents/followup` are `model_visible = false` and
+not in the model catalog.
+
+Because native registry catalogs pass through `ToolRegistry` sanitization before
+reaching the strict builder, the "verbatim" refusal guarantee is relative to the
+preparation/builder input, not necessarily raw `ToolSpec::input_schema()`.
+
+`codewhale doctor` builds launch-prepared config inputs for this verdict (user
+workspace config, project `model` overlay unless `--no-project-config`, and
+selected Fleet operator route for fresh launches — the same merge steps as
+interactive launch), resolves the launch-aware provider identity and model via
+the shared `launch_provider_identity` / `launch_model_for_identity` helpers and
+persisted read-only settings, and evaluates the 5-argument gate from resolved
+route facts (`candidate.endpoint().base_url`, `candidate.protocol()`, and
+provider-table `path_suffix`). If route resolution fails, `gate` is forced to
+`false` — doctor never reports `ready` for an unlaunchable model route. Human
+output prints `strict_tool_mode: <message>` plus any recommendation line; JSON
+emits `strict_tool_mode.status` and `strict_tool_mode.recommended_base_url`:
+
+- `disabled` (flag off, checked before launch merges so a broken Fleet cannot
+  report `enabled: true`; `function_strict_sent: false`).
+- `schema_relaxed` (`tool_schema_policy = "relaxed"`; `function_strict_sent: false`;
+  message states the relaxed `Tool.strict = Some(false)` behavior and thinking
+  rule on gate-passing routes, or normal route `tool_choice` rules on out-of-scope
+  routes).
+- `auto_model` (launch model is `"auto"` and its static default offering passes
+  the gate; `function_strict_sent: false`; message warns that strict applies
+  only on turns auto-routed to Chat `/beta`, not Flash/Responses turns).
+- `ready` (resolved route passes gate and launch model is not `"auto"`;
+  `function_strict_sent: true` means the
+  route supports strict projection — message states that the per-request
+  all-or-nothing rule decides whether `strict: true` actually ships, and that
+  `tool_choice` is `required` only when that projection commits and thinking is
+  disabled).
+- `fallback_non_beta` (canonical non-beta DeepSeek URL is the remaining blocker:
+  DeepSeek/DeepseekCN provider, Chat wire, no `path_suffix`, resolved route;
+  `function_strict_sent: false`; `recommended_base_url` is full
+  `https://api.deepseek.com/beta` verbatim in human and JSON output).
+- `provider_mismatch` (canonical `/beta` that fails provider, model/wire, or
+  `path_suffix`, including unresolved model selectors and `deepseek-v4-flash`
+  Responses; an official DeepSeek URL that fails the gate for reasons beyond a
+  bare non-beta URL — e.g. Flash Responses, `path_suffix`, or non-DeepSeek
+  provider; an invalid selected Fleet operator route; or a non-canonical
+  official DeepSeek URL; `function_strict_sent: false`; no `recommended_base_url`).
+- `custom_endpoint` (any other non-official URL; `function_strict_sent: false`;
+  `strict_tool_mode` does not reshape schemas or force `tool_choice`).
+
+Non-`ready` verdicts describe `strict_tool_mode` reshaping and `strict: true`
+projection rather than unrelated author-supplied flags on individual tools.
+
 ## Workshop output budgets
 
 `[workshop]` still routes oversized tool results through the synthesis
@@ -1812,22 +2013,10 @@ tool. Only a built-in tool can declare
 it, through its implementation; it is not a TOML key. MCP-supplied tools
 declare it implicitly: every MCP tool takes the relaxed lane, because the
 supplying server — not Codewhale — owns its schema. The `strict: false` opt-out skips strict schema preparation on every provider,
-not only on Moonshot. `strict_tool_mode = true` itself is route-gated to
-DeepSeek (`deepseek` / legacy `deepseek-cn`) canonical `https://api.deepseek.com/beta`
-Chat Completions with `path_suffix` unset, so it is inert on Moonshot K2/K3 and
-never triggers local K2 forced-choice refusals. On canonical DeepSeek `/beta`,
-strict projection is request-wide all-or-nothing: any active `strict: false`
-tool (such as `tool_search`), wall-exempt tool (`read`/`bash`/`todo_write`,
-`read_media`, etc.), or refusing schema makes the whole active set ship unshaped
-with no wire `strict` key to standard `/v1/chat/completions`. Under
-`tool_schema_policy = "auto"`, parent `tool_choice` is `required` on the wire
-only when that set commits all-strict AND thinking is explicitly disabled
-(`off`/`disabled`/`none`/`false`); `Auto` fallback sends unforced `tool_choice`.
-When thinking is enabled or unset, `required` and named choices are omitted
-from the wire while `none` still ships (`auto` is also omitted because omitted
-choice defaults to `auto` on the server). Stock parent and child
-catalogs include wall or opt-out tools, so they normally take the unshaped
-fallback; narrowed `allowed_tools` sets without those can commit strict.
+not only on Moonshot. DeepSeek `strict_tool_mode`, its name wall and `strict: false`
+opt-outs, all-or-nothing fallback, and thinking-gated `tool_choice` rules are
+documented once in
+[DeepSeek strict tool schema mode](#deepseek-strict-tool-schema-mode-strict_tool_mode).
 The relaxed lane carries a residual risk: if Moonshot's server rejects a
 keyword the local object proof accepted, the whole request fails. The
 `moonshot_strict_tool_elimination` key (Moonshot-scoped, default false) is
@@ -1882,7 +2071,7 @@ and [PROVIDERS.md](PROVIDERS.md#strict-false-tools-on-every-provider).
 - `wire` (string, optional provider-table key): select the wire protocol the active route speaks. On a named custom-provider table (`[providers.<name>] kind = "openai-compatible"` selected with `provider = "<name>"`), `wire = "responses"` (aliases `responses-api`, `openai-responses`, `openai-responses-api`, `response-api`, `responses-compat`, ...) switches the route to the OpenAI Responses API at `{base}/responses`, and `wire = "anthropic"` (aliases `messages`, `claude`, `anthropic-messages`, `anthropic-compatible`, `anthropic-compat`) switches it to the Anthropic Messages API at `{base}/messages`; `wire = "chat"` / `wire = "openai"` or omitting the key keeps the default OpenAI Chat Completions contract. The dialect is the route's wire everywhere — the per-turn client binding, receipts, preflight, the `/provider` row, encrypted-reasoning capture, and prompt-suggestion eligibility (suggestions only speak Chat Completions and stay off on a non-chat custom route) — and the built-in OpenAI-compatible `/v1/chat/completions` pass-through rejects a non-chat custom table with `provider_wire_format_unsupported` instead of forwarding it a chat body. An unrecognized value (a typo such as `respones`) degrades to the default Chat policy with a warning naming the table: fix the spelling rather than assuming the endpoint is served. Dual-protocol built-in vendors (DeepSeek, MiniMax, Model Studio) accept the same key for their narrower `openai` / `anthropic` dialect space and degrade silently on anything else.
 - `[providers.<name>.auth]` (table, optional): provider-scoped auth source metadata. `source = "command"` stores a command argv plus optional `timeout_ms`; `source = "secret"` stores a `secret_id`. This slice lets provider readiness, `/provider`, and doctor JSON report the auth source class without exposing command argv output or secret values; executing commands and resolving external secret material is handled by the follow-up resolver work.
 - `insecure_skip_tls_verify` (bool, optional provider-table key): legacy compatibility key, disabled by default. When true on the active provider table, provider clients reject the configuration instead of skipping TLS certificate verification. Use `SSL_CERT_FILE` for corporate or private CA bundles; `codewhale doctor` reports stale uses of this setting.
-- `tool_schema_policy` (string, optional): `auto` (default) or `relaxed`. `auto` preserves incoming `strict` values when route-effective `strict_tool_mode` is off, and otherwise runs request-wide all-or-nothing strict projection (`strict: true` on every tool when all shape cleanly, or unshaped schemas with no wire `strict` key and authored `strict: true` cleared to `None` on fallback). `relaxed` sets engine-level `Tool.strict = Some(false)` on every selected tool without additional strict-schema preparation, even when `strict_tool_mode = true`; it does not change `tool_choice`. Provider-specific wire normalization and strict-flag stripping still apply, so this setting does not guarantee that every provider receives `function.strict = false` or an unchanged wire schema. This provider-neutral engine setting applies to parent and subagent requests.
+- `tool_schema_policy` (string, optional): `auto` (default) or `relaxed`. `auto` preserves incoming `strict` values when route-effective `strict_tool_mode` is off, and otherwise runs request-wide all-or-nothing strict projection (`strict: true` on every tool when all shape cleanly, or unshaped schemas with no wire `strict` key and authored `strict: true` cleared to `None` on fallback). `relaxed` sets engine-level `Tool.strict = Some(false)` on every selected tool without additional strict-schema preparation, even when `strict_tool_mode = true`; under route-gated `strict_tool_mode` it skips the all-strict commit check and forces parent `tool_choice: "required"` when thinking is disabled (omitted per Chat thinking rules when thinking is enabled/unset), while `strict_tool_mode` off leaves `tool_choice` unforced (`auto`). Provider-specific wire normalization and strict-flag stripping still apply, so this setting does not guarantee that every provider receives `function.strict = false` or an unchanged wire schema. This provider-neutral engine setting applies to parent and subagent requests.
 - `default_text_model` (string, optional): defaults to `deepseek-v4-pro` for DeepSeek and `deepseek-anthropic`, `gpt-5.6` for OpenAI, `grok-4.6` for xAI, `deepseek-ai/deepseek-v4-pro` for NVIDIA NIM, `deepseek-ai/deepseek-v4-flash` for AtlasCloud, `deepseek-reasoner` for Wanjie Ark, `DeepSeek-V4-Pro` for Volcengine Ark, `deepseek/deepseek-v4-pro` for OpenRouter and Novita, `mimo-v2.5-pro` for Xiaomi MiMo, `accounts/fireworks/models/deepseek-v4-pro` for Fireworks, `deepseek-ai/DeepSeek-V4-Pro` for SiliconFlow and DeepInfra, `trinity-large-thinking` for Arcee AI, `kimi-k3` for Moonshot, `MiniMax-M3` for MiniMax, `GLM-5.3` for Z.ai, `step-3.7-flash` for StepFun, `ernie-4.0-turbo-8k` for Qianfan, `fugu` for Sakana AI, `deepseek-ai/DeepSeek-V4-Pro` for SGLang/vLLM, `deepseek-v4-flash` for local Ollama, and `gpt-oss:120b` for Ollama Cloud. Hugging Face and Together AI both default to `deepseek-ai/DeepSeek-V4-Pro`; `openai-codex` defaults to `gpt-5.6`; `anthropic` defaults to `claude-sonnet-4-6`; `openmodel` defaults to `deepseek-v4-flash`. Current public DeepSeek IDs are `deepseek-v4-pro` and `deepseek-v4-flash`, both with 1M context windows, 384K max output, and thinking mode enabled by default. DeepSeek's live pricing/model page now labels the Pro backend `DeepSeek-V4-Pro-0813`; the callable API ID remains `deepseek-v4-pro`, so Codewhale does not send the backend label or the Claude Code-specific `deepseek-v4-pro[1m]` selector. DeepSeek retires `deepseek-chat` and `deepseek-reasoner` on July 24, 2026; direct first-party routes migrate both to `deepseek-v4-flash`, with omitted reasoning settings preserving their former non-thinking (`off`) and thinking (`high`) intent. Explicit `reasoning_effort` wins, and provider-owned ids on Wanjie Ark, aggregators, self-hosted runtimes, and custom endpoints are not globally rewritten. SiliconFlow retains its own mapping: `deepseek-reasoner` and `deepseek-r1` select its Pro model while `deepseek-chat` and `deepseek-v3` select Flash. Provider-specific mappings translate `deepseek-v4-pro` / `deepseek-v4-flash` to each provider's model ID where supported. OpenRouter also recognizes recent large IDs such as `arcee-ai/trinity-large-thinking`, `minimax/minimax-m3`, `minimax/minimax-m2.7`, `xiaomi/mimo-v2.5-pro`, `qwen/qwen3.6-flash`, `qwen/qwen3.6-35b-a3b`, `qwen/qwen3.6-max-preview`, `qwen/qwen3.6-27b`, `qwen/qwen3.6-plus`, `qwen/qwen3.7-max`, `google/gemma-4-31b-it`, `moonshotai/kimi-k2.7-code`, `moonshotai/kimi-k2.6`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`, and `nvidia/nemotron-3-ultra-550b-a55b`; direct Arcee uses bare IDs such as `trinity-large-thinking` and `trinity-large-preview`; direct Moonshot recognizes `kimi-k3`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, and `kimi-k2.6`. The exact Kimi Code endpoint recognizes bare `k3` for K3 and `kimi-for-coding` for K2.8 Preview, plus the K3.1 membership spellings `k3.1-pro` and `k3.1-pro-highspeed`; those membership IDs are distinct from the direct Moonshot IDs and are never rewritten across routes. Direct MiniMax recognizes `MiniMax-M3` and the documented M2.x chat model IDs; direct Z.ai recognizes `GLM-5.3` (the default), `GLM-5.2`, `GLM-5.1`, and `GLM-5-Turbo`, and OpenRouter recognizes the matching `z-ai/glm-5.1`, `z-ai/glm-5.2`, `z-ai/glm-5.3`, and `z-ai/glm-5-turbo` IDs — `GLM-5.3` has been live on the Z.ai Coding Plan since 2026-08-13; it inherits its catalog metadata from `GLM-5.2` until Z.ai publishes distinct 5.3 numbers and carries no price, and an explicit `GLM-5.2` selection keeps its own id; direct Sakana recognizes `fugu` and `fugu-ultra-20260615`; direct Xiaomi MiMo recognizes chat IDs `mimo-v2.5-pro`, `mimo-v2.5-pro-ultraspeed`, and `mimo-v2.5`, while TTS IDs are selected through `codewhale speech` / `tts`. Generic `openai`, `atlascloud`, `wanjie-ark`, `xiaomi-mimo`, `arcee`, `moonshot`, `minimax`, `openmodel`, `zai`, `stepfun`, `qianfan`, `sakana`, local Ollama, and Ollama Cloud model IDs are passed through unchanged after known aliases are normalized. OpenRouter and SiliconFlow provider configs with a custom `base_url` also preserve explicit model values, which lets OpenAI-compatible gateways accept bare model IDs. Use `/models` or `codewhale models` to discover live IDs from your configured endpoint. `CODEWHALE_MODEL` overrides this for a single process; `DEEPSEEK_MODEL` is the legacy alias.
 - TelecomJS uses `deepseek-v4-pro` only as a conservative pre-refresh fallback. Once its key-scoped `/models` catalog is available, the picker uses those live rows; Codewhale omits unsupported reasoning request fields on this route.
 - `reasoning_effort` (string, optional): `off`, `low`, `medium`, `high`, `max`, `xhigh`, or `ultracode`; defaults to the configured UI tier. DeepSeek Platform receives top-level `thinking` / `reasoning_effort` fields. Ollama Cloud's OpenAI-compatible Chat Completions route preserves its documented `none` / `low` / `medium` / `high` / `max` ladder (`off` is sent as `none`; `xhigh` and `ultracode` normalize to `max`). Direct xAI `grok-4.6` on exact `https://api.x.ai/v1` receives top-level `reasoning_effort = "low" | "medium" | "high" | "xhigh"`; `off` normalizes to `high`, `max`/`ultracode` to `xhigh`, and `auto` leaves the field omitted so xAI's documented default `high` applies. A custom xAI-compatible `base_url` does not inherit that dialect. Direct Moonshot `kimi-k3` on exact `https://api.moonshot.ai/v1` is always-thinking and receives only top-level `reasoning_effort = "low" | "high" | "max"`; `off` normalizes to `low`, and `medium` to `high`. Kimi Code membership `k3` on exact `https://api.kimi.com/coding/v1` instead receives nested `thinking.effort`, and its `off` setting also normalizes to enabled `low`. The K3.1 family inherits both dialects verbatim — direct `kimi-k3.1-pro[-highspeed]` takes the top-level ladder and membership `k3.1-pro[-highspeed]` the nested one, on either membership host — with the K3.1 `off` normalization documented by the vendor (disabled-thinking requests are refused for the family), and the membership route additionally strips `temperature`/`top_p` for every membership id listed above, not only the K3.1 family. On exact direct `kimi-k2.7-code[-highspeed]` routes, legacy `off` becomes `thinking: {type: enabled}` (the platform documents `enabled` as the only `thinking.type` these models accept) and no adjustable effort field remains; exact direct `kimi-k2.6` and both membership coding ids, `kimi-for-coding` and `kimi-for-coding-highspeed`, instead send `thinking: {"type": "disabled"}` (models-overview documents the disabled form for K2.6; the Kimi Code model-configuration page's "Check thinking behavior" note says the K3 series, K2.8 Preview, and K2.7 Code Highspeed are routed to K2.8 Preview without thinking when thinking is disabled — [Kimi Code model configuration](https://www.kimi.com/code/docs/en/kimi-code/models.html), fetched 2026-12-07; the model table's own Reasoning row lists `kimi-for-coding-highspeed` as `Thinking: ON`, so the routing note, not the table, is the source). Normal dispatched `auto` uses Codewhale's auto-reasoning selector and sends a concrete route-normalized tier; only an omitted reasoning setting leaves the provider default in control. Neighboring gateways and model/endpoint combinations retain the generic Moonshot contract. OpenAI Codex normalizes stale `off` to `low` and sends `max` / `ultracode` as Responses `xhigh`. Z.ai receives documented `thinking` controls and treats enabled thinking as the GLM coding high/max lane. NVIDIA NIM receives equivalent settings through `chat_template_kwargs`.
