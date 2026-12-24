@@ -341,6 +341,11 @@ pub enum Op {
         policy: String,
     },
 
+    /// Update the strict-tool-mode flag for subsequent turns.
+    SetStrictToolMode {
+        enabled: bool,
+    },
+
     /// `SearchProvider` in snake_case.
     SetSearchProvider {
         provider: String,
@@ -457,6 +462,7 @@ pub const OP_KINDS: &[&str] = &[
     "set_stream_chunk_timeout",
     "set_subagent_runtime_config",
     "set_tool_schema_policy",
+    "set_strict_tool_mode",
     "set_search_provider",
     "set_fleet_roster",
     "sync_session",
@@ -503,6 +509,7 @@ impl Op {
             Self::SetStreamChunkTimeout { .. } => "set_stream_chunk_timeout",
             Self::SetSubagentRuntimeConfig { .. } => "set_subagent_runtime_config",
             Self::SetToolSchemaPolicy { .. } => "set_tool_schema_policy",
+            Self::SetStrictToolMode { .. } => "set_strict_tool_mode",
             Self::SetSearchProvider { .. } => "set_search_provider",
             Self::SetFleetRoster { .. } => "set_fleet_roster",
             Self::SyncSession { .. } => "sync_session",
@@ -669,6 +676,7 @@ mod tests {
             Op::SetToolSchemaPolicy {
                 policy: "relaxed".into(),
             },
+            Op::SetStrictToolMode { enabled: true },
             Op::SetSearchProvider {
                 provider: "brave".into(),
             },

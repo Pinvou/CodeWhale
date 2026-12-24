@@ -4347,6 +4347,9 @@ impl Engine {
                     Op::SetToolSchemaPolicy { policy } => {
                         self.apply_tool_schema_policy(policy);
                     }
+                    Op::SetStrictToolMode { enabled } => {
+                        self.apply_strict_tool_mode(enabled);
+                    }
                     Op::SetSearchProvider { provider } => {
                         self.config.search_provider = provider;
                     }
@@ -8717,6 +8720,24 @@ impl Engine {
     fn apply_tool_schema_policy(&mut self, policy: crate::config::ToolSchemaPolicy) {
         if self.config.tool_schema_policy != policy {
             self.config.tool_schema_policy = policy;
+            self.declare_prefix_change_if_unset("tool_surface");
+        }
+    }
+
+    /// Apply the strict-tool-mode flag to every runtime surface that reads it.
+    ///
+    /// The turn surface and previews read `self.config.strict_tool_mode`, and
+    /// off-turn follow-up runtimes built from `self.api_config` (before the next
+    /// route install) read `self.api_config.strict_tool_mode`, so both copies
+    /// move together here. Per-turn child `SubAgentRuntime`s receive
+    /// `TurnRouteContext.api_config` built from `route.config` and converge from
+    /// the reloaded shared config, not from `self.api_config`. Only a
+    /// parent-surface change invalidates the pinned prefix.
+    fn apply_strict_tool_mode(&mut self, enabled: bool) {
+        let surface_changed = self.config.strict_tool_mode != enabled;
+        self.config.strict_tool_mode = enabled;
+        self.api_config.strict_tool_mode = Some(enabled);
+        if surface_changed {
             self.declare_prefix_change_if_unset("tool_surface");
         }
     }
