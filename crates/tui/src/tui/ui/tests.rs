@@ -3869,6 +3869,80 @@ fn create_test_app() -> App {
     app
 }
 
+/// A loaded session on a wire-selected dual-wire route (`wire = "anthropic"`
+/// on minimax) must install the vendor Anthropic base URL and limits in the
+/// active route state via `resolve_loaded_session_route`, and the wire
+/// override paired with that URL resolves an Anthropic Messages candidate
+/// (`messages` endpoint key), not a Chat candidate on the Anthropic URL. A
+/// route without the wire override must instead install Chat's base URL.
+#[test]
+fn resolve_loaded_session_route_threads_wire_selected_endpoint() {
+    let _home = SettingsHomeGuard::new();
+    let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+    let _minimax_anthropic_base =
+        crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+    let mut app = create_test_app();
+    app.set_provider_identity(ApiProvider::Minimax, "minimax");
+    app.model = "MiniMax-M3".to_string();
+    app.auto_model = false;
+
+    let anthropic: Config = toml::from_str(
+        r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+api_key = "session-restore-key"
+model = "MiniMax-M3"
+"#,
+    )
+    .expect("minimax wire config parses");
+    super::session_state::resolve_loaded_session_route(&mut app, &anthropic);
+    assert_eq!(
+        app.active_route_base_url,
+        crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        "restored wire-selected route must expose the vendor Anthropic endpoint"
+    );
+    assert!(
+        app.active_route_limits.is_some(),
+        "the restored route installs its resolved limits"
+    );
+    // `App` stores base URL + limits rather than protocol, so also pin the
+    // wire-true candidate (`protocol` + `endpoint_key`) that session restore's
+    // base URL and wire override pair mints — not just the base URL, which
+    // already resolved to `/anthropic` at base with a Chat protocol.
+    let candidate = crate::route_runtime::resolve_route_candidate_with_context_metadata(
+        app.api_provider,
+        Some(&app.model),
+        Some("MiniMax-M3"),
+        Some(anthropic.deepseek_base_url()),
+        None,
+        None,
+        crate::route_runtime::route_wire_override_for(&anthropic, app.api_provider),
+    )
+    .expect("restored wire candidate resolves");
+    assert_eq!(
+        candidate.candidate.protocol(),
+        codewhale_config::provider::WireFormat::AnthropicMessages
+    );
+    assert_eq!(candidate.candidate.endpoint().endpoint_key, "messages");
+
+    let chat: Config = toml::from_str(
+        r#"
+provider = "minimax"
+[providers.minimax]
+api_key = "session-restore-key"
+model = "MiniMax-M3"
+"#,
+    )
+    .expect("minimax chat config parses");
+    super::session_state::resolve_loaded_session_route(&mut app, &chat);
+    assert_eq!(
+        app.active_route_base_url,
+        crate::config::DEFAULT_MINIMAX_BASE_URL,
+        "an unchosen wire key keeps the Chat endpoint"
+    );
+}
+
 #[test]
 fn autosave_snapshot_sanitizes_a_poisoned_live_root_set() {
     // Round-39 minor 11: the autosave belt's non-identity case — a live set

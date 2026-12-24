@@ -55,7 +55,6 @@ pub(crate) fn route_identity_for_model(
     provider: ApiProvider,
     model: &str,
 ) -> ProviderRouteIdentity {
-    let configured = config.provider_config_for(provider);
     let provider_id = if provider == ApiProvider::Custom {
         config
             .provider
@@ -69,25 +68,13 @@ pub(crate) fn route_identity_for_model(
     let endpoint = if provider == config.api_provider() {
         config.deepseek_base_url()
     } else {
-        configured
-            .and_then(|entry| entry.base_url.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| {
-                if provider == ApiProvider::Moonshot
-                    && configured.is_some_and(|entry| {
-                        entry
-                            .auth_mode
-                            .as_deref()
-                            .is_some_and(crate::config::auth_mode_uses_kimi_imported_token)
-                    })
-                {
-                    crate::config::DEFAULT_KIMI_CODE_BASE_URL
-                } else {
-                    provider.default_base_url()
-                }
-            })
-            .to_string()
+        // Derive the identity endpoint from exactly what the readiness probe
+        // below dials (wire- and env-aware). The raw table/default derivation
+        // this replaces ignored the wire override, so a mid-session wire
+        // toggle matched health evidence recorded against the other endpoint.
+        // `base_url_for_route` keeps the Kimi imported-token default for
+        // Moonshot, preserving the special case handled here before.
+        config.base_url_for_route(provider)
     }
     .trim_end_matches('/')
     .to_string();
@@ -374,47 +361,40 @@ fn readiness_route_request(
     let active_model = (provider == config.api_provider())
         .then(|| config.default_model())
         .filter(|model| !model.trim().is_empty() && !model.eq_ignore_ascii_case("auto"));
+    let wire_table = if kind == codewhale_config::ProviderKind::Custom {
+        config.provider.as_deref().unwrap_or("custom")
+    } else {
+        kind.as_str()
+    };
     RouteRequest {
         explicit_provider: Some(kind),
         model_selector: configured_model.or(active_model).map(LogicalModelRef::from),
         saved_provider_model: None,
-        base_url_override: if provider == config.api_provider() {
-            Some(config.deepseek_base_url())
-        } else if provider == ApiProvider::Custom && config.uses_legacy_literal_custom_route() {
-            config
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        } else {
-            configured
-                .and_then(|entry| entry.base_url.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        },
+        // Resolve the same endpoint a turn would bind: `base_url_for_route`
+        // is identity-aware and applies the per-config `wire` dialect for the
+        // Fixed dual-wire families (e.g. Minimax `wire = "anthropic"` selects
+        // the vendor Anthropic host) even when the target provider is not the
+        // ambient selection. Passing the resolver's Chat default instead would
+        // pair an AnthropicMessages protocol with a Chat URL.
+        base_url_override: Some(config.base_url_for_route(provider)),
         limit_overrides: Vec::new(),
 
         // Validate the same wire the per-turn route would mint: read the
         // dialect of the same table `provider_config_for` resolves above (the
-        // ambient selection, which also supplies the base URL in every arm),
-        // so preflight cannot disagree with the client this readiness
-        // describes. Identity-pinned tables are validated by the route
-        // layer's identity-scoped resolution instead. Outcome-identical
-        // today (Custom validation is protocol-independent), pinned against
-        // future drift. The ambient selection's name labels the dialect
-        // warning when the table's `wire` is a typo.
-        wire_override: (kind == codewhale_config::ProviderKind::Custom)
-            .then(|| {
-                configured.and_then(|entry| {
-                    codewhale_config::provider::wire_dialect_override(
-                        config.provider.as_deref().unwrap_or("custom"),
-                        entry.wire.as_deref(),
-                    )
-                })
-            })
-            .flatten(),
+        // ambient selection, which also supplies the base URL), so preflight
+        // cannot disagree with the client this readiness describes.
+        // Identity-pinned tables are validated by the route layer's
+        // identity-scoped resolution instead. Outcome-identical today
+        // (validation is protocol-independent), pinned against future drift.
+        // The shared config mapping owns the kind list and accepted dialects,
+        // so a typo warns with the same table label as the runtime route.
+        wire_override: configured.and_then(|entry| {
+            codewhale_config::provider::provider_wire_override_for(
+                kind,
+                wire_table,
+                entry.wire.as_deref(),
+            )
+        }),
     }
 }
 
@@ -779,6 +759,146 @@ mod tests {
         );
     }
 
+    /// A Fixed dual-wire `wire = "anthropic"` table must mint the same
+    /// Messages candidate a turn would bind — protocol, endpoint key, and
+    /// wire-selected Anthropic base URL — not the descriptor's Chat pair.
+    #[test]
+    fn readiness_threads_fixed_dual_wire_anthropic_dialect() {
+        let _lock = crate::test_support::lock_test_env();
+        let config: crate::config::Config = toml::from_str(
+            r#"
+provider = "minimax"
+[providers.minimax]
+wire = "anthropic"
+api_key = "readiness-key"
+"#,
+        )
+        .expect("minimax wire config parses");
+        let request = readiness_route_request(
+            &config,
+            ApiProvider::Minimax,
+            codewhale_config::ProviderKind::Minimax,
+            Some("MiniMax-M3"),
+        );
+        assert_eq!(
+            request.wire_override,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+        );
+        assert_eq!(
+            request.base_url_override.as_deref(),
+            Some(crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL)
+        );
+        let candidate = RouteResolver::new()
+            .resolve(&request)
+            .expect("fixed dual-wire readiness request resolves");
+        assert_eq!(
+            candidate.protocol(),
+            codewhale_config::route::RequestProtocol::AnthropicMessages
+        );
+        assert_eq!(candidate.endpoint().endpoint_key, "messages");
+        assert_eq!(
+            candidate.endpoint().base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+        );
+    }
+
+    /// A non-active Fixed dual-wire provider must still resolve its
+    /// wire-selected Anthropic base URL for readiness: pairing Messages with
+    /// the Chat default URL violates the same-route invariant before preflight.
+    #[test]
+    fn readiness_non_active_fixed_dual_wire_anthropic_uses_wire_aware_base_url() {
+        let _lock = crate::test_support::lock_test_env();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let config: crate::config::Config = toml::from_str(
+            r#"
+provider = "deepseek"
+[providers.minimax]
+wire = "anthropic"
+api_key = "readiness-key"
+"#,
+        )
+        .expect("non-active minimax wire config parses");
+        assert_ne!(config.api_provider(), ApiProvider::Minimax);
+        let request = readiness_route_request(
+            &config,
+            ApiProvider::Minimax,
+            codewhale_config::ProviderKind::Minimax,
+            Some("MiniMax-M3"),
+        );
+        assert_eq!(
+            request.base_url_override.as_deref(),
+            Some(crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL)
+        );
+        assert_eq!(
+            request.wire_override,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+        );
+        let candidate = RouteResolver::new()
+            .resolve(&request)
+            .expect("non-active fixed dual-wire readiness request resolves");
+        assert_eq!(
+            candidate.protocol(),
+            codewhale_config::route::RequestProtocol::AnthropicMessages
+        );
+        assert_eq!(candidate.endpoint().endpoint_key, "messages");
+        assert_eq!(
+            candidate.endpoint().base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+        );
+    }
+
+    #[test]
+    fn readiness_threads_modelstudio_wire_anthropic_to_the_vendor_endpoint() {
+        let _lock = crate::test_support::lock_test_env();
+        for (body, expected_url) in [
+            (
+                r#"
+provider = "modelstudio-token-plan"
+[providers.modelstudio_token_plan]
+wire = "anthropic"
+api_key = "readiness-key"
+"#,
+                crate::config::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+            ),
+            (
+                r#"
+provider = "modelstudio-coding-plan"
+[providers.modelstudio_coding_plan]
+wire = "anthropic"
+api_key = "readiness-key"
+"#,
+                crate::config::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+            ),
+        ] {
+            let config: crate::config::Config =
+                toml::from_str(body).expect("modelstudio wire config parses");
+            let provider = config.api_provider();
+            let kind = provider.kind().expect("modelstudio provider kind");
+            let request = readiness_route_request(&config, provider, kind, Some("qwen3.8-max"));
+            assert_eq!(
+                request.wire_override,
+                Some(codewhale_config::provider::WireFormat::AnthropicMessages)
+            );
+            assert_eq!(request.base_url_override.as_deref(), Some(expected_url));
+            assert!(route_is_valid_for_model(
+                &config,
+                provider,
+                Some("qwen3.8-max")
+            ));
+            let candidate = RouteResolver::new()
+                .resolve(&request)
+                .expect("modelstudio readiness request resolves");
+            assert_eq!(
+                candidate.protocol(),
+                codewhale_config::route::RequestProtocol::AnthropicMessages
+            );
+            assert_eq!(candidate.endpoint().endpoint_key, "messages");
+            assert_eq!(candidate.endpoint().base_url, expected_url);
+        }
+    }
+
     /// A `wire = "responses"` custom table must keep validating through
     /// `route_is_valid_for_model`: the wire threading must never turn into a
     /// resolution failure. Outcome-identical with the override today
@@ -1014,6 +1134,43 @@ mod tests {
                 &checks,
             ),
             ResolvedProviderReadiness::ExternalConsentPendingSelection
+        );
+    }
+
+    #[test]
+    fn readiness_identity_flips_with_a_mid_session_wire_toggle() {
+        // Round-2 pin for the identity fix: a probe success recorded under
+        // the chat endpoint must NOT satisfy the wire-selected endpoint after
+        // a mid-session `wire = "anthropic"` toggle — the identity endpoint
+        // derivation is wire-aware (the same derivation the probe dials), so
+        // the toggle misses the recorded check and the row falls back to
+        // attemptable SavedUnchecked instead of serving stale cross-wire
+        // evidence.
+        let mut config = crate::config::Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                minimax: crate::config::ProviderConfig {
+                    api_key: Some("k".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut checks = ProviderReadinessSnapshot::default();
+        checks.record_models_probe_success(&config, ApiProvider::Minimax, "MiniMax-M3");
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
+            ResolvedProviderReadiness::ConnectionCheckedModelUnchecked
+        );
+
+        if let Some(providers) = config.providers.as_mut() {
+            providers.minimax.wire = Some("anthropic".to_string());
+        }
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
+            ResolvedProviderReadiness::SavedUnchecked,
+            "a mid-session wire toggle must not serve chat-endpoint evidence"
         );
     }
 

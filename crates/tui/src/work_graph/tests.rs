@@ -1166,6 +1166,73 @@ fn restored_named_gateway_accepts_truthful_effective_unavailable() {
 }
 
 #[test]
+fn restored_legacy_minimax_m3_anthropic_unavailable_off_auto_and_high_restore() {
+    for requested in [
+        ReasoningEffortTier::Off,
+        ReasoningEffortTier::Auto,
+        ReasoningEffortTier::High,
+    ] {
+        let mut snapshot = seeded().into_snapshot();
+        snapshot
+            .activities
+            .push_bounded(WorkActivityEvent::ReasoningEffortChanged {
+                requested,
+                effective: ReasoningEffortTier::Unavailable,
+                provider_kind: Some(crate::config::ApiProvider::Minimax),
+                provider: crate::config::ApiProvider::Minimax.as_str().to_string(),
+                endpoint_identity: Some("https://api.minimax.io/anthropic".to_string()),
+                model: Some("MiniMax-M3".to_string()),
+                ts: 10,
+                operation: None,
+            });
+        let wire = serde_json::to_string(&snapshot).expect("serialize legacy snapshot");
+        let restored: WorkGraphSnapshot =
+            serde_json::from_str(&wire).expect("restore legacy minimax snapshot");
+        validate(&restored)
+            .expect("base-era minimax anthropic M3 Unavailable snapshot must validate");
+    }
+}
+
+#[test]
+fn restored_non_target_routes_do_not_receive_legacy_minimax_tolerance() {
+    // Legacy `MinimaxAnthropic` already recorded Off as Off at base; a forged
+    // Unavailable receipt on it must not borrow the `Minimax` upgrade path.
+    let mut legacy_kind = seeded().into_snapshot();
+    legacy_kind
+        .activities
+        .push_bounded(WorkActivityEvent::ReasoningEffortChanged {
+            requested: ReasoningEffortTier::Off,
+            effective: ReasoningEffortTier::Unavailable,
+            provider_kind: Some(crate::config::ApiProvider::MinimaxAnthropic),
+            provider: crate::config::ApiProvider::MinimaxAnthropic
+                .as_str()
+                .to_string(),
+            endpoint_identity: Some("https://api.minimax.io/anthropic".to_string()),
+            model: Some("MiniMax-M3".to_string()),
+            ts: 10,
+            operation: None,
+        });
+    let report = validate(&legacy_kind).expect_err("minimax-anthropic Off/Unavailable must fail");
+    assert!(report.contains_code(ValidationCode::Structural));
+
+    let mut padded = seeded().into_snapshot();
+    padded
+        .activities
+        .push_bounded(WorkActivityEvent::ReasoningEffortChanged {
+            requested: ReasoningEffortTier::Off,
+            effective: ReasoningEffortTier::Unavailable,
+            provider_kind: Some(crate::config::ApiProvider::Minimax),
+            provider: crate::config::ApiProvider::Minimax.as_str().to_string(),
+            endpoint_identity: Some(" https://api.minimax.io/anthropic ".to_string()),
+            model: Some("MiniMax-M3".to_string()),
+            ts: 10,
+            operation: None,
+        });
+    let report = validate(&padded).expect_err("padded endpoint must not receive tolerance");
+    assert!(report.contains_code(ValidationCode::Structural));
+}
+
+#[test]
 fn pre_wg3_proposal_shape_deserializes_with_empty_delta_extensions() {
     let proposal = WorkGraphProposal {
         id: ProposalId::derive(SESSION, "legacy-proposal"),

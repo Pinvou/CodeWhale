@@ -1242,6 +1242,8 @@ struct EnvGuard {
     minimax_base_url: Option<OsString>,
     minimax_anthropic_base_url: Option<OsString>,
     minimax_model: Option<OsString>,
+    modelstudio_api_key: Option<OsString>,
+    dashscope_api_key: Option<OsString>,
     sakana_api_key: Option<OsString>,
     fugu_api_key: Option<OsString>,
     sakana_base_url: Option<OsString>,
@@ -1416,6 +1418,8 @@ impl EnvGuard {
             minimax_base_url: env::var_os("MINIMAX_BASE_URL"),
             minimax_anthropic_base_url: env::var_os("MINIMAX_ANTHROPIC_BASE_URL"),
             minimax_model: env::var_os("MINIMAX_MODEL"),
+            modelstudio_api_key: env::var_os("MODELSTUDIO_API_KEY"),
+            dashscope_api_key: env::var_os("DASHSCOPE_API_KEY"),
             sakana_api_key: env::var_os("SAKANA_API_KEY"),
             fugu_api_key: env::var_os("FUGU_API_KEY"),
             sakana_base_url: env::var_os("SAKANA_BASE_URL"),
@@ -1554,6 +1558,8 @@ impl EnvGuard {
             env::remove_var("MINIMAX_BASE_URL");
             env::remove_var("MINIMAX_ANTHROPIC_BASE_URL");
             env::remove_var("MINIMAX_MODEL");
+            env::remove_var("MODELSTUDIO_API_KEY");
+            env::remove_var("DASHSCOPE_API_KEY");
             env::remove_var("SAKANA_API_KEY");
             env::remove_var("FUGU_API_KEY");
             env::remove_var("SAKANA_BASE_URL");
@@ -1733,6 +1739,8 @@ impl Drop for EnvGuard {
                 self.minimax_anthropic_base_url.take(),
             );
             Self::restore_var("MINIMAX_MODEL", self.minimax_model.take());
+            Self::restore_var("MODELSTUDIO_API_KEY", self.modelstudio_api_key.take());
+            Self::restore_var("DASHSCOPE_API_KEY", self.dashscope_api_key.take());
             Self::restore_var("SAKANA_API_KEY", self.sakana_api_key.take());
             Self::restore_var("FUGU_API_KEY", self.fugu_api_key.take());
             Self::restore_var("SAKANA_BASE_URL", self.sakana_base_url.take());
@@ -6096,11 +6104,42 @@ fn bare_minimax_official_hosts_share_credentials_and_model_normalization() {
             "official MiniMax host must share the provider model namespace: {base}"
         );
     }
+    // `wire = "anthropic"` makes `/anthropic` a first-party Messages endpoint
+    // sharing MiniMax credentials and model namespace, while
+    // `is_exact_minimax_chat_route` still excludes it from the Chat gate.
+    for anthropic_official in [
+        "https://api.minimax.io/anthropic",
+        "https://api.minimaxi.com/anthropic",
+        "https://api.minimax.io/anthropic/",
+        "HTTPS://API.MINIMAX.IO/anthropic",
+    ] {
+        assert!(
+            crate::provider_base_url_is_official(ProviderKind::Minimax, anthropic_official),
+            "official MiniMax Anthropic endpoint must be official: {anthropic_official}"
+        );
+        assert!(
+            !crate::provider_preserves_custom_base_url_model(
+                ProviderKind::Minimax,
+                anthropic_official
+            ),
+            "official MiniMax Anthropic endpoint must share model namespace: {anthropic_official}"
+        );
+        assert!(
+            !crate::provider::is_exact_minimax_chat_route(
+                ProviderKind::Minimax,
+                anthropic_official
+            ),
+            "/anthropic stays outside the exact Chat route gate: {anthropic_official}"
+        );
+    }
     for custom in [
         "https://api.minimax.io/v1/preview",
         "https://api.minimaxi.com/v1/preview",
-        "https://api.minimax.io/anthropic",
-        "https://api.minimaxi.com/anthropic",
+        "https://api.minimax.io/Anthropic",
+        "https://api.minimaxi.com/ANTHROPIC",
+        " https://api.minimax.io/anthropic",
+        "https://api.minimax.io/anthropic ",
+        " https://api.minimaxi.com/anthropic ",
         "https://api.minimax.io/v1/v1",
         "https://api.minimax.io//v1",
         "http://api.minimax.io",
@@ -6227,6 +6266,270 @@ model = "MiniMax-M2.7"
     assert_eq!(resolved.provider, ProviderKind::Minimax);
     assert_eq!(resolved.base_url, DEFAULT_MINIMAX_ANTHROPIC_BASE_URL);
     assert_eq!(resolved.model, "MiniMax-M2.7");
+    let route = resolved.route.as_ref().expect("runtime route receipt");
+    assert_eq!(route.protocol(), provider::WireFormat::AnthropicMessages);
+    assert_eq!(route.endpoint().endpoint_key, "messages");
+    assert_eq!(
+        route.endpoint().base_url,
+        DEFAULT_MINIMAX_ANTHROPIC_BASE_URL
+    );
+}
+
+#[test]
+fn fixed_dual_wire_receipts_mint_wire_true_candidates() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    let fixtures = [
+        (
+            "minimax",
+            "provider = \"minimax\"\n\n[providers.minimax]\nwire = \"anthropic\"\napi_key = \"receipt-wire-key\"\n",
+            ProviderKind::Minimax,
+            DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        ),
+        (
+            "modelstudio-token-plan",
+            "provider = \"modelstudio-token-plan\"\n\n[providers.modelstudio_token_plan]\nwire = \"anthropic\"\napi_key = \"receipt-wire-key\"\n",
+            ProviderKind::ModelstudioTokenPlan,
+            MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+        ),
+        (
+            "modelstudio-coding-plan",
+            "provider = \"modelstudio-coding-plan\"\n\n[providers.modelstudio_coding_plan]\nwire = \"anthropic\"\napi_key = \"receipt-wire-key\"\n",
+            ProviderKind::ModelstudioCodingPlan,
+            MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ),
+    ];
+    for (label, body, kind, expected_url) in fixtures {
+        let config: ConfigToml = toml::from_str(body).expect("fixed dual-wire config parses");
+        let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+        assert_eq!(resolved.provider, kind, "{label}");
+        assert_eq!(resolved.base_url, expected_url, "{label}");
+        let route = resolved.route.as_ref().expect("runtime route receipt");
+        assert_eq!(
+            route.protocol(),
+            provider::WireFormat::AnthropicMessages,
+            "{label}: the receipt protocol must follow the wire-selected endpoint"
+        );
+        assert_eq!(route.endpoint().endpoint_key, "messages", "{label}");
+        assert_eq!(route.endpoint().base_url, expected_url, "{label}");
+    }
+}
+
+#[test]
+fn fixed_dual_wire_non_anthropic_wire_values_keep_the_chat_route() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for (kind, table, chat_url) in [
+        (ProviderKind::Minimax, "minimax", DEFAULT_MINIMAX_BASE_URL),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "modelstudio-token-plan",
+            DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "modelstudio-coding-plan",
+            DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+        ),
+    ] {
+        for wire in ["responses", "chat"] {
+            let mut config = ConfigToml {
+                provider: kind,
+                ..ConfigToml::default()
+            };
+            let entry = match kind {
+                ProviderKind::Minimax => &mut config.providers.minimax,
+                ProviderKind::ModelstudioTokenPlan => &mut config.providers.modelstudio_token_plan,
+                ProviderKind::ModelstudioCodingPlan => {
+                    &mut config.providers.modelstudio_coding_plan
+                }
+                _ => unreachable!(),
+            };
+            entry.wire = Some(wire.to_string());
+            entry.api_key = Some("receipt-wire-key".to_string());
+
+            let resolved = config.resolve_runtime_options(&CliRuntimeOverrides::default());
+            assert_eq!(resolved.base_url, chat_url, "{table} wire={wire}");
+            let route = resolved.route.as_ref().expect("runtime route receipt");
+            assert_eq!(
+                route.protocol(),
+                provider::WireFormat::ChatCompletions,
+                "{table} wire={wire}: fixed families accept only Anthropic overrides"
+            );
+            assert_eq!(route.endpoint().endpoint_key, "chat", "{table} wire={wire}");
+        }
+    }
+}
+
+/// The wire-selected Anthropic endpoints are official members of each fixed
+/// dual-wire family: a key resolved from the secret store must still be
+/// available without an explicit `base_url`, instead of the route being
+/// classified custom and dropping ambient/keyring credentials.
+#[test]
+fn wire_selected_anthropic_endpoints_are_official_and_keep_secret_store_credentials() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for (kind, urls) in [
+        (
+            ProviderKind::Minimax,
+            [DEFAULT_MINIMAX_BASE_URL, DEFAULT_MINIMAX_ANTHROPIC_BASE_URL],
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            [
+                DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+                MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+            ],
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            [
+                DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+                MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+            ],
+        ),
+    ] {
+        for base_url in urls {
+            assert!(
+                provider_base_url_is_official(kind, base_url),
+                "{kind:?}: {base_url} must be an official endpoint"
+            );
+            assert!(
+                !provider_preserves_custom_base_url_model(kind, base_url),
+                "{kind:?}: {base_url} must keep the official model namespace"
+            );
+        }
+        assert!(!provider_base_url_is_official(
+            kind,
+            "https://neighbor.example.test/v1"
+        ));
+    }
+
+    for (kind, set_wire) in [
+        (ProviderKind::Minimax, "minimax"),
+        (ProviderKind::ModelstudioTokenPlan, "modelstudio_token_plan"),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "modelstudio_coding_plan",
+        ),
+    ] {
+        let store = Arc::new(RecordingSecretsStore::with_value("secret-store-key"));
+        let secrets = Secrets::new(store);
+        let mut config = ConfigToml {
+            provider: kind,
+            ..ConfigToml::default()
+        };
+        match set_wire {
+            "minimax" => config.providers.minimax.wire = Some("anthropic".to_string()),
+            "modelstudio_token_plan" => {
+                config.providers.modelstudio_token_plan.wire = Some("anthropic".to_string())
+            }
+            "modelstudio_coding_plan" => {
+                config.providers.modelstudio_coding_plan.wire = Some("anthropic".to_string())
+            }
+            _ => unreachable!(),
+        }
+
+        let resolved =
+            config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+        assert_eq!(resolved.provider, kind);
+        assert_eq!(
+            resolved.api_key.as_deref(),
+            Some("secret-store-key"),
+            "{kind:?}: wire-selected Anthropic endpoint must not skip the secret store"
+        );
+        assert_eq!(
+            resolved.api_key_source,
+            Some(RuntimeApiKeySource::Keyring),
+            "{kind:?}"
+        );
+        let route = resolved.route.as_ref().expect("runtime route receipt");
+        assert_eq!(
+            route.protocol(),
+            provider::WireFormat::AnthropicMessages,
+            "{kind:?}"
+        );
+        assert_eq!(route.endpoint().endpoint_key, "messages", "{kind:?}");
+    }
+}
+
+#[test]
+fn modelstudio_cross_plan_urls_share_officialness_and_keep_keys() {
+    let _lock = env_lock();
+    let _env = EnvGuard::without_deepseek_runtime_overrides();
+    for kind in [
+        ProviderKind::ModelstudioTokenPlan,
+        ProviderKind::ModelstudioCodingPlan,
+    ] {
+        for official in [
+            DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+            MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+            DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+            MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ] {
+            assert!(
+                provider_base_url_is_official(kind, official),
+                "{kind:?}: cross-plan URL {official} must be official"
+            );
+            assert!(
+                !provider_preserves_custom_base_url_model(kind, official),
+                "{kind:?}: cross-plan URL {official} must keep model namespace"
+            );
+            let padded = format!(" {official} ");
+            assert!(
+                !provider_base_url_is_official(kind, &padded),
+                "{kind:?}: padded URL must not be official"
+            );
+            let upper_path = official.replace("apps/anthropic", "Apps/Anthropic");
+            if upper_path != official {
+                assert!(
+                    !provider_base_url_is_official(kind, &upper_path),
+                    "{kind:?}: case-changed path must not be official: {upper_path}"
+                );
+            }
+        }
+    }
+
+    let mut config: ConfigToml = toml::from_str(
+        r#"
+provider = "modelstudio-token-plan"
+
+[providers.modelstudio_token_plan]
+mode = "coding-plan"
+wire = "anthropic"
+api_key = "cross-plan-literal-key"
+model = "qwen3.8-max"
+"#,
+    )
+    .expect("cross-plan modelstudio config parses");
+    let secrets = Secrets::new(Arc::new(RecordingSecretsStore::with_entries(&[(
+        "modelstudio-token-plan",
+        "modelstudio-store-key",
+    )])));
+    let resolved =
+        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(
+        resolved.base_url,
+        MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL
+    );
+    assert_eq!(
+        resolved.api_key.as_deref(),
+        Some("cross-plan-literal-key"),
+        "cross-plan official URL must not drop literal config api_key"
+    );
+    assert!(!provider_preserves_custom_base_url_model(
+        ProviderKind::ModelstudioTokenPlan,
+        &resolved.base_url
+    ));
+
+    config.providers.modelstudio_token_plan.api_key = None;
+    let resolved_keyring =
+        config.resolve_runtime_options_with_secrets(&CliRuntimeOverrides::default(), &secrets);
+    assert_eq!(
+        resolved_keyring.api_key.as_deref(),
+        Some("modelstudio-store-key"),
+        "cross-plan official URL must read the shared Model Studio secret slot"
+    );
 }
 
 #[test]
@@ -9189,6 +9492,7 @@ fn resolved_runtime_options_mints_a_route_candidate() {
 /// `wire_override` must fail this pin.
 #[test]
 fn resolved_runtime_options_threads_the_custom_tables_wire() {
+    let _lock = env_lock();
     let resolved = |wire: &str| -> crate::route::ReadyRouteCandidate {
         let config: ConfigToml = toml::from_str(&format!(
             r#"
@@ -9227,6 +9531,37 @@ model = "gpt-6-sol"
         crate::provider::WireFormat::ChatCompletions
     );
     assert_eq!(chat.endpoint().endpoint_key, "chat");
+}
+
+/// The per-provider `wire` key must survive a serialize/re-parse round trip
+/// verbatim, and an absent key must stay `None` (never materialize a default
+/// dialect string). A save path that drops or rewrites the key would silently
+/// move a fixed dual-wire table back to the Chat endpoint.
+#[test]
+fn provider_config_wire_round_trips_and_defaults_to_none() {
+    let parsed: ProviderConfigToml =
+        toml::from_str("wire = \"anthropic\"").expect("wire table parses");
+    assert_eq!(parsed.wire.as_deref(), Some("anthropic"));
+    let serialized = toml::to_string(&parsed).expect("wire table serializes");
+    let reparsed: ProviderConfigToml =
+        toml::from_str(&serialized).expect("serialized wire table reparses");
+    assert_eq!(
+        reparsed.wire.as_deref(),
+        Some("anthropic"),
+        "wire must round-trip verbatim: {serialized}"
+    );
+
+    let missing: ProviderConfigToml =
+        toml::from_str("model = \"m\"").expect("wire-less table parses");
+    assert_eq!(missing.wire, None);
+    let missing_serialized = toml::to_string(&missing).expect("wire-less table serializes");
+    let missing_reparsed: ProviderConfigToml =
+        toml::from_str(&missing_serialized).expect("serialized wire-less table reparses");
+    assert_eq!(missing_reparsed.wire, None);
+    assert!(
+        !missing_serialized.contains("wire"),
+        "missing wire must stay absent, not serialize a default: {missing_serialized}"
+    );
 }
 
 /// The receipt's unrecognized-dialect warning must name the table the

@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P dans /provider ; C-t teste /models sans traiter 2xx comme modèle prêt",
   "ProviderConnectionChecked": "Connexion vérifiée (/models a renvoyé 2xx). La disponibilité du modèle n'a pas été vérifiée.",
   "ProviderConnectionCheckedPickModel": "Connexion vérifiée (/models a renvoyé 2xx). Choisissez un modèle par défaut ; la disponibilité du modèle n'a pas été vérifiée.",
+  "ProviderKeyAcceptedPickModel": "Clé acceptée ; elle sera vérifiée à la première requête. Choisissez un modèle par défaut ; la disponibilité du modèle n'a pas été vérifiée.",
+  "ProviderTestConnectionWireProbeSkipped": "Sur cette route, {provider} utilise le protocole Messages ; la sonde /models a été ignorée, l'accessibilité n'a donc pas été vérifiée.",
   "ProviderTestConnectionNeedKey": "Aucune clé API enregistrée pour {provider}. Saisissez une clé, puis appuyez sur T pour tester la connexion.",
   "ProviderTestConnectionFailed": "Échec de la vérification de connexion de {provider} : {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} n'a pas de point de terminaison /models ; l'accessibilité n'a pas été sondée.",

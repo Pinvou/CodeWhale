@@ -19,7 +19,7 @@ use codewhale_agent::ModelRegistry;
 use codewhale_config::{
     ConfigApiKeyValueKind, ConfigToml, ProviderKind, auth_mode_disables_api_key,
     classify_config_api_key_value, deepseek_base_url_is_canonical_beta, is_upstream_auth_header,
-    provider::{WireFormat, wire_dialect_override},
+    provider::{WireFormat, provider_wire_override_for},
     provider_base_url_is_official, provider_preserves_custom_base_url_model,
     route::{LogicalModelRef, RouteError, RouteRequest, RouteResolver},
 };
@@ -73,8 +73,13 @@ fn resolve_endpoint(
     let provider_cfg = config.providers.for_provider(provider_kind);
     let provider_meta = provider_kind.provider();
 
-    // Base URL: configured → default
-    let base_url = provider_base_url(config, provider_kind);
+    // Base URL: configured → wire-selected family default → provider default
+    let base_url = provider_base_url(
+        config,
+        provider_kind,
+        provider_cfg.mode.as_deref(),
+        provider_cfg.wire.as_deref(),
+    );
     let endpoint_owns_models = endpoint_preserves_raw_model_ids(provider_kind, &base_url);
 
     // ModelRegistry canonicalizes provider-owned aliases and detects clearly
@@ -118,16 +123,22 @@ fn resolve_endpoint(
         saved_provider_model: None,
         base_url_override: Some(base_url.clone()),
         limit_overrides: Vec::new(),
-        // The wire dialect rides the same literal `[providers.custom]` table
-        // that supplied the endpoint and key above (this ingress reads the
-        // legacy field, not the named-table map the tui route layer
-        // resolves), so a `wire = "responses"` table cannot be silently
-        // served as chat here: the resolver mints a Responses candidate and
-        // the handler's ChatCompletions-only guard rejects it (fail closed)
-        // instead of forwarding to `{base}/chat/completions`.
-        wire_override: (provider_kind == ProviderKind::Custom)
-            .then(|| wire_dialect_override("custom", provider_cfg.wire.as_deref()))
-            .flatten(),
+        // The wire dialect rides the same `provider_cfg` table that supplied
+        // the endpoint and key above. The shared config mapping covers the
+        // legacy literal `[providers.custom]` table and the Fixed dual-wire
+        // families, so a `wire = "responses"` Custom table or a Minimax /
+        // Model Studio `wire = "anthropic"` table mints a non-Chat candidate
+        // that the handler's ChatCompletions-only guard rejects (fail closed)
+        // instead of forwarding a chat body to an endpoint for another wire.
+        wire_override: provider_wire_override_for(
+            provider_kind,
+            if provider_kind == ProviderKind::Custom {
+                config.named_custom_provider_id().unwrap_or("custom")
+            } else {
+                provider_kind.as_str()
+            },
+            provider_cfg.wire.as_deref(),
+        ),
     })?;
     let model = route.wire_model_id().as_str().to_string();
 
@@ -207,9 +218,14 @@ fn resolve_upstream_api_key(
     }
 }
 
-fn provider_base_url(config: &ConfigToml, provider: ProviderKind) -> String {
+fn provider_base_url(
+    config: &ConfigToml,
+    provider: ProviderKind,
+    mode: Option<&str>,
+    wire: Option<&str>,
+) -> String {
     let metadata = provider.provider();
-    config
+    let configured = config
         .providers
         .for_provider(provider)
         .base_url
@@ -218,6 +234,11 @@ fn provider_base_url(config: &ConfigToml, provider: ProviderKind) -> String {
             (provider == ProviderKind::Deepseek)
                 .then(|| config.base_url.clone())
                 .flatten()
+        });
+    configured
+        .or_else(|| {
+            codewhale_config::provider::fixed_dual_wire_default_base_url(provider, mode, wire)
+                .map(str::to_string)
         })
         .unwrap_or_else(|| metadata.default_base_url().to_string())
 }
@@ -1099,6 +1120,46 @@ api_key = {provider_api_key:?}
         let endpoint = resolve_endpoint(&config, &ModelRegistry::default(), Some("gpt-6-sol"))
             .expect("custom chat table resolves");
         assert_eq!(endpoint.wire_format, WireFormat::ChatCompletions);
+    }
+
+    #[test]
+    fn fixed_dual_wire_anthropic_table_reaches_the_app_route() {
+        let mut config = ConfigToml {
+            provider: ProviderKind::Minimax,
+            ..ConfigToml::default()
+        };
+        config.providers.minimax.wire = Some("anthropic".to_string());
+        config.providers.minimax.model = Some("MiniMax-M3".to_string());
+
+        let endpoint = resolve_endpoint(&config, &ModelRegistry::default(), Some("MiniMax-M3"))
+            .expect("minimax anthropic table resolves");
+        assert_eq!(endpoint.provider, ProviderKind::Minimax);
+        assert_eq!(endpoint.base_url, "https://api.minimax.io/anthropic");
+        assert_eq!(endpoint.wire_format, WireFormat::AnthropicMessages);
+
+        // Fixed families accept only Anthropic overrides; Responses is
+        // ignored and stays on the Chat endpoint/protocol.
+        config.providers.minimax.wire = Some("responses".to_string());
+        let endpoint = resolve_endpoint(&config, &ModelRegistry::default(), Some("MiniMax-M3"))
+            .expect("minimax responses table resolves as chat");
+        assert_eq!(endpoint.base_url, "https://api.minimax.io/v1");
+        assert_eq!(endpoint.wire_format, WireFormat::ChatCompletions);
+
+        let mut modelstudio = ConfigToml {
+            provider: ProviderKind::ModelstudioTokenPlan,
+            ..ConfigToml::default()
+        };
+        modelstudio.providers.modelstudio_token_plan.wire = Some("anthropic".to_string());
+        modelstudio.providers.modelstudio_token_plan.model = Some("qwen3.8-max".to_string());
+        let endpoint =
+            resolve_endpoint(&modelstudio, &ModelRegistry::default(), Some("qwen3.8-max"))
+                .expect("modelstudio anthropic table resolves");
+        assert_eq!(endpoint.provider, ProviderKind::ModelstudioTokenPlan);
+        assert_eq!(
+            endpoint.base_url,
+            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
+        );
+        assert_eq!(endpoint.wire_format, WireFormat::AnthropicMessages);
     }
 
     #[test]

@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P trong /provider; C-t thử /models và không coi 2xx là mô hình sẵn sàng",
   "ProviderConnectionChecked": "Đã kiểm tra kết nối (/models trả 2xx). Chưa kiểm tra mô hình có dùng được hay không.",
   "ProviderConnectionCheckedPickModel": "Đã kiểm tra kết nối (/models trả 2xx). Chọn mô hình mặc định; chưa kiểm tra mô hình có dùng được hay không.",
+  "ProviderKeyAcceptedPickModel": "Đã chấp nhận khóa; khóa sẽ được xác minh ở yêu cầu đầu tiên. Chọn mô hình mặc định; chưa kiểm tra mô hình có dùng được hay không.",
+  "ProviderTestConnectionWireProbeSkipped": "Trên tuyến này, {provider} dùng giao thức Messages; đã bỏ qua phép dò /models nên chưa kiểm tra khả năng tới được.",
   "ProviderTestConnectionNeedKey": "Chưa lưu API key cho {provider}. Nhập khóa trước, rồi nhấn T để kiểm tra kết nối.",
   "ProviderTestConnectionFailed": "{provider} kiểm tra kết nối thất bại: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} không có endpoint /models nên chưa dò khả năng tới được.",

@@ -1894,6 +1894,8 @@
   "ConfigHintProviderTemplates": "P a /provider; C-t prova /models sense tractar 2xx com a model a punt",
   "ProviderConnectionChecked": "Connexió comprovada (/models ha retornat 2xx). No s'ha comprovat la disponibilitat del model.",
   "ProviderConnectionCheckedPickModel": "Connexió comprovada (/models ha retornat 2xx). Trieu un model per defecte; no s'ha comprovat la disponibilitat del model.",
+  "ProviderKeyAcceptedPickModel": "Clau acceptada; es verificarà en la primera sol·licitud. Trieu un model per defecte; no s'ha comprovat la disponibilitat del model.",
+  "ProviderTestConnectionWireProbeSkipped": "En aquesta ruta, {provider} fa servir el fil Messages; s'ha omès la sonda /models, per tant no s'ha comprovat l'accessibilitat.",
   "ProviderTestConnectionNeedKey": "No hi ha cap clau API desada per a {provider}. Introduïu la clau i premeu T per provar la connexió.",
   "ProviderTestConnectionFailed": "Ha fallat la comprovació de connexió de {provider}: {error}",
   "ProviderTestConnectionNoEndpoint": "{provider} no té un punt final /models; no s'ha sondejat l'accessibilitat.",

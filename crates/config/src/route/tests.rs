@@ -1969,9 +1969,100 @@ fn custom_wire_override_mints_a_wire_true_candidate() {
     assert_eq!(chat.endpoint().endpoint_key, "chat");
 }
 
-/// The override channel is Custom-only: built-ins keep their descriptor
-/// policy even when a request carries a wire override, so a stray override
-/// cannot silently rewire a first-party route.
+#[test]
+fn fixed_dual_wire_families_honor_anthropic_wire_override() {
+    let resolver = RouteResolver::new();
+    for (provider, model, base_url) in [
+        (
+            ProviderKind::Minimax,
+            "MiniMax-M3",
+            crate::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "qwen3.8-max",
+            crate::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+        ),
+    ] {
+        let resolved = resolver
+            .resolve(&RouteRequest {
+                explicit_provider: Some(provider),
+                model_selector: Some(LogicalModelRef::from(model)),
+                saved_provider_model: None,
+                base_url_override: Some(base_url.to_string()),
+                limit_overrides: Vec::new(),
+                wire_override: Some(RequestProtocol::AnthropicMessages),
+            })
+            .expect("fixed dual-wire route resolves");
+        assert_eq!(resolved.protocol(), RequestProtocol::AnthropicMessages);
+        assert_eq!(resolved.endpoint().endpoint_key, "messages");
+        assert_eq!(resolved.endpoint().base_url, base_url);
+    }
+}
+
+/// Fixed dual-wire families have no Responses endpoint: only an Anthropic
+/// override is honored, while `Responses`/`ChatCompletions` stay on the
+/// descriptor's Chat Completions policy instead of minting an impossible
+/// protocol/endpoint pair.
+#[test]
+fn fixed_dual_wire_families_ignore_non_anthropic_overrides() {
+    let resolver = RouteResolver::new();
+    for (provider, model, base_url) in [
+        (
+            ProviderKind::Minimax,
+            "MiniMax-M3",
+            crate::DEFAULT_MINIMAX_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioTokenPlan,
+            "qwen3.8-max",
+            crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+        ),
+        (
+            ProviderKind::ModelstudioCodingPlan,
+            "qwen3.8-max",
+            crate::DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+        ),
+    ] {
+        for wire_override in [
+            Some(RequestProtocol::Responses),
+            Some(RequestProtocol::ChatCompletions),
+            None,
+        ] {
+            let resolved = resolver
+                .resolve(&RouteRequest {
+                    explicit_provider: Some(provider),
+                    model_selector: Some(LogicalModelRef::from(model)),
+                    saved_provider_model: None,
+                    base_url_override: Some(base_url.to_string()),
+                    limit_overrides: Vec::new(),
+                    wire_override,
+                })
+                .expect("fixed dual-wire route resolves");
+            assert_eq!(
+                resolved.protocol(),
+                RequestProtocol::ChatCompletions,
+                "{provider:?} wire={wire_override:?}"
+            );
+            assert_eq!(
+                resolved.endpoint().endpoint_key,
+                "chat",
+                "{provider:?} wire={wire_override:?}"
+            );
+            assert_eq!(resolved.endpoint().base_url, base_url);
+        }
+    }
+}
+
+/// The override channel is limited to `Custom` and the Fixed dual-wire
+/// families: other built-ins keep their descriptor policy even when a request
+/// carries a wire override, so a stray override cannot silently rewire a
+/// first-party route.
 #[test]
 fn wire_override_is_ignored_for_builtin_kinds() {
     let resolver = RouteResolver::new();

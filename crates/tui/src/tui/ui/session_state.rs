@@ -1277,11 +1277,10 @@ pub(crate) fn resolve_loaded_session_route(app: &mut App, config: &Config) {
         Some(config.deepseek_base_url()),
         context_override,
         None,
-        // The ambient table's dialect — the same table `deepseek_base_url`
-        // above resolves — so this receipt cannot disagree with the turn.
-        (app.api_provider == ApiProvider::Custom)
-            .then(|| crate::route_runtime::custom_wire_override_for(config))
-            .flatten(),
+        // The ambient table's wire — the same table `deepseek_base_url` above
+        // resolves — so this receipt cannot disagree with the turn, including
+        // the Fixed dual-wire families' `wire = "anthropic"` endpoint choice.
+        crate::route_runtime::route_wire_override_for(config, app.api_provider),
     ) {
         Ok(resolution) => {
             app.set_active_route_resolution(

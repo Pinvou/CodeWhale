@@ -810,11 +810,11 @@ pub(crate) async fn apply_model_picker_choice(
             Some(config.deepseek_base_url()),
             config.context_window_for_provider_config(app.api_provider),
             None,
-            // The ambient table's dialect — the same table `deepseek_base_url`
-            // above resolves — so this receipt cannot disagree with the turn.
-            (app.api_provider == ApiProvider::Custom)
-                .then(|| crate::route_runtime::custom_wire_override_for(config))
-                .flatten(),
+            // The ambient table's wire — the same table `deepseek_base_url`
+            // above resolves — so this receipt cannot disagree with the turn,
+            // including the Fixed dual-wire families' `wire = "anthropic"`
+            // endpoint choice.
+            crate::route_runtime::route_wire_override_for(config, app.api_provider),
         ) {
             Ok(resolution) => {
                 resolved_model = resolution.candidate.wire_model_id().as_str().to_string();
@@ -2949,10 +2949,24 @@ pub(crate) async fn apply_provider_picker_test_connection_with_verifier(
     } else {
         Some(provider.as_str().to_string())
     };
-    if !crate::client::provider_api_key_verification_is_observed(provider) {
+    // Honest-skip gate: providers without a /models endpoint AND
+    // wire-selected dual-wire routes (which speak Messages only) are not
+    // probed. The skip branch records nothing and reports the skip
+    // explicitly — the readiness row stays attemptable instead of flipping
+    // to a fabricated connection-checked state (round-2: the optimistic
+    // probe acceptance returned the same Ok as a real 2xx and recorded it).
+    let wire_selected =
+        crate::client::wire_selected_dual_wire_route_skips_models_probe(&scoped_config, provider);
+    let skip_models_probe =
+        !crate::client::provider_api_key_verification_is_observed(provider) || wire_selected;
+    if skip_models_probe {
+        let skip_message = if wire_selected {
+            MessageId::ProviderTestConnectionWireProbeSkipped
+        } else {
+            MessageId::ProviderTestConnectionNoEndpoint
+        };
         app.push_status_toast(
-            app.tr(MessageId::ProviderTestConnectionNoEndpoint)
-                .replace("{provider}", &identity.key),
+            app.tr(skip_message).replace("{provider}", &identity.key),
             StatusToastLevel::Warning,
             Some(8_000),
         );
@@ -3051,22 +3065,62 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
     // This prevents a replacement Kimi Code API key from being probed against
     // the ordinary Moonshot endpoint.
     let base_url = scoped_config.deepseek_base_url();
+    let wire_selected =
+        crate::client::wire_selected_dual_wire_route_skips_models_probe(&scoped_config, provider);
+    let skip_models_probe =
+        !crate::client::provider_api_key_verification_is_observed(provider) || wire_selected;
+    if skip_models_probe {
+        // Wire-selected dual-wire routes speak Messages only: the /models
+        // probe would misrepresent the route, so report honestly, record
+        // nothing (the readiness row stays attemptable), and continue the
+        // guided flow on the optimistic acceptance — real verification
+        // happens on dispatch through the wire-bound client.
+        let skip_message = if wire_selected {
+            MessageId::ProviderTestConnectionWireProbeSkipped
+        } else {
+            MessageId::ProviderTestConnectionNoEndpoint
+        };
+        app.push_status_toast(
+            app.tr(skip_message).replace("{provider}", &identity.key),
+            StatusToastLevel::Warning,
+            Some(8_000),
+        );
+        let runtime_status = query_provider_runtime_status(engine_handle).await;
+        if let Some(picker) =
+            crate::tui::provider_picker::ProviderPickerView::new_for_model_pick_after_validation(
+                app.api_provider,
+                provider,
+                &scoped_config,
+                runtime_status,
+                api_key,
+                base_url_override,
+            )
+            .map(|picker| {
+                picker
+                    .with_locale(app.ui_locale)
+                    .with_provider_health(&app.provider_health)
+                    .with_models_probe_skipped(true)
+            })
+        {
+            app.view_stack.push(picker);
+            app.status_message = Some(app.tr(MessageId::ProviderKeyAcceptedPickModel).into_owned());
+        }
+        app.needs_redraw = true;
+        return;
+    }
     match verifier.verify(provider, &api_key, &base_url).await {
         Ok(()) => {
             // Keep the readiness row aligned with the live check the wizard
             // just completed. This probe only proves the endpoint and
             // credentials are reachable: the model is chosen after the probe,
             // so record a distinct connection-checked state rather than
-            // claiming the model is ready. Providers without a real `/models`
-            // probe remain unchecked.
-            if crate::client::provider_api_key_verification_is_observed(provider) {
-                let verified_model = scoped_config.default_model();
-                app.provider_health.record_models_probe_success(
-                    &scoped_config,
-                    provider,
-                    &verified_model,
-                );
-            }
+            // claiming the model is ready.
+            let verified_model = scoped_config.default_model();
+            app.provider_health.record_models_probe_success(
+                &scoped_config,
+                provider,
+                &verified_model,
+            );
             // Key is valid — continue the guided flow at model pick without
             // writing the secret yet.
             let runtime_status = query_provider_runtime_status(engine_handle).await;
