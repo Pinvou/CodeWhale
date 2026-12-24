@@ -28,7 +28,6 @@ name = "codewhale-tui"
 path = "src/main.rs"
 
 [dependencies]
-http = "1.5"
 ahash = "0.8"
 anyhow.workspace = true
 codewhale-config = { path = "../config", version = "0.9.12" }
@@ -82,10 +81,9 @@ rustls.workspace = true
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 similar = { version = "3", features = ["unicode"] }
 ansi-to-tui = { version = "9", default-features = false }
-syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-shellexpand = "3"
 toml.workspace = true
 toml_edit.workspace = true
 tokio.workspace = true
@@ -140,8 +138,9 @@ jsonschema.workspace = true
 wiremock = "0.6"
 tiny_http = "0.12"
 # RUSTSEC-2026-0430 patched floor (>=0.5.29): Kitty graphics handler path
-# traversal / out-of-bounds delete+read.
-rio-vt = "0.5.32"
+# traversal / out-of-bounds delete+read. Only parser/crossword APIs are used;
+# drop default `pty` so corcovado/teletypewriter stay out of the test graph.
+rio-vt = { version = "0.5.32", default-features = false }
 
 # rio-vt is imported only by the long-running-tests PTY harness
 # (tests/cucumber/main.rs -> qa_harness/frame.rs) and the files below are
@@ -154,6 +153,10 @@ ignored-paths = [
     "tests/support/llm_client.rs",
     "tests/support/qa_harness/mod.rs",
 ]
+
+# build.rs calls codewhale-build-support, which cargo-machete does not scan.
+[package.metadata.cargo-machete]
+ignored = ["codewhale-build-support"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

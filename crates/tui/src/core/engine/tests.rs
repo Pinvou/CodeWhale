@@ -7361,6 +7361,39 @@ fn plugin_tools_dir_honors_missing_custom_directory_without_fallback() {
 }
 
 #[test]
+fn plugin_tools_dir_expands_user_home_tilde_only() {
+    let _lock = lock_test_env();
+    let home = tempdir().expect("temp home");
+    let _home = EnvVarGuard::set("HOME", home.path());
+    let tilde_config = crate::config::ToolsConfig {
+        plugin_dir: Some("~/custom-plugins".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        plugin_tools_dir(Some(&tilde_config)),
+        home.path().join("custom-plugins")
+    );
+
+    let backslash_tilde_config = crate::config::ToolsConfig {
+        plugin_dir: Some("~\\custom-plugins".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        plugin_tools_dir(Some(&backslash_tilde_config)),
+        home.path().join("custom-plugins")
+    );
+
+    let other_user_config = crate::config::ToolsConfig {
+        plugin_dir: Some("~otheruser/plugins".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        plugin_tools_dir(Some(&other_user_config)),
+        PathBuf::from("~otheruser/plugins")
+    );
+}
+
+#[test]
 fn configure_plugin_tools_applies_overrides_after_discovered_plugins() {
     let tmp = tempdir().expect("tempdir");
     let plugin_dir = tmp.path().join("tools");

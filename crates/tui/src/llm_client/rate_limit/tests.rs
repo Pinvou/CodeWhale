@@ -200,7 +200,7 @@ async fn active_work_deadline_excludes_backoff_and_cancellation_drops_retries() 
 async fn native_json_envelopes_are_classified_before_model_parsing() {
     let make = |body: &str| {
         reqwest::Response::from(
-            http::Response::builder()
+            axum::http::Response::builder()
                 .header("content-type", "application/json")
                 .body(reqwest::Body::from(body.to_owned()))
                 .unwrap(),
@@ -220,7 +220,7 @@ async fn native_json_envelopes_are_classified_before_model_parsing() {
 
 #[tokio::test(start_paused = true)]
 async fn successful_json_refusal_preserves_header_minimum_and_disclosure() {
-    let response = reqwest::Response::from(http::Response::builder()
+    let response = reqwest::Response::from(axum::http::Response::builder()
         .header("content-type", "Application/JSON; charset=utf-8")
         .header("retry-after", "3600")
         .body(reqwest::Body::from(r#"{"base_resp":{"status_code":1002,"status_msg":"fixture-secret"},"retry_after":7200}"#)).unwrap());
@@ -237,7 +237,7 @@ async fn successful_json_refusal_preserves_header_minimum_and_disclosure() {
     // A larger/header-only minimum must also survive; the body-max case
     // above alone would not detect a dropped Retry-After header.
     let response = reqwest::Response::from(
-        http::Response::builder()
+        axum::http::Response::builder()
             .header("content-type", "application/json")
             .header("retry-after", "3600")
             .body(reqwest::Body::from(
@@ -671,7 +671,7 @@ async fn native_json_envelope_bounds_first_byte_idle_and_size() {
         });
         let body = reqwest::Body::wrap_stream(prefix.chain(futures_util::stream::pending()));
         let response = reqwest::Response::from(
-            http::Response::builder()
+            axum::http::Response::builder()
                 .header("content-type", "application/json")
                 .body(body)
                 .unwrap(),
@@ -692,7 +692,8 @@ async fn native_json_envelope_bounds_first_byte_idle_and_size() {
         let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
             (0..33).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1024 * 1024])),
         ));
-        let mut response = http::Response::builder().header("content-type", "application/json");
+        let mut response =
+            axum::http::Response::builder().header("content-type", "application/json");
         if declared {
             response = response.header("content-length", 33 * 1024 * 1024);
         }
