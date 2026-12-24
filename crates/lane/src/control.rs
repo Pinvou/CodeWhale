@@ -2198,105 +2198,129 @@ enum TokenMode {
     Label,
 }
 
-/// Characters inside an attached credential value (`Bearer:<jwt>`). Value
-/// terminators such as `&`, `,`, `;`, quotes, brackets, and CJK punctuation are
-/// excluded so surrounding URL/JSON structure survives redaction.
-fn is_inline_scheme_value_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '+' | '/' | '=')
+/// Characters inside an inline credential value after `key=` / `scheme:`.
+/// Value terminators such as `&`, `,`, `;`, `?`, `#`, quotes, brackets, and
+/// CJK/fullwidth punctuation are excluded so surrounding query/JSON/prose
+/// structure survives redaction.
+fn is_credential_value_span_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !matches!(
+            ch,
+            '&' | ','
+                | ';'
+                | '?'
+                | '#'
+                | '"'
+                | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '，'
+                | '；'
+                | '：'
+                | '＝'
+                | '、'
+                | '。'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+        )
 }
 
-/// Replace the inline credential span after `scheme:` / `scheme=` while
-/// keeping both the surrounding prefix and any non-secret suffix verbatim.
-/// Scheme words must start the token or follow an assignment/query boundary,
-/// so URL path segments such as `https://host/token:abc` are not mistaken for
-/// auth headers.
-fn redact_attached_scheme_values(token: &str) -> Option<String> {
+/// Redact inline credential value spans for `key=value` / `key:value` pairs
+/// with a credential key hint and for attached auth schemes (`Bearer:<jwt>`).
+/// Only the value span is replaced — prefix and non-secret suffixes (`&other=y`)
+/// survive. Key words are `[A-Za-z0-9_]+` immediately preceded by token start
+/// or an assignment/query boundary, so `foo=my-token:abc` and URL path segments
+/// (`https://host/token:abc`) do not match. Only an `authorization` key holding
+/// a bare `Bearer`/`Basic` value (`Authorization:Bearer <jwt>`) arms the next
+/// whitespace token, and only in `Line` mode; opaque `password=bearer` values
+/// never eat the following word.
+fn redact_credential_spans(token: &str, mode: TokenMode) -> Option<(String, bool)> {
     let mut out: Option<String> = None;
     let mut cursor = 0usize;
     let mut index = 0usize;
+    let mut arms_next = false;
     while index < token.len() {
         let Some(ch) = token[index..].chars().next() else {
             break;
         };
-        if matches!(ch, ':' | '=' | '：') {
+        if matches!(ch, ':' | '=' | '：' | '＝') {
             let head = &token[..index];
             let word_start = head
-                .trim_end_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 .len();
             let word = &head[word_start..];
             let boundary = head[..word_start].chars().next_back();
-            let boundary_ok =
-                boundary.is_none_or(|c| matches!(c, '=' | ':' | '：' | '?' | '&' | ';' | ','));
-            if boundary_ok
-                && !word.is_empty()
-                && SECRET_SCHEME_WORDS
-                    .iter()
-                    .any(|scheme| word.eq_ignore_ascii_case(scheme))
-            {
-                let value_start = index + ch.len_utf8();
-                let value_end = token[value_start..]
-                    .char_indices()
-                    .find(|(_, c)| !is_inline_scheme_value_char(*c))
-                    .map_or(token.len(), |(offset, _)| value_start + offset);
-                if value_end > value_start {
-                    let buffer = out.get_or_insert_with(|| String::with_capacity(token.len()));
-                    buffer.push_str(&token[cursor..value_start]);
-                    buffer.push_str(REDACTED);
-                    cursor = value_end;
-                    index = value_end;
-                    continue;
+            let boundary_ok = boundary
+                .is_none_or(|c| matches!(c, '=' | ':' | '：' | '＝' | '?' | '&' | ';' | ','));
+            if boundary_ok && !word.is_empty() {
+                let lowered = word.to_ascii_lowercase();
+                let is_key_hint = SECRET_KEY_HINTS.iter().any(|hint| lowered.ends_with(hint));
+                let is_scheme = SECRET_SCHEME_WORDS.iter().any(|s| lowered == *s);
+                if is_key_hint || is_scheme {
+                    let value_start = index + ch.len_utf8();
+                    let value_end = token[value_start..]
+                        .char_indices()
+                        .find(|(_, c)| !is_credential_value_span_char(*c))
+                        .map_or(token.len(), |(offset, _)| value_start + offset);
+                    if value_end > value_start {
+                        let value = &token[value_start..value_end];
+                        let buffer = out.get_or_insert_with(|| String::with_capacity(token.len()));
+                        buffer.push_str(&token[cursor..value_start]);
+                        buffer.push_str(REDACTED);
+                        cursor = value_end;
+                        index = value_end;
+                        arms_next = mode == TokenMode::Line
+                            && lowered.ends_with("authorization")
+                            && is_bearer_or_basic_value(value);
+                        continue;
+                    }
                 }
             }
         }
         index += ch.len_utf8();
     }
-    if let Some(mut buffer) = out {
+    out.map(|mut buffer| {
         buffer.push_str(&token[cursor..]);
-        Some(buffer)
-    } else {
-        None
-    }
+        (buffer, arms_next)
+    })
 }
 
 fn is_bearer_or_basic_value(value: &str) -> bool {
-    let trimmed = value.trim_matches([
-        '(', ')', '[', ']', '{', '}', '（', '）', '“', '”', '`', ',', ';', '，', '；',
-    ]);
-    matches!(trimmed.to_ascii_lowercase().as_str(), "bearer" | "basic")
+    matches!(value.to_ascii_lowercase().as_str(), "bearer" | "basic")
 }
 
 /// Returns `(redacted_text, next_token_is_secret)`.
 fn redact_token(token: &str, mode: TokenMode) -> (String, bool) {
-    // `key=value` / `key:value` pairs whose key looks credential-bearing.
-    // When the inline value is itself an auth scheme (`Authorization:Bearer`),
-    // keep next-token arming so `<jwt>` after the space is redacted too; opaque
-    // values such as `password=token` never arm the next word.
-    for separator in ['=', ':', '：'] {
-        if let Some((key, value)) = token.split_once(separator)
-            && !value.is_empty()
-        {
-            let lowered = key.to_ascii_lowercase();
-            if SECRET_KEY_HINTS
-                .iter()
-                .any(|hint| lowered.ends_with(hint) || lowered == *hint)
-            {
-                let rendered = format!("{key}{separator}{REDACTED}");
-                let text = redact_embedded_secret(&rendered).unwrap_or(rendered);
-                return (redact_path_str(&text), is_bearer_or_basic_value(value));
-            }
-        }
-    }
-    // Attached auth scheme with an inline credential (`foo=Bearer:<jwt>`):
-    // redact only the credential span, then still run the embedded pass so a
-    // prefixed secret earlier in the same token (`head`) cannot leak through.
-    if let Some(redacted) = redact_attached_scheme_values(token) {
+    // Inline key/value and attached-scheme spans first; run the embedded pass
+    // on the result so a prefixed secret in `head` cannot leak through.
+    if let Some((redacted, inline_arms_next)) = redact_credential_spans(token, mode) {
         let text = redact_embedded_secret(&redacted).unwrap_or(redacted);
-        return (redact_path_str(&text), false);
+        let arms_next =
+            mode == TokenMode::Line && (inline_arms_next || is_secret_scheme_word(&text));
+        return (redact_path_str(&text), arms_next);
     }
     // Case-insensitive legacy whole-token prefixes for log lines. Tokens that
-    // are bare scheme words (`Bearer：`) skip this branch so the scheme branch
-    // below can preserve them and still arm the next token.
-    if mode == TokenMode::Line && !is_secret_scheme_word(token) {
+    // are bare scheme words (`Bearer：`) or already carry a partial redaction
+    // (`Bearer:[redacted]`) skip this branch so pass 2 does not collapse a
+    // partially redacted token into a bare `[redacted]`.
+    if mode == TokenMode::Line && !token.contains(REDACTED) && !is_secret_scheme_word(token) {
         let lowered_token = token.to_ascii_lowercase();
         if SECRET_VALUE_PREFIXES.iter().any(|prefix| {
             let lowered_prefix = prefix.to_ascii_lowercase();
@@ -2309,7 +2333,8 @@ fn redact_token(token: &str, mode: TokenMode) -> (String, bool) {
     // JSON-shaped (`{"key":"sk-…"}`), or assigned to a non-marker name
     // (`foo=sk-…`) — bypass the token-start and whole-token checks above.
     if let Some(redacted) = redact_embedded_secret(token) {
-        return (redact_path_str(&redacted), false);
+        let arms_next = mode == TokenMode::Line && is_secret_scheme_word(&redacted);
+        return (redact_path_str(&redacted), arms_next);
     }
     let arms_next = mode == TokenMode::Line && is_secret_scheme_word(token);
     (redact_path_str(token), arms_next)
@@ -2347,20 +2372,42 @@ const AWS_KEY_ID_PREFIXES: &[&str] = &[
 /// Minimum total length of an AWS access key id (`AKIA` + 16).
 const AWS_KEY_ID_LEN: usize = 20;
 
-/// Characters that continue an active secret run: ASCII alphanumerics plus
-/// `- _ + ~`. Run-start eligibility is separate (`blocks_embedded_run_start`)
-/// so `+`, `-`, and `~` before a key re-arm a new run even though they can
-/// continue one already in progress.
+/// Characters that continue an active secret run: ASCII alphanumerics,
+/// `- _ + ~`, and fullwidth/typographic dash variants (U+FF0D `－`, etc.) typed
+/// by a CJK IME inside a key body. Run-start eligibility is separate
+/// (`blocks_embedded_run_start`) so these dashes, `+`, `-`, and `~` before a key
+/// still allow a new run to start. CJK ideographs and CJK prose punctuation
+/// (`，。：` etc.) remain outside the set so trailing prose survives.
 fn is_embedded_secret_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '+' | '~')
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '-' | '_'
+                | '+'
+                | '~'
+                | '－'
+                | '＿'
+                | '‐'
+                | '‑'
+                | '‒'
+                | '–'
+                | '—'
+                | '―'
+                | '−'
+                | '﹣'
+                | '﹘'
+                | 'ｰ'
+        )
 }
 
-/// Characters that prevent starting a new run mid-identifier (protecting
-/// `task_sk_123` and `prefix_sk-…` from fragmenting ordinary identifiers).
-/// All other characters — punctuation, whitespace, CJK, emoji, `+`, `-`, `~` —
-/// re-arm a run start.
-fn blocks_embedded_run_start(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
+/// Whether `prev` (with `before_prev` immediately before it) prevents starting
+/// a new run mid-identifier: ASCII alphanumerics always block, and `_` blocks
+/// only when itself preceded by an ASCII alphanumeric or `_` (`task_sk_…`).
+/// A leading `_` or a delimiter-preceded `_` (`_ghp_…`, `foo=_ghp_…`) is a
+/// markdown/wrapper delimiter and re-arms a run start.
+fn blocks_embedded_run_start(prev: char, before_prev: Option<char>) -> bool {
+    prev.is_ascii_alphanumeric()
+        || (prev == '_' && before_prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
 /// End byte index of a secret run beginning at `start`, if a run with a
@@ -2385,7 +2432,7 @@ fn embedded_secret_end(token: &str, start: usize) -> Option<usize> {
         .char_indices()
         .find(|(_, ch)| !is_embedded_secret_char(*ch))
         .map_or(rest.len(), |(index, _)| index);
-    (len - prefix.len() >= min_body_len).then_some(start + len)
+    (rest[prefix.len()..len].chars().count() >= min_body_len).then_some(start + len)
 }
 
 /// Redact secret-prefixed substrings embedded in a larger token: CJK-adjacent
@@ -2394,34 +2441,37 @@ fn embedded_secret_end(token: &str, start: usize) -> Option<usize> {
 ///
 /// A run starts at the token start, immediately after a redacted run, or after
 /// any character that does not block a run start (`blocks_embedded_run_start`).
-/// Runs are ASCII-only and require the minimum body length of their
+/// Run bodies require the minimum character count of their
 /// [`EMBEDDED_VALUE_PREFIXES`] entry (or a full-length uppercase/digit
 /// [`AWS_KEY_ID_PREFIXES`] body), so trailing CJK prose, emoji, and symbols
-/// survive verbatim. Opaque `SECRET_KEY_HINTS` assignments keep their existing
-/// whole-value behavior.
+/// survive verbatim. Opaque `SECRET_KEY_HINTS` assignments redact their value
+/// span up to query/delimiter terminators.
 ///
 /// Delimiter tradeoff: because `.` `/` and `=` end a run, a secret suffix after
 /// one of those characters (`key=sk-…=/tail`) stays outside `[redacted]`.
 fn redact_embedded_secret(token: &str) -> Option<String> {
     let mut out: Option<String> = None;
     let mut previous: Option<char> = None;
+    let mut before_previous: Option<char> = None;
     let mut index = 0usize;
     while index < token.len() {
         let Some(ch) = token[index..].chars().next() else {
             break;
         };
-        if previous.is_none_or(|prev| !blocks_embedded_run_start(prev))
+        if previous.is_none_or(|prev| !blocks_embedded_run_start(prev, before_previous))
             && let Some(end) = embedded_secret_end(token, index)
         {
             let buffer = out.get_or_insert_with(|| token[..index].to_string());
             buffer.push_str(REDACTED);
             index = end;
             previous = None;
+            before_previous = None;
             continue;
         }
         if let Some(buffer) = out.as_mut() {
             buffer.push(ch);
         }
+        before_previous = previous;
         previous = Some(ch);
         index += ch.len_utf8();
     }
@@ -2487,7 +2537,7 @@ fn unwrap_scheme_wrappers(mut s: &str) -> (&str, bool) {
 /// values. Wrapped words are limited to `bearer`/`basic` so prose like
 /// `the (token) value` or JSON `"bearer",` is not mangled.
 fn is_secret_scheme_word(token: &str) -> bool {
-    if token.contains('=') {
+    if token.contains(['=', '＝']) {
         return false;
     }
     let (outer, outer_wrapped) = unwrap_scheme_wrappers(token);
@@ -2605,7 +2655,7 @@ fn redact_preserving_whitespace(input: &str, mode: TokenMode) -> String {
             redact_next = false;
         } else {
             let (text, arms_next) = redact_token(token, mode);
-            redact_next = arms_next;
+            redact_next = mode == TokenMode::Line && arms_next;
             out.push_str(&text);
         }
     }
@@ -3613,6 +3663,175 @@ mod tests {
                 format!("task_sk_{}", body_a()),
             ),
         ]);
+    }
+
+    #[test]
+    fn embedded_underscore_wrappers_and_fullwidth_dashes() {
+        let ghp = fixture(&["ghp_", body_a()]);
+        let sk = fixture(&["sk-", body_a()]);
+        let sk_tail = fixture(&["sk-0123456789abcdef", "－", "0123456789abcdef"]);
+        assert_sanitized_cases(&[
+            (format!("_{ghp}_"), "_[redacted]".to_string()),
+            (format!("foo=_{ghp}"), "foo=_[redacted]".to_string()),
+            (format!("“_{ghp}_”"), "“_[redacted]”".to_string()),
+            (format!("_{sk}_"), "_[redacted]".to_string()),
+            (format!("foo={sk_tail}"), "foo=[redacted]".to_string()),
+            (format!("－{ghp}"), "－[redacted]".to_string()),
+            (
+                fixture(&["v=", "sk-0123456789abcdef", "–", "0123456789abcdef"]),
+                "v=[redacted]".to_string(),
+            ),
+            (
+                fixture(&["v=", "sk-0123456789abcdef", "−", "0123456789abcdef"]),
+                "v=[redacted]".to_string(),
+            ),
+            (
+                format!("task_sk_{}", body_a()),
+                format!("task_sk_{}", body_a()),
+            ),
+            (format!("task_{ghp}"), format!("task_{ghp}")),
+        ]);
+        for input in [
+            format!("_{ghp}_"),
+            format!("foo=_{ghp}"),
+            format!("foo={sk_tail}"),
+        ] {
+            let label = redact_preserving_whitespace(&input, TokenMode::Label);
+            assert!(!label.contains(body_a()), "label leaked secret: {label}");
+            assert_eq!(
+                redact_preserving_whitespace(&label, TokenMode::Label),
+                label
+            );
+        }
+    }
+
+    #[test]
+    fn key_value_span_redaction_preserves_suffixes_and_word_boundaries() {
+        assert_sanitized_cases(&[
+            (
+                "foo=my-token:abc".to_string(),
+                "foo=my-token:abc".to_string(),
+            ),
+            ("my-token:abc".to_string(), "my-token:abc".to_string()),
+            ("my-token=abc".to_string(), "my-token=abc".to_string()),
+            (
+                "url?redirect=foo&token:x&other=y".to_string(),
+                "url?redirect=foo&token:[redacted]&other=y".to_string(),
+            ),
+            (
+                fixture(&["?token=", "secret123", "&foo=bar"]),
+                "?token=[redacted]&foo=bar".to_string(),
+            ),
+            (
+                fixture(&["token=", "secret123", "&foo=bar"]),
+                "token=[redacted]&foo=bar".to_string(),
+            ),
+            (
+                fixture(&["url?a=1&password=", "secret123", "&b=2"]),
+                "url?a=1&password=[redacted]&b=2".to_string(),
+            ),
+            (
+                "https://api.example.com/hook?foo=1&token=secretvalue123&bar=2".to_string(),
+                "https://api.example.com/hook?foo=1&token=[redacted]&bar=2".to_string(),
+            ),
+            (
+                fixture(&["{\"token\":\"", "opaque", "\"}"]),
+                "{\"token\":\"opaque\"}".to_string(),
+            ),
+            (
+                fixture(&["password", "＝", "hunter2"]),
+                fixture(&["password", "＝", "[redacted]"]),
+            ),
+        ]);
+        assert_eq!(
+            redact_preserving_whitespace("foo=my-token:abc", TokenMode::Label),
+            "foo=my-token:abc"
+        );
+    }
+
+    #[test]
+    fn bearer_inline_redaction_is_idempotent_and_opaque_values_do_not_eat_words() {
+        let jwt = jwt_fixture();
+        assert_sanitized_cases(&[
+            (format!("Bearer:{jwt}"), "Bearer:[redacted]".to_string()),
+            (format!("bearer:{jwt}"), "bearer:[redacted]".to_string()),
+            (format!("bearer={jwt}"), "bearer=[redacted]".to_string()),
+            ("Bearer=t~".to_string(), "Bearer=[redacted]".to_string()),
+            (
+                "password=bearer flow".to_string(),
+                "password=[redacted] flow".to_string(),
+            ),
+            (
+                "token=bearer refresh".to_string(),
+                "token=[redacted] refresh".to_string(),
+            ),
+            (
+                "key=basic auth flow".to_string(),
+                "key=[redacted] auth flow".to_string(),
+            ),
+        ]);
+        for out in [
+            format!("Bearer:{jwt}"),
+            format!("bearer:{jwt}"),
+            format!("bearer={jwt}"),
+        ] {
+            let once = sanitize_line(&out);
+            assert_eq!(sanitize_line(&once), once, "non-idempotent for {out}");
+        }
+        for input in [
+            "password=bearer flow",
+            "token=bearer refresh",
+            "key=basic auth flow",
+        ] {
+            assert_eq!(
+                redact_preserving_whitespace(input, TokenMode::Label),
+                sanitize_line(input),
+                "label mode must match Line on key=value scheme values: {input}"
+            );
+        }
+        assert_eq!(
+            sanitized_known_string(Some("password=bearer flow")),
+            Known::Known("password=[redacted] flow".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_line_is_idempotent_over_representative_corpus() {
+        let jwt = jwt_fixture();
+        let ghp = fixture(&["ghp_", body_a()]);
+        let sk = fixture(&["sk-", body_a()]);
+        let corpus = [
+            format!("Bearer:{jwt}"),
+            format!("bearer={jwt}"),
+            format!("Bearer:{jwt} trailing"),
+            format!("Authorization:Bearer {jwt}"),
+            format!("Authorization:Bearer token {jwt}"),
+            format!("密码：Bearer：{jwt}"),
+            format!("Bearer： {jwt}"),
+            format!("expected bearer token {jwt}"),
+            format!("_{ghp}_"),
+            format!("foo=_{sk}"),
+            format!("{sk}密码：bearer next"),
+            "bearer:ghp_x]：basic next".to_string(),
+            "password=bearer flow".to_string(),
+            "key=basic auth flow".to_string(),
+            "foo=Bearer:abc,next bar".to_string(),
+            "url?redirect=foo&token:x&other=y".to_string(),
+            fixture(&["url?a=1&password=", "secret123", "&b=2"]),
+            "sk-0123456789abcdefABCDEFGH:token next".to_string(),
+            "foo=sk-0123456789abcdefABCDEFGH&token=x".to_string(),
+            "{\"token_type\":\"bearer\",\"scope\":\"read\"}".to_string(),
+        ];
+        for input in &corpus {
+            let once = sanitize_line(input);
+            assert_eq!(sanitize_line(&once), once, "Line non-idempotent: {input}");
+            let label_once = redact_preserving_whitespace(input, TokenMode::Label);
+            assert_eq!(
+                redact_preserving_whitespace(&label_once, TokenMode::Label),
+                label_once,
+                "Label non-idempotent: {input}"
+            );
+        }
     }
 
     #[test]
