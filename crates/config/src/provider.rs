@@ -641,16 +641,15 @@ pub fn is_exact_zai_chat_route(kind: ProviderKind, base_url: &str) -> bool {
             || is_exact_https_route(base_url, "open.bigmodel.cn", "api/paas/v4"))
 }
 
-/// The official bare MiniMax API authorities, lowercase with no scheme or
-/// path.
+/// Official MiniMax HTTPS authorities, lowercase with no scheme or path,
+/// shared by exact-route and officialness gates.
 ///
-/// Single source for both the exact-route gate
-/// ([`is_exact_minimax_chat_route`]) and officialness
-/// ([`crate::provider_base_url_is_official`]): each authority owns both its
-/// bare `https://<authority>` and `https://<authority>/v1` spellings, so an
-/// edit here reaches both gates. The two gates keep their own normalization:
-/// the exact route gate trims surrounding whitespace, while officialness
-/// deliberately does not.
+/// [`is_exact_minimax_chat_route`] and the `Minimax` officialness arm accept
+/// bare and `/v1` spellings; [`is_exact_minimax_anthropic_route`] and the
+/// `MinimaxAnthropic` officialness arm accept `/anthropic`. The exact route
+/// gates and officialness arms both fold scheme/host case and compare paths
+/// case-sensitively; the exact gates trim surrounding whitespace, while
+/// officialness deliberately does not.
 pub const MINIMAX_OFFICIAL_AUTHORITIES: &[&str] = &["api.minimax.io", "api.minimaxi.com"];
 
 /// Whether a configured route is one of MiniMax's exact first-party OpenAI
@@ -684,8 +683,9 @@ pub fn is_exact_minimax_chat_route(kind: ProviderKind, base_url: &str) -> bool {
 #[must_use]
 pub fn is_exact_minimax_anthropic_route(kind: ProviderKind, base_url: &str) -> bool {
     kind == ProviderKind::MinimaxAnthropic
-        && (is_exact_https_route(base_url, "api.minimax.io", "anthropic")
-            || is_exact_https_route(base_url, "api.minimaxi.com", "anthropic"))
+        && MINIMAX_OFFICIAL_AUTHORITIES
+            .iter()
+            .any(|authority| is_exact_https_route(base_url, authority, "anthropic"))
 }
 
 /// Return credential help for one concrete provider route.
@@ -2607,6 +2607,18 @@ mod tests {
                     "{route} must be an official MiniMax route"
                 );
             }
+            let messages_route = format!("https://{authority}/anthropic");
+            assert!(
+                is_exact_minimax_anthropic_route(ProviderKind::MinimaxAnthropic, &messages_route),
+                "{messages_route} must satisfy the exact MiniMax Anthropic route gate"
+            );
+            assert!(
+                crate::provider_base_url_is_official(
+                    ProviderKind::MinimaxAnthropic,
+                    &messages_route
+                ),
+                "{messages_route} must be an official MiniMax Anthropic route"
+            );
         }
         assert!(
             MINIMAX_OFFICIAL_AUTHORITIES
