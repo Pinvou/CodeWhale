@@ -2267,7 +2267,7 @@ async fn config_reload_updates_next_turn_route_without_mutating_engine_route() -
     provider.base_url = Some("http://127.0.0.1:18182/v1".to_string());
     provider.api_key = Some("new-local-test-key".to_string());
     reloaded.tool_schema_policy = Some(crate::config::ToolSchemaPolicy::Relaxed);
-    manager.reload_config(reloaded).await?;
+    manager.reload_config(reloaded.clone()).await?;
 
     let refreshed = manager.resolved_route_for_thread(&manager.read_config(), &thread)?;
     assert_eq!(refreshed.identity.key, "lm-studio");
@@ -2326,6 +2326,20 @@ async fn config_reload_updates_next_turn_route_without_mutating_engine_route() -
         }
         other => panic!("expected typed compact route, got {other:?}"),
     }
+
+    reloaded.strict_tool_mode = Some(true);
+    manager.reload_config(reloaded).await?;
+    let mut saw_strict_tool_mode_enabled = false;
+    for _ in 0..5 {
+        let op = harness.rx_op.recv().await.expect("runtime control op");
+        if matches!(op, Op::SetStrictToolMode { enabled: true }) {
+            saw_strict_tool_mode_enabled = true;
+        }
+    }
+    assert!(
+        saw_strict_tool_mode_enabled,
+        "reload with strict_tool_mode = true forwards SetStrictToolMode {{ enabled: true }}"
+    );
 
     Ok(())
 }

@@ -1013,16 +1013,24 @@ async fn set_strict_tool_mode_op_updates_turn_tool_choice_and_surface() {
     );
     let run_task = tokio::spawn(engine.run());
 
+    // Narrow to a strict-committable surface (`file_search` has a required
+    // string property and is neither a `STRICT_UNUSABLE_TOOLS` wall entry nor a
+    // `strict: Some(false)` opt-out): strict forced `required` only applies
+    // when strict projection commits on every active tool under `Auto`.
+    let turn_op = |content: &str| {
+        let mut op = external_user_message_op(content, AppMode::Agent, &config);
+        if let Op::SendMessage { allowed_tools, .. } = &mut op {
+            *allowed_tools = Some(vec!["file_search".to_string()]);
+        }
+        op
+    };
+
     handle
         .send(Op::SetStrictToolMode { enabled: true })
         .await
         .expect("enable strict tool mode");
     handle
-        .send(external_user_message_op(
-            "first strict turn",
-            AppMode::Agent,
-            &config,
-        ))
+        .send(turn_op("first strict turn"))
         .await
         .expect("queue strict turn");
     wait_for_turn_complete(&handle).await;
@@ -1032,17 +1040,20 @@ async fn set_strict_tool_mode_op_updates_turn_tool_choice_and_surface() {
         .await
         .expect("disable strict tool mode");
     handle
-        .send(external_user_message_op(
-            "second relaxed turn",
-            AppMode::Agent,
-            &config,
-        ))
+        .send(turn_op("second relaxed turn"))
         .await
         .expect("queue relaxed turn");
     wait_for_turn_complete(&handle).await;
 
     let requests = mock.captured_requests();
     assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].tools.as_ref().is_some_and(
+            |tools| !tools.is_empty() && tools.iter().all(|tool| tool.strict == Some(true))
+        ),
+        "strict fixture surface must commit strict: true on every active tool: {:?}",
+        requests[0].tools
+    );
     assert_eq!(
         requests[0].tool_choice,
         Some(json!("required")),
