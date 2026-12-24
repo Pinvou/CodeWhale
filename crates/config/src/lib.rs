@@ -4918,6 +4918,18 @@ pub fn deepseek_base_url_is_canonical(base_url: &str) -> bool {
         || deepseek_base_url_is_canonical_non_beta(base_url)
 }
 
+fn minimax_official_route_parts(base_url: &str) -> Option<(&str, Option<&str>)> {
+    let normalized = base_url.trim_end_matches('/');
+    let (scheme, authority_and_path) = normalized.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    match authority_and_path.split_once('/') {
+        Some((authority, path)) => Some((authority, Some(path))),
+        None => Some((authority_and_path, None)),
+    }
+}
+
 /// Whether `base_url` belongs to the provider's official endpoint family.
 ///
 /// Some providers publish multiple stable paths for the same credential and
@@ -4925,13 +4937,16 @@ pub fn deepseek_base_url_is_canonical(base_url: &str) -> bool {
 /// canonicalization and credential scoping cannot disagree. The DeepSeek arm
 /// consumes the canonical lists directly, so a list edit reaches officialness
 /// automatically and cannot drift from the wire surfaces reading the same sets.
-/// The Minimax arm likewise consumes [`provider::MINIMAX_OFFICIAL_AUTHORITIES`]
-/// so its bare and `/v1` official hosts stay aligned with the exact-route gate.
+/// The MiniMax arms likewise consume [`provider::MINIMAX_OFFICIAL_AUTHORITIES`]:
+/// `Minimax` covers bare and `/v1` hosts and `MinimaxAnthropic` covers
+/// `/anthropic`. Like their exact-route gates they fold scheme/authority case
+/// but keep paths case-sensitive; only surrounding-whitespace trimming differs
+/// (officialness rejects padded URLs fail-closed).
 #[must_use]
 pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> bool {
-    // No `trim()` of leading/trailing whitespace: the TUI's strict route
-    // gate rejects whitespace-padded URLs outright, and a padded URL must
-    // not reach the official family through this matcher either.
+    // No `trim()` of leading/trailing whitespace: officialness deliberately
+    // withholds credentials and model canonicalization from whitespace-padded
+    // URLs even where an exact route gate trims them (fail-closed).
     // (Interior whitespace never matched the literals anyway.)
     let normalized = base_url.trim_end_matches('/').to_ascii_lowercase();
     match provider {
@@ -4971,25 +4986,24 @@ pub fn provider_base_url_is_official(provider: ProviderKind, base_url: &str) -> 
                     })
                 || moonshot_base_url_uses_kimi_code(base_url)
         }
+        // Bare hosts normalize to `/v1` in the client; paths stay
+        // case-sensitive like the exact route gates (`/V1` is a neighboring
+        // spelling, not the documented route).
         ProviderKind::Minimax => {
-            matches!(normalized.as_str(), DEFAULT_MINIMAX_BASE_URL)
-                // The bare official MiniMax authorities and their `/v1`
-                // spellings are the same first-party route: the client
-                // appends `/v1` to a version-less base URL before dialing,
-                // matching `is_exact_minimax_chat_route`. Both gates consume
-                // the same authority list; unlike that exact gate, this
-                // matcher deliberately rejects surrounding whitespace (see
-                // the comment above).
-                || provider::MINIMAX_OFFICIAL_AUTHORITIES
-                    .iter()
-                    .any(|authority| {
-                        normalized.strip_prefix("https://").is_some_and(|host| {
-                            host.eq_ignore_ascii_case(authority)
-                                || host
-                                    .strip_suffix("/v1")
-                                    .is_some_and(|bare| bare.eq_ignore_ascii_case(authority))
-                        })
-                    })
+            minimax_official_route_parts(base_url).is_some_and(|(authority, path)| {
+                matches!(path, None | Some("v1"))
+                    && provider::MINIMAX_OFFICIAL_AUTHORITIES
+                        .iter()
+                        .any(|official| authority.eq_ignore_ascii_case(official))
+            })
+        }
+        ProviderKind::MinimaxAnthropic => {
+            minimax_official_route_parts(base_url).is_some_and(|(authority, path)| {
+                path == Some("anthropic")
+                    && provider::MINIMAX_OFFICIAL_AUTHORITIES
+                        .iter()
+                        .any(|official| authority.eq_ignore_ascii_case(official))
+            })
         }
         ProviderKind::Zai => matches!(
             normalized.as_str(),
