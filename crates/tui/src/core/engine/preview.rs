@@ -552,6 +552,8 @@ impl Engine {
         // estimator. When an earlier runtime transform cannot be observed
         // without mutation, `runtime_transforms` makes this body unavailable
         // rather than publishing a guess.
+        let production_input_estimate_tokens =
+            production_input_estimate_tokens.saturating_add(prepared.extra_mixed_replay_tokens);
         let input_budget_ceiling_tokens =
             context_input_budget_for_route(provider, &model, limits, 0);
         if crate::request_manifest::production_input_budget_exceeded(

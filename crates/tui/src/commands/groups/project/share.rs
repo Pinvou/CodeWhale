@@ -18,6 +18,7 @@ use codewhale_command_contract::metadata::{CommandInfo, RegisterCommand};
 
 use crate::commands::CommandResult;
 use crate::dependencies::ExternalTool;
+use crate::models::{ContentBlock, Message};
 use crate::tui::app::AppAction;
 
 /// Share the current session as a web URL.
@@ -89,6 +90,23 @@ pub async fn perform_share(history_json: &str, model: &str, mode: &str) -> Resul
     };
 
     Ok(url)
+}
+
+/// Prepare the public transcript without the private mixed Responses items.
+pub(crate) fn share_history_json(messages: &[Message]) -> serde_json::Result<String> {
+    let mut public_messages = messages.to_vec();
+    for block in public_messages
+        .iter_mut()
+        .flat_map(|message| &mut message.content)
+    {
+        if let ContentBlock::Thinking {
+            state: Some(state), ..
+        } = block
+        {
+            crate::client::omit_mixed_responses_proof(state);
+        }
+    }
+    serde_json::to_string_pretty(&public_messages)
 }
 
 /// Render the session as a standalone HTML page.
@@ -313,6 +331,58 @@ mod tests {
                 mode_label: String::new(),
             },
         }
+    }
+
+    #[test]
+    fn public_share_omits_only_the_mixed_responses_payload() {
+        let messages: Vec<Message> = serde_json::from_value(serde_json::json!([
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "state": {
+                    "provider": "test", "api": "openai-responses", "model": "test",
+                    "encrypted_content": "opaque", "endpoint": "mixed-v1:provider-metadata-sentinel"
+                }},
+                {"type": "text", "text": "Visible preamble."}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "state": {
+                    "provider": "test", "api": "openai-responses", "model": "test",
+                    "encrypted_content": "opaque", "endpoint": "v2:ordinary-proof"
+                }}
+            ]}
+        ]))
+        .unwrap();
+        let original = serde_json::to_string(&messages).unwrap();
+        let exported = share_history_json(&messages).unwrap();
+        assert!(original.contains("provider-metadata-sentinel"));
+        assert!(!exported.contains("provider-metadata-sentinel"));
+        assert!(exported.contains("ordinary-proof"));
+        assert!(exported.contains("Visible preamble."));
+        assert_eq!(serde_json::to_string(&messages).unwrap(), original);
+    }
+
+    #[test]
+    fn share_action_uses_public_history_before_upload() {
+        // Pin the real TUI action: testing the projection alone would not
+        // detect a regression that serialized the session directly for upload.
+        // Keep this test local; it must never invoke the Gist uploader.
+        let source = include_str!("../../../tui/ui/apply.rs");
+        let action = source
+            .split_once("AppAction::ShareSession {")
+            .expect("share action is wired")
+            .1
+            .split_once("app.add_message(HistoryCell::System {")
+            .expect("share action produces a status")
+            .0;
+        let compact: String = action.split_whitespace().collect();
+        let projection = compact
+            .find("lethistory_json=crate::commands::share::share_history_json(&app.api_messages)")
+            .expect("share action binds its public history projection");
+        let upload = compact
+            .find("crate::commands::share::perform_share(&history_json,&model,&mode)")
+            .expect("share action uploads the projected history");
+        assert!(projection < upload);
+        assert_eq!(compact.matches("lethistory_json=").count(), 1);
+        assert!(!compact.contains("serde_json::to_string(&app.api_messages)"));
     }
 
     #[test]

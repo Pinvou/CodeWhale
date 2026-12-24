@@ -137,6 +137,13 @@ fn decode_sse_line_bytes(bytes: &[u8]) -> Result<&str, InvalidSseUtf8> {
 /// Genuine invalid bytes fail closed (`Err(InvalidSseUtf8)`); we do not
 /// substitute U+FFFD.
 pub(super) fn take_sse_line(buffer: &mut Vec<u8>) -> Result<Option<String>, InvalidSseUtf8> {
+    take_sse_line_with(buffer, str::trim)
+}
+
+fn take_sse_line_with(
+    buffer: &mut Vec<u8>,
+    normalize: fn(&str) -> &str,
+) -> Result<Option<String>, InvalidSseUtf8> {
     let Some(line_end) = buffer.iter().position(|&b| b == b'\n') else {
         return Ok(None);
     };
@@ -145,7 +152,7 @@ pub(super) fn take_sse_line(buffer: &mut Vec<u8>) -> Result<Option<String>, Inva
     if end > 0 && buffer[end - 1] == b'\r' {
         end -= 1;
     }
-    let decoded = decode_sse_line_bytes(&buffer[..end]).map(|text| text.trim().to_string());
+    let decoded = decode_sse_line_bytes(&buffer[..end]).map(|text| normalize(text).to_owned());
     buffer.drain(..=line_end);
     decoded.map(Some)
 }
@@ -155,6 +162,13 @@ pub(super) fn take_sse_line(buffer: &mut Vec<u8>) -> Result<Option<String>, Inva
 /// Same fail-closed UTF-8 contract as [`take_sse_line`]. Empty / whitespace-only
 /// tails yield `Ok(None)`.
 pub(super) fn flush_sse_line(buffer: &mut Vec<u8>) -> Result<Option<String>, InvalidSseUtf8> {
+    flush_sse_line_with(buffer, str::trim)
+}
+
+fn flush_sse_line_with(
+    buffer: &mut Vec<u8>,
+    normalize: fn(&str) -> &str,
+) -> Result<Option<String>, InvalidSseUtf8> {
     if buffer.is_empty() {
         return Ok(None);
     }
@@ -162,9 +176,22 @@ pub(super) fn flush_sse_line(buffer: &mut Vec<u8>) -> Result<Option<String>, Inv
     if buffer[end - 1] == b'\r' {
         end -= 1;
     }
-    let decoded = decode_sse_line_bytes(&buffer[..end]).map(|text| text.trim().to_string());
+    let decoded = decode_sse_line_bytes(&buffer[..end]).map(|text| normalize(text).to_owned());
     buffer.clear();
     decoded.map(|line| (!line.is_empty()).then_some(line))
+}
+
+/// Like the legacy line reader but retains physical whitespace for SSE framing.
+pub(super) fn next_raw_sse_line(
+    buffer: &mut Vec<u8>,
+    at_end: bool,
+) -> Result<Option<String>, InvalidSseUtf8> {
+    let unchanged: fn(&str) -> &str = |line| line;
+    match take_sse_line_with(buffer, unchanged)? {
+        Some(line) => Ok(Some(line)),
+        None if at_end => flush_sse_line_with(buffer, unchanged),
+        None => Ok(None),
+    }
 }
 
 /// Next decoded SSE line. When `at_end` is false, wait for `\n`. When `at_end`
