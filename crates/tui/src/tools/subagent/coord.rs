@@ -19,6 +19,7 @@ use crate::tools::registry::ToolRegistryBuilder;
 use crate::tools::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec,
 };
+use crate::tui::app::AppMode;
 
 /// Bounds for `agents/wait`. Short on purpose: a blocked wait makes the
 /// session deaf to typed input, and settled children already report back as
@@ -183,12 +184,40 @@ impl AgentsMessageTool {
     }
 }
 
+/// A child loop's registry and permissions are fixed at spawn. Driving a
+/// pre-existing child whose profile exceeds Plan's child ceiling would let a
+/// Plan caller write or run full shell through that loop, so refuse delivery
+/// in Plan. Checkpoint resume with a runtime attached is exempt here because
+/// `spawn_background_with_assignment_options` intersects the preserved
+/// profile with the caller ceiling before spawning the fresh child loop.
+fn ensure_plan_delivery_allowed(
+    manager: &super::SubAgentManager,
+    active_session_id: &str,
+    agent_id: &str,
+) -> Result<(), ToolError> {
+    let within_plan_ceiling = manager
+        .get_worker_record_for_session(active_session_id, agent_id)
+        .is_some_and(|record| {
+            let profile = &record.spec.runtime_profile;
+            !profile.permissions.write
+                && !matches!(profile.shell, crate::worker_profile::ShellPolicy::Full)
+        });
+    if within_plan_ceiling {
+        Ok(())
+    } else {
+        Err(ToolError::permission_denied(
+            "Cannot deliver message/followup to this agent in Plan mode because its saved authority exceeds Plan's child ceiling; start a fresh read-only agent or switch to Work mode."
+                .to_string(),
+        ))
+    }
+}
+
 #[async_trait]
 impl ToolSpec for AgentsMessageTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
         // Hidden transcript-replay alias for `AgentTool`'s `message` action;
-        // delegate to the same implementation and keep Plan replay parity
-        // with `agent`, which opts in.
+        // shares `agent`'s Plan admission, which execute-time ceiling checks
+        // restrict to children within Plan's own child authority.
         true
     }
 
@@ -261,6 +290,9 @@ impl ToolSpec for AgentsMessageTool {
                     "agents/message",
                 )
                 .map_err(|err| ToolError::invalid_input(err.to_string()))?;
+            if context.live_app_mode() == Some(AppMode::Plan) {
+                ensure_plan_delivery_allowed(&manager, &context.state_namespace, &agent_ref)?;
+            }
             manager
                 .queue_running_parent_message_for_session(
                     &context.state_namespace,
@@ -328,8 +360,9 @@ impl AgentsFollowupTool {
 impl ToolSpec for AgentsFollowupTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
         // Hidden transcript-replay alias for `AgentTool`'s `followup`
-        // action; delegate to the same implementation and keep Plan replay
-        // parity with `agent`, which opts in.
+        // action; shares `agent`'s Plan admission (checkpoint resume
+        // intersects the caller ceiling; live delivery checks the target
+        // child's authority in execute).
         true
     }
 
@@ -418,6 +451,13 @@ impl ToolSpec for AgentsFollowupTool {
                 });
             (agent_ref, should_resume)
         };
+
+        if context.live_app_mode() == Some(AppMode::Plan)
+            && !(should_resume && self.runtime.is_some())
+        {
+            let manager = self.manager.read().await;
+            ensure_plan_delivery_allowed(&manager, &context.state_namespace, &agent_ref)?;
+        }
 
         let receipt = if should_resume {
             match self.runtime.clone() {
@@ -516,8 +556,8 @@ impl AgentsInterruptTool {
 impl ToolSpec for AgentsInterruptTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
         // Hidden transcript-replay alias for `AgentTool`'s `interrupt`
-        // action; delegate to the same implementation and keep Plan replay
-        // parity with `agent`, which opts in.
+        // action; interrupting stops a running child and grants it no new
+        // authority, so replay stays admitted in Plan.
         true
     }
 
@@ -1103,8 +1143,9 @@ impl AgentsCoordinateTool {
 impl ToolSpec for AgentsCoordinateTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
         // Hidden transcript-replay alias reached by `AgentTool`'s `claim`
-        // action; coordinates session-scoped ledger/claims alongside `agent`
-        // and must replay in Plan with the same admission.
+        // action; mutates only session-scoped coordination ledger/claim
+        // records (never wakes a child or grants permissions.write), so
+        // ledger replay stays admitted in Plan.
         true
     }
 

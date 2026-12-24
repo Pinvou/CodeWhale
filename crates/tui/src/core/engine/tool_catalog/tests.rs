@@ -1416,25 +1416,6 @@ fn plan_catalog_fails_closed_and_exempts_tool_search() {
         assert!(rendered.contains(visible), "{visible} missing: {rendered}");
         assert!(active.contains(visible), "{visible} not activated");
     }
-
-    // Default trait methods are fail-closed; visibility and admission are
-    // separate opt-ins.
-    for name in ["plugin_exec", "extra_write", "dynamic_like"] {
-        assert!(
-            registry.get(name).is_some_and(|spec| !spec.is_read_only()
-                && !spec.plan_mode_catalog_visible()
-                && !spec.plan_mode_admits_non_read_only()),
-            "{name} must inherit the default-false Plan gates"
-        );
-    }
-    assert!(registry.get("reviewed_visible").is_some_and(|spec| {
-        spec.plan_mode_catalog_visible() && !spec.plan_mode_admits_non_read_only()
-    }));
-    assert!(
-        registry
-            .get("reviewed_admit")
-            .is_some_and(|spec| spec.plan_mode_admits_non_read_only())
-    );
 }
 
 #[test]

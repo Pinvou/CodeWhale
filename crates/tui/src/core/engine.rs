@@ -1484,8 +1484,8 @@ pub struct Engine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveRuntimeAuthority {
-    mode: AppMode,
+pub(crate) struct LiveRuntimeAuthority {
+    pub(crate) mode: AppMode,
     allow_shell: bool,
     trust_mode: bool,
     auto_approve: bool,
@@ -1555,10 +1555,10 @@ impl LiveRuntimeAuthority {
 }
 
 #[derive(Debug)]
-struct LiveRuntimeAuthorityState {
+pub(crate) struct LiveRuntimeAuthorityState {
     revision: u64,
     applied_revision: u64,
-    authority: LiveRuntimeAuthority,
+    pub(crate) authority: LiveRuntimeAuthority,
 }
 
 impl LiveRuntimeAuthorityState {
@@ -1569,6 +1569,29 @@ impl LiveRuntimeAuthorityState {
             authority,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_authority_handle(
+    mode: AppMode,
+    auto_approve: bool,
+) -> Arc<std::sync::Mutex<LiveRuntimeAuthorityState>> {
+    let approval_mode = if auto_approve {
+        crate::tui::approval::ApprovalMode::Bypass
+    } else {
+        crate::tui::approval::ApprovalMode::Suggest
+    };
+    Arc::new(std::sync::Mutex::new(LiveRuntimeAuthorityState::new(
+        LiveRuntimeAuthority::from_fields(
+            mode,
+            !matches!(mode, AppMode::Plan),
+            false,
+            auto_approve,
+            approval_mode,
+            None,
+            None,
+        ),
+    )))
 }
 
 /// Runtime-facing view of the engine's exact live permission authority.
@@ -7708,6 +7731,7 @@ impl Engine {
         // A disabled manager answers with its own "LSP is disabled" error.
         .with_lsp_manager(Arc::clone(&self.lsp_manager));
         ctx.persist_services_enabled = self.config.runtime_services.persist_services_enabled;
+        ctx.live_runtime_authority = Some(Arc::clone(&self.live_runtime_authority));
 
         // Hand the user-memory path to tools so the model-callable
         // `remember` tool can append entries (#489). `None` when the

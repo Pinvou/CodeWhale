@@ -779,6 +779,11 @@ pub struct ToolExecutionState {
     pub workshop_vars: Option<
         std::sync::Arc<tokio::sync::Mutex<crate::tools::large_output_router::WorkshopVariables>>,
     >,
+    /// Live session authority shared with `EngineHandle` so tools and
+    /// background work spawned from a turn can read the current session mode
+    /// (not the mode snapshotted when the turn or run started).
+    pub(crate) live_runtime_authority:
+        Option<Arc<Mutex<crate::core::engine::LiveRuntimeAuthorityState>>>,
 }
 
 impl std::ops::Deref for ToolContext {
@@ -899,6 +904,7 @@ impl ToolContext {
                 provider_native_search: None,
                 route_capabilities: codewhale_config::route::RouteCapabilities::default(),
                 workshop_vars: None,
+                live_runtime_authority: None,
             }),
         }
     }
@@ -1404,6 +1410,18 @@ impl ToolContext {
             .any(|trusted| path.starts_with(trusted))
     }
 
+    /// Current session mode from the shared live authority handle. `None`
+    /// for standalone contexts built outside an `Engine`.
+    pub(crate) fn live_app_mode(&self) -> Option<crate::tui::app::AppMode> {
+        self.execution.live_runtime_authority.as_ref().map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .authority
+                .mode
+        })
+    }
+
     /// Set the trust mode.
     #[allow(dead_code)]
     pub fn with_trust_mode(mut self, trust: bool) -> Self {
@@ -1599,8 +1617,10 @@ pub trait ToolSpec: Send + Sync {
     /// primitives `write`/`edit` opt in here to stay discoverable while every
     /// concrete non-read-only call still has to pass
     /// [`Self::plan_mode_admits_non_read_only`] or the Plan dispatch gate
-    /// denies it. The legacy file spellings (`write_file`/`edit_file`/
-    /// `apply_patch`) are dispatch-aliased and stay hidden and denied.
+    /// denies it. The legacy spellings `write_file`/`edit_file` are
+    /// dispatch-aliased and stay hidden and denied; `apply_patch` is
+    /// model-visible at base and stays hidden and denied via the default-false
+    /// opt-ins and the file-write dispatch gate.
     fn plan_mode_catalog_visible(&self) -> bool {
         false
     }

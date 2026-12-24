@@ -7670,6 +7670,25 @@ impl SubAgentManager {
         // tool-only runtimes) keep `governor: None`.
         runtime.governor = Some(Arc::clone(&self.governor));
 
+        // A tool registry/runtime can predate a mid-turn switch to Plan, so
+        // bind the child's capability ceiling to live session mode here (the
+        // single spawn/resume chokepoint) in addition to the turn-time build.
+        if runtime
+            .context
+            .live_app_mode()
+            .unwrap_or(runtime.parent_mode)
+            == AppMode::Plan
+        {
+            let plan_ceiling = WorkerRuntimeProfile::for_role(FleetRole::Planner);
+            runtime.allow_shell = false;
+            runtime.worker_profile.permissions = runtime
+                .worker_profile
+                .permissions
+                .intersect(plan_ceiling.permissions);
+            runtime.worker_profile.shell =
+                runtime.worker_profile.shell.min_with(plan_ceiling.shell);
+        }
+
         self.cleanup(COMPLETED_AGENT_RETENTION);
 
         self.check_admission_capacity()?;
@@ -7770,8 +7789,15 @@ impl SubAgentManager {
                 // stamped by the dual-ledger save skips the migration: its
                 // empty explicit set is meaningful provenance (clamp or
                 // authority rules stay liftable exactly as before the
-                // save — review 6033553944), not an ambiguity.
-                preserved.with_ambiguous_denies_treated_explicit()
+                // save — review 6033553944), not an ambiguity. Migrate before
+                // intersecting so the union keeps explicit provenance, and
+                // intersect with the caller ceiling via `derive_child` so a
+                // resume never restores write/shell/tool authority the caller
+                // does not currently hold (for example resuming a Work child
+                // from Plan).
+                runtime
+                    .worker_profile
+                    .derive_child(&preserved.with_ambiguous_denies_treated_explicit())
             }
             None => worker_profile_for_spawn(
                 &runtime,
@@ -10089,6 +10115,11 @@ fn parse_agent_ref(input: &Value) -> Result<Option<AgentRef>, ToolError> {
 /// (defaults to `worker`), an unparseable role, a `profile`
 /// reference, a conflicting type/role pair, or an explicit write authority.
 fn start_requests_read_only_role(input: &Value) -> bool {
+    // Worktree creation runs `git worktree add -b` (branch ref + .git metadata
+    // + checkout on disk) before launch, so it is never an Auto read-only start.
+    if !matches!(parse_optional_worktree_request(input), Ok(None)) {
+        return false;
+    }
     // A parameter this function cannot even read is not proof of anything,
     // so a type error fails closed into the approval modal. `execute` then
     // refuses the call outright with the named-parameter error.
@@ -10137,9 +10168,11 @@ fn start_requests_read_only_role(input: &Value) -> bool {
 #[async_trait]
 impl ToolSpec for AgentTool {
     fn plan_mode_admits_non_read_only(&self) -> bool {
-        // Plan is the delegation/research mode: `agent` launches scoped
-        // children whose own Plan/shell/write authority is enforced by their
-        // runtime, and `agent` was visible and dispatchable in Plan at base.
+        // Plan is the delegation/research mode and `agent` was dispatchable in
+        // Plan at base. Fresh spawns derive through the Plan Planner ceiling
+        // (re-clamped at the spawn chokepoint when live mode is Plan), worktree
+        // starts are refused in Plan, and followup/message delivery into a
+        // child whose authority exceeds the Plan child ceiling is refused.
         true
     }
 
@@ -11178,6 +11211,18 @@ async fn spawn_subagent_from_input(
     apply_session_spawn_defaults(&mut runtime);
     refresh_spawn_route_sources(&mut runtime);
     let mut spawn_request = parse_spawn_request(&input)?;
+    if spawn_request.worktree.is_some()
+        && runtime
+            .context
+            .live_app_mode()
+            .unwrap_or(runtime.parent_mode)
+            == AppMode::Plan
+    {
+        return Err(ToolError::permission_denied(
+            "worktree isolation is not available for `agent` start in Plan mode — worktree creation writes git branch refs, .git metadata, and a checkout on disk; omit worktree or switch to Work mode."
+                .to_string(),
+        ));
+    }
     // Authority provenance rides the call boundary, not the model-facing
     // input: only the exact-Fleet Workflow path stamps its derived clamp as
     // authority-derived, so a spawn request cannot re-label its own caller

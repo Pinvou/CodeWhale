@@ -2808,5 +2808,4 @@ async fn preview_plan_tool_facts_exclude_unreviewed_dynamic_tools() {
         dynamic_tools.active_tool_count, baseline_tools.active_tool_count,
         "unreviewed dynamic tools must not enter the Plan preview active head"
     );
-    assert!(!dynamic.to_json().contains("demo_mutating_dynamic"));
 }

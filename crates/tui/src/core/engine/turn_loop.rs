@@ -1182,7 +1182,12 @@ fn incomplete_tool_result(reason: &str) -> ToolResult {
 fn registered_tool_requires_non_bypassable_approval(tool_name: &str) -> bool {
     // `rlm_eval` (and the unified `rlm` tool whose eval action inherits the
     // same Required approval) must never bypass explicit approval (#3866).
-    matches!(tool_name, "rlm_eval" | "rlm" | "start_mcp_server")
+    // MCP stdio server launches spawn unsandboxed local processes (npx/uvx),
+    // so both start surfaces share the non-bypassable hold.
+    matches!(
+        tool_name,
+        "rlm_eval" | "rlm" | "start_mcp_server" | "start_registry_mcp_server"
+    )
 }
 
 /// Replace the runtime-MCP slice of the tool catalog wholesale. An additive

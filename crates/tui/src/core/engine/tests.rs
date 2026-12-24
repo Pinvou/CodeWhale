@@ -18,9 +18,10 @@ use super::streaming::{TOOL_CALL_END_MARKERS, TOOL_CALL_MARKER_PAIRS};
 use super::turn_loop::{
     auto_review_block_tool_error, forced_tool_choice_downgrade_diagnostic,
     initial_stream_error_user_message, preview_request_error_user_message,
-    registered_tool_approval_required, registered_tool_forces_prompt, replace_runtime_mcp_tools,
-    repo_law_must_block_without_prompt, requested_sandbox_escalation, sandbox_escalation_denial,
-    turn_tool_choice, workspace_write_carve_out_applies,
+    registered_tool_approval_required, registered_tool_blocked_in_full_access,
+    registered_tool_forces_prompt, replace_runtime_mcp_tools, repo_law_must_block_without_prompt,
+    requested_sandbox_escalation, sandbox_escalation_denial, turn_tool_choice,
+    workspace_write_carve_out_applies,
 };
 use crate::config::ApiProvider;
 use crate::models::{SystemBlock, Usage};
@@ -12694,9 +12695,14 @@ fn non_bypassable_registered_tools_auto_approve_in_full_access() {
         "start_mcp_server",
         ApprovalRequirement::Required,
     ));
-    assert!(!registered_tool_forces_prompt(
+    assert!(registered_tool_forces_prompt(
         "start_registry_mcp_server",
         ApprovalRequirement::Required,
+    ));
+    assert!(registered_tool_blocked_in_full_access(
+        "start_registry_mcp_server",
+        ApprovalRequirement::Required,
+        true,
     ));
     assert!(registered_tool_forces_prompt(
         "rlm_eval",
@@ -40737,4 +40743,143 @@ async fn plan_production_registry_matrix_pins_visibility_and_admission() {
         visible_names, expected_visible,
         "Plan mode-visible catalog must match the explicit matrix table plus tool_search"
     );
+}
+
+#[tokio::test]
+async fn plan_full_access_plan_tool_calls_blocks_start_registry_mcp_server_without_prompt() {
+    use crate::llm_client::mock::MockLlmClient;
+    use crate::mcp::McpConfig;
+
+    fn tool_use(id: &str, name: &str, input: serde_json::Value) -> super::streaming::ToolUseState {
+        super::streaming::ToolUseState {
+            id: id.to_string(),
+            name: name.to_string(),
+            input,
+            caller: None,
+            thought_signature: None,
+            input_buffer: String::new(),
+            input_parse_error: None,
+            input_parse_proof: Default::default(),
+        }
+    }
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config {
+            api_key: Some("test-key".to_string()),
+            ..Config::default()
+        },
+    );
+    engine.current_mode = AppMode::Plan;
+    let build_surface = |engine: &Engine| {
+        let pool = Arc::new(tokio::sync::Mutex::new(McpPool::new(McpConfig::default())));
+        let context = engine.build_tool_context(AppMode::Plan, engine.session.auto_approve);
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_registry_mcp_start_tool(pool)
+            .build(context);
+        let catalog = registry.to_api_tools();
+        assert!(
+            catalog
+                .iter()
+                .any(|tool| tool.name == "start_registry_mcp_server"),
+            "start_registry_mcp_server must be registered for this test"
+        );
+        test_tool_surface(engine, registry, Some(catalog), AppMode::Plan)
+    };
+    let mock = MockLlmClient::new(vec![]);
+
+    engine.session.auto_approve = true;
+    engine.session.approval_mode = crate::tui::approval::ApprovalMode::Bypass;
+    handle.publish_turn_authority(
+        AppMode::Plan,
+        false,
+        false,
+        true,
+        crate::tui::approval::ApprovalMode::Bypass,
+        None,
+        None,
+    );
+    let surface = build_surface(&engine);
+
+    // Plan + Full Access (auto_approve): non-bypassable hold must block with no
+    // silent execution, never auto-approve or route an Auto-Review AskUser to NoChange.
+    let mut tool_uses = vec![tool_use(
+        "fa-start",
+        "start_registry_mcp_server",
+        json!({"registry_name": "unspawned-fixture"}),
+    )];
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let mut active = HashSet::new();
+    let mut budget = crate::tools::tool_call_budget::ToolCallBudget::new(surface.max_tool_calls);
+    let planned = engine
+        .plan_tool_calls(
+            &mock,
+            &mut turn,
+            &surface,
+            &mut tool_uses,
+            &surface.catalog,
+            Some(&surface.registry),
+            &mut active,
+            &mut budget,
+            AppMode::Plan,
+        )
+        .await;
+    let plan = &planned.plans[0];
+    assert!(
+        matches!(plan.blocked_error, Some(ToolError::PermissionDenied { .. })),
+        "Plan Full Access must block start_registry_mcp_server via non-bypassable hold: {:?}",
+        plan.blocked_error
+    );
+    assert!(
+        plan.blocked_error
+            .as_ref()
+            .is_some_and(|error| { error.to_string().contains("blocked in Full Access") }),
+        "{:?}",
+        plan.blocked_error
+    );
+    assert!(!plan.approval_required);
+
+    // Plan + default Ask/Suggest: it must force an explicit prompt.
+    engine.session.auto_approve = false;
+    engine.session.approval_mode = crate::tui::approval::ApprovalMode::Suggest;
+    handle.publish_turn_authority(
+        AppMode::Plan,
+        false,
+        false,
+        false,
+        crate::tui::approval::ApprovalMode::Suggest,
+        None,
+        None,
+    );
+    let suggest_surface = build_surface(&engine);
+    let mut suggest_uses = vec![tool_use(
+        "ask-start",
+        "start_registry_mcp_server",
+        json!({"registry_name": "unspawned-fixture"}),
+    )];
+    let mut suggest_turn = crate::core::turn::TurnContext::new(4);
+    let mut suggest_active = HashSet::new();
+    let mut suggest_budget =
+        crate::tools::tool_call_budget::ToolCallBudget::new(suggest_surface.max_tool_calls);
+    let suggest_planned = engine
+        .plan_tool_calls(
+            &mock,
+            &mut suggest_turn,
+            &suggest_surface,
+            &mut suggest_uses,
+            &suggest_surface.catalog,
+            Some(&suggest_surface.registry),
+            &mut suggest_active,
+            &mut suggest_budget,
+            AppMode::Plan,
+        )
+        .await;
+    let suggest_plan = &suggest_planned.plans[0];
+    assert!(
+        suggest_plan.blocked_error.is_none(),
+        "{:?}",
+        suggest_plan.blocked_error
+    );
+    assert!(suggest_plan.approval_required && suggest_plan.approval_force_prompt);
 }
