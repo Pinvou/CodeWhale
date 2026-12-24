@@ -29469,7 +29469,9 @@ fn protected_status_filter_drops_archive_paths_and_preserves_ordinary_entries() 
         "?? .codewhale/state/ordinary.txt\n",
         "?? ordinary-dir/\n",
     );
-    let filtered = scope.filter_git_status_output(output, root.path());
+    let filtered = scope
+        .filter_git_status_output(output, root.path())
+        .expect("archive prefixes resolve under the repository root");
     assert!(filtered.contains("## main"), "{filtered}");
     assert!(filtered.contains(" M notes.txt"), "{filtered}");
     assert!(filtered.contains("R  old.txt -> other.txt"), "{filtered}");
@@ -29498,7 +29500,37 @@ fn protected_status_filter_matches_archive_below_repo_subdirectory() {
         "?? workspace/.codewhale/state/subagent-transcripts/\n",
         "?? workspace/notes.txt\n",
     );
-    let filtered = scope.filter_git_status_output(output, repo.path());
+    let filtered = scope
+        .filter_git_status_output(output, repo.path())
+        .expect("archive prefixes resolve under the repository root");
     assert!(!filtered.contains("subagent-transcripts"), "{filtered}");
     assert!(filtered.contains("workspace/notes.txt"), "{filtered}");
+}
+
+#[test]
+fn protected_status_filter_fails_closed_on_misaligned_root_and_passes_outside_archive() {
+    let workspace = tempdir().expect("workspace");
+    let archive_dir = workspace
+        .path()
+        .join(".codewhale/state/subagent-transcripts");
+    std::fs::create_dir_all(&archive_dir).expect("mkdir");
+    let scope = ProtectedTranscripts::new(workspace.path().to_path_buf(), "s".into());
+    // repo_root == archive: empty relative prefix drops every status line.
+    let at_archive = scope
+        .filter_git_status_output("?? abc123.jsonl\n", &archive_dir)
+        .expect("root-relative prefix is computable at the archive root");
+    assert!(!at_archive.contains("abc123"), "{at_archive}");
+    // repo_root strictly inside the archive: no relative prefix exists -> None.
+    assert!(
+        scope
+            .filter_git_status_output("?? abc123.jsonl\n", &archive_dir.join("nested"))
+            .is_none()
+    );
+    // Archive genuinely outside repo_root: nothing to filter, raw output returned.
+    let other_repo = tempdir().expect("other repo");
+    let raw = "## main\n?? src/\n";
+    assert_eq!(
+        scope.filter_git_status_output(raw, other_repo.path()),
+        Some(raw.to_string())
+    );
 }

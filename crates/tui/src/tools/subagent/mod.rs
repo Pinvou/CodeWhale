@@ -9376,10 +9376,19 @@ impl ProtectedTranscripts {
     /// `?? .codewhale/state/subagent-transcripts/`) and rename/copy lines
     /// (`R  old -> new`), dropping the line when either side names the
     /// protected subtree. Quoted paths are decoded before matching.
-    pub(crate) fn filter_git_status_output(&self, output: &str, repo_root: &Path) -> String {
+    /// Returns `None` (fail closed) when the archive overlaps `repo_root` but
+    /// no repo-relative prefix could be computed; `Some(output)` unchanged is
+    /// only returned when the archive lies entirely outside the repository.
+    pub(crate) fn filter_git_status_output(
+        &self,
+        output: &str,
+        repo_root: &Path,
+    ) -> Option<String> {
         let prefixes = self.archive_prefixes_relative_to(repo_root);
         if prefixes.is_empty() {
-            return output.to_string();
+            return self
+                .archive_is_outside_repo(repo_root)
+                .then(|| output.to_string());
         }
         let mut filtered = String::with_capacity(output.len());
         for line in output.split_inclusive('\n') {
@@ -9387,10 +9396,20 @@ impl ProtectedTranscripts {
                 filtered.push_str(line);
             }
         }
-        filtered
+        Some(filtered)
     }
 
-    fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Vec<String> {
+    pub(crate) fn archive_is_outside_repo(&self, repo_root: &Path) -> bool {
+        let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
+        let archive_canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
+        let archive_literal = subagent_transcript_directory(&self.state_root);
+        [archive_canonical.as_path(), archive_literal.as_path()]
+            .into_iter()
+            .all(|archive| !archive.starts_with(repo_root) && !archive.starts_with(&repo_canonical))
+            && !self.protects(repo_root)
+    }
+
+    pub(crate) fn archive_prefixes_relative_to(&self, repo_root: &Path) -> Vec<String> {
         let repo_canonical = crate::sandbox::read_guard::canonicalize_for_check(repo_root);
         let archive_canonical = self.state_directory.join(SUBAGENT_TRANSCRIPT_ARTIFACT_DIR);
         let archive_literal = subagent_transcript_directory(&self.state_root);

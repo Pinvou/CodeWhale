@@ -119,26 +119,15 @@ pub fn is_key_file(path: &Path) -> bool {
 /// prompt builder) use this static boundary: the directory location is fixed
 /// by the sub-agent runtime, so excluding the subtree here honors the same
 /// discovery boundary the projection enforces on the tool walks. Matching is
-/// exact-case and lexical — its callers only ever see normalized,
-/// on-disk-canonical walk entries.
+/// exact-case and lexical over root-joined walk entry paths.
 #[must_use]
 pub fn is_state_transcript_path(path: &Path) -> bool {
-    let mut components = path.components();
-    while let Some(component) = components.next() {
-        if component.as_os_str() != std::ffi::OsStr::new(".codewhale") {
-            continue;
-        }
-        if components.next().map(|c| c.as_os_str()) != Some(std::ffi::OsStr::new("state")) {
-            continue;
-        }
-        if components
-            .next()
-            .is_some_and(|c| c.as_os_str() == std::ffi::OsStr::new("subagent-transcripts"))
-        {
-            return true;
-        }
-    }
-    false
+    let components: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    components.windows(3).any(|window| {
+        window[0] == std::ffi::OsStr::new(".codewhale")
+            && window[1] == std::ffi::OsStr::new("state")
+            && window[2] == std::ffi::OsStr::new("subagent-transcripts")
+    })
 }
 
 /// Generate a high-level summary of the project based on key files.
@@ -1961,5 +1950,24 @@ mod project_mapping_tests {
                 assert!(msg.contains("empty"), "unexpected error message: {msg}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod state_transcript_path_tests {
+    #[test]
+    fn matches_overlapping_dot_codewhale_components_without_skipping() {
+        assert!(super::is_state_transcript_path(std::path::Path::new(
+            "/ws/.codewhale/.codewhale/state/subagent-transcripts/x.jsonl"
+        )));
+        assert!(super::is_state_transcript_path(std::path::Path::new(
+            "/ws/.codewhale/state/subagent-transcripts"
+        )));
+        assert!(!super::is_state_transcript_path(std::path::Path::new(
+            "/ws/.codewhale/state/subagent-transcripts-old/x.jsonl"
+        )));
+        assert!(!super::is_state_transcript_path(std::path::Path::new(
+            "/ws/.codewhale/.codewhale/states/subagent-transcripts/x.jsonl"
+        )));
     }
 }
