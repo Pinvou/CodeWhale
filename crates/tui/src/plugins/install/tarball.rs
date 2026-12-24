@@ -9,13 +9,16 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
 
-use crate::skills::install::{add_entry_size, entry_type_is_link, is_safe_path};
+use crate::skills::install::{
+    MAX_TARBALL_ENTRIES, add_entry_size, charge_tarball_entry, effective_entry_size,
+    entry_type_is_link, is_reserved_install_marker, is_safe_path, map_bounded_entry_read_error,
+    read_entry_bounded, with_bounded_tar_archive,
+};
 
 use super::PluginInstallError;
 use super::stage::{StagedPlugin, fresh_staging_dir, validate_staged};
@@ -48,147 +51,204 @@ pub(super) fn stage_tarball(
 pub(super) struct TarballScan {
     /// Archive-relative directory containing the bundle's manifest (`""` when
     /// the manifest sits at the archive root).
-    plugin_root: String,
+    pub(super) plugin_root: String,
 }
 
 /// First pass: validate entry paths, enforce the uncompressed size cap, and
 /// locate the single bundle root. Nothing is written in this pass.
 pub(super) fn scan_tarball(bytes: &[u8], max_size: u64) -> Result<TarballScan> {
-    let cursor = std::io::Cursor::new(bytes);
-    let gz = GzDecoder::new(cursor);
-    let mut archive = tar::Archive::new(gz);
+    with_bounded_tar_archive(
+        bytes,
+        max_size,
+        || PluginInstallError::OversizedBundle { limit: max_size }.into(),
+        |archive, metadata_allowance| {
+            let mut total_size: u64 = 0;
+            let mut manifest_paths: Vec<String> = Vec::new();
 
-    let mut total_size: u64 = 0;
-    let mut manifest_paths: Vec<String> = Vec::new();
+            for entry in archive
+                .entries()
+                .context("failed to read tar entries (corrupt archive?)")?
+            {
+                let entry = entry.context("failed to read tar entry")?;
+                if !charge_tarball_entry(metadata_allowance) {
+                    return Err(anyhow::Error::from(PluginInstallError::OversizedBundle {
+                        limit: max_size,
+                    })
+                    .context(format!(
+                        "archive exceeds the {MAX_TARBALL_ENTRIES} entry limit"
+                    )));
+                }
+                let header = entry.header().clone();
+                let path = entry
+                    .path()
+                    .context("tar entry has invalid path")?
+                    .to_path_buf();
+                let path_str = path.to_string_lossy().into_owned();
+                if !is_safe_path(&path) {
+                    return Err(PluginInstallError::PathTraversal(path_str).into());
+                }
+                // Effective size includes PAX `size` overrides; max with the
+                // raw header fails closed if either view is larger.
+                let declared_size = effective_entry_size(&entry, &header);
+                total_size = add_entry_size(total_size, declared_size, max_size)
+                    .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
+                if header.entry_type().is_file()
+                    && path.file_name().is_some_and(|name| {
+                        name == std::ffi::OsStr::new(crate::plugins::agent_plugin::PLUGIN_JSON_NAME)
+                            || name
+                                == std::ffi::OsStr::new(
+                                    crate::plugins::agent_plugin::KIMI_PLUGIN_JSON_NAME,
+                                )
+                            || name
+                                == std::ffi::OsStr::new(
+                                    crate::plugins::agent_plugin::PLUGIN_TOML_NAME,
+                                )
+                    })
+                {
+                    manifest_paths.push(path_str);
+                }
+            }
 
-    for entry in archive
-        .entries()
-        .context("failed to read tar entries (corrupt archive?)")?
-    {
-        let entry = entry.context("failed to read tar entry")?;
-        let header = entry.header().clone();
-        let path = entry
-            .path()
-            .context("tar entry has invalid path")?
-            .to_path_buf();
-        let path_str = path.to_string_lossy().into_owned();
-        if !is_safe_path(&path) {
-            return Err(PluginInstallError::PathTraversal(path_str).into());
-        }
-        if let Ok(size) = header.size() {
-            total_size = add_entry_size(total_size, size, max_size)
-                .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
-        }
-        if header.entry_type().is_file()
-            && path.file_name().is_some_and(|name| {
-                name == std::ffi::OsStr::new(crate::plugins::agent_plugin::PLUGIN_JSON_NAME)
-                    || name
-                        == std::ffi::OsStr::new(crate::plugins::agent_plugin::KIMI_PLUGIN_JSON_NAME)
-                    || name == std::ffi::OsStr::new(crate::plugins::agent_plugin::PLUGIN_TOML_NAME)
-            })
-        {
-            manifest_paths.push(path_str);
-        }
-    }
-
-    // A dual-published bundle carries `plugin.json` and `plugin.toml` in the
-    // same directory; that is one root, not two. Manifests in different
-    // directories stay an ambiguous mono-repo and are rejected.
-    let roots: BTreeSet<String> = manifest_paths
-        .iter()
-        .map(|manifest| {
-            manifest
-                .rsplit_once('/')
-                .map(|(dir, _)| dir.to_string())
-                .unwrap_or_default()
-        })
-        .collect();
-    if roots.len() != 1 {
-        return Err(PluginInstallError::PluginTomlRoots(roots.len()).into());
-    }
-    let plugin_root = roots.into_iter().next().unwrap_or_default();
-    Ok(TarballScan { plugin_root })
+            // A dual-published bundle carries `plugin.json` and `plugin.toml`
+            // in the same directory; that is one root, not two. Manifests in
+            // different directories stay an ambiguous mono-repo and are
+            // rejected.
+            let roots: BTreeSet<String> = manifest_paths
+                .iter()
+                .map(|manifest| {
+                    manifest
+                        .rsplit_once('/')
+                        .map(|(dir, _)| dir.to_string())
+                        .unwrap_or_default()
+                })
+                .collect();
+            if roots.len() != 1 {
+                return Err(PluginInstallError::PluginTomlRoots(roots.len()).into());
+            }
+            let plugin_root = roots.into_iter().next().unwrap_or_default();
+            Ok(TarballScan { plugin_root })
+        },
+    )
 }
 
 /// Second pass: extract only entries under the scanned bundle root.
-fn extract_into(scan: &TarballScan, bytes: &[u8], dest: &Path, max_size: u64) -> Result<()> {
-    let cursor = std::io::Cursor::new(bytes);
-    let gz = GzDecoder::new(cursor);
-    let mut archive = tar::Archive::new(gz);
-    let mut total_size: u64 = 0;
+pub(super) fn extract_into(
+    scan: &TarballScan,
+    bytes: &[u8],
+    dest: &Path,
+    max_size: u64,
+) -> Result<()> {
+    with_bounded_tar_archive(
+        bytes,
+        max_size,
+        || PluginInstallError::OversizedBundle { limit: max_size }.into(),
+        |archive, metadata_allowance| {
+            let mut total_size: u64 = 0;
 
-    for entry in archive
-        .entries()
-        .context("failed to read tar entries (corrupt archive?)")?
-    {
-        let mut entry = entry.context("failed to read tar entry")?;
-        let header = entry.header().clone();
-        let entry_type = header.entry_type();
-        let path = entry
-            .path()
-            .context("tar entry has invalid path")?
-            .to_path_buf();
-        let path_str = path.to_string_lossy().into_owned();
-        if !is_safe_path(&path) {
-            return Err(PluginInstallError::PathTraversal(path_str).into());
-        }
+            for entry in archive
+                .entries()
+                .context("failed to read tar entries (corrupt archive?)")?
+            {
+                let mut entry = entry.context("failed to read tar entry")?;
+                if !charge_tarball_entry(metadata_allowance) {
+                    return Err(anyhow::Error::from(PluginInstallError::OversizedBundle {
+                        limit: max_size,
+                    })
+                    .context(format!(
+                        "archive exceeds the {MAX_TARBALL_ENTRIES} entry limit"
+                    )));
+                }
+                let header = entry.header().clone();
+                let entry_type = header.entry_type();
+                let path = entry
+                    .path()
+                    .context("tar entry has invalid path")?
+                    .to_path_buf();
+                let path_str = path.to_string_lossy().into_owned();
+                if !is_safe_path(&path) {
+                    return Err(PluginInstallError::PathTraversal(path_str).into());
+                }
 
-        // Keep only the bundle subtree. Entries outside it (including any
-        // symlinks a mono-repo ships elsewhere) are ignored, never extracted.
-        let stripped = if scan.plugin_root.is_empty() {
-            path_str.clone()
-        } else if path_str == scan.plugin_root {
-            String::new()
-        } else if let Some(rest) = path_str.strip_prefix(&format!("{}/", scan.plugin_root)) {
-            rest.to_string()
-        } else {
-            continue;
-        };
-        if stripped.is_empty() {
-            // The bundle root directory itself — the staging dir already exists.
-            continue;
-        }
-        // Defense-in-depth: re-validate the stripped path.
-        let stripped_path = Path::new(&stripped);
-        if !is_safe_path(stripped_path) {
-            return Err(PluginInstallError::PathTraversal(stripped).into());
-        }
-        if entry_type_is_link(entry_type) {
-            return Err(PluginInstallError::SymlinkRejected.into());
-        }
+                // Keep only the bundle subtree. Entries outside it (including
+                // any symlinks a mono-repo ships elsewhere) are ignored, never
+                // extracted.
+                let stripped = if scan.plugin_root.is_empty() {
+                    path_str.clone()
+                } else if path_str == scan.plugin_root {
+                    String::new()
+                } else if let Some(rest) = path_str.strip_prefix(&format!("{}/", scan.plugin_root))
+                {
+                    rest.to_string()
+                } else {
+                    continue;
+                };
+                if stripped.is_empty() {
+                    // The bundle root directory itself — the staging dir
+                    // already exists.
+                    continue;
+                }
+                // Defense-in-depth: re-validate the stripped path.
+                let stripped_path = Path::new(&stripped);
+                if !is_safe_path(stripped_path) {
+                    return Err(PluginInstallError::PathTraversal(stripped).into());
+                }
+                // Links inside the selected subtree are rejected before any
+                // skip, so a dot-named symlink cannot evade link rejection.
+                if entry_type_is_link(entry_type) {
+                    return Err(PluginInstallError::SymlinkRejected.into());
+                }
+                // Never materialize archive-shipped install/trust markers: a
+                // forged `.installed-from` would claim install provenance and
+                // a forged `.trusted` would look like an existing trust
+                // receipt. Only those reserved names are skipped; every other
+                // dot-named file (e.g. `.gitignore`) is extracted normally so
+                // the staged tree matches the local-copy path and the plugin
+                // content hash.
+                if is_reserved_install_marker(stripped_path) {
+                    continue;
+                }
 
-        let target = dest.join(stripped_path);
-        // Final paranoia check: the composed target must stay under dest.
-        let target_components: Vec<_> = target.components().collect();
-        let dest_components: Vec<_> = dest.components().collect();
-        if !target_components.starts_with(dest_components.as_slice()) {
-            return Err(PluginInstallError::PathTraversal(stripped).into());
-        }
+                let target = dest.join(stripped_path);
+                // Final paranoia check: the composed target must stay under
+                // dest.
+                let target_components: Vec<_> = target.components().collect();
+                let dest_components: Vec<_> = dest.components().collect();
+                if !target_components.starts_with(dest_components.as_slice()) {
+                    return Err(PluginInstallError::PathTraversal(stripped).into());
+                }
 
-        if entry_type.is_dir() {
-            fs::create_dir_all(&target)
-                .with_context(|| format!("failed to create dir {}", target.display()))?;
-            continue;
-        }
-        if entry_type.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create dir {}", parent.display()))?;
+                if entry_type.is_dir() {
+                    fs::create_dir_all(&target)
+                        .with_context(|| format!("failed to create dir {}", target.display()))?;
+                    continue;
+                }
+                if entry_type.is_file() {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent).with_context(|| {
+                            format!("failed to create dir {}", parent.display())
+                        })?;
+                    }
+                    let declared_size = effective_entry_size(&entry, &header);
+                    let remaining = max_size.saturating_sub(total_size);
+                    let buf = read_entry_bounded(&mut entry, declared_size, remaining).map_err(
+                        |error| {
+                            map_bounded_entry_read_error(error, path.display().to_string(), || {
+                                PluginInstallError::OversizedBundle { limit: max_size }.into()
+                            })
+                        },
+                    )?;
+                    total_size = add_entry_size(total_size, buf.len() as u64, max_size)
+                        .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
+                    let mut out = fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&target)
+                        .with_context(|| format!("failed to create {}", target.display()))?;
+                    out.write_all(&buf)
+                        .with_context(|| format!("failed to write {}", target.display()))?;
+                }
             }
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            total_size = add_entry_size(total_size, buf.len() as u64, max_size)
-                .map_err(|_| PluginInstallError::OversizedBundle { limit: max_size })?;
-            let mut out = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&target)
-                .with_context(|| format!("failed to create {}", target.display()))?;
-            out.write_all(&buf)
-                .with_context(|| format!("failed to write {}", target.display()))?;
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }

@@ -1,7 +1,11 @@
 use super::*;
-// `scan_tarball` lives in the sibling stage-reader module and is not needed
-// by the verbs, so it is not in `super`'s namespace.
-use super::tarball::scan_tarball;
+// The stage reader lives in a sibling module and is not needed by the verbs,
+// so it is not in `super`'s namespace.
+use super::tarball::{TarballScan, extract_into, scan_tarball};
+use crate::skills::install::test_fixtures::{
+    many_entry_tarball, raw_oversized_extension_tarball, raw_pax_size_tarball,
+    raw_pax_size_tarball_truncated_body, reserved_markers_tarball,
+};
 
 fn write_bundle(root: &Path, dir: &str, name: &str) -> PathBuf {
     let bundle = root.join(dir);
@@ -102,6 +106,214 @@ fn no_conflict() -> impl Fn(&str) -> Option<String> {
 }
 
 // ── scan/extract rules ────────────────────────────────────────────────
+
+#[test]
+fn scan_rejects_a_pax_size_override_against_the_cap() {
+    let bytes = raw_pax_size_tarball(b"repo-main/plugin.toml", 10 * 1024 * 1024 * 1024);
+    let err = scan_tarball(&bytes, 512).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "PAX size override must refuse rather than rely on raw header size: {err:#}"
+    );
+}
+
+#[test]
+fn extract_rejects_a_pax_size_override_against_the_cap() {
+    let bytes = raw_pax_size_tarball(b"repo-main/plugin.toml", 10 * 1024 * 1024 * 1024);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    let err = extract_into(&scan, &bytes, &dest, 512).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "PAX size override must be rejected during extraction: {err:#}"
+    );
+}
+
+#[test]
+fn extract_rejects_a_pax_size_override_even_when_the_actual_body_fits() {
+    // Declared 600 against a 512 cap with an 8-byte body and a truncated end
+    // region: the pre-check must refuse on the declared size before reading.
+    // The pre-#218 extractor accepted the ENTRY (24 bytes read, 24 <= 512)
+    // but then failed the archive with a generic skip-EOF I/O error, not the
+    // oversized variant - the error-VARIANT assertion below is what makes the
+    // test discriminating. The truncation is load-bearing: a complete end
+    // region would let the old extractor charge the full declared size and
+    // reject with the same variant, silencing the pin.
+    let bytes = raw_pax_size_tarball_truncated_body(b"repo-main/plugin.toml", 600, 8, 16);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    let err = extract_into(&scan, &bytes, &dest, 512).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "a declared size above the remaining budget must refuse before reading: {err:#}"
+    );
+}
+
+#[test]
+fn extract_passes_a_header_heavy_archive_within_the_entry_scaled_allowance() {
+    // 2500 zero-length entries put ~1.22 MiB of pure header metadata on the
+    // decompressed stream - above the fixed 1 MiB base allowance, so the
+    // round-1 unwired allowance rejected this archive. The wired per-entry
+    // allowance scales past it and extraction must succeed.
+    let bytes = many_entry_tarball(b"repo-main", 2500);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    extract_into(&scan, &bytes, &dest, 64 * 1024)
+        .expect("a header-heavy archive within the entry-scaled allowance must extract");
+    assert!(
+        dest.join("entry-00000").exists() && dest.join("SKILL.md").exists(),
+        "the scaled entries must be staged"
+    );
+}
+
+#[test]
+fn scan_rejects_an_archive_past_the_tarball_entry_ceiling() {
+    // 5000 entries push the shared allowance past
+    // `MAX_TARBALL_METADATA_ALLOWANCE` (4096 x 2048): header-only archives
+    // cost ~512 stream bytes per entry against the allowance, so an unbounded
+    // entry count would grow it without limit.
+    let bytes = many_entry_tarball(b"repo-main", 5000);
+    let err = scan_tarball(&bytes, 64 * 1024).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::OversizedBundle { .. })
+        ),
+        "an archive past the entry ceiling must refuse as oversized, got: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("4096 entry limit"),
+        "entry-ceiling refusal must name the entry limit, got: {err:#}"
+    );
+}
+
+#[test]
+fn extract_skips_an_archive_shipped_trust_marker() {
+    // Archive-shipped reserved markers (`.trusted`, `.installed-from`) must
+    // never be materialized: `.trusted` would look like a trust receipt and
+    // `.installed-from` would forge install provenance.
+    let bytes = reserved_markers_tarball(b"repo-main");
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    extract_into(&scan, &bytes, &dest, 4096).expect("extraction must succeed");
+    assert!(
+        !dest.join(".trusted").exists(),
+        "an archive-shipped .trusted marker must never reach the staged tree"
+    );
+    assert!(
+        !dest.join(".installed-from").exists(),
+        "an archive-shipped .installed-from marker must never reach the staged tree"
+    );
+}
+
+#[test]
+fn extract_stages_benign_dot_files() {
+    // Regression pin against over-skipping: only reserved markers are skipped,
+    // so benign dot-named files are extracted and hashed exactly like the
+    // local-copy path.
+    let manifest = b"schema_version = 1\n[plugin]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+    let bytes = tarball(&[
+        ("repo-main/plugin.toml", manifest),
+        ("repo-main/.gitignore", b"target/\n"),
+        ("repo-main/.env.example", b"KEY=value\n"),
+        ("repo-main/.assets/logo.txt", b"asset\n"),
+    ]);
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stage");
+    extract_into(&scan, &bytes, &dest, DEFAULT_MAX_SIZE_BYTES).expect("extraction must succeed");
+    assert_eq!(
+        fs::read(dest.join(".gitignore")).expect(".gitignore must be staged"),
+        b"target/\n"
+    );
+    assert_eq!(
+        fs::read(dest.join(".env.example")).expect(".env.example must be staged"),
+        b"KEY=value\n"
+    );
+    assert_eq!(
+        fs::read(dest.join(".assets/logo.txt")).expect(".assets file must be staged"),
+        b"asset\n"
+    );
+}
+
+#[test]
+fn extract_rejects_a_dot_named_symlink_inside_the_bundle_subtree() {
+    // Link rejection runs before the reserved-marker skip, so a dot-named
+    // symlink cannot silently evade SymlinkRejected.
+    let bytes = symlink_tarball(
+        "repo-main/.hidden-link",
+        "/etc/passwd",
+        "repo-main/plugin.toml",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins = tmp.path().join("plugins");
+    let err = stage_tarball(&bytes, &plugins, DEFAULT_MAX_SIZE_BYTES).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<PluginInstallError>(),
+            Some(PluginInstallError::SymlinkRejected)
+        ),
+        "a dot-named symlink inside the subtree must be rejected as a link, got: {err:#}"
+    );
+    assert!(fs::read_dir(&plugins).unwrap().next().is_none());
+}
+
+#[test]
+fn extension_metadata_over_budget_is_rejected_without_unbounded_allocation() {
+    let scan = TarballScan {
+        plugin_root: "repo-main".to_string(),
+    };
+    for entry_type in *b"xL" {
+        let bytes = raw_oversized_extension_tarball(entry_type, b"repo-main/plugin.toml");
+        assert!(
+            bytes.len() < 64 * 1024,
+            "extension bomb fixture must stay tiny when compressed (got {} bytes)",
+            bytes.len()
+        );
+        let err = scan_tarball(&bytes, 512).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<PluginInstallError>(),
+                Some(PluginInstallError::OversizedBundle { .. })
+            ),
+            "extension type {} must trip the decompressed-stream cap in scan, got: {err:#}",
+            entry_type as char
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let err = extract_into(&scan, &bytes, &tmp.path().join("stage"), 512).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<PluginInstallError>(),
+                Some(PluginInstallError::OversizedBundle { .. })
+            ),
+            "extension type {} must trip the decompressed-stream cap in extract, got: {err:#}",
+            entry_type as char
+        );
+    }
+}
 
 #[test]
 fn scan_rejects_path_traversal() {
