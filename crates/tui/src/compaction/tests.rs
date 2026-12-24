@@ -273,7 +273,7 @@ fn successor_floor_counts_retained_user_messages_not_tool_results() {
     ));
     let base_config = CompactionConfig::default();
     let prepared = PreparedCompactionEnvelope::new(base_config.clone());
-    let retained_floor = estimate_retained_floor_conservative(&messages, None, &prepared);
+    let retained_floor = estimate_retained_floor_conservative(&messages, None, &prepared, &[]);
     let full_pressure = estimate_input_tokens_conservative(&messages, None);
     assert!(
         retained_floor < full_pressure,
