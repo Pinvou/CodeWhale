@@ -90,6 +90,16 @@ pub trait ModelClient: Send + Sync {
         self.create_message_stream_for_operation(prepared.request, operation_id)
             .await
     }
+    /// Dispatch a prepared call that will remain available for transport retry.
+    async fn dispatch_prepared_message_stream(
+        &self,
+        prepared: &PreparedStreamCall,
+        operation_id: uuid::Uuid,
+    ) -> Result<StreamEventBox> {
+        self.create_prepared_message_stream_for_operation(prepared.clone(), operation_id)
+            .await
+    }
+
     /// Conservative caller-request identity, including local metadata. Clients
     /// that send idempotency headers must override it with normalized outbound
     /// facts so harmless caller-local changes do not split transport retries.
@@ -195,6 +205,13 @@ where
         operation_id: uuid::Uuid,
     ) -> Result<StreamEventBox> {
         LlmClient::create_prepared_message_stream_for_operation(self, prepared, operation_id).await
+    }
+    async fn dispatch_prepared_message_stream(
+        &self,
+        prepared: &PreparedStreamCall,
+        operation_id: uuid::Uuid,
+    ) -> Result<StreamEventBox> {
+        LlmClient::dispatch_prepared_message_stream(self, prepared, operation_id).await
     }
 }
 

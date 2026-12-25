@@ -29,15 +29,14 @@ fn has_mixed_proof(state: &OpaqueReasoningState) -> bool {
         .is_some_and(|proof| proof.starts_with(MIXED_PROOF_PREFIX))
 }
 
-/// Size of the persisted mixed-response witness. It contains the original
-/// provider output, so context estimates must account for its storage even
-/// though it is decoded and validated before being sent on a later request.
-pub(crate) fn mixed_responses_proof_bytes(state: &OpaqueReasoningState) -> usize {
-    if has_mixed_proof(state) {
-        state.endpoint.as_deref().map_or(0, str::len)
-    } else {
-        0
-    }
+/// Estimate replayed JSON bytes from the unpadded base64 length, without
+/// decoding, verifying, or counting the local proof envelope as model input.
+pub(crate) fn mixed_responses_replay_bytes(state: &OpaqueReasoningState) -> usize {
+    state
+        .endpoint
+        .as_deref()
+        .and_then(mixed_proof_parts)
+        .map_or(0, |(_, output)| output.len() * 3 / 4)
 }
 
 pub(crate) fn omit_mixed_responses_proof(state: &mut OpaqueReasoningState) {
@@ -113,6 +112,9 @@ impl ReplayScope {
         state: &OpaqueReasoningState,
         mixed_output: Option<&[u8]>,
     ) -> Option<hmac::Tag> {
+        if state.encrypted_content.len() > MAX_MIXED_REPLAY_BYTES {
+            return None;
+        }
         let mut context = hmac::Context::with_key(&self.key);
         if mixed_output.is_some() {
             context.update(b"responses-mixed-output-v1\0");
@@ -443,7 +445,9 @@ mod tests {
         ];
         state.endpoint = scope.sign_mixed_output(&state, &output);
         assert_eq!(scope.verified_mixed_output(&state).unwrap().0, output);
-        let proof_tokens = mixed_responses_proof_bytes(&state).div_ceil(4);
+        let wire_bytes = serde_json::to_vec(&output).unwrap().len();
+        assert_eq!(mixed_responses_replay_bytes(&state), wire_bytes);
+        let proof_tokens = wire_bytes.div_ceil(4);
         let mut message = Message {
             role: Role::Assistant,
             content: vec![
@@ -480,7 +484,7 @@ mod tests {
             unreachable!();
         };
         ordinary.endpoint = scope.sign_item(ordinary);
-        assert_eq!(mixed_responses_proof_bytes(ordinary), 0);
+        assert_eq!(mixed_responses_replay_bytes(ordinary), 0);
         let ordinary_tokens = estimate_tokens_for_message(&message, true);
         assert!(proof_tokens > ordinary_tokens);
         assert_eq!(mixed_tokens, ordinary_tokens);
@@ -752,6 +756,32 @@ mod tests {
         state.endpoint = Some(proof);
         assert_eq!(scope.verified_mixed_output(&state).unwrap().0, output);
         state.encrypted_content.push('x');
+        assert!(scope.verified_mixed_output(&state).is_none());
+
+        let mut largest_output = vec![serde_json::json!("a".repeat(MAX_MIXED_REPLAY_BYTES - 4))];
+        let wire_bytes = serde_json::to_vec(&largest_output).unwrap();
+        assert_eq!(wire_bytes.len(), MAX_MIXED_REPLAY_BYTES);
+        let largest_proof = scope.sign_mixed_output(&state, &largest_output).unwrap();
+        state.endpoint = Some(largest_proof.clone());
+        let (verified, size) = scope.verified_mixed_output(&state).unwrap();
+        assert_eq!(verified, largest_output);
+        assert_eq!(size, MAX_MIXED_REPLAY_BYTES);
+
+        let extended_proof = format!("{largest_proof}AA");
+        assert!(mixed_proof_parts(&extended_proof).is_none());
+        state.endpoint = Some(extended_proof);
+        assert!(scope.verified_mixed_output(&state).is_none());
+        largest_output[0] = serde_json::json!("a".repeat(MAX_MIXED_REPLAY_BYTES - 3));
+        assert!(scope.sign_mixed_output(&state, &largest_output).is_none());
+
+        state.encrypted_content = "a".repeat(MAX_MIXED_REPLAY_BYTES);
+        state.endpoint = scope.sign_item(&state);
+        assert!(scope.verifies_item(&state));
+        state.endpoint = scope.sign_mixed_output(&state, &output);
+        assert_eq!(scope.verified_mixed_output(&state).unwrap().0, output);
+        state.encrypted_content.push('a');
+        assert!(scope.sign_item(&state).is_none());
+        assert!(scope.sign_mixed_output(&state, &output).is_none());
         assert!(scope.verified_mixed_output(&state).is_none());
     }
 

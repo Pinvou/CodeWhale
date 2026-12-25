@@ -286,6 +286,7 @@
   "ImageInputRejectedResent": "{model} は画像を受け付けないため、画像をテキストとして再送しました。画像を読むには image_ocr を使用してください",
   "ResponsesReplayScopeMissing": "この Responses ルートに再生スコープがないため、ツール呼び出しをスキップしました。エンドポイントまたはホストの再生ポリシーを確認してください。",
   "ResponsesToolContinuationUnverified": "この Responses ルートではツールを使うターンの続行を確認できなかったため、ツール呼び出しをスキップしました。",
+  "LegacyReplayImageOmitted": "出所が不明な以前の画像を省略しました。必要に応じて添付し直してください。",
   "ResponsesTextToolMarkersNotExecuted": "この Responses ルートではテキストのツールマーカーとインライン REPL ブロックは実行されません。",
   "ConfigLabelShowThinking": "会話にモデル推論を表示",
   "ConfigLabelThinkingHighlight": "推論の背景ハイライト",

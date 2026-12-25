@@ -721,6 +721,9 @@ fn explicit_context_window_hint(model_lower: &str) -> Option<u32> {
 #[serde(tag = "type")]
 /// Streaming event types for SSE responses.
 pub enum StreamEvent {
+    /// Local receipt that the outbound replay omitted images of unknown origin.
+    #[serde(skip_deserializing)]
+    LegacyReplayImagesOmitted,
     /// Local pre-stream receipt: the provider request was sent with a reduced
     /// tool surface. This is not provider SSE and must not count as content.
     #[serde(rename = "tool_projection_warning")]

@@ -1556,10 +1556,7 @@ mod tests {
         let (image_ref, omitted) =
             crate::image_attach::provider_tool_result_image_refs(Some(&blocks));
         assert_eq!(omitted, 0);
-        assert!(image_ref.is_some());
-        let (sniffed_mime, payload) = image_ref.unwrap();
-        assert_eq!(sniffed_mime, "image/png");
-        assert_eq!(payload, data);
+        assert_eq!(image_ref, [("image/png", data.as_str())]);
     }
 
     #[tokio::test]

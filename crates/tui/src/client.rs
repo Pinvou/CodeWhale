@@ -3,6 +3,7 @@
 //! DeepSeek documents `/chat/completions` as the primary endpoint, and this
 //! client now routes all normal traffic through that surface.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -2457,7 +2458,7 @@ impl DeepSeekClient {
     /// adapter. Keep this boundary above all protocol adapters so Chat,
     /// Anthropic Messages, and OpenAI Responses — streaming and non-streaming
     /// alike — receive the same sanitized payload.
-    fn prepare_model_bound_request(&self, mut request: MessageRequest) -> MessageRequest {
+    fn prepare_model_bound_request(&self, mut request: MessageRequest) -> (MessageRequest, bool) {
         let repair =
             crate::tool_history_repair::repair_tool_call_pairs_for_provider(&mut request.messages);
         if !repair.is_empty() {
@@ -2475,7 +2476,7 @@ impl DeepSeekClient {
                 }
             }
         }
-        request
+        (request, repair.legacy_images_omitted)
     }
 
     /// Redact configured credentials from text that has been flattened into a
@@ -3383,8 +3384,8 @@ impl DeepSeekClient {
             }
             request
         };
-        let (request, request_route_limits) =
-            self.bind_request_to_protocol(self.prepare_model_bound_request(request))?;
+        let (request, mut legacy_images_omitted) = self.prepare_model_bound_request(request);
+        let (request, request_route_limits) = self.bind_request_to_protocol(request)?;
         let mut request = clamp_output_cap(request, request_route_limits);
         if let Some(tools) = request.tools.as_mut() {
             // Normalize explicit relaxed tools BEFORE the local-DS4 flag
@@ -3411,7 +3412,7 @@ impl DeepSeekClient {
         // decides for itself what the body's `stream` field says.
         let entrypoint = CallerStreamMode::from_stream_flag(stream);
 
-        match self.wire_format {
+        let mut prepared = match self.wire_format {
             WireFormat::ChatCompletions => {
                 let chat_shape_provider = self.chat_shape_provider(&request.model);
                 let wire = chat::build_chat_wire_body_with_policy(
@@ -3434,7 +3435,7 @@ impl DeepSeekClient {
                     &wire.model,
                     &url,
                 );
-                Ok(PreparedOutboundRequest::new(
+                PreparedOutboundRequest::new(
                     dialect,
                     self.endpoint_identity(url, shape),
                     wire.model,
@@ -3444,7 +3445,7 @@ impl DeepSeekClient {
                     entrypoint,
                 )
                 .with_omitted_tool_names(wire.omitted_tool_names)
-                .with_moonshot_mint_owners(wire.moonshot_mint_owners))
+                .with_moonshot_mint_owners(wire.moonshot_mint_owners)
             }
             WireFormat::AnthropicMessages => {
                 let body = self.build_anthropic_body(&request, stream);
@@ -3461,7 +3462,7 @@ impl DeepSeekClient {
                     .and_then(Value::as_str)
                     .unwrap_or(request.model.as_str())
                     .to_string();
-                Ok(PreparedOutboundRequest::new(
+                PreparedOutboundRequest::new(
                     dialect,
                     self.endpoint_identity(url, shape),
                     wire_model,
@@ -3469,19 +3470,21 @@ impl DeepSeekClient {
                     requested_effort,
                     None,
                     entrypoint,
-                ))
+                )
             }
             WireFormat::Responses => {
                 if let Some(scope) = &self.reasoning_scope {
                     scope.verify_request_items(&mut request);
                 }
-                let (body, extra_mixed_replay_tokens) = responses::build_scoped_responses_body(
-                    &request,
-                    self.api_provider,
-                    &self.reasoning_provider_tag(),
-                    self.reasoning_endpoint_fingerprint().unwrap_or_default(),
-                    self.reasoning_scope.as_deref(),
-                );
+                let (body, extra_mixed_replay_tokens, scoped_images_omitted) =
+                    responses::build_scoped_responses_body(
+                        &request,
+                        self.api_provider,
+                        &self.reasoning_provider_tag(),
+                        self.reasoning_endpoint_fingerprint().unwrap_or_default(),
+                        self.reasoning_scope.as_deref(),
+                    );
+                legacy_images_omitted |= scoped_images_omitted;
                 let is_codex = self.api_provider == ApiProvider::OpenaiCodex;
                 let url = if is_codex {
                     format!("{}{}", self.base_url, responses::CODEX_RESPONSES_PATH)
@@ -3502,7 +3505,7 @@ impl DeepSeekClient {
                     .and_then(Value::as_str)
                     .unwrap_or(request.model.as_str())
                     .to_string();
-                Ok(PreparedOutboundRequest::new(
+                PreparedOutboundRequest::new(
                     dialect,
                     self.endpoint_identity(url, shape),
                     wire_model,
@@ -3511,9 +3514,11 @@ impl DeepSeekClient {
                     None,
                     entrypoint,
                 )
-                .with_extra_mixed_replay_tokens(extra_mixed_replay_tokens))
+                .with_extra_mixed_replay_tokens(extra_mixed_replay_tokens)
             }
-        }
+        };
+        prepared.legacy_images_omitted = legacy_images_omitted;
+        Ok(prepared)
     }
 
     /// Typed identity of the endpoint this client would POST to.
@@ -5469,13 +5474,13 @@ impl DeepSeekClient {
         let inference = self.acquire_remote_control_inference_permit().await;
         let permit = self.acquire_provider_request_permit().await;
         let prepared = self.prepare_outbound_request(request, true)?;
-        self.finish_prepared_stream(prepared, inference, permit)
+        self.finish_prepared_stream(Cow::Owned(prepared), inference, permit)
             .await
     }
 
     async fn finish_prepared_stream(
         &self,
-        prepared: PreparedOutboundRequest,
+        prepared: Cow<'_, PreparedOutboundRequest>,
         inference: Option<RemoteControlInferencePermit>,
         permit: Option<Arc<ProviderRequestPermit>>,
     ) -> Result<crate::llm_client::StreamEventBox> {
@@ -5494,10 +5499,14 @@ impl DeepSeekClient {
         // engine claims a minted response spelling for its owner only when
         // THIS request's post-filtered mapping says so (review 5915692444).
         let moonshot_mint_owners = prepared.moonshot_mint_owners.clone();
+        let legacy_images_omitted = prepared.legacy_images_omitted;
         let stream = match prepared.dialect {
             WireDialect::OpenAiResponses => self.handle_responses_stream(&prepared).await?,
             WireDialect::AnthropicMessages => self.handle_anthropic_stream(&prepared).await?,
-            WireDialect::ChatCompletions => self.handle_chat_completion_stream(prepared).await?,
+            WireDialect::ChatCompletions => {
+                self.handle_chat_completion_stream(prepared.into_owned())
+                    .await?
+            }
         };
         let stream = match projection_warning {
             Some((provider, omitted_tool_names, omitted_tool_count)) => {
@@ -5510,7 +5519,15 @@ impl DeepSeekClient {
             }
             None => stream,
         };
-        let stream = Self::prepend_moonshot_mint_owners(stream, moonshot_mint_owners);
+        let mut stream = Self::prepend_moonshot_mint_owners(stream, moonshot_mint_owners);
+        if legacy_images_omitted {
+            stream = Box::pin(
+                futures_util::stream::once(async {
+                    Ok(crate::models::StreamEvent::LegacyReplayImagesOmitted)
+                })
+                .chain(stream),
+            );
+        }
         let stream = Self::hold_provider_request_permit_for_stream(stream, permit);
         let mut stream = Self::hold_remote_control_inference_permit_for_stream(stream, inference);
         if let Some(admission) = self.model_request_admission.clone() {
@@ -5695,7 +5712,8 @@ impl LlmClient for DeepSeekClient {
             call.responses_tool_seen = responses_tool_seen;
             return Ok(call);
         }
-        let prepared = self.prepare_outbound_request(request.clone(), true)?;
+        let mut prepared = self.prepare_outbound_request(request.clone(), true)?;
+        prepared.responses_tool_seen = responses_tool_seen.clone();
         let extra_mixed_replay_tokens = prepared.extra_mixed_replay_tokens;
         let identity = self
             .request_idempotency_header
@@ -5729,7 +5747,15 @@ impl LlmClient for DeepSeekClient {
         call: crate::llm_client::PreparedStreamCall,
         operation_id: uuid::Uuid,
     ) -> Result<crate::llm_client::StreamEventBox> {
-        let payload = call.transport::<PreparedOperationStream>();
+        LlmClient::dispatch_prepared_message_stream(self, &call, operation_id).await
+    }
+
+    async fn dispatch_prepared_message_stream(
+        &self,
+        call: &crate::llm_client::PreparedStreamCall,
+        operation_id: uuid::Uuid,
+    ) -> Result<crate::llm_client::StreamEventBox> {
+        let payload = call.shared_transport::<PreparedOperationStream>();
         anyhow::ensure!(
             call.operation_identity.is_some() == self.request_idempotency_header.is_some(),
             "Prepared operation belongs to another route"
@@ -5737,7 +5763,7 @@ impl LlmClient for DeepSeekClient {
         if self.request_idempotency_header.is_some() {
             anyhow::ensure!(payload.is_some(), "Missing prepared operation transport");
         }
-        if let Some(payload) = payload {
+        if let Some(payload) = &payload {
             anyhow::ensure!(
                 payload.route_identity == self.operation_route_identity
                     && payload.wire_format == self.wire_format
@@ -5773,13 +5799,16 @@ impl LlmClient for DeepSeekClient {
         }
         let inference = client.acquire_remote_control_inference_permit().await;
         let permit = client.acquire_provider_request_permit().await;
-        let mut prepared = match payload {
-            Some(payload) => payload.prepared.clone(),
-            None => client
-                .prepare_outbound_request(call.request, true)
-                .map_err(crate::llm_client::DeferredStreamPreparationError)?,
+        let prepared = match &payload {
+            Some(payload) => Cow::Borrowed(&payload.prepared),
+            None => {
+                let mut prepared = client
+                    .prepare_outbound_request(call.request.clone(), true)
+                    .map_err(crate::llm_client::DeferredStreamPreparationError)?;
+                prepared.responses_tool_seen = call.responses_tool_seen.clone();
+                Cow::Owned(prepared)
+            }
         };
-        prepared.responses_tool_seen = call.responses_tool_seen.clone();
         crate::llm_client::rate_limit::with_operation(
             client.recovery_for_operation(operation_id)?,
             client.finish_prepared_stream(prepared, inference, permit),
@@ -6608,7 +6637,7 @@ mod prepared;
 mod provider_native_search;
 mod reasoning_scope;
 pub(crate) mod responses;
-pub(crate) use reasoning_scope::{mixed_responses_proof_bytes, omit_mixed_responses_proof};
+pub(crate) use reasoning_scope::{mixed_responses_replay_bytes, omit_mixed_responses_proof};
 mod role_placement;
 mod stream_entry;
 #[cfg(test)]
@@ -10781,7 +10810,7 @@ mod tests {
         let mut request = request_with_tool_result("unused");
         request.messages.pop();
 
-        let prepared = client.prepare_model_bound_request(request);
+        let (prepared, _) = client.prepare_model_bound_request(request);
 
         assert!(prepared.messages.iter().any(|message| {
             message.content.iter().any(|block| {
@@ -10824,7 +10853,7 @@ mod tests {
   secret: process.env.NEXTAUTH_SECRET!,
 {\"id\":1, \"password\": \"x\", \"language\": \"en\"}
 ";
-        let prepared =
+        let (prepared, _) =
             client.prepare_model_bound_request(request_with_tool_result(source.to_string()));
         assert_eq!(tool_result_content(&prepared), source);
 
@@ -10834,7 +10863,7 @@ mod tests {
             CONFIG_SECRET_SENTINELS[0],
             ["sk-", "abcdef1234567890abcdef"].concat()
         );
-        let prepared = client.prepare_model_bound_request(request_with_tool_result(leaking));
+        let (prepared, _) = client.prepare_model_bound_request(request_with_tool_result(leaking));
         let content = tool_result_content(&prepared);
         assert!(!content.contains(CONFIG_SECRET_SENTINELS[0]));
         assert!(!content.contains("abcdef1234567890abcdef"));
@@ -10860,7 +10889,7 @@ mod tests {
                 CONFIG_SECRET_SENTINELS.join(" ")
             );
 
-            let prepared =
+            let (prepared, _) =
                 client.prepare_model_bound_request(request_with_tool_result(config_dump));
             let content = tool_result_content(&prepared);
 
@@ -10875,7 +10904,7 @@ mod tests {
         {
             let client = client_with_config_secret_sentinels();
             let ordinary = "tests passed: 42\nREADME.md updated\n";
-            let prepared =
+            let (prepared, _) =
                 client.prepare_model_bound_request(request_with_tool_result(ordinary.to_string()));
             assert_eq!(tool_result_content(&prepared), ordinary);
         }
@@ -10933,7 +10962,7 @@ mod tests {
             ..Config::default()
         })
         .expect("client with inactive file-store credential");
-        let prepared = client.prepare_model_bound_request(request_with_tool_result(format!(
+        let (prepared, _) = client.prepare_model_bound_request(request_with_tool_result(format!(
             "retrieved values: {FILE_STORED_INACTIVE} {BUILTIN_ENV_SECRET} {CUSTOM_ENV_SECRET}\nordinary output survives"
         )));
         let content = tool_result_content(&prepared);
@@ -10978,7 +11007,7 @@ mod tests {
     #[test]
     fn short_chat_tool_payload_is_redacted_before_wire_serialization() {
         let client = client_with_config_secret_sentinels();
-        let prepared = client.prepare_model_bound_request(request_with_tool_result(format!(
+        let (prepared, _) = client.prepare_model_bound_request(request_with_tool_result(format!(
             "active token: {}",
             CONFIG_SECRET_SENTINELS[6]
         )));
@@ -10992,7 +11021,7 @@ mod tests {
     #[test]
     fn configured_secret_redaction_reaches_all_protocol_bodies() {
         let client = client_with_config_secret_sentinels();
-        let prepared = client.prepare_model_bound_request(request_with_tool_result(format!(
+        let (prepared, _) = client.prepare_model_bound_request(request_with_tool_result(format!(
             "safe output then {}",
             CONFIG_SECRET_SENTINELS[6]
         )));
@@ -11101,7 +11130,7 @@ mod tests {
         assert!(retrieved.content.contains(CONFIG_SECRET_SENTINELS[6]));
 
         let client = client_with_config_secret_sentinels();
-        let prepared =
+        let (prepared, _) =
             client.prepare_model_bound_request(request_with_tool_result(retrieved.content));
         let wire = serde_json::to_string(&build_chat_messages_for_request(&prepared))
             .expect("serialize sanitized retrieval result");
@@ -11135,7 +11164,7 @@ mod tests {
         );
         assert!(raw.len() > 1024, "fixture must enter wire dedup size class");
         let raw_sha = crate::hashing::sha256_hex(raw.as_bytes());
-        let prepared = client.prepare_model_bound_request(request_with_tool_result(raw));
+        let (prepared, _) = client.prepare_model_bound_request(request_with_tool_result(raw));
         let sanitized = tool_result_content(&prepared).to_string();
         let sanitized_sha = crate::hashing::sha256_hex(sanitized.as_bytes());
 

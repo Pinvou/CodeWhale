@@ -506,6 +506,16 @@ where
                                 write_session_update(writer, session_id, text.to_string()).await?;
                             }
                         match event {
+                            StreamEvent::LegacyReplayImagesOmitted => {
+                                // ACP clients receive the notice as a display chunk. Keep it
+                                // out of the assistant history accumulated for model replay.
+                                let settings = crate::settings::Settings::load().unwrap_or_default();
+                                let message = crate::localization::tr(
+                                    crate::localization::resolve_locale(&settings.locale),
+                                    crate::localization::MessageId::LegacyReplayImageOmitted,
+                                );
+                                write_session_update(writer, session_id, format!("{message}\n\n")).await?;
+                            }
                             StreamEvent::ContentBlockStart {
                                 index,
                                 content_block: ContentBlockStart::ToolUse { id, name, input, ..},

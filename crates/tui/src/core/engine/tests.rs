@@ -34457,7 +34457,7 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
 
 struct VerifiedResponsesFixture {
     model: Arc<crate::llm_client::mock::MockLlmClient>,
-    first_stream_error: std::sync::Mutex<Option<&'static str>>,
+    first_stream_error: std::sync::Mutex<Option<anyhow::Error>>,
     extra_mixed_replay_tokens: usize,
     replay_marker: Option<&'static str>,
     buffered_tool: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -34526,7 +34526,7 @@ impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
                 },
             ))));
         }
-        let Some(message) = first_error else {
+        let Some(error) = first_error else {
             return Ok(stream);
         };
         let prefix = stream.take_while(|event| {
@@ -34541,7 +34541,7 @@ impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
                 if let Some(seen) = buffered_tool {
                     seen.store(true, std::sync::atomic::Ordering::Release);
                 }
-                Err(crate::llm_client::LlmError::ModelError(message.to_owned()).into())
+                Err(error)
             },
         ))))
     }
@@ -34629,7 +34629,9 @@ async fn responses_engine_content_cap_refuses_a_buffered_native_batch() {
     let tool_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let client = Arc::new(VerifiedResponsesFixture {
         model: model.clone(),
-        first_stream_error: std::sync::Mutex::new(Some("fixture stream interrupted")),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError("fixture stream interrupted".to_owned()).into(),
+        )),
         extra_mixed_replay_tokens: 0,
         replay_marker: None,
         buffered_tool: Some(tool_seen.clone()),
@@ -34678,7 +34680,9 @@ async fn responses_engine_drops_tool_observation_when_the_provider_reopens_the_s
     });
     let client = Arc::new(VerifiedResponsesFixture {
         model: model.clone(),
-        first_stream_error: std::sync::Mutex::new(Some("explicit provider failure")),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError("explicit provider failure".to_owned()).into(),
+        )),
         extra_mixed_replay_tokens: 0,
         replay_marker: None,
         buffered_tool: Some(seen),
@@ -34758,14 +34762,32 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
     use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
 
     const PREFIX: &str = "Visible prefix from the refused batch.\n```repl\nfixture\n```";
-    for (with_block_stop, with_terminal_tool_delta) in [(true, false), (false, true)] {
+    for (with_block_stop, with_terminal_tool_delta, arguments) in
+        [(true, false, "{}"), (false, true, "{}"), (true, true, "{")]
+    {
         let workspace = tempdir().expect("tempdir");
-        let mut response = canned::tool_call_turn("partial|fc_partial", "read_file", "{}");
+        let prefix = if arguments == "{" {
+            "Visible before the malformed tool."
+        } else {
+            PREFIX
+        };
+        let mut response = canned::tool_call_turn("partial|fc_partial", "read_file", arguments);
         response.retain(|event| match event {
             StreamEvent::ContentBlockStop { .. } => with_block_stop,
             StreamEvent::MessageDelta { .. } => with_terminal_tool_delta,
             _ => true,
         });
+        if arguments == "{" {
+            let terminal = response.len() - 2;
+            response.splice(
+                terminal..terminal,
+                [
+                    canned::tool_use_block_start(3, "sibling|fc_sibling", "read_file"),
+                    canned::tool_input_delta(3, "{}"),
+                    canned::block_stop(3),
+                ],
+            );
+        }
         response.splice(
             1..1,
             [
@@ -34790,7 +34812,7 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
                 },
                 canned::block_stop(1),
                 canned::text_block_start(2),
-                canned::text_delta(2, PREFIX),
+                canned::text_delta(2, prefix),
                 canned::block_stop(2),
             ],
         );
@@ -34841,7 +34863,7 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
                 .iter()
                 .flat_map(|message| &message.content)
                 .any(|block| {
-                    matches!(block, ContentBlock::Text { text, .. } if text == PREFIX)
+                    matches!(block, ContentBlock::Text { text, .. } if text == prefix)
                 })
         );
         let marker_status = crate::localization::tr(
@@ -34849,6 +34871,8 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
             crate::localization::MessageId::ResponsesTextToolMarkersNotExecuted,
         );
         let mut counts = (0, 0);
+        let mut refusals = 0;
+        let mut sibling_refused = false;
         let mut events = handle.rx_event.write().await;
         while let Ok(event) = events.try_recv() {
             match event {
@@ -34856,12 +34880,30 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
                 Event::ToolCallComplete {
                     id, result: Err(_), ..
                 } if id == "partial|fc_partial" => counts.1 += 1,
+                Event::ToolCallComplete {
+                    id, result: Err(_), ..
+                } if id == "sibling|fc_sibling" => {
+                    sibling_refused = true;
+                }
+                Event::Error { envelope, .. }
+                    if envelope.code
+                        == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED =>
+                {
+                    refusals += 1;
+                }
                 Event::Status { message } => assert_ne!(message, marker_status.as_ref()),
                 _ => {}
             }
         }
         let expected = usize::from(with_block_stop);
         assert_eq!(counts, (expected, expected));
+        if arguments == "{" {
+            assert!(
+                sibling_refused,
+                "a malformed tool must refuse the native batch"
+            );
+            assert_eq!(refusals, 1);
+        }
         drop(events);
 
         let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
@@ -34880,6 +34922,89 @@ async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_availab
 }
 
 #[tokio::test]
+async fn responses_engine_clears_opaque_reasoning_before_interactive_stream_resume() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    let workspace = tempdir().expect("workspace");
+    let prefix = "Already shown before the connection closed.";
+    let mut response = canned::simple_text_turn(prefix);
+    let thinking = |index| {
+        [
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block: ContentBlockStart::Thinking {
+                    thinking: String::new(),
+                },
+            },
+            StreamEvent::ContentBlockDelta {
+                index,
+                delta: Delta::ReasoningStateDelta {
+                    state: OpaqueReasoningState {
+                        provider: "fixture".into(),
+                        api: "openai-responses".into(),
+                        model: "fixture".into(),
+                        id: Some(format!("rs_{index}")),
+                        encrypted_content: format!("opaque-{index}"),
+                        endpoint: Some("stream-fixture".into()),
+                    },
+                },
+            },
+        ]
+    };
+    response.splice(1..1, thinking(1).into_iter().chain([canned::block_stop(1)]));
+    let terminal = response.len() - 2;
+    response.splice(terminal..terminal, thinking(2));
+
+    let model = Arc::new(MockLlmClient::new(vec![
+        response,
+        canned::simple_text_turn("Recovered response."),
+    ]));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset by peer",
+            )
+            .into(),
+        )),
+        extra_mixed_replay_tokens: 0,
+        replay_marker: None,
+        buffered_tool: None,
+        stall_after_buffered_tool: false,
+    });
+    let mut config = deterministic_engine_config(workspace.path());
+    config.terminal_chrome_enabled = true;
+    let (mut engine, _handle) = Engine::new_with_model_client(config, &Config::default(), client);
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let surface = policy_for_catalog(
+        Vec::new(),
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    let requests = model.captured_requests();
+    assert_eq!(requests.len(), 2, "only the interrupted stream may reopen");
+    let blocks = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| &message.content);
+    assert!(
+        blocks
+            .clone()
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == prefix))
+    );
+    assert!(
+        !blocks
+            .clone()
+            .any(|block| matches!(block, ContentBlock::Thinking { state: Some(_), .. }))
+    );
+}
+
+#[tokio::test]
 async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() {
     use crate::llm_client::mock::{MockLlmClient, canned};
     use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
@@ -34894,7 +35019,9 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
     let model = Arc::new(MockLlmClient::new(Vec::new()));
     let client = Arc::new(VerifiedResponsesFixture {
         model: model.clone(),
-        first_stream_error: std::sync::Mutex::new(Some(FIRST_ERROR)),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError(FIRST_ERROR.to_owned()).into(),
+        )),
         extra_mixed_replay_tokens: 0,
         replay_marker: None,
         buffered_tool: None,
@@ -35020,6 +35147,37 @@ async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() 
     )));
     assert_eq!(status, TurnOutcomeStatus::Failed);
     assert!(error.is_some_and(|message| message.contains(FIRST_ERROR)));
+}
+
+#[tokio::test]
+async fn legacy_image_replay_warns_the_user_once_and_keeps_the_reply() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let mut response = vec![
+        StreamEvent::LegacyReplayImagesOmitted,
+        StreamEvent::LegacyReplayImagesOmitted,
+    ];
+    response.extend(canned::simple_text_turn("The conversation can continue."));
+    let mock = Arc::new(MockLlmClient::new(vec![response]));
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        mock,
+    );
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let surface = policy_for_catalog(Vec::new(), None, None, ApprovalMode::Suggest);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    let mut rx = handle.rx_event.write().await;
+    let mut notices = 0;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, Event::LegacyReplayImageOmitted { .. }) {
+            notices += 1;
+        }
+    }
+    assert_eq!(notices, 1);
 }
 
 #[tokio::test]
@@ -35291,7 +35449,10 @@ async fn responses_engine_does_not_compact_when_replay_exhausts_the_budget() {
         model: Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
             "summary",
         )])),
-        first_stream_error: std::sync::Mutex::new(Some("outbound stream was dispatched")),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError("outbound stream was dispatched".to_owned())
+                .into(),
+        )),
         extra_mixed_replay_tokens: 1_000_000,
         replay_marker: None,
         buffered_tool: None,

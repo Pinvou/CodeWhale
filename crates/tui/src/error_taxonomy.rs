@@ -15,6 +15,15 @@ pub(crate) const RESPONSES_TOOL_CONTINUATION_UNVERIFIED: &str =
 )]
 pub(crate) struct ResponsesReplayScopeMissing;
 
+/// Completed usage and visible text from a refusal that never released tools.
+#[derive(Debug, thiserror::Error)]
+#[error("Responses tool continuation was refused after receiving a partial response")]
+pub(crate) struct ResponsesRefusalReceipt {
+    pub(crate) id: String,
+    pub(crate) visible_text: Vec<crate::models::ContentBlock>,
+    pub(crate) usage: crate::models::Usage,
+}
+
 /// Broad category for typed error handling and policy decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
