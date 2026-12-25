@@ -1711,16 +1711,19 @@ pub(crate) async fn handle_view_events(
                 preset,
                 state,
                 message,
-            } => match apply_setup_runtime_preset(app, config, preset, state) {
-                Ok(summary) => {
-                    sync_mode_update(app, engine_handle).await;
-                    app.status_message = Some(format!("{message} {summary}"));
+            } => {
+                let prior_mode = app.mode;
+                match apply_setup_runtime_preset(app, config, preset, state) {
+                    Ok(summary) => {
+                        sync_mode_update(app, engine_handle, app.mode != prior_mode).await;
+                        app.status_message = Some(format!("{message} {summary}"));
+                    }
+                    Err(err) => {
+                        app.status_message =
+                            Some(format!("Runtime preset could not be applied: {err:#}"));
+                    }
                 }
-                Err(err) => {
-                    app.status_message =
-                        Some(format!("Runtime preset could not be applied: {err:#}"));
-                }
-            },
+            }
             ViewEvent::SetupOpenProviderRequested => {
                 if app.view_stack.top_kind() != Some(ModalKind::ProviderPicker) {
                     let runtime_status = query_provider_runtime_status(engine_handle).await;
@@ -2249,7 +2252,7 @@ pub(crate) async fn handle_view_events(
                 let prior_mode = app.mode;
                 let msg = commands::switch_mode(app, mode);
                 if app.mode != prior_mode {
-                    sync_mode_update(app, engine_handle).await;
+                    sync_mode_update(app, engine_handle, true).await;
                 }
                 app.add_message(HistoryCell::System { content: msg });
             }

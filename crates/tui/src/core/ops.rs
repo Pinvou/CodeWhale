@@ -323,19 +323,19 @@ impl GuardrailArmingWake {
 #[derive(Debug)]
 pub struct SessionSyncModeObservation {
     operation: Op,
-    full_mode_revision: u64,
+    explicit_mode_revision: u64,
 }
 
 impl SessionSyncModeObservation {
-    pub(crate) fn new(operation: Op, full_mode_revision: u64) -> Self {
+    pub(crate) fn new(operation: Op, explicit_mode_revision: u64) -> Self {
         Self {
             operation,
-            full_mode_revision,
+            explicit_mode_revision,
         }
     }
 
     pub(crate) fn into_parts(self) -> (Op, u64) {
-        (self.operation, self.full_mode_revision)
+        (self.operation, self.explicit_mode_revision)
     }
 
     pub(crate) fn as_operation(&self) -> &Op {

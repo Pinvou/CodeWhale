@@ -8573,6 +8573,61 @@ async fn active_turn_permission_posture_switches_use_the_engine_live_authority()
 }
 
 #[tokio::test]
+async fn remembered_approval_and_permission_patch_publish_in_persistence_order() -> Result<()> {
+    use crate::tui::approval::ApprovalMode;
+
+    let manager = test_manager(test_runtime_dir())?;
+    let thread = manager
+        .create_thread(CreateThreadRequest {
+            permission_posture: Some("ask".to_owned()),
+            ..Default::default()
+        })
+        .await?;
+    let mut harness = install_mock_engine(&manager, &thread.id).await;
+    let active = manager.active.lock().await;
+    let remembered = manager.remember_thread_auto_approve(&thread.id);
+    let mut remembered = std::pin::pin!(remembered);
+    assert!(futures_util::poll!(remembered.as_mut()).is_pending());
+    assert_eq!(
+        manager
+            .store
+            .load_thread(&thread.id)?
+            .permission_posture
+            .as_deref(),
+        Some("ask"),
+        "a waiting publication must not commit the grant out of order"
+    );
+
+    let revoke = manager.update_thread(
+        &thread.id,
+        UpdateThreadRequest {
+            permission_posture: Some("ask".to_owned()),
+            ..Default::default()
+        },
+    );
+    let mut revoke = std::pin::pin!(revoke);
+    assert!(futures_util::poll!(revoke.as_mut()).is_pending());
+    drop(active);
+    let ((), revoked) = tokio::join!(remembered, revoke);
+    assert_eq!(revoked?.permission_posture.as_deref(), Some("ask"));
+    for expected in [ApprovalMode::Bypass, ApprovalMode::Suggest] {
+        assert!(matches!(harness.rx_op.try_recv(),
+            Ok(Op::ChangeMode { approval_mode, .. }) if approval_mode == expected));
+    }
+    let active = manager.active.lock().await;
+    let authority = active
+        .engines
+        .get(&thread.id)
+        .expect("engine")
+        .engine
+        .runtime_permission_authority();
+    assert_eq!(authority.approval_mode, ApprovalMode::Suggest);
+    assert!(!authority.auto_approve);
+    assert!(!manager.store.load_thread(&thread.id)?.auto_approve);
+    Ok(())
+}
+
+#[tokio::test]
 async fn compact_thread_preserves_thread_auto_approve_policy() -> Result<()> {
     let manager = test_manager(test_runtime_dir())?;
     let thread = manager

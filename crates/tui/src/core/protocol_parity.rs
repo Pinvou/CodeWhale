@@ -1506,6 +1506,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn admitted_message_and_guardrail_wake_keep_their_wire_operations() {
+        use crate::core::ops::{GuardrailArmingWake, ModeBoundMessage, UserInputProvenance};
+        use crate::tui::approval::ApprovalMode;
+
+        let config = crate::config::Config::default();
+        let route =
+            crate::route_runtime::resolve_runtime_route(&config, config.api_provider(), None)
+                .expect("resolve the default test route");
+        let message = Op::SendMessage {
+            content: "continue".into(),
+            mode: AppMode::Agent,
+            route: Box::new(route),
+            compaction: Box::default(),
+            goal_objective: None,
+            goal_token_budget: None,
+            goal_status: GoalStatus::Paused,
+            reasoning_effort: None,
+            reasoning_effort_auto: false,
+            auto_model: false,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            translation_enabled: false,
+            allowed_tools: None,
+            dynamic_tools: Vec::new(),
+            hook_executor: None,
+            verbosity: None,
+            provenance: UserInputProvenance::ExternalUser,
+            turn_tool_security: None,
+            submission_id: None,
+        };
+        let wire_message = message.to_protocol();
+        let admitted = ModeBoundMessage::new(message).expect("admissible external message");
+        assert_eq!(
+            Op::ModeBoundSendMessage(Box::new(admitted)).to_protocol(),
+            wire_message,
+        );
+
+        let receipt = Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(true),
+        };
+        let wire_receipt = receipt.to_protocol();
+        let wake = GuardrailArmingWake::new(receipt);
+        assert_eq!(
+            Op::GuardrailArmingWake(Box::new(wake)).to_protocol(),
+            wire_receipt,
+        );
+    }
+
     /// The tui→wire SyncSession projection must carry the root set: the
     /// engine's whole multi-root posture rides on this one mapping, and a
     /// regression to an empty set compiles and stays green without this
@@ -1526,6 +1583,11 @@ mod tests {
             mode: AppMode::Agent,
         };
         let msg = op_to_protocol(&op);
+        let observed = crate::core::ops::SessionSyncModeObservation::new(op, 42);
+        assert_eq!(
+            Op::SessionSyncModeObservation(Box::new(observed)).to_protocol(),
+            msg,
+        );
         let value = serde_json::to_value(&msg).unwrap();
         let back: wire_op::Op = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(back, msg);

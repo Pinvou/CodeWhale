@@ -5796,7 +5796,7 @@ pub(crate) async fn run_event_loop(
                             prior_model,
                         } => {
                             if app.mode != prior_mode {
-                                sync_mode_update(app, &engine_handle).await;
+                                sync_mode_update(app, &engine_handle, true).await;
                             }
                             if app.model != prior_model {
                                 let _ = engine_handle
