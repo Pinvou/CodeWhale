@@ -123,10 +123,11 @@ Next:
    cd ${WHALEBRO_ROOT}/codewhale
    cargo install --path crates/cli --locked --force
    cargo install --path crates/tui --locked --force
-3. Copy integrations/feishu-bridge or integrations/telegram-bridge to ${CODEWHALE_ROOT} and run npm install.
+3. Install the bridge (including its sibling bridge-core runtime) and systemd units:
+   sudo CODEWHALE_BRIDGE=feishu bash scripts/tencent-lighthouse/install-services.sh
+   (or CODEWHALE_BRIDGE=telegram)
 4. Edit /etc/codewhale/runtime.env and the selected bridge env file.
-5. Install systemd units with scripts/tencent-lighthouse/install-services.sh.
-6. After the env files are edited and services are started, run:
+5. After the env files are edited and services are started, run:
    sudo bash scripts/tencent-lighthouse/doctor.sh
 
 EOF

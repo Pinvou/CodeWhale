@@ -421,11 +421,19 @@ sudo systemctl enable --now codewhale-runtime {unit}\n```\n\n",
     ));
     if matches!(i.cloud.install, InstallMethod::NativeSystemd) {
         out.push_str(&format!(
-            "The {} bridge is a zero-dep Node service; install it at `{}` (its\n",
-            i.bridge.display, i.bridge.install_dir
+            "The {} bridge imports shared helpers from a sibling `bridge-core/` directory;\n",
+            i.bridge.display
         ));
         out.push_str(&format!(
-            "`WorkingDirectory`) by copying `{}` there and running `npm install` if needed.\n\n",
+            "install it at `{}` (`WorkingDirectory`) together with `integrations/bridge-core` and\n",
+            i.bridge.install_dir
+        ));
+        out.push_str(&format!(
+            "the systemd units from a CodeWhale checkout with `sudo CODEWHALE_BRIDGE={} bash scripts/tencent-lighthouse/install-services.sh`.\n",
+            i.bridge.slug
+        ));
+        out.push_str(&format!(
+            "Do not copy `{}` alone — it imports `../../bridge-core/src/lib.mjs` and fails to start without it.\n\n",
             i.bridge.package_dir
         ));
     }
@@ -579,6 +587,22 @@ mod tests {
         assert!(runbook.contains("not yet implemented"));
         assert!(runbook.contains("doctl"));
         assert!(runbook.to_lowercase().contains("first pairing"));
+
+        for (cloud, bridge) in [(&LIGHTHOUSE, &FEISHU), (&DIGITALOCEAN, &TELEGRAM)] {
+            let inputs = sample_inputs(cloud, bridge, "deepseek");
+            let files = render_bundle(&inputs);
+            let runbook = &files
+                .iter()
+                .find(|f| f.relative_path == "RUNBOOK.md")
+                .unwrap()
+                .contents;
+            assert!(runbook.contains(&format!(
+                "sudo CODEWHALE_BRIDGE={} bash scripts/tencent-lighthouse/install-services.sh",
+                bridge.slug
+            )));
+            assert!(runbook.contains("bridge-core"));
+            assert!(!runbook.contains("by copying"));
+        }
     }
 
     #[test]

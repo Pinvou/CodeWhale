@@ -20,11 +20,21 @@ Security model:
 
 ## Setup
 
+Every bridge imports shared helpers from a sibling `bridge-core/` directory
+(`../../bridge-core/src/lib.mjs` from `src/`), so a manual layout under
+`/opt/codewhale` needs both directories side by side:
+
 ```bash
-cd /opt/codewhale/feishu-bridge
-npm install --omit=dev
-cp .env.example /etc/codewhale/feishu-bridge.env
+# Run from a CodeWhale checkout root.
+sudo install -d -m 0755 /opt/codewhale /etc/codewhale
+sudo rsync -a --delete --exclude node_modules --exclude .env integrations/bridge-core/ /opt/codewhale/bridge-core/
+sudo rsync -a --delete --exclude node_modules --exclude .env integrations/feishu-bridge/ /opt/codewhale/bridge/
+cd /opt/codewhale/bridge
+sudo npm install --omit=dev
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/codewhale-feishu-bridge
+sudo install -m 0640 -o root -g "$(id -gn)" .env.example /etc/codewhale/feishu-bridge.env
 sudoedit /etc/codewhale/feishu-bridge.env
+set -a; . /etc/codewhale/feishu-bridge.env; set +a
 node src/index.mjs
 ```
 
@@ -42,9 +52,12 @@ For first pairing, temporarily set `CODEWHALE_ALLOW_UNLISTED=true`, send the
 bot `/status`, copy the returned `chat_id`, `open_id`, or `union_id` into
 `CODEWHALE_CHAT_ALLOWLIST`, then turn `CODEWHALE_ALLOW_UNLISTED=false`.
 
-For a Tencent Lighthouse deployment, use:
+For a Tencent Lighthouse deployment, run the installer from a checkout root
+instead (it stages `bridge-core/` with the bridge atomically and installs the
+systemd units matching `/opt/codewhale/bridge`):
 
 ```bash
+sudo bash scripts/tencent-lighthouse/install-services.sh
 sudo systemctl enable --now codewhale-runtime codewhale-feishu-bridge
 sudo journalctl -u codewhale-feishu-bridge -f
 ```

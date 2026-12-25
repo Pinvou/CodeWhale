@@ -18,11 +18,21 @@
 
 ## 设置
 
+每个 bridge 都会从同级 `bridge-core/` 目录导入共享模块（`src/` 下引用
+`../../bridge-core/src/lib.mjs`），因此手动部署到 `/opt/codewhale` 时两者必须
+作为同级目录一起复制：
+
 ```bash
+# 在 CodeWhale 仓库根目录执行。
+sudo install -d -m 0755 /opt/codewhale /etc/codewhale
+sudo rsync -a --delete --exclude node_modules --exclude .env integrations/bridge-core/ /opt/codewhale/bridge-core/
+sudo rsync -a --delete --exclude node_modules --exclude .env integrations/weixin-bridge/ /opt/codewhale/weixin-bot-bridge/
 cd /opt/codewhale/weixin-bot-bridge
-npm install --omit=dev
-cp .env.example /etc/codewhale/weixin-bot-bridge.env
+sudo npm install --omit=dev
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/codewhale-weixin-bot-bridge
+sudo install -m 0640 -o root -g "$(id -gn)" .env.example /etc/codewhale/weixin-bot-bridge.env
 sudoedit /etc/codewhale/weixin-bot-bridge.env
+set -a; . /etc/codewhale/weixin-bot-bridge.env; set +a
 node src/index.mjs
 ```
 
