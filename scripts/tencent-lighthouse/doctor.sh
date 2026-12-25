@@ -280,6 +280,12 @@ check_bridge_install() {
   section "Bridge install"
   [[ -f "${BRIDGE_DIR}/package.json" ]] && pass "${BRIDGE_DIR}/package.json exists" || fail "bridge package.json is missing"
   [[ -f "${BRIDGE_DIR}/src/index.mjs" ]] && pass "${BRIDGE_DIR}/src/index.mjs exists" || fail "bridge entrypoint is missing"
+  local bridge_core_lib="" bridge_lib_real="" bridge_pkg_dir=""
+  if bridge_lib_real="$(realpath "${BRIDGE_DIR}/src/lib.mjs" 2>/dev/null)"; then
+    bridge_pkg_dir="$(dirname "$(dirname "${bridge_lib_real}")")"
+    bridge_core_lib="$(dirname "${bridge_pkg_dir}")/bridge-core/src/lib.mjs"
+  fi
+  [[ -n "${bridge_core_lib}" && -f "${bridge_core_lib}" ]] && pass "bridge-core shared library exists (${bridge_core_lib})" || fail "bridge-core is missing beside the installed bridge package (expected ${bridge_core_lib:-unresolved})"
   if [[ "${BRIDGE_KIND}" == "telegram" ]]; then
     pass "Telegram bridge has no required production npm dependencies"
   elif [[ -d "${BRIDGE_DIR}/node_modules/@larksuiteoapi/node-sdk" ]]; then

@@ -250,6 +250,11 @@ jobs:
             (cd "integrations/${bridge}" && npm test)
           done
 
+      - name: Run lighthouse bridge installer layout test
+        # In-repo npm tests always see integrations/bridge-core as a sibling;
+        # only a staged install proves the deployed tree resolves bridge-core.
+        run: bash scripts/tencent-lighthouse/install-services.test.sh
+
       - name: Run computer-use plugin suites
         # The bundled plugin is dependency-free too; its suites cover the
         # manifest contract, the registry, the exec/ssh transport, the four
