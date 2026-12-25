@@ -9035,7 +9035,7 @@ fn plugin_tools_dir(tools_config: Option<&crate::config::ToolsConfig>) -> PathBu
     if let Some(tools_config) = tools_config
         && let Some(custom_dir) = tools_config.plugin_dir.as_deref()
     {
-        return PathBuf::from(shellexpand::tilde(custom_dir).as_ref());
+        return crate::config::expand_path(custom_dir);
     }
     default_plugin_tools_dir()
 }

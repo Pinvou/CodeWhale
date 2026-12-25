@@ -1,7 +1,7 @@
 //! Filesystem path resolution helpers for config/cache/workspace locations.
 //!
 //! Pure path-building helpers extracted verbatim from `config.rs`. They depend
-//! only on `std`, `codewhale-paths`, and `shellexpand` plus one another, so they
+//! only on `std`, `codewhale-paths`, and crate-local helpers, so they
 //! form a clean leaf. `config.rs` pulls them back in (`use paths::{...}`) for the
 //! workspace-trust and config-loading logic that stays there, and re-exports
 //! the two `pub(crate)` entry points (`effective_home_dir`, `expand_path`) so
@@ -189,8 +189,7 @@ pub(crate) fn expand_path(path: &str) -> PathBuf {
         return home;
     }
 
-    let expanded = shellexpand::tilde(path);
-    PathBuf::from(expanded.as_ref())
+    PathBuf::from(path)
 }
 
 pub(crate) fn default_skills_dir() -> Option<PathBuf> {

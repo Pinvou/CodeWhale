@@ -23,6 +23,9 @@ members = [
     "crates/workflow-js",
 ]
 default-members = ["crates/cli"]
+# Standalone vendored patch crates; explicit exclusion keeps subdirectory tools
+# (e.g. cargo-machete) from treating them as broken workspace members.
+exclude = ["patches/unicode-width-0.2.2", "patches/unicode-width-0.2.3"]
 resolver = "2"
 
 [workspace.package]
