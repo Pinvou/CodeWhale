@@ -8573,6 +8573,74 @@ async fn active_turn_permission_posture_switches_use_the_engine_live_authority()
 }
 
 #[tokio::test]
+async fn legacy_mode_normalization_does_not_publish_an_explicit_mode_edit() -> Result<()> {
+    let manager = test_manager(test_runtime_dir())?;
+    let mut thread = manager
+        .create_thread(CreateThreadRequest::default())
+        .await?;
+    thread.mode = "normal".to_owned();
+    manager.store.save_thread(&thread)?;
+    let mut harness = install_mock_engine(&manager, &thread.id).await;
+    let sync = || Op::SyncSession {
+        session_id: None,
+        messages: Vec::new(),
+        system_prompt: None,
+        system_prompt_override: false,
+        model: thread.model.clone(),
+        workspace: thread.workspace.clone(),
+        workspace_roots: thread.workspace_roots.clone(),
+        mode: AppMode::Plan,
+    };
+
+    let updated = manager
+        .update_thread(
+            &thread.id,
+            UpdateThreadRequest {
+                permission_posture: Some("auto-review".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(updated.mode, AppMode::Agent.as_setting());
+    assert_eq!(updated.permission_posture.as_deref(), Some("auto_review"));
+    assert!(matches!(
+        harness.rx_op.try_recv()?,
+        Op::ChangeMode {
+            approval_mode: crate::tui::approval::ApprovalMode::Auto,
+            ..
+        }
+    ));
+    harness.handle.try_send(sync())?;
+    let Op::SessionSyncModeObservation(observed) = harness.rx_op.try_recv()? else {
+        panic!("expected session mode observation");
+    };
+    assert_eq!(observed.into_parts().1, 0);
+
+    manager
+        .update_thread(
+            &thread.id,
+            UpdateThreadRequest {
+                mode: Some("plan".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(matches!(
+        harness.rx_op.try_recv()?,
+        Op::ChangeMode {
+            mode: AppMode::Plan,
+            ..
+        }
+    ));
+    harness.handle.try_send(sync())?;
+    let Op::SessionSyncModeObservation(observed) = harness.rx_op.try_recv()? else {
+        panic!("expected session mode observation");
+    };
+    assert!(observed.into_parts().1 > 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn remembered_approval_and_permission_patch_publish_in_persistence_order() -> Result<()> {
     use crate::tui::approval::ApprovalMode;
 

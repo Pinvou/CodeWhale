@@ -6338,7 +6338,15 @@ impl RuntimeThreadManager {
                 thread.model = model.clone();
                 changes.insert("model".to_string(), json!(model));
             }
+            let mut effective_mode_changed = false;
             if let Some(policy) = policy_patch {
+                let previous_mode = RuntimePolicyProjection::from_persisted(
+                    &thread.mode,
+                    thread.permission_posture.as_deref(),
+                    thread.auto_approve,
+                )
+                .mode;
+                effective_mode_changed = previous_mode != policy.mode;
                 let mode = policy.mode_setting().to_string();
                 let permission_posture = Some(policy.permission_wire().to_string());
                 let auto_approve = policy.auto_approve();
@@ -6458,7 +6466,7 @@ impl RuntimeThreadManager {
                 || changes.contains_key("permission_posture")
                 || changes.contains_key("trust_mode")
                 || changes.contains_key("allow_shell")
-                || changes.contains_key("mode");
+                || effective_mode_changed;
 
             let evicted_engine = if changes.is_empty() {
                 None
@@ -6494,7 +6502,7 @@ impl RuntimeThreadManager {
                         configured_sandbox_mode,
                         ask_on_guardrail: None,
                     },
-                    changes.contains_key("mode"),
+                    effective_mode_changed,
                 );
             }
             (thread, changes, evicted_engine)

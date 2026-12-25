@@ -3162,13 +3162,10 @@ impl Engine {
             .live_runtime_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The message binds the admitted mode, not independent live controls.
-        // Capture those latest values and mark this exact publication consumed
-        // under the same lock, so a later publish is still applied normally.
+        // Keep the installed route's sandbox for the admitted turn. Guardrail
+        // arming is independent of that route and may change during preparation.
+        // Consume this publication under the same lock so a later one stays live.
         if state.revision != state.applied_revision {
-            if state.full_mode_pending {
-                self.api_config.sandbox_mode = state.authority.configured_sandbox_mode.clone();
-            }
             if let Some(armed) = state.authority.ask_on_guardrail {
                 self.session.ask_on_guardrail = armed;
             }
