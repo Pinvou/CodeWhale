@@ -13223,6 +13223,21 @@ async fn request_subagent_model_response_with_retries(
                 return Ok((response, usage_route));
             }
             Ok(Err(err)) => {
+                if let Some(receipt) =
+                    err.downcast_ref::<crate::error_taxonomy::ResponsesRefusalReceipt>()
+                {
+                    let source =
+                        format!("subagent:{agent_id}:step:{steps}:response:{}", receipt.id);
+                    record_provider_response_usage(
+                        runtime,
+                        agent_id,
+                        &source,
+                        usage_route,
+                        &receipt.usage,
+                    )
+                    .await;
+                    return Err(SubAgentApiRequestFailure::Fatal(err));
+                }
                 // A provider 429 feeds the governor's sliding window (AIMD
                 // multiplicative decrease / pause). `QuotaExhausted` and all
                 // other errors keep their existing paths untouched.
@@ -13934,44 +13949,58 @@ async fn run_subagent(
                         // is nothing to preserve yet.
                         let (reason, checkpoint_reason, model_error_code) = match failure {
                             SubAgentApiRequestFailure::Fatal(err) => {
-                                // `steps` was already incremented for THIS
-                                // attempt, so steps == 1 means the very first
-                                // request died with zero completed work —
-                                // fail plainly, exactly as before.
-                                if steps <= 1 {
-                                    return Err(err);
+                                if let Some(receipt) = err.downcast_ref::<crate::error_taxonomy::ResponsesRefusalReceipt>() {
+                                    if !receipt.visible_text.is_empty() {
+                                        messages.push(Message {
+                                            role: Role::InterruptedAssistant,
+                                            content: receipt.visible_text.clone(),
+                                        });
+                                    }
+                                    (
+                                        subagent_failure_message(&err),
+                                        None,
+                                        crate::error_taxonomy::structured_llm_error_code(err),
+                                    )
+                                } else {
+                                    if steps <= 1 {
+                                        return Err(err);
+                                    }
+                                    (
+                                        format!("fatal provider error: {err}; checkpoint preserved for continuation"),
+                                        Some("fatal_provider_error"),
+                                        crate::error_taxonomy::structured_llm_error_code(err),
+                                    )
                                 }
-                                (
-                                    format!(
-                                        "fatal provider error: {err}; checkpoint preserved for continuation"
-                                    ),
-                                    "fatal_provider_error",
-                                    crate::error_taxonomy::structured_llm_error_code(err),
-                                )
                             }
                             SubAgentApiRequestFailure::Interrupted {
                                 reason,
                                 checkpoint_reason,
                                 model_error_code,
-                            } => (reason, checkpoint_reason, model_error_code),
+                            } => (reason, Some(checkpoint_reason), model_error_code),
                         };
-                        let checkpoint = checkpoint_subagent_progress(
-                            runtime,
-                            &agent_id,
-                            checkpoint_reason,
-                            &messages,
-                            steps,
-                            true,
-                        )
-                        .await;
+                        let (status, checkpoint) = if let Some(checkpoint_reason) = checkpoint_reason {
+                            let checkpoint = checkpoint_subagent_progress(
+                                runtime,
+                                &agent_id,
+                                checkpoint_reason,
+                                &messages,
+                                steps,
+                                true,
+                            )
+                            .await;
+                            (SubAgentStatus::Interrupted(reason.clone()), Some(checkpoint))
+                        } else {
+                            // A deterministic replay refusal can be diagnosed from the
+                            // transcript but must not provide a re-dispatch checkpoint.
+                            (SubAgentStatus::Failed(reason.clone()), None)
+                        };
                         record_agent_progress(
                             runtime,
                             &agent_id,
-                            AgentProgressEventMeta::new(AgentWorkerStatus::Interrupted)
+                            AgentProgressEventMeta::new(worker_status_from_subagent_status(&status))
                                 .with_step(steps),
-                            format!("{}: interrupted; {reason}", format_step_counter(steps, max_steps)),
+                            format!("{}: {reason}", format_step_counter(steps, max_steps)),
                         );
-                        let status = SubAgentStatus::Interrupted(reason.clone());
                         let duration_ms =
                             u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                         insert_subagent_full_transcript_handle(
@@ -13981,7 +14010,7 @@ async fn run_subagent(
                             &assignment,
                             &status,
                             Some(&reason),
-                            Some(&checkpoint),
+                            checkpoint.as_ref(),
                             transcript_artifact.as_mut(),
                             &messages,
                             steps,
@@ -13989,19 +14018,22 @@ async fn run_subagent(
                             fork_context_enabled,
                         )
                         .await;
-                        let needs_input =
-                            needs_input_for_interrupted_checkpoint(&reason, &checkpoint);
-                        record_agent_progress(
-                            runtime,
-                            &agent_id,
-                            AgentProgressEventMeta::new(AgentWorkerStatus::WaitingForUser)
-                                .with_step(steps),
-                            format!(
-                                "{}: waiting for user; {}",
-                                format_step_counter(steps, max_steps),
-                                needs_input.question
-                            ),
-                        );
+                        let needs_input = checkpoint
+                            .as_ref()
+                            .map(|checkpoint| needs_input_for_interrupted_checkpoint(&reason, checkpoint));
+                        if let Some(needs_input) = &needs_input {
+                            record_agent_progress(
+                                runtime,
+                                &agent_id,
+                                AgentProgressEventMeta::new(AgentWorkerStatus::WaitingForUser)
+                                    .with_step(steps),
+                                format!(
+                                    "{}: waiting for user; {}",
+                                    format_step_counter(steps, max_steps),
+                                    needs_input.question
+                                ),
+                            );
+                        }
                         *terminal_model_error_code = model_error_code;
                         return Ok(SubAgentResult {
                             name: agent_id.clone(),
@@ -14027,8 +14059,8 @@ async fn run_subagent(
                             child_route: None,
                             result: Some(reason),
                             steps_taken: steps,
-                            checkpoint: Some(checkpoint),
-                            needs_input: Some(needs_input),
+                            checkpoint,
+                            needs_input,
                             duration_ms,
                             started_at: Some(started_at),
                             from_prior_session: false,
@@ -18684,6 +18716,14 @@ fn build_allowed_tools(
 /// records distinguish auth/rate-limit/invalid-request/model/server/network
 /// failures at a glance.
 fn subagent_failure_message(err: &anyhow::Error) -> String {
+    if let Some(scope) = err.downcast_ref::<crate::error_taxonomy::ResponsesReplayScopeMissing>() {
+        return scope.to_string();
+    }
+    if let Some(envelope) = err.downcast_ref::<crate::error_taxonomy::ErrorEnvelope>()
+        && envelope.code == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+    {
+        return envelope.to_string();
+    }
     let class = match err.downcast_ref::<LlmError>() {
         Some(LlmError::RateLimited { .. } | LlmError::QuotaWindow { .. }) => Some("rate_limited"),
         Some(LlmError::QuotaExhausted(_)) => Some("quota_exhausted"),

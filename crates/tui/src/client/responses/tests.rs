@@ -1161,6 +1161,53 @@ fn codex_chain_drops_tool_calls_whose_reasoning_is_not_replayable() {
 /// turn, or reasoning chased away from its produced item) are rejected with
 /// "was provided without its required following item" and must be dropped.
 #[test]
+fn responses_will_not_replay_a_call_before_its_verified_reasoning() {
+    let mut request = minimal_responses_request();
+    request.model = "gpt-5.6".to_owned();
+    request.messages = serde_json::from_value(json!([
+        {"role":"assistant", "content":[{"type":"tool_use", "id":"call_pre|fc_pre", "name":"read", "input":{}}]},
+        {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"call_pre|fc_pre", "content":"result"}]}
+    ])).unwrap();
+    request.messages[0]
+        .content
+        .push(codex_reasoning_block("gpt-5.6"));
+    let provider = ApiProvider::OpenaiCodex;
+    let body = build_responses_body_for_provider(
+        &request,
+        provider,
+        provider.as_str(),
+        "fp-codex-endpoint",
+    );
+    assert_eq!(body["input"], json!([]));
+
+    let reasoning = request.messages[0].content.pop().unwrap();
+    request.messages[0].content.insert(0, reasoning);
+    let body = build_responses_body_for_provider(
+        &request,
+        provider,
+        provider.as_str(),
+        "fp-codex-endpoint",
+    );
+    assert_eq!(body["input"][0]["type"], "reasoning");
+    assert_eq!(body["input"][1]["type"], "function_call");
+    assert_eq!(body["input"][2]["type"], "function_call_output");
+
+    request.model = "gpt-4.1".to_owned();
+    request.messages[0].content[0] = serde_json::from_value(json!({
+        "type":"thinking", "thinking":"summary only"
+    }))
+    .unwrap();
+    let body = build_responses_body_for_provider(
+        &request,
+        provider,
+        provider.as_str(),
+        "fp-codex-endpoint",
+    );
+    assert_eq!(body["input"][0]["type"], "function_call");
+    assert_eq!(body["input"][1]["type"], "function_call_output");
+}
+
+#[test]
 fn codex_drops_orphaned_reasoning_items_without_a_following_output() {
     let mut request = minimal_responses_request();
     request.messages.insert(
@@ -2751,9 +2798,17 @@ fn forkguard_fixed_endpoint_legacy_state_without_scope_fails_closed() {
 }
 
 /// The previous URL-only format cannot establish the authorization binding.
-#[test]
-fn forkguard_builtin_legacy_url_only_fingerprint_fails_closed() {
+#[tokio::test]
+async fn forkguard_builtin_legacy_url_only_fingerprint_fails_closed() {
     const SENTINEL: &str = "readable private reasoning must not be replayed";
+    let server = MockServer::start().await;
+    let url = "https://chatgpt.com/backend-api";
+    let mut config = test_codex_config(&server);
+    config.providers.as_mut().unwrap().openai_codex.base_url = Some(url.to_owned());
+    let _guard = crate::test_support::lock_test_env();
+    let _token = crate::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-token");
+    let client = DeepSeekClient::new(&config).unwrap();
+    assert!(client.reasoning_scope.is_some());
     let mut request = minimal_responses_request();
     request.messages.insert(
         0,
@@ -2770,7 +2825,7 @@ fn forkguard_builtin_legacy_url_only_fingerprint_fails_closed() {
                         id: Some("rs_legacy_codex".to_string()),
                         encrypted_content: "enc_legacy_codex_payload".to_string(),
                         endpoint: Some(codewhale_config::catalog::base_url_fingerprint(
-                            "https://chatgpt.com/backend-api",
+                            &client.base_url,
                         )),
                     }),
                     redacted_data: None,
@@ -2785,12 +2840,10 @@ fn forkguard_builtin_legacy_url_only_fingerprint_fails_closed() {
             ],
         },
     );
-    let body = build_responses_body_for_provider(
-        &request,
-        ApiProvider::OpenaiCodex,
-        ApiProvider::OpenaiCodex.as_str(),
-        "fp-codex-endpoint",
-    );
+    let body = client
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap()
+        .body;
     assert!(
         !body.to_string().contains("enc_legacy_codex_payload"),
         "a URL-only fingerprint cannot authorize replay: {body}"
@@ -2800,6 +2853,36 @@ fn forkguard_builtin_legacy_url_only_fingerprint_fails_closed() {
             .and_then(Value::as_array)
             .is_some_and(|items| items.iter().all(|item| item["type"] != "reasoning")),
         "{body}"
+    );
+
+    let ContentBlock::Thinking {
+        state: Some(state), ..
+    } = &mut request.messages[0].content[0]
+    else {
+        panic!("fixture must have a reasoning item");
+    };
+    let scope = client.reasoning_scope.as_ref().expect("test replay scope");
+    state.endpoint = scope.sign_item(state);
+    let signed = client
+        .prepare_outbound_request(request.clone(), true)
+        .unwrap();
+    assert!(signed.body.to_string().contains("enc_legacy_codex_payload"));
+
+    let ContentBlock::Thinking {
+        state: Some(state), ..
+    } = &mut request.messages[0].content[0]
+    else {
+        panic!("fixture must have a reasoning item");
+    };
+    state.encrypted_content.push('x');
+    let edited = client.prepare_outbound_request(request, true).unwrap();
+    assert!(
+        edited.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "reasoning"),
+        "edited saved items must not participate in replay"
     );
 }
 
@@ -3163,6 +3246,7 @@ async fn responses_validates_scoped_alias_tool_batches() {
     });
     for (
         resolved_model,
+        requested_effort,
         output_tokens,
         reasoning_tokens,
         duplicate_item,
@@ -3171,14 +3255,127 @@ async fn responses_validates_scoped_alias_tool_batches() {
         corrupt_frame,
         should_refuse,
     ) in [
-        ("gateway-app", 5, 0, false, false, false, false, false),
-        ("gateway-app", 5, 0, false, false, true, false, false),
-        ("gateway-app", 5, 3, false, false, true, false, true),
-        ("gateway-app", 0, 3, false, false, false, false, true),
-        ("gpt-5.5", 5, 0, false, false, false, false, true),
-        ("gateway-app", 5, 0, true, false, false, false, true),
-        ("gateway-app", 5, 0, false, true, false, false, true),
-        ("gateway-app", 5, 0, false, false, true, true, true),
+        (
+            "gateway-app",
+            None,
+            5,
+            Some(0),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "gateway-app",
+            None,
+            5,
+            Some(0),
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "gpt-4.1",
+            Some("high"),
+            5,
+            Some(0),
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "gpt-4.1",
+            Some("xhigh"),
+            5,
+            None,
+            false,
+            false,
+            true,
+            false,
+            true,
+        ),
+        (
+            "gpt-4.1",
+            Some("high"),
+            5,
+            Some(3),
+            false,
+            false,
+            true,
+            false,
+            true,
+        ),
+        (
+            "gateway-app",
+            None,
+            5,
+            Some(3),
+            false,
+            false,
+            true,
+            false,
+            true,
+        ),
+        (
+            "gateway-app",
+            None,
+            0,
+            Some(3),
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "gpt-5.5",
+            None,
+            5,
+            Some(0),
+            false,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "gateway-app",
+            None,
+            5,
+            Some(0),
+            true,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "gateway-app",
+            None,
+            5,
+            Some(0),
+            false,
+            true,
+            false,
+            false,
+            true,
+        ),
+        (
+            "gateway-app",
+            None,
+            5,
+            Some(0),
+            false,
+            false,
+            true,
+            true,
+            true,
+        ),
     ] {
         let server = MockServer::start().await;
         let mut output = vec![tool.clone()];
@@ -3240,7 +3437,15 @@ async fn responses_validates_scoped_alias_tool_batches() {
         assert!(client.reasoning_scope.is_some());
         let mut request = minimal_responses_request();
         request.model = "gateway-app".to_owned();
+        request.reasoning_effort = requested_effort.map(str::to_owned);
         let request = client.prepare_outbound_request(request, true).unwrap();
+        assert_eq!(
+            request
+                .body
+                .pointer("/reasoning/effort")
+                .and_then(Value::as_str),
+            requested_effort,
+        );
         let response = client.handle_responses_message(&request).await;
         if should_refuse {
             let error = response.unwrap_err().downcast::<ErrorEnvelope>().unwrap();
@@ -3279,6 +3484,61 @@ async fn responses_validates_scoped_alias_tool_batches() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn concentrate_responses_accepts_native_tools_without_an_opaque_replay_witness() {
+    let server = MockServer::start().await;
+    let item = json!({
+        "type":"function_call", "id":"fc_concentrate", "call_id":"call_concentrate",
+        "name":"read_file", "status":"completed", "arguments":"{\"path\":\"fixture.txt\"}",
+    });
+    let body = [
+        json!({"type":"response.output_item.added","output_index":0,"item":item}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,
+            "item_id":"fc_concentrate","delta":item["arguments"]}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+    ]
+    .into_iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let config = Config {
+        provider: Some("concentrate".into()),
+        providers: Some(ProvidersConfig {
+            concentrate: ProviderConfig {
+                api_key: Some("fixture".into()),
+                base_url: Some(format!("{}/v1", server.uri())),
+                model: Some("openai/gpt-5.6-sol".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let client = DeepSeekClient::new(&config).unwrap();
+    let mut request = minimal_responses_request();
+    request.model = "openai/gpt-5.6-sol".into();
+    let prepared = client.prepare_outbound_request(request, true).unwrap();
+    assert_eq!(
+        prepared.dialect,
+        crate::client::prepared::WireDialect::OpenAiResponses
+    );
+    assert!(prepared.body.get("include").is_none());
+    let response = client.handle_responses_message(&prepared).await.unwrap();
+    assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+    assert!(matches!(response.content.as_slice(),
+        [ContentBlock::ToolUse { id, name, input, .. }]
+        if id == "call_concentrate|fc_concentrate" && name == "read_file" && input == &json!({"path":"fixture.txt"})
+    ));
 }
 
 #[tokio::test]
@@ -3747,14 +4007,105 @@ async fn responses_refuses_tool_turn_with_an_empty_message_item() {
 }
 
 #[tokio::test]
+async fn responses_refuses_tools_when_indexed_reasoning_cannot_be_verified() {
+    let server = MockServer::start().await;
+    let _env_lock = crate::test_support::lock_test_env();
+    let config = crate::test_support::custom_named_table_config(
+        "missing_reasoning_part",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    let route =
+        crate::route_runtime::resolve_runtime_route(&config, ApiProvider::Custom, Some("gpt-5.5"))
+            .unwrap();
+    let client = DeepSeekClient::from_candidate(&route.config, &route.candidate).unwrap();
+    let prepared = client
+        .prepare_outbound_request(minimal_responses_request(), true)
+        .unwrap();
+    let part = json!({"type":"summary_text","text":"considering"});
+    let summary = json!([part]);
+    let tool = json!({"id":"fc_fixture", "type":"function_call", "call_id":"call_fixture",
+                      "name":"fixture_tool", "status":"completed", "arguments":"{}"});
+    for case in [
+        "valid",
+        "missing_summary",
+        "missing_index",
+        "missing_part",
+        "missing_text",
+        "wrong_item",
+        "wrong_text",
+    ] {
+        let mut reasoning = json!({"id":"rs_fixture","type":"reasoning",
+            "encrypted_content":"opaque","summary":summary});
+        let mut done = json!({"type":"response.reasoning_summary_part.done","item_id":"rs_fixture",
+            "output_index":0,"summary_index":0,"part":part});
+        match case {
+            "missing_summary" => {
+                reasoning.as_object_mut().unwrap().remove("summary");
+            }
+            "missing_index" => {
+                done.as_object_mut().unwrap().remove("summary_index");
+            }
+            "missing_part" => {
+                done.as_object_mut().unwrap().remove("part");
+            }
+            "missing_text" => {
+                done["type"] = json!("response.reasoning_summary_text.done");
+            }
+            "wrong_item" => {
+                done["item_id"] = json!("rs_other");
+            }
+            "wrong_text" => {
+                done["part"]["text"] = json!("other");
+            }
+            _ => {}
+        }
+        let events = [
+            json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_fixture"}}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_fixture",
+                   "summary_index":0,"output_index":0,"delta":"considering"}),
+            done,
+            json!({"type":"response.output_item.done","item":reasoning}),
+            json!({"type":"response.output_item.added","item":tool}),
+            json!({"type":"response.output_item.done","item":tool}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,tool]}}),
+        ];
+        let sse = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let _mock = Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let response = client.handle_responses_message(&prepared).await;
+        if case == "valid" {
+            assert_eq!(response.unwrap().stop_reason.as_deref(), Some("tool_use"));
+        } else {
+            let error = response.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ErrorEnvelope>().unwrap().code,
+                crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn responses_replays_verified_mixed_message_after_session_reload() {
     use crate::core::model_client::ModelClient;
     use futures_util::TryStreamExt;
 
     let server = MockServer::start().await;
+    let summary = vec![json!({"type": "summary_text", "text": "s"}); 7600];
     let reasoning = json!({
         "id": "rs_fixture", "type": "reasoning",
-        "summary": [{"type": "summary_text", "text": "s".repeat(136 * 1024)}],
+        "summary": summary,
         "encrypted_content": "fixture_reasoning",
     });
     let preamble = json!({
@@ -3772,10 +4123,21 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
     let first_part = finalized_preamble["content"][0].as_object_mut().unwrap();
     first_part.remove("annotations");
     first_part.remove("logprobs");
-    let events = [
-        json!({"type": "response.output_item.added", "item": {"type": "reasoning", "id": "rs_fixture"}}),
-        json!({"type": "response.reasoning_summary_text.done", "item_id": "rs_fixture", "output_index": 0,
-            "summary_index": 0, "text": reasoning["summary"][0]["text"]}),
+    let mut events = vec![json!({
+        "type": "response.output_item.added", "item": {"type": "reasoning", "id": "rs_fixture"}
+    })];
+    // Official streams can complete each summary part through both events.
+    for (index, part) in reasoning["summary"].as_array().unwrap().iter().enumerate() {
+        events.push(
+            json!({"type": "response.reasoning_summary_text.done", "item_id": "rs_fixture",
+            "output_index": 0, "summary_index": index, "text": part["text"]}),
+        );
+        events.push(
+            json!({"type": "response.reasoning_summary_part.done", "item_id": "rs_fixture",
+            "output_index": 0, "summary_index": index, "part": part}),
+        );
+    }
+    events.extend([
         json!({"type": "response.output_item.done", "item": reasoning}),
         json!({"type": "response.output_item.added", "item": {"type": "message", "id": "msg_fixture", "role": "assistant"}}),
         json!({"type": "response.output_text.delta", "delta": "Checking "}),
@@ -3784,7 +4146,7 @@ async fn responses_replays_verified_mixed_message_after_session_reload() {
         json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "fixture_tool"}}),
         json!({"type": "response.output_item.done", "item": tool}),
         json!({"type": "response.completed", "response": {"status": "completed", "output": [reasoning, preamble, tool]}}),
-    ];
+    ]);
     let sse = events
         .iter()
         .map(|event| format!("data: {event}\n\n"))
@@ -4074,7 +4436,7 @@ fn responses_terminal_echo_matches_optional_completed_metadata() {
 
 #[tokio::test]
 async fn codex_replays_partial_answer_before_native_tool_continuation() {
-    const PREAMBLE: &str = "I have one result.";
+    const PREAMBLE: &str = "I have one result — checking the rest.";
     let server = MockServer::start().await;
     let items = [
         json!({"type": "reasoning", "id": "rs_fixture", "encrypted_content": "fixture", "summary": []}),
@@ -4082,6 +4444,8 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
             "content": [{"type": "output_text", "text": PREAMBLE}]}),
         json!({"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
             "name": "fixture_tool", "arguments": "{}", "status": "completed"}),
+        json!({"type": "function_call", "id": "fc_second", "call_id": "call_second",
+            "name": "fixture_tool", "arguments": "{\"second\":true}", "status": "completed"}),
     ];
     assert!(!mixed_output_matches_text(&items, PREAMBLE, false));
     let mut terminal_items = items.clone();
@@ -4158,16 +4522,23 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
     request.messages.push(serde_json::from_value(json!({
         "role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "call_fixture|fc_fixture", "content": "done"},
+            {"type": "tool_result", "tool_use_id": "call_second|fc_second", "content": "second"},
         ],
     })).unwrap());
     let resumed = client.prepare_outbound_request(request, true).unwrap();
     let input = resumed.body["input"].as_array().unwrap();
-    let replay = &input[input.len() - 4..];
-    assert_eq!(&replay[..3], &terminal_items);
+    let replay = &input[input.len() - 6..];
+    assert_eq!(&replay[..4], &terminal_items);
     assert_eq!(
-        replay[3],
+        replay[4],
         json!({
             "type": "function_call_output", "call_id": "call_fixture", "output": "done"
+        })
+    );
+    assert_eq!(
+        replay[5],
+        json!({
+            "type": "function_call_output", "call_id": "call_second", "output": "second"
         })
     );
     for (field, value) in [
@@ -4277,7 +4648,7 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
             }
         }
         assert_eq!(saw_verified_mixed_output, accepts);
-        assert_eq!(dispatched, usize::from(accepts));
+        assert_eq!(dispatched, if accepts { 2 } else { 0 });
         assert_eq!(
             refusal,
             (!accepts).then_some("responses_tool_continuation_unverified")
@@ -4297,12 +4668,15 @@ async fn codex_replays_partial_answer_before_native_tool_continuation() {
             request.messages.push(serde_json::from_value(json!({
                 "role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "call_fixture|fc_fixture", "content": "done"},
+                    {"type": "tool_result", "tool_use_id": "call_second|fc_second", "content": "second"},
                 ],
             })).unwrap());
             let resumed = client.prepare_outbound_request(request, true).unwrap();
             let input = resumed.body["input"].as_array().unwrap();
-            assert_eq!(&input[input.len() - 4..input.len() - 1], &items);
-            assert_eq!(input.last().unwrap()["call_id"], "call_fixture");
+            let replay = &input[input.len() - 6..];
+            assert_eq!(&replay[..4], &items);
+            assert_eq!(replay[4]["call_id"], "call_fixture");
+            assert_eq!(replay[5]["call_id"], "call_second");
         }
     }
 }
@@ -4621,8 +4995,50 @@ async fn forkguard_capture_replay_drops_across_a_base_url_edit() {
     );
 }
 
+#[tokio::test]
+async fn responses_nonstream_refusal_keeps_visible_text_and_usage() {
+    let usage = Usage {
+        input_tokens: 13,
+        output_tokens: 2,
+        ..Usage::default()
+    };
+    let events = [
+        Ok(StreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlockStart::Text {
+                text: "Checking the request.".to_owned(),
+            },
+        }),
+        Ok(StreamEvent::MessageDelta {
+            delta: MessageDelta {
+                stop_reason: None,
+                stop_sequence: None,
+            },
+            usage: Some(usage.clone()),
+        }),
+        Err(tool_continuation_unverified()),
+    ];
+    let error = DeepSeekClient::collect_responses_message(
+        Box::pin(futures_util::stream::iter(events)),
+        "fixture".to_owned(),
+    )
+    .await
+    .unwrap_err();
+    let receipt = error
+        .downcast_ref::<crate::error_taxonomy::ResponsesRefusalReceipt>()
+        .unwrap();
+    assert_eq!(receipt.usage, usage);
+    assert!(matches!(receipt.visible_text.as_slice(),
+        [ContentBlock::Text { text, .. }] if text == "Checking the request."
+    ));
+    assert_eq!(
+        error.downcast_ref::<ErrorEnvelope>().unwrap().code,
+        crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+    );
+}
+
 #[tokio::test(start_paused = true)]
-async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch() {
+async fn responses_stream_failure_refuses_only_a_seen_unverified_tool_batch() {
     use crate::error_taxonomy::{ErrorEnvelope, RESPONSES_TOOL_CONTINUATION_UNVERIFIED};
     use std::io;
     use std::time::Duration;
@@ -4640,11 +5056,16 @@ async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch()
         (true, "idle"),
         (true, "progress"),
         (true, "decode"),
+        (true, "error"),
+        (true, "response.failed"),
+        (true, "terminal-tool"),
         (false, "read"),
         (false, "idle"),
         (false, "decode"),
+        (false, "error"),
+        (false, "response.failed"),
     ] {
-        let frame = if saw_tool {
+        let frame = if saw_tool && failure != "terminal-tool" {
             concat!(
                 "data: {\"type\":\"response.output_item.added\",\"item\":",
                 "{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"read_file\"}}\n\n",
@@ -4665,6 +5086,20 @@ async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch()
             reqwest::Body::wrap_stream(
                 chunks.chain(futures_util::stream::iter([Ok(vec![0xff, b'\n'])])),
             )
+        } else if matches!(failure, "error" | "response.failed" | "terminal-tool") {
+            let provider_error =
+                json!({"code": "server_error", "message": "fixture provider failure"});
+            let event = if failure == "error" {
+                json!({"type": failure, "error": provider_error})
+            } else {
+                let mut response = json!({"error": provider_error, "usage": {"input_tokens": 13, "output_tokens": 2}});
+                if failure == "terminal-tool" {
+                    response["output"] = json!([{"type":"function_call", "id":"fc_test"}]);
+                }
+                json!({"type": "response.failed", "response": response})
+            };
+            let terminal = format!("data: {event}\n\n").into_bytes();
+            reqwest::Body::wrap_stream(chunks.chain(futures_util::stream::iter([Ok(terminal)])))
         } else {
             reqwest::Body::wrap_stream(chunks.chain(futures_util::stream::iter([Err(
                 io::Error::new(
@@ -4719,6 +5154,19 @@ async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch()
                 "every received chunk must report progress without releasing the tool batch",
             );
         }
+        if saw_tool && matches!(failure, "response.failed" | "terminal-tool") {
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Ok(StreamEvent::MessageDelta {
+                    usage: Some(Usage {
+                        input_tokens: 13,
+                        output_tokens: 2,
+                        ..
+                    }),
+                    ..
+                })
+            )));
+        }
         let error = events.last().expect("stream events").as_ref().unwrap_err();
         assert_eq!(
             error
@@ -4734,6 +5182,7 @@ async fn responses_transport_failure_refuses_only_a_seen_unverified_tool_batch()
                 match failure {
                     "idle" => message.contains("idle"),
                     "read" => message.contains("Stream read error"),
+                    "error" | "response.failed" => message.contains("fixture provider failure"),
                     _ => message.contains("UTF-8"),
                 },
                 "{message}"

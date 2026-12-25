@@ -627,24 +627,23 @@ fn estimate_message_tokens(
 }
 
 fn mixed_witness_tokens(message: &Message) -> usize {
-    let proof_bytes = message
+    let replay_bytes = message
         .content
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Thinking {
                 state: Some(state), ..
-            } => Some(crate::client::mixed_responses_proof_bytes(state)),
+            } => Some(crate::client::mixed_responses_replay_bytes(state)),
             _ => None,
         })
         .fold(0usize, usize::saturating_add);
-    proof_bytes.div_ceil(4)
+    replay_bytes.div_ceil(4)
 }
 
 fn estimate_message_tokens_for_pressure(message: &Message) -> usize {
-    // The persisted witness retains the provider's complete assistant output.
-    // Include its size in automatic compaction pressure without counting the
-    // ordinary text/tool/reasoning twice. Actual outbound request budgeting
-    // still adds only the verified replay items selected by the adapter.
+    // Count the approximate wire size of the retained assistant output,
+    // excluding the storage envelope. Actual outbound budgeting adds only
+    // the verified replay items selected for the route.
     estimate_tokens_for_message(message, true).max(mixed_witness_tokens(message))
 }
 

@@ -289,6 +289,7 @@ pub(crate) struct PreparedOutboundRequest {
     /// Raw mixed Responses replay bytes beyond the ordinary history estimate,
     /// expressed in estimated tokens for this specific outbound route.
     pub(crate) extra_mixed_replay_tokens: usize,
+    pub(crate) legacy_images_omitted: bool,
     pub(crate) responses_tool_seen: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Which transport entry point prepared this request. Never a substitute
     /// for [`Self::wire_stream_field`], which is the wire truth.
@@ -325,6 +326,7 @@ impl PreparedOutboundRequest {
             reasoning,
             replay_input_tokens,
             extra_mixed_replay_tokens: 0,
+            legacy_images_omitted: false,
             responses_tool_seen: None,
             entrypoint,
             omitted_tool_names: Vec::new(),
@@ -1383,7 +1385,7 @@ mod dialect_seam_tests {
     /// from the same input, not from a differently-sanitized one.
     fn preprocessed(client: &DeepSeekClient, request: MessageRequest) -> MessageRequest {
         client
-            .bind_request_to_protocol(client.prepare_model_bound_request(request))
+            .bind_request_to_protocol(client.prepare_model_bound_request(request).0)
             .expect("protocol binding succeeds")
             .0
     }

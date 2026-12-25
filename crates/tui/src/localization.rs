@@ -134,6 +134,7 @@ pub enum MessageId {
     ScreenModeUnchanged,
     ImageInputRejectedResent,
     ResponsesToolContinuationUnverified,
+    LegacyReplayImageOmitted,
     ResponsesReplayScopeMissing,
     ResponsesTextToolMarkersNotExecuted,
     // First-run anonymous usage disclosure.
@@ -2337,6 +2338,7 @@ pub const ALL_MESSAGE_IDS: &[MessageId] = &[
     MessageId::ScreenModeUnchanged,
     MessageId::ImageInputRejectedResent,
     MessageId::ResponsesToolContinuationUnverified,
+    MessageId::LegacyReplayImageOmitted,
     MessageId::ResponsesReplayScopeMissing,
     MessageId::ResponsesTextToolMarkersNotExecuted,
     MessageId::TelemetryNoticeDefaultOn,

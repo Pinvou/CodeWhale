@@ -222,9 +222,13 @@ table below. The wire protocol values above are derived from
 protocol from the selected model's curated offering.
 
 Every route that speaks the Responses wire requires a terminal event. A
-Responses stream that ends without `data: [DONE]`, `response.completed`, or
-`response.incomplete` fails the request with `Responses API stream closed
-before a terminal response event or [DONE]` rather than completing the turn.
+Responses stream that closes without a terminal event fails the request.
+On routes that verify native tool continuation, an incomplete or failed
+tool batch is refused without dispatching tools or retrying the refused
+request. The visible text and any reported usage are retained for diagnostics.
+File-backed tool images are saved with the tool result. Old images whose
+attachment source cannot be determined are omitted from replay, with a notice
+to reattach them if needed.
 
 ## Auth And Env Rules
 
@@ -304,8 +308,12 @@ still has to match the finished items. The same echo remains required when
 custom headers, trust roots, or transport policy are configured. Incomplete
 tool batches never reach dispatch. An explicit provider failure can use the
 ordinary no-content retry path, which starts a new physical stream and discards
-observations from the failed stream. A time or output limit keeps its own
-diagnostic when it stops a buffered tool batch.
+observations from the failed stream. If a failure or limit stops a buffered
+native tool batch, the client refuses the incomplete batch and reports the
+usage supplied by the provider.
+When replay omits an older image whose attachment source cannot be
+determined, the session displays a status message asking you to reattach it.
+The local conversation still retains the original attachment.
 The scope binding does not store request credentials, raw headers, or query values. The
 `responses-replay-key` file in the CodeWhale home is private to the local
 account. If the key cannot be read, or a session is restored without that

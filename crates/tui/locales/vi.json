@@ -286,6 +286,7 @@
   "ImageInputRejectedResent": "{model} không chấp nhận hình ảnh — đã gửi lại dưới dạng văn bản; hãy dùng image_ocr để đọc chúng",
   "ResponsesReplayScopeMissing": "Đã bỏ qua lệnh gọi công cụ vì tuyến Responses này không có phạm vi phát lại. Hãy kiểm tra điểm cuối hoặc chính sách phát lại của ứng dụng chủ.",
   "ResponsesToolContinuationUnverified": "Đã bỏ qua lệnh gọi công cụ vì tuyến Responses này không xác minh được rằng lượt dùng công cụ có thể tiếp tục.",
+  "LegacyReplayImageOmitted": "Đã bỏ qua một ảnh cũ không rõ nguồn. Hãy đính kèm lại nếu cần.",
   "ResponsesTextToolMarkersNotExecuted": "Các dấu hiệu công cụ dạng văn bản và khối REPL nội tuyến không được thực thi trên tuyến Responses này.",
   "ConfigLabelShowThinking": "Hiển thị suy luận trong trò chuyện",
   "ConfigLabelThinkingHighlight": "Tô nền phần suy luận",

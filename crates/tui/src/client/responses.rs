@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::ApiProvider;
 use crate::error_taxonomy::{ErrorCategory, ErrorEnvelope, ErrorSeverity};
@@ -90,7 +90,7 @@ pub(super) fn build_scoped_responses_body(
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
     scope: Option<&ReplayScope>,
-) -> (Value, usize) {
+) -> (Value, usize, bool) {
     let is_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN);
     // Concentrate documents `model`, `input`, `stream`, `max_output_tokens`,
     // `tools` / `tool_choice` / `parallel_tool_calls`, and `reasoning.effort`;
@@ -141,7 +141,7 @@ pub(super) fn build_scoped_responses_body(
         .unwrap_or_else(|| "You are a helpful assistant.".to_string());
 
     // Convert messages to Responses input items.
-    let (mut input, extra_mixed_replay_tokens) = scoped_responses_input(
+    let (mut input, extra_mixed_replay_tokens, legacy_images_omitted) = scoped_responses_input(
         request,
         provider,
         reasoning_provider_tag,
@@ -160,7 +160,7 @@ pub(super) fn build_scoped_responses_body(
     } else {
         body["instructions"] = json!(instructions);
     }
-    body["input"] = json!(input);
+    body["input"] = Value::Array(input);
 
     // Convert tools to Responses function tools.
     if let Some(tools) = request.tools.as_ref() {
@@ -201,7 +201,7 @@ pub(super) fn build_scoped_responses_body(
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
 
-    (body, extra_mixed_replay_tokens)
+    (body, extra_mixed_replay_tokens, legacy_images_omitted)
 }
 
 struct ResponsesStreamContext {
@@ -262,8 +262,9 @@ impl DeepSeekClient {
         // pre-existing provider retry loop (rate limit / transient upstream)
         // stays inside each open attempt, before any stream body exists.
         let account_id = self.codex_account_id.clone();
-        let request_body =
-            serde_json::to_vec(&body).context("Failed to serialize Responses API request body")?;
+        let request_body = axum::body::Bytes::from(
+            serde_json::to_vec(&body).context("Failed to serialize Responses API request body")?,
+        );
         let open_req = super::stream_entry::StreamOpenRequest::new(
             super::stream_entry::stream_open_timeout(),
             self.stream_idle_timeout,
@@ -424,6 +425,7 @@ impl DeepSeekClient {
             let mut reasoning_items = 0usize;
             let mut verified_reasoning_items = 0usize;
             let mut response_used_reasoning = false;
+            let mut response_reasoning_tokens = None;
             let mut opened_output_item: Option<(String, String)> = None;
             let mut current_tool_item = None;
             let mut tool_order_is_replayable = true;
@@ -437,7 +439,7 @@ impl DeepSeekClient {
             let mut streamed_assistant_text = Some(String::new());
             let mut captured_reasoning = None;
             let mut mixed_replay_state = None;
-            let mut completed_reasoning_parts = Vec::new();
+            let mut completed_reasoning_parts: HashMap<(&'static str, usize), String> = HashMap::new();
             let mut completed_reasoning_bytes = 0usize;
             let mut last_reasoning_part_indices = [None; 2];
             let mut verified_text_tool_output = false;
@@ -857,12 +859,20 @@ impl DeepSeekClient {
                                         event_type, &event, opened_output_item.as_ref(), finalized_items.len(),
                                         &mut last_reasoning_part_indices,
                                     );
-                                    if matches_item && let Some(part) = completed_reasoning_part(event_type, &event) {
-                                        completed_reasoning_bytes = completed_reasoning_bytes.saturating_add(data.len());
-                                        if completed_reasoning_bytes <= MAX_MIXED_REPLAY_BYTES {
-                                            completed_reasoning_parts.push(part);
+                                    if matches_item && let Some((field, index, text)) = completed_reasoning_part(event_type, &event) {
+                                        if let Some(previous) = completed_reasoning_parts.get(&(field, index)) {
+                                            tool_order_is_replayable &= previous == text;
                                         } else {
-                                            tool_order_is_replayable = false;
+                                            // Both summary done events can describe the same
+                                            // part. Bound retained parts instead of SSE envelopes.
+                                            completed_reasoning_bytes = completed_reasoning_bytes
+                                                .saturating_add(text.len())
+                                                .saturating_add(std::mem::size_of::<(&str, usize, String)>());
+                                            if completed_reasoning_bytes <= MAX_MIXED_REPLAY_BYTES {
+                                                completed_reasoning_parts.insert((field, index), text.to_owned());
+                                            } else {
+                                                tool_order_is_replayable = false;
+                                            }
                                         }
                                     } else {
                                         tool_order_is_replayable = false;
@@ -918,13 +928,13 @@ impl DeepSeekClient {
                                         for (field, index) in ["summary", "content"]
                                             .into_iter().zip(last_reasoning_part_indices)
                                         {
-                                            if let (Some(index), Some(parts)) = (index, item.get(field)) {
-                                                tool_order_is_replayable &= parts
-                                                    .as_array().is_some_and(|parts| index < parts.len());
-                                            }
+                                            tool_order_is_replayable &= index.is_none_or(|index| {
+                                                item.get(field).and_then(Value::as_array)
+                                                    .is_some_and(|parts| index < parts.len())
+                                            });
                                         }
                                         tool_order_is_replayable &= completed_reasoning_parts.iter().all(
-                                            |(field, index, text): &(&str, usize, String)| {
+                                            |((field, index), text)| {
                                                 item[*field].get(*index).and_then(|part| part["text"].as_str())
                                                     == Some(text.as_str())
                                             }
@@ -961,6 +971,10 @@ impl DeepSeekClient {
                                             .and_then(Value::as_str)
                                             .filter(|value| !value.is_empty())
                                         {
+                                            Some(encrypted_content) if encrypted_content.len() > MAX_MIXED_REPLAY_BYTES => {
+                                                tool_order_is_replayable = false;
+                                                tracing::warn!("Responses encrypted reasoning item exceeded the replay byte limit");
+                                            }
                                             Some(encrypted_content) => {
                                                 let mut state = OpaqueReasoningState {
                                                     provider: provider.clone(),
@@ -976,19 +990,19 @@ impl DeepSeekClient {
                                                 state.endpoint = scope.sign_item(&state);
                                                 if state.endpoint.is_some() {
                                                     verified_reasoning_items += 1;
-                                                    if state.encrypted_content.len() <= MAX_MIXED_REPLAY_BYTES {
-                                                        captured_reasoning = Some((idx, state.clone()));
+                                                    captured_reasoning = Some((idx, state.clone()));
+                                                    if let Some(event) = buffer_tool_event(
+                                                        verify_tool_batches && saw_tool_call,
+                                                        &mut buffered_tool_events,
+                                                        StreamEvent::ContentBlockDelta {
+                                                            index: idx,
+                                                            delta: Delta::ReasoningStateDelta { state },
+                                                        },
+                                                    ) {
+                                                        yield Ok(event);
                                                     }
-                                                }
-                                                if let Some(event) = buffer_tool_event(
-                                                    verify_tool_batches && saw_tool_call,
-                                                    &mut buffered_tool_events,
-                                                    StreamEvent::ContentBlockDelta {
-                                                    index: idx,
-                                                    delta: Delta::ReasoningStateDelta { state },
-                                                },
-                                                ) {
-                                                    yield Ok(event);
+                                                } else {
+                                                    tool_order_is_replayable = false;
                                                 }
                                             }
                                             None => {
@@ -1056,8 +1070,10 @@ impl DeepSeekClient {
                                     if let Some(usage_val) = resp.get("usage") {
                                         // A positive assertion matters for safe replay even when
                                         // the gateway's totals make it unusable for billing.
-                                        response_used_reasoning |= usage_val.pointer("/output_tokens_details/reasoning_tokens")
-                                            .and_then(Value::as_u64).is_some_and(|tokens| tokens > 0);
+                                        response_reasoning_tokens = usage_val
+                                            .pointer("/output_tokens_details/reasoning_tokens")
+                                            .and_then(Value::as_u64);
+                                        response_used_reasoning |= response_reasoning_tokens.is_some_and(|tokens| tokens > 0);
                                         usage_data = Some(parse_responses_usage(usage_val));
                                     }
                                     // Usage also belongs to responses whose tools are refused.
@@ -1103,6 +1119,26 @@ impl DeepSeekClient {
                                 break;
                             }
                             "error" | "response.failed" => {
+                                let failed_with_tool = event.pointer("/response/output")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|items| items.iter().any(|item| {
+                                        item.get("type").and_then(Value::as_str) == Some("function_call")
+                                    }));
+                                if verify_tool_batches && (saw_tool_call || saw_unopened_tool_call || failed_with_tool) {
+                                    if let Some(seen) = &responses_tool_seen {
+                                        seen.store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    if let Some(usage) = event.pointer("/response/usage").filter(|value| value.is_object()) {
+                                        yield Ok(StreamEvent::MessageDelta {
+                                            delta: MessageDelta { stop_reason: None, stop_sequence: None },
+                                            usage: Some(parse_responses_usage(usage)),
+                                        });
+                                    }
+                                    // A provider terminal error has the same
+                                    // retry boundary as a failed stream read.
+                                    yield Err(tool_continuation_unverified());
+                                    return;
+                                }
                                 let (code, msg) = responses_event_error_details(&event);
                                 let detail = format!("Responses API error [{code}]: {msg}");
                                 yield Err(crate::error_taxonomy::provider_stream_error(&code, detail));
@@ -1141,8 +1177,11 @@ impl DeepSeekClient {
                     yield Err(error);
                     return;
                 }
-                let requires_reasoning = requested_reasoning || reasoning_capable_model
-                    || response_used_reasoning || reasoning_items > 0;
+                // Interactive requests can carry a default effort even for
+                // non-reasoning models. Explicit zero usage on such a response
+                // can disprove that hint; absent usage remains inconclusive.
+                let requires_reasoning = reasoning_capable_model || response_used_reasoning || reasoning_items > 0
+                    || (requested_reasoning && response_reasoning_tokens != Some(0));
                 // Stored assistant messages put thinking before all calls.
                 // A response with multiple reasoning groups cannot be replayed
                 // in its original order.
@@ -1232,7 +1271,28 @@ impl DeepSeekClient {
         let mut tool_args: Vec<String> = Vec::new();
 
         while let Some(event) = stream.next().await {
-            match event? {
+            let event = match event {
+                Ok(event) => event,
+                Err(error)
+                    if error
+                        .downcast_ref::<ErrorEnvelope>()
+                        .is_some_and(|envelope| {
+                            envelope.code
+                                == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+                        }) =>
+                {
+                    let receipt = crate::error_taxonomy::ResponsesRefusalReceipt {
+                        id: response.id,
+                        visible_text: response.content.into_iter().filter(|block| {
+                            matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty())
+                        }).collect(),
+                        usage: response.usage,
+                    };
+                    return Err(error.context(receipt));
+                }
+                Err(error) => return Err(error),
+            };
+            match event {
                 StreamEvent::MessageStart { message } => {
                     response.id = message.id;
                     response.usage = message.usage;
@@ -1351,19 +1411,21 @@ impl DeepSeekClient {
 }
 
 pub(super) fn responses_tool_output(content: &str, content_blocks: Option<&[Value]>) -> Value {
-    let (image, omitted) = crate::image_attach::provider_tool_result_image_refs(content_blocks);
+    let (images, omitted) = crate::image_attach::provider_tool_result_image_refs(content_blocks);
     let content = crate::image_attach::tool_result_text_with_omission(content, omitted);
-    let Some((mime_type, data)) = image else {
+    if images.is_empty() {
         return json!(content);
-    };
-    let mut output = Vec::with_capacity(2);
+    }
+    let mut output = Vec::with_capacity(images.len() + 1);
     if !content.is_empty() {
         output.push(json!({ "type": "input_text", "text": content }));
     }
-    output.push(json!({
-        "type": "input_image",
-        "image_url": format!("data:{mime_type};base64,{data}"),
-        "detail": "auto",
+    output.extend(images.into_iter().map(|(mime_type, data)| {
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:{mime_type};base64,{data}"),
+            "detail": "auto",
+        })
     }));
     json!(output)
 }
@@ -1391,7 +1453,7 @@ fn can_replay_reasoning(
 fn message_thinking_requires_replay(msg: &crate::models::Message) -> bool {
     msg.content
         .iter()
-        .any(|block| matches!(block, ContentBlock::Thinking { .. }))
+        .any(|block| matches!(block, ContentBlock::Thinking { state: Some(_), .. }))
 }
 
 fn message_has_replayable_reasoning(
@@ -1400,14 +1462,17 @@ fn message_has_replayable_reasoning(
     reasoning_endpoint_fingerprint: &str,
     model: &str,
 ) -> bool {
-    let mut thinking = msg
-        .content
-        .iter()
-        .filter(|block| matches!(block, ContentBlock::Thinking { .. }));
-    matches!(thinking.next(), Some(ContentBlock::Thinking {
+    let mut chain = msg.content.iter().filter(|block| {
+        matches!(
+            block,
+            ContentBlock::Thinking { state: Some(_), .. } | ContentBlock::ToolUse { .. }
+        )
+    });
+    // The one verified opaque item must precede every call it accompanies.
+    matches!(chain.next(), Some(ContentBlock::Thinking {
         state: Some(state), redacted_data: None, ..
     }) if can_replay_reasoning(state, reasoning_provider_tag, reasoning_endpoint_fingerprint, model))
-        && thinking.next().is_none()
+        && chain.all(|block| matches!(block, ContentBlock::ToolUse { .. }))
 }
 
 fn buffer_tool_event(
@@ -1990,7 +2055,10 @@ fn record_reasoning_event(
     }
 }
 
-fn completed_reasoning_part(kind: &str, event: &Value) -> Option<(&'static str, usize, String)> {
+fn completed_reasoning_part<'a>(
+    kind: &str,
+    event: &'a Value,
+) -> Option<(&'static str, usize, &'a str)> {
     let (field, index_key, text) = match kind {
         "response.reasoning_summary_part.done" => {
             ("summary", "summary_index", &event["part"]["text"])
@@ -1999,7 +2067,7 @@ fn completed_reasoning_part(kind: &str, event: &Value) -> Option<(&'static str, 
         _ => ("content", "content_index", &event["text"]),
     };
     let index = usize::try_from(event[index_key].as_u64()?).ok()?;
-    Some((field, index, text.as_str()?.to_owned()))
+    Some((field, index, text.as_str()?))
 }
 
 fn replay_mixed_output(
@@ -2103,7 +2171,7 @@ fn scoped_responses_input(
     reasoning_provider_tag: &str,
     reasoning_endpoint_fingerprint: &str,
     scope: Option<&ReplayScope>,
-) -> (Vec<Value>, usize) {
+) -> (Vec<Value>, usize, bool) {
     let is_deepseek = matches!(provider, ApiProvider::Deepseek | ApiProvider::DeepseekCN);
     // Replay rides the same predicate that sends the `include`: a provider
     // whose body omits `include: ["reasoning.encrypted_content"]` (DeepSeek's
@@ -2117,6 +2185,7 @@ fn scoped_responses_input(
     let mut items = Vec::new();
     let mut orphaned_tool_ids: HashSet<String> = HashSet::new();
     let mut dropped_chains: usize = 0;
+    let mut legacy_images_omitted = false;
     let mut extra_mixed_replay_tokens = 0usize;
 
     for msg in &request.messages {
@@ -2158,22 +2227,11 @@ fn scoped_responses_input(
                             }
                             let (call_id, _item_id) = parse_tool_use_id(tool_use_id);
                             if orphaned_tool_ids.contains(tool_use_id.as_str()) {
-                                // The engine appends tool images as sibling
-                                // blocks, so they share the result's provenance.
-                                while let [
-                                    ContentBlock::Text { text: start, .. },
-                                    media,
-                                    ContentBlock::Text { text: end, .. },
-                                    rest @ ..,
-                                ] = blocks
-                                    && start.starts_with("<image path=\"")
-                                    && start.ends_with("\">")
-                                    && end == "</image>"
-                                    && (matches!(media, ContentBlock::ImageUrl { .. })
-                                        || matches!(media, ContentBlock::Text { text, .. }
-                                            if text.starts_with("[image content omitted: the active model (")))
-                                {
-                                    blocks = rest;
+                                let remaining =
+                                    crate::image_attach::ambiguous_legacy_image_triplets(blocks);
+                                if remaining.len() != blocks.len() {
+                                    legacy_images_omitted = true;
+                                    blocks = remaining;
                                 }
                                 continue;
                             }
@@ -2221,7 +2279,7 @@ fn scoped_responses_input(
                 // instead; the tool outputs are filtered out of the following
                 // user/tool messages by their full composite identity. The gate applies
                 // to reasoning-capable request models and to any stored
-                // message that carries reasoning blocks — a `function_call`
+                // message that carries opaque reasoning — a `function_call`
                 // produced by a reasoning response needs its reasoning item
                 // replayed ahead of it no matter which model is answering
                 // now — and only on routes that capture at all: a route whose
@@ -2464,7 +2522,7 @@ fn scoped_responses_input(
         items = paired;
     }
 
-    (items, extra_mixed_replay_tokens)
+    (items, extra_mixed_replay_tokens, legacy_images_omitted)
 }
 
 /// Convert a CodeWhale tool definition to a Responses API function tool.

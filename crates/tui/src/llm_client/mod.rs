@@ -115,6 +115,10 @@ impl PreparedStreamCall {
     pub fn transport<T: Any>(&self) -> Option<&T> {
         self.transport.as_ref()?.downcast_ref()
     }
+
+    pub(crate) fn shared_transport<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.transport.as_ref()?.clone().downcast::<T>().ok()
+    }
 }
 
 /// Compatibility identity for callers explicitly requesting a conservative
@@ -227,6 +231,15 @@ pub trait LlmClient: Send + Sync {
         operation_id: Uuid,
     ) -> impl Future<Output = Result<StreamEventBox>> + Send {
         self.create_message_stream_for_operation(prepared.request, operation_id)
+    }
+
+    /// Dispatch a prepared call that will remain available for transport retry.
+    fn dispatch_prepared_message_stream(
+        &self,
+        prepared: &PreparedStreamCall,
+        operation_id: Uuid,
+    ) -> impl Future<Output = Result<StreamEventBox>> + Send {
+        self.create_prepared_message_stream_for_operation(prepared.clone(), operation_id)
     }
 
     /// Conservative fallback identity over the full caller request, including

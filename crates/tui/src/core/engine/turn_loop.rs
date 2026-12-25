@@ -98,7 +98,6 @@ pub(super) fn fresh_fallback_tool_id(parsed_id: &str) -> String {
 /// `metadata.images` array would let one tool result blow up the turn's token
 /// budget. Two covers the computer-use case (a before/after screenshot pair)
 /// with headroom.
-const MAX_TOOL_RESULT_IMAGES: usize = 2;
 
 fn preserve_tool_output_for_context(
     provider: ApiProvider,
@@ -127,64 +126,50 @@ fn preserve_tool_output_for_context(
     }
 }
 
-/// Build the content blocks for the user message carrying a tool result.
-///
-/// A tool can hand image artifacts (e.g. computer-use screenshots) to the
-/// model through `ToolResult.metadata["images"]`, an array of file paths.
-/// Each readable image becomes the same `<image path="…">`-bracketed
-/// `ContentBlock::ImageUrl` triplet that
-/// [`crate::image_attach::expand_attachment_blocks`] produces for user
-/// attachments, appended after the `ToolResult` block in the same message —
-/// so session persistence, compaction, per-request stripping for blind
-/// routes, and all three wire builders handle it unchanged. A missing,
-/// oversized or non-image file is logged and skipped; it must never fail the
-/// turn.
+/// Keep screenshot bytes inside the result that owns them. This makes
+/// request repair, persistence and replay handle them with the tool's ID.
 fn tool_result_message_content(
     tool_use_id: String,
     content: String,
     is_error: Option<bool>,
     metadata: Option<&serde_json::Value>,
-    content_blocks: Option<Vec<serde_json::Value>>,
+    mut content_blocks: Option<Vec<serde_json::Value>>,
 ) -> Vec<ContentBlock> {
-    let mut blocks = vec![ContentBlock::ToolResult {
-        tool_use_id,
-        content,
-        is_error,
-        content_blocks,
-    }];
-    let Some(paths) = metadata
+    let mut attached = 0;
+    let paths = metadata
         .and_then(|metadata| metadata.get("images"))
         .and_then(serde_json::Value::as_array)
-    else {
-        return blocks;
-    };
-    let mut attached = 0;
-    for path in paths.iter().filter_map(serde_json::Value::as_str) {
-        if attached >= MAX_TOOL_RESULT_IMAGES {
-            tracing::warn!(
-                "tool result declared more than {MAX_TOOL_RESULT_IMAGES} images; skipping the rest"
-            );
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str);
+    for path in paths {
+        if attached == crate::image_attach::MAX_TOOL_RESULT_ARTIFACT_IMAGES {
+            tracing::warn!("tool result declared additional images; skipping the rest");
             break;
         }
         match crate::image_attach::attach_image_from_path(std::path::Path::new(path)) {
             Ok(image) => {
-                blocks.push(ContentBlock::Text {
-                    text: format!("<image path=\"{path}\">"),
-                    cache_control: None,
-                });
-                blocks.push(image.content_block());
-                blocks.push(ContentBlock::Text {
-                    text: "</image>".to_string(),
-                    cache_control: None,
-                });
-                attached += 1;
+                if let Some((_, data)) = image.data_url.split_once(',') {
+                    content_blocks
+                        .get_or_insert_with(Vec::new)
+                        .push(serde_json::json!({
+                            "type": "image",
+                            "mime_type": image.media_type,
+                            "data": data,
+                            "artifact_path": path,
+                        }));
+                    attached += 1;
+                }
             }
-            Err(error) => {
-                tracing::warn!("skipping tool result image: {error}");
-            }
+            Err(error) => tracing::warn!("skipping tool result image: {error}"),
         }
     }
-    blocks
+    vec![ContentBlock::ToolResult {
+        tool_use_id,
+        content,
+        is_error,
+        content_blocks,
+    }]
 }
 
 fn tool_log_message_for_policy(
@@ -1646,6 +1631,7 @@ impl Engine {
         // that owes work never finishes silently.
         let mut final_report_sent = false;
         let mut context_recovery_attempts = 0u8;
+        let mut legacy_replay_notice_sent = false;
         let mut last_replay_recovery: Option<(usize, bool)> = None;
         let mut image_rejection_recovered = false;
         let mut tool_policy = tool_policy;
@@ -2655,7 +2641,6 @@ impl Engine {
                 }
             }
             last_replay_recovery = None;
-            let prepared_stream = preparation.as_ref().ok().map(|(call, _)| call.clone());
             let operation_id = match preparation.as_ref().ok() {
                 Some((_, identity)) => {
                     let id = match &model_operation {
@@ -2666,6 +2651,10 @@ impl Engine {
                     id
                 }
                 None => uuid::Uuid::new_v4(),
+            };
+            let (prepared_stream, preparation_error) = match preparation {
+                Ok((call, _)) => (Some(call), None),
+                Err(error) => (None, Some(error)),
             };
             if prepared_stream.is_some() {
                 let _ = self
@@ -2702,7 +2691,7 @@ impl Engine {
                         let _ = tx.send(Event::ModelRecovery { receipt }).await;
                     })
                 });
-            let request_error_source = if preparation.is_ok() {
+            let request_error_source = if prepared_stream.is_some() {
                 crate::core::events::TurnErrorSource::Model
             } else {
                 crate::core::events::TurnErrorSource::Runtime
@@ -2721,9 +2710,12 @@ impl Engine {
                     return (TurnOutcomeStatus::Interrupted, None);
                 }
                 result = async {
-                    let (prepared, _) = preparation?;
+                    if let Some(error) = preparation_error {
+                        return Err(error);
+                    }
+                    let prepared = prepared_stream.as_ref().expect("successful preparation has a call");
                     crate::llm_client::rate_limit::with_observer(observer.clone(),
-                        client.create_prepared_message_stream_for_operation(prepared, operation_id)).await
+                        client.dispatch_prepared_message_stream(prepared, operation_id)).await
                 } => result,
             };
             let stream = match stream_result {
@@ -2813,6 +2805,7 @@ impl Engine {
                     observer,
                     Box::pin(
                         self.process_stream(
+                            &mut legacy_replay_notice_sent,
                             client.as_ref(),
                             stream,
                             prepared_stream
@@ -6396,6 +6389,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn process_stream(
         &mut self,
+        legacy_replay_notice_sent: &mut bool,
         client: &dyn crate::core::model_client::ModelClient,
         stream: crate::llm_client::StreamEventBox,
         prepared_stream: &crate::llm_client::PreparedStreamCall,
@@ -6662,8 +6656,8 @@ impl Engine {
                         let retry_stream_result = tokio::select! {
                             biased;
                             () = self.cancel_token.cancelled() => break,
-                            result = client.create_prepared_message_stream_for_operation(
-                                prepared_stream.clone(), operation_id
+                            result = client.dispatch_prepared_message_stream(
+                                prepared_stream, operation_id
                             ) => result,
                         };
                         match retry_stream_result {
@@ -6806,6 +6800,21 @@ impl Engine {
             };
 
             match event {
+                StreamEvent::LegacyReplayImagesOmitted => {
+                    if !*legacy_replay_notice_sent {
+                        *legacy_replay_notice_sent = true;
+                        let _ = self
+                            .tx_event
+                            .send(Event::LegacyReplayImageOmitted {
+                                message: crate::localization::tr(
+                                    crate::localization::resolve_locale(&self.config.locale_tag),
+                                    crate::localization::MessageId::LegacyReplayImageOmitted,
+                                )
+                                .into_owned(),
+                            })
+                            .await;
+                    }
+                }
                 StreamEvent::ToolProjectionWarning {
                     provider,
                     omitted_tool_names,
@@ -8812,6 +8821,7 @@ fn stream_event_has_actionable_content(event: &StreamEvent) -> bool {
             Delta::ReasoningDetailsDelta { details } => !details.is_empty(),
         },
         StreamEvent::ToolProjectionWarning { .. }
+        | StreamEvent::LegacyReplayImagesOmitted
         | StreamEvent::MoonshotMintOwners { .. }
         | StreamEvent::MessageStart { .. }
         | StreamEvent::ContentBlockStop { .. }
@@ -9616,42 +9626,30 @@ mod tests {
             None,
         );
 
-        // The ToolResult block comes first, then the same tag/image/tag
-        // triplet a user attachment produces — one user message carries both.
-        assert_eq!(blocks.len(), 4, "{blocks:?}");
-        match &blocks[0] {
+        let [
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
                 is_error,
-                ..
-            } => {
-                assert_eq!(tool_use_id, "call_1");
-                assert_eq!(content, "screenshot taken");
-                assert_eq!(*is_error, None);
-            }
-            other => panic!("expected tool result block, got {other:?}"),
-        }
-        match &blocks[1] {
-            ContentBlock::Text { text, .. } => {
-                assert!(text.starts_with("<image path=\""), "{text}");
-                assert!(text.contains("shot.png"), "{text}");
-            }
-            other => panic!("expected an opening image tag, got {other:?}"),
-        }
-        match &blocks[2] {
-            ContentBlock::ImageUrl { image_url } => {
-                assert!(image_url.url.starts_with("data:image/png;base64,"));
-            }
-            other => panic!("expected an image block, got {other:?}"),
-        }
-        assert_eq!(
-            blocks[3],
-            ContentBlock::Text {
-                text: "</image>".to_string(),
-                cache_control: None,
-            }
+                content_blocks: Some(images),
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("expected one tool result with owned images: {blocks:?}");
+        };
+        assert_eq!(tool_use_id, "call_1");
+        assert_eq!(content, "screenshot taken");
+        assert_eq!(*is_error, None);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["type"], "image");
+        assert_eq!(images[0]["mime_type"], "image/png");
+        assert!(
+            images[0]["artifact_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("shot.png")
         );
+        assert!(!images[0]["data"].as_str().unwrap().is_empty());
     }
 
     #[test]
@@ -9722,12 +9720,18 @@ mod tests {
             None,
         );
 
-        let images = blocks
-            .iter()
-            .filter(|block| matches!(block, ContentBlock::ImageUrl { .. }))
-            .count();
+        let [
+            ContentBlock::ToolResult {
+                content_blocks: Some(images),
+                ..
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("expected owned tool images");
+        };
         assert_eq!(
-            images, MAX_TOOL_RESULT_IMAGES,
+            images.len(),
+            crate::image_attach::MAX_TOOL_RESULT_ARTIFACT_IMAGES,
             "an uncapped array would let one tool result blow up the token budget"
         );
     }

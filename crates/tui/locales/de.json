@@ -286,6 +286,7 @@
   "ImageInputRejectedResent": "{model} akzeptiert keine Bilder — sie wurden als Text erneut gesendet; nutze image_ocr zum Lesen",
   "ResponsesReplayScopeMissing": "Der Werkzeugaufruf wurde übersprungen, weil diese Responses-Route keinen Geltungsbereich für die Wiedergabe hat. Prüfe den Endpunkt oder die Wiedergaberichtlinie der Hostanwendung.",
   "ResponsesToolContinuationUnverified": "Der Tool-Aufruf wurde übersprungen, weil diese Responses-Route nicht überprüfen konnte, dass der Tool-Turn fortgesetzt werden kann.",
+  "LegacyReplayImageOmitted": "Ein älteres Bild mit unbekannter Herkunft wurde ausgelassen. Hänge es bei Bedarf erneut an.",
   "ResponsesTextToolMarkersNotExecuted": "Text-Tool-Marker und Inline-REPL-Blöcke werden auf dieser Responses-Route nicht ausgeführt.",
   "ConfigLabelShowThinking": "Modell-Reasoning im Chat",
   "ConfigLabelThinkingHighlight": "Reasoning-Hintergrund hervorheben",

@@ -4083,7 +4083,7 @@ fn emit_chat_tool_results(
             ));
             continue;
         };
-        let (image, omitted) =
+        let (images, omitted) =
             crate::image_attach::provider_tool_result_image_refs(Some(&content_blocks));
         let content = crate::image_attach::tool_result_text_with_omission(&content, omitted);
         let wire_result = compact_tool_result_for_wire(
@@ -4107,7 +4107,7 @@ fn emit_chat_tool_results(
             });
         }
         out.push(tool_msg);
-        if let Some((mime_type, data)) = image {
+        for (mime_type, data) in images {
             deferred_tool_result_images.push(json!({
                 "type": "text",
                 "text": format!(
