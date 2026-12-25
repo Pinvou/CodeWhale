@@ -619,7 +619,7 @@ pub(crate) async fn apply_mode_update(
         present_operate_board(app, config).await;
     }
     if outcome.changed_live_state() {
-        sync_mode_update(app, engine_handle).await;
+        sync_mode_update(app, engine_handle, true).await;
         true
     } else {
         false
@@ -634,10 +634,11 @@ pub(crate) async fn apply_yolo_compat_update(
     engine_handle: &EngineHandle,
     _config: &Config,
 ) -> bool {
+    let prior_mode = app.mode;
     let outcome = app.select_yolo_compat();
     app.report_mode_selection(AppMode::Agent, outcome);
     if outcome.changed_live_state() {
-        sync_mode_update(app, engine_handle).await;
+        sync_mode_update(app, engine_handle, app.mode != prior_mode).await;
         true
     } else {
         false
@@ -1397,11 +1398,11 @@ pub(crate) async fn apply_command_result(
                 }
             }
             AppAction::ModeChanged(_mode) => {
-                sync_mode_update(app, engine_handle).await;
+                sync_mode_update(app, engine_handle, true).await;
             }
             AppAction::ApprovalPolicyPersisted { policy } => {
                 config.approval_policy = policy;
-                sync_mode_update(app, engine_handle).await;
+                sync_mode_update(app, engine_handle, false).await;
             }
             AppAction::PermissionRulesChanged => {
                 match codewhale_config::load_permissions_snapshot(app.config_path.clone()) {

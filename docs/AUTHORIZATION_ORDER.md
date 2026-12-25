@@ -75,12 +75,14 @@ The execution-policy engine evaluates matching rules as follows:
 
 Embedded hosts may publish a pair of additional typed rulesets through
 `ExecPolicyEngine::set_approval_profile_rulesets`. Only the Bypass posture
-selects the bypass rules; Ask/Suggest, Auto and Never all select the non-bypass
+selects the bypass rules; Suggest, Auto and Never select the non-bypass
 rules. The selected profile participates in the same prefix and typed rule
-precedence as the ordinary layers. A turn and cloned executors in its scope
-share live profile selection; separate turn scopes retain their own selection
-while seeing rule updates. Hosts must refresh the shared engine in place
-rather than replacing it during a permission-rule save or configuration reload.
+precedence as the ordinary layers. Each policy check selects the caller's
+effective posture. Delegated executors use their own posture and see shared
+rule updates. Callers without an explicit posture use the non-bypass rules.
+Keep mode-independent rules in the base layers, which apply in every profile.
+Hosts refresh the shared engine in place during permission-rule saves and
+configuration reloads.
 
 Source layer is compared before typed action. Consequently, a user-layer typed
 `allow` can override an agent-layer typed `deny`; inside the same layer, `deny`

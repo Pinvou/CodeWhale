@@ -358,9 +358,6 @@ pub struct ExecPolicyEngine {
     /// permission update, reopening an enforcement gap the parent no longer
     /// has.
     rulesets: Arc<RwLock<SharedRulesets>>,
-    // A turn and its delegated executors share live profile selection. A
-    // separate turn scope selects independently, but all scopes share rules.
-    active_approval_mode: Arc<RwLock<ApprovalMode>>,
     /// Legacy flat lists kept for backward compatibility with `new()`.
     trusted_prefixes: Vec<String>,
     denied_prefixes: Vec<String>,
@@ -377,7 +374,6 @@ impl ExecPolicyEngine {
     pub fn new(trusted_prefixes: Vec<String>, denied_prefixes: Vec<String>) -> Self {
         Self {
             rulesets: Arc::new(RwLock::new(SharedRulesets::default())),
-            active_approval_mode: Arc::new(RwLock::new(ApprovalMode::default())),
             trusted_prefixes,
             denied_prefixes,
             approved_for_session: HashSet::new(),
@@ -394,7 +390,6 @@ impl ExecPolicyEngine {
                 base: rulesets,
                 ..Default::default()
             })),
-            active_approval_mode: Arc::new(RwLock::new(ApprovalMode::default())),
             trusted_prefixes: vec![],
             denied_prefixes: vec![],
             approved_for_session: HashSet::new(),
@@ -424,34 +419,14 @@ impl ExecPolicyEngine {
     /// rules continue to apply; the selected profile contributes additional
     /// rules for the executor's effective approval posture. Every clone sees
     /// the same updated pair, including already running child executors.
-    /// Profile selection is shared within a turn's scope, not across separate
-    /// scopes. The published profiles belong to this shared rulesets instance.
+    /// Keep mode-independent rules in the base layers because both profiles
+    /// continue to enforce them. Each call supplies its own posture.
+    /// The published profiles belong to this shared rulesets instance.
     /// Hosts that install profiles must update the existing engine through
     /// `set_ruleset` and this method rather than replacing it with a newly
     /// constructed engine during config reload or permission-rule saves.
     pub fn set_approval_profile_rulesets(&self, non_bypass: Ruleset, bypass: Ruleset) {
         Self::lock_rulesets(&self.rulesets).approval_profiles = Some((non_bypass, bypass));
-    }
-
-    /// Start a separate approval profile scope for this executor. Existing
-    /// clones retain their own scope; all scopes continue to see rule updates.
-    pub fn start_approval_profile_scope(&mut self, mode: ApprovalMode) {
-        self.active_approval_mode = Arc::new(RwLock::new(mode));
-    }
-
-    /// Apply a live posture change to this scope and its delegated executors.
-    pub fn select_approval_profile(&self, mode: ApprovalMode) {
-        *self
-            .active_approval_mode
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
-    }
-
-    fn approval_profile(&self) -> ApprovalMode {
-        *self
-            .active_approval_mode
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Lock the shared ruleset list for reading or writing.
@@ -643,9 +618,19 @@ impl ExecPolicyEngine {
     /// the winning typed rule (layer, action, specificity), and finally the
     /// approval-mode fallback. A typed ask can override the trusted candidate.
     pub fn check(&self, ctx: ExecPolicyContext<'_>) -> Result<ExecPolicyDecision> {
+        self.check_with_approval_mode(ctx, ApprovalMode::Suggest)
+    }
+
+    /// Evaluate with the caller's effective posture, independent of other
+    /// calls and executors sharing this policy. Callers without an explicit
+    /// posture use the non-bypass profile through [Self::check].
+    pub fn check_with_approval_mode(
+        &self,
+        ctx: ExecPolicyContext<'_>,
+        profile: ApprovalMode,
+    ) -> Result<ExecPolicyDecision> {
         // Prefix and typed-rule decisions must observe one policy publication.
         let rulesets = self.read_rulesets();
-        let profile = self.approval_profile();
         let (trusted_prefixes, denied_prefixes) = self.resolve_prefixes(&rulesets, profile);
         // Deny rules match positional tokens at a word boundary: the command
         // must equal the rule or continue past it, so "rm" blocks "rm -rf /"
@@ -2036,62 +2021,51 @@ mod tests {
     }
 
     #[test]
-    fn forkguard_approval_profiles_are_turn_scoped_and_updates_reach_existing_clones() {
-        let engine = ExecPolicyEngine::new(vec![], vec![]);
+    fn forkguard_approval_profiles_follow_each_call_and_share_rule_updates() {
+        let mut engine = ExecPolicyEngine::new(vec![], vec![]);
+        engine.set_ruleset(Ruleset::user(vec![], vec!["fixture global".into()]));
         let normal = || {
             let mut deny = ToolAskRule::exec_shell("fixture private");
             deny.action = PermissionAction::Deny;
             Ruleset::user(vec![], vec![]).with_ask_rules(vec![deny])
         };
         engine.set_approval_profile_rulesets(normal(), Ruleset::user(vec![], vec![]));
-        let check = |policy: &ExecPolicyEngine, command: &str| {
+        let child = engine.clone();
+        let check = |policy: &ExecPolicyEngine, mode: ApprovalMode, command: &str| {
             policy
-                .check(ctx(command, AskForApproval::Never))
+                .check_with_approval_mode(ctx(command, AskForApproval::Never), mode)
                 .unwrap()
                 .allow
         };
-        let mut bound = engine.clone();
-        bound.start_approval_profile_scope(ApprovalMode::Bypass);
-        let existing_child = bound.clone();
-        assert!(!check(&engine, "fixture private"));
-        assert!(check(&bound, "fixture private"));
-        assert!(check(&existing_child, "fixture private"));
 
-        // A live switch affects the active turn and its existing registry
-        // clones, including the executors from which new children are built.
+        assert!(!check(&child, ApprovalMode::Bypass, "fixture global"));
+        assert!(!check(&child, ApprovalMode::Suggest, "fixture global"));
         for mode in [
             ApprovalMode::Suggest,
             ApprovalMode::Auto,
             ApprovalMode::Never,
         ] {
-            bound.select_approval_profile(mode);
-            assert!(
-                !check(&bound, "fixture private"),
-                "{mode:?} must use non-bypass rules"
-            );
-            assert!(
-                !check(&existing_child, "fixture private"),
-                "child must follow {mode:?}"
-            );
+            assert!(check(&engine, ApprovalMode::Bypass, "fixture private"));
+            assert!(!check(&child, mode, "fixture private"));
+            assert!(check(&child, ApprovalMode::Bypass, "fixture private"));
+            assert!(!check(&engine, mode, "fixture private"));
         }
-        bound.select_approval_profile(ApprovalMode::Bypass);
-        // Restoring a separate standing scope cannot change the old turn's
-        // executor posture.
-        bound.start_approval_profile_scope(ApprovalMode::Suggest);
-        assert!(!check(&bound, "fixture private"));
-        assert!(check(&existing_child, "fixture private"));
+        assert!(
+            !child
+                .check(ctx("fixture private", AskForApproval::Never))
+                .unwrap()
+                .allow
+        );
 
-        // A shared policy refresh reaches every executor, including an old
-        // bypass clone; no per-turn snapshot may freeze revocations.
         let mut non_bypass = normal();
         non_bypass.denied_prefixes.push("fixture revoked".into());
         engine.set_approval_profile_rulesets(
             non_bypass,
             Ruleset::user(vec![], vec!["fixture revoked".into()]),
         );
-        assert!(!check(&engine, "fixture revoked"));
-        assert!(!check(&existing_child, "fixture revoked"));
-        assert!(check(&existing_child, "fixture private"));
+        assert!(!check(&child, ApprovalMode::Suggest, "fixture revoked"));
+        assert!(!check(&child, ApprovalMode::Bypass, "fixture revoked"));
+        assert!(check(&child, ApprovalMode::Bypass, "fixture private"));
     }
 
     #[test]

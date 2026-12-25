@@ -22535,7 +22535,7 @@ async fn forkguard_sync_then_mode_then_arming_preserves_last_explicit_mode() {
         .live_runtime_authority
         .lock()
         .unwrap()
-        .full_mode_revision;
+        .explicit_mode_revision;
     handle
         .try_send(Op::ChangeMode {
             mode: AppMode::Plan,
@@ -22570,6 +22570,253 @@ async fn forkguard_sync_then_mode_then_arming_preserves_last_explicit_mode() {
     assert_eq!(
         engine.runtime_authority_snapshot().ask_on_guardrail,
         Some(true)
+    );
+}
+
+#[tokio::test]
+async fn forkguard_sync_observes_the_mode_before_waiting_for_mailbox_capacity() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let later_mode = if engine.current_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    while handle.try_send(Op::ListSubAgents).is_ok() {}
+    let mut sync = Box::pin(handle.send(Op::SyncSession {
+        session_id: None,
+        messages: Vec::new(),
+        system_prompt: None,
+        system_prompt_override: false,
+        model: engine.session.model.clone(),
+        workspace: workspace.path().to_path_buf(),
+        workspace_roots: Vec::new(),
+        mode: engine.current_mode,
+    }));
+    assert!(futures_util::poll!(sync.as_mut()).is_pending());
+    // A full mailbox still allows the explicit change to publish its authority.
+    assert!(
+        handle
+            .try_send(Op::ChangeMode {
+                mode: later_mode,
+                allow_shell: false,
+                trust_mode: false,
+                auto_approve: false,
+                approval_mode: ApprovalMode::Suggest,
+                configured_sandbox_mode: None,
+                ask_on_guardrail: None,
+            })
+            .is_err()
+    );
+    engine.rx_op.recv().await.expect("release one mailbox slot");
+    sync.await.unwrap();
+    let mut observed = None;
+    while let Ok(op) = engine.rx_op.try_recv() {
+        if let Op::SessionSyncModeObservation(observation) = op {
+            observed = Some(observation.into_parts().1);
+        }
+    }
+    assert_eq!(observed, Some(0));
+    assert_ne!(
+        handle
+            .live_runtime_authority
+            .lock()
+            .unwrap()
+            .explicit_mode_revision,
+        0
+    );
+}
+
+#[tokio::test]
+async fn forkguard_sync_keeps_restored_mode_when_only_permission_posture_changed() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let mode = if engine.current_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    handle
+        .try_send_with_mode_intent(
+            Op::ChangeMode {
+                mode: engine.current_mode,
+                allow_shell: false,
+                trust_mode: false,
+                auto_approve: false,
+                approval_mode: ApprovalMode::Never,
+                configured_sandbox_mode: None,
+                ask_on_guardrail: None,
+            },
+            false,
+        )
+        .unwrap();
+    engine
+        .apply_synced_session(
+            Some("restored-mode".to_owned()),
+            Vec::new(),
+            None,
+            false,
+            engine.session.model.clone(),
+            workspace.path().to_path_buf(),
+            Vec::new(),
+            mode,
+            Some(0),
+        )
+        .await;
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, mode);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
+}
+
+#[tokio::test]
+async fn forkguard_sync_does_not_replace_a_reselected_standing_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let standing_mode = engine.current_mode;
+    let restored_mode = if standing_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    handle
+        .send(Op::SyncSession {
+            session_id: Some("pending-restore".to_owned()),
+            messages: Vec::new(),
+            system_prompt: None,
+            system_prompt_override: false,
+            model: engine.session.model.clone(),
+            workspace: workspace.path().to_path_buf(),
+            workspace_roots: Vec::new(),
+            mode: restored_mode,
+        })
+        .await
+        .unwrap();
+    handle
+        .try_send(Op::ChangeMode {
+            mode: standing_mode,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: None,
+        })
+        .unwrap();
+    handle.publish_turn_authority(
+        restored_mode,
+        false,
+        false,
+        false,
+        ApprovalMode::Never,
+        None,
+        None,
+    );
+    let Op::SessionSyncModeObservation(observation) = engine.rx_op.recv().await.unwrap() else {
+        panic!("session sync must preserve its observation");
+    };
+    let (sync, revision) = observation.into_parts();
+    let Op::SyncSession {
+        session_id,
+        messages,
+        system_prompt,
+        system_prompt_override,
+        model,
+        workspace,
+        workspace_roots,
+        mode,
+    } = sync
+    else {
+        panic!("expected a session sync");
+    };
+    engine
+        .apply_synced_session(
+            session_id,
+            messages,
+            system_prompt,
+            system_prompt_override,
+            model,
+            workspace,
+            workspace_roots,
+            mode,
+            Some(revision),
+        )
+        .await;
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, standing_mode);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
+}
+
+#[tokio::test]
+async fn forkguard_permission_publish_cannot_restore_an_old_mode() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let old_mode = engine.current_mode;
+    let selected_mode = if old_mode == AppMode::Plan {
+        AppMode::Agent
+    } else {
+        AppMode::Plan
+    };
+    let update = |mode, approval_mode| Op::ChangeMode {
+        mode,
+        approval_mode,
+        allow_shell: false,
+        trust_mode: false,
+        auto_approve: false,
+        configured_sandbox_mode: None,
+        ask_on_guardrail: None,
+    };
+
+    handle
+        .try_send(update(selected_mode, ApprovalMode::Suggest))
+        .unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    handle
+        .try_send_with_mode_intent(update(old_mode, ApprovalMode::Never), false)
+        .unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(engine.current_mode, selected_mode);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
+
+    engine.mode_binding_active = true;
+    engine.start_bound_runtime_authority(&TurnAuthority::from_effective_fields(
+        old_mode,
+        false,
+        false,
+        false,
+        ApprovalMode::Never,
+    ));
+    handle
+        .try_send_with_mode_intent(update(selected_mode, ApprovalMode::Suggest), false)
+        .unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert_eq!(
+        engine.current_mode, old_mode,
+        "the admitted turn still owns its mode"
+    );
+    assert_eq!(
+        engine.runtime_authority_snapshot().mode,
+        selected_mode,
+        "the independent standing mode remains available after the turn"
     );
 }
 

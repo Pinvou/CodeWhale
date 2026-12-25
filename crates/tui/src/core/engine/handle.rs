@@ -21,6 +21,23 @@ use super::{
     ReservedSteer, RuntimePermissionAuthority, SteerMessage, SteerWithdrawal, UserInputResponse,
 };
 
+#[derive(Clone, Copy)]
+enum RuntimeAuthorityPublication {
+    ModeEdit,
+    Permissions,
+    Turn,
+}
+
+impl RuntimeAuthorityPublication {
+    fn change_mode(changes_mode: bool) -> Self {
+        if changes_mode {
+            Self::ModeEdit
+        } else {
+            Self::Permissions
+        }
+    }
+}
+
 /// Bound on waiting for the engine to acknowledge an approval decision.
 /// A live engine answers quickly; this only backstops a wedged engine.
 pub(super) const APPROVAL_ACK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -198,27 +215,40 @@ impl EngineHandle {
 
     /// Send an operation to the engine
     pub async fn send(&self, op: Op) -> Result<()> {
+        self.send_with_mode_intent(op, true).await
+    }
+
+    pub(crate) async fn send_with_mode_intent(&self, op: Op, changes_mode: bool) -> Result<()> {
         let authority = Self::change_mode_authority(&op);
+        let observed_mode = self.session_sync_mode_revision(&op);
         let permit = self.tx_op.reserve().await?;
         if let Some(authority) = authority {
-            self.publish_runtime_authority(authority);
+            self.publish_runtime_authority(
+                authority,
+                RuntimeAuthorityPublication::change_mode(changes_mode),
+            );
         }
-        permit.send(self.observe_session_sync(op));
+        permit.send(Self::observe_session_sync(op, observed_mode));
         Ok(())
     }
 
-    fn observe_session_sync(&self, operation: Op) -> Op {
-        if !matches!(&operation, Op::SyncSession { .. }) {
-            return operation;
+    fn session_sync_mode_revision(&self, operation: &Op) -> Option<u64> {
+        matches!(operation, Op::SyncSession { .. }).then(|| {
+            self.live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .explicit_mode_revision
+        })
+    }
+
+    fn observe_session_sync(operation: Op, revision: Option<u64>) -> Op {
+        if let Some(revision) = revision {
+            Op::SessionSyncModeObservation(Box::new(
+                crate::core::ops::SessionSyncModeObservation::new(operation, revision),
+            ))
+        } else {
+            operation
         }
-        let revision = self
-            .live_runtime_authority
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .full_mode_revision;
-        Op::SessionSyncModeObservation(Box::new(crate::core::ops::SessionSyncModeObservation::new(
-            operation, revision,
-        )))
     }
 
     /// Submit one already admitted user message with its supplied mode and
@@ -238,14 +268,19 @@ impl EngineHandle {
     /// non-critical, refresh-type ops (e.g. `Op::ListSubAgents`) that can
     /// safely be dropped and re-requested on the next drain cycle.
     pub fn try_send(&self, op: Op) -> Result<()> {
+        self.try_send_with_mode_intent(op, true)
+    }
+
+    pub(crate) fn try_send_with_mode_intent(&self, op: Op, changes_mode: bool) -> Result<()> {
         let Some(authority) = Self::change_mode_authority(&op) else {
             if !matches!(&op, Op::SyncSession { .. }) {
                 self.tx_op.try_send(op)?;
                 return Ok(());
             }
+            let observed_mode = self.session_sync_mode_revision(&op);
             return match self.tx_op.try_reserve() {
                 Ok(permit) => {
-                    permit.send(self.observe_session_sync(op));
+                    permit.send(Self::observe_session_sync(op, observed_mode));
                     Ok(())
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -260,14 +295,20 @@ impl EngineHandle {
         // the wake before the corresponding live authority is visible.
         match self.tx_op.try_reserve() {
             Ok(permit) => {
-                self.publish_runtime_authority(authority);
+                self.publish_runtime_authority(
+                    authority,
+                    RuntimeAuthorityPublication::change_mode(changes_mode),
+                );
                 permit.send(op);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // A full mailbox permits live publication; if it drained
                 // during publication, retry the wake rather than losing it.
-                self.publish_runtime_authority(authority);
+                self.publish_runtime_authority(
+                    authority,
+                    RuntimeAuthorityPublication::change_mode(changes_mode),
+                );
                 self.tx_op.try_send(op)?;
                 Ok(())
             }
@@ -349,7 +390,11 @@ impl EngineHandle {
         ))
     }
 
-    fn publish_runtime_authority(&self, authority: LiveRuntimeAuthority) {
+    fn publish_runtime_authority(
+        &self,
+        authority: LiveRuntimeAuthority,
+        publication: RuntimeAuthorityPublication,
+    ) {
         let mut state = self
             .live_runtime_authority
             .lock()
@@ -367,7 +412,23 @@ impl EngineHandle {
             authority.ask_on_guardrail = state.authority.ask_on_guardrail;
         }
         state.revision = state.revision.wrapping_add(1).max(1);
-        state.full_mode_revision = state.revision;
+        match publication {
+            RuntimeAuthorityPublication::ModeEdit => {
+                state.explicit_mode_revision = state.revision;
+                state.explicit_mode = authority.mode;
+                state.permissions_only_pending = false;
+            }
+            RuntimeAuthorityPublication::Permissions => {
+                // The publisher's complete snapshot may have been read before
+                // a newer mode edit. A permissions-only update owns no mode.
+                authority.mode = state.authority.mode;
+                state.permissions_only_pending =
+                    !state.full_mode_pending || state.permissions_only_pending;
+            }
+            RuntimeAuthorityPublication::Turn => {
+                state.permissions_only_pending = false;
+            }
+        }
         state.full_mode_pending = true;
         state.authority = authority;
     }
@@ -385,15 +446,18 @@ impl EngineHandle {
         configured_sandbox_mode: Option<String>,
         ask_on_guardrail: Option<bool>,
     ) {
-        self.publish_runtime_authority(LiveRuntimeAuthority::from_fields(
-            mode,
-            allow_shell,
-            trust_mode,
-            auto_approve,
-            approval_mode,
-            configured_sandbox_mode,
-            ask_on_guardrail,
-        ));
+        self.publish_runtime_authority(
+            LiveRuntimeAuthority::from_fields(
+                mode,
+                allow_shell,
+                trust_mode,
+                auto_approve,
+                approval_mode,
+                configured_sandbox_mode,
+                ask_on_guardrail,
+            ),
+            RuntimeAuthorityPublication::Turn,
+        );
     }
 
     /// Exact live permission authority for runtime approval and elevation
@@ -404,12 +468,15 @@ impl EngineHandle {
             .live_runtime_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let authority = if state.full_mode_pending {
-            &state.authority
+        if state.full_mode_pending {
+            state.pending_full_authority().permission_snapshot()
         } else {
-            state.bound_authority.as_ref().unwrap_or(&state.authority)
-        };
-        authority.permission_snapshot()
+            state
+                .bound_authority
+                .as_ref()
+                .unwrap_or(&state.authority)
+                .permission_snapshot()
+        }
     }
 
     /// Reserve capacity for a runtime steer before it mutates durable state.
