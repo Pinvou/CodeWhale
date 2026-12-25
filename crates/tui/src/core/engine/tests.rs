@@ -20877,6 +20877,7 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
     let workspace = tempdir().expect("workspace");
     let config = deterministic_engine_config(workspace.path());
     let (mut engine, handle) = Engine::new(config, &Config::default());
+    engine.api_config.sandbox_mode = Some("read-only".to_string());
 
     // Simulate a setting publication while the admitted message prepares its
     // route and emits pre-start events. Its independent controls still apply.
@@ -20888,7 +20889,7 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
             trust_mode: false,
             auto_approve: false,
             approval_mode: ApprovalMode::Suggest,
-            configured_sandbox_mode: Some("read-only".to_string()),
+            configured_sandbox_mode: None,
             ask_on_guardrail: Some(true),
         })
         .unwrap();
@@ -20947,6 +20948,55 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
         handle.runtime_permission_authority().approval_mode,
         ApprovalMode::Auto
     );
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_keeps_route_sandbox_across_publication_timing() {
+    use crate::sandbox::SandboxPolicy;
+    use crate::tui::approval::ApprovalMode;
+
+    for published_before_route in [true, false] {
+        let workspace = tempdir().expect("workspace");
+        let config = deterministic_engine_config(workspace.path());
+        let (mut engine, handle) = Engine::new(config, &Config::default());
+        let standing_edit = || Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: None,
+            ask_on_guardrail: Some(true),
+        };
+        if published_before_route {
+            handle.try_send(standing_edit()).unwrap();
+            assert!(engine.apply_pending_runtime_authority().await);
+        }
+
+        engine.mode_binding_active = true;
+        engine.api_config.sandbox_mode = Some("read-only".to_string());
+        if !published_before_route {
+            handle.try_send(standing_edit()).unwrap();
+        }
+        let admitted = TurnAuthority::from_effective_fields(
+            AppMode::Agent,
+            true,
+            false,
+            true,
+            ApprovalMode::Bypass,
+        );
+        engine.start_bound_runtime_authority(&admitted);
+        engine.apply_runtime_mode_policy(&admitted);
+
+        let registry = ToolRegistryBuilder::new()
+            .build(engine.build_tool_context(engine.current_mode, engine.session.auto_approve));
+        let context = engine.live_tool_context(Some(&registry)).unwrap();
+        assert!(matches!(
+            context.elevated_sandbox_policy,
+            Some(SandboxPolicy::ReadOnly)
+        ));
+        assert!(engine.session.ask_on_guardrail);
+    }
 }
 
 #[tokio::test]
