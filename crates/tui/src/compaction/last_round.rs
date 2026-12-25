@@ -22,8 +22,8 @@ use super::{
     user_text_of,
 };
 
-const LAST_ROUND_TOOL_RESULT_MAX_CHARS: usize = 8 * 1024;
-const LAST_ROUND_THINKING_MAX_CHARS: usize = 4 * 1024;
+pub(super) const LAST_ROUND_TOOL_RESULT_MAX_CHARS: usize = 8 * 1024;
+pub(super) const LAST_ROUND_THINKING_MAX_CHARS: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompactionPath {

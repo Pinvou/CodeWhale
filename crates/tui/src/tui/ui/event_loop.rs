@@ -2702,6 +2702,9 @@ pub(crate) async fn run_event_loop(
                             respawn_after_provider_rollback = Some(rollback_warning);
                         }
                     }
+                    EngineEvent::LegacyReplayImageOmitted { message } => {
+                        app.push_status_toast(message, StatusToastLevel::Warning, Some(12_000));
+                    }
                     EngineEvent::Status { message } => {
                         app.status_message = Some(message);
                     }

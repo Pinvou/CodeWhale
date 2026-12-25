@@ -138,7 +138,7 @@ pub(crate) fn read_codewhale_owned_to_string(path: &Path) -> Result<Option<Strin
 }
 
 #[cfg(unix)]
-fn open_secure_regular_file(path: &Path, require_owner_only: bool) -> io::Result<File> {
+pub(crate) fn open_secure_regular_file(path: &Path, require_owner_only: bool) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -242,7 +242,7 @@ fn open_secure_regular_file(path: &Path, require_owner_only: bool) -> io::Result
 }
 
 #[cfg(windows)]
-fn open_secure_regular_file(path: &Path, require_owner_only: bool) -> io::Result<File> {
+pub(crate) fn open_secure_regular_file(path: &Path, require_owner_only: bool) -> io::Result<File> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -368,41 +368,19 @@ pub(crate) fn secure_codewhale_owned_windows_path(
 ) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
-    };
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
-    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     let user = CurrentWindowsUser::open()?;
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_ALL_ACCESS,
-        grfAccessMode: SET_ACCESS,
-        grfInheritance: if inherit_to_children {
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT
-        } else {
-            NO_INHERITANCE
-        },
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: 0,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: user.sid().cast::<u16>(),
-        },
+    let inheritance = if inherit_to_children {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        NO_INHERITANCE
     };
-    let mut acl = std::ptr::null_mut();
-    // SAFETY: `entry` and the returned ACL stay live through the security-info
-    // update; the ACL is released with LocalFree below.
-    let result = unsafe { SetEntriesInAclW(1, &entry, std::ptr::null(), &mut acl) };
-    if result != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(result as i32));
-    }
-    let _acl = WindowsLocalAllocation(acl.cast());
+    let acl = user.owner_only_dacl(inheritance)?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `wide` is NUL terminated and `acl` remains allocated for the
     // duration of this call. Owner and DACL are applied together to match the
@@ -416,7 +394,7 @@ pub(crate) fn secure_codewhale_owned_windows_path(
                 | PROTECTED_DACL_SECURITY_INFORMATION,
             user.sid(),
             std::ptr::null_mut(),
-            acl,
+            acl.0.cast(),
             std::ptr::null(),
         )
     };
@@ -424,6 +402,65 @@ pub(crate) fn secure_codewhale_owned_windows_path(
         return Err(io::Error::from_raw_os_error(result as i32));
     }
     Ok(())
+}
+
+/// Create a new Windows file with a protected, current-user-only DACL.
+#[cfg(windows)]
+pub(crate) fn create_private_windows_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        InitializeSecurityDescriptor, NO_INHERITANCE, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        SetSecurityDescriptorOwner,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let user = CurrentWindowsUser::open()?;
+    let acl = user.owner_only_dacl(NO_INHERITANCE)?;
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let raw_descriptor = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    // SAFETY: the descriptor, owner SID, and ACL stay in scope until CreateFileW
+    // consumes them. Marking the DACL protected prevents parent inheritance.
+    if unsafe {
+        InitializeSecurityDescriptor(raw_descriptor, SECURITY_DESCRIPTOR_REVISION) == 0
+            || SetSecurityDescriptorOwner(raw_descriptor, user.sid(), 0) == 0
+            || SetSecurityDescriptorDacl(raw_descriptor, 1, acl.0.cast(), 0) == 0
+            || SetSecurityDescriptorControl(raw_descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                == 0
+    } {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: raw_descriptor,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path is NUL terminated and the security attributes remain
+    // valid for this call. CREATE_NEW never opens an existing path.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful CreateFileW returned a fresh, owned file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 #[cfg(windows)]
@@ -565,6 +602,39 @@ impl CurrentWindowsUser {
         Ok(Self { token, token_info })
     }
 
+    fn owner_only_dacl(
+        &self,
+        inheritance: windows_sys::Win32::Security::ACE_FLAGS,
+    ) -> io::Result<WindowsLocalAllocation> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Security::Authorization::{
+            EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+            TRUSTEE_W,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: self.sid().cast::<u16>(),
+            },
+        };
+        let mut acl = std::ptr::null_mut();
+        // SAFETY: the trustee SID and entry remain live for the call. Windows
+        // returns a LocalFree-owned allocation on success.
+        let result = unsafe { SetEntriesInAclW(1, &entry, std::ptr::null(), &mut acl) };
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        Ok(WindowsLocalAllocation(acl.cast()))
+    }
+
     fn sid(&self) -> windows_sys::Win32::Security::PSID {
         use windows_sys::Win32::Security::TOKEN_USER;
         // SAFETY: `token_info` is aligned, initialized by GetTokenInformation,
@@ -624,7 +694,10 @@ fn reject_windows_reparse_components(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_secure_regular_file(_path: &Path, _require_owner_only: bool) -> io::Result<File> {
+pub(crate) fn open_secure_regular_file(
+    _path: &Path,
+    _require_owner_only: bool,
+) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "secure external credential reads are unsupported on this platform",
@@ -840,6 +913,57 @@ mod tests {
         std::fs::write(&path, contents).expect("fixture");
         secure_codewhale_owned_windows_path(&path, false).expect("owner-only file");
         (dir, path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_windows_create_protects_empty_file_and_refuses_to_replace_it() {
+        use std::io::Write as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR,
+            SE_DACL_PROTECTED,
+        };
+
+        let _env = crate::test_support::lock_test_env();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("private-fixture");
+        let mut file = create_private_windows_file(&path).expect("create protected file");
+        verify_windows_owner_only_handle(file.as_raw_handle()).expect("owner-only at creation");
+
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: The file stays open and Windows initializes the output pointer.
+        let result = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(result, ERROR_SUCCESS);
+        assert!(!descriptor.is_null());
+        let _descriptor = WindowsLocalAllocation(descriptor.cast());
+        let mut control = 0;
+        let mut revision = 0;
+        // SAFETY: The descriptor is live and both output pointers are writable.
+        let found =
+            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+        assert_ne!(found, 0, "read DACL control flags");
+        assert_ne!(control & SE_DACL_PROTECTED, 0, "disable DACL inheritance");
+
+        file.write_all(b"fixture").expect("write fixture");
+        let error = create_private_windows_file(&path).expect_err("existing path must be kept");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
     }
 
     #[cfg(windows)]

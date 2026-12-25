@@ -74,6 +74,8 @@ oauth2 = { version = "5", default-features = false }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
 regex = "1.11"
 reqwest = { workspace = true, features = ["blocking", "stream", "form", "http2"] }
+ring = "0.17.14"
+subtle = "2.6.1"
 rusqlite.workspace = true
 # RUSTSEC-2026-0462 patched floor (>=3.9.0): unbounded Streamable HTTP
 # response-body buffering.
@@ -157,6 +159,7 @@ ignored-paths = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }

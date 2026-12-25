@@ -55,6 +55,10 @@ pub(crate) struct DeferredStreamPreparationError(pub anyhow::Error);
 pub struct PreparedStreamCall {
     pub request: MessageRequest,
     pub operation_identity: Option<String>,
+    pub(crate) requires_native_tool_calls: bool,
+    /// The decoder has seen a native batch whose events are still buffered.
+    pub(crate) responses_tool_seen: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) extra_mixed_replay_tokens: usize,
     pub(crate) request_admission: Option<crate::config::ModelRequestAdmission>,
     transport: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -65,6 +69,9 @@ impl PreparedStreamCall {
         Self {
             request,
             operation_identity: None,
+            requires_native_tool_calls: false,
+            responses_tool_seen: None,
+            extra_mixed_replay_tokens: 0,
             request_admission: None,
             transport: None,
         }
@@ -75,16 +82,42 @@ impl PreparedStreamCall {
         identity: String,
         payload: T,
     ) -> Self {
+        Self::with_optional_transport(request, Some(identity), payload)
+    }
+    pub(crate) fn with_optional_transport<T: Any + Send + Sync>(
+        request: MessageRequest,
+        identity: Option<String>,
+        payload: T,
+    ) -> Self {
         Self {
             request,
-            operation_identity: Some(identity),
+            operation_identity: identity,
+            requires_native_tool_calls: false,
+            responses_tool_seen: None,
+            extra_mixed_replay_tokens: 0,
             request_admission: None,
             transport: Some(Arc::new(payload)),
         }
     }
+    pub(crate) fn responses_tool_seen(&self) -> bool {
+        self.responses_tool_seen
+            .as_ref()
+            .is_some_and(|seen| seen.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) fn reset_responses_tool_seen(&self) {
+        if let Some(seen) = &self.responses_tool_seen {
+            seen.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     #[must_use]
     pub fn transport<T: Any>(&self) -> Option<&T> {
         self.transport.as_ref()?.downcast_ref()
+    }
+
+    pub(crate) fn shared_transport<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.transport.as_ref()?.clone().downcast::<T>().ok()
     }
 }
 
@@ -198,6 +231,15 @@ pub trait LlmClient: Send + Sync {
         operation_id: Uuid,
     ) -> impl Future<Output = Result<StreamEventBox>> + Send {
         self.create_message_stream_for_operation(prepared.request, operation_id)
+    }
+
+    /// Dispatch a prepared call that will remain available for transport retry.
+    fn dispatch_prepared_message_stream(
+        &self,
+        prepared: &PreparedStreamCall,
+        operation_id: Uuid,
+    ) -> impl Future<Output = Result<StreamEventBox>> + Send {
+        self.create_prepared_message_stream_for_operation(prepared.clone(), operation_id)
     }
 
     /// Conservative fallback identity over the full caller request, including

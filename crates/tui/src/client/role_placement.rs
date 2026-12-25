@@ -97,6 +97,11 @@ pub(crate) fn role_placement(role: &Role, dialect: WireDialect) -> RolePlacement
         }
         (Role::Developer, WireDialect::AnthropicMessages) => RolePlacement::User,
 
+        (Role::Unrecognized(role), _)
+            if role == crate::tool_history_repair::LOCAL_LEGACY_ATTACHMENT_ROLE =>
+        {
+            RolePlacement::Omitted
+        }
         // A role this build does not know, e.g. from a transcript written by
         // a newer build. The OpenAI-shaped dialects already dropped these;
         // Anthropic sent them verbatim for the provider to reject.
@@ -379,9 +384,6 @@ mod adapter_agreement_tests {
             ApiProvider::Openai,
             ApiProvider::Openai.as_str(),
             "fp-openai-endpoint",
-            // Inert here: this test carries no fingerprint-less reasoning
-            // state, so the endpoint's officialness never enters the gate.
-            "https://relay.example.test/v1",
         );
         assert_eq!(
             roles(&items),

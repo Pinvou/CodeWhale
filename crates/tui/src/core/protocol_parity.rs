@@ -759,11 +759,13 @@ pub fn event_to_protocol(event: &Event, ids: &ProtocolIds) -> wire::EventMsg {
             code: envelope.code.clone(),
             message: envelope.message.clone(),
         },
-        Event::Status { message } => wire::EventMsg::Status {
-            thread_id,
-            session_id,
-            message: message.clone(),
-        },
+        Event::Status { message } | Event::LegacyReplayImageOmitted { message } => {
+            wire::EventMsg::Status {
+                thread_id,
+                session_id,
+                message: message.clone(),
+            }
+        }
         Event::McpSessionBoot {
             generation,
             snapshot,

@@ -338,6 +338,7 @@ impl DeepSeekClient {
             },
             Some(non_streaming_request_envelope()),
             self.anthropic_retry_policy(),
+            false,
         )
         .await
     }
@@ -380,6 +381,7 @@ impl DeepSeekClient {
                     },
                     None,
                     self.anthropic_retry_policy(),
+                    false,
                 )
                 .await
             }
@@ -685,10 +687,26 @@ fn repair_dangling_tool_uses(messages: &mut Vec<Value>) {
         if !next_is_user {
             messages.insert(index + 1, json!({ "role": "user", "content": [] }));
         }
+        // Anthropic coalesces consecutive user messages. Gather the tool
+        // results before deciding what is missing so a split batch cannot
+        // produce both a synthetic result and a real result for one call.
+        let user_end = messages[index + 2..]
+            .iter()
+            .take_while(|message| message["role"].as_str() == Some("user"))
+            .count()
+            + index
+            + 2;
+        let additional: Vec<_> = messages
+            .drain(index + 2..user_end)
+            .filter_map(|mut message| message["content"].as_array_mut().map(std::mem::take))
+            .flatten()
+            .collect();
         if let Some(blocks) = messages[index + 1]
             .get_mut("content")
             .and_then(Value::as_array_mut)
         {
+            blocks.extend(additional);
+            blocks.sort_by_key(|block| block["type"].as_str() != Some("tool_result"));
             let answered: std::collections::HashSet<String> = blocks
                 .iter()
                 .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
@@ -851,18 +869,20 @@ pub(super) fn anthropic_tool_result_content(
     content: &str,
     content_blocks: Option<&[Value]>,
 ) -> Value {
-    let (image, omitted) = crate::image_attach::provider_tool_result_image_refs(content_blocks);
+    let (images, omitted) = crate::image_attach::provider_tool_result_image_refs(content_blocks);
     let content = crate::image_attach::tool_result_text_with_omission(content, omitted);
-    let Some((mime_type, data)) = image else {
+    if images.is_empty() {
         return json!(content);
-    };
-    let mut blocks = Vec::with_capacity(2);
+    }
+    let mut blocks = Vec::with_capacity(images.len() + 1);
     if !content.is_empty() {
         blocks.push(json!({ "type": "text", "text": content }));
     }
-    blocks.push(json!({
-        "type": "image",
-        "source": { "type": "base64", "media_type": mime_type, "data": data },
+    blocks.extend(images.into_iter().map(|(mime_type, data)| {
+        json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": mime_type, "data": data },
+        })
     }));
     json!(blocks)
 }
@@ -1186,6 +1206,62 @@ mod tests {
             ..Default::default()
         };
         DeepSeekClient::new(&config).expect("anthropic client constructs")
+    }
+
+    #[tokio::test]
+    async fn legacy_image_replay_projects_a_split_tool_batch_and_reports_the_omission() {
+        use crate::llm_client::LlmClient;
+        use futures_util::StreamExt;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                "text/event-stream",
+            ))
+            .mount(&provider)
+            .await;
+        let client = anthropic_test_client(Some(&provider.uri()));
+        let messages = serde_json::from_value(json!([
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"call_a","name":"read","input":{"path":"a.txt"}},
+                {"type":"tool_use","id":"call_b","name":"read","input":{"path":"b.txt"}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_a","content":"first"}]},
+            {"role":"local_legacy_attachment","content":[
+                {"type":"text","text":"<image path=\"old.png\">"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}},
+                {"type":"text","text":"</image>"}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_b","content":"second"}]},
+            {"role":"user","content":[{"type":"text","text":"Continue the conversation."}]},
+        ])).unwrap();
+        let mut request = request_with("claude-sonnet-4-6", None, None, None);
+        request.messages = messages;
+        let original = request.messages.clone();
+        let mut stream = LlmClient::create_message_stream(&client, request)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::LegacyReplayImagesOmitted))
+        ));
+        let received = provider.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type":"tool_result","tool_use_id":"call_a","content":"first"},
+                {"type":"tool_result","tool_use_id":"call_b","content":"second"},
+                {"type":"text","text":"Continue the conversation.","cache_control":{"type":"ephemeral"}},
+            ])
+        );
+        assert!(!body.to_string().contains("QUJD"));
+        assert!(serde_json::to_string(&original).unwrap().contains("QUJD"));
     }
 
     fn minimax_test_client() -> DeepSeekClient {

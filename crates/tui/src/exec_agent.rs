@@ -1116,6 +1116,9 @@ pub(crate) async fn run_exec_agent(
                 latest_model = model;
                 latest_workspace = workspace;
             }
+            Event::LegacyReplayImageOmitted { message } => {
+                eprintln!("{message}");
+            }
             // #3027: surface the engine's max-steps notice in text mode so a
             // --max-turns run that stops early says why instead of going quiet.
             Event::Status { message }

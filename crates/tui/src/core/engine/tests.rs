@@ -547,7 +547,7 @@ async fn emergency_compaction_cancellation_drops_provider_and_never_mutates_cont
 
     let recovery = tokio::spawn(async move {
         let recovered = engine
-            .recover_context_overflow(client.as_ref(), "cancellation regression")
+            .recover_context_overflow(client.as_ref(), "cancellation regression", 0)
             .await;
         (engine, recovered)
     });
@@ -34452,6 +34452,1099 @@ async fn user_input_human_wait_is_excluded_from_the_turn_wall_clock() {
         mock.call_count(),
         2,
         "the submitted answer must reach the next model request"
+    );
+}
+
+struct VerifiedResponsesFixture {
+    model: Arc<crate::llm_client::mock::MockLlmClient>,
+    first_stream_error: std::sync::Mutex<Option<anyhow::Error>>,
+    extra_mixed_replay_tokens: usize,
+    replay_marker: Option<&'static str>,
+    buffered_tool: Option<Arc<std::sync::atomic::AtomicBool>>,
+    stall_after_buffered_tool: bool,
+}
+
+impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
+    fn provider_name(&self) -> &'static str {
+        crate::llm_client::LlmClient::provider_name(self.model.as_ref())
+    }
+
+    fn model(&self) -> &str {
+        crate::llm_client::LlmClient::model(self.model.as_ref())
+    }
+
+    fn prepare_stream_call(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::llm_client::PreparedStreamCall> {
+        let carries_replay = self.replay_marker.is_none_or(|marker| {
+            request.messages.iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == marker))
+            })
+        });
+        let mut prepared = crate::llm_client::PreparedStreamCall::plain(request);
+        prepared.requires_native_tool_calls = true;
+        prepared.responses_tool_seen = self.buffered_tool.clone();
+        if carries_replay {
+            prepared.extra_mixed_replay_tokens = self.extra_mixed_replay_tokens;
+        }
+        Ok(prepared)
+    }
+
+    async fn create_message(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::models::MessageResponse> {
+        crate::llm_client::LlmClient::create_message(self.model.as_ref(), request).await
+    }
+
+    async fn create_message_stream(
+        &self,
+        request: crate::models::MessageRequest,
+    ) -> anyhow::Result<crate::llm_client::StreamEventBox> {
+        use futures_util::StreamExt;
+
+        let stream =
+            crate::llm_client::LlmClient::create_message_stream(self.model.as_ref(), request)
+                .await?;
+        let first_error = self.first_stream_error.lock().unwrap().take();
+        if self.stall_after_buffered_tool
+            && let Some(seen) = self.buffered_tool.clone()
+        {
+            // The canned stream appends a stop for otherwise unfinished input.
+            // A real Responses adapter still buffering a tool has not sent it.
+            let incomplete = stream.take_while(|event| {
+                std::future::ready(!matches!(event, Ok(StreamEvent::MessageStop)))
+            });
+            return Ok(Box::pin(incomplete.chain(futures_util::stream::once(
+                async move {
+                    seen.store(true, std::sync::atomic::Ordering::Release);
+                    std::future::pending().await
+                },
+            ))));
+        }
+        let Some(error) = first_error else {
+            return Ok(stream);
+        };
+        let prefix = stream.take_while(|event| {
+            std::future::ready(!matches!(
+                event,
+                Ok(StreamEvent::MessageDelta { .. } | StreamEvent::MessageStop)
+            ))
+        });
+        let buffered_tool = self.buffered_tool.clone();
+        Ok(Box::pin(prefix.chain(futures_util::stream::once(
+            async move {
+                if let Some(seen) = buffered_tool {
+                    seen.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(error)
+            },
+        ))))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn responses_engine_event_deadline_refuses_a_buffered_native_batch() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    for (idle_secs, total_secs, expected_code) in [
+        (
+            1,
+            30,
+            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+        ),
+        (30, 1, "stream_duration_limit"),
+        (1, 1, "stream_duration_limit"),
+    ] {
+        let workspace = tempdir().expect("workspace");
+        let model = Arc::new(MockLlmClient::new(vec![
+            vec![canned::message_start("buffered_batch")],
+            canned::simple_text_turn("Unexpected retry."),
+        ]));
+        let tool_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client = Arc::new(VerifiedResponsesFixture {
+            model: model.clone(),
+            first_stream_error: std::sync::Mutex::new(None),
+            extra_mixed_replay_tokens: 0,
+            replay_marker: None,
+            buffered_tool: Some(tool_seen.clone()),
+            stall_after_buffered_tool: true,
+        });
+        let mut config = deterministic_engine_config(workspace.path());
+        config.stream_chunk_timeout = Duration::from_secs(idle_secs);
+        config.stream_max_duration = Duration::from_secs(total_secs);
+        let (mut engine, handle) =
+            Engine::new_with_model_client(config, &Config::default(), client);
+        let registry = crate::tools::ToolRegistryBuilder::new()
+            .with_file_tools()
+            .build(crate::tools::ToolContext::new(workspace.path().to_owned()));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let started = tokio::time::Instant::now();
+        let (status, error) = engine
+            .run_turn(&mut TurnContext::new(4), surface, None, None)
+            .await;
+
+        assert_eq!(status, TurnOutcomeStatus::Failed);
+        assert!(tool_seen.load(std::sync::atomic::Ordering::Acquire));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(idle_secs.min(total_secs)));
+        if total_secs < idle_secs {
+            assert!(
+                elapsed < Duration::from_secs(idle_secs),
+                "duration limit did not stop the silent stream before its idle timeout"
+            );
+        }
+        let mut events = handle.rx_event.write().await;
+        let failures: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::Error { envelope, .. } => Some(envelope),
+                Event::ToolCallStarted { .. } => panic!("buffered tool was dispatched"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].code, expected_code);
+        assert_eq!(error.as_deref(), Some(failures[0].message.as_str()));
+        assert_eq!(model.call_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_engine_content_cap_refuses_a_buffered_native_batch() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("workspace");
+    let model = Arc::new(MockLlmClient::new(vec![
+        vec![
+            canned::message_start("buffered_batch"),
+            canned::text_block_start(0),
+            canned::text_delta(0, &"x".repeat(128)),
+        ],
+        canned::simple_text_turn("Unexpected retry."),
+    ]));
+    let tool_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError("fixture stream interrupted".to_owned()).into(),
+        )),
+        extra_mixed_replay_tokens: 0,
+        replay_marker: None,
+        buffered_tool: Some(tool_seen.clone()),
+        stall_after_buffered_tool: false,
+    });
+    let mut config = deterministic_engine_config(workspace.path());
+    config.stream_max_content_bytes = 64;
+    let (mut engine, handle) = Engine::new_with_model_client(config, &Config::default(), client);
+    let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+        workspace.path().to_owned(),
+    ));
+    let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+    let (status, error) = engine
+        .run_turn(&mut TurnContext::new(4), surface, None, None)
+        .await;
+
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(tool_seen.load(std::sync::atomic::Ordering::Acquire));
+    let mut events = handle.rx_event.write().await;
+    let failures: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::Error { envelope, .. } => Some(envelope),
+            Event::ToolCallStarted { .. } => panic!("buffered tool was dispatched"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].code, "stream_overflow");
+    assert_eq!(error.as_deref(), Some(failures[0].message.as_str()));
+    assert_eq!(model.call_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn responses_engine_drops_tool_observation_when_the_provider_reopens_the_stream() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("workspace");
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let model = Arc::new(MockLlmClient::new(vec![vec![canned::message_start(
+        "first",
+    )]]));
+    let retry_seen = seen.clone();
+    model.push_factory(move |_| {
+        assert!(!retry_seen.load(std::sync::atomic::Ordering::Acquire));
+        canned::simple_text_turn("Reply from a fresh stream.")
+    });
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError("explicit provider failure".to_owned()).into(),
+        )),
+        extra_mixed_replay_tokens: 0,
+        replay_marker: None,
+        buffered_tool: Some(seen),
+        stall_after_buffered_tool: false,
+    });
+    let (mut engine, _handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client,
+    );
+    let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+        workspace.path().to_owned(),
+    ));
+    let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+    let (status, error) = engine
+        .run_turn(&mut TurnContext::new(4), surface, None, None)
+        .await;
+
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    assert_eq!(model.call_count(), 2);
+}
+
+#[tokio::test]
+async fn responses_engine_keeps_visible_text_without_retrying_tool_markers() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().expect("workspace");
+    let response = "Visible answer. <｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">{}</｜DSML｜invoke></｜DSML｜tool_calls>";
+    let model = Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn(response),
+        canned::simple_text_turn("Unexpected retry."),
+    ]));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(None),
+        extra_mixed_replay_tokens: 0,
+        replay_marker: None,
+        buffered_tool: None,
+        stall_after_buffered_tool: false,
+    });
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client,
+    );
+    let registry = crate::tools::ToolRegistryBuilder::new()
+        .with_file_tools()
+        .build(crate::tools::ToolContext::new(workspace.path().to_owned()));
+    assert!(!registry.to_api_tools().is_empty());
+    let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+    let (status, error) = engine
+        .run_turn(&mut TurnContext::new(4), surface, None, None)
+        .await;
+
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    assert_eq!(model.call_count(), 1);
+    assert!(
+        engine
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| {
+                matches!(block, ContentBlock::Text { text, .. } if text.contains("Visible answer."))
+            })
+    );
+    let mut events = handle.rx_event.write().await;
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .all(|event| !matches!(event, Event::ToolCallStarted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn responses_engine_refuses_incomplete_native_tools_and_keeps_text_available() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    const PREFIX: &str = "Visible prefix from the refused batch.\n```repl\nfixture\n```";
+    for (with_block_stop, with_terminal_tool_delta, arguments) in
+        [(true, false, "{}"), (false, true, "{}"), (true, true, "{")]
+    {
+        let workspace = tempdir().expect("tempdir");
+        let prefix = if arguments == "{" {
+            "Visible before the malformed tool."
+        } else {
+            PREFIX
+        };
+        let mut response = canned::tool_call_turn("partial|fc_partial", "read_file", arguments);
+        response.retain(|event| match event {
+            StreamEvent::ContentBlockStop { .. } => with_block_stop,
+            StreamEvent::MessageDelta { .. } => with_terminal_tool_delta,
+            _ => true,
+        });
+        if arguments == "{" {
+            let terminal = response.len() - 2;
+            response.splice(
+                terminal..terminal,
+                [
+                    canned::tool_use_block_start(3, "sibling|fc_sibling", "read_file"),
+                    canned::tool_input_delta(3, "{}"),
+                    canned::block_stop(3),
+                ],
+            );
+        }
+        response.splice(
+            1..1,
+            [
+                StreamEvent::ContentBlockStart {
+                    index: 1,
+                    content_block: ContentBlockStart::Thinking {
+                        thinking: String::new(),
+                    },
+                },
+                StreamEvent::ContentBlockDelta {
+                    index: 1,
+                    delta: Delta::ReasoningStateDelta {
+                        state: OpaqueReasoningState {
+                            provider: "fixture".to_owned(),
+                            api: "openai-responses".to_owned(),
+                            model: "fixture".to_owned(),
+                            id: Some("rs_fixture".to_owned()),
+                            encrypted_content: "opaque-rejected-state".to_owned(),
+                            endpoint: Some("fixture-proof".to_owned()),
+                        },
+                    },
+                },
+                canned::block_stop(1),
+                canned::text_block_start(2),
+                canned::text_delta(2, prefix),
+                canned::block_stop(2),
+            ],
+        );
+        let model = std::sync::Arc::new(MockLlmClient::new(vec![
+            response,
+            canned::simple_text_turn("Plain text still works."),
+        ]));
+        let client: crate::core::model_client::SharedModelClient =
+            Arc::new(VerifiedResponsesFixture {
+                model: model.clone(),
+                first_stream_error: std::sync::Mutex::new(None),
+                extra_mixed_replay_tokens: 0,
+                replay_marker: None,
+                buffered_tool: None,
+                stall_after_buffered_tool: false,
+            });
+        let (mut engine, handle) = Engine::new_with_model_client(
+            deterministic_engine_config(workspace.path()),
+            &Config::default(),
+            client,
+        );
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+        let (status, _) = engine.run_turn(&mut turn, surface, None, None).await;
+        assert_eq!(status, TurnOutcomeStatus::Failed);
+        assert_eq!(model.call_count(), 1);
+        assert!(
+            !engine
+                .session
+                .messages
+                .iter()
+                .any(|message| message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolUse { .. }
+                            | ContentBlock::ToolResult { .. }
+                            | ContentBlock::Thinking { state: Some(_), .. }
+                    )
+                }))
+        );
+        assert!(
+            engine
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| {
+                    matches!(block, ContentBlock::Text { text, .. } if text == prefix)
+                })
+        );
+        let marker_status = crate::localization::tr(
+            crate::localization::resolve_locale(&engine.config.locale_tag),
+            crate::localization::MessageId::ResponsesTextToolMarkersNotExecuted,
+        );
+        let mut counts = (0, 0);
+        let mut refusals = 0;
+        let mut sibling_refused = false;
+        let mut events = handle.rx_event.write().await;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::ToolCallStarted { id, .. } if id == "partial|fc_partial" => counts.0 += 1,
+                Event::ToolCallComplete {
+                    id, result: Err(_), ..
+                } if id == "partial|fc_partial" => counts.1 += 1,
+                Event::ToolCallComplete {
+                    id, result: Err(_), ..
+                } if id == "sibling|fc_sibling" => {
+                    sibling_refused = true;
+                }
+                Event::Error { envelope, .. }
+                    if envelope.code
+                        == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED =>
+                {
+                    refusals += 1;
+                }
+                Event::Status { message } => assert_ne!(message, marker_status.as_ref()),
+                _ => {}
+            }
+        }
+        let expected = usize::from(with_block_stop);
+        assert_eq!(counts, (expected, expected));
+        if arguments == "{" {
+            assert!(
+                sibling_refused,
+                "a malformed tool must refuse the native batch"
+            );
+            assert_eq!(refusals, 1);
+        }
+        drop(events);
+
+        let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+        let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+        let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+        assert_eq!(
+            status,
+            TurnOutcomeStatus::Completed,
+            "plain text: {error:?}"
+        );
+        assert_eq!(model.call_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn responses_engine_clears_opaque_reasoning_before_interactive_stream_resume() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    let workspace = tempdir().expect("workspace");
+    let prefix = "Already shown before the connection closed.";
+    let mut response = canned::simple_text_turn(prefix);
+    let thinking = |index| {
+        [
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block: ContentBlockStart::Thinking {
+                    thinking: String::new(),
+                },
+            },
+            StreamEvent::ContentBlockDelta {
+                index,
+                delta: Delta::ReasoningStateDelta {
+                    state: OpaqueReasoningState {
+                        provider: "fixture".into(),
+                        api: "openai-responses".into(),
+                        model: "fixture".into(),
+                        id: Some(format!("rs_{index}")),
+                        encrypted_content: format!("opaque-{index}"),
+                        endpoint: Some("stream-fixture".into()),
+                    },
+                },
+            },
+        ]
+    };
+    response.splice(1..1, thinking(1).into_iter().chain([canned::block_stop(1)]));
+    let terminal = response.len() - 2;
+    response.splice(terminal..terminal, thinking(2));
+
+    let model = Arc::new(MockLlmClient::new(vec![
+        response,
+        canned::simple_text_turn("Recovered response."),
+    ]));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset by peer",
+            )
+            .into(),
+        )),
+        extra_mixed_replay_tokens: 0,
+        replay_marker: None,
+        buffered_tool: None,
+        stall_after_buffered_tool: false,
+    });
+    let mut config = deterministic_engine_config(workspace.path());
+    config.terminal_chrome_enabled = true;
+    let (mut engine, _handle) = Engine::new_with_model_client(config, &Config::default(), client);
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let surface = policy_for_catalog(
+        Vec::new(),
+        None,
+        None,
+        crate::tui::approval::ApprovalMode::Suggest,
+    );
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    let requests = model.captured_requests();
+    assert_eq!(requests.len(), 2, "only the interrupted stream may reopen");
+    let blocks = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| &message.content);
+    assert!(
+        blocks
+            .clone()
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == prefix))
+    );
+    assert!(
+        !blocks
+            .clone()
+            .any(|block| matches!(block, ContentBlock::Thinking { state: Some(_), .. }))
+    );
+}
+
+#[tokio::test]
+async fn responses_engine_accepts_verified_native_tools_after_a_failed_stream() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::models::{ContentBlockStart, Delta, OpaqueReasoningState};
+
+    const FIRST_ERROR: &str = "fixture provider failed after visible text";
+    const STEER: &str = "Read the fixture file before answering.";
+    const TOOL_ID: &str = "verified_read|fc_verified_read";
+    const FILE_TEXT: &str = "verified read result";
+    const PREAMBLE: &str = "I will read the fixture first.";
+    let workspace = tempdir().expect("workspace");
+    fs::write(workspace.path().join("fixture.txt"), FILE_TEXT).unwrap();
+    let model = Arc::new(MockLlmClient::new(Vec::new()));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError(FIRST_ERROR.to_owned()).into(),
+        )),
+        extra_mixed_replay_tokens: 0,
+        replay_marker: None,
+        buffered_tool: None,
+        stall_after_buffered_tool: false,
+    });
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client,
+    );
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    engine.install_turn_cancel_token(&turn.id);
+    let target = engine.begin_steer_turn(&turn.id);
+    model.push_factory({
+        let handle = handle.clone();
+        let turn_id = turn.id.clone();
+        move |_| {
+            handle
+                .try_steer_turn(&turn_id, uuid::Uuid::new_v4(), STEER.to_owned())
+                .expect("queue steer for the same active turn");
+            canned::simple_text_turn("Visible prefix from the failed response.")
+        }
+    });
+    let mut response = canned::tool_call_turn(TOOL_ID, "read", r#"{"path":"fixture.txt"}"#);
+    let reasoning = OpaqueReasoningState {
+        provider: "fixture".to_owned(),
+        api: "openai-responses".to_owned(),
+        model: "fixture".to_owned(),
+        id: Some("rs_verified_read".to_owned()),
+        encrypted_content: "opaque-verified-read".to_owned(),
+        endpoint: Some("fixture-proof".to_owned()),
+    };
+    response.splice(
+        1..1,
+        [
+            StreamEvent::ContentBlockStart {
+                index: 1,
+                content_block: ContentBlockStart::Thinking {
+                    thinking: String::new(),
+                },
+            },
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: Delta::ReasoningStateDelta {
+                    state: reasoning.clone(),
+                },
+            },
+            canned::block_stop(1),
+            canned::text_block_start(2),
+            canned::text_delta(2, PREAMBLE),
+            canned::block_stop(2),
+            // The completed batch seals the same reasoning item after the
+            // preamble is already visible and before any tool is dispatched.
+            StreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: Delta::ReasoningStateDelta {
+                    state: OpaqueReasoningState {
+                        endpoint: Some("sealed-mixed-fixture-proof".to_owned()),
+                        ..reasoning
+                    },
+                },
+            },
+        ],
+    );
+    model.push_turn(response);
+    model.push_turn(canned::simple_text_turn("The read completed."));
+    let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+        workspace.path().to_owned(),
+    ));
+    registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+    let tools = registry.to_api_tools_with_cache(true);
+    let surface = test_tool_surface(&engine, registry, Some(tools), AppMode::Agent);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    engine.finish_steer_turn(target).await;
+
+    let requests = model.captured_requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "a previous failed stream must not refuse the clean tool response"
+    );
+    assert!(
+        requests[1]
+            .tools
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool.name == "read")),
+        "the continued request must advertise the real read tool"
+    );
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .flat_map(|msg| &msg.content)
+            .any(|block| { matches!(block, ContentBlock::Text { text, .. } if text == STEER) })
+    );
+    let continuation = requests[2].messages.iter().flat_map(|msg| &msg.content);
+    let (content, is_error) = continuation
+        .clone()
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if tool_use_id == TOOL_ID => Some((content, is_error)),
+            _ => None,
+        })
+        .expect("the verified tool result must reach the next request");
+    assert!(
+        !is_error.unwrap_or(false) && content.contains(FILE_TEXT),
+        "{content}"
+    );
+    assert!(requests[2].messages.iter().any(|msg| matches!(
+        msg.content.as_slice(),
+        [
+            ContentBlock::Thinking { state: Some(state), .. },
+            ContentBlock::Text { text, .. },
+            ContentBlock::ToolUse { id, .. },
+        ] if state.encrypted_content == "opaque-verified-read"
+            && state.endpoint.as_deref() == Some("sealed-mixed-fixture-proof")
+            && text == PREAMBLE
+            && id == TOOL_ID
+    )));
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some_and(|message| message.contains(FIRST_ERROR)));
+}
+
+#[tokio::test]
+async fn legacy_image_replay_warns_the_user_once_and_keeps_the_reply() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().expect("workspace");
+    let mut response = vec![
+        StreamEvent::LegacyReplayImagesOmitted,
+        StreamEvent::LegacyReplayImagesOmitted,
+    ];
+    response.extend(canned::simple_text_turn("The conversation can continue."));
+    let mock = Arc::new(MockLlmClient::new(vec![response]));
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        mock,
+    );
+    let mut turn = crate::core::turn::TurnContext::new(4);
+    let surface = policy_for_catalog(Vec::new(), None, None, ApprovalMode::Suggest);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    let mut rx = handle.rx_event.write().await;
+    let mut notices = 0;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, Event::LegacyReplayImageOmitted { .. }) {
+            notices += 1;
+        }
+    }
+    assert_eq!(notices, 1);
+}
+
+#[tokio::test]
+async fn responses_engine_stops_on_adapter_refusal_and_keeps_the_visible_prefix() {
+    responses_engine_adapter_refusal_case(false).await;
+}
+
+#[tokio::test]
+async fn responses_engine_localizes_missing_replay_scope_and_keeps_text_available() {
+    responses_engine_adapter_refusal_case(true).await;
+}
+
+async fn responses_engine_adapter_refusal_case(scope_missing: bool) {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PREFIX: &str = "I can describe the fixture.";
+    const NEXT_REPLY: &str = "The next turn completed.";
+    const REASONING: &str = "opaque-fixture-for-this-turn";
+    let _env_lock = lock_test_env();
+    let _no_proxy = EnvVarGuard::set("NO_PROXY", "127.0.0.1");
+    let _cli_key = EnvVarGuard::remove(codewhale_config::CLI_API_KEY_ENV);
+    let _extra_ca = EnvVarGuard::remove("SSL_CERT_FILE");
+    // Use the normal Engine prompt builder with only fixture instructions.
+    let fixture_root = tempdir().expect("fixture home");
+    let _fixture_home = EnvVarGuard::set("HOME", fixture_root.path());
+    let _fixture_profile = EnvVarGuard::set("USERPROFILE", fixture_root.path());
+    let _fixture_runtime =
+        EnvVarGuard::set("CODEWHALE_HOME", fixture_root.path().join(".codewhale"));
+    let _fixture_config = EnvVarGuard::set(
+        "CODEWHALE_CONFIG_PATH",
+        fixture_root.path().join("config.toml"),
+    );
+    let workspace = tempfile::tempdir_in(fixture_root.path()).expect("workspace");
+    // Stop repository instruction discovery at this fixture.
+    let git_metadata = workspace.path().join(".git");
+    fs::create_dir_all(git_metadata.join("objects")).unwrap();
+    fs::create_dir(git_metadata.join("refs")).unwrap();
+    fs::write(git_metadata.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(workspace.path().join("fixture.txt"), "read fixture").unwrap();
+    let server = MockServer::start().await;
+    let sse = |events: &[Value]| {
+        ResponseTemplate::new(200)
+            .insert_header("Content-Type", "text/event-stream")
+            .set_body_string(
+                events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>(),
+            )
+    };
+    let reasoning =
+        json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":REASONING});
+    let message = json!({"type":"message","id":"msg_fixture","role":"assistant",
+        "content":[{"type":"output_text","text":PREFIX}]});
+    let tool = json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture",
+        "name":"read","status":"completed","arguments":r#"{"path":"fixture.txt"}"#});
+    let mut terminal_tool = tool.clone();
+    if !scope_missing {
+        terminal_tool["arguments"] = json!(r#"{"path":"different.txt"}"#);
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(sse(&[
+            json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_fixture"}}),
+            json!({"type":"response.output_item.done","item":reasoning}),
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_fixture","role":"assistant"}}),
+            json!({"type":"response.output_text.delta","delta":PREFIX}),
+            json!({"type":"response.output_item.done","item":message}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_fixture","call_id":"call_fixture","name":"read"}}),
+            json!({"type":"response.output_item.done","item":tool}),
+            json!({"type":"response.completed","response":{"status":"completed",
+                "output":[reasoning,message,terminal_tool]}}),
+        ]))
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let mut api_config = crate::test_support::custom_named_table_config(
+        "responses_engine_refusal",
+        Some("responses"),
+        &format!("{}/v1", server.uri()),
+        "fixture-key",
+        "gpt-5.5",
+    );
+    // An embedding policy that supplies no replay scope must still permit
+    // text. It deliberately exercises the real adapter's scope-specific
+    // refusal with a complete and internally consistent terminal batch.
+    if scope_missing {
+        #[derive(Debug)]
+        struct HostWithoutReplayScope;
+        impl crate::config::ModelHttpPolicy for HostWithoutReplayScope {
+            fn configure(
+                &self,
+                builder: reqwest::ClientBuilder,
+                _base_url: &str,
+            ) -> anyhow::Result<reqwest::ClientBuilder> {
+                Ok(builder)
+            }
+        }
+        api_config.model_http_policy = Some(Arc::new(HostWithoutReplayScope));
+    }
+    let engine_config = EngineConfig {
+        model: "gpt-5.5".to_owned(),
+        locale_tag: "ja".to_owned(),
+        max_steps: 3,
+        ..deterministic_engine_config(workspace.path())
+    };
+    let (mut engine, handle) = Engine::new(engine_config, &api_config);
+    assert_eq!(
+        engine
+            .deepseek_client
+            .as_ref()
+            .and_then(DeepSeekClient::reasoning_endpoint_fingerprint)
+            .is_some(),
+        !scope_missing,
+        "the production route must have exactly the intended replay scope"
+    );
+    let tool_surface = |engine: &Engine| {
+        let mut registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        ));
+        registry.register(Arc::new(crate::tools::file_tool::ReadTool));
+        let tools = registry.to_api_tools_with_cache(true);
+        test_tool_surface(engine, registry, Some(tools), AppMode::Agent)
+    };
+    engine.session.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Describe the fixture.".to_owned(),
+            cache_control: None,
+        }],
+    });
+    let surface = tool_surface(&engine);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+
+    assert_eq!(status, TurnOutcomeStatus::Failed, "{error:?}");
+    let mut refusal = None;
+    let mut events = handle.rx_event.write().await;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::Error { envelope, .. }
+                if envelope.code
+                    == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED =>
+            {
+                assert!(refusal.replace(envelope).is_none());
+            }
+            Event::ToolCallStarted { .. } | Event::ToolCallComplete { .. } => {
+                panic!("a refused adapter batch reached the tool dispatcher");
+            }
+            _ => {}
+        }
+    }
+    let refusal = refusal.expect("Engine must publish the original typed refusal");
+    assert!(!refusal.recoverable);
+    let expected_message = crate::localization::tr(
+        crate::localization::resolve_locale(&engine.config.locale_tag),
+        if scope_missing {
+            crate::localization::MessageId::ResponsesReplayScopeMissing
+        } else {
+            crate::localization::MessageId::ResponsesToolContinuationUnverified
+        },
+    );
+    assert_eq!(refusal.message.as_str(), expected_message.as_ref());
+    assert_eq!(error.as_deref(), Some(refusal.message.as_str()));
+    drop(events);
+
+    let mut saved = engine
+        .session
+        .messages
+        .iter()
+        .flat_map(|message| &message.content);
+    assert!(engine.session.messages.iter().any(|message| {
+        message.role == Role::Assistant
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == PREFIX))
+    }));
+    assert!(!saved.any(|block| matches!(
+        block,
+        ContentBlock::Thinking { state: Some(_), .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. }
+    )));
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1, "the refused turn must not retry");
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["type"] == "function" && tool["name"] == "read" })
+    );
+    assert!(
+        request["include"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reasoning.encrypted_content"))
+    );
+    server.verify().await;
+
+    server.reset().await;
+    let next_message = json!({"type":"message","id":"msg_next","role":"assistant",
+        "content":[{"type":"output_text","text":NEXT_REPLY}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer fixture-key"))
+        .respond_with(sse(&[
+            json!({"type":"response.output_item.added","item":{"type":"message","id":"msg_next","role":"assistant"}}),
+            json!({"type":"response.output_text.delta","delta":NEXT_REPLY}),
+            json!({"type":"response.output_item.done","item":next_message}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[next_message]}}),
+        ]))
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    engine.session.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "Continue with text.".to_owned(),
+            cache_control: None,
+        }],
+    });
+    let surface = tool_surface(&engine);
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    assert!(
+        engine
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == NEXT_REPLY))
+    );
+
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests.len(),
+        1,
+        "one response should complete the next turn"
+    );
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let input = request["input"].as_array().expect("Responses input");
+    assert!(input.iter().any(|item| {
+        item["role"] == "assistant"
+            && item["content"][0]["type"] == "output_text"
+            && item["content"][0]["text"] == PREFIX
+    }));
+    assert!(!input.iter().any(|item| matches!(
+        item["type"].as_str(),
+        Some("reasoning" | "function_call" | "function_call_output")
+    )));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn responses_engine_does_not_compact_when_replay_exhausts_the_budget() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    let workspace = tempdir().unwrap();
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
+            "summary",
+        )])),
+        first_stream_error: std::sync::Mutex::new(Some(
+            crate::llm_client::LlmError::ModelError("outbound stream was dispatched".to_owned())
+                .into(),
+        )),
+        extra_mixed_replay_tokens: 1_000_000,
+        replay_marker: None,
+        buffered_tool: None,
+        stall_after_buffered_tool: false,
+    });
+    let (mut engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+        client.clone(),
+    );
+    let surface = test_tool_surface(
+        &engine,
+        crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+            workspace.path().to_owned(),
+        )),
+        None,
+        AppMode::Agent,
+    );
+    let mut turn = crate::core::turn::TurnContext::new(engine.config.max_steps);
+    let (status, error) = engine.run_turn(&mut turn, surface, None, None).await;
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some_and(|message| message.contains("including Responses replay")));
+    assert!(client.first_stream_error.lock().unwrap().is_some());
+    assert_eq!(client.model.call_count(), 0);
+    let mut events = handle.rx_event.write().await;
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::CompactionStarted { .. })),
+        "there is no input budget left for an automatic compaction"
+    );
+}
+
+#[tokio::test]
+async fn responses_engine_reprepares_when_compaction_drops_the_replay_reservation() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+
+    const REPLAY_MARKER: &str = "Old completed reply carrying replay.";
+    const INPUT_BUDGET: u32 = 65_536;
+    let workspace = tempdir().unwrap();
+    let model = Arc::new(MockLlmClient::new(vec![
+        canned::simple_text_turn("The conversation discussed an older fixture."),
+        canned::simple_text_turn("The latest request can proceed."),
+    ]));
+    let client = Arc::new(VerifiedResponsesFixture {
+        model: model.clone(),
+        first_stream_error: std::sync::Mutex::new(None),
+        extra_mixed_replay_tokens: INPUT_BUDGET as usize - 1,
+        replay_marker: Some(REPLAY_MARKER),
+        buffered_tool: None,
+        stall_after_buffered_tool: false,
+    });
+    let mut config = deterministic_engine_config(workspace.path());
+    config.active_route_limits = Some(codewhale_config::route::RouteLimits {
+        context_tokens: Some(200_000),
+        input_tokens: Some(u64::from(INPUT_BUDGET)),
+        output_tokens: Some(8_000),
+    });
+    let (mut engine, handle) = Engine::new_with_model_client(config, &Config::default(), client);
+    let message = |role, text: &str| Message {
+        role,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+            cache_control: None,
+        }],
+    };
+    engine.session.replace_messages(vec![
+        message(Role::User, "An older request."),
+        message(Role::Assistant, REPLAY_MARKER),
+        message(Role::User, "A later request."),
+        message(Role::Assistant, "A later answer."),
+        message(Role::User, "Continue with the latest request."),
+    ]);
+    assert!(engine.estimated_input_tokens() > 1);
+    assert!(engine.estimated_input_tokens() < INPUT_BUDGET as usize);
+    let registry = crate::tools::ToolRegistry::new(crate::tools::ToolContext::new(
+        workspace.path().to_owned(),
+    ));
+    let surface = test_tool_surface(&engine, registry, None, AppMode::Agent);
+    let (status, error) = engine
+        .run_turn(&mut TurnContext::new(4), surface, None, None)
+        .await;
+
+    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
+    assert_eq!(model.call_count(), 2, "one compaction, one model turn");
+    assert!(
+        engine.estimated_input_tokens() > 1,
+        "the old reserve still would not fit"
+    );
+    let mut events = handle.rx_event.write().await;
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::CompactionFailed { .. }))
     );
 }
 
