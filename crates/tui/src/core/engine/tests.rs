@@ -20871,6 +20871,31 @@ async fn assert_mode_bound_interrupt_restores_standing_authority(from_sync: bool
 }
 
 #[tokio::test]
+async fn forkguard_mode_bound_initial_arming_does_not_invalidate_the_turn() {
+    let workspace = tempdir().expect("workspace");
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    assert!(!engine.session.ask_on_guardrail);
+    assert_eq!(engine.runtime_authority_snapshot().ask_on_guardrail, None);
+    engine.mode_binding_active = true;
+    engine.start_bound_runtime_authority(&TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        false,
+        false,
+        crate::tui::approval::ApprovalMode::Suggest,
+    ));
+
+    handle.try_set_runtime_guardrail_arming(false).unwrap();
+    assert!(!engine.apply_pending_runtime_authority().await);
+    handle.try_set_runtime_guardrail_arming(true).unwrap();
+    assert!(engine.apply_pending_runtime_authority().await);
+    assert!(engine.session.ask_on_guardrail);
+}
+
+#[tokio::test]
 async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_later_live_mode() {
     use crate::tui::approval::ApprovalMode;
 
@@ -20920,6 +20945,10 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
     assert!(!engine.session.ask_on_guardrail);
     assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
     assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+    // Republishing the applied arming must leave the active turn's authority
+    // unchanged, otherwise the turn loop rejects an already-approved tool.
+    handle.try_set_runtime_guardrail_arming(false).unwrap();
+    assert!(!engine.apply_pending_runtime_authority().await);
 
     // A full publication after the bound start remains a normal live change.
     handle
