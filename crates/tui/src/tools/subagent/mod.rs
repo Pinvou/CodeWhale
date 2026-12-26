@@ -2746,6 +2746,18 @@ impl SubAgentRuntime {
         self
     }
 
+    /// Sample the permission posture for newly delegated work from its actual
+    /// tool call. An already running child keeps the posture it was given.
+    #[must_use]
+    pub(crate) fn with_call_approval_mode(mut self, context: &ToolContext) -> Self {
+        if let Some(approval_mode) = context.delegated_approval_mode {
+            self.approval_mode = approval_mode;
+            self.context.auto_approve = context.auto_approve;
+        }
+        self.context.delegated_approval_mode = None;
+        self
+    }
+
     /// Carry the parent session's exec-policy engine into child registries so
     /// typed deny rules bind sub-agent tool calls the same way they bind the
     /// parent's. The engine shares its live rulesets across clones, so this
@@ -10542,9 +10554,9 @@ impl ToolSpec for AgentTool {
             .get("verbose")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let runtime = self.runtime.clone().with_call_approval_mode(context);
         let (snapshot, _spawn_metadata) =
-            spawn_subagent_from_input(input, self.manager.clone(), self.runtime.clone(), false)
-                .await?;
+            spawn_subagent_from_input(input, self.manager.clone(), runtime, false).await?;
         let worker_record = {
             let manager = self.manager.read().await;
             manager.get_worker_record_for_session(&context.state_namespace, &snapshot.agent_id)
@@ -16912,6 +16924,13 @@ impl SubAgentToolRegistry {
         }
     }
 
+    fn effective_approval_mode(&self) -> crate::tui::approval::ApprovalMode {
+        crate::core::authority::agent_approval_mode_for_turn(
+            self.auto_approve,
+            self.gate_runtime.approval_mode,
+        )
+    }
+
     /// Apply the session's permission posture to one of this child's tool
     /// calls, exactly as the parent turn applies it to its own:
     ///
@@ -16943,11 +16962,7 @@ impl SubAgentToolRegistry {
         use crate::tui::approval::ApprovalMode;
         use crate::tui::auto_review::{AutoReviewContext, RunOrigin};
 
-        let approval_mode = if self.auto_approve {
-            ApprovalMode::Bypass
-        } else {
-            self.gate_runtime.approval_mode
-        };
+        let approval_mode = self.effective_approval_mode();
         let workspace = self.gate_runtime.context.workspace.clone();
         let workspace_trusted = crate::config::is_workspace_trusted(&workspace);
         // Children are background workers: destructive detached work holds
@@ -18001,25 +18016,21 @@ impl SubAgentToolRegistry {
         // only prompt surface, and it has already spoken by the time the
         // envelope lets a call through — so refusing there is the fail-closed
         // answer for every prompting posture and for the fail-closed `Never`
-        // session alike (the Never wording differs, since the engine still
-        // maps to `OnFailure` here, but the refusal outcome matches). All
-        // non-Never
-        // modes map to `OnFailure`, so `ApprovalMode::Auto` is
-        // decision-equivalent to the parent's mode whenever auto-approve is
-        // on. The engine handle shares the parent's live rulesets, so a rule
-        // installed mid-session binds delegated calls too, and an empty
-        // engine (no rules) leaves this check a no-op.
+        // session alike. The typed rules and held-call gate resolve the
+        // same approval mode. The engine handle shares the live rulesets, so
+        // a rule installed mid-session binds delegated calls too.
         // The deny face stays hard here in every posture (`ask_on_guardrail:
         // false` keeps the Block conversion): an armed parent prompts on this
         // call in the main conversation, so the correct child answer is the
         // refusal below that points the model there — never a silent pass.
+        let approval_mode = self.effective_approval_mode();
         let ask_rule_decision = crate::core::engine::exec_shell_ask_rule_decision_for_policy(
             &self.exec_policy_engine,
             name,
             &input,
             &self.registry.context().workspace,
             &self.registry.context().workspace_roots,
-            crate::tui::approval::ApprovalMode::Auto,
+            approval_mode,
             false,
         )
         .or_else(|| {
@@ -18029,7 +18040,7 @@ impl SubAgentToolRegistry {
                 &input,
                 &self.registry.context().workspace,
                 &self.registry.context().workspace_roots,
-                crate::tui::approval::ApprovalMode::Auto,
+                approval_mode,
                 false,
             )
         });

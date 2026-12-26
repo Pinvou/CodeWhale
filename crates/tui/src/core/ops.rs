@@ -276,9 +276,84 @@ impl UserInputProvenance {
     }
 }
 
+/// Process-local wrapper for one already admitted external message. The
+/// payload can only be a SendMessage and retains its existing wire identity.
+#[derive(Debug)]
+pub struct ModeBoundMessage(Op);
+
+impl ModeBoundMessage {
+    pub(crate) fn new(message: Op) -> Option<Self> {
+        matches!(
+            message,
+            Op::SendMessage {
+                provenance: UserInputProvenance::ExternalUser,
+                ..
+            }
+        )
+        .then_some(Self(message))
+    }
+
+    pub(crate) fn into_message(self) -> Op {
+        self.0
+    }
+
+    pub(crate) fn as_message(&self) -> &Op {
+        &self.0
+    }
+}
+
+/// Process-local wake for a guardrail-only publication. Retain the existing
+/// mode-operation receipt for protocol projection, but never apply it as a
+/// full mode change when the publication has already been consumed.
+#[derive(Debug)]
+pub struct GuardrailArmingWake(Op);
+
+impl GuardrailArmingWake {
+    pub(crate) fn new(receipt: Op) -> Self {
+        Self(receipt)
+    }
+
+    pub(crate) fn as_receipt(&self) -> &Op {
+        &self.0
+    }
+}
+
+/// A session sync carries the explicit mode revision observed at admission,
+/// so a later mode publication cannot be lost while restoring session data.
+#[derive(Debug)]
+pub struct SessionSyncModeObservation {
+    operation: Op,
+    explicit_mode_revision: u64,
+}
+
+impl SessionSyncModeObservation {
+    pub(crate) fn new(operation: Op, explicit_mode_revision: u64) -> Self {
+        Self {
+            operation,
+            explicit_mode_revision,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (Op, u64) {
+        (self.operation, self.explicit_mode_revision)
+    }
+
+    pub(crate) fn as_operation(&self) -> &Op {
+        &self.operation
+    }
+}
+
 /// Operations that can be submitted to the engine.
 #[derive(Debug)]
 pub enum Op {
+    /// Preserve the admitted mode/approval through turn setup. New live
+    /// posture changes during the running turn still apply, and the standing
+    /// posture is restored before unrelated work.
+    ModeBoundSendMessage(Box<ModeBoundMessage>),
+    /// Wake the engine after publishing an independent arming update.
+    GuardrailArmingWake(Box<GuardrailArmingWake>),
+    /// Process-local observation associated with an ordinary session sync.
+    SessionSyncModeObservation(Box<SessionSyncModeObservation>),
     /// Send a message to the AI
     SendMessage {
         content: String,

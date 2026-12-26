@@ -3568,10 +3568,8 @@ fn authority_provenance_is_stamped_only_at_the_workflow_call_boundary() {
         "one definition and two call boundaries"
     );
     assert_eq!(
-        src.matches(
-            "spawn_subagent_from_input(input,self.manager.clone(),self.runtime.clone(),false)"
-        )
-        .count(),
+        src.matches("spawn_subagent_from_input(input,self.manager.clone(),runtime,false)")
+            .count(),
         1,
         "the model-facing agent tool must pass `false`"
     );
@@ -9975,6 +9973,56 @@ fn worker_registry_with_engine_and_approval(
         crate::tools::plan::new_shared_plan_state(),
     )
 }
+#[tokio::test]
+async fn forkguard_new_child_uses_the_approval_profile_of_its_tool_call() {
+    use crate::tui::approval::ApprovalMode;
+    use codewhale_execpolicy::{ExecPolicyEngine, PermissionAction, Ruleset, ToolAskRule};
+
+    let tmp = tempdir().expect("workspace");
+    std::fs::write(tmp.path().join("profile-bound.txt"), "fixture").unwrap();
+    let engine = ExecPolicyEngine::with_rulesets(Vec::new());
+    let mut deny = ToolAskRule::file_path("read_file", "profile-bound.txt");
+    deny.action = PermissionAction::Deny;
+    engine.set_approval_profile_rulesets(
+        Ruleset::user(Vec::new(), Vec::new()).with_ask_rules(vec![deny]),
+        Ruleset::user(Vec::new(), Vec::new()),
+    );
+    let mut initial = stub_runtime()
+        .with_agent_tool_surface_options(enabled_agent_surface_options())
+        .with_exec_policy_engine(engine);
+    initial.context = ToolContext::new(tmp.path().to_path_buf());
+    initial.context.auto_approve = true;
+    initial.approval_mode = ApprovalMode::Bypass;
+    initial.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Worker);
+
+    let mut call = initial.context.clone();
+    call.auto_approve = false;
+    call.delegated_approval_mode = Some(ApprovalMode::Suggest);
+    let registry = |runtime| {
+        SubAgentToolRegistry::new(
+            runtime,
+            FleetRole::Worker,
+            None,
+            crate::tools::todo::new_shared_todo_list(),
+            crate::tools::plan::new_shared_plan_state(),
+        )
+    };
+    let input = json!({"action":"read", "path":"profile-bound.txt"});
+    let existing = registry(initial.clone());
+    let delegated = registry(initial.with_call_approval_mode(&call));
+
+    let refusal = delegated
+        .execute("new", "File", input.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("profile-bound.txt"),
+        "{refusal}"
+    );
+    let allowed = existing.execute("existing", "File", input).await.unwrap();
+    assert!(allowed.contains("fixture"), "{allowed}");
+}
+
 /// Fork-delta behavior test: a command the parent session's execpolicy
 /// hard-denies must fail closed inside the child with the main line's deny
 /// wording — the auto-approve escape hatch this wiring closes — while a

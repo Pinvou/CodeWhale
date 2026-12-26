@@ -408,6 +408,7 @@ impl ToolSpec for AgentsFollowupTool {
         let receipt = if should_resume {
             match self.runtime.clone() {
                 Some(runtime) => {
+                    let runtime = runtime.with_call_approval_mode(context);
                     let mut manager = self.manager.write().await;
                     manager
                         .resume_from_checkpoint_for_session(

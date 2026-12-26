@@ -574,17 +574,20 @@ pub(crate) fn reasoning_effort_receipt_for_route(
     .unwrap_or(EffectiveReasoningEffort::Tier(tier))
 }
 
-pub(crate) async fn sync_mode_update(app: &App, engine_handle: &EngineHandle) {
+pub(crate) async fn sync_mode_update(app: &App, engine_handle: &EngineHandle, changes_mode: bool) {
     let _ = engine_handle
-        .send(Op::ChangeMode {
-            mode: app.mode,
-            allow_shell: app.allow_shell,
-            trust_mode: app.trust_mode,
-            auto_approve: app_auto_approve_enabled(app),
-            approval_mode: app.approval_mode,
-            configured_sandbox_mode: app.configured_sandbox_mode.clone(),
-            ask_on_guardrail: None,
-        })
+        .send_with_mode_intent(
+            Op::ChangeMode {
+                mode: app.mode,
+                allow_shell: app.allow_shell,
+                trust_mode: app.trust_mode,
+                auto_approve: app_auto_approve_enabled(app),
+                approval_mode: app.approval_mode,
+                configured_sandbox_mode: app.configured_sandbox_mode.clone(),
+                ask_on_guardrail: None,
+            },
+            changes_mode,
+        )
         .await;
 }
 

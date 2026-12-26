@@ -683,6 +683,8 @@ pub struct ToolExecutionState {
     /// Whether tools should auto-approve without safety checks (YOLO mode).
     /// When true, command safety analysis is skipped for shell execution.
     pub auto_approve: bool,
+    /// Effective approval mode at the tool dispatch boundary.
+    pub(crate) delegated_approval_mode: Option<crate::tui::approval::ApprovalMode>,
     /// Effective shell policy for this execution context.
     pub shell_policy: ShellPolicy,
     /// Effective feature flag set for the running session.
@@ -870,6 +872,7 @@ impl ToolContext {
                 persist_services_enabled: false,
                 shell_network_denied_hint: None,
                 auto_approve: false,
+                delegated_approval_mode: None,
                 shell_policy,
                 features: Features::with_defaults(),
                 state_namespace: "workspace".to_string(),

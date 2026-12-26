@@ -218,7 +218,7 @@ pub(crate) async fn cycle_permission_posture(
         if control == crate::config::ApprovalPolicyControl::RootConfig {
             config.approval_policy = None;
         }
-        sync_mode_update(app, engine_handle).await;
+        sync_mode_update(app, engine_handle, false).await;
         refresh_config_view_if_open(app, "permission_posture");
     }
 }

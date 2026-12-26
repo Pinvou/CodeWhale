@@ -4670,50 +4670,45 @@ impl RuntimeThreadManager {
     }
 
     async fn remember_thread_auto_approve(&self, thread_id: &str) {
-        let thread = {
-            let _thread_mutation = self.store.thread_mutation.lock();
-            let Ok(mut thread) = self.store.load_thread(thread_id) else {
+        let configured_sandbox_mode = self.read_config().sandbox_mode.clone();
+        // Order the durable write and live publication against the same lock
+        // pair as an explicit PATCH. A delayed grant must not lose a revocation.
+        let active = self.active.lock().await;
+        let _thread_mutation = self.store.thread_mutation.lock();
+        let Ok(mut thread) = self.store.load_thread(thread_id) else {
+            return;
+        };
+        if !thread.auto_approve || thread.permission_posture.as_deref() != Some("full_access") {
+            thread.auto_approve = true;
+            thread.permission_posture = Some("full_access".to_string());
+            thread.updated_at = Utc::now();
+            if let Err(err) = self.store.save_thread(&thread) {
+                tracing::warn!(
+                    "Failed to persist full-access posture for thread {}: {}",
+                    thread_id,
+                    err
+                );
                 return;
-            };
-            if !thread.auto_approve || thread.permission_posture.as_deref() != Some("full_access") {
-                thread.auto_approve = true;
-                thread.permission_posture = Some("full_access".to_string());
-                thread.updated_at = Utc::now();
-                if let Err(err) = self.store.save_thread(&thread) {
-                    tracing::warn!(
-                        "Failed to persist full-access posture for thread {}: {}",
-                        thread_id,
-                        err
-                    );
-                    return;
-                }
             }
-            thread
-        };
-
-        let engine = {
-            let active = self.active.lock().await;
-            active
-                .engines
-                .get(thread_id)
-                .map(|state| state.engine.clone())
-        };
-        if let Some(engine) = engine {
-            let configured_sandbox_mode = self.read_config().sandbox_mode.clone();
+        }
+        if let Some(loaded) = active.engines.get(thread_id) {
             let policy = RuntimePolicyProjection::from_persisted(
                 &thread.mode,
                 thread.permission_posture.as_deref(),
                 thread.auto_approve,
             );
-            let _ = engine.try_send(Op::ChangeMode {
-                mode: policy.mode,
-                allow_shell: thread.allow_shell,
-                trust_mode: thread.trust_mode,
-                auto_approve: policy.auto_approve(),
-                approval_mode: policy.permission,
-                configured_sandbox_mode,
-                ask_on_guardrail: None,
-            });
+            let _ = loaded.engine.try_send_with_mode_intent(
+                Op::ChangeMode {
+                    mode: policy.mode,
+                    allow_shell: thread.allow_shell,
+                    trust_mode: thread.trust_mode,
+                    auto_approve: policy.auto_approve(),
+                    approval_mode: policy.permission,
+                    configured_sandbox_mode,
+                    ask_on_guardrail: None,
+                },
+                false,
+            );
         }
     }
 
@@ -6294,7 +6289,7 @@ impl RuntimeThreadManager {
         }
 
         let configured_sandbox_mode = self.read_config().sandbox_mode.clone();
-        let (thread, changes, evicted_engine, posture_engine) = {
+        let (thread, changes, evicted_engine) = {
             // Take the active guard first so a workspace mutation can check
             // and evict the cached engine atomically with the durable update.
             // Using the same order as start/compact avoids lock inversion.
@@ -6343,7 +6338,15 @@ impl RuntimeThreadManager {
                 thread.model = model.clone();
                 changes.insert("model".to_string(), json!(model));
             }
+            let mut effective_mode_changed = false;
             if let Some(policy) = policy_patch {
+                let previous_mode = RuntimePolicyProjection::from_persisted(
+                    &thread.mode,
+                    thread.permission_posture.as_deref(),
+                    thread.auto_approve,
+                )
+                .mode;
+                effective_mode_changed = previous_mode != policy.mode;
                 let mode = policy.mode_setting().to_string();
                 let permission_posture = Some(policy.permission_wire().to_string());
                 let auto_approve = policy.auto_approve();
@@ -6463,7 +6466,7 @@ impl RuntimeThreadManager {
                 || changes.contains_key("permission_posture")
                 || changes.contains_key("trust_mode")
                 || changes.contains_key("allow_shell")
-                || changes.contains_key("mode");
+                || effective_mode_changed;
 
             let evicted_engine = if changes.is_empty() {
                 None
@@ -6477,36 +6480,36 @@ impl RuntimeThreadManager {
                     None
                 }
             };
-            let posture_engine = if posture_changed && !workspace_changed && !roots_changed {
-                active.engines.get(id).map(|state| state.engine.clone())
-            } else {
-                None
-            };
-            (thread, changes, evicted_engine, posture_engine)
+            // Publish under the same guards as the durable update so a stale
+            // remember/PATCH snapshot cannot win after a newer persisted edit.
+            if posture_changed
+                && !workspace_changed
+                && !roots_changed
+                && let Some(loaded) = active.engines.get(id)
+            {
+                let policy = RuntimePolicyProjection::from_persisted(
+                    &thread.mode,
+                    thread.permission_posture.as_deref(),
+                    thread.auto_approve,
+                );
+                let _ = loaded.engine.try_send_with_mode_intent(
+                    Op::ChangeMode {
+                        mode: policy.mode,
+                        allow_shell: thread.allow_shell,
+                        trust_mode: thread.trust_mode,
+                        auto_approve: policy.auto_approve(),
+                        approval_mode: policy.permission,
+                        configured_sandbox_mode,
+                        ask_on_guardrail: None,
+                    },
+                    effective_mode_changed,
+                );
+            }
+            (thread, changes, evicted_engine)
         };
 
         if let Some(engine) = evicted_engine {
             let _ = engine.send(Op::Shutdown).await;
-        }
-
-        // Keep the live engine session converged with the thread record.
-        // Idle engines apply it immediately; a running turn applies it at
-        // the next mid-turn drain (before the next tool batch).
-        if let Some(engine) = posture_engine {
-            let policy = RuntimePolicyProjection::from_persisted(
-                &thread.mode,
-                thread.permission_posture.as_deref(),
-                thread.auto_approve,
-            );
-            let _ = engine.try_send(Op::ChangeMode {
-                mode: policy.mode,
-                allow_shell: thread.allow_shell,
-                trust_mode: thread.trust_mode,
-                auto_approve: policy.auto_approve(),
-                approval_mode: policy.permission,
-                configured_sandbox_mode: configured_sandbox_mode.clone(),
-                ask_on_guardrail: None,
-            });
         }
 
         if !changes.is_empty() {
