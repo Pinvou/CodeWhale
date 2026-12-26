@@ -334,6 +334,16 @@ impl EngineHandle {
                 .live_runtime_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bound_arming = state
+                .bound_authority
+                .as_ref()
+                .and_then(|bound| bound.ask_on_guardrail);
+            // An unset standing arming leaves the admitted session's value in effect.
+            if state.authority.ask_on_guardrail.or(bound_arming) == Some(armed)
+                && bound_arming.is_none_or(|current| current == armed)
+            {
+                return Ok(());
+            }
             state.revision = state.revision.wrapping_add(1).max(1);
             state.authority.ask_on_guardrail = Some(armed);
             state.authority.clone()
