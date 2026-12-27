@@ -896,13 +896,16 @@ impl HotbarAction for AppHotbarAction {
             }
             AppHotbarKind::Mode(mode) => {
                 // User-facing selection: persists the startup default too.
+                let prior_mode = app.mode;
                 let outcome = app.select_mode(mode);
                 // Only a live change needs an `AppAction`; a persisted-same
                 // selection still gets its own receipt so the row does not look
                 // inert when it actually wrote the startup default.
                 app.report_mode_selection(mode, outcome);
                 if outcome.changed_live_state() {
-                    Ok(HotbarDispatch::AppAction(AppAction::ModeChanged(mode)))
+                    Ok(HotbarDispatch::AppAction(AppAction::for_mode_selection(
+                        prior_mode, app.mode,
+                    )))
                 } else {
                     Ok(HotbarDispatch::Handled)
                 }
@@ -2285,6 +2288,20 @@ mod tests {
         assert_eq!(app.mode, AppMode::Operate);
         assert!(operate.is_active(&app));
         assert!(!agent.is_active(&app));
+
+        use crate::tui::approval::ApprovalMode;
+
+        app.set_mode(AppMode::Agent);
+        app.set_agent_approval_posture(ApprovalMode::Suggest);
+        app.approval_mode = ApprovalMode::Bypass;
+        app.yolo = true;
+        assert_eq!(
+            agent.dispatch(&mut app).expect("leave full access"),
+            HotbarDispatch::AppAction(AppAction::ApprovalPostureChanged)
+        );
+        assert_eq!(app.mode, AppMode::Agent);
+        assert_eq!(app.approval_mode, ApprovalMode::Suggest);
+        assert!(!app.yolo);
     }
 
     #[test]

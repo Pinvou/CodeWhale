@@ -2250,11 +2250,11 @@ pub(crate) async fn handle_view_events(
             }
             ViewEvent::ModeSelected { mode } => {
                 let prior_mode = app.mode;
-                let msg = commands::switch_mode(app, mode);
-                if app.mode != prior_mode {
-                    sync_mode_update(app, engine_handle, true).await;
+                let (message, changed) = commands::switch_mode(app, mode);
+                if changed {
+                    sync_mode_update(app, engine_handle, app.mode != prior_mode).await;
                 }
-                app.add_message(HistoryCell::System { content: msg });
+                app.add_message(HistoryCell::System { content: message });
             }
             ViewEvent::BacktrackStep { direction } => {
                 app.backtrack.step(direction);

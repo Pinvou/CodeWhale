@@ -213,7 +213,12 @@ impl EngineHandle {
         self.client_preflight_required
     }
 
-    /// Send an operation to the engine
+    /// Send an operation to the engine.
+    ///
+    /// Sending `Op::ChangeMode` publishes an explicit mode selection even when
+    /// the mode matches the caller's last observation. Permission-only
+    /// publications are internal to the runtime. Hosts that only need to
+    /// change guardrail arming can call [`Self::try_set_runtime_guardrail_arming`].
     pub async fn send(&self, op: Op) -> Result<()> {
         self.send_with_mode_intent(op, true).await
     }
@@ -267,6 +272,9 @@ impl EngineHandle {
     /// Returns `Err` if the channel is full or closed.  Use this for
     /// non-critical, refresh-type ops (e.g. `Op::ListSubAgents`) that can
     /// safely be dropped and re-requested on the next drain cycle.
+    /// Like [`Self::send`], sending `Op::ChangeMode` publishes an explicit mode
+    /// selection. If its wake cannot be queued because the channel is full,
+    /// the selection may already have been published.
     pub fn try_send(&self, op: Op) -> Result<()> {
         self.try_send_with_mode_intent(op, true)
     }
@@ -320,7 +328,7 @@ impl EngineHandle {
 
     /// Change only the session's live guardrail arming. A host must use this
     /// entry for an independent arming control when using admitted messages;
-    /// ChangeMode remains an explicit change of the running permission mode.
+    /// `Op::ChangeMode` remains an explicit operating mode selection.
     pub fn try_set_runtime_guardrail_arming(&self, armed: bool) -> Result<()> {
         let permit = match self.tx_op.try_reserve() {
             Ok(permit) => Some(permit),

@@ -1026,6 +1026,8 @@ pub enum AppAction {
     SetScreenMode(ScreenMode),
     /// Refresh the engine prompt after the UI operating mode changes.
     ModeChanged(AppMode),
+    /// Refresh the live approval posture without publishing a mode selection.
+    ApprovalPostureChanged,
     /// Synchronize a saved top-level approval policy into the live Config,
     /// then refresh the engine prompt from the App's updated permission mode.
     ApprovalPolicyPersisted {
@@ -1232,6 +1234,16 @@ pub enum AppAction {
         model: String,
         mode: String,
     },
+}
+
+impl AppAction {
+    pub(crate) fn for_mode_selection(previous: AppMode, current: AppMode) -> Self {
+        if previous == current {
+            Self::ApprovalPostureChanged
+        } else {
+            Self::ModeChanged(current)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

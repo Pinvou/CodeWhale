@@ -2189,7 +2189,7 @@ pub fn set_config_value(app: &mut App, key: &str, value: &str, persist: bool) ->
                                 "approval_mode = {} (session only, add --save to persist)",
                                 m.permission_chip_label()
                             ),
-                            AppAction::ModeChanged(app.mode),
+                            AppAction::ApprovalPostureChanged,
                         )
                     }
                 }
@@ -2697,9 +2697,10 @@ pub fn set_config_value(app: &mut App, key: &str, value: &str, persist: bool) ->
         // `/mode` command owns synchronized session transitions.
         "default_mode" => {}
         "mode" => {
+            let prior_mode = app.mode;
             let mode = AppMode::from_setting(&settings.default_mode);
             app.set_mode(mode);
-            action = Some(AppAction::ModeChanged(mode));
+            action = Some(AppAction::for_mode_selection(prior_mode, app.mode));
         }
         "max_history" | "history" => {
             app.max_input_history = settings.max_input_history;
@@ -2834,9 +2835,13 @@ pub fn mode(app: &mut App, arg: Option<&str>) -> CommandResult {
         arg.trim().to_ascii_lowercase().as_str(),
         "yolo" | "4" | "bypass" | "bypass-permissions" | "bypasspermissions"
     ) {
+        let prior_mode = app.mode;
         let (message, changed) = switch_yolo_compat_with_status(app);
         if changed {
-            CommandResult::with_message_and_action(message, AppAction::ModeChanged(app.mode))
+            CommandResult::with_message_and_action(
+                message,
+                AppAction::for_mode_selection(prior_mode, app.mode),
+            )
         } else {
             CommandResult::message(message)
         }
@@ -2849,9 +2854,13 @@ pub fn mode(app: &mut App, arg: Option<&str>) -> CommandResult {
 fn mode_selection(app: &mut App, arg: &str) -> CommandResult {
     match AppMode::parse(arg) {
         Some(mode) => {
-            let (message, changed) = switch_mode_with_status(app, mode);
+            let prior_mode = app.mode;
+            let (message, changed) = switch_mode(app, mode);
             if changed {
-                CommandResult::with_message_and_action(message, AppAction::ModeChanged(mode))
+                CommandResult::with_message_and_action(
+                    message,
+                    AppAction::for_mode_selection(prior_mode, app.mode),
+                )
             } else {
                 CommandResult::message(message)
             }
@@ -2860,19 +2869,15 @@ fn mode_selection(app: &mut App, arg: &str) -> CommandResult {
     }
 }
 
-pub fn switch_mode(app: &mut App, mode: AppMode) -> String {
-    switch_mode_with_status(app, mode).0
-}
-
-/// Returns the user-facing sentence and whether live mode moved (the caller
-/// emits `AppAction::ModeChanged` only for the latter).
+/// Returns the user-facing receipt and whether the live mode or approval
+/// posture changed.
 ///
 /// The three outcomes read differently on purpose. Before the typed
 /// [`SettingSelection`], a refusal and a same-mode selection that *did* persist
 /// the startup default both came back as "Already in X mode." — so the one case
 /// where `/mode` had written something looked exactly like the case where it had
 /// written nothing.
-fn switch_mode_with_status(app: &mut App, mode: AppMode) -> (String, bool) {
+pub(crate) fn switch_mode(app: &mut App, mode: AppMode) -> (String, bool) {
     match app.select_mode(mode) {
         SettingSelection::Changed => (format!("Switched to {} mode.", mode.display_name()), true),
         SettingSelection::PersistedSame => (app.mode_startup_default_receipt(mode), false),
@@ -3618,16 +3623,22 @@ mod tests {
         // Switch to Agent first to guarantee a clean starting state regardless of
         // user settings on the host machine.
         let _ = mode(&mut app, Some("agent"));
+        app.set_agent_approval_posture(ApprovalMode::Suggest);
         let result = mode(&mut app, Some("yolo"));
         // YOLO is invisible Act+Bypass shorthand — user-facing copy says Act.
         assert!(result.message.unwrap().contains("Switched to Act mode"));
-        assert_eq!(result.action, Some(AppAction::ModeChanged(AppMode::Agent)));
+        assert_eq!(result.action, Some(AppAction::ApprovalPostureChanged));
         assert!(app.allow_shell);
         assert!(app.trust_mode);
         assert!(app.yolo);
         assert_eq!(app.approval_mode, ApprovalMode::Bypass);
         // The deprecated YOLO alias remaps to Agent mode (M6 compat shim).
         assert_eq!(app.mode, AppMode::Agent);
+
+        let result = mode(&mut app, Some("agent"));
+        assert_eq!(result.action, Some(AppAction::ApprovalPostureChanged));
+        assert_eq!(app.mode, AppMode::Agent);
+        assert!(!app.yolo);
     }
 
     #[test]
@@ -5263,6 +5274,7 @@ context_window = 262144
         // Test suggest
         let result = config_command(&mut app, Some("approval_mode suggest"));
         assert!(result.message.is_some());
+        assert_eq!(result.action, Some(AppAction::ApprovalPostureChanged));
         assert_eq!(app.approval_mode, ApprovalMode::Suggest);
 
         // Test never
