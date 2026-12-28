@@ -608,6 +608,19 @@ pub struct ToolContext {
     pub execution: Box<ToolExecutionState>,
 }
 
+#[derive(Clone)]
+pub(crate) struct DelegatedPermissionPosture {
+    pub(crate) parent_mode: crate::tui::app::AppMode,
+    pub(crate) approval_mode: crate::tui::approval::ApprovalMode,
+    pub(crate) ask_on_guardrail: bool,
+    pub(crate) operator_denies: Arc<[String]>,
+    pub(crate) auto_approve: bool,
+    pub(crate) trust_mode: bool,
+    pub(crate) shell_policy: ShellPolicy,
+    pub(crate) sandbox_policy: Option<crate::sandbox::SandboxPolicy>,
+    pub(crate) shell_network_denied_hint: Option<String>,
+}
+
 /// Policy and service state attached to one tool-execution context.
 ///
 /// `ToolContext` dereferences to this group for source compatibility with
@@ -683,8 +696,8 @@ pub struct ToolExecutionState {
     /// Whether tools should auto-approve without safety checks (YOLO mode).
     /// When true, command safety analysis is skipped for shell execution.
     pub auto_approve: bool,
-    /// Effective approval mode at the tool dispatch boundary.
-    pub(crate) delegated_approval_mode: Option<crate::tui::approval::ApprovalMode>,
+    /// Parent policy fixed before any per-tool elevation or retry.
+    pub(crate) delegated_permission_posture: Option<Arc<DelegatedPermissionPosture>>,
     /// Effective shell policy for this execution context.
     pub shell_policy: ShellPolicy,
     /// Effective feature flag set for the running session.
@@ -872,7 +885,7 @@ impl ToolContext {
                 persist_services_enabled: false,
                 shell_network_denied_hint: None,
                 auto_approve: false,
-                delegated_approval_mode: None,
+                delegated_permission_posture: None,
                 shell_policy,
                 features: Features::with_defaults(),
                 state_namespace: "workspace".to_string(),
@@ -1070,6 +1083,26 @@ impl ToolContext {
     /// call, so the clamp belongs here rather than only at engine startup.
     pub(crate) fn set_shell_policy(&mut self, policy: ShellPolicy) {
         self.shell_policy = self.authority_clamped_shell_policy(policy);
+    }
+
+    pub(crate) fn capture_delegated_permission_posture(
+        &mut self,
+        parent_mode: crate::tui::app::AppMode,
+        approval_mode: crate::tui::approval::ApprovalMode,
+        ask_on_guardrail: bool,
+        operator_denies: Option<&[String]>,
+    ) {
+        self.delegated_permission_posture = Some(Arc::new(DelegatedPermissionPosture {
+            parent_mode,
+            approval_mode,
+            ask_on_guardrail,
+            operator_denies: Arc::from(operator_denies.unwrap_or_default()),
+            auto_approve: self.auto_approve,
+            trust_mode: self.trust_mode,
+            shell_policy: self.shell_policy,
+            sandbox_policy: self.elevated_sandbox_policy.clone(),
+            shell_network_denied_hint: self.shell_network_denied_hint.clone(),
+        }));
     }
 
     fn authority_clamped_shell_policy(&self, policy: ShellPolicy) -> ShellPolicy {

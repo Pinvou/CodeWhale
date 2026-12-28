@@ -359,6 +359,7 @@ const SUBAGENT_STATE_SCHEMA_VERSION: u32 = 1;
 const SUBAGENT_STATE_FILE: &str = "subagents.v1.json";
 const SUBAGENT_STATE_LOCK_FILE: &str = "subagents.v1.lock";
 const SUBAGENT_RESTART_REASON: &str = "Interrupted by process restart";
+const MISSING_CHECKPOINT_PERMISSIONS: &str = "The saved worker permissions are no longer available. The checkpoint remains available for inspection.";
 const SUBAGENT_SESSION_CLOSED_REASON: &str = "Interrupted: parent session closed";
 #[cfg(test)]
 const SUBAGENT_MODEL_WAIT_REASON: &str = "waiting for model response";
@@ -644,6 +645,27 @@ pub struct AgentWorkerSpec {
 }
 
 impl AgentWorkerSpec {
+    fn saved_resume_profile(&self) -> Option<&WorkerRuntimeProfile> {
+        match &self.launch_manifest {
+            Some(manifest) if manifest.child_id == self.worker_id => {
+                Some(if self.runtime_profile.provider.is_some() {
+                    &self.runtime_profile
+                } else {
+                    &manifest.profile
+                })
+            }
+            Some(_) => None,
+            // Native launch records pre-dating the manifest still stored the
+            // effective provider. Legacy role-derived fallback profiles did
+            // not, even after an older version saved them to disk again.
+            None => self
+                .runtime_profile
+                .provider
+                .as_ref()
+                .map(|_| &self.runtime_profile),
+        }
+    }
+
     /// Conservatively migrate ambiguous deny provenance on this spec (and
     /// its snapshotted launch-manifest profile) so pre-dual-ledger records and
     /// base-format records with an unstamped explicit ledger compare equal to
@@ -2026,6 +2048,24 @@ struct PersistedSubAgentState {
     coordination: CoordinationLedger,
 }
 
+impl PersistedSubAgentState {
+    fn decode(raw: &str) -> Result<Self> {
+        let mut state: Self = serde_json::from_str(raw)?;
+        if state.schema_version != SUBAGENT_STATE_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "Unsupported sub-agent state schema {}",
+                state.schema_version
+            ));
+        }
+        state.workers = state
+            .workers
+            .into_iter()
+            .map(normalize_worker_record)
+            .collect();
+        Ok(state)
+    }
+}
+
 impl Default for PersistedSubAgentState {
     fn default() -> Self {
         Self {
@@ -2578,6 +2618,9 @@ pub struct SubAgentRuntime {
     pub todos: SharedTodoList,
     /// Session mode of the orchestrating parent at spawn time (Wave 7 M4/M5).
     pub parent_mode: AppMode,
+    /// Only engine-root registrations may rebuild their parent role on a
+    /// later mode change. Children and host-created runtimes retain their cap.
+    engine_managed_parent_profile: bool,
     /// The session's permission posture at spawn time. Children inherit it
     /// faithfully: under Auto-Review the same deterministic floor and model
     /// guardian that gate the parent gate the child's held calls; under Ask a
@@ -2696,6 +2739,7 @@ impl SubAgentRuntime {
             speech_output_dir: None,
             todos: crate::tools::todo::new_shared_todo_list(),
             parent_mode: AppMode::Agent,
+            engine_managed_parent_profile: false,
             approval_mode: crate::tui::approval::ApprovalMode::Suggest,
             auto_review_policy: std::sync::Arc::new(
                 crate::tui::auto_review::AutoReviewPolicy::default(),
@@ -2718,6 +2762,29 @@ impl SubAgentRuntime {
     pub fn with_parent_mode(mut self, mode: AppMode) -> Self {
         self.parent_mode = mode;
         self
+    }
+
+    pub(crate) fn with_engine_parent_mode(
+        mut self,
+        mode: AppMode,
+        operator_denies: Option<&[String]>,
+    ) -> Self {
+        let denies = operator_denies.unwrap_or_default();
+        self.parent_mode = mode;
+        self.worker_profile = Self::engine_parent_profile(mode, denies);
+        self.engine_managed_parent_profile = true;
+        self
+    }
+
+    fn engine_parent_profile(mode: AppMode, operator_denies: &[String]) -> WorkerRuntimeProfile {
+        let role = if matches!(mode, AppMode::Plan) {
+            FleetRole::Planner
+        } else {
+            FleetRole::Worker
+        };
+        let mut profile = WorkerRuntimeProfile::for_role(role);
+        profile.seed_operator_denies(Some(operator_denies));
+        profile
     }
 
     /// Install the parent session's append-only approval receipt store.
@@ -2746,15 +2813,38 @@ impl SubAgentRuntime {
         self
     }
 
-    /// Sample the permission posture for newly delegated work from its actual
-    /// tool call. An already running child keeps the posture it was given.
+    /// Bind newly delegated work to the engine's call-time posture, with the
+    /// worker's own shell ceiling and the host's prompt capability preserved.
+    /// An already running child keeps the posture it was given.
     #[must_use]
-    pub(crate) fn with_call_approval_mode(mut self, context: &ToolContext) -> Self {
-        if let Some(approval_mode) = context.delegated_approval_mode {
-            self.approval_mode = approval_mode;
-            self.context.auto_approve = context.auto_approve;
+    pub(crate) fn with_call_permission_posture(mut self, context: &ToolContext) -> Self {
+        if let Some(posture) = context.delegated_permission_posture.as_deref() {
+            self.parent_mode = posture.parent_mode;
+            self.approval_mode = posture.approval_mode;
+            self.ask_on_guardrail = posture.ask_on_guardrail;
+            self.context.auto_approve = posture.auto_approve;
+            self.context.trust_mode = posture.trust_mode;
+            self.context.set_shell_policy(posture.shell_policy);
+            let shell = self.context.shell_policy;
+            if self.engine_managed_parent_profile {
+                self.engine_managed_parent_profile = false;
+                self.worker_profile =
+                    Self::engine_parent_profile(posture.parent_mode, &posture.operator_denies);
+                self.allow_shell =
+                    shell.allows_shell() && !matches!(posture.parent_mode, AppMode::Plan);
+            } else {
+                self.allow_shell &= shell.allows_shell();
+            }
+            self.worker_profile.shell = self.worker_profile.shell.min_with(shell);
+            self.context
+                .elevated_sandbox_policy
+                .clone_from(&posture.sandbox_policy);
+            self.context
+                .shell_network_denied_hint
+                .clone_from(&posture.shell_network_denied_hint);
+            rederive_sandbox_policy_roots(&mut self.context);
         }
-        self.context.delegated_approval_mode = None;
+        self.context.delegated_permission_posture = None;
         self
     }
 
@@ -3082,6 +3172,7 @@ impl SubAgentRuntime {
             // LLM attempt reports 429s/successes to the adaptive scheduler.
             governor: self.governor.clone(),
             parent_mode: self.parent_mode,
+            engine_managed_parent_profile: false,
             approval_mode: self.approval_mode,
             auto_review_policy: Arc::clone(&self.auto_review_policy),
             parent_can_prompt: self.parent_can_prompt,
@@ -4997,13 +5088,7 @@ impl SubAgentManager {
         };
 
         let raw = read_subagent_state_file(&self.state_root, &path)?;
-        let state = serde_json::from_str::<PersistedSubAgentState>(&raw)?;
-        if state.schema_version != SUBAGENT_STATE_SCHEMA_VERSION {
-            return Err(anyhow!(
-                "Unsupported sub-agent state schema {}",
-                state.schema_version
-            ));
-        }
+        let state = PersistedSubAgentState::decode(&raw)?;
 
         let mut coordination = state.coordination;
         coordination
@@ -5080,7 +5165,6 @@ impl SubAgentManager {
             self.agents.insert(persisted.id, agent);
         }
         for worker in state.workers {
-            let worker = normalize_worker_record(worker);
             self.worker_event_seq = self.worker_event_seq.max(
                 worker
                     .events
@@ -5101,30 +5185,42 @@ impl SubAgentManager {
 
     /// No in-process task survives a manager restart. Reconcile every worker
     /// status that requires a live executor to `Interrupted`, matching the
-    /// existing top-level agent restoration above. Terminal receipts and
-    /// waiting-for-user records remain unchanged, and the status guard makes
-    /// repeated reconciliation idempotent (#4408).
+    /// existing top-level agent restoration above. A parked checkpoint with
+    /// no provable permissions is also interrupted, so its receipt can age out.
+    /// Terminal receipts and other waiting records remain unchanged (#4408).
     fn reconcile_orphaned_workers_after_restart(&mut self) -> usize {
         let orphaned = self
             .worker_records
             .values()
-            .filter(|record| {
-                matches!(
+            .filter_map(|record| {
+                let reason = if matches!(
                     record.status,
                     AgentWorkerStatus::Queued
                         | AgentWorkerStatus::Starting
                         | AgentWorkerStatus::Running
                         | AgentWorkerStatus::ModelWait
                         | AgentWorkerStatus::RunningTool
-                )
+                ) {
+                    SUBAGENT_RESTART_REASON
+                } else if record.status == AgentWorkerStatus::WaitingForUser
+                    && record.spec.saved_resume_profile().is_none()
+                    && self
+                        .agents
+                        .get(&record.spec.worker_id)
+                        .is_some_and(|agent| agent.checkpoint.is_some())
+                {
+                    MISSING_CHECKPOINT_PERMISSIONS
+                } else {
+                    return None;
+                };
+                Some((record.spec.worker_id.clone(), record.steps_taken, reason))
             })
-            .map(|record| (record.spec.worker_id.clone(), record.steps_taken))
             .collect::<Vec<_>>();
-        for (worker_id, steps_taken) in &orphaned {
+        for (worker_id, steps_taken, reason) in &orphaned {
             self.record_worker_event(
                 worker_id,
                 AgentWorkerStatus::Interrupted,
-                Some(SUBAGENT_RESTART_REASON.to_string()),
+                Some((*reason).to_string()),
                 Some(*steps_taken),
                 None,
             );
@@ -5259,6 +5355,14 @@ impl SubAgentManager {
             };
             self.worker_records.remove(&worker_id);
         }
+    }
+
+    fn saved_resume_worker(
+        &self,
+        agent_id: &str,
+    ) -> Option<(&AgentWorkerRecord, &WorkerRuntimeProfile)> {
+        let worker = self.worker_records.get(agent_id)?;
+        Some((worker, worker.spec.saved_resume_profile()?))
     }
 
     pub fn register_worker(&mut self, spec: AgentWorkerSpec) {
@@ -6391,7 +6495,7 @@ impl SubAgentManager {
                 .get(&agent_id)
                 .ok_or_else(|| anyhow!("Agent {agent_id} not found"))?;
             if agent.status != SubAgentStatus::Running || agent.completion_claimed {
-                return Ok(agent.snapshot());
+                return Ok(self.snapshot_for_listing(agent));
             }
             agent.snapshot()
         };
@@ -6535,11 +6639,17 @@ impl SubAgentManager {
         while let Some(target) = self.resume_targets.get(&agent_id) {
             agent_id = target.clone();
         }
-        let status = self
+        let agent = self
             .agents
             .get(&agent_id)
-            .map(|agent| agent.status.clone())
             .ok_or_else(|| anyhow!("Agent {agent_id} not found"))?;
+        let status = agent.status.clone();
+        if matches!(status, SubAgentStatus::Interrupted(_))
+            && agent.checkpoint.is_some()
+            && self.saved_resume_worker(&agent_id).is_none()
+        {
+            return Err(anyhow!(MISSING_CHECKPOINT_PERMISSIONS));
+        }
         if matches!(
             status,
             SubAgentStatus::Completed
@@ -6891,6 +7001,9 @@ impl SubAgentManager {
                     policy.describe()
                 ));
             }
+            let (worker, original_profile) = self
+                .saved_resume_worker(&agent_id)
+                .ok_or_else(|| anyhow!(MISSING_CHECKPOINT_PERMISSIONS))?;
             let checkpoint = agent
                 .checkpoint
                 .as_ref()
@@ -6933,20 +7046,18 @@ impl SubAgentManager {
                 .as_ref()
                 .map(|(claim, isolated, _)| (claim.clone(), *isolated))
                 .or_else(|| {
-                    self.worker_records
-                        .get(&agent_id)
-                        .and_then(|record| worker_coordination_claim(&record.spec).ok().flatten())
+                    let mut resumed_spec = worker.spec.clone();
+                    resumed_spec.runtime_profile = original_profile.clone();
+                    worker_coordination_claim(&resumed_spec).ok().flatten()
                 });
             // The row's recorded root is the freshest serialization key;
             // the manifest's is the durable one. A swept or evicted row
             // must not re-key a cwd-narrowed worktree child on its own
             // subdirectory — the manifest root keeps the resumed claim in
             // the worktree's serialization domain.
-            let manifest_worktree_root = self
-                .worker_records
-                .get(&agent_id)
-                .and_then(|record| record.spec.launch_manifest.as_ref())
-                .and_then(|manifest| manifest.worktree_root.clone());
+            let manifest = worker.spec.launch_manifest.as_ref();
+            let manifest_worktree_root =
+                manifest.and_then(|manifest| manifest.worktree_root.clone());
             let restored_worktree_root = restored_claim
                 .and_then(|(_, _, root)| root)
                 .or(manifest_worktree_root);
@@ -6955,22 +7066,27 @@ impl SubAgentManager {
             // lifecycle. Keying isolation on the claim alone resumed a
             // released or claim-less worktree child in the caller's full
             // root set — wider than the spawn it continues.
-            let recorded_worktree_isolation = self
-                .worker_records
-                .get(&agent_id)
-                .and_then(|record| record.spec.launch_manifest.as_ref())
-                .map(|manifest| manifest.worktree);
+            let recorded_worktree_isolation = manifest.map(|manifest| manifest.worktree);
             // Preserve the interrupted child's runtime posture (read_only /
             // denied tools / shell) instead of rebuilding from the caller's
             // role, which could widen the resumed child's authority.
-            let preserved_profile = self
-                .worker_records
-                .get(&agent_id)
-                .map(|record| record.spec.runtime_profile.clone());
-            let child_route = self
-                .worker_records
-                .get(&agent_id)
-                .and_then(|record| record.spec.child_route.clone());
+            let mut preserved_profile = original_profile.clone();
+            if matches!(runtime.parent_mode, AppMode::Plan)
+                && (claim.is_some() || preserved_profile.permissions.write)
+            {
+                anyhow::bail!(
+                    "Switch to an execution mode before resuming this write-capable agent."
+                );
+            }
+            preserved_profile.treat_ambiguous_denies_as_explicit();
+            for rule in &runtime.worker_profile.explicit_denied_tools {
+                crate::worker_profile::push_if_absent(&mut preserved_profile.denied_tools, rule);
+                crate::worker_profile::push_if_absent(
+                    &mut preserved_profile.explicit_denied_tools,
+                    rule,
+                );
+            }
+            let child_route = worker.spec.child_route.clone();
             (
                 agent.agent_type.clone(),
                 build_resume_prompt(
@@ -7043,7 +7159,7 @@ impl SubAgentManager {
             isolated_worktree,
             claim_pre_namespaced: claim.is_some(),
             write_claim_worktree_root: restored_worktree_root,
-            preserve_runtime_profile: preserved_profile,
+            preserve_runtime_profile: Some(preserved_profile),
             ..Default::default()
         };
         let resumed = self.spawn_background_with_assignment_options(
@@ -7456,7 +7572,10 @@ impl SubAgentManager {
             context_mode: "fresh".to_string(),
             fork_context: false,
             tool_profile: AgentWorkerToolProfile::Inherited,
-            runtime_profile: WorkerRuntimeProfile::default(),
+            runtime_profile: WorkerRuntimeProfile {
+                provider: Some("test-provider".to_owned()),
+                ..WorkerRuntimeProfile::default()
+            },
             max_steps: WorkerRuntimeProfile::default().max_steps,
             spawn_depth: 1,
             max_spawn_depth: 3,
@@ -7562,7 +7681,8 @@ impl SubAgentManager {
     fn can_still_deliver_mail(&self, agent: &SubAgent) -> bool {
         agent.status == SubAgentStatus::Running
             || matches!(&agent.status, SubAgentStatus::Interrupted(_)
-                if agent.checkpoint.as_ref().is_some_and(|cp| cp.continuable && !cp.messages.is_empty()))
+                if self.saved_resume_worker(&agent.id).is_some()
+                    && agent.checkpoint.as_ref().is_some_and(|cp| cp.continuable && !cp.messages.is_empty()))
     }
 
     /// Count running agents.
@@ -8437,18 +8557,30 @@ impl SubAgentManager {
         snap.from_prior_session = self.is_from_prior_session(agent);
         if let Some(record) = self.worker_records.get(&agent.id) {
             snap.worker_status = Some(record.status);
-            snap.runtime_permissions = Some(crate::fleet::role::fleet_effective_permissions(
-                &record.spec.agent_type,
-                &record.spec.runtime_profile,
-                None,
-                None,
-            ));
+            if let Some(profile) = record.spec.saved_resume_profile() {
+                snap.runtime_permissions = Some(crate::fleet::role::fleet_effective_permissions(
+                    &record.spec.agent_type,
+                    profile,
+                    None,
+                    None,
+                ));
+            }
             snap.parent_run_id = record
                 .parent_run_id
                 .clone()
                 .or_else(|| record.spec.parent_run_id.clone());
             snap.spawn_depth = record.spec.spawn_depth;
             snap.child_route = record.spec.child_route.clone();
+        }
+        if agent.status != SubAgentStatus::Running
+            && self.saved_resume_worker(&agent.id).is_none()
+            && let Some(checkpoint) = snap.checkpoint.as_mut()
+        {
+            checkpoint.continuable = false;
+            snap.needs_input = None;
+            if snap.worker_status == Some(AgentWorkerStatus::WaitingForUser) {
+                snap.worker_status = Some(worker_status_from_subagent_result(&snap));
+            }
         }
         snap
     }
@@ -8937,18 +9069,7 @@ pub fn read_persisted_agent_worker_records(workspace: &Path) -> Result<Vec<Agent
         }
     };
     let raw = read_subagent_state_file(workspace, &path)?;
-    let state = serde_json::from_str::<PersistedSubAgentState>(&raw)?;
-    if state.schema_version != SUBAGENT_STATE_SCHEMA_VERSION {
-        return Err(anyhow!(
-            "Unsupported sub-agent state schema {}",
-            state.schema_version
-        ));
-    }
-    Ok(state
-        .workers
-        .into_iter()
-        .map(normalize_worker_record)
-        .collect())
+    Ok(PersistedSubAgentState::decode(&raw)?.workers)
 }
 
 /// Load persisted worker records from an explicit delegated-agent state root.
@@ -9171,11 +9292,11 @@ async fn subagent_session_projection(
     // record exists its status was already derived via
     // `worker_status_from_subagent_result`; mirror that derivation when there
     // is no record so both paths agree on the "needs parent action" signal.
-    let status = worker_record
-        .as_ref()
-        .map(|record| agent_worker_status_name(record.status))
-        .unwrap_or_else(|| agent_worker_status_name(worker_status_from_subagent_result(&snapshot)))
-        .to_string();
+    let status = snapshot
+        .worker_status
+        .or_else(|| worker_record.as_ref().map(|record| record.status))
+        .unwrap_or_else(|| worker_status_from_subagent_result(&snapshot));
+    let status = agent_worker_status_name(status).to_string();
 
     SubAgentSessionProjection {
         model_history_projection_version: context
@@ -10554,7 +10675,7 @@ impl ToolSpec for AgentTool {
             .get("verbose")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let runtime = self.runtime.clone().with_call_approval_mode(context);
+        let runtime = self.runtime.clone().with_call_permission_posture(context);
         let (snapshot, _spawn_metadata) =
             spawn_subagent_from_input(input, self.manager.clone(), runtime, false).await?;
         let worker_record = {
@@ -11405,7 +11526,11 @@ async fn spawn_subagent_from_input(
                 let checkpoint_messages = source
                     .checkpoint
                     .as_ref()
-                    .filter(|cp| cp.continuable && !cp.messages.is_empty())
+                    .filter(|cp| {
+                        cp.continuable
+                            && !cp.messages.is_empty()
+                            && manager_read.saved_resume_worker(&source_id).is_some()
+                    })
                     .map(|cp| cp.messages.clone())
                     .unwrap_or_default();
                 (
@@ -16766,7 +16891,8 @@ impl SubAgentToolRegistry {
         // than it owns, and read-only roles (Scout, Reviewer, Planner,
         // Verifier) are narrowed to the hardened read-only classifier even
         // when the parent has a full shell.
-        let parent_shell = ShellPolicy::from_legacy_allow_shell(runtime.allow_shell);
+        let parent_shell = ShellPolicy::from_legacy_allow_shell(runtime.allow_shell)
+            .min_with(runtime.context.shell_policy);
         let mut child_shell = runtime.worker_profile.shell.min_with(parent_shell);
         // Capture the grant before the role narrowing below: a Full shell
         // here means the parent itself could run processes, so the role's
@@ -16780,6 +16906,11 @@ impl SubAgentToolRegistry {
             child_shell = ShellPolicy::ReadOnly;
         }
         let mut effective_profile = runtime.worker_profile.clone();
+        if matches!(runtime.parent_mode, AppMode::Plan) {
+            // Restoring a parked worker preserves its saved profile, but its
+            // live registry must still obey the current Plan write ceiling.
+            effective_profile.permissions.write = false;
+        }
         effective_profile.shell = child_shell;
         let allowed_tools =
             intersect_explicit_tool_scope(&effective_profile.tools, explicit_allowed_tools);

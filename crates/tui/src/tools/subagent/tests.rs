@@ -403,6 +403,13 @@ fn make_worker_spec(worker_id: &str, workspace: PathBuf) -> AgentWorkerSpec {
         launch_manifest: None,
     }
 }
+
+fn make_native_worker_spec(worker_id: &str, workspace: PathBuf) -> AgentWorkerSpec {
+    let mut spec = make_worker_spec(worker_id, workspace);
+    spec.runtime_profile.provider = Some("test-provider".to_owned());
+    spec
+}
+
 fn make_write_worker_spec(worker_id: &str, workspace: PathBuf, root: &str) -> AgentWorkerSpec {
     let mut spec = make_worker_spec(worker_id, workspace.clone());
     spec.agent_type = FleetRole::Builder;
@@ -9997,7 +10004,14 @@ async fn forkguard_new_child_uses_the_approval_profile_of_its_tool_call() {
 
     let mut call = initial.context.clone();
     call.auto_approve = false;
-    call.delegated_approval_mode = Some(ApprovalMode::Suggest);
+    call.set_shell_policy(ShellPolicy::ReadOnly);
+    call.elevated_sandbox_policy = Some(crate::sandbox::SandboxPolicy::ReadOnly);
+    call.capture_delegated_permission_posture(
+        crate::tui::app::AppMode::Plan,
+        ApprovalMode::Suggest,
+        true,
+        None,
+    );
     let registry = |runtime| {
         SubAgentToolRegistry::new(
             runtime,
@@ -10009,7 +10023,16 @@ async fn forkguard_new_child_uses_the_approval_profile_of_its_tool_call() {
     };
     let input = json!({"action":"read", "path":"profile-bound.txt"});
     let existing = registry(initial.clone());
-    let delegated = registry(initial.with_call_approval_mode(&call));
+    let runtime = initial.with_call_permission_posture(&call);
+    assert_eq!(runtime.parent_mode, crate::tui::app::AppMode::Plan);
+    assert!(runtime.ask_on_guardrail);
+    assert_eq!(runtime.worker_profile.shell, ShellPolicy::ReadOnly);
+    assert!(matches!(
+        runtime.context.elevated_sandbox_policy.as_ref(),
+        Some(crate::sandbox::SandboxPolicy::ReadOnly)
+    ));
+    assert!(runtime.context.delegated_permission_posture.is_none());
+    let delegated = registry(runtime);
 
     let refusal = delegated
         .execute("new", "File", input.clone())
@@ -10021,6 +10044,59 @@ async fn forkguard_new_child_uses_the_approval_profile_of_its_tool_call() {
     );
     let allowed = existing.execute("existing", "File", input).await.unwrap();
     assert!(allowed.contains("fixture"), "{allowed}");
+}
+
+#[test]
+fn engine_delegation_uses_the_live_mode_and_keeps_saved_worker_limits() {
+    use crate::tui::{app::AppMode, approval::ApprovalMode};
+
+    let mut runtime = stub_runtime();
+    runtime.allow_shell = false;
+    let operator_denies = vec!["fixture_tool".to_owned()];
+    let runtime = runtime.with_engine_parent_mode(AppMode::Plan, Some(&operator_denies));
+    assert!(!runtime.worker_profile.permissions.write);
+
+    let mut call = runtime.context.clone();
+    call.set_shell_policy(ShellPolicy::Full);
+    call.capture_delegated_permission_posture(
+        AppMode::Operate,
+        ApprovalMode::Suggest,
+        false,
+        Some(&operator_denies),
+    );
+    let operate = runtime.clone().with_call_permission_posture(&call);
+    assert!(operate.allow_shell);
+    assert!(operate.worker_profile.permissions.write);
+    assert_eq!(
+        operate.worker_profile.explicit_denied_tools,
+        operator_denies
+    );
+
+    call.set_shell_policy(ShellPolicy::ReadOnly);
+    call.capture_delegated_permission_posture(
+        AppMode::Plan,
+        ApprovalMode::Suggest,
+        true,
+        Some(&operator_denies),
+    );
+    let mut parked = stub_runtime()
+        .with_engine_parent_mode(AppMode::Operate, Some(&operator_denies))
+        .with_call_permission_posture(&call);
+    assert!(!parked.worker_profile.permissions.write);
+    assert!(parked.ask_on_guardrail);
+    // A resumed worker reinstalls its saved profile before creating the
+    // registry. The active Plan ceiling still applies to its actual tools.
+    parked.worker_profile = operate.worker_profile;
+    let registry = SubAgentToolRegistry::new(
+        parked,
+        FleetRole::Worker,
+        None,
+        crate::tools::todo::new_shared_todo_list(),
+        crate::tools::plan::new_shared_plan_state(),
+    );
+    assert!(!registry.runtime_profile.permissions.write);
+    assert_eq!(registry.runtime_profile.shell, ShellPolicy::None);
+    assert_eq!(registry.operator_denied_tools, operator_denies);
 }
 
 /// Fork-delta behavior test: a command the parent session's execpolicy
@@ -10568,7 +10644,7 @@ async fn forkguard_api_timeout_preserves_checkpoint_and_worker_error_code() {
     {
         let mut manager = manager.write().await;
         manager.agents.insert(agent_id.clone(), agent);
-        manager.register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
+        manager.register_worker(make_native_worker_spec(&agent_id, tmp.path().to_path_buf()));
     }
 
     // Every attempt outlasts the 50ms step timeout, so the timeout-retry
@@ -10981,8 +11057,10 @@ fn subagent_rate_limit_exhaustion_interrupts_with_checkpoint() {
                     {
                         let mut manager = manager.write().await;
                         manager.agents.insert(agent_id.clone(), agent);
-                        manager
-                            .register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
+                        manager.register_worker(make_native_worker_spec(
+                            &agent_id,
+                            tmp.path().to_path_buf(),
+                        ));
                     }
 
                     let (client, calls) = always_rate_limited_chat_client().await;
@@ -12270,7 +12348,7 @@ fn explicit_nonmatching_whale_word_is_persisted_and_loaded() {
     assert_eq!(snapshot.nickname.as_deref(), Some(explicit_whale));
 }
 #[test]
-fn persist_and_reload_preserves_checkpoint_for_interrupted_running_agent() {
+fn reload_keeps_checkpoint_for_inspection_without_saved_worker_permissions() {
     let tmp = tempdir().expect("tempdir");
     let workspace = tmp.path().to_path_buf();
     let state_path = default_state_path(tmp.path()).expect("default state path");
@@ -12314,11 +12392,169 @@ fn persist_and_reload_preserves_checkpoint_for_interrupted_running_agent() {
 
     assert!(matches!(snapshot.status, SubAgentStatus::Interrupted(_)));
     let checkpoint = snapshot.checkpoint.expect("checkpoint should reload");
-    assert!(checkpoint.continuable);
+    assert!(!checkpoint.continuable);
     assert_eq!(checkpoint.steps_taken, 2);
     assert_eq!(checkpoint.messages.len(), 2);
     assert_eq!(message_text(&checkpoint.messages[1]), "partial progress");
 }
+
+#[tokio::test]
+async fn legacy_worker_without_saved_profile_stays_inspectable_after_reloading() {
+    let tmp = tempdir().expect("tempdir");
+    let workspace = tmp.path().to_path_buf();
+    let path = default_state_path(&workspace).expect("state path");
+    let mut manager = SubAgentManager::new(workspace.clone(), 4).with_state_path(path.clone());
+    let (agent_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "legacy-worker",
+        &workspace,
+        vec![text_message("user", "prior work")],
+    );
+    manager.worker_records.get_mut(&agent_id).unwrap().status = AgentWorkerStatus::WaitingForUser;
+    let (manifest_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "legacy-worker-with-manifest",
+        &workspace,
+        vec![text_message("user", "work with a manifest")],
+    );
+    let manifest_record = manager.worker_records.get_mut(&manifest_id).unwrap();
+    manifest_record.spec = make_write_worker_spec(&manifest_id, workspace.clone(), "src");
+    manifest_record.status = AgentWorkerStatus::WaitingForUser;
+    let (replayed_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "legacy-worker-normalized-before-upgrade",
+        &workspace,
+        vec![text_message("user", "saved by the previous version")],
+    );
+    let replayed = manager.worker_records.get_mut(&replayed_id).unwrap();
+    // Match the profile older versions wrote after loading an absent field.
+    replayed.spec.max_steps = u32::MAX;
+    replayed.spec.runtime_profile = worker_profile_from_spec(&replayed.spec);
+    replayed.spec.runtime_profile.max_steps = 0;
+    replayed.spec.migrate_ambiguous_deny_ledgers();
+    replayed.status = AgentWorkerStatus::WaitingForUser;
+    let (saved_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "legacy-worker-with-saved-profile",
+        &workspace,
+        vec![text_message("user", "work with saved permissions")],
+    );
+    let saved = manager.worker_records.get_mut(&saved_id).unwrap();
+    saved
+        .spec
+        .runtime_profile
+        .seed_operator_denies(Some(&["old_rule".into()]));
+    saved.status = AgentWorkerStatus::WaitingForUser;
+    let (replayed_manifest_id, _) = manager.insert_test_interrupted_continuable_agent(
+        "legacy-worker-with-replayed-profile-and-manifest",
+        &workspace,
+        vec![text_message("user", "work with a saved launch manifest")],
+    );
+    let replayed_manifest = manager
+        .worker_records
+        .get_mut(&replayed_manifest_id)
+        .unwrap();
+    replayed_manifest.spec =
+        make_write_worker_spec(&replayed_manifest_id, workspace.clone(), "src");
+    replayed_manifest
+        .spec
+        .launch_manifest
+        .as_mut()
+        .unwrap()
+        .profile
+        .seed_operator_denies(Some(&["manifest_rule".into()]));
+    replayed_manifest.spec.runtime_profile = worker_profile_from_spec(&replayed_manifest.spec);
+    replayed_manifest.status = AgentWorkerStatus::WaitingForUser;
+    manager
+        .persist_state_synchronously()
+        .expect("persist state");
+    let mut state: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("state")).expect("state JSON");
+    for worker in state["workers"].as_array_mut().expect("workers") {
+        let spec = worker["spec"].as_object_mut().expect("saved spec");
+        if matches!(spec["worker_id"].as_str(), Some(id) if id == agent_id || id == manifest_id) {
+            spec.remove("runtime_profile").expect("original profile");
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&state).expect("serialize state"))
+        .expect("legacy state");
+
+    for _ in 0..2 {
+        manager.load_state().expect("load saved state");
+        let snapshot = manager.get_result(&agent_id).expect("inspect");
+        let checkpoint = snapshot.checkpoint.expect("retained checkpoint");
+        assert!(!checkpoint.continuable);
+        assert!(snapshot.runtime_permissions.is_none());
+        assert_eq!(snapshot.worker_status, Some(AgentWorkerStatus::Interrupted));
+        assert_eq!(
+            manager.worker_records[&agent_id].status,
+            AgentWorkerStatus::Interrupted
+        );
+        assert_eq!(
+            manager.worker_records[&saved_id].status,
+            AgentWorkerStatus::WaitingForUser
+        );
+        assert_eq!(message_text(&checkpoint.messages[0]), "prior work");
+        let cancelled = manager
+            .cancel_agent(&agent_id)
+            .expect("already interrupted");
+        assert!(
+            !cancelled
+                .checkpoint
+                .expect("retained checkpoint")
+                .continuable
+        );
+        let error = manager
+            .followup_child(&agent_id, "continue".into())
+            .expect_err("inspection-only checkpoints cannot accept mail");
+        assert_eq!(error.to_string(), MISSING_CHECKPOINT_PERMISSIONS);
+        assert!(!manager.queued_mail.contains_key(&agent_id));
+        assert!(manager.saved_resume_worker(&replayed_id).is_none());
+        let replayed = manager
+            .get_result(&replayed_id)
+            .expect("inspect replayed worker");
+        assert!(
+            !replayed
+                .checkpoint
+                .expect("retained checkpoint")
+                .continuable
+        );
+        assert!(
+            manager
+                .saved_resume_worker(&saved_id)
+                .expect("the stored profile remains valid without a manifest")
+                .1
+                .denied_tools
+                .iter()
+                .any(|rule| rule == "old_rule")
+        );
+        assert!(
+            manager
+                .saved_resume_worker(&replayed_manifest_id)
+                .expect("the launch manifest takes precedence over the legacy fallback")
+                .1
+                .explicit_denied_tools
+                .iter()
+                .any(|rule| rule == "manifest_rule")
+        );
+        assert!(
+            manager
+                .saved_resume_worker(&manifest_id)
+                .expect("the manifest records the original profile")
+                .1
+                .permissions
+                .write
+        );
+        assert!(
+            manager
+                .get_result(&manifest_id)
+                .unwrap()
+                .checkpoint
+                .unwrap()
+                .continuable
+        );
+        manager
+            .persist_state_synchronously()
+            .expect("persist state");
+    }
+}
+
 #[test]
 fn restart_reconciles_every_orphan_execution_status_once_and_preserves_receipts() {
     let tmp = tempdir().expect("tempdir");
@@ -15704,6 +15940,9 @@ async fn resumed_child_restores_claim_scope_from_its_manifest_when_the_row_is_go
     let mut runtime = stub_runtime();
     runtime.manager = Arc::clone(&manager);
     runtime.context = ToolContext::new(tmp.path());
+    runtime
+        .worker_profile
+        .seed_operator_denies(Some(&["prior_tool".to_owned()]));
 
     let mut guard = manager.write().await;
     let first = guard
@@ -15775,9 +16014,66 @@ async fn resumed_child_restores_claim_scope_from_its_manifest_when_the_row_is_go
         "the row is gone from the ledger"
     );
 
+    let parked_count = guard.agents.len();
+    let claim_count = guard.coordination_snapshot().write_claims.len();
+    let error = guard
+        .resume_from_checkpoint(
+            Arc::clone(&manager),
+            runtime
+                .clone()
+                .with_parent_mode(crate::tui::app::AppMode::Plan),
+            &first.agent_id,
+            "continue from Plan",
+        )
+        .expect_err("a parked writer requires an execution mode");
+    assert!(error.to_string().contains("Switch to an execution mode"));
+    assert_eq!(guard.agents.len(), parked_count);
+    assert_eq!(
+        guard.coordination_snapshot().write_claims.len(),
+        claim_count
+    );
+
+    let saved = guard
+        .worker_records
+        .remove(&first.agent_id)
+        .expect("saved profile");
+    for mode in [
+        crate::tui::app::AppMode::Plan,
+        crate::tui::app::AppMode::Operate,
+    ] {
+        let error = guard
+            .resume_from_checkpoint(
+                Arc::clone(&manager),
+                runtime.clone().with_parent_mode(mode),
+                &first.agent_id,
+                "continue after the saved profile was pruned",
+            )
+            .expect_err("without saved permissions, the worker must stay parked");
+        assert!(error.to_string().contains("saved worker permissions"));
+        assert_eq!(guard.agents.len(), parked_count);
+        assert_eq!(
+            guard.coordination_snapshot().write_claims.len(),
+            claim_count
+        );
+    }
+    guard.worker_records.insert(first.agent_id.clone(), saved);
+
+    runtime
+        .worker_profile
+        .seed_operator_denies(Some(&["current_tool".to_owned()]));
     let resumed = guard
         .resume_from_checkpoint(Arc::clone(&manager), runtime, &first.agent_id, "continue")
         .expect("resume rebuilds the scope from the manifest");
+    let profile = &guard.worker_records[&resumed.agent_id].spec.runtime_profile;
+    for rule in ["prior_tool", "current_tool"] {
+        assert!(profile.denied_tools.iter().any(|entry| entry == rule));
+        assert!(
+            profile
+                .explicit_denied_tools
+                .iter()
+                .any(|entry| entry == rule)
+        );
+    }
     let resumed_claim = guard
         .coordination_snapshot()
         .write_claims
@@ -15791,6 +16087,113 @@ async fn resumed_child_restores_claim_scope_from_its_manifest_when_the_row_is_go
     );
     assert!(!resumed_claim.isolated_worktree);
     assert!(guard.is_live_coordination_owner(&resumed.agent_id));
+
+    let original = guard
+        .worker_records
+        .get_mut(&first.agent_id)
+        .expect("original worker record");
+    original.status = AgentWorkerStatus::Interrupted;
+    original.updated_at_ms = 0;
+    let history = original.clone();
+    let extra = MAX_AGENT_WORKER_RECORDS + 1 - guard.worker_records.len();
+    for index in 0..extra {
+        let id = format!("retained-worker-{index}");
+        let mut record = history.clone();
+        record.spec.worker_id = id.clone();
+        record.updated_at_ms = 1;
+        guard.worker_records.insert(id, record);
+    }
+    guard.prune_worker_records();
+    assert!(!guard.worker_records.contains_key(&first.agent_id));
+    let retained = guard
+        .get_result(&first.agent_id)
+        .expect("inspect original")
+        .checkpoint
+        .expect("checkpoint remains available for inspection");
+    assert!(!retained.continuable);
+}
+
+#[tokio::test]
+async fn age_eviction_keeps_checkpoint_contents_without_resume_authority() {
+    let tmp = tempdir().expect("tempdir");
+    let manager = new_shared_subagent_manager(tmp.path().to_path_buf(), 4);
+    let mut guard = manager.write().await;
+    let (agent_id, _) = guard.insert_test_interrupted_continuable_agent(
+        "parked-worker",
+        tmp.path(),
+        vec![text_message("user", "prior work")],
+    );
+    let record = guard
+        .worker_records
+        .get_mut(&agent_id)
+        .expect("worker record");
+    record.status = AgentWorkerStatus::Interrupted;
+    record.completed_at_ms = Some(1);
+    let receipt = guard
+        .followup_child(&agent_id, "queued before the permissions expired".into())
+        .expect("the original worker can still consume mail");
+    assert_eq!(receipt.queue_depth, 1);
+    assert!(guard.has_live_work_for_session("workspace"));
+    guard.cleanup_inner(None, Duration::from_secs(300));
+
+    assert!(!guard.worker_records.contains_key(&agent_id));
+    let checkpoint = guard
+        .get_result(&agent_id)
+        .expect("inspect retained agent")
+        .checkpoint
+        .expect("checkpoint");
+    assert!(!checkpoint.continuable);
+    assert_eq!(message_text(&checkpoint.messages[0]), "prior work");
+    assert!(!guard.has_live_work_for_session("workspace"));
+}
+
+#[tokio::test]
+async fn failed_worker_persistence_does_not_revoke_a_retained_checkpoint() {
+    let tmp = tempdir().expect("tempdir");
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let mut manager = SubAgentManager::new(workspace.clone(), 4);
+    let (id, _) = manager.insert_test_interrupted_continuable_agent(
+        "parked-worker",
+        &workspace,
+        vec![text_message("user", "prior work")],
+    );
+    let original = manager.worker_records.get_mut(&id).expect("worker");
+    original.status = AgentWorkerStatus::Interrupted;
+    original.updated_at_ms = 0;
+    let history = original.clone();
+    for index in 1..MAX_AGENT_WORKER_RECORDS {
+        let other_id = format!("history-{index}");
+        let mut record = history.clone();
+        record.spec.worker_id = other_id.clone();
+        record.updated_at_ms = 1;
+        manager.worker_records.insert(other_id, record);
+    }
+    assert!(
+        manager
+            .get_result(&id)
+            .unwrap()
+            .checkpoint
+            .unwrap()
+            .continuable
+    );
+    manager.state_path = Some(tmp.path().join("outside-workspace.json"));
+    let error = manager
+        .register_worker_with_coordination(make_worker_spec("new-worker", workspace))
+        .expect_err("persistence fails after registration");
+    assert!(
+        error.contains("failed to persist Fleet coordination launch record"),
+        "{error}"
+    );
+    assert!(!manager.worker_records.contains_key("new-worker"));
+    assert!(
+        manager
+            .get_result(&id)
+            .unwrap()
+            .checkpoint
+            .unwrap()
+            .continuable
+    );
 }
 
 /// Reproduces a live session (2026-10-24): a `general` child running in an
@@ -17548,6 +17951,7 @@ pub(crate) fn stub_runtime() -> SubAgentRuntime {
         parent_completion_tx: None,
         fork_context: None,
         parent_mode: crate::tui::app::AppMode::Agent,
+        engine_managed_parent_profile: false,
         approval_mode: crate::tui::approval::ApprovalMode::Suggest,
         auto_review_policy: std::sync::Arc::new(
             crate::tui::auto_review::AutoReviewPolicy::default(),
@@ -19019,7 +19423,7 @@ async fn fatal_provider_failure_mid_run_parks_a_continuable_checkpoint() {
     {
         let mut manager = manager.write().await;
         manager.agents.insert(agent_id.clone(), agent);
-        manager.register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
+        manager.register_worker(make_native_worker_spec(&agent_id, tmp.path().to_path_buf()));
     }
 
     let (client, calls) = tool_call_then_invalid_request_chat_client().await;
@@ -20437,7 +20841,7 @@ async fn queued_turn_owned_child_parks_without_a_false_start_transition() {
     };
     {
         let mut manager = manager.write().await;
-        manager.register_worker(make_worker_spec(&agent_id, tmp.path().to_path_buf()));
+        manager.register_worker(make_native_worker_spec(&agent_id, tmp.path().to_path_buf()));
         manager.agents.insert(agent_id.clone(), agent);
     }
 

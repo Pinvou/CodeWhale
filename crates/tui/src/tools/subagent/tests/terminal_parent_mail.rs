@@ -82,6 +82,7 @@ impl Worker {
         };
         let mut runtime = stub_runtime();
         runtime.client = DeepSeekClient::new(&config).expect("loopback client");
+        runtime.worker_profile.provider = Some(runtime.client.api_provider().as_str().to_owned());
         // Resume may rebuild the model-aware client; keep that route local too.
         runtime.api_config = Some(Arc::new(config));
         runtime.manager = Arc::clone(&manager);

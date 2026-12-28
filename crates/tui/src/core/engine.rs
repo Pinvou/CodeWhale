@@ -62,17 +62,16 @@ use crate::tools::spec::{
     RuntimeToolServices, SharedFileReadTracker, new_shared_file_read_tracker,
 };
 use crate::tools::subagent::{
-    FleetRole, ForegroundChildRegistry, Mailbox, MailboxMessage, SharedSubAgentManager,
-    SubAgentCompletion, SubAgentForkContext, SubAgentManager, SubAgentResult, SubAgentRuntime,
-    SubAgentStatus, agent_worker_owner_snapshot,
-    new_shared_subagent_manager_with_state_root_and_timeout,
+    ForegroundChildRegistry, Mailbox, MailboxMessage, SharedSubAgentManager, SubAgentCompletion,
+    SubAgentForkContext, SubAgentManager, SubAgentResult, SubAgentRuntime, SubAgentStatus,
+    agent_worker_owner_snapshot, new_shared_subagent_manager_with_state_root_and_timeout,
 };
 use crate::tools::todo::{SharedTodoList, new_shared_todo_list};
 use crate::tools::user_input::{UserInputRequest, UserInputResponse};
 use crate::tools::{ToolContext, ToolRegistryBuilder};
 use crate::tui::app::AppMode;
 use crate::utils::spawn_supervised;
-use crate::worker_profile::{ShellPolicy, WorkerRuntimeProfile};
+use crate::worker_profile::ShellPolicy;
 use crate::working_set::WorkingSet;
 
 #[cfg(test)]
@@ -91,6 +90,8 @@ use super::session::Session;
 use super::tool_parser;
 use super::turn::{TurnContext, post_turn_snapshot, pre_turn_snapshot};
 use crate::models::Role;
+#[cfg(test)]
+use crate::{tools::subagent::FleetRole, worker_profile::WorkerRuntimeProfile};
 
 const ENGINE_OP_CHANNEL_CAPACITY: usize = 32;
 const GOAL_CONTINUATION_FAILURE_DETAIL_MAX_BYTES: usize = 512;
@@ -6018,7 +6019,7 @@ impl Engine {
                 .with_todos(self.config.todos.clone())
                 .with_parent_completion_tx(self.tx_subagent_completion.clone())
                 .with_runtime_cost_owner(self.config.compaction.runtime_cost_owner.as_deref())
-                .with_parent_mode(input_policy.mode)
+                .with_engine_parent_mode(input_policy.mode, self.config.disallowed_tools.as_deref())
                 .with_approval_receipt_store(self.approval_receipt_store.clone())
                 .with_permission_posture(
                     self.session.approval_mode,
@@ -6030,14 +6031,6 @@ impl Engine {
                 // bind the parent's own; the handle shares the live rulesets,
                 // so mid-session updates stay effective.
                 .with_exec_policy_engine(self.config.exec_policy_engine.clone());
-                if matches!(input_policy.mode, AppMode::Plan) {
-                    rt.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
-                }
-                // #4042: stamp the session's --disallowed-tools onto the parent
-                // runtime so every model-spawned sub-agent inherits the deny-list
-                // (plan-mode role override above is intentionally before this).
-                rt.worker_profile
-                    .seed_operator_denies(self.config.disallowed_tools.as_deref());
                 if let Some(context) = fork_context_for_runtime.clone() {
                     rt = rt.with_fork_context(context);
                 }
@@ -7732,7 +7725,7 @@ impl Engine {
         let allow_shell = self.session.allow_shell && !matches!(mode, AppMode::Plan);
         let shell_policy = shell_policy_for_mode(mode, allow_shell);
         let tool_context = self.build_tool_context(mode, self.session.auto_approve);
-        let mut rt = SubAgentRuntime::new(
+        let rt = SubAgentRuntime::new(
             client,
             self.session.model.clone(),
             tool_context,
@@ -7758,7 +7751,7 @@ impl Engine {
         .with_todos(self.config.todos.clone())
         .with_parent_completion_tx(self.tx_subagent_completion.clone())
         .with_runtime_cost_owner(self.config.compaction.runtime_cost_owner.as_deref())
-        .with_parent_mode(mode)
+        .with_engine_parent_mode(mode, self.config.disallowed_tools.as_deref())
         .with_approval_receipt_store(self.approval_receipt_store.clone())
         .with_permission_posture(
             self.session.approval_mode,
@@ -7770,11 +7763,6 @@ impl Engine {
         // parent's own; the handle shares the live rulesets, so mid-session
         // updates stay effective.
         .with_exec_policy_engine(self.config.exec_policy_engine.clone());
-        if matches!(mode, AppMode::Plan) {
-            rt.worker_profile = WorkerRuntimeProfile::for_role(FleetRole::Planner);
-        }
-        rt.worker_profile
-            .seed_operator_denies(self.config.disallowed_tools.as_deref());
         Some(rt)
     }
 
@@ -7804,7 +7792,6 @@ impl Engine {
         );
         context.trust_mode = authority.trust_mode;
         context.auto_approve = authority.auto_approve;
-        context.delegated_approval_mode = Some(authority.approval_mode_for_session());
         context.set_shell_policy(self.effective_turn_shell_policy(authority.shell_policy()));
         context.elevated_sandbox_policy = Some(authority.sandbox_policy(
             &self.session.workspace,
@@ -7816,6 +7803,12 @@ impl Engine {
         ));
         context.shell_network_denied_hint = matches!(authority.mode, AppMode::Plan)
             .then(|| PLAN_SHELL_NETWORK_DENIED_HINT.to_string());
+        context.capture_delegated_permission_posture(
+            authority.mode,
+            authority.approval_mode_for_session(),
+            self.session.ask_on_guardrail,
+            self.config.disallowed_tools.as_deref(),
+        );
         Some(context)
     }
 
@@ -7955,10 +7948,15 @@ impl Engine {
             ),
         );
         let mut ctx = ctx.with_elevated_sandbox_policy(policy);
-        ctx.delegated_approval_mode = Some(authority.approval_mode_for_session());
         if matches!(authority.mode, AppMode::Plan) {
             ctx = ctx.with_shell_network_denied_hint(PLAN_SHELL_NETWORK_DENIED_HINT);
         }
+        ctx.capture_delegated_permission_posture(
+            authority.mode,
+            authority.approval_mode_for_session(),
+            self.session.ask_on_guardrail,
+            self.config.disallowed_tools.as_deref(),
+        );
         ctx
     }
 
