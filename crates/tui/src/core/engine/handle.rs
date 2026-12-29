@@ -216,9 +216,8 @@ impl EngineHandle {
     /// Send an operation to the engine.
     ///
     /// Sending `Op::ChangeMode` publishes an explicit mode selection even when
-    /// the mode matches the caller's last observation. Permission-only
-    /// publications are internal to the runtime. Hosts that only need to
-    /// change guardrail arming can call [`Self::try_set_runtime_guardrail_arming`].
+    /// the mode matches the caller's last observation. Hosts can publish
+    /// permissions independently with [`Self::try_update_runtime_permissions`].
     pub async fn send(&self, op: Op) -> Result<()> {
         self.send_with_mode_intent(op, true).await
     }
@@ -277,6 +276,26 @@ impl EngineHandle {
     /// the selection may already have been published.
     pub fn try_send(&self, op: Op) -> Result<()> {
         self.try_send_with_mode_intent(op, true)
+    }
+
+    /// Publish the permission fields of a [`Op::ChangeMode`] operation.
+    ///
+    /// The operation's mode is ignored. This preserves both the current
+    /// admitted turn's mode and any standing mode chosen for subsequent turns.
+    /// Serialize the entire read-modify-publish operation with other edits.
+    /// The remaining permission fields are a full snapshot. Publishing an
+    /// old one can restore permissions revoked by a newer edit.
+    /// For a standalone guardrail arming change, use
+    /// [`Self::try_set_runtime_guardrail_arming`].
+    ///
+    /// As with [`Self::try_send`], a full mailbox may still accept the live
+    /// publication even when an extra wake cannot be queued.
+    pub fn try_update_runtime_permissions(&self, op: Op) -> Result<()> {
+        anyhow::ensure!(
+            matches!(op, Op::ChangeMode { .. }),
+            "runtime permission update requires ChangeMode"
+        );
+        self.try_send_with_mode_intent(op, false)
     }
 
     pub(crate) fn try_send_with_mode_intent(&self, op: Op, changes_mode: bool) -> Result<()> {

@@ -4921,6 +4921,84 @@ impl Engine {
         }
     }
 
+    // Pure guardrail arming does not change the shell, mode or sandbox.
+    // Recheck only an outstanding forced prompt or a newly answerable
+    // typed ask. Existing hard blocks are never removed here.
+    fn arming_invalidates_plan(&self, plan: &ToolExecutionPlan, planned_arming: bool) -> bool {
+        if planned_arming == self.session.ask_on_guardrail
+            || plan.blocked_error.is_some()
+            || plan.guard_result.is_some()
+        {
+            return false;
+        }
+        let armed = self.session.ask_on_guardrail;
+        if !armed {
+            if !plan.approval_required || !plan.approval_force_prompt {
+                return false;
+            }
+            // In Ask an ordinary typed ask, repo hold or sandbox escalation
+            // still needs its exact prompt. An armed denial, however, must
+            // revert to a block rather than being approved as an ordinary ask.
+            if self.session.approval_mode != crate::tui::approval::ApprovalMode::Suggest
+                || self.session.auto_approve
+            {
+                return true;
+            }
+        } else if plan.approval_required || !self.session.auto_approve {
+            return false;
+        }
+        let decision = exec_shell_ask_rule_decision(
+            &self.config,
+            &plan.name,
+            &plan.input,
+            &self.session.workspace,
+            &self.session.workspace_roots,
+            self.session.approval_mode,
+            armed,
+        )
+        .or_else(|| {
+            file_tool_ask_rule_decision(
+                &self.config,
+                &plan.name,
+                &plan.input,
+                &self.session.workspace,
+                &self.session.workspace_roots,
+                self.session.approval_mode,
+                armed,
+            )
+        });
+        match decision {
+            Some(ToolAskRuleDecision::Block(_)) => true,
+            Some(ToolAskRuleDecision::Prompt(_)) => armed,
+            _ => false,
+        }
+    }
+
+    async fn refresh_plan_authority(
+        &mut self,
+        mode: &mut AppMode,
+        questions_allowed: &mut bool,
+        remaining_invalid: &mut bool,
+        explicitly_approved: bool,
+    ) -> bool {
+        // Emitting the policy change can yield on a full event channel.
+        // Drain any newer publication before dispatch; a later no-op cannot
+        // undo an invalidation observed while waiting.
+        let mut invalidate_call = false;
+        while let Some(change) = self.drain_runtime_authority().await {
+            if change.invalidates_remaining() {
+                *remaining_invalid = true;
+                *mode = self.current_mode;
+                *questions_allowed = crate::core::authority::permission_posture_allows_questions(
+                    self.session.approval_mode,
+                );
+                invalidate_call |=
+                    !(explicitly_approved && change == RuntimeAuthorityChange::ApprovalGrant);
+            }
+        }
+        invalidate_call
+    }
+
     /// Approve and execute a planned tool batch, preserving plan-index order.
     ///
     /// Approval prompts, sandbox escalation, cancellation, parallel scheduling,
@@ -5021,44 +5099,79 @@ impl Engine {
         let mut outcomes: Vec<Option<ToolExecOutcome>> = Vec::with_capacity(plan_count);
         outcomes.resize_with(plan_count, || None);
 
+        let planned_arming = self.session.ask_on_guardrail;
+        let planned_mode = self.current_mode;
+        let planned_approval = self.session.approval_mode;
+        let mut remaining_invalid = false;
         for batch in batches {
             let (parallel_allowed, plans) = match batch {
                 ToolExecutionBatch::Parallel(plans) => (true, plans),
                 ToolExecutionBatch::Serial(plan) => (false, vec![*plan]),
             };
 
-            // Planning can run hooks and other async gates. If policy
-            // changed after this batch was planned, never execute it with
-            // stale approval or sandbox facts. Return one typed retry to
-            // the model; the next call is planned under the new posture.
-            if self.apply_pending_runtime_authority().await {
-                *mode = self.current_mode;
-                *questions_allowed = crate::core::authority::permission_posture_allows_questions(
-                    self.session.approval_mode,
-                );
-                for plan in plans {
-                    let result = Err(ToolError::permission_denied(
+            // All batches came from one planning pass. Consuming a revision
+            // in an earlier batch cannot validate any subsequent stale plan.
+            let mut pending = plans;
+            let plans = loop {
+                let before = pending.len();
+                self.refresh_plan_authority(mode, questions_allowed, &mut remaining_invalid, false)
+                    .await;
+                let mut ready = Vec::with_capacity(before);
+                for plan in pending {
+                    if remaining_invalid || self.arming_invalidates_plan(&plan, planned_arming) {
+                        let result = Err(ToolError::permission_denied(
                         "Runtime permission posture changed while this tool call was being planned; retry it under the current posture."
                             .to_string(),
                     ));
-                    let _ = self
-                        .tx_event
-                        .send(Event::ToolCallComplete {
-                            id: plan.id.clone(),
-                            name: plan.name.clone(),
-                            result: result.clone(),
-                        })
-                        .await;
-                    outcomes[plan.index] = Some(ToolExecOutcome {
-                        index: plan.index,
-                        id: plan.id,
-                        name: plan.name,
-                        input: plan.input,
-                        started_at: Instant::now(),
-                        terminal: ToolExecutionOutcome::from_legacy(result),
-                        content_blocks: Vec::new(),
-                    });
+                        let _ = self
+                            .tx_event
+                            .send(Event::ToolCallComplete {
+                                id: plan.id.clone(),
+                                name: plan.name.clone(),
+                                result: result.clone(),
+                            })
+                            .await;
+                        outcomes[plan.index] = Some(ToolExecOutcome {
+                            index: plan.index,
+                            id: plan.id,
+                            name: plan.name,
+                            input: plan.input,
+                            started_at: Instant::now(),
+                            terminal: ToolExecutionOutcome::from_legacy(result),
+                            content_blocks: Vec::new(),
+                        });
+                    } else if parallel_allowed && let Some(result) = plan.guard_result.clone() {
+                        let result = Ok(result);
+                        let _ = self
+                            .tx_event
+                            .send(Event::ToolCallComplete {
+                                id: plan.id.clone(),
+                                name: plan.name.clone(),
+                                result: result.clone(),
+                            })
+                            .await;
+                        outcomes[plan.index] = Some(ToolExecOutcome {
+                            index: plan.index,
+                            id: plan.id,
+                            name: plan.name,
+                            input: plan.input,
+                            started_at: Instant::now(),
+                            terminal: ToolExecutionOutcome::from_legacy(result),
+                            content_blocks: Vec::new(),
+                        });
+                        continue;
+                    } else {
+                        ready.push(plan);
+                    }
                 }
+                if ready.len() == before || ready.is_empty() {
+                    break ready;
+                }
+                // Sending a rejection or a guard result can also yield. Only
+                // repeat when at least one plan has been removed.
+                pending = ready;
+            };
+            if plans.is_empty() {
                 continue;
             }
 
@@ -5119,27 +5232,6 @@ impl Engine {
                 let mut tool_tasks = FuturesUnordered::new();
                 let shell_permits = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_SHELL_EXEC));
                 for plan in plans {
-                    if let Some(result) = plan.guard_result.clone() {
-                        let result = Ok(result);
-                        let _ = self
-                            .tx_event
-                            .send(Event::ToolCallComplete {
-                                id: plan.id.clone(),
-                                name: plan.name.clone(),
-                                result: result.clone(),
-                            })
-                            .await;
-                        outcomes[plan.index] = Some(ToolExecOutcome {
-                            index: plan.index,
-                            id: plan.id,
-                            name: plan.name,
-                            input: plan.input,
-                            started_at: Instant::now(),
-                            terminal: ToolExecutionOutcome::from_legacy(result),
-                            content_blocks: Vec::new(),
-                        });
-                        continue;
-                    }
                     if let Some(err) = plan.blocked_error.clone() {
                         outcomes[plan.index] = Some(ToolExecOutcome {
                             index: plan.index,
@@ -5680,12 +5772,23 @@ impl Engine {
                     // not start a tool from the stale plan; the
                     // model can retry immediately under the newly applied
                     // authority.
-                    let mut result_override = if self.apply_pending_runtime_authority().await {
-                        *mode = self.current_mode;
-                        *questions_allowed =
-                            crate::core::authority::permission_posture_allows_questions(
-                                self.session.approval_mode,
-                            );
+                    let explicitly_approved = matches!(
+                        approval_stamp,
+                        Some(
+                            ToolApprovalStamp::ApprovedByUser
+                                | ToolApprovalStamp::ApprovedWithPolicy
+                        )
+                    );
+                    let mut result_override = if self
+                        .refresh_plan_authority(
+                            mode,
+                            questions_allowed,
+                            &mut remaining_invalid,
+                            explicitly_approved,
+                        )
+                        .await
+                        || self.arming_invalidates_plan(&plan, planned_arming)
+                    {
                         result_override.or_else(|| {
                             Some(Err(ToolError::permission_denied(
                                 "Runtime permission posture changed before this tool call executed; retry it under the current posture."
@@ -5716,12 +5819,16 @@ impl Engine {
                         .await;
                     }
 
-                    if self.apply_pending_runtime_authority().await {
-                        *mode = self.current_mode;
-                        *questions_allowed =
-                            crate::core::authority::permission_posture_allows_questions(
-                                self.session.approval_mode,
-                            );
+                    if self
+                        .refresh_plan_authority(
+                            mode,
+                            questions_allowed,
+                            &mut remaining_invalid,
+                            explicitly_approved,
+                        )
+                        .await
+                        || self.arming_invalidates_plan(&plan, planned_arming)
+                    {
                         result_override.get_or_insert_with(|| {
                             Err(ToolError::permission_denied(
                                 "Runtime permission posture changed before this tool call executed; retry it under the current posture."
@@ -5731,34 +5838,45 @@ impl Engine {
                     }
 
                     let started_at = Instant::now();
-                    let (mut result, cancelled_before_completion) =
-                        if let Some(result_override) = result_override {
-                            (result_override.map(RichToolResult::plain), false)
-                        } else {
-                            tokio::select! {
-                                biased;
-                                () = self.cancel_token.cancelled() => {
-                                    (Ok(RichToolResult::plain(interrupted_tool_result())), true)
-                                },
-                                result = Self::execute_tool_with_lock(
-                                    tool_exec_lock.clone(),
-                                    plan.supports_parallel,
-                                    plan.interactive,
-                                    self.tx_event.clone(),
-                                    Some(self.cancel_token.clone()),
-                                    tool_name.clone(),
-                                    tool_input.clone(),
-                                    self.session.workspace.clone(),
-                                    tool_registry,
-                                    mcp_pool.clone(),
-                                    tool_context_for_call(
-                                        context_override.or_else(|| batch_tool_context.clone()),
-                                        &tool_id,
-                                    ),
-                                    self.active_turn_tool_security.clone(),
-                                ) => (result, false),
-                            }
-                        };
+                    let (mut result, cancelled_before_completion) = if let Some(result_override) =
+                        result_override
+                    {
+                        (result_override.map(RichToolResult::plain), false)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = self.cancel_token.cancelled() => {
+                                (Ok(RichToolResult::plain(interrupted_tool_result())), true)
+                            },
+                            result = Self::execute_tool_with_lock(
+                                tool_exec_lock.clone(),
+                                plan.supports_parallel,
+                                plan.interactive,
+                                self.tx_event.clone(),
+                                Some(self.cancel_token.clone()),
+                                tool_name.clone(),
+                                tool_input.clone(),
+                                self.session.workspace.clone(),
+                                tool_registry,
+                                mcp_pool.clone(),
+                                tool_context_for_call(
+                                    context_override.or_else(|| batch_tool_context.clone()).map(|mut context| {
+                                        // Reflect an arming flip during approval in delegated
+                                        // calls without granting them a broader approval mode.
+                                        if self.session.ask_on_guardrail != planned_arming {
+                                            context.capture_delegated_permission_posture(
+                                                planned_mode, planned_approval, self.session.ask_on_guardrail,
+                                                self.config.disallowed_tools.as_deref(),
+                                            );
+                                        }
+                                        context
+                                    }),
+                                    &tool_id,
+                                ),
+                                self.active_turn_tool_security.clone(),
+                            ) => (result, false),
+                        }
+                    };
 
                     if let Some(approval_stamp) = approval_stamp
                         && let Ok(tool_result) = result.as_mut()

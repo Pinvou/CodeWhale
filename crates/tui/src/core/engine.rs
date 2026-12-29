@@ -1605,6 +1605,23 @@ enum PendingRuntimeAuthority {
     GuardrailArming(bool),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeAuthorityChange {
+    Unchanged,
+    GuardrailArming,
+    ApprovalGrant,
+    Posture,
+}
+
+impl RuntimeAuthorityChange {
+    /// A remembered permission grant may arrive before the human response.
+    /// It cannot cancel that exact approval. Other plans must still be
+    /// evaluated anew under the changed approval profile.
+    fn invalidates_remaining(self) -> bool {
+        matches!(self, Self::Posture | Self::ApprovalGrant)
+    }
+}
+
 /// Runtime-facing view of the engine's exact live permission authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimePermissionAuthority {
@@ -2987,7 +3004,7 @@ impl Engine {
         approval_mode: crate::tui::approval::ApprovalMode,
         configured_sandbox_mode: Option<String>,
         ask_on_guardrail: Option<bool>,
-    ) {
+    ) -> RuntimeAuthorityChange {
         let authority = TurnAuthority::from_effective_fields(
             mode,
             allow_shell,
@@ -2996,14 +3013,18 @@ impl Engine {
             approval_mode,
         );
         let effective_approval = authority.approval_mode_for_session();
-        let mut changed = self.current_mode != authority.mode
+        let execution_changed = self.current_mode != authority.mode
             || self.session.allow_shell != authority.allow_shell
             || self.session.trust_mode != authority.trust_mode
+            || self.api_config.sandbox_mode != configured_sandbox_mode;
+        let grant_only = !execution_changed
+            && self.session.approval_mode == crate::tui::approval::ApprovalMode::Suggest
+            && effective_approval == crate::tui::approval::ApprovalMode::Bypass;
+        let posture_changed = execution_changed
             || self.session.auto_approve
                 != (authority.auto_approve
                     || effective_approval == crate::tui::approval::ApprovalMode::Bypass)
-            || self.session.approval_mode != effective_approval
-            || self.api_config.sandbox_mode != configured_sandbox_mode;
+            || self.session.approval_mode != effective_approval;
         self.api_config.sandbox_mode = configured_sandbox_mode;
         // The suffix below must key off an actual arming flip, not the mere
         // presence of the carrier: production always delivers `Some` here
@@ -3018,11 +3039,10 @@ impl Engine {
         {
             self.session.ask_on_guardrail = armed;
             arming_change = Some(armed);
-            changed = true;
         }
         self.apply_runtime_mode_policy(&authority);
-        if !changed {
-            return;
+        if !posture_changed && arming_change.is_none() {
+            return RuntimeAuthorityChange::Unchanged;
         }
         self.emit_session_updated().await;
         let mut status = format!(
@@ -3038,6 +3058,13 @@ impl Engine {
             });
         }
         let _ = self.tx_event.send(Event::status(status)).await;
+        if grant_only {
+            RuntimeAuthorityChange::ApprovalGrant
+        } else if posture_changed {
+            RuntimeAuthorityChange::Posture
+        } else {
+            RuntimeAuthorityChange::GuardrailArming
+        }
     }
 
     fn take_pending_runtime_authority(&self) -> Option<PendingRuntimeAuthority> {
@@ -3074,7 +3101,10 @@ impl Engine {
             .clone()
     }
 
-    async fn apply_runtime_authority(&mut self, authority: LiveRuntimeAuthority) {
+    async fn apply_runtime_authority(
+        &mut self,
+        authority: LiveRuntimeAuthority,
+    ) -> RuntimeAuthorityChange {
         self.apply_change_mode(
             authority.mode,
             authority.allow_shell,
@@ -3084,10 +3114,14 @@ impl Engine {
             authority.configured_sandbox_mode,
             authority.ask_on_guardrail,
         )
-        .await;
+        .await
     }
 
     async fn apply_pending_runtime_authority(&mut self) -> bool {
+        self.drain_runtime_authority().await.is_some()
+    }
+
+    async fn drain_runtime_authority(&mut self) -> Option<RuntimeAuthorityChange> {
         if self.mode_binding_active
             && self
                 .live_runtime_authority
@@ -3099,30 +3133,30 @@ impl Engine {
             // The admitted posture has not been installed yet. Keep standing
             // changes available for restoration rather than applying them to
             // the preparing message. Changes after TurnStarted remain live.
-            return false;
+            return None;
         }
-        let Some(authority) = self.take_pending_runtime_authority() else {
-            return false;
-        };
-        match authority {
+        let authority = self.take_pending_runtime_authority()?;
+        let change = match authority {
             PendingRuntimeAuthority::Full(authority) => {
                 self.apply_runtime_authority(authority).await
             }
             PendingRuntimeAuthority::GuardrailArming(armed) => {
-                if self.session.ask_on_guardrail != armed {
-                    self.session.ask_on_guardrail = armed;
-                    self.emit_session_updated().await;
-                    let state = if armed { "armed" } else { "disarmed" };
-                    let status = format!(
-                        "Runtime policy changed to: {} / {} (guardrail prompts {state})",
-                        self.current_mode.description(),
-                        self.session.approval_mode.permission_chip_label()
-                    );
-                    let _ = self.tx_event.send(Event::status(status)).await;
+                if self.session.ask_on_guardrail == armed {
+                    return Some(RuntimeAuthorityChange::Unchanged);
                 }
+                self.session.ask_on_guardrail = armed;
+                self.emit_session_updated().await;
+                let state = if armed { "armed" } else { "disarmed" };
+                let status = format!(
+                    "Runtime policy changed to: {} / {} (guardrail prompts {state})",
+                    self.current_mode.description(),
+                    self.session.approval_mode.permission_chip_label()
+                );
+                let _ = self.tx_event.send(Event::status(status)).await;
+                RuntimeAuthorityChange::GuardrailArming
             }
-        }
-        true
+        };
+        Some(change)
     }
 
     fn record_applied_runtime_authority(&self, authority: &TurnAuthority) {

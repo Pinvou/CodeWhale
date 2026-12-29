@@ -68,7 +68,8 @@ pub(super) fn prepare_tool_call(
         call.resources = registered_resource_claims(name, &call.input, registry.context())?;
         return Ok(PreparedToolPolicy {
             call,
-            auto_approve: registry.context().auto_approve,
+            // A registry can outlive a mode switch while a turn is running.
+            auto_approve: session_auto_approve,
         });
     }
 
@@ -341,7 +342,11 @@ mod tests {
                 prepared.call.starts_detached,
                 spec.starts_detached_for(&input)
             );
-            assert!(prepared.auto_approve);
+            assert!(!prepared.auto_approve, "the registry still has Full Access");
+            let granted =
+                prepare_tool_call("input_dependent", input.clone(), Some(&registry), true)
+                    .expect("prepare after a session grant");
+            assert!(granted.auto_approve);
         }
     }
 

@@ -80,9 +80,21 @@ rules. The selected profile participates in the same prefix and typed rule
 precedence as the ordinary layers. Each policy check selects the caller's
 effective posture. Delegated executors use their own posture and see shared
 rule updates. Callers without an explicit posture use the non-bypass rules.
-Keep mode-independent rules in the base layers, which apply in every profile.
-Hosts refresh the shared engine in place during permission-rule saves and
-configuration reloads.
+The base layers participate in every check. Higher-priority layers can
+override them according to the ordering below. Keep mode-independent rules
+in the base and put mode-specific rules only in the matching profiles.
+`Op::SetPermissionRuleset` changes the base without replacing the profiles.
+Retain an `ExecPolicyEngine` clone to update the pair in place. If a reload
+or session switch constructs a replacement engine, install the pair on it
+before dispatch. A clone of the old engine cannot update the replacement.
+
+Plain `check()`, including headless tool calls that use it, selects the
+non-bypass profile even when the client asks for full access. With
+`check_with_approval_mode`, the mode selects the profile and
+`ctx.ask_for_approval` controls the fallback independently. Derive both
+from the same intended posture. In particular, unattended agent turns with
+`auto_approve = true` can normalize to Bypass. Keep unattended restrictions
+effective in that profile too.
 
 Source layer is compared before typed action. Consequently, a user-layer typed
 `allow` can override an agent-layer typed `deny`; inside the same layer, `deny`
@@ -105,14 +117,59 @@ two should not be interpreted independently.
 
 - Ask and Auto-Review may surface tool safety approvals. Auto-Review does not
   pause for model-authored user questions, which are a separate channel.
-- Full Access and YOLO-compatible auto-approval paths do not let a typed `ask`
-  downgrade the session into prompting. A non-bypassable registered hold that
+- By default, Full Access and YOLO-compatible auto-approval paths do not
+  let a typed `ask` downgrade the session into prompting. A non-bypassable registered hold that
   requires a human decision is blocked in Full Access instead of executing or
   opening a contradictory modal. Typed deny, catastrophic
   background/headless safety holds, and repository law still fail closed where
   their respective layers apply.
+- An explicitly armed interactive host can present a forced guardrail
+  prompt in Ask or Full Access, including an eligible typed denial or
+  registered Full Access hold. Disarming before execution restores a hard
+  block where required, even after approval. Arming does not make denials
+  answerable under Auto-Review or Never.
 - With `approval_policy = "never"`, a matching typed `ask` is forbidden because
   the required prompt cannot be shown.
+
+A runtime guardrail arming update alone does not change the sandbox or
+select another mode. The engine checks whether it changes the decision for
+a planned call. A previously blocked call remains blocked. When the user
+approves one waiting call and remembers that choice, an approval-only change
+from Ask to Full Access can let that exact call proceed under its original
+execution constraints. It does not authorize the other calls planned in
+the same response. Changes to the mode, shell access, trust or sandbox
+invalidate pending work, including an approval that has not yet executed.
+Already dispatched tools are not rolled back by this check.
+
+Hosts should send an explicit mode choice through `ChangeMode`, a
+permission-only update through `EngineHandle::try_update_runtime_permissions`,
+and an arming-only update through `EngineHandle::try_set_runtime_guardrail_arming`.
+A permission-only update carries the full permission profile, not a partial
+patch. It preserves the standing mode for restoration after a bound turn.
+Serialize reading, editing and publishing the complete permission snapshot
+with mode changes and configuration reloads. Only the mode field is ignored
+by a permission update. A stale write can restore earlier shell, trust,
+approval and sandbox settings. Serialize turn installation with these
+updates too. Installing a turn can otherwise replace an unconsumed edit.
+
+### Integrating a mode-bound turn
+
+- Publish the actual standing mode through `ChangeMode` or `SyncSession`.
+  Both `send` and `try_send` interpret `ChangeMode` as an explicit choice,
+  even when the mode appears unchanged. Use the dedicated methods above
+  for permission and arming updates.
+- Use `send_mode_bound_message` for the mode accepted for one message.
+  This leaves the standing mode in place for later work, including shell
+  completions and background turns. Hard-coding Agent during session sync
+  will restore Agent even when the user chose another mode.
+- An ordinary queued `SendMessage` carries a snapshot that can overwrite a
+  newer restriction already drained by the engine. Do not queue it across
+  posture changes. Serialize admission with those changes, or use the bound
+  entry point. Synchronize the standing posture before `EditLastTurn`, which
+  has no bound mode.
+- `Event::TurnComplete` precedes restoration. Before reading restored state,
+  wait for a subsequent operation on the same engine mailbox to be processed
+  and acknowledged. Successfully enqueueing it alone is insufficient.
 
 Runtime adapters may transport an approval decision differently from the
 interactive modal. That transport and any continuation protocol are separate

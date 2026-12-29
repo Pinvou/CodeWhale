@@ -4697,8 +4697,9 @@ impl RuntimeThreadManager {
                 thread.permission_posture.as_deref(),
                 thread.auto_approve,
             );
-            let _ = loaded.engine.try_send_with_mode_intent(
-                Op::ChangeMode {
+            let _ = loaded
+                .engine
+                .try_update_runtime_permissions(Op::ChangeMode {
                     mode: policy.mode,
                     allow_shell: thread.allow_shell,
                     trust_mode: thread.trust_mode,
@@ -4706,9 +4707,7 @@ impl RuntimeThreadManager {
                     approval_mode: policy.permission,
                     configured_sandbox_mode,
                     ask_on_guardrail: None,
-                },
-                false,
-            );
+                });
         }
     }
 

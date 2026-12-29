@@ -9419,16 +9419,35 @@ async fn injected_model_drives_real_engine_navigation_trajectory() {
 
 #[tokio::test]
 async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approval() {
+    for publication in [
+        "no_update",
+        "disarm",
+        "disarm_deny",
+        "unchanged",
+        "arm",
+        "remember",
+        "revoke",
+    ] {
+        assert_approval_survives_publication(publication).await;
+    }
+}
+
+async fn assert_approval_survives_publication(publication: &str) {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
     const COMMAND: &str = "echo elevated > escalation.txt";
     let workspace = tempdir().expect("tempdir");
+    let mut calls = vec![(
+        "call-escalated-bash",
+        "bash",
+        r#"{"command":"echo elevated > escalation.txt","sandbox_permissions":"workspace-write","justification":"the exact command writes the requested workspace proof"}"#,
+    )];
+    if matches!(publication, "remember" | "revoke" | "disarm") {
+        calls.push(("later-write", "bash",
+            r#"{"command":"echo later > later.txt","sandbox_permissions":"workspace-write","justification":"a separate write without approval"}"#));
+    }
     let mock = std::sync::Arc::new(MockLlmClient::new(vec![
-        canned::tool_call_turn(
-            "call-escalated-bash",
-            "bash",
-            r#"{"command":"echo elevated > escalation.txt","sandbox_permissions":"workspace-write","justification":"the exact command writes the requested workspace proof"}"#,
-        ),
+        tool_batch_turn(&calls),
         canned::simple_text_turn("Escalated command complete."),
     ]));
     let client: crate::core::model_client::SharedModelClient = mock.clone();
@@ -9437,8 +9456,19 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
         ..Config::default()
     };
     let mut engine_config = deterministic_engine_config(workspace.path());
-    engine_config.exec_policy_engine = ask_rule_engine(COMMAND);
+    engine_config.exec_policy_engine = if publication == "disarm_deny" {
+        let mut rule = codewhale_execpolicy::ToolAskRule::exec_shell(COMMAND);
+        rule.action = codewhale_execpolicy::PermissionAction::Deny;
+        codewhale_execpolicy::ExecPolicyEngine::with_rulesets(vec![
+            codewhale_execpolicy::Ruleset::user(vec![], vec![]).with_ask_rules(vec![rule]),
+        ])
+    } else {
+        ask_rule_engine(COMMAND)
+    };
     let (engine, handle) = Engine::new_with_model_client(engine_config, &config, client);
+    if matches!(publication, "disarm" | "disarm_deny") {
+        handle.try_set_runtime_guardrail_arming(true).unwrap();
+    }
     let task = tokio::spawn(engine.run());
     handle
         .send(external_user_message_op(
@@ -9450,6 +9480,8 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
         .expect("send escalation journey");
 
     let mut approved_result = None;
+    let mut denied = Vec::new();
+    let mut second_prompt = false;
     let mut rx = handle.rx_event.write().await;
     loop {
         let event = tokio::time::timeout(model_turn_event_timeout(), rx.recv())
@@ -9473,20 +9505,79 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
                     "the sandbox grant must not hide the typed ask rule: {description}"
                 );
                 assert!(
-                    description.contains("Typed ask rule"),
+                    description.contains(if publication == "disarm_deny" {
+                        "Guardrail approval requested"
+                    } else {
+                        "Typed ask rule"
+                    }),
                     "the typed ask rule must not hide the sandbox grant: {description}"
                 );
                 assert!(
                     !workspace.path().join("escalation.txt").exists(),
                     "approval must happen before execution"
                 );
+                if matches!(publication, "remember" | "revoke") {
+                    handle
+                        .try_update_runtime_permissions(Op::ChangeMode {
+                            mode: AppMode::Agent,
+                            allow_shell: publication != "revoke",
+                            trust_mode: false,
+                            auto_approve: true,
+                            approval_mode: crate::tui::approval::ApprovalMode::Bypass,
+                            configured_sandbox_mode: config.sandbox_mode.clone(),
+                            ask_on_guardrail: None,
+                        })
+                        .expect("remember permission before approving the parked call");
+                } else if publication != "no_update" {
+                    handle
+                        .try_set_runtime_guardrail_arming(publication == "arm")
+                        .expect("publish arming while the exact call is awaiting approval");
+                }
                 handle
                     .approve_tool_call(&id)
                     .await
                     .expect("approve exact escalated call");
             }
             Event::ToolCallComplete { id, result, .. } if id == "call-escalated-bash" => {
-                approved_result = Some(result.expect("approved escalation result"));
+                if matches!(publication, "revoke" | "disarm_deny") {
+                    let error = result.expect_err("a restored block must invalidate approval");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Runtime permission posture changed")
+                    );
+                    denied.push(id);
+                } else {
+                    approved_result = Some(result.expect("approved escalation result"));
+                }
+            }
+            Event::ApprovalRequired { id, .. }
+                if id == "later-write" && publication == "disarm" =>
+            {
+                assert!(!second_prompt);
+                second_prompt = true;
+                handle
+                    .approve_tool_call(&id)
+                    .await
+                    .expect("approve second escalation separately");
+            }
+            Event::ToolCallComplete { id, result, .. }
+                if id == "later-write" && publication == "disarm" =>
+            {
+                assert!(second_prompt);
+                assert!(result.expect("second approval survives disarming").success);
+            }
+            Event::ToolCallComplete { id, result, .. } if id == "later-write" => {
+                let error = result.expect_err("the next batch still uses a stale execution plan");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Runtime permission posture changed")
+                );
+                denied.push(id);
+            }
+            Event::ApprovalRequired { id, .. } => {
+                panic!("unexpected approval request for {id}");
             }
             Event::TurnComplete { status, error, .. } => {
                 assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
@@ -9497,16 +9588,31 @@ async fn injected_model_sandbox_escalation_applies_only_after_exact_call_approva
     }
     drop(rx);
 
-    let result = approved_result.expect("paired escalated tool result");
-    assert!(result.success, "{result:?}");
-    assert!(
-        result
-            .content
-            .contains("approved by the user with an adjusted execution policy"),
-        "{}",
-        result.content
-    );
-    assert!(workspace.path().join("escalation.txt").exists());
+    assert_eq!(second_prompt, publication == "disarm");
+    assert_eq!(workspace.path().join("later.txt").exists(), second_prompt);
+    if publication == "disarm_deny" {
+        assert_eq!(denied, ["call-escalated-bash"]);
+        assert!(!workspace.path().join("escalation.txt").exists());
+    } else if publication == "revoke" {
+        assert_eq!(denied, ["call-escalated-bash", "later-write"]);
+        assert!(!workspace.path().join("escalation.txt").exists());
+    } else {
+        if publication == "remember" {
+            assert_eq!(denied, ["later-write"]);
+        } else {
+            assert!(denied.is_empty());
+        }
+        let result = approved_result.expect("paired escalated tool result");
+        assert!(result.success, "{result:?}");
+        assert!(
+            result
+                .content
+                .contains("approved by the user with an adjusted execution policy"),
+            "{}",
+            result.content
+        );
+        assert!(workspace.path().join("escalation.txt").exists());
+    }
     assert_eq!(mock.call_count(), 2);
     handle.send(Op::Shutdown).await.expect("shutdown engine");
     task.await.expect("engine task");
@@ -22849,6 +22955,11 @@ async fn forkguard_permission_publish_cannot_restore_an_old_mode() {
         deterministic_engine_config(workspace.path()),
         &Config::default(),
     );
+    assert!(handle.try_update_runtime_permissions(Op::Shutdown).is_err());
+    assert!(matches!(
+        engine.rx_op.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
     let old_mode = engine.current_mode;
     let selected_mode = if old_mode == AppMode::Plan {
         AppMode::Agent
@@ -22870,7 +22981,7 @@ async fn forkguard_permission_publish_cannot_restore_an_old_mode() {
         .unwrap();
     assert!(engine.apply_pending_runtime_authority().await);
     handle
-        .try_send_with_mode_intent(update(old_mode, ApprovalMode::Never), false)
+        .try_update_runtime_permissions(update(old_mode, ApprovalMode::Never))
         .unwrap();
     assert!(engine.apply_pending_runtime_authority().await);
     assert_eq!(engine.current_mode, selected_mode);
@@ -22885,7 +22996,7 @@ async fn forkguard_permission_publish_cannot_restore_an_old_mode() {
         ApprovalMode::Never,
     ));
     handle
-        .try_send_with_mode_intent(update(selected_mode, ApprovalMode::Suggest), false)
+        .try_update_runtime_permissions(update(selected_mode, ApprovalMode::Suggest))
         .unwrap();
     assert!(engine.apply_pending_runtime_authority().await);
     assert_eq!(
