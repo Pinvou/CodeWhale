@@ -21,8 +21,23 @@ impl CapturedEvent {
 }
 
 /// A capturing subscriber. Clone it to install and to read events back.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct CapturedEvents(std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>);
+
+impl Default for CapturedEvents {
+    fn default() -> Self {
+        // Register the wire-dialect warning callsite before a scoped
+        // subscriber is installed. `tracing` caches callsite interest
+        // globally on first use; if that first use runs on another thread
+        // while this test's scoped subscriber is the only live dispatch, the
+        // registration caches `Interest::never` and swallows the event.
+        let _ = crate::provider::wire_dialect_override(
+            "__capture_warmup__",
+            Some("__capture_warmup__"),
+        );
+        Self(std::sync::Arc::default())
+    }
+}
 
 impl CapturedEvents {
     pub(crate) fn events(&self) -> Vec<CapturedEvent> {
