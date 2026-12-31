@@ -118,6 +118,14 @@ impl GithubTool {
 
 #[async_trait]
 impl ToolSpec for GithubTool {
+    fn plan_mode_catalog_visible(&self) -> bool {
+        // Per-action family: issue/pr context reads are Plan-admitted
+        // read-only inspections, while comment/close stay denied at dispatch.
+        // Catalog visibility is static so a mid-turn Work→Plan switch keeps
+        // the read-only actions discoverable.
+        true
+    }
+
     // The schema uses MFJS-unsupported keywords (bounds / nested or root
     // composition), so the strict projection would drop this tool from
     // every Moonshot request. Opt into the explicit strict:false relaxed

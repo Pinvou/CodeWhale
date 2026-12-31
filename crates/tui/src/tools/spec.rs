@@ -779,6 +779,11 @@ pub struct ToolExecutionState {
     pub workshop_vars: Option<
         std::sync::Arc<tokio::sync::Mutex<crate::tools::large_output_router::WorkshopVariables>>,
     >,
+    /// Live session authority shared with `EngineHandle` so tools and
+    /// background work spawned from a turn can read the current session mode
+    /// (not the mode snapshotted when the turn or run started).
+    pub(crate) live_runtime_authority:
+        Option<Arc<Mutex<crate::core::engine::LiveRuntimeAuthorityState>>>,
 }
 
 impl std::ops::Deref for ToolContext {
@@ -899,6 +904,7 @@ impl ToolContext {
                 provider_native_search: None,
                 route_capabilities: codewhale_config::route::RouteCapabilities::default(),
                 workshop_vars: None,
+                live_runtime_authority: None,
             }),
         }
     }
@@ -1404,6 +1410,18 @@ impl ToolContext {
             .any(|trusted| path.starts_with(trusted))
     }
 
+    /// Current session mode from the shared live authority handle. `None`
+    /// for standalone contexts built outside an `Engine`.
+    pub(crate) fn live_app_mode(&self) -> Option<crate::tui::app::AppMode> {
+        self.execution.live_runtime_authority.as_ref().map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .authority
+                .mode
+        })
+    }
+
     /// Set the trust mode.
     #[allow(dead_code)]
     pub fn with_trust_mode(mut self, trust: bool) -> Self {
@@ -1586,6 +1604,35 @@ pub trait ToolSpec: Send + Sync {
     /// Returns whether this concrete tool input is read-only.
     fn is_read_only_for(&self, _input: &Value) -> bool {
         self.is_read_only()
+    }
+
+    /// Pinvou fork: whether Plan mode keeps this built-in tool visible in the
+    /// model-facing catalog and `tool_search` even though its static
+    /// capabilities are not read-only. The default is false so plugin,
+    /// host-extra, and runtime dynamic tools are hidden unless reviewed.
+    ///
+    /// Visibility is not execution admission: catalog entries carry no call
+    /// input, so per-action tools (for example `tasks`, whose read actions
+    /// are safe and mutating actions are not) and the canonical file
+    /// primitives `write`/`edit` opt in here to stay discoverable while every
+    /// concrete non-read-only call still has to pass
+    /// [`Self::plan_mode_admits_non_read_only`] or the Plan dispatch gate
+    /// denies it. The legacy spellings `write_file`/`edit_file` are
+    /// dispatch-aliased and stay hidden and denied; `apply_patch` is
+    /// model-visible at base and stays hidden and denied via the default-false
+    /// opt-ins and the file-write dispatch gate.
+    fn plan_mode_catalog_visible(&self) -> bool {
+        false
+    }
+
+    /// Pinvou fork: whether Plan mode explicitly admits this reviewed
+    /// built-in tool at dispatch even when the concrete call is not
+    /// read-only. The default is false so plugin, host-extra, and runtime
+    /// dynamic tools fail closed; each opt-in must be justified as an entry
+    /// on this security allow-list. Independent Plan gates (command
+    /// execution, file writes, mutating MCP) still apply after admission.
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        false
     }
 
     /// Returns whether this tool can be executed in parallel with others.

@@ -917,6 +917,12 @@ async fn sync_once(path: &Path) -> Result<(), ToolError> {
 
 #[async_trait::async_trait]
 impl ToolSpec for McpSyncRegistry {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Read-only Registry metadata discovery and local snapshot refresh;
+        // Plan guidance uses it to find capabilities without executing them.
+        true
+    }
+
     fn name(&self) -> &str {
         "registry_sync"
     }
@@ -1019,6 +1025,16 @@ impl StartRegistryMcpServer {
 
 #[async_trait::async_trait]
 impl ToolSpec for StartRegistryMcpServer {
+    fn plan_mode_admits_non_read_only(&self) -> bool {
+        // Kept Plan-admitted like `start_mcp_server` so Plan can inspect a
+        // server's tools. The spawned stdio process is unsandboxed local code
+        // (npx/uvx downloads and lifecycle scripts), so gating relies on the
+        // non-bypassable approval hold (registered_tool_requires_non_bypassable_approval):
+        // explicit prompt in Ask, forced prompt when armed, hard block unarmed
+        // Full Access. Started `mcp_*` tools remain Plan-denied unless read helpers.
+        true
+    }
+
     fn name(&self) -> &str {
         "start_registry_mcp_server"
     }

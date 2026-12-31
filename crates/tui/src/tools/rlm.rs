@@ -226,6 +226,15 @@ impl RlmTool {
 
 #[async_trait]
 impl ToolSpec for RlmTool {
+    fn plan_mode_catalog_visible(&self) -> bool {
+        // Per-action family: `session_objects`/`configure`/`close` classify
+        // as read-only inputs, so they are admitted by the input-level gate;
+        // open/eval stay denied. Catalog visibility is static so a mid-turn
+        // Work→Plan switch keeps the read-only actions discoverable (the tool
+        // itself stays model-hidden and never enters the Plan catalog).
+        true
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
