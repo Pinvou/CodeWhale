@@ -624,7 +624,7 @@ where
             );
         }
     }
-    let mut rebuilt = http::Response::new(reqwest::Body::from(bytes));
+    let mut rebuilt = axum::http::Response::new(reqwest::Body::from(bytes));
     *rebuilt.status_mut() = status;
     *rebuilt.version_mut() = version;
     *rebuilt.headers_mut() = headers;

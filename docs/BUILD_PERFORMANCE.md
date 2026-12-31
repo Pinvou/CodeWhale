@@ -29,7 +29,8 @@ Structural facts behind those numbers:
   path of every build and every unit-test run recompiles it with
   `cfg(test)`.
 - Dependencies are already trimmed (`reqwest` rustls-no-provider, `image`
-  png only, `syntect` default-fancy, `rmcp` no default features, `mimalloc`
+  png only, `syntect` built-in syntax/theme dumps with `regex-fancy` (no
+  yaml/plist loaders), `rmcp` no default features, `mimalloc`
   no default features). `cargo tree -d` shows only routine duplicates
   (`toml` 0.8/1.1, `thiserror` 1/2, `strum` 0.27/0.28, `syn` 2/3,
   `sha2` 0.10/0.11) that come from third-party crates, not from workspace

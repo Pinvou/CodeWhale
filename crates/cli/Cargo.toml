@@ -66,3 +66,7 @@ libc = "0.2"
 # semver has no production call sites in this crate: version comparison goes
 # through codewhale-release, and the remaining uses are #[cfg(test)]-gated.
 semver.workspace = true
+
+# build.rs calls codewhale-build-support, which cargo-machete does not scan.
+[package.metadata.cargo-machete]
+ignored = ["codewhale-build-support"]
