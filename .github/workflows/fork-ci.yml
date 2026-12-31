@@ -77,6 +77,7 @@ jobs:
           node --test npm/codewhale/test/*.test.js
           node --test scripts/release/install-safety.test.js
           node .github/scripts/release-workflows.test.js
+          bash scripts/tencent-lighthouse/install-services.test.sh
       - name: Check lockfile drift
         run: git diff --exit-code -- Cargo.lock
 

@@ -21,11 +21,21 @@ Security model:
 
 Create a bot with Telegram's `@BotFather`, then configure the bridge:
 
+Every bridge imports shared helpers from a sibling `bridge-core/` directory
+(`../../bridge-core/src/lib.mjs` from `src/`), so a manual layout under
+`/opt/codewhale` needs both directories side by side:
+
 ```bash
+# Run from a CodeWhale checkout root.
+sudo install -d -m 0755 /opt/codewhale /etc/codewhale
+sudo rsync -a --delete --exclude node_modules --exclude .env integrations/bridge-core/ /opt/codewhale/bridge-core/
+sudo rsync -a --delete --exclude node_modules --exclude .env integrations/telegram-bridge/ /opt/codewhale/telegram-bridge/
 cd /opt/codewhale/telegram-bridge
-npm install --omit=dev
-cp .env.example /etc/codewhale/telegram-bridge.env
+sudo npm install --omit=dev
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/codewhale-telegram-bridge
+sudo install -m 0640 -o root -g "$(id -gn)" .env.example /etc/codewhale/telegram-bridge.env
 sudoedit /etc/codewhale/telegram-bridge.env
+set -a; . /etc/codewhale/telegram-bridge.env; set +a
 node src/index.mjs
 ```
 
@@ -42,6 +52,16 @@ npm run validate:config -- \
 For first pairing, temporarily set `TELEGRAM_ALLOW_UNLISTED=true`, send the bot
 `/status`, copy the returned `chat_id` or `user_id` into
 `TELEGRAM_CHAT_ALLOWLIST`, then turn `TELEGRAM_ALLOW_UNLISTED=false`.
+
+For a Tencent Lighthouse deployment, run the installer from a checkout root
+instead (it stages `bridge-core/` with the bridge atomically and installs the
+systemd units):
+
+```bash
+sudo CODEWHALE_BRIDGE=telegram bash scripts/tencent-lighthouse/install-services.sh
+sudo systemctl enable --now codewhale-runtime codewhale-telegram-bridge
+sudo journalctl -u codewhale-telegram-bridge -f
+```
 
 ## Commands
 
