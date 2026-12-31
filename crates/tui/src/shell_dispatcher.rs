@@ -90,7 +90,7 @@ impl ShellKind {
     /// command string.
     pub fn command_flag(&self) -> &str {
         match self {
-            ShellKind::Pwsh | ShellKind::WindowsPowerShell => "-NoProfile",
+            ShellKind::Pwsh | ShellKind::WindowsPowerShell => "-Command",
             ShellKind::Cmd => "/C",
             ShellKind::Sh | ShellKind::Bash => "-c",
             ShellKind::Custom { flag, .. } => flag,
@@ -104,13 +104,18 @@ impl ShellKind {
             ShellKind::Custom { binary, .. } => Path::new(binary)
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    let name = name.to_ascii_lowercase();
-                    name.contains("pwsh") || name.contains("powershell")
-                }),
+                .is_some_and(is_powershell_binary_name),
             ShellKind::Cmd | ShellKind::Sh | ShellKind::Bash => false,
         }
     }
+}
+
+/// Whether an executable basename names the PowerShell family. `unix_shell_kind`
+/// also rebinds symlinks whose target is PowerShell so a link named `bash`
+/// resolves to the PowerShell-aware family instead of bypassing its walls.
+fn is_powershell_binary_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("pwsh") || name.contains("powershell")
 }
 
 /// Multiline, nested-quote, or non-ASCII PowerShell scripts are safer as a
@@ -144,6 +149,29 @@ fn powershell_base_args() -> Vec<String> {
         "-ExecutionPolicy".to_string(),
         "Bypass".to_string(),
     ]
+}
+
+/// Arguments for invoking a PowerShell family shell on `shell_command`.
+pub(crate) fn powershell_command_args(shell_command: &str) -> Vec<String> {
+    let mut args = powershell_base_args();
+    if powershell_prefers_script_file(shell_command) {
+        // Complex multiline / heavily quoted scripts: write a temp
+        // .ps1 and invoke with -File so quoting stays structured.
+        match write_temp_ps1(shell_command) {
+            Ok(path) => {
+                args.push("-File".to_string());
+                args.push(path);
+                return args;
+            }
+            Err(_) => {
+                // Fall through to -Command if the temp file cannot be
+                // created; execution still proceeds.
+            }
+        }
+    }
+    args.push("-Command".to_string());
+    args.push(powershell_exit_aware_command(shell_command));
+    args
 }
 
 /// Windows `CreateProcess` refuses a command line longer than 32,767
@@ -338,25 +366,7 @@ impl ShellDispatcher {
     pub fn build_command_parts(&self, shell_command: &str) -> (String, Vec<String>) {
         let program = self.kind.binary().to_string();
         if self.kind.is_powershell() {
-            let mut args = powershell_base_args();
-            if powershell_prefers_script_file(shell_command) {
-                // Complex multiline / heavily quoted scripts: write a temp
-                // .ps1 and invoke with -File so quoting stays structured.
-                match write_temp_ps1(shell_command) {
-                    Ok(path) => {
-                        args.push("-File".to_string());
-                        args.push(path);
-                        return (program, args);
-                    }
-                    Err(_) => {
-                        // Fall through to -Command if the temp file cannot be
-                        // created; execution still proceeds.
-                    }
-                }
-            }
-            args.push("-Command".to_string());
-            args.push(powershell_exit_aware_command(shell_command));
-            return (program, args);
+            return (program, powershell_command_args(shell_command));
         }
         let args = if matches!(self.kind, ShellKind::Cmd) {
             vec!["/C".to_string(), shell_command.to_string()]
@@ -543,6 +553,23 @@ impl ShellDispatcher {
                     |path| path.to_string_lossy().into_owned(),
                 )
         };
+        let binary = if Path::new(&binary)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_powershell_binary_name)
+        {
+            binary
+        } else {
+            std::fs::canonicalize(&binary)
+                .ok()
+                .filter(|target| {
+                    target
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(is_powershell_binary_name)
+                })
+                .map_or(binary, |target| target.to_string_lossy().into_owned())
+        };
         Some(ShellKind::Custom {
             binary,
             flag: "-c".to_string(),
@@ -651,6 +678,28 @@ mod tests {
         let output = command.output().expect("absolute shell must not need PATH");
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"path-independent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_detection_rebinds_powershell_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("pwsh");
+        std::fs::write(&target, b"#!/bin/sh\n").expect("write target");
+        let link = dir.path().join("bash");
+        symlink(&target, &link).expect("symlink");
+        let kind = ShellDispatcher::unix_shell_kind(link.to_str().expect("utf-8 path"))
+            .expect("shell kind");
+        assert!(
+            kind.is_powershell(),
+            "a basename that resolves to PowerShell must use the PowerShell family: {kind:?}"
+        );
+        assert_eq!(
+            Path::new(kind.binary()),
+            std::fs::canonicalize(&target).expect("canonical target")
+        );
     }
 
     #[test]
@@ -846,6 +895,8 @@ mod tests {
     fn is_powershell_detects_both_variants() {
         assert!(ShellKind::Pwsh.is_powershell());
         assert!(ShellKind::WindowsPowerShell.is_powershell());
+        assert_eq!(ShellKind::Pwsh.command_flag(), "-Command");
+        assert_eq!(ShellKind::WindowsPowerShell.command_flag(), "-Command");
         assert!(!ShellKind::Cmd.is_powershell());
         assert!(!ShellKind::Sh.is_powershell());
         assert!(!ShellKind::Bash.is_powershell());

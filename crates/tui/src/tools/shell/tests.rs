@@ -7463,6 +7463,43 @@ fn readonly_shell_lane_powershell_provider_paths() {
                 "{kind:?} must refuse token-divergent command {command:?}: {reason:?}"
             );
         }
+        // Pipeline output binds to PowerShell alias path parameters: a
+        // non-first `ls` receives arbitrary upstream strings as paths, and a
+        // `cat` after `ls`/`pwd` receives their path-bearing objects.
+        for command in [
+            "cat payload.txt | ls",
+            "cat payload.txt | ls | cat",
+            "ls | cat",
+            "git show HEAD:blob.txt | ls | cat",
+            "ls . | cat",
+            "pwd | cat",
+            "cat payload.txt | ls | wc -l",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("pipeline input")),
+                "{kind:?} must refuse PowerShell pipeline path binding {command:?}: {reason:?}"
+            );
+        }
+        // Two consecutive colon-ending parameter tokens make PowerShell
+        // re-parse the second token and collapse/split the native argv
+        // (`find -a: -a:-files0-from ...`, `sort -t: -t:link`), hiding
+        // unjudged operands from the gate's word stream.
+        for command in [
+            "find -L -a: -a:link ; pwd",
+            "find -a: -a:.. ; pwd",
+            "find -a: -a:-files0-from -a: -a:list0 ; pwd",
+            "find -a: -a:-files0-from -a: -a:list0 -a: -a:-delete ; pwd",
+            "sort -t: -t:link | head",
+            "sort -t: -t:* | head",
+            "cut -f1 -d: -d:link | head",
+        ] {
+            let reason = readonly_compound_refused_by_shell_kind(kind, command);
+            assert!(
+                reason.is_some_and(|reason| reason.contains("colon-ending parameter")),
+                "{kind:?} must refuse colon-parameter collapse {command:?}: {reason:?}"
+            );
+        }
         // All reported bypasses are classifier-admitted and reach the wall;
         // keep that reachability pinned alongside the refusal reasons.
         for command in [
@@ -7476,6 +7513,20 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat -E --\"\" -Path:secret | head",
             "cat -E \"x\u{201C}/etc/hostname\u{201C}\" | head",
             "cat \u{2013}Path../secret | wc -c",
+            "cat payload.txt | ls",
+            "cat payload.txt | ls | cat",
+            "ls | cat",
+            "git show HEAD:blob.txt | ls | cat",
+            "ls . | cat",
+            "pwd | cat",
+            "cat payload.txt | ls | wc -l",
+            "find -L -a: -a:link ; pwd",
+            "find -a: -a:.. ; pwd",
+            "find -a: -a:-files0-from -a: -a:list0 ; pwd",
+            "find -a: -a:-files0-from -a: -a:list0 -a: -a:-delete ; pwd",
+            "sort -t: -t:link | head",
+            "sort -t: -t:* | head",
+            "cut -f1 -d: -d:link | head",
         ] {
             assert!(
                 crate::command_safety::is_agent_readonly_shell_command(command),
@@ -7503,7 +7554,7 @@ fn readonly_shell_lane_powershell_provider_paths() {
             // still splits into unjudged tokens and must refuse.
             "pwd; cat -E \"x\u{201C}/etc/hostname\u{201C}\" | head",
             "pwd; cat -E 'x\u{2018}/etc/hostname\u{2018}' | head",
-            // Smart quotes inside a parameter token and inside comments.
+            // Smart quotes inside a quoted argument and inside comments.
             "cat -- -a\u{2018}b\u{2019} | head",
             "git log --grep \"don\u{2019}t\" | head",
             "cat README.md | head # it\u{2019}s ok",
@@ -7800,6 +7851,16 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "cat @args* | head",
             "ls \u{201F}env:PATH",
             "git log --grep \"a\u{2013}b\" | head",
+            // Pipeline shapes that cannot bind a path from upstream input:
+            // `ls` not feeding `cat`, and `cat` not preceded by `ls`/`pwd`.
+            "cat README.md | head",
+            "ls . | head",
+            "ls . | wc -l",
+            "cat README.md | cat",
+            "pwd | head",
+            // A single colon-ending parameter (`cut -d: -f1`, `sort -t: -k1`)
+            // is safe and stays admitted.
+            "sort -t: -k1 foo.txt | head",
         ] {
             assert!(
                 readonly_compound_refused_by_shell_kind(kind, command).is_none(),
@@ -7821,6 +7882,12 @@ fn readonly_shell_lane_powershell_provider_paths() {
             "git log --grep \"部署:\" | head",
             "cat café:1 | head",
             "git log --grep \"a\u{2013}b\" | head",
+            "cat README.md | head",
+            "ls . | head",
+            "ls . | wc -l",
+            "cat README.md | cat",
+            "pwd | head",
+            "sort -t: -k1 foo.txt | head",
         ] {
             assert!(
                 crate::command_safety::is_agent_readonly_shell_command(command),
@@ -7877,6 +7944,26 @@ fn readonly_shell_lane_powershell_provider_paths() {
         assert!(
             !readonly_token_is_powershell_provider_path("-a:"),
             "{kind:?} a trailing empty -parameter: suffix must stop the walk and admit"
+        );
+        assert!(
+            readonly_command_has_powershell_pipeline_binding("ls | cat"),
+            "{kind:?} pipeline helper must flag ls feeding cat"
+        );
+        assert!(
+            readonly_command_has_powershell_pipeline_binding("cat payload.txt | ls"),
+            "{kind:?} pipeline helper must flag non-first ls"
+        );
+        assert!(
+            !readonly_command_has_powershell_pipeline_binding("ls . | head"),
+            "{kind:?} pipeline helper must admit ls feeding a native filter"
+        );
+        assert!(
+            readonly_command_has_powershell_colon_parameter_collapse("sort -t: -t:link | head"),
+            "{kind:?} colon helper must flag two colon-ending parameter tokens"
+        );
+        assert!(
+            !readonly_command_has_powershell_colon_parameter_collapse("cut -d: -f1 foo.txt | head"),
+            "{kind:?} colon helper must admit a single colon-ending parameter"
         );
     }
     // Direct predicate pins for per-layer quote re-trim: both plain and nested
@@ -7954,6 +8041,10 @@ fn readonly_shell_lane_powershell_provider_paths() {
         ("cat \"a\"\"b\" | head", "different arguments"),
         ("cat \u{2013}Path../secret | wc -c", "Unicode dashes"),
         ("cd foo:; cat link", "drive-qualified"),
+        ("cat payload.txt | ls", "pipeline input"),
+        ("ls | cat", "pipeline input"),
+        ("sort -t: -t:link | head", "colon-ending parameter"),
+        ("find -a: -a:-delete ; pwd", "colon-ending parameter"),
     ] {
         assert!(
             readonly_compound_refused_by_shell_kind(&custom_pwsh, command)
@@ -8052,6 +8143,78 @@ fn readonly_shell_lane_powershell_hardened_git_comment_refused() {
             "spec refusal for {raw:?} must mention {expected:?}: {error}"
         );
     }
+    // The hardened re-wall is shared by both PowerShell kinds and Custom pwsh.
+    for kind in [
+        ShellKind::WindowsPowerShell,
+        ShellKind::Custom {
+            binary: "/usr/local/bin/pwsh".to_string(),
+            flag: "-c".to_string(),
+        },
+    ] {
+        let hardened =
+            harden_readonly_shell_git_stages("git log #; cat env:PATH").expect("hardening");
+        assert!(
+            readonly_compound_refused_by_shell_kind(&kind, &hardened)
+                .is_some_and(|reason| reason.contains("provider-qualified")),
+            "{kind:?} hardened re-wall must refuse the unmasked provider stage"
+        );
+    }
+    // Re-emission must not turn a quoted `@` argument into a bare splat.
+    let quoted_at = "git log --grep \"@foo\" | head";
+    assert!(
+        crate::command_safety::is_agent_readonly_shell_command(quoted_at),
+        "quoted @ repro must be classifier-admitted"
+    );
+    assert!(
+        readonly_compound_refused_by_shell_kind(&ShellKind::Pwsh, quoted_at).is_none(),
+        "quoted @ argument is safe before hardening"
+    );
+    let hardened = harden_readonly_shell_git_stages(quoted_at).expect("hardening");
+    assert!(
+        hardened.contains("\"@foo\""),
+        "hardening must keep the leading @ quoted: {hardened:?}"
+    );
+    assert!(
+        readonly_compound_refused_by_shell_kind(&ShellKind::Pwsh, &hardened).is_none(),
+        "hardened quoted @ argument must stay admitted: {hardened:?}"
+    );
+}
+
+/// A Custom PowerShell shell must use the PowerShell invocation flags rather
+/// than the generic `$SHELL -c` spelling, which returned before the UTF-8 and
+/// exit-code wrappers and loaded the user's profile.
+#[test]
+fn readonly_compound_custom_powershell_uses_powershell_arguments() {
+    use crate::shell_dispatcher::ShellKind;
+    let workspace = tempdir().expect("workspace");
+    let tools = tempdir().expect("tools");
+    let fake_pwsh = tools.path().join("pwsh");
+    std::fs::write(&fake_pwsh, b"#!/bin/sh\n").expect("fake pwsh");
+    let kind = ShellKind::Custom {
+        binary: fake_pwsh.display().to_string(),
+        flag: "-c".to_string(),
+    };
+    let roots = vec![workspace.path().to_path_buf()];
+    let spec = readonly_compound_command_spec(
+        &kind,
+        "cat README.md | head",
+        &roots,
+        workspace.path().to_path_buf(),
+        1_000,
+    )
+    .expect("custom PowerShell spec");
+    for flag in ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"] {
+        assert!(
+            spec.args.iter().any(|arg| arg == flag),
+            "Custom pwsh spec must carry {flag}: {:?}",
+            spec.args
+        );
+    }
+    assert!(
+        !spec.args.iter().any(|arg| arg == "-c"),
+        "Custom pwsh must not use the generic -c flag: {:?}",
+        spec.args
+    );
 }
 
 /// The compound lane executes the `$SHELL` binary itself, and the lane's

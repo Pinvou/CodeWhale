@@ -5265,7 +5265,7 @@ fn is_powershell_smart_dash(ch: char) -> bool {
 
 /// Whether the command carries a PowerShell Unicode dash (en dash, em dash, or
 /// horizontal bar) outside an ASCII-quoted string or `#` comment. PowerShell's
-/// `CharTraits.IsDash` treats all three as parameter prefixes for
+/// `CharExtensions.IsDash` treats all three as parameter prefixes for
 /// `ScanParameter()` (`–Path../secret` splits into parameter `–Path` plus
 /// operand `../secret`), while the gate's tokenizer and option allowlists only
 /// recognize ASCII `-`; the split operand is never judged. Quoted occurrences
@@ -5274,6 +5274,9 @@ fn is_powershell_smart_dash(ch: char) -> bool {
 /// PowerShell may treat them literally — a conservative fail-closed
 /// over-approximation.
 fn contains_powershell_smart_dash(command: &str) -> bool {
+    if !command.chars().any(is_powershell_smart_dash) {
+        return false;
+    }
     powershell_token_scan(command).has_unquoted_smart_dash
 }
 
@@ -5301,10 +5304,10 @@ fn is_powershell_unicode_separator(ch: char) -> bool {
 /// Fold one character to ASCII with a conservative approximation of the case
 /// folding PowerShell/.NET `OrdinalIgnoreCase` may apply to provider and drive
 /// names (`ſ`->`s`, `ı`->`i`, `K` Kelvin->`k`), returning `None` when the
-/// character has no single-character ASCII fold. PowerShell 7 (.NET 10) does
-/// not resolve these lookalikes as providers and Windows PowerShell 5.1/.NET
-/// Framework may differ; folding them is a deliberate fail-closed
-/// over-refusal, not a claim of runtime equivalence.
+/// character has no single-character ASCII fold. PowerShell 7 (pwsh 7.7.1 /
+/// .NET 11) does not resolve these lookalikes as providers and Windows
+/// PowerShell 5.1/.NET Framework may differ; folding them is a deliberate
+/// fail-closed over-refusal, not a claim of runtime equivalence.
 fn ascii_case_fold_char(ch: char) -> Option<char> {
     if ch.is_ascii() {
         return Some(ch.to_ascii_lowercase());
@@ -5332,6 +5335,9 @@ fn ascii_case_fold_char(ch: char) -> Option<char> {
 /// Windows PowerShell 5.1 hosts on .NET Framework versions where it still
 /// carries the Zs category (pwsh 7 already treats it as ordinary).
 fn contains_powershell_unicode_separator(command: &str) -> bool {
+    if !command.chars().any(is_powershell_unicode_separator) {
+        return false;
+    }
     powershell_token_scan(command).has_unquoted_unicode_separator
 }
 
@@ -5831,6 +5837,11 @@ fn readonly_command_has_powershell_splat(command: &str) -> bool {
 }
 
 fn readonly_command_has_powershell_quoted_double_dash(command: &str) -> bool {
+    // Only a quoted/escaped spelling can make a non-bare `--`; commands with
+    // no quote or backtick cannot set the flag.
+    if !command.contains('\'') && !command.contains('"') && !command.contains('`') {
+        return false;
+    }
     powershell_token_scan(command).quoted_double_dash
 }
 
@@ -5908,14 +5919,18 @@ fn readonly_command_has_powershell_stop_parsing(command: &str) -> bool {
 }
 
 /// Whether a PowerShell sequence has a `cd` stage whose operand carries a
-/// colon. PowerShell treats any `name:...` spelling as a drive/provider-qualified
-/// path (`foo:`, `FakeDrive:foo`, `http://foo`): a nonexistent drive makes
-/// `Set-Location` fail, a `;`/`&&` sequence continues in the ORIGINAL working
-/// directory, while the gate canonicalizes the literal relative directory
-/// (`workspace/foo:`) and folds every later operand under it. Refuse such `cd`
-/// operands on PowerShell kinds, fail-closed; POSIX shells read colons as
-/// ordinary filename characters and stay clean.
+/// colon. PowerShell treats a leading `name:...` spelling as a drive/provider-
+/// qualified path (`foo:`, `FakeDrive:foo`, `http://foo`): a nonexistent drive
+/// makes `Set-Location` fail, a `;`/`||` sequence continues in the ORIGINAL
+/// working directory, while the gate canonicalizes the literal relative
+/// directory (`workspace/foo:`) and folds every later operand under it. Refuse
+/// colon-bearing `cd` operands on PowerShell kinds, fail-closed (including
+/// relative spellings such as `./foo:` that pwsh would resolve literally);
+/// POSIX shells read colons as ordinary filename characters and stay clean.
 fn readonly_command_has_powershell_colon_cd(command: &str) -> bool {
+    if !command.contains(':') {
+        return false;
+    }
     let Some(segments) = crate::command_safety::readonly_sequence_segments_with_connectors(command)
     else {
         return false;
@@ -5928,6 +5943,83 @@ fn readonly_command_has_powershell_colon_cd(command: &str) -> bool {
             };
             if argv.first().is_some_and(|program| program == "cd")
                 && argv.iter().skip(1).any(|operand| operand.contains(':'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a PowerShell sequence pipes into or out of a PowerShell alias whose
+/// `-Path` parameter binds pipeline input: `ls` (`Get-ChildItem -Path` accepts
+/// pipeline input) and `cat` (`Get-Content -Path` binds the `FullName`/`Path`
+/// properties of objects such as `ls`/`pwd` output). A non-first `ls` receives
+/// arbitrary upstream strings (for example a blob printed by `git show`) as
+/// paths, and a `cat` after `ls`/`pwd` opens the object's path outside the
+/// command tokens; both reach provider and outside-workspace paths the operand
+/// gate never judged.
+fn readonly_command_has_powershell_pipeline_binding(command: &str) -> bool {
+    if !command.contains('|') {
+        return false;
+    }
+    let Some(segments) = crate::command_safety::readonly_sequence_segments_with_connectors(command)
+    else {
+        return false;
+    };
+    for (segment, _) in segments {
+        let stages = crate::command_safety::readonly_pipeline_stages(segment);
+        if stages.len() < 2 {
+            continue;
+        }
+        let mut path_producer = false;
+        for (index, stage) in stages.iter().enumerate() {
+            let Ok(argv) = readonly_segment_argv(stage) else {
+                // The operand gate refuses an unparseable stage before spawn.
+                continue;
+            };
+            let Some(program) = argv.first().map(|program| program.to_ascii_lowercase()) else {
+                continue;
+            };
+            let is_ls = matches!(program.as_str(), "ls" | "dir" | "gci" | "get-childitem");
+            let is_cat = matches!(program.as_str(), "cat" | "type" | "gc" | "get-content");
+            let is_pwd = matches!(program.as_str(), "pwd" | "gl" | "get-location");
+            if is_ls && index > 0 {
+                return true;
+            }
+            if is_cat && path_producer {
+                return true;
+            }
+            if is_ls || is_pwd {
+                path_producer = true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a PowerShell stage has two consecutive colon-ending parameter
+/// tokens (`-a: -a:link`). PowerShell parses the token after a colon-ending
+/// parameter in argument mode and its native command binder then collapses or
+/// splits the pair, whereas the gate's shlex/canonical token stream sees one
+/// combined word; `find -a: -a:-delete` can hide a blocked primary and
+/// `sort -t: -t:link` can surface an unjudged `link` operand. Refuse the
+/// shape fail-closed.
+fn readonly_command_has_powershell_colon_parameter_collapse(command: &str) -> bool {
+    if !command.contains(':') {
+        return false;
+    }
+    let Some(segments) = crate::command_safety::readonly_sequence_segments_with_connectors(command)
+    else {
+        return false;
+    };
+    for (segment, _) in segments {
+        for stage in crate::command_safety::readonly_pipeline_stages(segment) {
+            let scan = powershell_token_scan(stage);
+            if scan
+                .tokens
+                .windows(2)
+                .any(|pair| pair[0].parameter_colon && pair[1].parameter_colon)
             {
                 return true;
             }
@@ -5986,11 +6078,11 @@ fn readonly_compound_refused_by_shell_kind(
     // spell a name the gate never judged. Nothing in the admitted grammar
     // needs a literal apostrophe, so any occurrence refuses on the Windows
     // lanes; POSIX shells and the tokenizer agree on the concatenation, so
-    // those lanes stay clean. The double-quote twin (`""`, read as a
-    // literal `"` by PowerShell and collapsed by cmd's CRT while shlex
-    // concatenates) needs no wall only because `"` is a reserved character
-    // in Windows file names, so the divergent spelling can never name an
-    // existing entry.
+    // those lanes stay clean. The double-quote twin (`""`) on cmd still
+    // needs no wall only because `"` is a reserved character in Windows
+    // file names; on PowerShell the generic token-divergence wall below
+    // refuses it (PowerShell reads it as a literal `"` while shlex
+    // concatenates), and Unix hosts running pwsh can even name such a file.
     if (kind.is_powershell() || matches!(kind, crate::shell_dispatcher::ShellKind::Cmd))
         && command.contains("''")
     {
@@ -6159,6 +6251,28 @@ fn readonly_compound_refused_by_shell_kind(
     if kind.is_powershell() && readonly_command_has_powershell_quote_splice(command) {
         return Some(
             "[shell.readonly.sequence.unsupported_shell] PowerShell ends a token-start quoted string and starts a new token (or comment) at an immediately adjacent character, while the read-only gate's operand tokenizer concatenates the pieces into one word, so a read-only probe could run with operands the gate never judged; put whitespace between a closing quote and the next token or remove the adjacent text.",
+        );
+    }
+    // PowerShell pipeline output binds to path parameters of its cmdlet
+    // aliases: `ls` (`Get-ChildItem -Path`) accepts pipeline input and `cat`
+    // (`Get-Content -Path`) binds the `FullName`/`Path` properties of objects
+    // such as `ls`/`pwd` output. The path can arrive from file/blob content or
+    // from an upstream object, so no command token ever carries the provider
+    // or outside-workspace path the operand gate judged.
+    if kind.is_powershell() && readonly_command_has_powershell_pipeline_binding(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell binds pipeline input to `ls`/`cat` path parameters (`Get-ChildItem -Path` accepts pipeline input and `Get-Content -Path` binds upstream object properties), so the probe could open a provider or outside-workspace path that never appeared as a command operand; do not pipe into `ls` or pipe `ls`/`pwd` output into `cat`.",
+        );
+    }
+    // A colon-ending parameter token followed by another colon-ending
+    // parameter token makes PowerShell parse the second token in argument
+    // mode and the native command binder collapse or split the pair
+    // (`-a: -a:-delete` drops the prefixes and surfaces `-delete`; `-t:
+    // -t:link` surfaces bare `link`), while the gate's shlex word still
+    // carries the combined spelling.
+    if kind.is_powershell() && readonly_command_has_powershell_colon_parameter_collapse(command) {
+        return Some(
+            "[shell.readonly.sequence.unsupported_shell] PowerShell re-parses the token after a colon-ending parameter (`-Name:`) and a following colon-ending parameter token can collapse into or split out an unjudged operand the gate never saw; do not pass two consecutive colon-ending parameters.",
         );
     }
     // Generic backstop for every remaining PowerShell/shlex token divergence
@@ -6391,12 +6505,17 @@ fn readonly_compound_command_spec(
     }
     let shell_bound = readonly_shell_bound_command(kind, &hardened);
     if let Some(program) = spawn_program {
-        let mut spec = CommandSpec::program(
-            &program,
-            vec![kind.command_flag().to_string(), shell_bound.clone()],
-            work_dir,
-            Duration::from_millis(timeout_ms),
-        );
+        let args = if kind.is_powershell() {
+            // Custom PowerShell shells must receive the same `-NoProfile` /
+            // `-NonInteractive` / `-Command` invocation as the built-in
+            // variants; the generic `$SHELL -c` spelling loaded the user's
+            // profile and omitted the PowerShell command wrapper.
+            crate::shell_dispatcher::powershell_command_args(&shell_bound)
+        } else {
+            vec![kind.command_flag().to_string(), shell_bound.clone()]
+        };
+        let mut spec =
+            CommandSpec::program(&program, args, work_dir, Duration::from_millis(timeout_ms));
         // Keep the display contract identical to the shell lane's: the
         // raw bound text stays authoritative for presentation.
         spec.requested_command = Some(shell_bound);
@@ -6716,10 +6835,11 @@ fn hardened_readonly_git_stage(stage: &str) -> Result<Option<String>> {
 /// `=`-bearing command refuses at the per-kind wall in
 /// `readonly_compound_refused_by_shell_kind` before re-emission;
 /// `*` deliberately stays bare — the operand gate judged its expansion and
-/// the shell must still perform it; a `-C` value carrying one never gets
-/// here, it refuses at the root resolver; `%` and `^` do not qualify, since
-/// cmd.exe expands `%NAME%` in bare words and consumes a bare `^` as its
-/// escape),
+/// the shell must still perform it; a token starting with `@` is never bare
+/// because PowerShell would parse a bare `@name` as a splat; a `-C` value
+/// carrying one never gets here, it refuses at the root resolver; `%` and `^`
+/// do not qualify, since cmd.exe expands `%NAME%` in bare words and consumes
+/// a bare `^` as its escape),
 /// wrapped in double quotes when it merely carries whitespace, single
 /// quotes, or those cmd.exe-sensitive characters, and refused when it holds a
 /// character whose quoting rules differ between sh, cmd.exe, and PowerShell.
@@ -6728,6 +6848,7 @@ fn hardened_readonly_git_stage(stage: &str) -> Result<Option<String>> {
 /// single command on the direct-argv lane.
 fn readonly_shell_word(token: &str) -> Result<String> {
     let bare = !token.is_empty()
+        && !token.starts_with('@')
         && token.chars().all(|ch| {
             ch.is_ascii_alphanumeric()
                 || matches!(
