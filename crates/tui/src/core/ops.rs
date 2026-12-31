@@ -279,10 +279,10 @@ impl UserInputProvenance {
 /// Process-local wrapper for one already admitted external message. The
 /// payload can only be a SendMessage and retains its existing wire identity.
 #[derive(Debug)]
-pub struct ModeBoundMessage(Op);
+pub struct ModeBoundMessage(Op, u64);
 
 impl ModeBoundMessage {
-    pub(crate) fn new(message: Op) -> Option<Self> {
+    pub(crate) fn new(message: Op, permission_revision: u64) -> Option<Self> {
         matches!(
             message,
             Op::SendMessage {
@@ -290,11 +290,11 @@ impl ModeBoundMessage {
                 ..
             }
         )
-        .then_some(Self(message))
+        .then_some(Self(message, permission_revision))
     }
 
-    pub(crate) fn into_message(self) -> Op {
-        self.0
+    pub(crate) fn into_parts(self) -> (Op, u64) {
+        (self.0, self.1)
     }
 
     pub(crate) fn as_message(&self) -> &Op {

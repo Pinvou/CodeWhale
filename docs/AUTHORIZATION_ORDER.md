@@ -164,6 +164,18 @@ updates too. Installing a turn can otherwise replace an unconsumed edit.
   even when the mode appears unchanged. Use the dedicated methods above
   for permission and arming updates.
 - Use `send_mode_bound_message` for the mode accepted for one message.
+  While the submission waits or prepares, a new permission snapshot
+  can remove shell access or trust and tighten the route sandbox. An
+  incompatible approval change or sandbox conflict rejects the submission
+  before the turn starts. Confirm the current settings before resubmitting.
+  A mode selection alone leaves the admitted mode intact. Use the
+  permission-only method to explicitly reassert existing limits.
+  The admission boundary is the first poll of `send_mode_bound_message`.
+  Hosts that accept input earlier must validate intervening restrictions
+  before submission. A `ChangeMode` that also changes approval settings
+  is a permission edit. If a default selection implies a different approval
+  profile, keep that default in the host until the admitted turn ends.
+  Publish genuine restrictions immediately, even while a send is waiting.
   This leaves the standing mode in place for later work, including shell
   completions and background turns. Hard-coding Agent during session sync
   will restore Agent even when the user chose another mode.

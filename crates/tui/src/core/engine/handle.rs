@@ -254,14 +254,23 @@ impl EngineHandle {
     }
 
     /// Submit one already admitted user message with its supplied mode and
-    /// approval posture pinned through turn setup. Later explicit live changes
-    /// still apply; the engine restores standing posture before independent work.
+    /// approval posture. A permission edit while waiting or preparing can
+    /// restrict the turn or reject an incompatible submission. A mode-only
+    /// selection for future turns does not replace the admitted mode.
     /// Other operations are rejected; use `send` for ordinary submission.
     pub async fn send_mode_bound_message(&self, op: Op) -> Result<()> {
-        let message = crate::core::ops::ModeBoundMessage::new(op).ok_or_else(|| {
+        let revision = self.permission_revision();
+        let message = crate::core::ops::ModeBoundMessage::new(op, revision).ok_or_else(|| {
             anyhow!("mode-bound submission requires an external-user SendMessage")
         })?;
         self.send(Op::ModeBoundSendMessage(Box::new(message))).await
+    }
+
+    pub(super) fn permission_revision(&self) -> u64 {
+        self.live_runtime_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_revision
     }
 
     /// Try to send an operation without blocking.
@@ -467,6 +476,20 @@ impl EngineHandle {
             authority.ask_on_guardrail = state.authority.ask_on_guardrail;
         }
         state.revision = state.revision.wrapping_add(1).max(1);
+        // Only an explicit permission snapshot or changed controls can
+        // narrow a waiting bound message. Turn installs are not edits.
+        if matches!(publication, RuntimeAuthorityPublication::Permissions)
+            || (matches!(publication, RuntimeAuthorityPublication::ModeEdit)
+                && (authority.allow_shell != state.permission_snapshot.allow_shell
+                    || authority.trust_mode != state.permission_snapshot.trust_mode
+                    || authority.auto_approve != state.permission_snapshot.auto_approve
+                    || authority.approval_mode != state.permission_snapshot.approval_mode
+                    || authority.configured_sandbox_mode
+                        != state.permission_snapshot.configured_sandbox_mode))
+        {
+            state.permission_revision = state.revision;
+            state.permission_snapshot.clone_from(&authority);
+        }
         match publication {
             RuntimeAuthorityPublication::ModeEdit => {
                 state.explicit_mode_revision = state.revision;

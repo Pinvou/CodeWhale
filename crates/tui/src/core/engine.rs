@@ -1255,7 +1255,7 @@ pub struct Engine {
     config: EngineConfig,
     active_turn_tool_security: Option<Arc<TurnToolSecurityPolicy>>,
     control_plane_restricted: bool,
-    mode_binding_active: bool,
+    bound_permission_revision: Option<u64>,
     api_config: Config,
     /// Runtime-host authority consulted only when constructing a later turn
     /// descriptor (goal continuation, idle child completion, `/edit`). Active
@@ -1565,6 +1565,10 @@ struct LiveRuntimeAuthorityState {
     // Sync must not observe an explicit selection as preceding it until
     // the publisher has finished its mailbox wake attempt.
     settled_mode_revision: u64,
+    permission_revision: u64,
+    // This must remain paired with permission_revision. Ordinary turns
+    // install their own authority, including while a bound send waits.
+    permission_snapshot: LiveRuntimeAuthority,
     explicit_mode: AppMode,
     // Independent arming updates cannot replace an admitted mode.
     full_mode_pending: bool,
@@ -1585,6 +1589,8 @@ impl LiveRuntimeAuthorityState {
             applied_revision: 0,
             explicit_mode_revision: 0,
             settled_mode_revision: 0,
+            permission_revision: 0,
+            permission_snapshot: authority.clone(),
             explicit_mode: authority.mode,
             full_mode_pending: false,
             permissions_only_pending: false,
@@ -2664,7 +2670,7 @@ impl Engine {
             config,
             active_turn_tool_security,
             control_plane_restricted,
-            mode_binding_active: false,
+            bound_permission_revision: None,
             api_config: api_config.clone(),
             authoritative_route_config: None,
             deepseek_client,
@@ -3126,7 +3132,7 @@ impl Engine {
     }
 
     async fn drain_runtime_authority(&mut self) -> Option<RuntimeAuthorityChange> {
-        if self.mode_binding_active
+        if self.bound_permission_revision.is_some()
             && self
                 .live_runtime_authority
                 .lock()
@@ -3177,7 +3183,7 @@ impl Engine {
             .live_runtime_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.mode_binding_active {
+        if self.bound_permission_revision.is_some() {
             state.bound_authority = Some(applied);
             return;
         }
@@ -3196,14 +3202,51 @@ impl Engine {
         }
     }
 
-    fn start_bound_runtime_authority(&mut self, authority: &TurnAuthority) {
+    fn start_bound_runtime_authority(&mut self, authority: &mut TurnAuthority) -> bool {
+        use crate::tui::approval::ApprovalMode;
         let mut state = self
             .live_runtime_authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Keep the installed route's sandbox for the admitted turn. Guardrail
-        // arming is independent of that route and may change during preparation.
-        // Consume this publication under the same lock so a later one stays live.
+        // A wake may already have been drained while the message was queued.
+        // Compare the permission generation, not just the pending flags.
+        if self.bound_permission_revision != Some(state.permission_revision) {
+            let live = &state.permission_snapshot;
+            let admitted = authority.approval_mode_for_session();
+            let current = crate::core::authority::agent_approval_mode_for_turn(
+                live.auto_approve,
+                live.approval_mode,
+            );
+            // Do not silently replace the confirmed approval mode. In
+            // particular, Ask and Auto are not interchangeable.
+            if admitted != current
+                && admitted != ApprovalMode::Never
+                && current != ApprovalMode::Bypass
+            {
+                return false;
+            }
+            match (
+                self.api_config.sandbox_mode.as_deref(),
+                live.configured_sandbox_mode.as_deref(),
+            ) {
+                (Some("read-only"), _) | (_, None | Some("danger-full-access")) => {}
+                (old, new) if old == new => {}
+                (_, Some("read-only"))
+                | (
+                    None | Some("danger-full-access"),
+                    Some("workspace-write" | "external-sandbox"),
+                ) => {
+                    self.api_config
+                        .sandbox_mode
+                        .clone_from(&live.configured_sandbox_mode);
+                }
+                // Unrelated sandbox domains cannot be safely combined.
+                _ => return false,
+            }
+            authority.allow_shell &= live.allow_shell;
+            authority.trust_mode &= live.trust_mode;
+        }
+        // Capture arming and install under one lock. Subsequent edits stay live.
         if state.revision != state.applied_revision
             && let Some(armed) = state.authority.ask_on_guardrail
         {
@@ -3218,6 +3261,7 @@ impl Engine {
         state.applied_revision = state.revision;
         state.full_mode_pending = false;
         state.permissions_only_pending = false;
+        true
     }
 
     fn apply_runtime_mode_policy(&mut self, authority: &TurnAuthority) {
@@ -3727,24 +3771,27 @@ impl Engine {
                 self.apply_pending_runtime_authority().await;
             }
 
-            let (input, mode_bound, observed_mode_revision) = match input {
+            let (input, bound_revision, observed_mode_revision) = match input {
                 EngineRunInput::Operation(op) => match *op {
-                    Op::ModeBoundSendMessage(message) => (
-                        EngineRunInput::Operation(Box::new(message.into_message())),
-                        true,
-                        None,
-                    ),
+                    Op::ModeBoundSendMessage(message) => {
+                        let (message, revision) = message.into_parts();
+                        (
+                            EngineRunInput::Operation(Box::new(message)),
+                            Some(revision),
+                            None,
+                        )
+                    }
                     Op::SessionSyncModeObservation(sync) => {
                         let (operation, revision) = sync.into_parts();
                         (
                             EngineRunInput::Operation(Box::new(operation)),
-                            false,
+                            None,
                             Some(revision),
                         )
                     }
-                    other => (EngineRunInput::Operation(Box::new(other)), false, None),
+                    other => (EngineRunInput::Operation(Box::new(other)), None, None),
                 },
-                other => (other, false, None),
+                other => (other, None, None),
             };
             match input {
                 EngineRunInput::IdleRetirement(request) => {
@@ -3838,7 +3885,7 @@ impl Engine {
                             self.exact_dispatch_policy(),
                             allowed_tools,
                         );
-                        self.mode_binding_active = mode_bound;
+                        self.bound_permission_revision = bound_revision;
                         self.handle_send_message(
                             content,
                             mode,
@@ -3867,8 +3914,8 @@ impl Engine {
                             self.config.allowed_tools = previous_allowed_tools;
                         }
                         self.active_turn_tool_security = configured_security;
-                        if mode_bound {
-                            self.mode_binding_active = false;
+                        if bound_revision.is_some() {
+                            self.bound_permission_revision = None;
                             let authority = {
                                 let mut state = self
                                     .live_runtime_authority
@@ -6351,7 +6398,7 @@ impl Engine {
             }
         }
 
-        let input_policy = effective_input_policy(
+        let mut input_policy = effective_input_policy(
             provenance,
             mode,
             &content,
@@ -6378,6 +6425,35 @@ impl Engine {
         if let Some(status) = input_policy.status() {
             let _ = self.tx_event.send(Event::status(status)).await;
         }
+        if self.bound_permission_revision.is_some()
+            && !self.start_bound_runtime_authority(&mut input_policy)
+        {
+            self.sync_unstarted_goal_for_terminal_projection(
+                goal_objective.as_deref(),
+                goal_token_budget,
+                goal_status,
+            );
+            let message =
+                "Permissions changed during turn preparation. Confirm the mode and send again."
+                    .to_owned();
+            self.reject_unstarted_submission(
+                submission_id,
+                ErrorEnvelope::new(
+                    ErrorCategory::Authorization,
+                    ErrorSeverity::Error,
+                    false,
+                    "turn_permissions_changed",
+                    message.clone(),
+                ),
+            )
+            .await;
+            let outcome = SendMessageOutcome::NotStarted {
+                error: Some(message),
+            };
+            self.reconcile_non_completed_goal_turn(&outcome).await;
+            return outcome;
+        }
+
         // Create turn context first so the fresh cancellation token can be
         // installed under this turn's identity and the start event includes a
         // stable turn id. The token swap and the identity swap are one atomic
@@ -6394,9 +6470,6 @@ impl Engine {
         // Track the complete effective mode policy so mid-turn metadata, `/edit`,
         // idle worker resumptions, and approval gates cannot read a stale policy
         // after the UI changed modes (#3568).
-        if self.mode_binding_active {
-            self.start_bound_runtime_authority(&input_policy);
-        }
         self.apply_runtime_mode_policy(&input_policy);
 
         // Publish the destination before TurnStarted so hosts can reserve a

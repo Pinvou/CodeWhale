@@ -1540,7 +1540,7 @@ mod tests {
             submission_id: None,
         };
         let wire_message = message.to_protocol();
-        let admitted = ModeBoundMessage::new(message).expect("admissible external message");
+        let admitted = ModeBoundMessage::new(message, 0).expect("admissible external message");
         assert_eq!(
             Op::ModeBoundSendMessage(Box::new(admitted)).to_protocol(),
             wire_message,

@@ -20992,20 +20992,161 @@ async fn forkguard_mode_bound_initial_arming_does_not_invalidate_the_turn() {
     );
     assert!(!engine.session.ask_on_guardrail);
     assert_eq!(engine.runtime_authority_snapshot().ask_on_guardrail, None);
-    engine.mode_binding_active = true;
-    engine.start_bound_runtime_authority(&TurnAuthority::from_effective_fields(
-        AppMode::Agent,
-        true,
-        false,
-        false,
-        crate::tui::approval::ApprovalMode::Suggest,
-    ));
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    assert!(
+        engine.start_bound_runtime_authority(&mut TurnAuthority::from_effective_fields(
+            AppMode::Agent,
+            true,
+            false,
+            false,
+            crate::tui::approval::ApprovalMode::Suggest,
+        ))
+    );
 
     handle.try_set_runtime_guardrail_arming(false).unwrap();
     assert!(!engine.apply_pending_runtime_authority().await);
     handle.try_set_runtime_guardrail_arming(true).unwrap();
     assert!(engine.apply_pending_runtime_authority().await);
     assert!(engine.session.ask_on_guardrail);
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_uses_the_permission_edit_not_a_preceding_turn_install() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().unwrap();
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let initial = TurnAuthority::from_effective_fields(
+        AppMode::Agent,
+        true,
+        true,
+        true,
+        ApprovalMode::Bypass,
+    );
+    let edit = |mode, shell, sandbox| Op::ChangeMode {
+        mode,
+        allow_shell: shell,
+        trust_mode: shell,
+        auto_approve: true,
+        approval_mode: ApprovalMode::Bypass,
+        configured_sandbox_mode: sandbox,
+        ask_on_guardrail: None,
+    };
+    handle
+        .try_update_runtime_permissions(edit(AppMode::Agent, true, None))
+        .unwrap();
+    engine.apply_pending_runtime_authority().await;
+    let revision = handle.permission_revision();
+    handle
+        .try_update_runtime_permissions(edit(AppMode::Agent, false, Some("read-only".into())))
+        .unwrap();
+    engine.apply_pending_runtime_authority().await;
+    let restricted = handle.permission_revision();
+
+    // An older queued ordinary turn installs its own route and posture.
+    engine.api_config.sandbox_mode = None;
+    engine.apply_runtime_mode_policy(&initial);
+    handle
+        .try_send(edit(AppMode::Plan, false, Some("read-only".into())))
+        .unwrap();
+    assert_eq!(handle.permission_revision(), restricted);
+    engine.apply_pending_runtime_authority().await;
+    engine.api_config.sandbox_mode = None;
+    engine.apply_runtime_mode_policy(&initial);
+    engine.bound_permission_revision = Some(revision);
+    let mut accepted = initial;
+    assert!(engine.start_bound_runtime_authority(&mut accepted));
+    assert!(!accepted.allow_shell && !accepted.trust_mode);
+    assert_eq!(accepted.mode, AppMode::Agent);
+    assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
+}
+
+#[tokio::test]
+async fn forkguard_mode_bound_rejects_revocation_even_after_the_wake_was_drained() {
+    use crate::llm_client::mock::{MockLlmClient, canned};
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().unwrap();
+    let api = Config::default();
+    let model = Arc::new(MockLlmClient::new(vec![canned::simple_text_turn(
+        "later turn",
+    )]));
+    let (engine, handle) = Engine::new_with_model_client(
+        deterministic_engine_config(workspace.path()),
+        &api,
+        model.clone(),
+    );
+    let mut message = external_user_message_op_with_submission(
+        "Withdraw before dispatch",
+        AppMode::Agent,
+        &api,
+        Some("cancelled".into()),
+    );
+    if let Op::SendMessage {
+        auto_approve,
+        approval_mode,
+        ..
+    } = &mut message
+    {
+        *auto_approve = true;
+        *approval_mode = ApprovalMode::Bypass;
+    }
+    handle.send_mode_bound_message(message).await.unwrap();
+    handle
+        .try_update_runtime_permissions(Op::ChangeMode {
+            mode: AppMode::Agent,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            configured_sandbox_mode: Some("read-only".to_owned()),
+            ask_on_guardrail: None,
+        })
+        .unwrap();
+    let run = tokio::spawn(engine.run());
+    {
+        let mut events = handle.rx_event.write().await;
+        loop {
+            let event = tokio::time::timeout(model_turn_event_timeout(), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                Event::TurnStarted { .. } => panic!("revoked turn started"),
+                Event::TurnComplete {
+                    submission_id,
+                    turn_id,
+                    status,
+                    error,
+                    ..
+                } => {
+                    assert_eq!(submission_id.as_deref(), Some("cancelled"));
+                    assert!(turn_id.is_none());
+                    assert_eq!(status, TurnOutcomeStatus::Failed);
+                    assert!(error.unwrap().contains("Permissions changed"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(model.call_count(), 0);
+    handle
+        .send_mode_bound_message(external_user_message_op("later turn", AppMode::Agent, &api))
+        .await
+        .unwrap();
+    tokio::time::timeout(model_turn_event_timeout(), wait_for_turn_complete(&handle))
+        .await
+        .unwrap();
+    assert_eq!(model.call_count(), 1);
+    handle.send(Op::Shutdown).await.unwrap();
+    tokio::time::timeout(model_turn_event_timeout(), run)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -21019,9 +21160,9 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
 
     // Simulate a setting publication while the admitted message prepares its
     // route and emits pre-start events. Its independent controls still apply.
-    engine.mode_binding_active = true;
+    engine.bound_permission_revision = Some(handle.permission_revision());
     handle
-        .try_send(Op::ChangeMode {
+        .try_update_runtime_permissions(Op::ChangeMode {
             mode: AppMode::Agent,
             allow_shell: false,
             trust_mode: false,
@@ -21032,22 +21173,22 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
         })
         .unwrap();
     assert!(!engine.apply_pending_runtime_authority().await);
-    let admitted = TurnAuthority::from_effective_fields(
+    let mut admitted = TurnAuthority::from_effective_fields(
         AppMode::Agent,
         true,
         false,
-        true,
-        ApprovalMode::Bypass,
+        false,
+        ApprovalMode::Suggest,
     );
-    engine.start_bound_runtime_authority(&admitted);
+    assert!(engine.start_bound_runtime_authority(&mut admitted));
     engine.apply_runtime_mode_policy(&admitted);
-    assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
-    assert!(engine.session.allow_shell);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Suggest);
+    assert!(!engine.session.allow_shell);
     assert!(engine.session.ask_on_guardrail);
     assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
     assert_eq!(
         handle.runtime_permission_authority().approval_mode,
-        ApprovalMode::Bypass
+        ApprovalMode::Suggest
     );
     assert!(!engine.apply_pending_runtime_authority().await);
 
@@ -21056,7 +21197,7 @@ async fn forkguard_mode_bound_preparation_preserves_independent_controls_and_lat
     handle.try_set_runtime_guardrail_arming(false).unwrap();
     assert!(engine.apply_pending_runtime_authority().await);
     assert!(!engine.session.ask_on_guardrail);
-    assert_eq!(engine.session.approval_mode, ApprovalMode::Bypass);
+    assert_eq!(engine.session.approval_mode, ApprovalMode::Suggest);
     assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
     // Republishing the applied arming must leave the active turn's authority
     // unchanged, otherwise the turn loop rejects an already-approved tool.
@@ -21115,19 +21256,19 @@ async fn forkguard_mode_bound_keeps_route_sandbox_across_publication_timing() {
             assert!(engine.apply_pending_runtime_authority().await);
         }
 
-        engine.mode_binding_active = true;
+        engine.bound_permission_revision = Some(handle.permission_revision());
         engine.api_config.sandbox_mode = Some("read-only".to_string());
         if !published_before_route {
             handle.try_send(standing_edit()).unwrap();
         }
-        let admitted = TurnAuthority::from_effective_fields(
+        let mut admitted = TurnAuthority::from_effective_fields(
             AppMode::Agent,
             true,
             false,
-            true,
-            ApprovalMode::Bypass,
+            false,
+            ApprovalMode::Suggest,
         );
-        engine.start_bound_runtime_authority(&admitted);
+        assert!(engine.start_bound_runtime_authority(&mut admitted));
         engine.apply_runtime_mode_policy(&admitted);
 
         let registry = ToolRegistryBuilder::new()
@@ -21150,24 +21291,24 @@ async fn forkguard_mode_bound_keeps_resolved_sandbox_and_does_not_elevate_on_arm
         deterministic_engine_config(workspace.path()),
         &Config::default(),
     );
-    engine.mode_binding_active = true;
+    engine.bound_permission_revision = Some(handle.permission_revision());
     // The installed resolved-route Config may be more restrictive than the
     // earlier standing default, even with no runtime setting publication.
     engine.api_config.sandbox_mode = Some("read-only".to_string());
-    let admitted = TurnAuthority::from_effective_fields(
+    let mut admitted = TurnAuthority::from_effective_fields(
         AppMode::Agent,
         true,
         false,
         true,
         ApprovalMode::Bypass,
     );
-    engine.start_bound_runtime_authority(&admitted);
+    assert!(engine.start_bound_runtime_authority(&mut admitted));
     engine.apply_runtime_mode_policy(&admitted);
     assert_eq!(engine.api_config.sandbox_mode.as_deref(), Some("read-only"));
 
     // Simulate a separate preparing Auto turn while the standing mode is
     // Yolo. A guardrail-only edit after start may not elevate it.
-    engine.mode_binding_active = false;
+    engine.bound_permission_revision = None;
     {
         let mut state = engine.live_runtime_authority.lock().unwrap();
         state.bound_authority = None;
@@ -21183,15 +21324,15 @@ async fn forkguard_mode_bound_keeps_resolved_sandbox_and_does_not_elevate_on_arm
     };
     handle.try_send(yolo()).unwrap();
     assert!(engine.apply_pending_runtime_authority().await);
-    engine.mode_binding_active = true;
-    let admitted = TurnAuthority::from_effective_fields(
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    let mut admitted = TurnAuthority::from_effective_fields(
         AppMode::Agent,
         true,
         false,
         false,
         ApprovalMode::Auto,
     );
-    engine.start_bound_runtime_authority(&admitted);
+    assert!(engine.start_bound_runtime_authority(&mut admitted));
     engine.apply_runtime_mode_policy(&admitted);
     handle.try_set_runtime_guardrail_arming(true).unwrap();
     assert_eq!(
@@ -23079,14 +23220,16 @@ async fn forkguard_permission_publish_cannot_restore_an_old_mode() {
     assert_eq!(engine.current_mode, selected_mode);
     assert_eq!(engine.session.approval_mode, ApprovalMode::Never);
 
-    engine.mode_binding_active = true;
-    engine.start_bound_runtime_authority(&TurnAuthority::from_effective_fields(
-        old_mode,
-        false,
-        false,
-        false,
-        ApprovalMode::Never,
-    ));
+    engine.bound_permission_revision = Some(handle.permission_revision());
+    assert!(
+        engine.start_bound_runtime_authority(&mut TurnAuthority::from_effective_fields(
+            old_mode,
+            false,
+            false,
+            false,
+            ApprovalMode::Never,
+        ))
+    );
     handle
         .try_update_runtime_permissions(update(selected_mode, ApprovalMode::Suggest))
         .unwrap();
