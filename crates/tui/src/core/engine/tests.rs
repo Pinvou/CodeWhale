@@ -34551,15 +34551,7 @@ impl crate::llm_client::LlmClient for VerifiedResponsesFixture {
 async fn responses_engine_event_deadline_refuses_a_buffered_native_batch() {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
-    for (idle_secs, total_secs, expected_code) in [
-        (
-            1,
-            30,
-            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
-        ),
-        (30, 1, "stream_duration_limit"),
-        (1, 1, "stream_duration_limit"),
-    ] {
+    for (idle_secs, total_secs) in [(1, 30), (30, 1), (1, 1)] {
         let workspace = tempdir().expect("workspace");
         let model = Arc::new(MockLlmClient::new(vec![
             vec![canned::message_start("buffered_batch")],
@@ -34607,7 +34599,14 @@ async fn responses_engine_event_deadline_refuses_a_buffered_native_batch() {
             })
             .collect();
         assert_eq!(failures.len(), 1, "{failures:?}");
-        assert_eq!(failures[0].code, expected_code);
+        assert_eq!(
+            failures[0].code,
+            crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+        );
+        assert!(!failures[0].recoverable);
+        if total_secs <= idle_secs {
+            assert!(failures[0].message.ends_with("(stream_duration_limit)"));
+        }
         assert_eq!(error.as_deref(), Some(failures[0].message.as_str()));
         assert_eq!(model.call_count(), 1);
     }
@@ -34659,13 +34658,18 @@ async fn responses_engine_content_cap_refuses_a_buffered_native_batch() {
         })
         .collect();
     assert_eq!(failures.len(), 1, "{failures:?}");
-    assert_eq!(failures[0].code, "stream_overflow");
+    assert_eq!(
+        failures[0].code,
+        crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+    );
+    assert!(!failures[0].recoverable);
+    assert!(failures[0].message.ends_with("(stream_overflow)"));
     assert_eq!(error.as_deref(), Some(failures[0].message.as_str()));
     assert_eq!(model.call_count(), 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn responses_engine_drops_tool_observation_when_the_provider_reopens_the_stream() {
+async fn responses_engine_never_reopens_after_a_buffered_tool_and_generic_error() {
     use crate::llm_client::mock::{MockLlmClient, canned};
 
     let workspace = tempdir().expect("workspace");
@@ -34673,11 +34677,7 @@ async fn responses_engine_drops_tool_observation_when_the_provider_reopens_the_s
     let model = Arc::new(MockLlmClient::new(vec![vec![canned::message_start(
         "first",
     )]]));
-    let retry_seen = seen.clone();
-    model.push_factory(move |_| {
-        assert!(!retry_seen.load(std::sync::atomic::Ordering::Acquire));
-        canned::simple_text_turn("Reply from a fresh stream.")
-    });
+    model.push_factory(|_| panic!("buffered tool must prevent a second request"));
     let client = Arc::new(VerifiedResponsesFixture {
         model: model.clone(),
         first_stream_error: std::sync::Mutex::new(Some(
@@ -34685,10 +34685,10 @@ async fn responses_engine_drops_tool_observation_when_the_provider_reopens_the_s
         )),
         extra_mixed_replay_tokens: 0,
         replay_marker: None,
-        buffered_tool: Some(seen),
+        buffered_tool: Some(seen.clone()),
         stall_after_buffered_tool: false,
     });
-    let (mut engine, _handle) = Engine::new_with_model_client(
+    let (mut engine, handle) = Engine::new_with_model_client(
         deterministic_engine_config(workspace.path()),
         &Config::default(),
         client,
@@ -34701,8 +34701,23 @@ async fn responses_engine_drops_tool_observation_when_the_provider_reopens_the_s
         .run_turn(&mut TurnContext::new(4), surface, None, None)
         .await;
 
-    assert_eq!(status, TurnOutcomeStatus::Completed, "{error:?}");
-    assert_eq!(model.call_count(), 2);
+    assert_eq!(status, TurnOutcomeStatus::Failed, "{error:?}");
+    assert_eq!(model.call_count(), 1);
+    assert!(seen.load(std::sync::atomic::Ordering::Acquire));
+    let mut events = handle.rx_event.write().await;
+    let errors: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::Error { envelope, .. } => Some(envelope),
+            Event::ToolCallStarted { .. } => panic!("buffered tool was dispatched"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].code,
+        crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+    );
+    assert!(!errors[0].recoverable);
 }
 
 #[tokio::test]

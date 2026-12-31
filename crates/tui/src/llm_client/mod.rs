@@ -105,12 +105,6 @@ impl PreparedStreamCall {
             .is_some_and(|seen| seen.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    pub(crate) fn reset_responses_tool_seen(&self) {
-        if let Some(seen) = &self.responses_tool_seen {
-            seen.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
-
     #[must_use]
     pub fn transport<T: Any>(&self) -> Option<&T> {
         self.transport.as_ref()?.downcast_ref()

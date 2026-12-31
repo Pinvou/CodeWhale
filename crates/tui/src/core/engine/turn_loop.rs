@@ -6532,30 +6532,6 @@ impl Engine {
                 break;
             }
 
-            // Preserve terminal refusal even when the same poll also crosses a stream cap.
-            if let Some(Err(error)) = &event_result
-                && let Some(envelope) = error.downcast_ref::<ErrorEnvelope>()
-                && envelope.code == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
-            {
-                stream_errors = stream_errors.saturating_add(1);
-                tool_continuation_refused = true;
-                let mut envelope = envelope.clone();
-                let message_id = if error.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>()
-                {
-                    crate::localization::MessageId::ResponsesReplayScopeMissing
-                } else {
-                    crate::localization::MessageId::ResponsesToolContinuationUnverified
-                };
-                envelope.message = crate::localization::tr(
-                    crate::localization::resolve_locale(&self.config.locale_tag),
-                    message_id,
-                )
-                .into_owned();
-                stream_error.get_or_insert_with(|| TurnFailure::model(envelope.message.clone()));
-                let _ = self.tx_event.send(Event::error(envelope)).await;
-                break;
-            }
-
             let stream_cap =
                 if event_result.is_none() || tokio::time::Instant::now() >= stream_deadline {
                     Some(StreamError::DurationLimit {
@@ -6568,16 +6544,62 @@ impl Engine {
                 } else {
                     None
                 };
-            if let Some(cap) = stream_cap {
-                tool_continuation_refused |= prepared_stream.responses_tool_seen();
-                if prepared_stream.requires_native_tool_calls
-                    && let Some(Ok(StreamEvent::MessageDelta {
-                        usage: Some(delta), ..
-                    })) = &event_result
+            if stream_cap.is_some()
+                && prepared_stream.requires_native_tool_calls
+                && let Some(Ok(StreamEvent::MessageDelta {
+                    usage: Some(delta), ..
+                })) = &event_result
+            {
+                usage_reported |= usage_has_reported_data(delta);
+                merge_stream_usage(&mut usage, delta.clone());
+            }
+            // A generic transport error after buffering a tool must not
+            // reopen this request. Preserve an explicit refusal over a cap.
+            let error = event_result.as_ref().and_then(|event| event.as_ref().err());
+            let refused = error.is_some_and(|error| {
+                error
+                    .downcast_ref::<ErrorEnvelope>()
+                    .is_some_and(|envelope| {
+                        envelope.code
+                            == crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED
+                    })
+            });
+            if refused
+                || (prepared_stream.responses_tool_seen()
+                    && (stream_cap.is_some() || error.is_some()))
+            {
+                stream_errors = stream_errors.saturating_add(1);
+                tool_continuation_refused = true;
+                let message_id = if error
+                    .is_some_and(|e| e.is::<crate::error_taxonomy::ResponsesReplayScopeMissing>())
                 {
-                    usage_reported |= usage_has_reported_data(delta);
-                    merge_stream_usage(&mut usage, delta.clone());
+                    crate::localization::MessageId::ResponsesReplayScopeMissing
+                } else {
+                    crate::localization::MessageId::ResponsesToolContinuationUnverified
+                };
+                let mut message = crate::localization::tr(
+                    crate::localization::resolve_locale(&self.config.locale_tag),
+                    message_id,
+                )
+                .into_owned();
+                if !refused && let Some(cap) = stream_cap {
+                    let cause = cap.into_envelope();
+                    crate::logging::warn(&cause.message);
+                    message = format!("{message} ({})", cause.code);
                 }
+                let envelope = ErrorEnvelope::new(
+                    crate::error_taxonomy::ErrorCategory::Tool,
+                    crate::error_taxonomy::ErrorSeverity::Error,
+                    false,
+                    crate::error_taxonomy::RESPONSES_TOOL_CONTINUATION_UNVERIFIED,
+                    message.clone(),
+                );
+                stream_error.get_or_insert_with(|| TurnFailure::model(message));
+                let _ = self.tx_event.send(Event::error(envelope)).await;
+                break;
+            }
+
+            if let Some(cap) = stream_cap {
                 let envelope = cap.into_envelope();
                 crate::logging::warn(&envelope.message);
                 stream_error.get_or_insert_with(|| TurnFailure::runtime(envelope.message.clone()));
@@ -6644,7 +6666,6 @@ impl Engine {
                         // Drop the failed stream before issuing the new
                         // request to release the underlying connection.
                         drop(stream);
-                        prepared_stream.reset_responses_tool_seen();
                         request_dispatched_at = Instant::now();
                         let retry_stream_result = tokio::select! {
                             biased;
