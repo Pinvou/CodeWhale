@@ -103,6 +103,14 @@ impl TryFrom<String> for AgentMailMessageId {
     }
 }
 
+impl std::str::FromStr for AgentMailMessageId {
+    type Err = AgentMailValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl TryFrom<&str> for AgentMailMessageId {
     type Error = AgentMailValidationError;
 
