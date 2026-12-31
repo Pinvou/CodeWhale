@@ -3159,17 +3159,13 @@ impl ModalView for SetupWizardView {
             KeyCode::Char('c') if self.selected_step() == SetupStep::TrustSandbox => {
                 ViewAction::EmitAndClose(ViewEvent::SetupOpenConfigRequested)
             }
-            KeyCode::Char(key @ ('1' | '2' | '3'))
-                if self.selected_step() == SetupStep::TrustSandbox =>
-            {
+            KeyCode::Char(key @ ('1'..='3')) if self.selected_step() == SetupStep::TrustSandbox => {
                 self.select_runtime_preset(key)
             }
             KeyCode::Char('a') if self.selected_step() == SetupStep::TrustSandbox => {
                 self.commit_runtime_preset()
             }
-            KeyCode::Char(key @ ('1' | '2' | '3' | '4' | '5' | '6'))
-                if self.selected_step() == SetupStep::Constitution =>
-            {
+            KeyCode::Char(key @ ('1'..='6')) if self.selected_step() == SetupStep::Constitution => {
                 self.cycle_guided_answer(key)
             }
             KeyCode::Char('a') if self.selected_step() == SetupStep::Constitution => {
