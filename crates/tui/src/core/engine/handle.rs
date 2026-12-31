@@ -227,12 +227,10 @@ impl EngineHandle {
         let observed_mode = self.session_sync_mode_revision(&op);
         let permit = self.tx_op.reserve().await?;
         if let Some(authority) = authority {
-            self.publish_runtime_authority(
-                authority,
-                RuntimeAuthorityPublication::change_mode(changes_mode),
-            );
+            self.publish_mode_and_wake(authority, changes_mode, || permit.send(op));
+        } else {
+            permit.send(Self::observe_session_sync(op, observed_mode));
         }
-        permit.send(Self::observe_session_sync(op, observed_mode));
         Ok(())
     }
 
@@ -241,7 +239,7 @@ impl EngineHandle {
             self.live_runtime_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .explicit_mode_revision
+                .settled_mode_revision
         })
     }
 
@@ -322,21 +320,13 @@ impl EngineHandle {
         // the wake before the corresponding live authority is visible.
         match self.tx_op.try_reserve() {
             Ok(permit) => {
-                self.publish_runtime_authority(
-                    authority,
-                    RuntimeAuthorityPublication::change_mode(changes_mode),
-                );
-                permit.send(op);
+                self.publish_mode_and_wake(authority, changes_mode, || permit.send(op));
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // A full mailbox permits live publication; if it drained
                 // during publication, retry the wake rather than losing it.
-                self.publish_runtime_authority(
-                    authority,
-                    RuntimeAuthorityPublication::change_mode(changes_mode),
-                );
-                self.tx_op.try_send(op)?;
+                self.publish_mode_and_wake(authority, changes_mode, || self.tx_op.try_send(op))?;
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -427,11 +417,39 @@ impl EngineHandle {
         ))
     }
 
+    // Keep the lock out of the channel wake. A concurrent SyncSession may
+    // already be queued before this publisher sends its own wake, even
+    // when it started after the live state was updated.
+    pub(super) fn publish_mode_and_wake<R>(
+        &self,
+        authority: LiveRuntimeAuthority,
+        changes_mode: bool,
+        wake: impl FnOnce() -> R,
+    ) -> R {
+        let revision = self.publish_runtime_authority(
+            authority,
+            RuntimeAuthorityPublication::change_mode(changes_mode),
+        );
+        let result = wake();
+        if changes_mode {
+            let mut state = self
+                .live_runtime_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A slower publisher cannot settle a newer selection. A full
+            // channel still leaves the live publication in effect.
+            if state.explicit_mode_revision == revision {
+                state.settled_mode_revision = revision;
+            }
+        }
+        result
+    }
+
     fn publish_runtime_authority(
         &self,
         authority: LiveRuntimeAuthority,
         publication: RuntimeAuthorityPublication,
-    ) {
+    ) -> u64 {
         let mut state = self
             .live_runtime_authority
             .lock()
@@ -468,6 +486,7 @@ impl EngineHandle {
         }
         state.full_mode_pending = true;
         state.authority = authority;
+        state.revision
     }
 
     // Pinvou tri-mode safety added the ask-on-guardrail carrier; the

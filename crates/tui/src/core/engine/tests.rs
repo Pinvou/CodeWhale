@@ -22766,6 +22766,91 @@ async fn forkguard_sync_then_mode_then_arming_preserves_last_explicit_mode() {
 }
 
 #[tokio::test]
+async fn forkguard_sync_cannot_overtake_an_explicit_mode_publication() {
+    use crate::tui::approval::ApprovalMode;
+
+    let workspace = tempdir().unwrap();
+    let (mut engine, handle) = Engine::new(
+        deterministic_engine_config(workspace.path()),
+        &Config::default(),
+    );
+    let model = engine.session.model.clone();
+    let sync = || Op::SyncSession {
+        session_id: None,
+        messages: Vec::new(),
+        system_prompt: None,
+        system_prompt_override: false,
+        model: model.clone(),
+        workspace: workspace.path().to_owned(),
+        workspace_roots: Vec::new(),
+        mode: AppMode::Agent,
+    };
+    let mode = || Op::ChangeMode {
+        mode: AppMode::Plan,
+        allow_shell: false,
+        trust_mode: false,
+        auto_approve: false,
+        approval_mode: ApprovalMode::Suggest,
+        configured_sandbox_mode: None,
+        ask_on_guardrail: None,
+    };
+    let permit = handle.tx_op.reserve().await.unwrap();
+    let selected = LiveRuntimeAuthority::from_fields(
+        AppMode::Plan,
+        false,
+        false,
+        false,
+        ApprovalMode::Suggest,
+        None,
+        None,
+    );
+    handle.publish_mode_and_wake(selected, true, || {
+        // Another sender queues a restore between live publication and wake.
+        handle.try_send(sync()).unwrap();
+        permit.send(mode());
+    });
+    assert!(engine.apply_pending_runtime_authority().await);
+    let Op::SessionSyncModeObservation(first) = engine.rx_op.try_recv().unwrap() else {
+        panic!("restore should precede the wake");
+    };
+    engine
+        .apply_synced_session(
+            None,
+            Vec::new(),
+            None,
+            false,
+            model.clone(),
+            workspace.path().to_owned(),
+            Vec::new(),
+            AppMode::Agent,
+            Some(first.into_parts().1),
+        )
+        .await;
+    assert_eq!(engine.current_mode, AppMode::Plan);
+    assert!(matches!(engine.rx_op.try_recv(), Ok(Op::ChangeMode { .. })));
+
+    // A genuinely later restore may still choose its own mode.
+    handle.send(sync()).await.unwrap();
+    let Op::SessionSyncModeObservation(later) = engine.rx_op.try_recv().unwrap() else {
+        panic!("missing later restore");
+    };
+    engine
+        .apply_synced_session(
+            None,
+            Vec::new(),
+            None,
+            false,
+            model.clone(),
+            workspace.path().to_owned(),
+            Vec::new(),
+            AppMode::Agent,
+            Some(later.into_parts().1),
+        )
+        .await;
+    assert_eq!(engine.current_mode, AppMode::Agent);
+}
+
+#[tokio::test]
 async fn forkguard_sync_observes_the_mode_before_waiting_for_mailbox_capacity() {
     use crate::tui::approval::ApprovalMode;
 

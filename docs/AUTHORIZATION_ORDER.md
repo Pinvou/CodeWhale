@@ -155,6 +155,11 @@ updates too. Installing a turn can otherwise replace an unconsumed edit.
 ### Integrating a mode-bound turn
 
 - Publish the actual standing mode through `ChangeMode` or `SyncSession`.
+  Use `EngineHandle::send` or `try_send` for both operations. A restore
+  submitted while an explicit mode publication is waiting to send its
+  wake preserves that selection. A restore submitted after the publication
+  finishes may set a new mode. Direct writes to the raw `tx_op` mailbox
+  bypass these ordering guarantees.
   Both `send` and `try_send` interpret `ChangeMode` as an explicit choice,
   even when the mode appears unchanged. Use the dedicated methods above
   for permission and arming updates.

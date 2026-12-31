@@ -1562,6 +1562,9 @@ struct LiveRuntimeAuthorityState {
     applied_revision: u64,
     // Tracks mode choices independently of turn and policy publications.
     explicit_mode_revision: u64,
+    // Sync must not observe an explicit selection as preceding it until
+    // the publisher has finished its mailbox wake attempt.
+    settled_mode_revision: u64,
     explicit_mode: AppMode,
     // Independent arming updates cannot replace an admitted mode.
     full_mode_pending: bool,
@@ -1581,6 +1584,7 @@ impl LiveRuntimeAuthorityState {
             revision: 0,
             applied_revision: 0,
             explicit_mode_revision: 0,
+            settled_mode_revision: 0,
             explicit_mode: authority.mode,
             full_mode_pending: false,
             permissions_only_pending: false,
