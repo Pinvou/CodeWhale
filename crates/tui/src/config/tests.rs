@@ -5157,6 +5157,10 @@ wire = "anthropic"
 
     let _modelstudio_key = EnvVarGuard::set("MODELSTUDIO_API_KEY", "modelstudio-wire-env-key");
     let _dashscope_key = EnvVarGuard::remove("DASHSCOPE_API_KEY");
+    let _modelstudio_token_base = EnvVarGuard::remove("MODELSTUDIO_TOKEN_PLAN_BASE_URL");
+    let _modelstudio_coding_base = EnvVarGuard::remove("MODELSTUDIO_CODING_PLAN_BASE_URL");
+    let _modelstudio_token_model = EnvVarGuard::remove("MODELSTUDIO_TOKEN_PLAN_MODEL");
+    let _modelstudio_coding_model = EnvVarGuard::remove("MODELSTUDIO_CODING_PLAN_MODEL");
     let modelstudio: Config = toml::from_str(
         r#"
 provider = "modelstudio-token-plan"
@@ -11856,11 +11860,28 @@ fn provider_capability_with_wire_mirrors_fixed_dual_wire_overrides() {
         "qwen-unknown",
         Some("anthropic"),
     );
+    assert_eq!(modelstudio.context_window, 200_000);
     assert_eq!(modelstudio.max_output, Some(64_000));
     assert_eq!(
         modelstudio.request_payload_mode,
         RequestPayloadMode::AnthropicMessages
     );
+    // Both wires of the Fixed dual-wire families share the same conservative
+    // floors for uncatalogued models; only the payload mode follows the wire.
+    for provider in [
+        ApiProvider::Minimax,
+        ApiProvider::ModelstudioTokenPlan,
+        ApiProvider::ModelstudioCodingPlan,
+    ] {
+        let chat = provider_capability(provider, "vendor-unknown-model");
+        assert_eq!(chat.context_window, 200_000, "{provider:?}");
+        assert_eq!(chat.max_output, Some(64_000), "{provider:?}");
+        assert_eq!(
+            chat.request_payload_mode,
+            RequestPayloadMode::ChatCompletions,
+            "{provider:?}"
+        );
+    }
     let legacy_modelstudio =
         provider_capability(ApiProvider::ModelstudioTokenPlanAnthropic, "qwen-unknown");
     assert_eq!(

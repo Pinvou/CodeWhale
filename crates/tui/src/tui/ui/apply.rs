@@ -3108,10 +3108,10 @@ pub(crate) async fn apply_provider_picker_api_key_with_verifier(
             app.view_stack.push(picker);
             app.status_message = Some(app.tr(MessageId::ProviderKeyAcceptedPickModel).into_owned());
         } else {
-            app.status_message = Some(format!(
-                "{} key accepted (connection is verified on the first request), but the guided setup could not be re-opened.",
-                provider.as_str()
-            ));
+            app.status_message = Some(
+                app.tr(MessageId::ProviderKeyNotSavedGuidedSetupUnavailable)
+                    .replace("{provider}", provider.as_str()),
+            );
         }
         app.needs_redraw = true;
         return;

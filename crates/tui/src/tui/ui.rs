@@ -1678,6 +1678,9 @@ api_key = "sk-saved"
         let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
         let _minimax_anthropic_base =
             crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
+        let _minimax_key = crate::test_support::EnvVarGuard::remove("MINIMAX_API_KEY");
+        let _codewhale_key = crate::test_support::EnvVarGuard::remove("CODEWHALE_API_KEY");
+        let _deepseek_key = crate::test_support::EnvVarGuard::remove("DEEPSEEK_API_KEY");
         let mut app = create_test_app();
         let mut engine = mock_engine_handle();
         let mut config: Config = toml::from_str(

@@ -417,6 +417,17 @@ pub(crate) fn billing_surface_for_route(
         ApiProvider::Moonshot => moonshot_surface(&shape),
         ApiProvider::Minimax | ApiProvider::MinimaxAnthropic => minimax_surface(&shape),
         ApiProvider::XiaomiMimo => xiaomi_surface(&shape),
+        // Both plans of the Model Studio family share one cell credential and
+        // the same four official endpoint URLs (Chat/Anthropic per plan).
+        // Classify the whole URL family through the shared config predicate so
+        // toggling `wire = "anthropic"` cannot flip billing to Unknown.
+        ApiProvider::ModelstudioTokenPlan
+        | ApiProvider::ModelstudioTokenPlanAnthropic
+        | ApiProvider::ModelstudioCodingPlan
+        | ApiProvider::ModelstudioCodingPlanAnthropic => provider
+            .kind()
+            .is_some_and(|kind| codewhale_config::provider_base_url_is_official(kind, base_url))
+            .then_some(FIRST_PARTY_PAYG_BILLING_SURFACE),
         ApiProvider::Openrouter
         | ApiProvider::NvidiaNim
         | ApiProvider::OpencodeZen
@@ -2570,6 +2581,34 @@ mod tests {
             unplaceable.unpriced_reason,
             Some(UnpricedReason::UnknownBillingBasis)
         );
+    }
+
+    #[test]
+    fn modelstudio_official_family_endpoints_share_billing_surface() {
+        for provider in [
+            ApiProvider::ModelstudioTokenPlan,
+            ApiProvider::ModelstudioTokenPlanAnthropic,
+            ApiProvider::ModelstudioCodingPlan,
+            ApiProvider::ModelstudioCodingPlanAnthropic,
+        ] {
+            for endpoint in [
+                crate::config::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL,
+                crate::config::MODELSTUDIO_TOKEN_PLAN_ANTHROPIC_BASE_URL,
+                crate::config::DEFAULT_MODELSTUDIO_CODING_PLAN_BASE_URL,
+                crate::config::MODELSTUDIO_CODING_PLAN_ANTHROPIC_BASE_URL,
+            ] {
+                assert_eq!(
+                    billing_surface_for_route(provider, Some(endpoint)),
+                    Some(FIRST_PARTY_PAYG_BILLING_SURFACE),
+                    "{provider:?} {endpoint}: wire/plan endpoint must stay classified"
+                );
+            }
+            assert_eq!(
+                billing_surface_for_route(provider, Some("https://proxy.example/v1")),
+                Some(UNCLASSIFIED_BILLING_SURFACE),
+                "{provider:?}: unofficial host must remain unclassified"
+            );
+        }
     }
 
     #[test]

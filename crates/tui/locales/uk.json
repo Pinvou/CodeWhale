@@ -1895,6 +1895,7 @@
   "ProviderConnectionChecked": "З’єднання перевірено (/models повернув 2xx). Доступність моделі не перевірена.",
   "ProviderConnectionCheckedPickModel": "З’єднання перевірено (/models повернув 2xx). Оберіть типову модель; доступність моделі не перевірена.",
   "ProviderKeyAcceptedPickModel": "Ключ прийнято; його буде перевірено під час першого запиту. Оберіть типову модель; доступність моделі не перевірена.",
+  "ProviderKeyNotSavedGuidedSetupUnavailable": "Ключ {provider} не збережено: не вдалося знову відкрити покрокове налаштування. Введіть ключ повторно через /provider.",
   "ProviderTestConnectionWireProbeSkipped": "На цьому маршруті {provider} використовує протокол Messages; перевірку /models пропущено, тому досяжність не перевірялася.",
   "ProviderTestConnectionNeedKey": "Для {provider} не збережено API-ключ. Введіть ключ, потім натисніть T, щоб перевірити з’єднання.",
   "ProviderTestConnectionFailed": "Перевірка з’єднання {provider} не вдалася: {error}",

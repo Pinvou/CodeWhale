@@ -776,9 +776,19 @@ pub fn provider_capability_with_wire(
         );
     }
 
-    if provider == ApiProvider::Minimax {
-        // The Chat identity of the same vendor shares the MiniMax model
-        // family's conservative Anthropic floors; only the wire differs.
+    if matches!(
+        provider,
+        ApiProvider::Minimax
+            | ApiProvider::ModelstudioTokenPlan
+            | ApiProvider::ModelstudioCodingPlan
+    ) {
+        // Both wire identities of a Fixed dual-wire vendor family share the
+        // same conservative Anthropic-family floors (200K context fallback /
+        // 64K output floor) for models the static catalogue does not
+        // describe; only the request payload mode differs by wire. Keeping
+        // this static branch avoids a 128K/None fallback in un-wired callers
+        // (route budgets, model inventory, doctor) disagreeing with the
+        // wire-aware capability.
         return anthropic_messages_capability(
             provider,
             resolved_model,

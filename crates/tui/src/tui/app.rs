@@ -1309,6 +1309,7 @@ pub(crate) struct PendingProviderSwitch {
     pub previous_model_ids_passthrough: bool,
     pub previous_route_limits: Option<RouteLimits>,
     pub previous_route_base_url: String,
+    pub previous_route_protocol: Option<codewhale_config::provider::WireFormat>,
     pub previous_context_window_source: crate::route_runtime::ContextWindowSource,
     pub previous_context_window_override: Option<u32>,
     pub previous_config: Config,

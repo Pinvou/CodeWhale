@@ -773,15 +773,14 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 [providers.minimax]
 # api_key = "YOUR_MINIMAX_API_KEY"
 # model = "MiniMax-M3"                          # or MiniMax-M2.7, MiniMax-M2.7-highspeed
-# # OpenAI-compatible Chat dialect (default): leave wire unset and use the Chat base URL.
-# # base_url = "https://api.minimax.io/v1"
+# # OpenAI-compatible Chat dialect (default): leave wire unset; the default base
+# # URL is https://api.minimax.io/v1.
 # # Anthropic-compatible Messages dialect on this same table/key (recommended):
-# # uncomment wire = "anthropic" and either leave base_url unset (default becomes
-# # https://api.minimax.io/anthropic) or set the Anthropic base_url explicitly.
-# # An explicit Chat base_url wins over wire, so do not pair it with wire = "anthropic".
+# # uncomment wire = "anthropic" (the default base URL becomes
+# # https://api.minimax.io/anthropic). Do not pair wire with an explicit Chat
+# # base_url (or MINIMAX_BASE_URL): an explicit base URL wins over wire.
 # wire = "anthropic"
-# # China:
-# # base_url = "https://api.minimaxi.com/anthropic"
+# # China: set base_url = "https://api.minimaxi.com/anthropic" explicitly.
 
 # Self-hosted SGLang OpenAI-compatible server
 [providers.sglang]
@@ -930,13 +929,12 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 [providers.modelstudio_token_plan]
 # api_key = "YOUR_MODELSTUDIO_API_KEY"
 # model = "qwen3.8-max"
-# # OpenAI-compatible Chat dialect (default):
-# # base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
-# # Anthropic-compatible dialect (same key, /apps/anthropic path):
-# # uncomment wire = "anthropic" and use the Anthropic base_url below (or omit
-# # base_url to get the same default). Do not keep the Chat base_url alongside wire.
+# # OpenAI-compatible Chat dialect (default): leave wire unset; the default base
+# # URL is https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1.
+# # Anthropic-compatible dialect (same key, /apps/anthropic path): uncomment
+# # wire = "anthropic" (the default base URL becomes .../apps/anthropic). Do not
+# # pair it with an explicit Chat base_url or MODELSTUDIO_TOKEN_PLAN_BASE_URL.
 # wire = "anthropic"
-# # base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
 # # (The modelstudio-token-plan-anthropic provider identity also selects Messages.)
 
 # ─────────────────────────────────────────────────────────────────────────────────
@@ -953,13 +951,12 @@ sandbox_mode = "workspace-write" # read-only | workspace-write | danger-full-acc
 [providers.modelstudio_coding_plan]
 # api_key = "YOUR_MODELSTUDIO_API_KEY"
 # model = "qwen3.8-max"
-# # OpenAI-compatible Chat dialect (default):
-# # base_url = "https://coding-intl.dashscope.aliyuncs.com/v1"
-# # Anthropic-compatible dialect (same key, /apps/anthropic path):
-# # uncomment wire = "anthropic" and use the Anthropic base_url below (or omit
-# # base_url to get the same default). Do not keep the Chat base_url alongside wire.
+# # OpenAI-compatible Chat dialect (default): leave wire unset; the default base
+# # URL is https://coding-intl.dashscope.aliyuncs.com/v1.
+# # Anthropic-compatible dialect (same key, /apps/anthropic path): uncomment
+# # wire = "anthropic" (the default base URL becomes .../apps/anthropic). Do not
+# # pair it with an explicit Chat base_url or MODELSTUDIO_CODING_PLAN_BASE_URL.
 # wire = "anthropic"
-# # base_url = "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"
 # # (The modelstudio-coding-plan-anthropic provider identity also selects Messages.)
 
 # ─────────────────────────────────────────────────────────────────────────────────

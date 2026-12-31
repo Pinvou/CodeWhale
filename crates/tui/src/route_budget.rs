@@ -985,8 +985,9 @@ mod tests {
             output_ceiling_source(ApiProvider::Openmodel, "claude-future-99"),
             OutputCeilingSource::Unverified(64_000)
         );
-        // Wire-selected fixed dual-wire routes use the same Anthropic-family
-        // floor for catalogued-but-unlisted and unknown model ids.
+        // Fixed dual-wire family routes (both wires) use the same
+        // Anthropic-family floor for catalogued-but-unlisted and unknown model
+        // ids; only the payload mode follows the wire.
         for provider in [
             ApiProvider::Minimax,
             ApiProvider::ModelstudioTokenPlan,

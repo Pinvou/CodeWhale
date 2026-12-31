@@ -2208,18 +2208,21 @@ mod custom_wire_override_tests {
                 ApiProvider::Minimax
             )
         );
-        // Legacy Messages-only identities skip the Chat-shaped probe too.
+        // Legacy Messages identities keep their existing routed probe: their
+        // default wire format is already AnthropicMessages, so the verifier
+        // builds the correct headers and `/anthropic/v1/models` is a real
+        // endpoint. Skipping them would accept bad keys unverified.
         for provider in [
             ApiProvider::MinimaxAnthropic,
             ApiProvider::ModelstudioTokenPlanAnthropic,
             ApiProvider::ModelstudioCodingPlanAnthropic,
         ] {
             assert!(
-                crate::client::wire_selected_dual_wire_route_skips_models_probe(
+                !crate::client::wire_selected_dual_wire_route_skips_models_probe(
                     &crate::config::Config::default(),
                     provider
                 ),
-                "{provider:?}: legacy Messages identity must skip the /models probe"
+                "{provider:?}: legacy Messages identity must keep probing /models"
             );
         }
         assert!(

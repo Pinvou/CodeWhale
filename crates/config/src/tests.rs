@@ -6769,6 +6769,12 @@ model = "qwen3.8-max"
         resolved_legacy.api_key.as_deref(),
         Some("legacy-cross-plan-key")
     );
+    let legacy_route = resolved_legacy.route.expect("legacy route receipt");
+    assert_eq!(
+        legacy_route.protocol(),
+        provider::WireFormat::AnthropicMessages
+    );
+    assert_eq!(legacy_route.endpoint().endpoint_key, "messages");
 }
 
 #[test]

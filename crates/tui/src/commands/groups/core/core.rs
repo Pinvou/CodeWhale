@@ -267,6 +267,7 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             let model_changed = !app.auto_model || app.model != "auto";
             app.set_model_selection("auto".to_string());
             app.active_route_limits = app.context_window_override_limits();
+            app.active_route_protocol = None;
             app.update_model_compaction_budget();
             if model_changed {
                 app.clear_model_scoped_telemetry();
@@ -321,16 +322,32 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             // overrides, and DeepSeek/custom roots all live in the loaded
             // config. Moonshot keeps the committed live endpoint for its
             // membership/direct plan selection.
-            let loaded_config =
+            // A configured-but-missing file is treated like a load failure:
+            // `Config::load` synthesizes `Ok(default)` and would otherwise
+            // overwrite a live custom/wire-selected endpoint with the
+            // descriptor default.
+            let config_file_missing = app.config_path.as_ref().is_some_and(|path| !path.exists());
+            let loaded_config = if config_file_missing {
+                None
+            } else {
                 crate::config::Config::load(app.config_path.clone(), app.config_profile.as_deref())
                     .ok()
                     .map(|mut config| {
                         config.provider = Some(app.provider_identity_for_persistence().to_string());
                         config
-                    });
-            let wire_override = loaded_config.as_ref().and_then(|config| {
-                crate::route_runtime::route_wire_override_for(config, app.api_provider)
-            });
+                    })
+            };
+            let wire_override = match loaded_config.as_ref() {
+                Some(config) => {
+                    crate::route_runtime::route_wire_override_for(config, app.api_provider)
+                }
+                // Config reload failed: keep the live route's wire as well as
+                // its endpoint so a transient read error cannot downgrade a
+                // Messages route into a Chat candidate on the same URL.
+                None => app.active_route_protocol.filter(|protocol| {
+                    *protocol != codewhale_config::provider::WireFormat::ChatCompletions
+                }),
+            };
             let route_base_url = if app.api_provider == ApiProvider::Moonshot {
                 let base_url = app.active_route_base_url.trim();
                 (!base_url.is_empty()).then(|| app.active_route_base_url.clone())
@@ -368,6 +385,7 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
             );
         } else {
             app.active_route_limits = app.context_window_override_limits();
+            app.active_route_protocol = None;
             app.active_context_window_source = if app.active_context_window_override.is_some() {
                 crate::route_runtime::ContextWindowSource::Configured
             } else {
@@ -1296,16 +1314,40 @@ model = "MiniMax-M3"
             "/model must preserve an explicit base_url even without wire override"
         );
 
-        // Config reload failure preserves the live active endpoint instead of
-        // downgrading to the descriptor Chat default.
+        // Config reload failure preserves the live active endpoint AND wire
+        // instead of downgrading to the descriptor Chat default.
         std::fs::write(&config_path, "this is not valid toml = =").expect("write malformed config");
         app.active_route_base_url = crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string();
+        app.active_route_protocol = Some(codewhale_config::provider::WireFormat::AnthropicMessages);
         let result = model(&mut app, Some("MiniMax-M2.7-highspeed"));
         assert!(!result.is_error, "/model should resolve: {result:?}");
         assert_eq!(
             app.active_route_base_url,
             crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
             "a config reload failure must keep the live wire-selected endpoint"
+        );
+        assert_eq!(
+            app.active_route_protocol,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages),
+            "a config reload failure must keep the live wire protocol"
+        );
+
+        // A configured-but-missing config file is also a load failure: it must
+        // not synthesize defaults and clobber the live endpoint/target wire.
+        std::fs::remove_file(&config_path).expect("remove config file");
+        app.active_route_base_url = crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL.to_string();
+        app.active_route_protocol = Some(codewhale_config::provider::WireFormat::AnthropicMessages);
+        let result = model(&mut app, Some("MiniMax-M2.7"));
+        assert!(!result.is_error, "/model should resolve: {result:?}");
+        assert_eq!(
+            app.active_route_base_url,
+            crate::config::DEFAULT_MINIMAX_ANTHROPIC_BASE_URL,
+            "a missing config file must keep the live wire-selected endpoint"
+        );
+        assert_eq!(
+            app.active_route_protocol,
+            Some(codewhale_config::provider::WireFormat::AnthropicMessages),
+            "a missing config file must keep the live wire protocol"
         );
     }
 

@@ -3115,15 +3115,12 @@ pub(crate) fn wire_selected_dual_wire_route_skips_models_probe(
     if provider == ApiProvider::Custom {
         return false;
     }
-    // Legacy `*Anthropic` identities are Messages-only by descriptor policy too.
-    if matches!(
-        provider,
-        ApiProvider::MinimaxAnthropic
-            | ApiProvider::ModelstudioTokenPlanAnthropic
-            | ApiProvider::ModelstudioCodingPlanAnthropic
-    ) {
-        return true;
-    }
+    // Legacy `*Anthropic` identities are NOT skipped here: their
+    // `provider_default_wire_format` is already `AnthropicMessages`, so
+    // `verify_provider_api_key` probes them with the correct `x-api-key` and
+    // `anthropic-version` headers (the MiniMax `/anthropic/v1/models` route is
+    // proven by existing tests). Only a wire-selected canonical fixed-family
+    // route would otherwise be probed with the wrong Chat-shaped headers.
     let Some(kind) = provider.kind() else {
         return false;
     };

@@ -287,6 +287,23 @@ impl RouteResolver {
                 RequestProtocol::ChatCompletions => "chat".to_string(),
             };
         }
+        let protocol = wire_override
+            .or_else(|| descriptor.protocol_for_endpoint(&selected.endpoint_key))
+            .ok_or_else(|| RouteError::UnsupportedModelProtocol {
+                provider: provider_id.clone(),
+                model: selected.wire_model_id.as_str().to_string(),
+                endpoint_key: selected.endpoint_key.clone(),
+            })?;
+        // Keep the endpoint key truthful for legacy fixed-Anthropic identities
+        // too: they carry descriptor protocol AnthropicMessages but catalog
+        // rows still seed `endpoint_key = "chat"`.
+        let endpoint_key = if protocol == RequestProtocol::AnthropicMessages
+            && selected.endpoint_key != "messages"
+        {
+            "messages".to_string()
+        } else {
+            selected.endpoint_key.clone()
+        };
         if crate::provider::is_modelstudio_family(provider_kind) {
             // Model Studio's documented server-side search is a Token Plan
             // Chat/Responses capability on the exact Token Plan Chat
@@ -299,7 +316,7 @@ impl RouteResolver {
             let token_plan_chat_url = effective_base_url
                 .trim_end_matches('/')
                 .eq_ignore_ascii_case(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL);
-            if wire_override == Some(RequestProtocol::AnthropicMessages) || !token_plan_chat_url {
+            if protocol == RequestProtocol::AnthropicMessages || !token_plan_chat_url {
                 selected.capabilities.server_side_web_search = super::CapabilityState::Unknown;
             }
         }
@@ -326,13 +343,6 @@ impl RouteResolver {
             );
         }
 
-        let protocol = wire_override
-            .or_else(|| descriptor.protocol_for_endpoint(&selected.endpoint_key))
-            .ok_or_else(|| RouteError::UnsupportedModelProtocol {
-                provider: provider_id.clone(),
-                model: selected.wire_model_id.as_str().to_string(),
-                endpoint_key: selected.endpoint_key.clone(),
-            })?;
         // A fixed dual-wire family's Anthropic override names the vendor
         // Messages endpoint; pair it with that endpoint's default base URL
         // when the caller did not supply one (callers that resolved config
@@ -351,7 +361,7 @@ impl RouteResolver {
                 default_wire_base_url
                     .map_or_else(|| descriptor.default_base_url().to_string(), str::to_string)
             }),
-            endpoint_key: selected.endpoint_key,
+            endpoint_key,
             protocol,
         };
 

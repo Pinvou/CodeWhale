@@ -21667,6 +21667,7 @@ async fn provider_switch_auth_error_restores_previous_provider_and_model() {
     app.onboarding_needs_api_key = false;
     app.api_key_env_only = true;
     app.active_context_window_override = Some(1_000_000);
+    app.active_route_protocol = Some(codewhale_config::provider::WireFormat::Responses);
     let mut engine = mock_engine_handle();
     let mut config = Config {
         provider: Some("deepseek".to_string()),
@@ -21698,6 +21699,11 @@ async fn provider_switch_auth_error_restores_previous_provider_and_model() {
     .await;
     assert_eq!(app.api_provider, ApiProvider::Moonshot);
     assert_eq!(app.active_context_window_override, Some(262_144));
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::ChatCompletions),
+        "a successful switch must install the resolved candidate protocol"
+    );
     assert_eq!(config.provider.as_deref(), Some("moonshot"));
     assert!(app.pending_provider_switch.is_some());
 
@@ -21710,6 +21716,11 @@ async fn provider_switch_auth_error_restores_previous_provider_and_model() {
 
     assert_eq!(app.api_provider, ApiProvider::Deepseek);
     assert_eq!(app.model, "deepseek-v4-pro");
+    assert_eq!(
+        app.active_route_protocol,
+        Some(codewhale_config::provider::WireFormat::Responses),
+        "rollback must restore the previous route protocol"
+    );
     assert_eq!(app.active_context_window_override, Some(1_000_000));
     assert!(!app.model_ids_passthrough);
     assert!(!app.offline_mode);

@@ -7260,9 +7260,13 @@ fn provider_capability_report(config: &Config) -> serde_json::Value {
             profile.prompt_caching.is_supported()
         });
     // `route_profile` inherits the static descriptor payload mode, which is
-    // Chat for the Fixed dual-wire families; the wire-aware `cap` is the
-    // authoritative payload mode for the resolved config.
-    let request_payload_mode = cap.request_payload_mode;
+    // Chat for the Fixed dual-wire families; prefer the resolved candidate's
+    // protocol (covers model-aware routes), falling back to the wire-aware
+    // config capability when route resolution failed.
+    let request_payload_mode = route
+        .as_ref()
+        .map(|route| payload_mode_from_wire_format(route.candidate.protocol()))
+        .unwrap_or(cap.request_payload_mode);
     let alias_deprecation = config.active_deepseek_alias_deprecation();
 
     json!({
@@ -7291,8 +7295,16 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
         .is_err()
         .then_some("route_resolution_failed_details_omitted");
     let route = route_result.ok();
-    let resolved_protocol = route.as_ref().map(|route| route.candidate.protocol());
+    // One protocol truth for this report: the resolved candidate when route
+    // resolution succeeded, else the shared per-config wire override when the
+    // table requests one. This keeps capability, route and auth sections from
+    // contradicting each other in the failure case.
+    let resolved_protocol = route
+        .as_ref()
+        .map(|route| route.candidate.protocol())
+        .or_else(|| configured_wire_override(config, provider));
     let context_window = route
+        .as_ref()
         .map(|route| {
             json!({
                 "tokens": route.context_window.tokens,
@@ -7300,8 +7312,13 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
             })
         })
         .unwrap_or_else(|| {
+            let fallback = crate::config::provider_capability_with_wire(
+                provider,
+                &target.model,
+                config.provider_wire_dialect(provider),
+            );
             json!({
-                "tokens": crate::config::provider_capability(provider, &target.model).context_window,
+                "tokens": fallback.context_window,
                 "source": crate::route_runtime::ContextWindowSource::Fallback.label(),
             })
         });
@@ -7323,7 +7340,7 @@ fn doctor_route_report(config: &Config) -> serde_json::Value {
             "fingerprint": crate::utils::redacted_identifier_for_log(&target.base_url),
         },
         "auth": {
-            "scheme": doctor_auth_scheme(config),
+            "scheme": doctor_auth_scheme_with_protocol(config, resolved_protocol),
             "source": doctor_api_key_source_label(credential.source),
             "availability": credential.availability.label(),
         },
@@ -7403,14 +7420,61 @@ fn doctor_base_url_class(provider: crate::config::ApiProvider, base_url: &str) -
     }
 }
 
+#[cfg(test)]
 fn doctor_auth_scheme(config: &Config) -> &'static str {
     let provider = config.api_provider();
-    let payload_mode = crate::config::provider_capability_with_wire(
-        provider,
-        &config.default_model(),
+    doctor_auth_scheme_with_protocol(config, configured_wire_override(config, provider))
+}
+
+fn configured_wire_override(
+    config: &Config,
+    provider: crate::config::ApiProvider,
+) -> Option<codewhale_config::provider::WireFormat> {
+    let kind = provider.kind()?;
+    let table = if provider == crate::config::ApiProvider::Custom {
+        config.provider.as_deref().unwrap_or("custom")
+    } else {
+        provider.as_str()
+    };
+    codewhale_config::provider::provider_wire_override_for(
+        kind,
+        table,
         config.provider_wire_dialect(provider),
     )
-    .request_payload_mode;
+}
+
+fn payload_mode_from_wire_format(
+    format: codewhale_config::provider::WireFormat,
+) -> crate::config::RequestPayloadMode {
+    match format {
+        codewhale_config::provider::WireFormat::ChatCompletions => {
+            crate::config::RequestPayloadMode::ChatCompletions
+        }
+        codewhale_config::provider::WireFormat::Responses => {
+            crate::config::RequestPayloadMode::Responses
+        }
+        codewhale_config::provider::WireFormat::AnthropicMessages => {
+            crate::config::RequestPayloadMode::AnthropicMessages
+        }
+    }
+}
+
+fn doctor_auth_scheme_with_protocol(
+    config: &Config,
+    protocol: Option<codewhale_config::provider::WireFormat>,
+) -> &'static str {
+    let provider = config.api_provider();
+    let payload_mode = protocol.map_or_else(
+        || {
+            crate::config::provider_capability_with_wire(
+                provider,
+                &config.default_model(),
+                config.provider_wire_dialect(provider),
+            )
+            .request_payload_mode
+        },
+        payload_mode_from_wire_format,
+    );
     if crate::config::auth_mode_disables_api_key(config.auth_mode_for_provider(provider).as_deref())
     {
         "none"

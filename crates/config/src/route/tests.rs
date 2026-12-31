@@ -772,6 +772,7 @@ fn minimax_anthropic_routes_use_catalog_limits_and_messages_protocol() {
             route.endpoint().protocol,
             RequestProtocol::AnthropicMessages
         );
+        assert_eq!(route.endpoint().endpoint_key, "messages");
         assert_eq!(
             route.endpoint().base_url,
             "https://api.minimax.io/anthropic"
@@ -1736,6 +1737,30 @@ fn qwen_native_search_is_exact_to_token_plan_responses_routes() {
         anthropic_wire.capabilities().server_side_web_search,
         CapabilityState::Unknown,
         "Anthropic Messages must not inherit Token Plan Chat search"
+    );
+
+    // Legacy fixed-Anthropic identities resolve descriptor protocol Messages
+    // even without a wire override; the Chat-only search gate and endpoint key
+    // must still follow that resolved protocol.
+    let legacy_anthropic = resolver
+        .resolve(&RouteRequest {
+            explicit_provider: Some(ProviderKind::ModelstudioTokenPlanAnthropic),
+            model_selector: Some(LogicalModelRef::from("qwen3.8-max")),
+            saved_provider_model: None,
+            base_url_override: Some(crate::DEFAULT_MODELSTUDIO_TOKEN_PLAN_BASE_URL.to_string()),
+            limit_overrides: Vec::new(),
+            wire_override: None,
+        })
+        .expect("legacy Model Studio Anthropic route resolves");
+    assert_eq!(
+        legacy_anthropic.protocol(),
+        RequestProtocol::AnthropicMessages
+    );
+    assert_eq!(legacy_anthropic.endpoint().endpoint_key, "messages");
+    assert_eq!(
+        legacy_anthropic.capabilities().server_side_web_search,
+        CapabilityState::Unknown,
+        "legacy Messages identity must not inherit Token Plan Chat search"
     );
 }
 

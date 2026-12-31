@@ -551,6 +551,7 @@ impl ProviderReadinessSnapshot {
             (candidate.provider == identity.provider
                 && candidate.provider_id == identity.provider_id
                 && candidate.endpoint == identity.endpoint
+                && candidate.wire == identity.wire
                 && candidate.auth_class == identity.auth_class)
                 .then_some(check)
         })
@@ -771,6 +772,9 @@ mod tests {
     #[test]
     fn readiness_threads_fixed_dual_wire_anthropic_dialect() {
         let _lock = crate::test_support::lock_test_env();
+        let _minimax_base = crate::test_support::EnvVarGuard::remove("MINIMAX_BASE_URL");
+        let _minimax_anthropic_base =
+            crate::test_support::EnvVarGuard::remove("MINIMAX_ANTHROPIC_BASE_URL");
         let config: crate::config::Config = toml::from_str(
             r#"
 provider = "minimax"
@@ -1218,6 +1222,40 @@ api_key = "readiness-key"
             resolve_for_model(&config, ApiProvider::Minimax, "MiniMax-M3", &checks),
             ResolvedProviderReadiness::SavedUnchecked,
             "wire is part of the route identity even when base_url is unchanged"
+        );
+    }
+
+    #[test]
+    fn readiness_auto_fallback_flips_with_explicit_base_url_wire_toggle() {
+        // The auto-model fallback matches a concrete recorded model, but it
+        // must still require the same resolved wire: otherwise a wire toggle
+        // on an unchanged explicit base_url reuses the other wire's evidence.
+        let _lock = crate::test_support::lock_test_env();
+        let mut config = crate::config::Config {
+            provider: Some("minimax".to_string()),
+            providers: Some(crate::config::ProvidersConfig {
+                minimax: crate::config::ProviderConfig {
+                    api_key: Some("k".to_string()),
+                    base_url: Some("https://gateway.example/v1".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut checks = ProviderReadinessSnapshot::default();
+        checks.record_models_probe_success(&config, ApiProvider::Minimax, "MiniMax-M3");
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "auto", &checks),
+            ResolvedProviderReadiness::ConnectionCheckedModelUnchecked
+        );
+        if let Some(providers) = config.providers.as_mut() {
+            providers.minimax.wire = Some("anthropic".to_string());
+        }
+        assert_eq!(
+            resolve_for_model(&config, ApiProvider::Minimax, "auto", &checks),
+            ResolvedProviderReadiness::SavedUnchecked,
+            "auto readiness must not reuse chat-wire evidence after a wire toggle"
         );
     }
 
